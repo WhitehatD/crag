@@ -240,7 +240,7 @@ async function syncPull(args) {
 
   if (existing && !force) {
     cliWarn('local governance.md differs from cloud. Use --force to overwrite.');
-    console.log(`  ${D}Or manually merge with:${X} crag diff\n`);
+    console.log(`  ${D}Or manually merge with:${X} crag audit --diff\n`);
     process.exit(EXIT_USER);
   }
 

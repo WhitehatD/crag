@@ -68,7 +68,7 @@ function requireGovernance(cwd) {
   const fs = require('fs');
   const govPath = path.join(cwd, '.claude', 'governance.md');
   if (!fs.existsSync(govPath)) {
-    cliError('no .claude/governance.md found. Run crag init or crag analyze first.', EXIT_USER);
+    cliError('no .claude/governance.md found. Run crag analyze first.', EXIT_USER);
   }
   return govPath;
 }

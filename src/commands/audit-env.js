@@ -1,12 +1,13 @@
 'use strict';
 
 /**
- * crag doctor — deep diagnostic command.
+ * crag audit --env — environment + infrastructure health.
  *
- * Where `crag check` verifies file presence, `crag doctor` validates
- * content, governance integrity, skill currency, hook validity, drift,
- * and environment. It's the command you run when something feels off
- * and you need a second opinion about your crag setup.
+ * The deep-diagnostic axis of `crag audit`. Validates file presence,
+ * governance integrity, hook validity, drift, security, and environment —
+ * a second opinion when something feels off about your crag setup. This
+ * folds in the former standalone `crag doctor` (deep diagnostic) and
+ * `crag check` (file presence) into a single inspect surface.
  *
  * Each check returns one of three statuses:
  *   pass  (green ✓)  — everything is correct
@@ -23,10 +24,8 @@ const path = require('path');
 const { execSync } = require('child_process');
 const { parseGovernance, flattenGates } = require('../governance/parse');
 const { detectBranchStrategy, countFeatureBranches, detectCommitConvention, classifyGitCommitConvention } = require('../governance/drift-utils');
-const { isModified, readFrontmatter } = require('../update/integrity');
 const { detectWorkspace } = require('../workspace/detect');
 const { enumerateMembers } = require('../workspace/enumerate');
-const { EXIT_USER, EXIT_INTERNAL } = require('../cli-errors');
 const { validateFlags } = require('../cli-args');
 
 const G = '\x1b[32m';  // green
@@ -45,17 +44,20 @@ const ICON_FAIL = `${R}\u2717${X}`;
  *
  * Flags:
  *   --json      Machine-readable output
- *   --ci        Skip checks that require runtime infrastructure (skills,
- *               hooks, file presence). Useful in CI where .claude/ is
- *               either absent or freshly generated via `crag analyze`.
+ *   --ci        Skip checks that require runtime infrastructure (hooks,
+ *               file presence). Useful in CI where .claude/ is either
+ *               absent or freshly generated via `crag analyze`.
  *   --strict    Treat warnings as failures (exit 1 on any warn).
- *   --workspace Run doctor on every workspace member that has `.claude/`,
+ *   --workspace Run env checks on every workspace member that has `.claude/`,
  *               plus the root. Aggregates pass/warn/fail counts across
  *               members and exits non-zero if ANY member failed.
  */
-function doctor(args) {
-  validateFlags('doctor', args, {
-    boolean: ['--json', '--ci', '--strict', '--workspace'],
+function auditEnv(args) {
+  // Flags already validated by the audit() dispatcher against the full audit
+  // flag set. Re-validate here defensively (harmless) with that same set so
+  // audit-env can also be unit-tested in isolation.
+  validateFlags('audit', args, {
+    boolean: ['--json', '--fix', '--memory', '--diff', '--env', '--ci', '--strict', '--workspace'],
   });
   const cwd = process.cwd();
   const jsonOutput = args.includes('--json');
@@ -94,11 +96,11 @@ function doctor(args) {
 }
 
 /**
- * Run doctor across a workspace.
+ * Run env diagnostics across a workspace.
  *
  * Always includes the root (cwd). Then, if the root is a workspace, runs
  * against each enumerated member. Members without a `.claude/` directory
- * are skipped — there's nothing for doctor to check in them.
+ * are skipped — there's nothing for the env axis to check in them.
  *
  * Returns { reports: Report[], combined: CombinedCounts }.
  */
@@ -111,7 +113,7 @@ function runWorkspaceDiagnostics(cwd, options = {}) {
   if (ws.type !== 'none') {
     const members = enumerateMembers(ws);
     for (const m of members) {
-      if (!m.hasClaude) continue; // nothing for doctor to see in this member
+      if (!m.hasClaude) continue; // nothing for the env axis to see in this member
       const memberReport = runDiagnostics(m.path, options);
       reports.push(memberReport);
     }
@@ -143,9 +145,8 @@ function computeExitCode(report, strict) {
  * Exported for testing.
  *
  * When `ciMode` is true, skips sections that rely on runtime infrastructure
- * (Infrastructure, Skills, Hooks) — those checks require files that only
- * exist on a developer's machine or after `crag init`/`crag compile`, not
- * in a bare CI runner.
+ * (Infrastructure, Hooks) — those checks require files that only exist on
+ * a developer's machine or after `crag compile`, not in a bare CI runner.
  */
 function runDiagnostics(cwd, options = {}) {
   const { ciMode = false } = options;
@@ -158,7 +159,6 @@ function runDiagnostics(cwd, options = {}) {
   ] : [
     diagnoseInfrastructure(cwd),
     diagnoseGovernance(cwd),
-    diagnoseSkills(cwd),
     diagnoseHooks(cwd),
     diagnoseDrift(cwd),
     diagnoseSecurity(cwd),
@@ -184,8 +184,6 @@ function runDiagnostics(cwd, options = {}) {
 function diagnoseInfrastructure(cwd) {
   const checks = [];
   const CORE = [
-    ['.claude/skills/pre-start-context/SKILL.md', 'Pre-start skill'],
-    ['.claude/skills/post-start-validation/SKILL.md', 'Post-start skill'],
     ['.claude/governance.md', 'Governance file'],
     ['.claude/hooks/sandbox-guard.sh', 'Sandbox guard hook'],
     ['.claude/settings.local.json', 'Settings with hooks'],
@@ -293,53 +291,6 @@ function diagnoseGovernance(cwd) {
   });
 
   return { title: 'Governance', checks };
-}
-
-// ============================================================================
-// Section: Skill currency
-// ============================================================================
-
-function diagnoseSkills(cwd) {
-  const checks = [];
-  const skills = ['pre-start-context', 'post-start-validation'];
-
-  for (const skill of skills) {
-    const skillPath = path.join(cwd, '.claude', 'skills', skill, 'SKILL.md');
-    if (!fs.existsSync(skillPath)) {
-      checks.push({
-        name: `${skill} installed`,
-        status: 'fail',
-        detail: `${skillPath} missing`,
-        fix: `run 'crag upgrade' to install`,
-      });
-      continue;
-    }
-
-    const parsed = readFrontmatter(skillPath);
-    if (!parsed || !parsed.version) {
-      checks.push({
-        name: `${skill} frontmatter`,
-        status: 'warn',
-        detail: parsed ? 'no version field in frontmatter' : 'no frontmatter found',
-        fix: `run 'crag upgrade --force' to refresh`,
-      });
-      continue;
-    }
-
-    // Self-integrity check: does the installed body hash match the stored
-    // source_hash? (isModified returns true when body was locally modified
-    // OR when the hash is missing)
-    const modified = isModified(skillPath);
-
-    checks.push({
-      name: `${skill} v${parsed.version}`,
-      status: modified ? 'warn' : 'pass',
-      detail: modified ? 'locally modified since install (body hash differs from source_hash)' : 'integrity verified',
-      fix: modified ? `run 'crag upgrade --check' to see what changed, or 'crag upgrade --force' to reset` : null,
-    });
-  }
-
-  return { title: 'Skills', checks };
 }
 
 // ============================================================================
@@ -634,7 +585,7 @@ function diagnoseEnvironment(cwd) {
 
 function printReport(report, { ciMode = false, strict = false } = {}) {
   const modeLabel = ciMode ? ' (--ci mode)' : '';
-  console.log(`\n  ${B}crag doctor${X}${modeLabel} — ${report.cwd}\n`);
+  console.log(`\n  ${B}crag audit --env${X}${modeLabel} — ${report.cwd}\n`);
 
   for (const section of report.sections) {
     console.log(`  ${B}${section.title}${X}`);
@@ -676,7 +627,7 @@ function printWorkspaceSummary(combined) {
 }
 
 module.exports = {
-  doctor,
+  auditEnv,
   runDiagnostics,
   runWorkspaceDiagnostics,
 };

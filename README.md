@@ -65,7 +65,7 @@ crag hook install # keep it in sync forever
 
 That's it. The detected target set lives in `.crag/config.json` — edit it any time, or `crag compile --refresh` to re-detect.
 
-Want to see it before touching your repo? `crag demo` runs the whole loop on a synthetic project in ~3 seconds.
+Want to see it before touching your repo? `crag analyze --dry-run` prints the inferred governance without writing a byte.
 
 ---
 
@@ -118,14 +118,15 @@ crag audit --memory   # add the claim-health axis to audit
 | `crag compile --refresh` | Re-detect (ignore `.crag/config.json`) |
 | `crag compile --global` | Compile your machine-global rules (`~/.crag` → `~/.agents`) |
 | `crag compile --target <t>` / `all` | Force one target / every target |
-| `crag audit` / `--fix` / `--json` / `--memory` | Drift report / auto-recompile / machine output / claim-health |
-| `crag diff` / `--ci` | Where governance and codebase diverge / CI-gate on drift |
+| `crag audit` / `--fix` / `--json` / `--memory` | Inspect umbrella: drift report / auto-recompile / machine output / claim-health |
+| `crag audit --diff` / `--ci` | Where governance and codebase diverge / CI-gate on drift |
+| `crag audit --env` / `--strict` | Environment + infra + hook health / warnings-as-failures |
 | `crag hook install` | Pre-commit hook: recompile on governance change |
 | `crag status` / `inbox` / `why <id>` | Verified-memory cockpit (needs Anchor) |
 | `crag memory up` / `status` / `down` | Manage the opt-in Anchor backend |
 | `crag distill` / `--check` | Verified principles → `governance.gen.md` / CI-safe preview |
 | `crag session-start` / `session-end` | Session lifecycle (installed as harness hooks by `crag hooks install`) |
-| `crag init` / `demo` / `doctor` / `workspace` | Interview setup / 3-second proof / deep diagnostic / monorepo map |
+| `crag workspace` | Monorepo map: workspace type, members, governance hierarchy |
 | `crag login` / `sync` / `team` | crag cloud: sync governance + verified-memory snapshots to [app.crag.sh](https://app.crag.sh) |
 
 <details>

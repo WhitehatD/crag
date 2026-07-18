@@ -40,12 +40,11 @@ const FIXTURE_DIR_PATTERNS = [
  */
 function analyze(args) {
   validateFlags('analyze', args, {
-    boolean: ['--dry-run', '--workspace', '--merge', '--no-install-skills', '--write-governance', '--force'],
+    boolean: ['--dry-run', '--workspace', '--merge', '--write-governance', '--force'],
   });
   const dryRun = args.includes('--dry-run');
   const workspaceFlag = args.includes('--workspace');
   const merge = args.includes('--merge');
-  const noInstallSkills = args.includes('--no-install-skills');
   const writeGovernance = args.includes('--write-governance');
   const force = args.includes('--force');
   const cwd = process.cwd();
@@ -154,7 +153,7 @@ function analyze(args) {
   if (totalGates === 0) {
     cliWarn(`no gates detected — crag could not infer any quality checks from this project.`);
     cliWarn(`  the ONLY gate in the generated governance.md is a '- true' placeholder under '### Test' — it enforces NOTHING and will pass audit forever.`);
-    cliWarn(`  replace it with a real test/lint/build command, or run 'crag init' for an interactive walkthrough.`);
+    cliWarn(`  replace it with a real test/lint/build command in .claude/governance.md, then re-run 'crag compile'.`);
   }
 
   const govPath = path.join(cwd, '.claude', 'governance.md');
@@ -189,27 +188,12 @@ function analyze(args) {
     cliError(`failed to write ${path.relative(cwd, govPath)}: ${err.message}`, EXIT_INTERNAL);
   }
 
-  // Auto-install the universal skills so `crag check` / `crag doctor` can
-  // succeed after analyze. Previously users had to run `crag init` (which
-  // requires Claude CLI and launches an interactive interview) just to get
-  // the skills installed. The skills are static, universal, and zero-risk
-  // to copy — there's no reason to gate them behind the interview.
-  if (!noInstallSkills) {
-    try {
-      const { installSkills } = require('./init');
-      installSkills(cwd);
-    } catch (err) {
-      cliWarn(`could not install universal skills: ${err.message}`);
-      cliWarn(`  governance.md was written; run 'crag init' to install skills interactively.`);
-    }
-  }
-
   if (writeGovernance) {
     console.log(`  ${G}✓${X} Wrote ${path.relative(cwd, govPath)} — review and run: crag compile --target all`);
   } else {
     console.log(`  ${G}✓${X} Generated ${path.relative(cwd, govPath)}`);
     console.log(`\n  Review the file — sections marked "# Inferred" should be verified.`);
-    console.log(`  Run 'crag check' to verify infrastructure.\n`);
+    console.log(`  Run 'crag audit --env' to verify infrastructure.\n`);
   }
 }
 
@@ -527,7 +511,7 @@ function generateGovernance(analysis, cwd) {
 
   // Detect the no-gates case early so we can emit a placeholder instead of
   // a totally empty Gates section (which trips downstream parsers and fails
-  // `crag doctor`, `crag compile`, etc.). `true` is a shell no-op that
+  // `crag audit`, `crag compile`, etc.). `true` is a shell no-op that
   // succeeds — it keeps governance.md parseable and downstream tools happy
   // without pretending a real gate exists.
   const totalGates =

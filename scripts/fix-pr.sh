@@ -51,7 +51,7 @@ echo ""
 
 # 2. Analyze
 echo "[2/5] Running crag analyze..."
-(cd "$CLONE_DIR" && crag analyze --no-install-skills 2>&1 | tail -3)
+(cd "$CLONE_DIR" && crag analyze 2>&1 | tail -3)
 echo ""
 
 # 3. Compile (AI agent targets only — skip CI/hooks to avoid conflicts)

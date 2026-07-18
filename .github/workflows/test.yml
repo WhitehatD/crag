@@ -52,14 +52,13 @@ jobs:
       - name: crag version
         run: node bin/crag.js version
 
-      # Note: `crag check` and `crag diff` are deliberately NOT run in CI.
-      # They verify a Claude Code session's runtime infrastructure
-      # (.claude/skills, .claude/hooks, .claude/governance.md) — state that
-      # only exists on a developer's machine or inside a Claude Code session,
-      # not in a bare CI runner. CI validates source code; those commands
-      # validate the consumer's installed environment.
+      # Note: full `crag audit` (drift vs compiled targets) is deliberately
+      # NOT run in CI. It verifies a consumer's installed environment
+      # (.claude/hooks, compiled AI configs) — state that only exists on a
+      # developer's machine, not in a bare CI runner. CI validates source
+      # code; that command validates the consumer's installed environment.
       #
-      # `crag doctor --ci` IS run below: it skips the Infrastructure/Skills/
+      # `crag audit --env --ci` IS run below: it skips the Infrastructure/
       # Hooks sections that need runtime infrastructure and only runs the
       # checks that are meaningful in a bare CI (governance parses, no
       # secrets, drift vs git, environment).
@@ -67,64 +66,37 @@ jobs:
       - name: crag analyze --dry-run
         run: node bin/crag.js analyze --dry-run
 
-      - name: crag upgrade --check
-        run: node bin/crag.js upgrade --check
-        env:
-          CRAG_NO_UPDATE_CHECK: '1'
-
       - name: crag workspace --json
         run: node bin/crag.js workspace --json
 
-      - name: crag doctor --ci
+      - name: crag audit --env --ci
         shell: bash
+        env:
+          CRAG_NO_UPDATE_CHECK: '1'
         run: |
-          # doctor --ci needs an on-disk governance.md; analyze --dry-run
-          # doesn't write one. Generate it, run doctor, then remove the
+          # audit --env --ci needs an on-disk governance.md; analyze --dry-run
+          # doesn't write one. Generate it, run the env audit, then remove the
           # generated dir (gitignored, but keeps later steps hermetic).
           node bin/crag.js analyze > /dev/null
-          node bin/crag.js doctor --ci
+          node bin/crag.js audit --env --ci
           rm -rf .claude
 
-      - name: crag demo (self-contained proof-of-value + determinism check)
+      - name: Analyze determinism check (SHA-256 double run)
         shell: bash
         env:
           CRAG_NO_UPDATE_CHECK: '1'
           NO_COLOR: '1'
         run: |
-          # Runs on every CI matrix slot: creates a synthetic polyglot project,
-          # exercises analyze/diff/compile, and SHA-256-verifies that two
-          # back-to-back analyze runs produce byte-identical output. If this
-          # ever fails, determinism is broken and the release must be blocked.
-          # Use RUNNER_TEMP which is defined on every GitHub runner (Linux,
-          # macOS, Windows) — plain /tmp is not portable to Windows bash.
-          node bin/crag.js demo --json > "$RUNNER_TEMP/demo-output.json"
-          node -e "
-            const d = JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP + '/demo-output.json','utf-8'));
-            if (!d.deterministic || !d.deterministic.ok) {
-              console.error('DEMO DETERMINISM FAILED', d.deterministic);
-              process.exit(1);
-            }
-            if (d.totalMs > 10000) {
-              console.error('DEMO TOO SLOW:', d.totalMs, 'ms');
-              process.exit(1);
-            }
-            console.log('demo:', d.totalMs + 'ms', 'sha:' + d.deterministic.hash1.slice(0,12));
-          "
+          # Two back-to-back `analyze --dry-run` passes on the same tree must
+          # produce byte-identical output. If this ever fails, determinism is
+          # broken and the release must be blocked.
+          node bin/crag.js analyze --dry-run > "$RUNNER_TEMP/analyze-1.txt"
+          node bin/crag.js analyze --dry-run > "$RUNNER_TEMP/analyze-2.txt"
+          cmp "$RUNNER_TEMP/analyze-1.txt" "$RUNNER_TEMP/analyze-2.txt"
+          echo "analyze output is deterministic."
 
       - name: Run test suite
         run: node test/all.js
-
-      - name: Verify pre-start skill content
-        shell: bash
-        run: grep -qi "discovers any project" src/skills/pre-start-context.md
-
-      - name: Verify post-start skill content
-        shell: bash
-        run: grep -qi "governance gates" src/skills/post-start-validation.md
-
-      - name: Verify agent content
-        shell: bash
-        run: grep -qi "START IMMEDIATELY" src/crag-agent.md
 
       - name: Compile all targets (smoke test)
         shell: bash

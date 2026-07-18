@@ -69,7 +69,7 @@ ${commitLine}
 ${parsed.antiPatterns && parsed.antiPatterns.trim() ? `\n## Anti-Patterns\n\n${parsed.antiPatterns.trim()}\n` : ''}
 ## Tool Context
 
-This project uses **crag** (https://crag.sh) as its AI-agent governance layer. The \`governance.md\` file is the authoritative source. If you have shell access, run \`crag check\` to verify the infrastructure and \`crag diff\` to detect drift.
+This project uses **crag** (https://crag.sh) as its AI-agent governance layer. The \`governance.md\` file is the authoritative source. If you have shell access, run \`crag audit\` to detect drift and \`crag audit --env\` to verify the infrastructure.
 `;
 
   const outPath = path.join(cwd, '.github', 'copilot-instructions.md');

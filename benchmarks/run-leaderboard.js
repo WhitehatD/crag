@@ -254,7 +254,7 @@ for (let i = 0; i < repos.length; i++) {
   entry.stars = getStars(repo);
 
   // Step 4: Analyze
-  const analyzeResult = runCrag(['analyze', '--no-install-skills'], repoDir);
+  const analyzeResult = runCrag(['analyze'], repoDir);
   if (!analyzeResult.ok) {
     entry.error = `analyze failed: ${analyzeResult.stderr.slice(0, 200)}`;
     process.stdout.write(`  ${Y}${idx} ${repo} — analyze failed${X}\n`);

@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Drift-detection helpers shared between `crag doctor` and `crag diff`.
+ * Drift-detection helpers shared between `crag audit --env` and `crag audit --diff`.
  *
  * Both commands need to answer the same two questions:
  *
@@ -16,9 +16,9 @@
  *      branches are merged+deleted but whose remote still has open
  *      `feat/*` refs is correctly classified as feature-branches.)
  *
- * Before this module existed, doctor.js and diff.js each had their own
- * (slightly different, slightly wrong) implementations. The duplication
- * meant a fix landed in doctor went unapplied in diff and vice-versa —
+ * Before this module existed, the env-diagnostic and gate-diff code paths
+ * each had their own (slightly different, slightly wrong) implementations.
+ * The duplication meant a fix landed in one went unapplied in the other —
  * real bug, caught by stress testing against real repos.
  *
  * This module is the single source of truth. Import from here; do not

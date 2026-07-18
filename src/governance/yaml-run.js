@@ -16,7 +16,7 @@ function stripYamlQuotes(str) {
 /**
  * Shared YAML `run:` command extraction for GitHub Actions workflows.
  *
- * Both `crag analyze` and `crag diff` need to enumerate the shell commands
+ * Both `crag analyze` and `crag audit --diff` need to enumerate the shell commands
  * inside CI workflows to either generate gates from them or compare them
  * against governance. This module is the single source of truth so a fix to
  * the parser benefits both commands.
@@ -84,7 +84,7 @@ function isGateCommand(cmd) {
   // A workflow step like `echo "Install: npm install -g foo"` contains
   // the substring "npm install" even though it's shell plumbing (emitting
   // a string to stdout). The old isGateCommand relied entirely on positive
-  // regex matches and so flagged these as gates, which `crag diff` then
+  // regex matches and so flagged these as gates, which `crag audit --diff` then
   // reported as EXTRA — noisy false positives.
   //
   // This first pass rejects obvious non-gates: variable assignments,

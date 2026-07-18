@@ -11,13 +11,12 @@ assets/*
 !assets/vscode-audit.gif
 
 # crag self-dogfooding artifacts — GENERATED, not source.
-# The entire .claude/ folder is produced by `crag init` / `crag analyze` from
-# the tracked sources in src/skills/, src/crag-agent.md, and scripts/. We do
-# NOT track it in the crag repo to prove the tool works end-to-end: CI clones
-# a bare repo, runs `crag init`/`analyze` to generate .claude/, then runs
-# gates against that generated config. If tracking .claude/ feels tempting,
-# remember that doing so would make the repo self-certifying by construction
-# rather than by test.
+# The entire .claude/ folder is produced by `crag analyze` / `crag compile`
+# from the tracked sources in src/ and scripts/. We do NOT track it in the
+# crag repo to prove the tool works end-to-end: CI clones a bare repo, runs
+# `crag analyze` to generate .claude/, then runs gates against that generated
+# config. If tracking .claude/ feels tempting, remember that doing so would
+# make the repo self-certifying by construction rather than by test.
 .claude/
 
 # Codex / Aider / Factory agent workflow artifacts — produced by
@@ -27,7 +26,7 @@ assets/*
 # crag global cache (written to ~/.claude/crag/ but guard here too)
 .crag/
 
-# Backup files created by crag upgrade --force
+# Backup files created by crag tooling (compile --force, etc.)
 *.bak.*
 *.tmp.*
 *.tmp.*.*

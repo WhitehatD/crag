@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const { diff, normalizeCmd } = require('../src/commands/diff');
+const { renderGateDiff, normalizeCmd } = require('../src/commands/diff');
 const { extractRunCommands, isGateCommand } = require('../src/governance/yaml-run');
 
 function test(name, fn) {
@@ -15,12 +15,12 @@ function test(name, fn) {
   }
 }
 
-console.log('\n  commands/diff.js');
+console.log('\n  commands/diff.js (crag audit --diff)');
 
 // --- Module surface ---
 
-test('exports diff and normalizeCmd', () => {
-  assert.strictEqual(typeof diff, 'function');
+test('exports renderGateDiff and normalizeCmd', () => {
+  assert.strictEqual(typeof renderGateDiff, 'function');
   assert.strictEqual(typeof normalizeCmd, 'function');
 });
 
@@ -239,7 +239,7 @@ test('normalizeCmd: strips trailing shell comments (doc-mining annotations)', ()
 
 // --- diff E2E on a temp repo with dedup check ----------------------------
 
-test('diff: deduplicates extras across multiple workflows', () => {
+test('audit --diff: deduplicates extras across multiple workflows', () => {
   const fs = require('fs');
   const os = require('os');
   const path = require('path');
@@ -259,11 +259,11 @@ test('diff: deduplicates extras across multiple workflows', () => {
       `name: ${wf}\non: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n      - run: npm run lint\n`);
   }
 
-  // Run `crag diff` and count EXTRA lines
+  // Run `crag audit --diff` and count EXTRA lines
   const cragBin = path.join(__dirname, '..', 'bin', 'crag.js');
   let output;
   try {
-    output = execFileSync('node', [cragBin, 'diff'], {
+    output = execFileSync('node', [cragBin, 'audit', '--diff'], {
       cwd: dir,
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -286,7 +286,7 @@ test('diff: deduplicates extras across multiple workflows', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('diff: picks up gates from non-GitHub CI systems', () => {
+test('audit --diff: picks up gates from non-GitHub CI systems', () => {
   const fs = require('fs');
   const os = require('os');
   const path = require('path');
@@ -304,7 +304,7 @@ test('diff: picks up gates from non-GitHub CI systems', () => {
   const cragBin = path.join(__dirname, '..', 'bin', 'crag.js');
   let output;
   try {
-    output = execFileSync('node', [cragBin, 'diff'], {
+    output = execFileSync('node', [cragBin, 'audit', '--diff'], {
       cwd: dir,
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -323,7 +323,7 @@ test('diff: picks up gates from non-GitHub CI systems', () => {
 
 // --- Fix 1: --json stays parseable when convention checks fire -----------
 
-test('diff --json: parseable even when branch-strategy convention drifts', () => {
+test('audit --diff --json: parseable even when branch-strategy convention drifts', () => {
   const fs = require('fs');
   const os = require('os');
   const path = require('path');
@@ -352,7 +352,7 @@ test('diff --json: parseable even when branch-strategy convention drifts', () =>
   const cragBin = path.join(__dirname, '..', 'bin', 'crag.js');
   let output;
   try {
-    output = execFileSync('node', [cragBin, 'diff', '--json'], {
+    output = execFileSync('node', [cragBin, 'audit', '--diff', '--json'], {
       cwd: dir,
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -381,7 +381,7 @@ test('diff --json: parseable even when branch-strategy convention drifts', () =>
 
 // --- Fix 3: ADVISORY gates reported separately, not counted as drift ------
 
-test('diff --json: ADVISORY gate failure lands in advisory[], not drift', () => {
+test('audit --diff --json: ADVISORY gate failure lands in advisory[], not drift', () => {
   const fs = require('fs');
   const os = require('os');
   const path = require('path');
@@ -399,7 +399,7 @@ test('diff --json: ADVISORY gate failure lands in advisory[], not drift', () => 
   const cragBin = path.join(__dirname, '..', 'bin', 'crag.js');
   let output;
   try {
-    output = execFileSync('node', [cragBin, 'diff', '--json'], {
+    output = execFileSync('node', [cragBin, 'audit', '--diff', '--json'], {
       cwd: dir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, CRAG_NO_UPDATE_CHECK: '1' },
     });

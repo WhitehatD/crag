@@ -38,13 +38,38 @@ test('crag version prints version', () => {
 
 test('crag help prints usage with all commands', () => {
   const out = run(['help']);
-  assert.ok(out.includes('crag init'));
-  assert.ok(out.includes('crag check'));
   assert.ok(out.includes('crag analyze'));
-  assert.ok(out.includes('crag diff'));
-  assert.ok(out.includes('crag upgrade'));
+  assert.ok(out.includes('crag audit'));
   assert.ok(out.includes('crag workspace'));
   assert.ok(out.includes('crag compile'));
+});
+
+test('crag help documents the folded inspect surface', () => {
+  const out = run(['help']);
+  // check/doctor/diff were folded into `crag audit` flags.
+  assert.ok(out.includes('crag audit --diff'));
+  assert.ok(out.includes('crag audit --env'));
+});
+
+test('removed inspect commands hint at crag audit', () => {
+  for (const [cmd, hint] of [['check', '--env'], ['doctor', '--env'], ['diff', '--diff']]) {
+    let err;
+    try { run([cmd]); } catch (e) { err = e; }
+    assert.ok(err && err.status === 1, `crag ${cmd} should exit 1`);
+    const stderr = (err.stderr || '').toString();
+    assert.ok(/crag audit/.test(stderr), `crag ${cmd} stderr should mention crag audit, got: ${stderr}`);
+    assert.ok(stderr.includes(hint), `crag ${cmd} stderr should mention ${hint}`);
+  }
+});
+
+test('removed skills commands (init/install/upgrade/demo) exit with a hint', () => {
+  for (const cmd of ['init', 'install', 'upgrade', 'demo']) {
+    let err;
+    try { run([cmd]); } catch (e) { err = e; }
+    assert.ok(err && err.status === 1, `crag ${cmd} should exit 1`);
+    const stderr = (err.stderr || '').toString();
+    assert.ok(/removed/.test(stderr), `crag ${cmd} stderr should say removed, got: ${stderr}`);
+  }
 });
 
 test('crag with no args in project dir runs auto-pilot', () => {
@@ -79,11 +104,6 @@ test('crag analyze --dry-run does not write files', () => {
   // modify .claude/governance.md (we verify no exception).
   const out = run(['analyze', '--dry-run']);
   assert.ok(out.includes('DRY RUN') || out.includes('Governance'));
-});
-
-test('crag upgrade --check does not write files', () => {
-  const out = run(['upgrade', '--check']);
-  assert.ok(out.includes('upgrade'));
 });
 
 test('crag unknown command exits with error', () => {

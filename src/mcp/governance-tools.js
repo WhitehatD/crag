@@ -109,7 +109,7 @@ async function toolStatus(input) {
         text: JSON.stringify({
           cragVersion: pkg.version,
           governanceFound: false,
-          message: 'No .claude/governance.md found. Run `crag init` or `crag analyze` first.',
+          message: 'No .claude/governance.md found. Run `crag analyze` first.',
         }, null, 2),
       }],
       isError: false,
