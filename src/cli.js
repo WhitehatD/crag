@@ -1,10 +1,7 @@
 'use strict';
 
-const { check } = require('./commands/check');
 const { compile, ALL_TARGETS } = require('./commands/compile');
 const { analyze } = require('./commands/analyze');
-const { diff } = require('./commands/diff');
-const { doctor } = require('./commands/doctor');
 const { workspace } = require('./commands/workspace');
 const { audit } = require('./commands/audit');
 const { auto, looksLikeProject } = require('./commands/auto');
@@ -32,7 +29,7 @@ function printUsage() {
     crag                Run analyze + compile in one shot (auto-detects project)
     crag analyze        Generate governance from existing project (no interview)
     crag compile        Detect this repo's AI tools → write AGENTS.md + only their deltas
-    crag audit          Drift report: stale configs, outdated rules, missing targets
+    crag audit          Inspect umbrella: drift, gate reality, environment, infrastructure
     crag hook install   Install pre-commit hook (auto-recompile on governance change)
     crag mcp             Start the crag-mcp gateway (governance tools + opt-in memory federation)
     crag distill         Render verified memory principles into .crag/governance.gen.md
@@ -47,11 +44,6 @@ function printUsage() {
     crag session-start   Load session context (invoked by the SessionStart hook; --hook for harness JSON)
     crag session-end     Capture + payoff receipt (invoked by the SessionEnd hook; --hook = silent)
     crag hooks install   Wire SessionStart/SessionEnd into .claude/settings.json (--codex too)
-    crag diff                         Compare governance against codebase reality
-    crag diff --ci                     Exit non-zero on drift (for CI pipelines)
-    crag diff --json                   Machine-readable JSON output
-    crag doctor         Deep diagnostic: governance integrity, drift, hook validity
-    crag check          Verify infrastructure is complete
     crag workspace      Inspect detected workspace (type, members, governance hierarchy)
     crag login          Authenticate with crag cloud (GitHub OAuth)
     crag sync           Sync governance.md with crag cloud
@@ -70,10 +62,15 @@ function printUsage() {
     Cursor/Copilot path-scoped rules, CI gates, and mirrors for tools that read
     neither. It never blasts all 23 files.
 
-  Audit options:
+  Audit options (the single inspect surface — folds in the old check/doctor/diff):
     crag audit                        Human-readable drift report
     crag audit --json                 Machine-readable JSON output
     crag audit --fix                  Auto-recompile stale targets
+    crag audit --diff                 Detailed gate-vs-reality view (was: crag diff)
+    crag audit --env                  Environment + infrastructure + hook health (was: crag doctor/check)
+    crag audit --ci                   Exit non-zero on drift (for CI pipelines)
+    crag audit --strict               With --env: treat warnings as failures
+    crag audit --workspace            With --env: inspect every workspace member
     crag audit --memory               Also re-check distilled rules against the live backend (opt-in)
 
   Hook options:
@@ -116,10 +113,19 @@ function printUsage() {
   `);
 }
 
+// Removed inspect commands folded into `crag audit`. Printed to stderr with a
+// non-zero exit when someone runs the old name, so muscle-memory gets a nudge
+// instead of a bare "Unknown command".
+const REMOVED_INSPECT = {
+  check:  'crag audit --env',
+  doctor: 'crag audit --env',
+  diff:   'crag audit --diff',
+};
+
 // Skills subsystem removed (superseded by hooks + MCP). These commands no
 // longer exist; point users at the replacement path.
 const REMOVED_SKILLS = {
-  init:    'crag analyze  (then: crag compile \u00b7 crag hooks install)',
+  init:    'crag analyze  (then: crag compile · crag hooks install)',
   install: 'crag compile --global',
   upgrade: 'crag compile  (configs are recompiled, not upgraded)',
   demo:    'crag audit  (or: crag analyze --dry-run)',
@@ -134,19 +140,22 @@ function run(args) {
   // exactly the noise class that gets tools uninstalled).
   if (!args.includes('--hook')) checkOnce();
 
+  // Removed inspect commands (check/doctor/diff) now live under `crag audit`.
+  if (REMOVED_INSPECT[command]) {
+    console.error(`  \x1b[33mcrag ${command}\x1b[0m was merged into \x1b[1m${REMOVED_INSPECT[command]}\x1b[0m`);
+    console.error(`  Run that instead. See: crag help`);
+    process.exit(EXIT_USER);
+  }
   // Removed skills-subsystem commands (init/install/upgrade/demo).
   if (REMOVED_SKILLS[command]) {
-    console.error(`  \x1b[33mcrag ${command}\x1b[0m was removed (skills subsystem \u2192 hooks + MCP).`);
+    console.error(`  \x1b[33mcrag ${command}\x1b[0m was removed (skills subsystem → hooks + MCP).`);
     console.error(`  Use: \x1b[1m${REMOVED_SKILLS[command]}\x1b[0m. See: crag help`);
     process.exit(EXIT_USER);
   }
 
   switch (command) {
-    case 'check':     check(args); break;
     case 'compile':   compile(args); break;
     case 'analyze':   analyze(args); break;
-    case 'diff':      diff(args); break;
-    case 'doctor':    doctor(args.slice(1)); break;
     case 'workspace': workspace(args); break;
     case 'audit':     audit(args).catch(e => { console.error(e.message); process.exit(1); }); break;
     case 'hook':      hook(args); break;

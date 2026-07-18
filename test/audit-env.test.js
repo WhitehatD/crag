@@ -4,7 +4,7 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { runDiagnostics, runWorkspaceDiagnostics } = require('../src/commands/doctor');
+const { runDiagnostics, runWorkspaceDiagnostics } = require('../src/commands/audit-env');
 const { countFeatureBranches, detectBranchStrategy } = require('../src/governance/drift-utils');
 
 function test(name, fn) {
@@ -44,16 +44,15 @@ function hasCheck(report, sectionTitle, namePattern) {
 console.log('\n  commands/doctor.js');
 
 // --- Empty project ---
-test('doctor: empty project reports missing core files as fail', () => {
+test('audit --env: empty project reports missing core files as fail', () => {
   const dir = mkProject({ 'README.md': 'empty' });
   const report = runDiagnostics(dir);
   assert.ok(report.fail > 0, 'should have at least one fail');
-  assert.strictEqual(statusOf(report, 'Infrastructure', 'Pre-start skill'), 'fail');
   assert.strictEqual(statusOf(report, 'Infrastructure', 'Governance file'), 'fail');
 });
 
 // --- Well-formed minimal project ---
-test('doctor: minimal valid project passes core checks', () => {
+test('audit --env: minimal valid project passes core checks', () => {
   const dir = mkProject({
     '.claude/skills/pre-start-context/SKILL.md': `---
 name: pre-start-context
@@ -101,8 +100,6 @@ echo "guard"
     }),
   });
   const report = runDiagnostics(dir);
-  assert.strictEqual(statusOf(report, 'Infrastructure', 'Pre-start skill'), 'pass');
-  assert.strictEqual(statusOf(report, 'Infrastructure', 'Post-start skill'), 'pass');
   assert.strictEqual(statusOf(report, 'Infrastructure', 'Governance file'), 'pass');
   assert.strictEqual(statusOf(report, 'Infrastructure', 'Sandbox guard hook'), 'pass');
   assert.strictEqual(statusOf(report, 'Governance', 'has Identity section'), 'pass');
@@ -111,7 +108,7 @@ echo "guard"
 });
 
 // --- Missing governance sections ---
-test('doctor: governance.md without Gates section fails', () => {
+test('audit --env: governance.md without Gates section fails', () => {
   const dir = mkProject({
     '.claude/governance.md': `# Governance — test
 
@@ -144,7 +141,7 @@ version: 0.2.0
 });
 
 // --- Hook without rtk marker ---
-test('doctor: sandbox-guard without rtk-hook-version marker warns', () => {
+test('audit --env: sandbox-guard without rtk-hook-version marker warns', () => {
   const dir = mkProject({
     '.claude/hooks/sandbox-guard.sh': `#!/bin/bash
 # no rtk marker
@@ -160,7 +157,7 @@ echo "guard"
 });
 
 // --- Security smoke: leaked secret ---
-test('doctor: governance.md with AWS key fails security check', () => {
+test('audit --env: governance.md with AWS key fails security check', () => {
   const dir = mkProject({
     '.claude/governance.md': `# Governance
 ## Identity
@@ -178,7 +175,7 @@ test('doctor: governance.md with AWS key fails security check', () => {
 });
 
 // --- Security smoke: GitHub PAT ---
-test('doctor: governance.md with GitHub PAT fails security check', () => {
+test('audit --env: governance.md with GitHub PAT fails security check', () => {
   const dir = mkProject({
     '.claude/governance.md': `# Governance
 ## Identity
@@ -196,7 +193,7 @@ test('doctor: governance.md with GitHub PAT fails security check', () => {
 });
 
 // --- Hooks with hardcoded path ---
-test('doctor: hooks section with hardcoded Windows path warns', () => {
+test('audit --env: hooks section with hardcoded Windows path warns', () => {
   const dir = mkProject({
     '.claude/governance.md': '# Governance\n## Identity\n- Project: x\n## Gates\n- test\n## Branch Strategy\n- Trunk\n## Security\n- none\n',
     '.claude/hooks/sandbox-guard.sh': `#!/bin/bash\n# rtk-hook-version: 3\n`,
@@ -213,7 +210,7 @@ test('doctor: hooks section with hardcoded Windows path warns', () => {
 });
 
 // --- Hooks permissions.allow with hardcoded path should NOT warn ---
-test('doctor: permissions.allow with local paths is fine (not flagged)', () => {
+test('audit --env: permissions.allow with local paths is fine (not flagged)', () => {
   const dir = mkProject({
     '.claude/governance.md': '# Governance\n## Identity\n- Project: x\n## Gates\n- test\n## Branch Strategy\n- Trunk\n## Security\n- none\n',
     '.claude/hooks/sandbox-guard.sh': `#!/bin/bash\n# rtk-hook-version: 3\n`,
@@ -369,7 +366,7 @@ test('countFeatureBranches: custom remote names (not just origin/)', () => {
 });
 
 // --- Environment check ---
-test('doctor: Environment section reports node and git', () => {
+test('audit --env: Environment section reports node and git', () => {
   const dir = mkProject({ 'README.md': 'x' });
   const report = runDiagnostics(dir);
   const envSection = report.sections.find(s => s.title === 'Environment');
@@ -378,7 +375,7 @@ test('doctor: Environment section reports node and git', () => {
 });
 
 // --- Summary counts ---
-test('doctor: summary counts add up correctly', () => {
+test('audit --env: summary counts add up correctly', () => {
   const dir = mkProject({ 'README.md': 'x' });
   const report = runDiagnostics(dir);
   let manual = 0;
@@ -390,7 +387,7 @@ test('doctor: summary counts add up correctly', () => {
   assert.strictEqual(report.pass + report.warn + report.fail, manual);
 });
 
-// --- runWorkspaceDiagnostics (doctor --workspace) ---
+// --- runWorkspaceDiagnostics (audit --env --workspace) ---
 
 test('runWorkspaceDiagnostics: non-workspace project returns just root report', () => {
   const dir = mkProject({
@@ -448,7 +445,7 @@ test('runWorkspaceDiagnostics: propagates fail from any member into combined', (
 });
 
 // --- JSON output ---
-test('doctor: runDiagnostics returns serializable structure', () => {
+test('audit --env: runDiagnostics returns serializable structure', () => {
   const dir = mkProject({ 'README.md': 'x' });
   const report = runDiagnostics(dir);
   const serialized = JSON.stringify(report);
@@ -459,7 +456,7 @@ test('doctor: runDiagnostics returns serializable structure', () => {
 });
 
 // --- --ci mode ---
-test('doctor: --ci mode skips Infrastructure/Skills/Hooks', () => {
+test('audit --env: --ci mode skips Infrastructure/Hooks', () => {
   const dir = mkProject({
     '.claude/governance.md': `# Governance — ci-test
 ## Identity
@@ -490,7 +487,7 @@ test('doctor: --ci mode skips Infrastructure/Skills/Hooks', () => {
   assert.strictEqual(report.ciMode, true);
 });
 
-test('doctor: --ci mode still fails on governance secrets', () => {
+test('audit --env: --ci mode still fails on governance secrets', () => {
   const dir = mkProject({
     '.claude/governance.md': `# Governance — leaky
 ## Identity
@@ -507,7 +504,7 @@ test('doctor: --ci mode still fails on governance secrets', () => {
   assert.ok(report.fail > 0, 'should fail on embedded AWS key even in CI mode');
 });
 
-test('doctor: --ci mode still passes on minimal valid governance', () => {
+test('audit --env: --ci mode still passes on minimal valid governance', () => {
   const dir = mkProject({
     '.claude/governance.md': `# Governance — x
 ## Identity

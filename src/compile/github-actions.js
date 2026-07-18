@@ -228,8 +228,9 @@ function generateGitHubActions(cwd, parsed) {
   atomicWrite(outPath, final);
   console.log(`  \x1b[32m✓\x1b[0m ${path.relative(cwd, outPath)}`);
 
-  // Guard workflow — triggers when CI config files change, runs crag diff --ci
-  // to detect CI→governance divergence before it drifts silently.
+  // Guard workflow — triggers when CI config files change, runs
+  // crag audit --diff --ci to detect CI→governance divergence before it
+  // drifts silently.
   const guardYaml = generateGuardYaml('crag compile --target github', 'actions/checkout@v5', 'actions/setup-node@v5', nodeVersion);
   const guardPath = path.join(dir, 'governance-guard.yml');
   const guardFinal = preserveCustomSections(guardPath, guardYaml, 'comment');
@@ -287,7 +288,7 @@ function generateGuardYaml(regenerateCmd, checkoutAction, setupNodeAction, nodeV
     '          if [ ! -f .claude/governance.md ]; then',
     '            crag analyze > /dev/null',
     '          fi',
-    '          crag diff --ci',
+    '          crag audit --diff --ci',
     '',
   ].join('\n');
 }

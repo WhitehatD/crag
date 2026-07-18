@@ -8,26 +8,27 @@ const { extractRunCommands, isGateCommand, stripYamlQuotes } = require('../gover
 const { extractCiCommands } = require('../analyze/ci-extractors');
 const { normalizeCiGates } = require('../analyze/normalize');
 const { detectBranchStrategy, classifyGitBranchStrategy, detectCommitConvention, classifyGitCommitConvention } = require('../governance/drift-utils');
-const { cliError, EXIT_USER, EXIT_INTERNAL, readFileOrExit, requireGovernance } = require('../cli-errors');
-const { validateFlags } = require('../cli-args');
+const { readFileOrExit, requireGovernance } = require('../cli-errors');
 
 // ANSI constants — routed through the shared helper so NO_COLOR / non-TTY
 // (including --json consumers and piped output) get colorless text.
 const { G, R, Y, C, D, X } = require('../colors');
 
 /**
- * crag diff — compare governance.md against codebase reality.
+ * Detailed gate-vs-reality view — the engine behind `crag audit --diff`.
  *
- * Flags:
- *   --ci    Exit non-zero when drift, missing, or extra gates are found.
- *           Designed for CI pipelines — add as a step triggered on CI file changes.
- *   --json  Print results as JSON. Exits non-zero on issues (like --ci).
+ * Renders every gate as MATCH / DRIFT / MISSING, plus CI extras and
+ * branch/commit-convention alignment. This used to be the standalone
+ * `crag diff` command; it was folded into `crag audit --diff` so there is a
+ * single inspect surface. All the gate-reality helpers below are still shared
+ * with `crag audit`'s drift axes.
+ *
+ * @param {string[]} args  Flags forwarded from audit: --json toggles machine
+ *                         output. Exit behavior is owned by the caller (audit),
+ *                         so this renderer never calls process.exit itself.
+ * @returns {{results: object, advisory: object[], conventions: object[]}}
  */
-function diff(args) {
-  validateFlags('diff', args, {
-    boolean: ['--ci', '--json'],
-  });
-  const ciMode = args.includes('--ci');
+function renderGateDiff(args) {
   const jsonMode = args.includes('--json');
   const cwd = process.cwd();
   const govPath = path.join(cwd, '.claude', 'governance.md');
@@ -101,7 +102,7 @@ function diff(args) {
 
   // Check branch strategy and commit convention. These funnel their findings
   // through `conventions` (collected, never printed in jsonMode) so that
-  // `crag diff --json` emits ONLY the JSON object — colored prose printed
+  // `crag audit --diff --json` emits ONLY the JSON object — colored prose printed
   // before the JSON would break JSON.parse for any consumer.
   const conventions = [];
   checkBranchStrategy(cwd, content, results, jsonMode, conventions);
@@ -115,9 +116,10 @@ function diff(args) {
     // Attach convention findings under a dedicated key so no data is lost
     // when the human-readable prose is suppressed. results.drift already
     // counts any convention drift (checkBranchStrategy/Convention increment it).
+    // The caller (audit) owns the exit code; return the issue count so it can
+    // honor --ci.
     console.log(JSON.stringify({ ...results, conventions, advisory }));
-    if (issues > 0) process.exit(EXIT_USER);
-    return;
+    return { results, advisory, conventions, issues };
   }
 
   console.log(`\n  ${results.match} match, ${results.drift} drift, ${results.missing} missing, ${results.extra} extra (${total} total)\n`);
@@ -125,9 +127,7 @@ function diff(args) {
     console.log(`  ${D}${advisory.length} advisory gate${advisory.length === 1 ? '' : 's'} not satisfied (non-blocking)${X}\n`);
   }
 
-  if (ciMode && issues > 0) {
-    process.exit(EXIT_USER);
-  }
+  return { results, advisory, conventions, issues };
 }
 
 // Binary→package mapping for tools where the CLI name differs from the npm
@@ -404,7 +404,7 @@ function checkBranchStrategy(cwd, content, results, jsonMode, conventions) {
     if (actual !== govStrategy) {
       if (jsonMode) {
         // Collect, never print: colored prose ahead of the JSON body would
-        // corrupt `crag diff --json` for any JSON.parse consumer.
+        // corrupt `crag audit --diff --json` for any JSON.parse consumer.
         if (conventions) conventions.push({ kind: 'branch-strategy', status: 'drift', governance: govStrategy, actual });
       } else {
         console.log(`  ${Y}DRIFT${X}   Branch strategy: governance says ${govStrategy}, git shows ${actual}`);
@@ -584,5 +584,5 @@ function clearCaches() {
   _subdirCache.clear();
 }
 
-module.exports = { diff, normalizeCmd, checkGateReality, extractCIGateCommands, extractUnmanagedCIFiles, clearCaches };
+module.exports = { renderGateDiff, normalizeCmd, checkGateReality, extractCIGateCommands, extractUnmanagedCIFiles, clearCaches };
 

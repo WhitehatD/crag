@@ -148,7 +148,7 @@ function auto(args) {
   if (!hadGovernance) {
     console.log(`  ${D}Review .claude/governance.md \u2014 sections marked "Inferred" should be verified.${X}`);
   }
-  console.log(`  ${D}Next:${X} crag audit ${D}\u00b7${X} crag hook install ${D}\u00b7${X} crag doctor\n`);
+  console.log(`  ${D}Next:${X} crag audit ${D}\u00b7${X} crag hook install ${D}\u00b7${X} crag audit --env\n`);
 
   const shareUrl = getShareUrl(cwd);
   if (shareUrl) {

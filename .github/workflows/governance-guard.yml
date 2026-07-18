@@ -43,6 +43,6 @@ jobs:
           if [ ! -f .claude/governance.md ]; then
             crag analyze > /dev/null
           fi
-          crag diff --ci
+          crag audit --diff --ci
 
 # crag:auto-end

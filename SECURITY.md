@@ -45,10 +45,6 @@ assumptions:
   However, governance content can still contain arbitrary commands that crag
   will faithfully wire into CI hooks. Review changes to `governance.md` in PRs
   the same way you review CI configs.
-- **The `src/skills/*.md` files that ship in the npm package are trusted.**
-  Skill sync validates that sources are regular files inside the package's
-  own `src/skills/` directory via `fs.realpathSync`, blocking symlink
-  redirection.
 - **crag never executes code from the npm registry at install time.** The
   package has no `postinstall` / `preinstall` scripts. It has zero runtime
   dependencies, so there is no transitive supply chain.
@@ -68,11 +64,9 @@ assumptions:
   symlinks and rejects any path whose real location falls outside the
   workspace root. Gate annotations are rejected if absolute or containing
   `..` segments.
-- **Symlink attacks on skill sync** — `isTrustedSource()` rejects symlinks
-  and any source outside `src/skills/`.
 - **ReDoS** — `parseGovernance()` caps input at 256 KB and uses line-scan
   extraction instead of complex regexes.
-- **CRLF portability** — skill hashes are computed after `\r\n → \n`
+- **CRLF portability** — content hashes are computed after `\r\n → \n`
   normalization so Windows and Unix contributors produce identical integrity
   values.
 - **Atomic writes** — every compile target writes via `atomicWrite()` (temp
@@ -85,10 +79,11 @@ assumptions:
 
 In scope:
 
-- Any of the command surface (`init`, `install`, `check`, `compile`, `analyze`,
-  `diff`, `upgrade`, `workspace`, `audit`, `hook`, `demo`, `doctor`, `auto`).
+- Any of the command surface (`compile`, `analyze`, `audit`, `workspace`,
+  `hook`, `hooks`, `mcp`, `distill`, `memory`, `status`, `inbox`, `why`,
+  `session-start`, `session-end`, `auto`).
 - The generated artifacts (CI configs, hooks, AI agent rule files).
-- The auto-update and skill-sync machinery.
+- The auto-update machinery.
 - The release pipeline (`.github/workflows/release.yml`).
 
 Out of scope:

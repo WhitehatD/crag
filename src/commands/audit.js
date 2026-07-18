@@ -71,11 +71,32 @@ function hasAnyAIConfig(cwd) {
  */
 async function audit(args) {
   validateFlags('audit', args, {
-    boolean: ['--json', '--fix', '--memory'],
+    boolean: ['--json', '--fix', '--memory', '--diff', '--env', '--ci', '--strict', '--workspace'],
   });
   const json = args.includes('--json');
   const fix = args.includes('--fix');
   const liveMemory = args.includes('--memory');
+  const ci = args.includes('--ci');
+
+  // --env: environment + infrastructure + hook + governance-integrity health.
+  // Folds in the former `crag doctor` (deep diagnostic) and `crag check`
+  // (file-presence). Delegated to the env module so this file stays focused
+  // on drift.
+  if (args.includes('--env')) {
+    const { auditEnv } = require('./audit-env');
+    return auditEnv(args);
+  }
+
+  // --diff: detailed gate-vs-reality view (former `crag diff`). Shares the
+  // gate-reality helpers with the drift axes below, but renders per-gate
+  // MATCH/DRIFT/MISSING lines instead of the summary drift report.
+  if (args.includes('--diff')) {
+    const { renderGateDiff } = require('./diff');
+    const out = renderGateDiff(args);
+    if (ci && out && out.issues > 0) process.exit(EXIT_USER);
+    return;
+  }
+
   const cwd = process.cwd();
   const govPath = path.join(cwd, '.claude', 'governance.md');
 

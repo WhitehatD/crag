@@ -18,7 +18,7 @@ No dependencies, no build step, no linter setup. It's just Node.js.
 ### Highly welcome
 - **New compile targets** — adding support for another AI coding tool (Tabnine, JetBrains, Void Editor, Kilo, etc.). See `src/compile/` for existing targets as templates.
 - **New workspace types** — adding detection for another monorepo tool. See `src/workspace/detect.js`.
-- **Bug fixes** — anything that reduces false positives in `crag diff`, handles new edge cases in workspace detection, or fixes Windows/Unix portability issues.
+- **Bug fixes** — anything that reduces false positives in `crag audit --diff`, handles new edge cases in workspace detection, or fixes Windows/Unix portability issues.
 - **Test coverage** — more tests are always welcome, especially for edge cases.
 - **Documentation** — README clarifications, new workflow examples, troubleshooting entries.
 
@@ -77,8 +77,7 @@ node test/all.js
 - **`src/governance/`** — the v2 parser and gate-to-shell conversion.
 - **`src/workspace/`** — workspace detection, member enumeration, hierarchy merge.
 - **`src/compile/`** — one file per compile target. Use `atomicWrite()` from `src/compile/atomic-write.js` for all file writes.
-- **`src/update/`** — version check, skill sync, integrity (hash/frontmatter).
-- **`src/skills/`** — universal skills shipped as markdown. Read at runtime by the AI agent. Any change requires bumping `version:` in the frontmatter and recomputing `source_hash:`.
+- **`src/update/`** — version check + frontmatter/hash helpers shared by compile targets.
 
 ## Customizing compiled targets
 
@@ -139,10 +138,6 @@ If the version hasn't changed, the workflow runs tests and exits without publish
 - If the workflow fails on the publish step, the package version may already exist. Bump again.
 - If the release fails after publish (rare), the npm publish stands — manually create the GitHub release from the CHANGELOG entry.
 - To force a re-publish of an existing version (e.g. to fix a corrupt release), use the `workflow_dispatch` trigger with `force_publish=true`. Note: npm does not allow overwriting published versions, so you'll need a version bump anyway.
-
-## Skill hash auto-sync
-
-Whenever `src/skills/*.md` content changes on master, a separate workflow (`sync-hashes.yml`) automatically recomputes the `source_hash` frontmatter and commits the update as the `github-actions` bot with `[skip ci]`. Contributors don't need to manage hashes manually — just edit the skill content and push.
 
 ## Security
 

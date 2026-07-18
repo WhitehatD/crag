@@ -193,7 +193,7 @@ function analyze(args) {
   } else {
     console.log(`  ${G}✓${X} Generated ${path.relative(cwd, govPath)}`);
     console.log(`\n  Review the file — sections marked "# Inferred" should be verified.`);
-    console.log(`  Run 'crag check' to verify infrastructure.\n`);
+    console.log(`  Run 'crag audit --env' to verify infrastructure.\n`);
   }
 }
 

@@ -22,8 +22,7 @@ All changes must pass these checks before commit:
 1. `node bin/crag.js help > /dev/null`
 2. `node bin/crag.js version`
 3. `node bin/crag.js analyze --dry-run > /dev/null`
-4. `node bin/crag.js upgrade --check > /dev/null`
-5. `node bin/crag.js workspace --json > /dev/null`
+4. `node bin/crag.js workspace --json > /dev/null`
 
 ## Coding Standards
 
