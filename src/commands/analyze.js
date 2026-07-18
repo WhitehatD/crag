@@ -195,6 +195,53 @@ function analyze(args) {
     console.log(`\n  Review the file — sections marked "# Inferred" should be verified.`);
     console.log(`  Run 'crag audit --env' to verify infrastructure.\n`);
   }
+
+  // AGENTS.md-as-source (docs/ARCHITECTURE.md): analyze proposes/updates the
+  // managed GATES fence inside AGENTS.md — the canonical human-owned source.
+  // A fresh repo with no AGENTS.md gets a minimal scaffold (title + human zone
+  // + gates fence). Human free text is never touched; only the fence body is
+  // (re)written. Runs alongside the legacy governance.md write for back-compat.
+  try {
+    updateAgentsGatesFence(cwd, parseGovernanceSafe(governance));
+  } catch (err) {
+    cliWarn(`could not update AGENTS.md gates fence: ${err.message}`);
+  }
+}
+
+/** Parse generated governance text into the structured object (best-effort). */
+function parseGovernanceSafe(text) {
+  const { parseGovernance } = require('../governance/parse');
+  return parseGovernance(text);
+}
+
+/**
+ * Write (or scaffold) the managed gates fence in AGENTS.md. The fence body is
+ * rendered from parsed gates and round-trips through the parser. Bytes outside
+ * the fence — the human zone — are never modified. Ambiguous existing fences
+ * fail loudly (FenceError) rather than being guessed at.
+ */
+function updateAgentsGatesFence(cwd, parsed) {
+  const fsMod = require('fs');
+  const { agentsMdPath, scaffoldAgentsMd, renderGatesFenceBody } = require('../governance/agents-source');
+  const { writeFence } = require('../governance/fences');
+  const { atomicWrite } = require('../compile/atomic-write');
+
+  const outPath = agentsMdPath(cwd);
+  const gatesBody = renderGatesFenceBody(parsed);
+
+  let next;
+  if (fsMod.existsSync(outPath)) {
+    const existing = fsMod.readFileSync(outPath, 'utf-8');
+    next = writeFence(existing, 'gates', gatesBody);   // throws on ambiguity
+    if (next === existing) {
+      console.log(`  ${G}✓${X} AGENTS.md gates fence up to date`);
+      return;
+    }
+  } else {
+    next = scaffoldAgentsMd(parsed);
+  }
+  atomicWrite(outPath, next);
+  console.log(`  ${G}✓${X} Updated AGENTS.md gates fence (${path.relative(cwd, outPath)})`);
 }
 
 /**

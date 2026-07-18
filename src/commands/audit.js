@@ -14,6 +14,29 @@ const { checkGateReality, extractCIGateCommands, extractUnmanagedCIFiles, normal
  * governance from CI commands and flagging them against a baseline that
  * doesn't exist. In that case we skip Axis 2.
  */
+/**
+ * Detect ambiguous managed fences (nested/unclosed/duplicated/inverted) in an
+ * AGENTS.md source. Each is a hard finding — a malformed source cannot be
+ * compiled safely and must be fixed by hand (crag #3615: never guess). Returns
+ * [{ kind, code, message }] (empty when every fence is well-formed or absent).
+ */
+function auditFenceIntegrity(content) {
+  const { FENCE_KINDS, locateFence, FenceError } = require('../governance/fences');
+  const findings = [];
+  for (const kind of FENCE_KINDS) {
+    try {
+      locateFence(content, kind);
+    } catch (err) {
+      if (err instanceof FenceError) {
+        findings.push({ kind, code: err.code, message: err.message });
+      } else {
+        throw err;
+      }
+    }
+  }
+  return findings;
+}
+
 function hasAnyAIConfig(cwd) {
   const fileTargets = [
     'CLAUDE.md',
@@ -98,19 +121,28 @@ async function audit(args) {
   }
 
   const cwd = process.cwd();
-  const govPath = path.join(cwd, '.claude', 'governance.md');
 
-  if (!fs.existsSync(govPath)) {
+  // AGENTS.md-as-source: prefer AGENTS.md as the governance source; fall back
+  // to legacy .claude/governance.md for un-migrated repos.
+  const { resolveSource } = require('../governance/agents-source');
+  const source = resolveSource(cwd);
+  const govPath = source.exists ? source.path : path.join(cwd, '.claude', 'governance.md');
+
+  if (!source.exists) {
     if (json) {
-      console.log(JSON.stringify({ error: 'no governance.md found' }));
+      console.log(JSON.stringify({ error: 'no AGENTS.md or governance.md found' }));
       process.exit(EXIT_USER);
     }
     requireGovernance(cwd); // exits with consistent error message
   }
 
-  const content = readFileOrExit(fs, govPath, 'governance.md');
+  const content = source.content != null ? source.content : readFileOrExit(fs, govPath, 'governance.md');
   const parsed = parseGovernance(content);
   const flat = flattenGates(parsed.gates);
+
+  // Fence integrity: an ambiguous managed fence (nested/unclosed/duplicated) is
+  // reported LOUDLY as a hard finding, never guessed at (crag #3615).
+  const fenceFindings = auditFenceIntegrity(content);
 
   const report = {
     stale: [],
@@ -126,6 +158,9 @@ async function audit(args) {
     // True when governance's only gate is the `- true  # TODO...` placeholder
     // that analyze writes when it can infer nothing. Non-blocking notice.
     placeholderOnly: false,
+    // Ambiguous managed fences in AGENTS.md (nested/unclosed/duplicated). Hard
+    // findings — they COUNT toward issues (a malformed source must be fixed).
+    fenceErrors: fenceFindings,
   };
 
   // --- Axis 1: Compiled file staleness ---
@@ -282,9 +317,11 @@ async function audit(args) {
       memoryStaleAdoption: report.memory.staleAdoption.length,
       memoryRetired: report.memory.live && Array.isArray(report.memory.live.retired)
         ? report.memory.live.retired.length : 0,
+      fenceErrors: report.fenceErrors.length,
       // ADVISORY gate failures and ALL memory-axis findings are deliberately
-      // excluded from `total` — informational, never a non-zero exit.
-      total: report.stale.length + report.drift.length + report.extra.length + report.missing.length,
+      // excluded from `total` — informational, never a non-zero exit. A
+      // malformed managed fence IS counted — the source is unusable until fixed.
+      total: report.stale.length + report.drift.length + report.extra.length + report.missing.length + report.fenceErrors.length,
     };
     console.log(JSON.stringify({ summary, ...report }, null, 2));
     if (summary.total > 0) process.exit(EXIT_USER);
@@ -299,6 +336,16 @@ async function audit(args) {
   console.log(`\n  ${B}crag audit${X} ${D}\u2014 governance drift report${X}\n`);
 
   let issues = 0;
+
+  // --- Fence integrity (AGENTS.md managed fences) ---
+  if (report.fenceErrors.length > 0) {
+    console.log(`  ${D}Fence integrity${X}`);
+    for (const fe of report.fenceErrors) {
+      console.log(`  ${R}\u2717${X} ${fe.kind} fence: ${fe.message.split('\n')[0]}`);
+      issues++;
+    }
+    console.log('');
+  }
 
   // --- Compiled configs ---
   const hasCompiled = report.stale.length + report.current.length > 0;

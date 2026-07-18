@@ -38,9 +38,10 @@ const ALL_TARGETS = allTargetIds();
 
 function compile(args) {
   validateFlags('compile', args, {
-    boolean: ['--dry-run', '--verbose', '--force', '--global', '--refresh'],
+    boolean: ['--dry-run', '--verbose', '--force', '--force-fences', '--global', '--refresh'],
     string: ['--target'],
   });
+  const forceFences = args.includes('--force-fences');
   const dryRun = args.includes('--dry-run');
   const verbose = args.includes('--verbose');
 
@@ -84,9 +85,19 @@ function compile(args) {
   // `crag distill --migrate` instead of destroying the file.
   assertMigrateSafe(cwd);
 
+  // AGENTS.md-as-source (docs/ARCHITECTURE.md): AGENTS.md is BOTH the human
+  // source and the canonical artifact. When it exists, it is THE source —
+  // satellites/CI derive from it, and its own managed fences are refreshed by
+  // the agents-md target (never the human zone). Legacy `.claude/governance.md`
+  // and the composed `.crag/` split remain the fallback for un-migrated repos.
+  const { resolveSource } = require('../governance/agents-source');
+  const source = resolveSource(cwd);
+
   const composed = composeGovernance(cwd);
   let content;
-  if (composed) {
+  if (source.kind === 'agents-md') {
+    content = source.content;
+  } else if (composed) {
     content = composed.content;
     if (!args.includes('--dry-run')) {
       atomicWrite(govPath, content);
@@ -232,7 +243,7 @@ function compile(args) {
   let failures = 0;
   for (const t of targets) {
     try {
-      runGenerator(t, cwd, parsed, { agentsMdInRun });
+      runGenerator(t, cwd, parsed, { agentsMdInRun, forceFences });
       if (verbose) {
         const outPath = planOutputPath(cwd, t);
         // A native satellite that read AGENTS.md writes no file — skip the
@@ -285,7 +296,7 @@ function runGenerator(target, cwd, parsed, opts = {}) {
     case 'forgejo':    generateForgejo(cwd, parsed); break;
     case 'husky':      generateHusky(cwd, parsed); break;
     case 'pre-commit': generatePreCommitConfig(cwd, parsed); break;
-    case 'agents-md':  generateAgentsMd(cwd, parsed); break;
+    case 'agents-md':  generateAgentsMd(cwd, parsed, { forceFences: !!opts.forceFences }); break;
     case 'cursor':     generateCursorRules(cwd, parsed); break;
     case 'copilot':    generateCopilot(cwd, parsed); break;
     case 'continue':   generateContinue(cwd, parsed); break;

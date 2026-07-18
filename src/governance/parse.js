@@ -114,6 +114,13 @@ function parseGovernance(content) {
 
   const nameMatch = content.match(/- Project:\s*(.+)/);
   if (nameMatch) result.name = nameMatch[1].trim();
+  // AGENTS.md-as-source shape: the project name lives in a `## Project: <name>`
+  // heading rather than an `- Project:` identity bullet. Only used as a
+  // fallback so legacy governance.md (which uses the bullet) is unchanged.
+  if (!result.name) {
+    const headingName = content.match(/^##\s+Project:\s*(.+)$/m);
+    if (headingName) result.name = headingName[1].trim();
+  }
 
   const descMatch = content.match(/- Description:\s*(.+)/);
   if (descMatch) result.description = descMatch[1].trim();
@@ -158,7 +165,10 @@ function parseGovernance(content) {
 
   // Extract the Gates section (ends at next ## heading or EOF).
   // Splitting manually avoids potential catastrophic backtracking on large inputs.
-  const gatesBody = extractSection(content, 'Gates');
+  // AGENTS.md-as-source uses `## Quality Gates` (the Linux-Foundation standard
+  // heading) inside the managed gates fence; legacy governance.md uses `## Gates`.
+  // Accept either — `## Gates` wins when both are present (legacy precedence).
+  const gatesBody = extractSection(content, 'Gates') || extractSection(content, 'Quality Gates');
   if (gatesBody) {
     let section = 'default';
     let sectionMeta = { path: null, condition: null };

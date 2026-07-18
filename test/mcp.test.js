@@ -181,7 +181,7 @@ asyncTest('governance-tools: crag.audit on a project with no governance.md retur
   try {
     const result = await toolAudit({ cwd: scratch });
     const parsed = JSON.parse(result.content[0].text);
-    assert.strictEqual(parsed.error, 'no governance.md found');
+    assert.strictEqual(parsed.error, 'no AGENTS.md or governance.md found');
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
