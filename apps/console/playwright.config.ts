@@ -15,13 +15,17 @@ const BOOT = resolve(__dirname, "e2e", "boot-daemon.mjs");
 
 const SEEDED_PORT = 8799;
 const EMPTY_PORT = 8801;
+const V3_PORT = 8803;
 const SEEDED_DB = join(tmpdir(), "crag-e2e-seeded.db");
 const EMPTY_DB = join(tmpdir(), "crag-e2e-empty.db");
+const V3_DB = join(tmpdir(), "crag-e2e-v3.db");
 const SEEDED_LOGS = join(tmpdir(), "crag-e2e-seeded-logs");
 const EMPTY_LOGS = join(tmpdir(), "crag-e2e-empty-logs");
+const V3_LOGS = join(tmpdir(), "crag-e2e-v3-logs");
 
 const SEEDED_BASE = `http://127.0.0.1:${SEEDED_PORT}`;
 const EMPTY_BASE = `http://127.0.0.1:${EMPTY_PORT}`;
+const V3_BASE = `http://127.0.0.1:${V3_PORT}`;
 
 export default defineConfig({
   testDir: "./e2e",
@@ -46,13 +50,21 @@ export default defineConfig({
   projects: [
     {
       name: "seeded",
-      testMatch: /routes\.spec\.ts$/,
+      testMatch: /(routes|v3-surfaces)\.spec\.ts$/,
       use: { ...devices["Desktop Chrome"], baseURL: SEEDED_BASE },
     },
     {
       name: "empty",
       testMatch: /empty\.spec\.ts$/,
       use: { ...devices["Desktop Chrome"], baseURL: EMPTY_BASE },
+    },
+    {
+      // The STAGED manifest flip, exercised end-to-end: a third daemon boots
+      // with CRAG_CONSOLE_V3=1, so /console/modules serves the five v3 surfaces
+      // and the nav + default landing must follow the data.
+      name: "v3-flip",
+      testMatch: /v3-flip\.spec\.ts$/,
+      use: { ...devices["Desktop Chrome"], baseURL: V3_BASE },
     },
   ],
 
@@ -82,6 +94,20 @@ export default defineConfig({
         E2E_PORT: String(EMPTY_PORT),
         E2E_LOG_DIR: EMPTY_LOGS,
         E2E_EMPTY: "1",
+      },
+    },
+    {
+      // Seeded DB + CRAG_CONSOLE_V3=1: the staged flip under test.
+      command: `node "${BOOT}"`,
+      url: `${V3_BASE}/console/modules`,
+      timeout: 180_000,
+      reuseExistingServer: false,
+      env: {
+        E2E_DB_PATH: V3_DB,
+        E2E_PORT: String(V3_PORT),
+        E2E_LOG_DIR: V3_LOGS,
+        E2E_EMPTY: "0",
+        E2E_CONSOLE_V3: "1",
       },
     },
   ],

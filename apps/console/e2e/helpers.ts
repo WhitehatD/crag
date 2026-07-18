@@ -13,6 +13,24 @@ export const ROUTES: { path: string; title: string }[] = [
   { path: "/console/corpus", title: "Corpus" },
   { path: "/console/sessions", title: "Sessions" },
   { path: "/console/infra", title: "Infra" },
+  // Console v3 surfaces (console-frontier-plan.md §4). Dedicated compile-time
+  // pages that coexist with v2; the manifest flip (CRAG_CONSOLE_V3) only swaps
+  // which set the nav renders — every one of these must render on its own route.
+  { path: "/console/memory", title: "Memory" },
+  { path: "/console/needs-you", title: "Needs You" },
+  { path: "/console/browser", title: "Browser" },
+  { path: "/console/rules", title: "Rules" },
+  { path: "/console/systems", title: "Systems" },
+];
+
+// Just the v3 five — used by the v3-specific gate that also opens the lineage
+// drawer and asserts the manifest returns JSON.
+export const V3_ROUTES: { path: string; title: string }[] = [
+  { path: "/console/memory", title: "Memory" },
+  { path: "/console/needs-you", title: "Needs You" },
+  { path: "/console/browser", title: "Browser" },
+  { path: "/console/rules", title: "Rules" },
+  { path: "/console/systems", title: "Systems" },
 ];
 
 export const VIEWPORTS = {
