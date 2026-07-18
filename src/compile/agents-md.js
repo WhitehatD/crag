@@ -136,7 +136,7 @@ function generateAgentsMd(cwd, parsed, opts = {}) {
   // fresh scaffold. A hand-owned source has NO such whole-file fence.
   const isLegacyWholeFile = existing !== null
     && existing.includes('<!-- crag:auto-start -->')
-    && !existing.includes('<!-- crag:gates:begin -->');
+    && !existing.includes('<!-- crag:gates:begin');
 
   if (existing === null || isLegacyWholeFile) {
     const content = scaffoldAgentsMd(parsed);

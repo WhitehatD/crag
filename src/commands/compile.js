@@ -255,7 +255,11 @@ function compile(args) {
   let failures = 0;
   for (const t of targets) {
     try {
-      runGenerator(t, cwd, parsed, { agentsMdInRun, forceFences });
+      runGenerator(t, cwd, parsed, {
+        agentsMdInRun,
+        forceFences,
+        sourceAgentsMd: source.kind === 'agents-md' ? content : null,
+      });
       if (verbose) {
         const outPath = planOutputPath(cwd, t);
         // A native satellite that read AGENTS.md writes no file — skip the
@@ -356,6 +360,10 @@ function runGenerator(target, cwd, parsed, opts = {}) {
       cwd,
       agentsMdInRun: !!opts.agentsMdInRun,
       importRef: opts.importRef,
+      // AGENTS.md-as-source: mirrors carry the AGENTS.md content VERBATIM
+      // (byte-deterministic; a re-render from parsed fields would drop
+      // human-zone text that only exists in the source).
+      sourceAgentsMd: opts.sourceAgentsMd || null,
     });
     return;
   }

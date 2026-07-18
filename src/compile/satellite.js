@@ -50,9 +50,24 @@ function importStub(entry, parsed, importRef) {
   ].join('\n');
 }
 
-function mirrorDoc(entry, parsed) {
+function mirrorDoc(entry, parsed, sourceAgentsMd) {
   const name = parsed.name || 'project';
   const note = `> GENERATED MIRROR of AGENTS.md by [crag](https://crag.sh) — **AGENTS.md is the canonical source.** ${entry.howReads || ''} Regenerate: \`crag compile --target ${entry.id}\`.`;
+
+  // AGENTS.md-as-source: when the run's source IS AGENTS.md, the mirror is the
+  // source content VERBATIM (title + note + body) — byte-deterministic, and it
+  // carries the human zone that a parsed-field re-render would lose.
+  if (sourceAgentsMd) {
+    return [
+      `# ${entry.label || entry.id} — ${name}`,
+      '',
+      note,
+      '',
+      sourceAgentsMd.replace(/\s+$/, ''),
+      '',
+    ].join('\n');
+  }
+
   return buildAgentsMdContent(parsed, {
     title: `# ${entry.label || entry.id} — ${name}`,
     note,
@@ -82,7 +97,7 @@ function renderSatellite(entry, parsed, ctx = {}) {
 
   const content = action === 'import'
     ? importStub(entry, parsed, ctx.importRef || entry.importLine || '@AGENTS.md')
-    : mirrorDoc(entry, parsed);
+    : mirrorDoc(entry, parsed, ctx.sourceAgentsMd || null);
 
   const final = preserveCustomSections(outPath, content, 'markdown');
   atomicWrite(outPath, final);

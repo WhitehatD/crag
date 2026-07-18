@@ -198,7 +198,7 @@ function migrate(args) {
   if (fs.existsSync(outPath)) {
     existingAgents = fs.readFileSync(outPath, 'utf-8');
     const isWholeFileGenerated = existingAgents.includes('<!-- crag:auto-start -->');
-    const isFenceModel = existingAgents.includes('<!-- crag:gates:begin -->');
+    const isFenceModel = existingAgents.includes('<!-- crag:gates:begin');
     if (isFenceModel) {
       cliError('AGENTS.md is already on the fence model — this repo is migrated.\n' +
         '  Edit AGENTS.md directly; `crag analyze` refreshes the gates fence.', EXIT_USER);

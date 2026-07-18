@@ -23,16 +23,19 @@ const { EXIT_USER } = require('./cli-errors');
 function printUsage() {
   console.log(`
   crag — make every AI agent obey your codebase
-  One governance.md → compiled to CI, hooks, and every agent. No drift.
+  One AGENTS.md (human-owned, with managed crag fences) → compiled to CI,
+  hooks, and every agent. No drift.
 
   Usage:
     crag                Run analyze + compile in one shot (auto-detects project)
-    crag analyze        Generate governance from existing project (no interview)
-    crag compile        Detect this repo's AI tools → write AGENTS.md + only their deltas
-    crag audit          Inspect umbrella: drift, gate reality, environment, infrastructure
+    crag analyze        Infer gates from the repo → update the AGENTS.md gates fence
+                        (scaffolds a minimal AGENTS.md when none exists)
+    crag compile        Detect this repo's AI tools → derive satellites from AGENTS.md
+    crag migrate        Fold legacy .claude/governance.md into a fence-model AGENTS.md
+    crag audit          Inspect umbrella: drift, gate reality, fences, environment
     crag hook install   Install pre-commit hook (auto-recompile on governance change)
     crag mcp             Start the crag-mcp gateway (governance tools + opt-in memory federation)
-    crag distill         Render verified memory principles into .crag/governance.gen.md
+    crag distill         Render verified memory principles into the AGENTS.md memory fence
     crag distill --check   Preview would-change diff without writing (CI-safe)
     crag distill --migrate Opt this repo into the composed model (governance.md → .src)
     crag memory up       Start the crag-anchor memory backend + wire .crag/mcp.json
@@ -83,11 +86,17 @@ function printUsage() {
     crag analyze --dry-run            Print inferred governance without writing
     crag analyze --workspace          Analyze all workspace members
     crag analyze --merge              Merge with existing governance
-    crag analyze --write-governance   Write .claude/governance.md (abort if exists)
-    crag analyze --write-governance --force  Overwrite existing governance.md
+    crag analyze --force-fences       Overwrite a hand-edited AGENTS.md gates fence
+    crag analyze --write-governance   Legacy: write .claude/governance.md (abort if exists)
+    crag analyze --write-governance --force  Legacy: overwrite existing governance.md
+
+  Migrate options:
+    crag migrate                      governance.md → fence-model AGENTS.md (banner, never deletes)
+    crag migrate --dry-run            Preview the migrated AGENTS.md without writing
 
   Compile options:
     crag compile --target <t> --dry-run  Preview output paths without writing
+    crag compile --force-fences       Overwrite a hand-edited managed fence (explicit discard)
 
   Cloud:
     crag login                        Authenticate via GitHub OAuth
@@ -107,9 +116,11 @@ function printUsage() {
     crag team invite                  Generate invite link
     crag team leave                   Leave current team
 
-  Governance is compiled, not hardcoded. Author .claude/governance.md (or run
-  \`crag analyze\`), then \`crag compile\` fans it out to every agent + CI. Nothing
-  in the generated hooks/agents/settings is hand-edited — recompile to change it.
+  Governance is compiled, not hardcoded. AGENTS.md is the single human-edited
+  source AND the canonical artifact: your free text is sacred; machine content
+  lives only in the managed crag:gates / crag:memory fences (\`crag analyze\` /
+  \`crag distill\`). \`crag compile\` derives every satellite + CI gate from it.
+  Legacy repos: \`crag migrate\` folds .claude/governance.md in — nothing lost.
   `);
 }
 

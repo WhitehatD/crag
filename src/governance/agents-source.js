@@ -43,7 +43,7 @@ function legacyGovernancePath(cwd) {
 function isLegacyGeneratedAgentsMd(content) {
   if (typeof content !== 'string') return false;
   return content.includes('<!-- crag:auto-start -->')
-    && !content.includes('<!-- crag:gates:begin -->');
+    && !content.includes('<!-- crag:gates:begin');
 }
 
 /**
