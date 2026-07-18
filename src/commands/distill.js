@@ -56,7 +56,7 @@ function formatLayer(l) {
 }
 
 async function distill(args) {
-  validateFlags('distill', args, { boolean: ['--check', '--migrate'] });
+  validateFlags('distill', args, { boolean: ['--check', '--migrate', '--force-fences'] });
   const cwd = process.cwd();
 
   if (args.includes('--migrate')) {
@@ -65,7 +65,7 @@ async function distill(args) {
   }
 
   const check = args.includes('--check');
-  const result = await runDistill({ cwd, check });
+  const result = await runDistill({ cwd, check, forceFences: args.includes('--force-fences') });
 
   if (!result.configured) {
     console.log(`\n  crag distill\n`);

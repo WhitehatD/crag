@@ -21,11 +21,20 @@ const { checkGateReality, extractCIGateCommands, extractUnmanagedCIFiles, normal
  * [{ kind, code, message }] (empty when every fence is well-formed or absent).
  */
 function auditFenceIntegrity(content) {
-  const { FENCE_KINDS, locateFence, FenceError } = require('../governance/fences');
+  const { FENCE_KINDS, verifyFence, FenceError } = require('../governance/fences');
   const findings = [];
   for (const kind of FENCE_KINDS) {
     try {
-      locateFence(content, kind);
+      const integ = verifyFence(content, kind);
+      if (integ.tampered) {
+        findings.push({
+          kind,
+          code: 'fence-tampered',
+          message: `${kind} fence was hand-edited since crag last wrote it (sha256 ${integ.recordedHash} → ${integ.currentHash}).\n` +
+            `  Promote the edit to the human zone, or discard it: re-run the fence's writer with --force-fences\n` +
+            `  (gates → \`crag analyze --force-fences\`, memory → \`crag distill --force-fences\`).`,
+        });
+      }
     } catch (err) {
       if (err instanceof FenceError) {
         findings.push({ kind, code: err.code, message: err.message });

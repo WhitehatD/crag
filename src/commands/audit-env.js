@@ -183,8 +183,18 @@ function runDiagnostics(cwd, options = {}) {
 
 function diagnoseInfrastructure(cwd) {
   const checks = [];
+
+  // Governance source: AGENTS.md (fence model) or legacy .claude/governance.md.
+  const { resolveSource } = require('../governance/agents-source');
+  const src = resolveSource(cwd);
+  checks.push({
+    name: 'Governance source',
+    status: src.exists ? 'pass' : 'fail',
+    detail: src.exists ? `${path.relative(cwd, src.path)} (${src.kind})` : 'no AGENTS.md or .claude/governance.md',
+    fix: src.exists ? null : `run 'crag analyze' to scaffold AGENTS.md`,
+  });
+
   const CORE = [
-    ['.claude/governance.md', 'Governance file'],
     ['.claude/hooks/sandbox-guard.sh', 'Sandbox guard hook'],
     ['.claude/settings.local.json', 'Settings with hooks'],
   ];
@@ -225,30 +235,30 @@ function diagnoseInfrastructure(cwd) {
 
 function diagnoseGovernance(cwd) {
   const checks = [];
-  const govPath = path.join(cwd, '.claude', 'governance.md');
+  const { resolveSource } = require('../governance/agents-source');
+  const source = resolveSource(cwd);
 
-  if (!fs.existsSync(govPath)) {
+  if (!source.exists) {
     checks.push({
-      name: 'governance.md exists',
+      name: 'governance source exists',
       status: 'fail',
-      detail: '.claude/governance.md not found',
-      fix: `run 'crag analyze' to generate one`,
+      detail: 'no AGENTS.md or .claude/governance.md found',
+      fix: `run 'crag analyze' to scaffold AGENTS.md`,
     });
     return { title: 'Governance', checks };
   }
 
-  let content;
-  try {
-    content = fs.readFileSync(govPath, 'utf-8');
-  } catch (err) {
+  const content = source.content;
+  if (content == null) {
     checks.push({
-      name: 'governance.md readable',
+      name: 'governance source readable',
       status: 'fail',
-      detail: `cannot read: ${err.message}`,
+      detail: `cannot read ${path.relative(cwd, source.path)}`,
       fix: 'check file permissions',
     });
     return { title: 'Governance', checks };
   }
+  const sourceName = path.basename(source.path);
 
   // Parse
   const parsed = parseGovernance(content);
@@ -257,18 +267,27 @@ function diagnoseGovernance(cwd) {
     name: 'parses cleanly',
     status: warnings.length === 0 ? 'pass' : 'warn',
     detail: warnings.length === 0 ? null : `${warnings.length} parser warning${warnings.length === 1 ? '' : 's'}: ${warnings[0]}${warnings.length > 1 ? '...' : ''}`,
-    fix: warnings.length > 0 ? 'review parser warnings in governance.md structure' : null,
+    fix: warnings.length > 0 ? `review parser warnings in ${sourceName} structure` : null,
   });
 
-  // Required sections
-  const requiredSections = ['Identity', 'Gates', 'Branch Strategy', 'Security'];
-  for (const section of requiredSections) {
-    const present = new RegExp(`^##\\s+${section}`, 'm').test(content);
+  // Required sections — shape depends on the source model.
+  const requiredSections = source.kind === 'agents-md'
+    // Fence model: identity is the `## Project:` heading; gates live in the
+    // managed fence (`## Quality Gates`); Security stays a human-zone section.
+    ? [['Project identity heading', /^##\s+Project:/m, 'add a `## Project: <name>` heading'],
+       ['Quality Gates (gates fence)', /^##\s+(Quality\s+)?Gates/m, 'run `crag analyze` to (re)generate the gates fence'],
+       ['Security section', /^##\s+Security/m, 'add a `## Security` section to the human zone']]
+    : [['Identity', /^##\s+Identity/m, `add a '## Identity' section to governance.md`],
+       ['Gates', /^##\s+Gates/m, `add a '## Gates' section to governance.md`],
+       ['Branch Strategy', /^##\s+Branch Strategy/m, `add a '## Branch Strategy' section to governance.md`],
+       ['Security', /^##\s+Security/m, `add a '## Security' section to governance.md`]];
+  for (const [label, re, fix] of requiredSections) {
+    const present = re.test(content);
     checks.push({
-      name: `has ${section} section`,
+      name: `has ${label}${source.kind === 'agents-md' ? '' : ' section'}`,
       status: present ? 'pass' : 'fail',
-      detail: present ? null : `missing ## ${section}`,
-      fix: present ? null : `add a '## ${section}' section to governance.md`,
+      detail: present ? null : `missing ${label} in ${sourceName}`,
+      fix: present ? null : fix,
     });
   }
 
@@ -405,12 +424,13 @@ function diagnoseHooks(cwd) {
 
 function diagnoseDrift(cwd) {
   const checks = [];
-  const govPath = path.join(cwd, '.claude', 'governance.md');
-  if (!fs.existsSync(govPath)) {
-    return { title: 'Drift', checks: [{ name: 'drift check skipped', status: 'warn', detail: 'no governance.md', fix: null }] };
+  const { resolveSource } = require('../governance/agents-source');
+  const source = resolveSource(cwd);
+  if (!source.exists || source.content == null) {
+    return { title: 'Drift', checks: [{ name: 'drift check skipped', status: 'warn', detail: 'no governance source (AGENTS.md / governance.md)', fix: null }] };
   }
 
-  const content = fs.readFileSync(govPath, 'utf-8');
+  const content = source.content;
 
   // Branch strategy alignment — detect from the `## Branch Strategy` section
   // rather than the whole file so unrelated prose ("feature branches in each
@@ -481,10 +501,11 @@ function diagnoseDrift(cwd) {
 function diagnoseSecurity(cwd) {
   const checks = [];
 
-  // governance.md should not contain literal secrets
-  const govPath = path.join(cwd, '.claude', 'governance.md');
-  if (fs.existsSync(govPath)) {
-    const content = fs.readFileSync(govPath, 'utf-8');
+  // The governance source (AGENTS.md / governance.md) must not contain secrets
+  const { resolveSource } = require('../governance/agents-source');
+  const source = resolveSource(cwd);
+  if (source.exists && source.content != null) {
+    const content = source.content;
     const SECRET_PATTERNS = [
       { pattern: /sk_live_[a-zA-Z0-9]{16,}/, label: 'Stripe live secret key' },
       { pattern: /sk_test_[a-zA-Z0-9]{16,}/, label: 'Stripe test secret key' },

@@ -48,7 +48,7 @@ test('audit --env: empty project reports missing core files as fail', () => {
   const dir = mkProject({ 'README.md': 'empty' });
   const report = runDiagnostics(dir);
   assert.ok(report.fail > 0, 'should have at least one fail');
-  assert.strictEqual(statusOf(report, 'Infrastructure', 'Governance file'), 'fail');
+  assert.strictEqual(statusOf(report, 'Infrastructure', 'Governance source'), 'fail');
 });
 
 // --- Well-formed minimal project ---
@@ -100,7 +100,7 @@ echo "guard"
     }),
   });
   const report = runDiagnostics(dir);
-  assert.strictEqual(statusOf(report, 'Infrastructure', 'Governance file'), 'pass');
+  assert.strictEqual(statusOf(report, 'Infrastructure', 'Governance source'), 'pass');
   assert.strictEqual(statusOf(report, 'Infrastructure', 'Sandbox guard hook'), 'pass');
   assert.strictEqual(statusOf(report, 'Governance', 'has Identity section'), 'pass');
   assert.strictEqual(statusOf(report, 'Governance', 'has Gates section'), 'pass');

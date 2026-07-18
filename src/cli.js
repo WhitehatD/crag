@@ -156,6 +156,7 @@ function run(args) {
   switch (command) {
     case 'compile':   compile(args); break;
     case 'analyze':   analyze(args); break;
+    case 'migrate':   require('./commands/migrate').migrate(args.slice(1)); break;
     case 'workspace': workspace(args); break;
     case 'audit':     audit(args).catch(e => { console.error(e.message); process.exit(1); }); break;
     case 'hook':      hook(args); break;

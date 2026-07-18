@@ -33,10 +33,25 @@ function legacyGovernancePath(cwd) {
 }
 
 /**
+ * A legacy fully-GENERATED AGENTS.md: the old model wrapped the whole document
+ * in a `crag:auto-start` fence (compiled FROM governance.md). Such a file is a
+ * machine artifact, NOT the human source — pre-migration repos must keep
+ * compiling from their hand-maintained governance.md until `crag migrate`.
+ * A fence-model AGENTS.md (crag:gates markers) is always the source, even if
+ * an auto-start marker lingers somewhere.
+ */
+function isLegacyGeneratedAgentsMd(content) {
+  if (typeof content !== 'string') return false;
+  return content.includes('<!-- crag:auto-start -->')
+    && !content.includes('<!-- crag:gates:begin -->');
+}
+
+/**
  * Resolve the effective governance SOURCE for a repo.
  *
  * Precedence:
- *   1. AGENTS.md at repo root (the new canonical source) — if present.
+ *   1. AGENTS.md at repo root (the new canonical source) — if present AND not
+ *      a legacy whole-file-generated artifact (see isLegacyGeneratedAgentsMd).
  *   2. legacy .claude/governance.md — backward-compat for un-migrated repos.
  *
  * Returns { kind: 'agents-md'|'governance'|'none', path, content, exists }.
@@ -44,10 +59,15 @@ function legacyGovernancePath(cwd) {
  */
 function resolveSource(cwd) {
   const aPath = agentsMdPath(cwd);
-  if (fs.existsSync(aPath)) {
-    return { kind: 'agents-md', path: aPath, content: safeRead(aPath), exists: true };
-  }
   const gPath = legacyGovernancePath(cwd);
+  if (fs.existsSync(aPath)) {
+    const content = safeRead(aPath);
+    if (!isLegacyGeneratedAgentsMd(content) || !fs.existsSync(gPath)) {
+      return { kind: 'agents-md', path: aPath, content, exists: true };
+    }
+    // Legacy generated AGENTS.md + hand-maintained governance.md → the
+    // governance.md is still the source until `crag migrate` runs.
+  }
   if (fs.existsSync(gPath)) {
     return { kind: 'governance', path: gPath, content: safeRead(gPath), exists: true };
   }
@@ -163,6 +183,7 @@ function scaffoldAgentsMd(parsed, opts = {}) {
 module.exports = {
   agentsMdPath,
   legacyGovernancePath,
+  isLegacyGeneratedAgentsMd,
   resolveSource,
   parseSource,
   renderGatesFenceBody,

@@ -23,7 +23,7 @@ const { generateAzureDevOps } = require('../compile/azuredevops');
 const { generateScaffold } = require('../compile/scaffold');
 const { renderSatellite } = require('../compile/satellite');
 const { getTarget, allTargetIds } = require('../compile/targets');
-const { resolveTargets } = require('../compile/detect');
+const { resolveTargets, readConfig } = require('../compile/detect');
 const { compileGlobal } = require('../compile/global');
 const { assertMigrateSafe } = require('../compile/migrate-guard');
 const { cliError, readFileOrExit, EXIT_USER, EXIT_INTERNAL, requireGovernance } = require('../cli-errors');
@@ -83,28 +83,39 @@ function compile(args) {
   // governance.md when a .gen layer exists but no .src seed does would
   // silently gut it. assertMigrateSafe exits with a clear message pointing at
   // `crag distill --migrate` instead of destroying the file.
-  assertMigrateSafe(cwd);
-
   // AGENTS.md-as-source (docs/ARCHITECTURE.md): AGENTS.md is BOTH the human
   // source and the canonical artifact. When it exists, it is THE source —
   // satellites/CI derive from it, and its own managed fences are refreshed by
-  // the agents-md target (never the human zone). Legacy `.claude/governance.md`
-  // and the composed `.crag/` split remain the fallback for un-migrated repos.
+  // analyze/distill (never the human zone). Legacy `.claude/governance.md`
+  // and the composed `.crag/` split remain the fallback for un-migrated repos;
+  // the #3615 migrate-guard and compose path only apply to that legacy flow.
   const { resolveSource } = require('../governance/agents-source');
   const source = resolveSource(cwd);
 
-  const composed = composeGovernance(cwd);
   let content;
+  let composed = null;
   if (source.kind === 'agents-md') {
     content = source.content;
-  } else if (composed) {
-    content = composed.content;
+    // Opt-in machine-global inlining: .crag/config.json `"inlineGlobal": true`
+    // pulls the human zone of ~/.crag/AGENTS.md into a managed `crag:global`
+    // fence of THIS repo's AGENTS.md. Precedence: specificity wins locally;
+    // safety rules from above win on conflict.
     if (!args.includes('--dry-run')) {
-      atomicWrite(govPath, content);
+      const inlined = maybeInlineGlobal(cwd, content, { forceFences });
+      if (inlined !== null) content = inlined;
     }
   } else {
-    requireGovernance(cwd);
-    content = readFileOrExit(fs, govPath, 'governance.md');
+    assertMigrateSafe(cwd);
+    composed = composeGovernance(cwd);
+    if (composed) {
+      content = composed.content;
+      if (!args.includes('--dry-run')) {
+        atomicWrite(govPath, content);
+      }
+    } else {
+      requireGovernance(cwd);
+      content = readFileOrExit(fs, govPath, 'governance.md');
+    }
   }
 
   const parsed = parseGovernance(content);
@@ -207,7 +218,8 @@ function compile(args) {
     process.exit(EXIT_USER);
   }
 
-  console.log(`\n  Compiling governance.md → ${targets.join(', ')}`);
+  const sourceLabel = source.kind === 'agents-md' ? 'AGENTS.md' : 'governance.md';
+  console.log(`\n  Compiling ${sourceLabel} → ${targets.join(', ')}`);
   console.log(`  ${gateCount} gates, ${parsed.runtimes.length} runtimes detected${dryRun ? ' (dry-run)' : ''}\n`);
 
   // --dry-run: print the planned output paths without writing files.
@@ -276,6 +288,63 @@ function compile(args) {
  * real compile path and by `computeArtifactSizes` (which runs the same
  * generators against a scratch dir for dry-run byte counts).
  */
+/**
+ * Opt-in inlining of the machine-global layer (~/.crag/AGENTS.md) into this
+ * repo's AGENTS.md, inside a managed `crag:global` fence.
+ *
+ * Gated on .crag/config.json `"inlineGlobal": true`. The inlined body is the
+ * HUMAN zone of the global source — its own managed fences (gates/memory) are
+ * stripped so gates stay single-sourced per project. Tamper policy matches the
+ * other fences: a hand-edited global fence is refused without --force-fences.
+ *
+ * Returns the updated document (also written to disk when changed), or null
+ * when inlining is off / unavailable / refused.
+ */
+function maybeInlineGlobal(cwd, content, opts = {}) {
+  const cfg = readConfig(cwd);
+  if (!cfg || cfg.inlineGlobal !== true) return null;
+
+  const { userCragDir } = require('../governance/layer-paths');
+  const globalSrcPath = path.join(userCragDir(), 'AGENTS.md');
+  if (!fs.existsSync(globalSrcPath)) return null;
+
+  const { writeFence, verifyFence, locateFence, diffFenceBodies } = require('../governance/fences');
+
+  // Strip the global source's own managed fences — inline the human zone only.
+  let globalHuman = fs.readFileSync(globalSrcPath, 'utf-8');
+  for (const kind of ['gates', 'memory', 'global']) {
+    const span = locateFence(globalHuman, kind);   // throws on ambiguity (loud)
+    if (span) globalHuman = globalHuman.slice(0, span.beginStart) + globalHuman.slice(span.endEnd);
+  }
+  globalHuman = globalHuman.replace(/^#\s+AGENTS\.md\s*$/m, '').replace(/\n{3,}/g, '\n\n').trim();
+
+  const fenceBody = [
+    '<!-- Inlined from ~/.crag/AGENTS.md by `crag compile` (.crag/config.json "inlineGlobal": true).',
+    '     Managed by crag — edit ~/.crag/AGENTS.md, not this fence.',
+    '     Precedence: specificity wins locally (rules above this fence outrank it for this',
+    '     project); safety rules from above win on conflict. -->',
+    '',
+    globalHuman,
+  ].join('\n');
+
+  const integ = verifyFence(content, 'global');   // throws on ambiguity
+  if (integ.tampered && !opts.forceFences) {
+    console.error('  \x1b[31m✗\x1b[0m AGENTS.md global fence was hand-edited since crag last wrote it.');
+    console.error('      Refusing to overwrite. Diff vs what crag would write:');
+    const diff = diffFenceBodies(integ.body, fenceBody);
+    if (diff) console.error(diff);
+    console.error('      Move the edit to the human zone (or ~/.crag/AGENTS.md), or re-run with --force-fences.');
+    return null;
+  }
+
+  const next = writeFence(content, 'global', fenceBody);
+  if (next !== content) {
+    atomicWrite(path.join(cwd, 'AGENTS.md'), next);
+    console.log('  \x1b[32m✓\x1b[0m AGENTS.md \x1b[2m(global fence inlined from ~/.crag/AGENTS.md)\x1b[0m');
+  }
+  return next;
+}
+
 function runGenerator(target, cwd, parsed, opts = {}) {
   // Satellite-class targets (claude/gemini/cline/zed/amazonq/aider/junie/goose/
   // kiro) route through the ONE shared renderer, which decides import-stub /
