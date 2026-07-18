@@ -293,6 +293,108 @@ def test_modules():
     check("T_MODULES_routes", all("route" in x and "panels" in x for x in m["modules"]), str(m))
 
 
+def test_modules_v3_gate():
+    """The staged flip: CRAG_CONSOLE_V3=1 returns the five v3 surfaces; unset
+    returns the shipped v2 six. Default MUST stay v2 (do-not-flip contract)."""
+    prev = os.environ.get("CRAG_CONSOLE_V3")
+    try:
+        os.environ.pop("CRAG_CONSOLE_V3", None)
+        d = agg.build_modules()
+        check("T_MODULES_default_v2", d.get("variant") == "v2" and len(d["modules"]) == 6,
+              str(d.get("variant")))
+        os.environ["CRAG_CONSOLE_V3"] = "1"
+        v3 = agg.build_modules()
+        ids = [x["id"] for x in v3["modules"]]
+        check("T_MODULES_v3_five",
+              ids == ["memory", "needs-you", "browser", "rules", "systems"], str(ids))
+        check("T_MODULES_v3_variant", v3.get("variant") == "v3", str(v3.get("variant")))
+        # Every v3 route must be a real page (compile-time route contract).
+        routes = {x["route"] for x in v3["modules"]}
+        check("T_MODULES_v3_routes",
+              routes == {"/memory", "/needs-you", "/browser", "/rules", "/systems"}, str(routes))
+    finally:
+        if prev is None:
+            os.environ.pop("CRAG_CONSOLE_V3", None)
+        else:
+            os.environ["CRAG_CONSOLE_V3"] = prev
+
+
+def test_projects():
+    """Per-project breakdown + the machine-global layer. NULL and 'global' both
+    collapse into the global row; every other project is its own row; trust is
+    the fresh fraction of that scope's claims."""
+    path = _build_temp_db()
+    conn = db(path)
+    conn.execute("INSERT INTO insights (content, project, status, created_at) VALUES ('a','infra','active',?)", (ISO,))
+    conn.execute("INSERT INTO insights (content, project, status, created_at) VALUES ('b','infra','active',?)", (ISO,))
+    conn.execute("INSERT INTO insights (content, project, status, created_at) VALUES ('c',NULL,'active',?)", (ISO,))
+    conn.execute("INSERT INTO insights (content, project, status, created_at) VALUES ('d','global','active',?)", (ISO,))
+    conn.execute("INSERT INTO principles (id, content, project, confidence, created_at) VALUES (1,'p','infra',0.9,?)", (ISO,))
+    # a fresh claim linked to an infra insight -> infra scope, verified
+    cid = _seed_claim(conn, "port 8786 infra claim", "fresh")
+    conn.execute("SELECT id FROM insights WHERE project='infra' LIMIT 1")
+    iid = conn.execute("SELECT id FROM insights WHERE project='infra' LIMIT 1").fetchone()[0]
+    conn.execute("INSERT INTO insight_claims (insight_id, claim_id, role, weight, created_at) VALUES (?,?,'core',1.0,?)", (iid, cid, ISO))
+    conn.commit()
+    pj = agg.build_projects(conn)
+    by = {p["project"]: p for p in pj["projects"]}
+    check("T_PROJECTS_infra_present", "infra" in by, str(list(by)))
+    check("T_PROJECTS_infra_insights", by.get("infra", {}).get("insights") == 2, str(by.get("infra")))
+    check("T_PROJECTS_global_collapsed",
+          pj["global"] is not None and pj["global"]["insights"] == 2, str(pj["global"]))
+    check("T_PROJECTS_infra_trust",
+          by.get("infra", {}).get("claims") == 1 and by["infra"]["trust"] == 1.0, str(by.get("infra")))
+    conn.close()
+    os.unlink(path)
+
+
+def test_lineage():
+    """The Browser drawer chain: insight -> claim(+verdict) -> promoted principle.
+    Gaps are named honestly when a rung is missing."""
+    path = _build_temp_db()
+    conn = db(path)
+    conn.execute(
+        "INSERT INTO insights (id, content, project, type, status, session_id, promoted_to, created_at) "
+        "VALUES (10,'a lesson','infra','decision','active','sess-1',5,?)", (ISO,))
+    conn.execute("INSERT INTO principles (id, content, project, confidence, created_at) VALUES (5,'the rule','infra',0.9,?)", (ISO,))
+    cid = _seed_claim(conn, "port 8786 is the daemon", "fresh")
+    conn.execute("INSERT INTO insight_claims (insight_id, claim_id, role, weight, created_at) VALUES (10,?,'core',1.0,?)", (cid, ISO))
+    conn.commit()
+    ln = agg.build_lineage(conn, "insight", 10)
+    check("T_LINEAGE_ok", ln.get("ok") is True, str(ln))
+    check("T_LINEAGE_item", ln["item"]["id"] == 10, str(ln.get("item")))
+    check("T_LINEAGE_claim", len(ln["claims"]) == 1 and ln["claims"][0]["verdict"] == "fresh", str(ln["claims"]))
+    check("T_LINEAGE_principle", ln["principle"] and ln["principle"]["id"] == 5, str(ln.get("principle")))
+    check("T_LINEAGE_compiled", ln["compiled_rule"] and ln["compiled_rule"]["principle_id"] == 5,
+          str(ln.get("compiled_rule")))
+    # no matching session row -> gap named (session-less lineage still renders)
+    check("T_LINEAGE_gaps_list", isinstance(ln["gaps"], list), str(ln.get("gaps")))
+    # unknown id -> ok:false, not a raise
+    missing = agg.build_lineage(conn, "insight", 99999)
+    check("T_LINEAGE_missing", missing.get("ok") is False, str(missing))
+    conn.close()
+    os.unlink(path)
+
+
+def test_systems():
+    """One-page machinery summary. Every block present + fail-soft flags set."""
+    path = _build_temp_db()
+    conn = db(path)
+    conn.execute(
+        "INSERT INTO insights_staging (source, project, payload, status, tier, created_at) "
+        "VALUES ('gate_failure','x','{}','pending','t2',?)", (ISO,))
+    conn.commit()
+    sy = agg.build_systems(conn)
+    check("T_SYSTEMS_shape",
+          set(sy) >= {"grounding_queue", "grounding_throughput", "embedding", "capture", "contradictions", "generated_at"},
+          str(list(sy)))
+    check("T_SYSTEMS_capture_pending",
+          sy["capture"]["available"] and sy["capture"]["pending_total"] == 1, str(sy["capture"]))
+    check("T_SYSTEMS_embedding_block", "insights_missing" in sy["embedding"], str(sy["embedding"]))
+    conn.close()
+    os.unlink(path)
+
+
 def test_failsoft():
     # A DB with NO grounding-v3 tables at all — only base insights/principles.
     fd, path = tempfile.mkstemp(suffix=".db", prefix="agg-failsoft-")
@@ -340,7 +442,8 @@ def test_http_routes():
 def main() -> int:
     print("=== surface aggregates suite ===")
     for fn in (test_empty, test_trust, test_overview_seeded, test_inbox_kinds,
-               test_rules, test_modules, test_failsoft, test_http_routes):
+               test_rules, test_modules, test_modules_v3_gate, test_projects,
+               test_lineage, test_systems, test_failsoft, test_http_routes):
         print(f"\n{fn.__name__}:")
         fn()
     print(f"\n{'='*50}\nPASS {len(PASSES)}  FAIL {len(FAILURES)}")

@@ -134,6 +134,100 @@ def _today_activity(conn, project: Optional[str]) -> dict:
 
 
 # ----------------------------------------------------------------------------
+# Projects — the per-project (+ machine-global) breakdown the Memory cockpit
+# renders. "global" is the universal layer: rows with NULL project OR the
+# sentinel string 'global' (both mean "not scoped to a project"). Every other
+# distinct project value is its own row. Single grouped scan, LIMITed.
+# ----------------------------------------------------------------------------
+
+_GLOBAL_KEY = "global"
+
+
+def _project_key(raw) -> str:
+    """Map a stored project value to a display bucket. NULL and the sentinel
+    'global' both collapse to the universal layer so the cockpit shows ONE
+    machine-global row, distinctly labeled."""
+    if raw is None or str(raw).strip() == "" or str(raw).strip().lower() == "global":
+        return _GLOBAL_KEY
+    return str(raw)
+
+
+def build_projects(conn) -> dict:
+    """Per-project corpus + trust breakdown for the Memory cockpit.
+
+    Returns {projects: [{project, is_global, insights, principles, claims,
+    verified, trust}], global: <the universal-layer row or None>}. `verified`
+    and `trust` are the fresh/axiomatic fraction of that scope's active claims,
+    reusing claim_layer's verdict (one definition of live). Fail-soft: a missing
+    table contributes zeros; a project with no claims gets trust=None."""
+    buckets: dict[str, dict] = {}
+
+    def _bucket(key: str) -> dict:
+        return buckets.setdefault(key, {
+            "project": key, "is_global": key == _GLOBAL_KEY,
+            "insights": 0, "principles": 0, "claims": 0,
+            "verified": 0, "trust": None,
+        })
+
+    if _table_exists(conn, "insights"):
+        for r in conn.execute(
+            "SELECT project, COUNT(*) AS n FROM insights WHERE status='active' "
+            "GROUP BY project"
+        ).fetchall():
+            _bucket(_project_key(r["project"]))["insights"] += r["n"]
+
+    if _table_exists(conn, "principles"):
+        for r in conn.execute(
+            "SELECT project, COUNT(*) AS n FROM principles "
+            "WHERE superseded_by IS NULL GROUP BY project"
+        ).fetchall():
+            _bucket(_project_key(r["project"]))["principles"] += r["n"]
+
+    # Claims carry no project column of their own; attribute a claim to a scope
+    # via its strongest parent (insight first, then principle). A claim with no
+    # parent falls into the global layer. One grouped pass over the link tables.
+    if _table_exists(conn, "claims") and _claim_layer is not None:
+        claim_rows = conn.execute(
+            "SELECT id, predicate_class, grounding_due, grounded_at, last_verdict "
+            "FROM claims WHERE status='active'"
+        ).fetchall()
+        parent_proj: dict = {}
+        if _table_exists(conn, "insight_claims") and _table_exists(conn, "insights"):
+            for r in conn.execute(
+                "SELECT ic.claim_id AS cid, i.project AS project FROM insight_claims ic "
+                "JOIN insights i ON i.id = ic.insight_id"
+            ).fetchall():
+                parent_proj.setdefault(r["cid"], r["project"])
+        if _table_exists(conn, "principle_claims") and _table_exists(conn, "principles"):
+            for r in conn.execute(
+                "SELECT pc.claim_id AS cid, p.project AS project FROM principle_claims pc "
+                "JOIN principles p ON p.id = pc.principle_id"
+            ).fetchall():
+                parent_proj.setdefault(r["cid"], r["project"])
+        for r in claim_rows:
+            key = _project_key(parent_proj.get(r["id"]))
+            b = _bucket(key)
+            b["claims"] += 1
+            v = _claim_layer._claim_verdict(dict(r))
+            if v in ("fresh", "axiomatic"):
+                b["verified"] += 1
+
+    for b in buckets.values():
+        if b["claims"] > 0:
+            b["trust"] = round(b["verified"] / b["claims"], 3)
+
+    glob = buckets.pop(_GLOBAL_KEY, None)
+    # Projects sorted by corpus size desc (biggest scopes first), global pulled
+    # out so the cockpit can render the universal layer distinctly.
+    projects = sorted(
+        buckets.values(),
+        key=lambda b: (b["insights"] + b["principles"] + b["claims"]),
+        reverse=True,
+    )
+    return {"projects": projects, "global": glob}
+
+
+# ----------------------------------------------------------------------------
 # Inbox — the union of everything awaiting a human decision, one shape.
 # ----------------------------------------------------------------------------
 
@@ -275,15 +369,240 @@ def build_rules(conn, project: Optional[str] = None) -> dict:
                     "verdict") or "unverified"
             except Exception:
                 health = "unverified"
+        roll = {}
+        if _claim_layer is not None:
+            try:
+                roll = _claim_layer.claim_rollup(conn, "principle", r["id"])
+            except Exception:
+                roll = {}
         rules.append({
             "principle_id": r["id"],
             "text": r["content"],
             "confidence": r["confidence"],
             "project": r["project"],
+            "tags": r["tags"],
             "claim_health": health,
+            "fresh_fraction": roll.get("fresh_fraction"),
+            "claims_summary": roll.get("claims_summary"),
             "stale": health in ("stale", "revalidating"),
         })
     return {"rules": rules}
+
+
+# ----------------------------------------------------------------------------
+# Lineage — the Browser drawer's payload: the full evidence chain for one item,
+# session -> insight -> claim -> verdict -> principle -> compiled rule. Composed
+# server-side from the existing link tables so the console renders ONE call, not
+# a stitch of 4 endpoints. Cheap: every leg is LIMITed and keyed on an index.
+# ----------------------------------------------------------------------------
+
+def build_lineage(conn, kind: str, item_id: int) -> dict:
+    """Full lineage for an insight or principle.
+
+    Shape: {ok, kind, id, item:{id,text,project,...}, session, claims:[{id,text,
+    verdict,role,grounding:[...]}], principle, compiled_rule, gaps:[...]}. `gaps`
+    names any leg the schema can't supply (so the UI can label the missing rung
+    honestly rather than imply a broken chain)."""
+    gaps: list[str] = []
+    if kind not in ("insight", "principle"):
+        return {"ok": False, "error": f"unknown kind '{kind}'"}
+    parent_tbl = "insights" if kind == "insight" else "principles"
+    if not _table_exists(conn, parent_tbl):
+        return {"ok": False, "error": f"{parent_tbl} table not migrated"}
+
+    row = conn.execute(
+        f"SELECT id, content, project, created_at, confidence, "
+        f"{'type, session_id, promoted_to' if kind == 'insight' else 'source_insights'} "
+        f"FROM {parent_tbl} WHERE id = ?",
+        (item_id,),
+    ).fetchone()
+    if row is None:
+        return {"ok": False, "error": f"{kind} {item_id} not found"}
+    item = dict(row)
+
+    # Session leg (insights only carry session_id).
+    session = None
+    sid = item.get("session_id")
+    if sid and _table_exists(conn, "sessions"):
+        s = conn.execute(
+            "SELECT session_uuid, project, date, accomplished, git_branch, created_at "
+            "FROM sessions WHERE session_uuid = ? LIMIT 1",
+            (sid,),
+        ).fetchone()
+        if s:
+            session = dict(s)
+    if kind == "insight" and not session and sid:
+        gaps.append("session row not found for session_id")
+    if kind == "insight" and not sid:
+        gaps.append("insight has no session_id (captured pre-lineage)")
+
+    # Claim leg + per-claim grounding history (the verdict rung).
+    claims = []
+    link_tbl = "insight_claims" if kind == "insight" else "principle_claims"
+    link_col = "insight_id" if kind == "insight" else "principle_id"
+    if _table_exists(conn, "claims") and _table_exists(conn, link_tbl):
+        crows = conn.execute(
+            f"""SELECT c.id, c.text, c.predicate_class, c.grounding_due,
+                       c.grounded_at, c.last_verdict, lk.role, lk.weight
+                FROM {link_tbl} lk JOIN claims c ON c.id = lk.claim_id
+                WHERE lk.{link_col} = ? AND c.status = 'active'
+                ORDER BY lk.role = 'core' DESC, c.id LIMIT 40""",
+            (item_id,),
+        ).fetchall()
+        for cr in crows:
+            cd = dict(cr)
+            verdict = (_claim_layer._claim_verdict(cd)
+                       if _claim_layer is not None else cd.get("last_verdict"))
+            grounding = []
+            if _table_exists(conn, "grounding_history"):
+                grounding = [dict(g) for g in conn.execute(
+                    "SELECT ts, job_type, verdict, reasoning, evidence, lane, "
+                    "recipe_version FROM grounding_history "
+                    "WHERE claim_kind = 'claim' AND claim_id = ? "
+                    "ORDER BY ts DESC LIMIT 5",
+                    (cd["id"],),
+                ).fetchall()]
+            claims.append({
+                "id": cd["id"], "text": cd["text"],
+                "predicate_class": cd["predicate_class"],
+                "role": cd["role"], "weight": cd["weight"],
+                "verdict": verdict, "grounding": grounding,
+            })
+    else:
+        gaps.append("claim link table absent — no decomposition rung")
+    if not claims:
+        gaps.append("no claims linked (not yet decomposed)")
+
+    # Principle leg: for an insight, the principle it was promoted into; for a
+    # principle, itself as the terminal rung.
+    principle = None
+    if kind == "insight":
+        pid = item.get("promoted_to")
+        if pid and _table_exists(conn, "principles"):
+            p = conn.execute(
+                "SELECT id, content, confidence, project FROM principles WHERE id = ?",
+                (pid,),
+            ).fetchone()
+            if p:
+                principle = dict(p)
+        if not principle:
+            gaps.append("insight not promoted into a principle")
+    else:
+        principle = {"id": item["id"], "content": item["content"],
+                     "confidence": item.get("confidence"), "project": item.get("project")}
+
+    # Compiled-rule leg: the principle IS the compiled rule (build_rules renders
+    # the same principles as governance). We surface its live claim-health so the
+    # drawer's terminal rung answers "is this law still true."
+    compiled_rule = None
+    if principle and _claim_layer is not None:
+        try:
+            roll = _claim_layer.claim_rollup(conn, "principle", principle["id"])
+            compiled_rule = {
+                "principle_id": principle["id"],
+                "claim_health": roll.get("verdict"),
+                "fresh_fraction": roll.get("fresh_fraction"),
+                "stale": roll.get("verdict") in ("stale", "revalidating"),
+            }
+        except Exception:
+            gaps.append("claim-health rollup unavailable for compiled rule")
+
+    return {
+        "ok": True, "kind": kind, "id": item_id, "item": item,
+        "session": session, "claims": claims,
+        "principle": principle, "compiled_rule": compiled_rule,
+        "gaps": gaps,
+    }
+
+
+# ----------------------------------------------------------------------------
+# Systems — the machinery on one page: daemon liveness, queue depths, grounding
+# throughput, embedding lag. Summary-first (design law: progressive disclosure);
+# deep per-job drill-down stays on the existing /ground/* endpoints.
+# ----------------------------------------------------------------------------
+
+def build_systems(conn) -> dict:
+    """One-page machinery summary. Every block fail-soft: a missing table yields
+    zeros with an explicit `available:false`, never a raise."""
+    out: dict = {"generated_at": _now_iso()}
+
+    # Grounding queue depth by status + oldest pending age.
+    queue = {"available": False, "by_status": {}, "oldest_pending_age_sec": None}
+    if _table_exists(conn, "grounding_jobs"):
+        queue["available"] = True
+        for r in conn.execute(
+            "SELECT status, COUNT(*) AS n FROM grounding_jobs GROUP BY status"
+        ).fetchall():
+            queue["by_status"][r["status"]] = r["n"]
+        oldest = conn.execute(
+            "SELECT MIN(enqueued_at) FROM grounding_jobs WHERE status = 'pending'"
+        ).fetchone()[0]
+        if oldest:
+            try:
+                dt = datetime.fromisoformat(str(oldest).replace(" ", "T"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                queue["oldest_pending_age_sec"] = int(
+                    (datetime.now(timezone.utc) - dt).total_seconds())
+            except Exception:
+                pass
+    out["grounding_queue"] = queue
+
+    # Grounding throughput (last 24h) + verdict split.
+    throughput = {"available": False, "jobs_24h": 0, "verdict_24h": {}}
+    if _table_exists(conn, "grounding_history"):
+        throughput["available"] = True
+        cutoff = _iso_hours_ago(24)
+        throughput["jobs_24h"] = conn.execute(
+            "SELECT COUNT(*) FROM grounding_history WHERE ts >= ?", (cutoff,)
+        ).fetchone()[0]
+        for r in conn.execute(
+            "SELECT verdict, COUNT(*) AS n FROM grounding_history "
+            "WHERE ts >= ? AND verdict IS NOT NULL GROUP BY verdict", (cutoff,)
+        ).fetchall():
+            throughput["verdict_24h"][r["verdict"]] = r["n"]
+    out["grounding_throughput"] = throughput
+
+    # Embedding lag: active rows lacking an embedding (the backfill backlog).
+    embedding = {"available": False, "insights_missing": 0, "principles_missing": 0}
+    if _table_exists(conn, "insights"):
+        embedding["available"] = True
+        embedding["insights_missing"] = conn.execute(
+            "SELECT COUNT(*) FROM insights WHERE status='active' AND embedding IS NULL"
+        ).fetchone()[0]
+    if _table_exists(conn, "principles"):
+        embedding["principles_missing"] = conn.execute(
+            "SELECT COUNT(*) FROM principles WHERE superseded_by IS NULL AND embedding IS NULL"
+        ).fetchone()[0]
+    out["embedding"] = embedding
+
+    # Capture pipeline depth: pending staging rows by tier.
+    capture = {"available": False, "pending_by_tier": {}, "pending_total": 0}
+    if _table_exists(conn, "insights_staging"):
+        capture["available"] = True
+        for r in conn.execute(
+            "SELECT tier, COUNT(*) AS n FROM insights_staging "
+            "WHERE status='pending' GROUP BY tier"
+        ).fetchall():
+            capture["pending_by_tier"][r["tier"] or "?"] = r["n"]
+            capture["pending_total"] += r["n"]
+    out["capture"] = capture
+
+    # Contradiction detector depth.
+    contradictions = {"available": False, "open": 0}
+    if _table_exists(conn, "claim_contradictions"):
+        contradictions["available"] = True
+        contradictions["open"] = conn.execute(
+            "SELECT COUNT(*) FROM claim_contradictions WHERE status='open'"
+        ).fetchone()[0]
+    out["contradictions"] = contradictions
+
+    return out
+
+
+def _iso_hours_ago(hours: int) -> str:
+    from datetime import timedelta
+    return (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
 
 
 # ----------------------------------------------------------------------------
@@ -300,11 +619,36 @@ CORE_MODULES = [
     {"id": "sessions", "title": "Sessions", "icon": "sessions", "route": "/sessions", "panels": ["sessions"]},
 ]
 
+# The v3 five-surface manifest. STAGED — not the default. `console-frontier-plan.md`
+# §4: Memory (cockpit) · Needs You (inbox) · Browser (lineage) · Rules · Systems.
+# The flip is a ONE-LINE change (return V3_MODULES from build_modules) once every
+# v3 surface passes the Playwright gate — the nav is data, so swapping the list
+# swaps the console. Gated by CRAG_CONSOLE_V3=1 so it can be exercised in the
+# gate + by an operator WITHOUT changing what a stock daemon serves. Each route
+# here MUST have a compile-time page in router.tsx or the SPA 404s (insight #3621).
+# Each route here has a dedicated compile-time page in router.tsx (Memory lives
+# at /memory, NOT /, so the v2 default landing — Loop at / — is untouched until
+# the operator sets CRAG_CONSOLE_V3=1). Truthful-nav rule: real pages only.
+V3_MODULES = [
+    {"id": "memory", "title": "Memory", "icon": "memory", "route": "/memory", "panels": ["overview", "projects"]},
+    {"id": "needs-you", "title": "Needs You", "icon": "inbox", "route": "/needs-you", "panels": ["inbox"]},
+    {"id": "browser", "title": "Browser", "icon": "browser", "route": "/browser", "panels": ["corpus", "lineage"]},
+    {"id": "rules", "title": "Rules", "icon": "rules", "route": "/rules", "panels": ["rules"]},
+    {"id": "systems", "title": "Systems", "icon": "systems", "route": "/systems", "panels": ["systems"]},
+]
+
 
 def build_modules() -> dict:
     """The nav manifest the console renders itself from. Extended, not forked,
-    by the private ops overlay."""
-    return {"modules": list(CORE_MODULES)}
+    by the private ops overlay.
+
+    Default = the shipped v2 six-panel manifest. The v3 five-surface manifest is
+    served ONLY when CRAG_CONSOLE_V3=1 — the staged flip. Making v3 the default
+    is a one-line change here after the gate is green (design §4)."""
+    import os
+    if os.environ.get("CRAG_CONSOLE_V3", "") == "1":
+        return {"modules": list(V3_MODULES), "variant": "v3"}
+    return {"modules": list(CORE_MODULES), "variant": "v2"}
 
 
 # ----------------------------------------------------------------------------
@@ -343,6 +687,24 @@ async def inbox(project: Optional[str] = None, limit: int = 100):
 @router.get("/rules")
 async def rules(project: Optional[str] = None):
     return {"ok": True, **await _run(build_rules, project)}
+
+
+@router.get("/projects")
+async def projects():
+    # Per-project + machine-global breakdown for the Memory cockpit.
+    return {"ok": True, **await _run(build_projects)}
+
+
+@router.get("/systems")
+async def systems():
+    # One-page machinery summary for the Systems surface.
+    return {"ok": True, **await _run(build_systems)}
+
+
+@router.get("/lineage/{kind}/{item_id}")
+async def lineage(kind: str, item_id: int):
+    # The Browser drawer's evidence chain for one insight/principle.
+    return await _run(build_lineage, kind, item_id)
 
 
 @router.get("/console/modules")
