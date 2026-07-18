@@ -73,7 +73,7 @@ for (const repo of repos) {
   }
 
   // Step 1b: Actually write governance for compile/audit
-  const analyzeWrite = runCrag(['analyze', '--no-install-skills'], repoDir);
+  const analyzeWrite = runCrag(['analyze'], repoDir);
   if (!analyzeWrite.ok) {
     entry.errors.push({ step: 'analyze-write', stderr: analyzeWrite.stderr.slice(0, 500) });
   }

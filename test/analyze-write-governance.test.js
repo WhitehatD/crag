@@ -53,7 +53,7 @@ test('writes .claude/governance.md when it does not exist', () => {
       '      - run: npm test',
     ].join('\n'));
 
-    execSync(`node "${CRAG_BIN}" analyze --write-governance --no-install-skills`, {
+    execSync(`node "${CRAG_BIN}" analyze --write-governance`, {
       cwd: tmp,
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -83,7 +83,7 @@ test('aborts with helpful message when governance.md exists and --force not set'
 
     let threw = false;
     try {
-      execSync(`node "${CRAG_BIN}" analyze --write-governance --no-install-skills`, {
+      execSync(`node "${CRAG_BIN}" analyze --write-governance`, {
         cwd: tmp,
         encoding: 'utf-8',
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -114,7 +114,7 @@ test('--force overwrites existing governance.md', () => {
     const originalContent = '# Original governance\n';
     fs.writeFileSync(govPath, originalContent);
 
-    execSync(`node "${CRAG_BIN}" analyze --write-governance --force --no-install-skills`, {
+    execSync(`node "${CRAG_BIN}" analyze --write-governance --force`, {
       cwd: tmp,
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -138,7 +138,7 @@ test('analyze warns clearly when the ONLY gate is the true placeholder', () => {
     // it even when the process exits zero (execSync returns stdout only).
     let combined = '';
     try {
-      combined = execSync(`node "${CRAG_BIN}" analyze --write-governance --no-install-skills 2>&1`, {
+      combined = execSync(`node "${CRAG_BIN}" analyze --write-governance 2>&1`, {
         cwd: tmp, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], shell: true,
       });
     } catch (err) {

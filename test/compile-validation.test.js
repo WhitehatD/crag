@@ -161,7 +161,7 @@ test('analyze: generates placeholder for empty-gates projects', () => {
   // downstream doctor/compile don't blow up.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-analyze-empty-'));
   fs.writeFileSync(path.join(dir, 'README.md'), '# Random notes\n');
-  const { rc, stderr } = runCrag(dir, ['analyze', '--no-install-skills']);
+  const { rc, stderr } = runCrag(dir, ['analyze']);
   assert.strictEqual(rc, 0);
   const gov = fs.readFileSync(path.join(dir, '.claude', 'governance.md'), 'utf-8');
   assert.ok(gov.includes('## Gates'));

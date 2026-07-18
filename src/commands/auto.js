@@ -67,7 +67,7 @@ function auto(args) {
       if (/[✓✗→⚠]/.test(s) || /\u2713|\u2717|\u2192|\u26a0/.test(s) || /warning|warn/i.test(s)) origWarn(s);
     };
     try {
-      analyze(['analyze', '--no-install-skills']);
+      analyze(['analyze']);
     } finally {
       console.log = origLog;
       console.warn = origWarn;

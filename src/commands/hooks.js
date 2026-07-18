@@ -108,8 +108,8 @@ function installHooks(cwd) {
 }
 
 /**
- * The single-line install confirmation `crag init` / `crag memory up` print.
- * Kept here so the message is defined once and both callers stay consistent.
+ * The single-line install confirmation `crag memory up` prints.
+ * Kept here so the message is defined once and all callers stay consistent.
  */
 function printInstalledLine() {
   console.log(`  ${G}\u2713${X} hooks installed \u2014 capture runs silently from your next session`);

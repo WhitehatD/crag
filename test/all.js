@@ -12,6 +12,16 @@
 const fs = require('fs');
 const path = require('path');
 
+// Sanitize git-hook environment. When the suite runs from a pre-commit hook,
+// git exports GIT_DIR / GIT_INDEX_FILE / GIT_WORK_TREE pointing at the crag
+// repo itself. Tests that create throwaway git fixtures (detectRepo, drift,
+// branch-strategy) inherit those vars and silently operate on the crag repo
+// instead of their tmpdir fixture, producing bogus failures. Strip them so
+// the suite behaves identically under hooks and direct invocation.
+for (const v of ['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE', 'GIT_PREFIX']) {
+  delete process.env[v];
+}
+
 const testDir = __dirname;
 const filters = process.argv.slice(2);
 

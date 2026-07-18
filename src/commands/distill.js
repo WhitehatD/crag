@@ -33,7 +33,7 @@ function migrate(cwd) {
   const src = artifactPath(cwd); // .claude/governance.md
   const dest = layerPaths(cwd).projectSrc; // .crag/governance.src.md
   if (!fs.existsSync(src)) {
-    cliError('no .claude/governance.md to migrate. Run `crag analyze` or `crag init` first.', EXIT_USER);
+    cliError('no .claude/governance.md to migrate. Run `crag analyze` first.', EXIT_USER);
   }
   if (fs.existsSync(dest)) {
     cliError(`.crag/governance.src.md already exists — refusing to overwrite. Edit it directly.`, EXIT_USER);

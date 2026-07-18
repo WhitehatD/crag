@@ -38,11 +38,9 @@ test('crag version prints version', () => {
 
 test('crag help prints usage with all commands', () => {
   const out = run(['help']);
-  assert.ok(out.includes('crag init'));
   assert.ok(out.includes('crag check'));
   assert.ok(out.includes('crag analyze'));
   assert.ok(out.includes('crag diff'));
-  assert.ok(out.includes('crag upgrade'));
   assert.ok(out.includes('crag workspace'));
   assert.ok(out.includes('crag compile'));
 });
@@ -81,9 +79,14 @@ test('crag analyze --dry-run does not write files', () => {
   assert.ok(out.includes('DRY RUN') || out.includes('Governance'));
 });
 
-test('crag upgrade --check does not write files', () => {
-  const out = run(['upgrade', '--check']);
-  assert.ok(out.includes('upgrade'));
+test('removed skills commands (init/install/upgrade/demo) exit with a hint', () => {
+  for (const cmd of ['init', 'install', 'upgrade', 'demo']) {
+    let err;
+    try { run([cmd]); } catch (e) { err = e; }
+    assert.ok(err && err.status === 1, `crag ${cmd} should exit 1`);
+    const stderr = (err.stderr || '').toString();
+    assert.ok(/removed/.test(stderr), `crag ${cmd} stderr should say removed, got: ${stderr}`);
+  }
 });
 
 test('crag unknown command exits with error', () => {

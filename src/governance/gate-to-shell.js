@@ -20,8 +20,8 @@ function shellEscapeSingleQuoted(s) {
 
 /**
  * Convert human-readable gate descriptions to shell commands.
- * e.g. Verify src/skills/pre-start-context.md contains "discovers any project"
- *   → grep -qi "discovers any project" "src/skills/pre-start-context.md"
+ * e.g. Verify README.md contains "Quality Gates"
+ *   → grep -qi "Quality Gates" "README.md"
  *
  * All interpolated values are shell-escaped to prevent command injection.
  */
