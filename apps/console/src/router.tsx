@@ -72,6 +72,41 @@ const infraRoute = createRoute({
   component: lazyRouteComponent(() => import("./routes/Infra")),
 });
 
+// --- Console v3 surfaces (console-frontier-plan.md §4) ----------------------
+// The five decision surfaces, each a dedicated compile-time page. They coexist
+// with the v2 routes above; the manifest (aggregates.CORE_MODULES vs V3_MODULES,
+// CRAG_CONSOLE_V3-gated) decides which set the nav renders. Memory lives at
+// /memory (not /) so the v2 default landing (Loop at /) is untouched until flip.
+const memoryRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/memory",
+  component: lazyRouteComponent(() => import("./routes/Memory")),
+});
+
+const needsYouRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/needs-you",
+  component: lazyRouteComponent(() => import("./routes/NeedsYou")),
+});
+
+const browserRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/browser",
+  component: lazyRouteComponent(() => import("./routes/Browser")),
+});
+
+const rulesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/rules",
+  component: lazyRouteComponent(() => import("./routes/Rules")),
+});
+
+const systemsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/systems",
+  component: lazyRouteComponent(() => import("./routes/Systems")),
+});
+
 const routeTree = rootRoute.addChildren([
   loopRoute,
   claimsRoute,
@@ -80,6 +115,12 @@ const routeTree = rootRoute.addChildren([
   corpusRoute,
   sessionsRoute,
   infraRoute,
+  // v3
+  memoryRoute,
+  needsYouRoute,
+  browserRoute,
+  rulesRoute,
+  systemsRoute,
 ]);
 
 export const router = createRouter({

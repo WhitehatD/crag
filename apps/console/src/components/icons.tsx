@@ -122,6 +122,57 @@ export const IconInfra = ({ size = 16, className }: P) =>
     </>
   ));
 
+// --- v3 surface icons -------------------------------------------------------
+
+// Memory — a cockpit gauge (the trust hero surface).
+export const IconMemory = ({ size = 16, className }: P) =>
+  svg(size, className, (
+    <>
+      <path d="M2.5 11a5.5 5.5 0 0 1 11 0" />
+      <path d="M8 11l3-2.5" />
+      <path d="M2.5 11h1M12.5 11h1M8 5.5v1" />
+    </>
+  ));
+
+// Needs You — an inbox tray with an attention dot.
+export const IconInbox = ({ size = 16, className }: P) =>
+  svg(size, className, (
+    <>
+      <path d="M2 9v4h12V9l-2-6H6" />
+      <path d="M2 9h3l1 2h4l1-2h3" />
+      <circle cx="12" cy="3.5" r="1.6" />
+    </>
+  ));
+
+// Browser — a magnifier over layers (the corpus + lineage surface).
+export const IconBrowser = ({ size = 16, className }: P) =>
+  svg(size, className, (
+    <>
+      <circle cx="7" cy="7" r="4" />
+      <path d="M10 10l3.5 3.5" />
+    </>
+  ));
+
+// Rules — a gavel / balance (memory become law).
+export const IconRules = ({ size = 16, className }: P) =>
+  svg(size, className, (
+    <>
+      <path d="M8 2v12" />
+      <path d="M3 5h10" />
+      <path d="M3 5l-1.5 3.5h3zM13 5l-1.5 3.5h3z" />
+      <path d="M5 14h6" />
+    </>
+  ));
+
+// Systems — nested gears / machinery.
+export const IconSystems = ({ size = 16, className }: P) =>
+  svg(size, className, (
+    <>
+      <circle cx="8" cy="8" r="2.2" />
+      <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.5 3.5l1.4 1.4M11.1 11.1l1.4 1.4M12.5 3.5l-1.4 1.4M4.9 11.1l-1.4 1.4" />
+    </>
+  ));
+
 // External link — for the "powered by crag" badge.
 export const IconExternal = ({ size = 16, className }: P) =>
   svg(size, className, (

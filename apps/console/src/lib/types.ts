@@ -196,6 +196,131 @@ export interface Slo {
   }[];
 }
 
+// --- v3 read-model shapes (aggregates.py) -----------------------------------
+
+export interface Overview {
+  ok: boolean;
+  trust_score: { value: number | null; verified: number; active_claims: number };
+  counts: { insights: number; principles: number; claims: number };
+  needs_you: { total: number };
+  today: { captured: number; verified: number; promoted: number };
+  health: { daemon: string };
+  generated_at: string;
+}
+
+export interface ProjectRow {
+  project: string;
+  is_global: boolean;
+  insights: number;
+  principles: number;
+  claims: number;
+  verified: number;
+  trust: number | null;
+}
+
+export interface ProjectsResponse {
+  ok: boolean;
+  projects: ProjectRow[];
+  global: ProjectRow | null;
+}
+
+export interface InboxItem {
+  id: string;
+  kind: string;
+  title: string;
+  why: string;
+  evidence: Record<string, unknown>;
+  actions: string[];
+  created_at: string | null;
+  deadline: string | null;
+}
+
+export interface InboxResponse {
+  ok: boolean;
+  items: InboxItem[];
+  total: number;
+}
+
+export interface RuleRow {
+  principle_id: number;
+  text: string;
+  confidence: number;
+  project: string | null;
+  tags: string | null;
+  claim_health: string;
+  fresh_fraction: number | null;
+  claims_summary: {
+    total: number;
+    fresh: number;
+    stale: number;
+    axiomatic: number;
+    unverified: number;
+    revalidating: number;
+    aging: number;
+  } | null;
+  stale: boolean;
+}
+
+export interface RulesResponse {
+  ok: boolean;
+  rules: RuleRow[];
+}
+
+export interface LineageGrounding {
+  ts: string;
+  job_type: string;
+  verdict: string | null;
+  reasoning: string | null;
+  evidence: string | null;
+  lane: string | null;
+  recipe_version: number | null;
+}
+
+export interface LineageClaim {
+  id: number;
+  text: string;
+  predicate_class: string | null;
+  role: string | null;
+  weight: number | null;
+  verdict: string;
+  grounding: LineageGrounding[];
+}
+
+export interface LineageResponse {
+  ok: boolean;
+  error?: string;
+  kind: string;
+  id: number;
+  item: Record<string, unknown> & { id: number; content?: string; project?: string | null };
+  session:
+    | (Record<string, unknown> & { session_uuid?: string; date?: string; accomplished?: string })
+    | null;
+  claims: LineageClaim[];
+  principle: (Record<string, unknown> & { id: number; content: string }) | null;
+  compiled_rule:
+    | { principle_id: number; claim_health: string | null; fresh_fraction: number | null; stale: boolean }
+    | null;
+  gaps: string[];
+}
+
+export interface SystemsResponse {
+  ok: boolean;
+  generated_at: string;
+  grounding_queue: {
+    available: boolean;
+    by_status: Record<string, number>;
+    oldest_pending_age_sec: number | null;
+  };
+  grounding_throughput: {
+    available: boolean;
+    jobs_24h: number;
+    verdict_24h: Record<string, number>;
+  };
+  embedding: { available: boolean; insights_missing: number; principles_missing: number };
+  capture: { available: boolean; pending_by_tier: Record<string, number>; pending_total: number };
+  contradictions: { available: boolean; open: number };
+}
+
 // Journal events from /events/since: {type, ts, ...payload} where payload
 // commonly carries id/project/preview (insight_saved) or pair ids (arena).
 export interface EngineEvent {

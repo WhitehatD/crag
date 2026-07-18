@@ -15,6 +15,11 @@ import {
   IconInfra,
   IconHelp,
   IconExternal,
+  IconMemory,
+  IconInbox,
+  IconBrowser,
+  IconRules,
+  IconSystems,
 } from "./components/icons";
 
 const Glossary = lazy(() => import("./components/Glossary"));
@@ -45,6 +50,12 @@ const ICON_MAP: Record<string, IconCmp> = {
   corpus: IconCorpus,
   sessions: IconSessions,
   infra: IconInfra,
+  // v3 surface icons (console-frontier-plan.md §4)
+  memory: IconMemory,
+  inbox: IconInbox,
+  browser: IconBrowser,
+  rules: IconRules,
+  systems: IconSystems,
 };
 
 interface ConsoleModule {
@@ -55,14 +66,17 @@ interface ConsoleModule {
   panels: string[];
 }
 
-function useNav(): NavItem[] {
+function useModules() {
   const { data } = useQuery({
     queryKey: ["console_modules"],
     queryFn: () => api.get<{ ok: boolean; modules: ConsoleModule[] }>("/console/modules"),
     staleTime: 5 * 60 * 1000,
     retry: 1,
   });
-  const modules = data?.modules;
+  return data?.modules;
+}
+
+function toNav(modules: ConsoleModule[] | undefined): NavItem[] {
   if (!modules || modules.length === 0) return FALLBACK_NAV;
   return modules.map((m) => ({
     to: m.route,
@@ -128,7 +142,20 @@ function isActive(path: string, to: string) {
 export function RootLayout() {
   const path = useRouterState({ select: (s) => s.location.pathname });
   const [glossaryOpen, setGlossary] = useGlossary();
-  const nav = useNav();
+  const modules = useModules();
+  const nav = toNav(modules);
+  const navigate = useNavigate();
+
+  // Data-driven landing: if the manifest owns no "/" route (e.g. the v3
+  // manifest, where Memory lives at /memory) and the user lands on "/",
+  // client-navigate to the FIRST module's route. The nav is data — so the
+  // default landing is too. No-op for the v2 manifest (loop owns "/").
+  useEffect(() => {
+    if (!modules || modules.length === 0) return;
+    if (path !== "/" && path !== "") return;
+    if (modules.some((m) => m.route === "/")) return;
+    navigate({ to: modules[0].route, replace: true });
+  }, [modules, path, navigate]);
 
   // Embed protocol: announce ready + start height reporting once mounted.
   useEffect(() => {
