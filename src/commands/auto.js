@@ -46,8 +46,10 @@ function auto(args) {
   });
   const dryRun = args.includes('--dry-run');
   const cwd = process.cwd();
-  const govPath = path.join(cwd, '.claude', 'governance.md');
-  const hadGovernance = fs.existsSync(govPath);
+  // AGENTS.md-as-source: the governance source is AGENTS.md (fence model) or
+  // legacy .claude/governance.md for un-migrated repos.
+  const { resolveSource } = require('../governance/agents-source');
+  const hadGovernance = resolveSource(cwd).exists;
   const start = Date.now();
 
   // Step 1: Analyze if no governance.md exists
@@ -74,25 +76,28 @@ function auto(args) {
     }
   }
 
-  // After analyze, governance.md should exist
-  if (!fs.existsSync(govPath)) {
+  // After analyze, a governance source (AGENTS.md or governance.md) must exist
+  const source = resolveSource(cwd);
+  if (!source.exists || source.content == null) {
     requireGovernance(cwd); // exits with consistent error message
   }
 
-  const content = fs.readFileSync(govPath, 'utf-8');
+  const content = source.content;
   const parsed = parseGovernance(content);
   const flat = flattenGates(parsed.gates);
   const gateCount = Object.values(flat).flat().length;
   const govLines = content.split('\n').length;
+  const sourceRel = path.relative(cwd, source.path);
 
   // Step 2: Compile all targets
   const { ALL_TARGETS, runGenerator, planOutputPath } = require('./compile');
   const written = [];
+  const sourceAgentsMd = source.kind === 'agents-md' ? content : null;
 
   if (!dryRun) {
     for (const target of ALL_TARGETS) {
       try {
-        runGenerator(target, cwd, parsed);
+        runGenerator(target, cwd, parsed, { sourceAgentsMd });
         const outPath = planOutputPath(cwd, target);
         if (outPath && fs.existsSync(outPath)) {
           written.push(path.relative(cwd, outPath));
@@ -130,9 +135,9 @@ function auto(args) {
 
   // Governance status
   if (!hadGovernance) {
-    console.log(`  ${G}\u2713${X} Generated  .claude/governance.md ${D}(${govLines} lines)${X}`);
+    console.log(`  ${G}\u2713${X} Generated  ${sourceRel} ${D}(${govLines} lines)${X}`);
   } else {
-    console.log(`  ${G}\u2713${X} Loaded     .claude/governance.md ${D}(${govLines} lines)${X}`);
+    console.log(`  ${G}\u2713${X} Loaded     ${sourceRel} ${D}(${govLines} lines)${X}`);
   }
 
   // Compiled targets
@@ -146,7 +151,7 @@ function auto(args) {
 
   // Next steps
   if (!hadGovernance) {
-    console.log(`  ${D}Review .claude/governance.md \u2014 sections marked "Inferred" should be verified.${X}`);
+    console.log(`  ${D}Review ${sourceRel} \u2014 inferred gates/sections should be verified.${X}`);
   }
   console.log(`  ${D}Next:${X} crag audit ${D}\u00b7${X} crag hook install ${D}\u00b7${X} crag audit --env\n`);
 

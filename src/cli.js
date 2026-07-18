@@ -37,7 +37,7 @@ function printUsage() {
     crag mcp             Start the crag-mcp gateway (governance tools + opt-in memory federation)
     crag distill         Render verified memory principles into the AGENTS.md memory fence
     crag distill --check   Preview would-change diff without writing (CI-safe)
-    crag distill --migrate Opt this repo into the composed model (governance.md → .src)
+    crag distill --migrate Legacy: opt into the retired composed model (use \`crag migrate\` instead)
     crag memory up       Start the crag-anchor memory backend + wire .crag/mcp.json
     crag memory status   Engine reachability + corpus stats (exit 1 when down)
     crag memory down     Stop the engine daemon
