@@ -38,10 +38,19 @@ jobs:
               - 'anchor/**'
 
   gate:
-    name: gate package tests (path-filtered)
+    name: gate package tests (path-filtered, ${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.gate == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # gate has zero runtime deps (only Node builtins: fs/path/http/https/
+        # crypto/url) and its suite is `node --test` (built into Node >=18) —
+        # cheap to run cross-OS, unlike anchor's Python/native-wheel install.
+        # One Node version is enough here; the root CLI's "gates" job above
+        # already covers the full node 18/20/22 matrix.
+        os: [ubuntu-latest, macos-latest, windows-latest]
     defaults:
       run:
         working-directory: gate
