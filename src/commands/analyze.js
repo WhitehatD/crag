@@ -40,7 +40,7 @@ const FIXTURE_DIR_PATTERNS = [
  */
 function analyze(args) {
   validateFlags('analyze', args, {
-    boolean: ['--dry-run', '--workspace', '--merge', '--write-governance', '--force'],
+    boolean: ['--dry-run', '--workspace', '--merge', '--write-governance', '--force', '--force-fences'],
   });
   const dryRun = args.includes('--dry-run');
   const workspaceFlag = args.includes('--workspace');
@@ -195,6 +195,77 @@ function analyze(args) {
     console.log(`\n  Review the file — sections marked "# Inferred" should be verified.`);
     console.log(`  Run 'crag audit --env' to verify infrastructure.\n`);
   }
+
+  // AGENTS.md-as-source (docs/ARCHITECTURE.md): analyze proposes/updates the
+  // managed GATES fence inside AGENTS.md — the canonical human-owned source.
+  // A fresh repo with no AGENTS.md gets a minimal scaffold (title + human zone
+  // + gates fence). Human free text is never touched; only the fence body is
+  // (re)written. Runs alongside the legacy governance.md write for back-compat.
+  try {
+    updateAgentsGatesFence(cwd, parseGovernanceSafe(governance), {
+      forceFences: args.includes('--force-fences'),
+    });
+  } catch (err) {
+    cliWarn(`could not update AGENTS.md gates fence: ${err.message}`);
+  }
+}
+
+/** Parse generated governance text into the structured object (best-effort). */
+function parseGovernanceSafe(text) {
+  const { parseGovernance } = require('../governance/parse');
+  return parseGovernance(text);
+}
+
+/**
+ * Write (or scaffold) the managed gates fence in AGENTS.md. The fence body is
+ * rendered from parsed gates and round-trips through the parser. Bytes outside
+ * the fence — the human zone — are never modified. Ambiguous existing fences
+ * fail loudly (FenceError) rather than being guessed at.
+ */
+function updateAgentsGatesFence(cwd, parsed, opts = {}) {
+  const fsMod = require('fs');
+  const { agentsMdPath, scaffoldAgentsMd, renderGatesFenceBody, isLegacyGeneratedAgentsMd } = require('../governance/agents-source');
+  const { writeFence, verifyFence, diffFenceBodies } = require('../governance/fences');
+  const { atomicWrite } = require('../compile/atomic-write');
+
+  const outPath = agentsMdPath(cwd);
+  const gatesBody = renderGatesFenceBody(parsed);
+
+  let next;
+  if (fsMod.existsSync(outPath)) {
+    const existing = fsMod.readFileSync(outPath, 'utf-8');
+
+    // A legacy fully-generated AGENTS.md (whole-file crag:auto-start fence) is
+    // machine-only — replace it with a fresh fence-model scaffold.
+    if (isLegacyGeneratedAgentsMd(existing)) {
+      next = scaffoldAgentsMd(parsed);
+      atomicWrite(outPath, next);
+      console.log(`  ${G}✓${X} AGENTS.md rescaffolded on the fence model (old file was fully machine-generated)`);
+      return;
+    }
+
+    // Tamper gate (#3615): a hand-edit INSIDE the managed fence is refused —
+    // the operator promotes it to the human zone or discards it explicitly.
+    const integ = verifyFence(existing, 'gates');   // throws on ambiguity
+    if (integ.tampered && !opts.forceFences) {
+      console.error(`  \x1b[31m✗\x1b[0m AGENTS.md gates fence was hand-edited since crag last wrote it (sha256 ${integ.recordedHash} → ${integ.currentHash}).`);
+      console.error('      Refusing to overwrite. The diff between your edit and what crag would write:');
+      const diff = diffFenceBodies(integ.body, gatesBody);
+      if (diff) console.error(diff);
+      console.error('      Either move your edit into the human zone above the fence, or re-run with --force-fences to discard it.');
+      return;
+    }
+
+    next = writeFence(existing, 'gates', gatesBody);   // throws on ambiguity
+    if (next === existing) {
+      console.log(`  ${G}✓${X} AGENTS.md gates fence up to date`);
+      return;
+    }
+  } else {
+    next = scaffoldAgentsMd(parsed);
+  }
+  atomicWrite(outPath, next);
+  console.log(`  ${G}✓${X} Updated AGENTS.md gates fence (${path.relative(cwd, outPath)})`);
 }
 
 /**

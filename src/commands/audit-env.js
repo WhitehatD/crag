@@ -27,6 +27,7 @@ const { detectBranchStrategy, countFeatureBranches, detectCommitConvention, clas
 const { detectWorkspace } = require('../workspace/detect');
 const { enumerateMembers } = require('../workspace/enumerate');
 const { validateFlags } = require('../cli-args');
+const { readConfig } = require('../compile/detect');
 
 const G = '\x1b[32m';  // green
 const Y = '\x1b[33m';  // yellow
@@ -149,13 +150,14 @@ function computeExitCode(report, strict) {
  * a developer's machine or after `crag compile`, not in a bare CI runner.
  */
 function runDiagnostics(cwd, options = {}) {
-  const { ciMode = false } = options;
+  const { ciMode = false, env = process.env } = options;
 
   const sections = ciMode ? [
     diagnoseGovernance(cwd),
     diagnoseDrift(cwd),
     diagnoseSecurity(cwd),
     diagnoseEnvironment(cwd),
+    diagnoseGateRouting(cwd, env),
   ] : [
     diagnoseInfrastructure(cwd),
     diagnoseGovernance(cwd),
@@ -163,6 +165,7 @@ function runDiagnostics(cwd, options = {}) {
     diagnoseDrift(cwd),
     diagnoseSecurity(cwd),
     diagnoseEnvironment(cwd),
+    diagnoseGateRouting(cwd, env),
   ];
 
   let pass = 0, warn = 0, fail = 0;
@@ -183,8 +186,18 @@ function runDiagnostics(cwd, options = {}) {
 
 function diagnoseInfrastructure(cwd) {
   const checks = [];
+
+  // Governance source: AGENTS.md (fence model) or legacy .claude/governance.md.
+  const { resolveSource } = require('../governance/agents-source');
+  const src = resolveSource(cwd);
+  checks.push({
+    name: 'Governance source',
+    status: src.exists ? 'pass' : 'fail',
+    detail: src.exists ? `${path.relative(cwd, src.path)} (${src.kind})` : 'no AGENTS.md or .claude/governance.md',
+    fix: src.exists ? null : `run 'crag analyze' to scaffold AGENTS.md`,
+  });
+
   const CORE = [
-    ['.claude/governance.md', 'Governance file'],
     ['.claude/hooks/sandbox-guard.sh', 'Sandbox guard hook'],
     ['.claude/settings.local.json', 'Settings with hooks'],
   ];
@@ -225,30 +238,30 @@ function diagnoseInfrastructure(cwd) {
 
 function diagnoseGovernance(cwd) {
   const checks = [];
-  const govPath = path.join(cwd, '.claude', 'governance.md');
+  const { resolveSource } = require('../governance/agents-source');
+  const source = resolveSource(cwd);
 
-  if (!fs.existsSync(govPath)) {
+  if (!source.exists) {
     checks.push({
-      name: 'governance.md exists',
+      name: 'governance source exists',
       status: 'fail',
-      detail: '.claude/governance.md not found',
-      fix: `run 'crag analyze' to generate one`,
+      detail: 'no AGENTS.md or .claude/governance.md found',
+      fix: `run 'crag analyze' to scaffold AGENTS.md`,
     });
     return { title: 'Governance', checks };
   }
 
-  let content;
-  try {
-    content = fs.readFileSync(govPath, 'utf-8');
-  } catch (err) {
+  const content = source.content;
+  if (content == null) {
     checks.push({
-      name: 'governance.md readable',
+      name: 'governance source readable',
       status: 'fail',
-      detail: `cannot read: ${err.message}`,
+      detail: `cannot read ${path.relative(cwd, source.path)}`,
       fix: 'check file permissions',
     });
     return { title: 'Governance', checks };
   }
+  const sourceName = path.basename(source.path);
 
   // Parse
   const parsed = parseGovernance(content);
@@ -257,18 +270,27 @@ function diagnoseGovernance(cwd) {
     name: 'parses cleanly',
     status: warnings.length === 0 ? 'pass' : 'warn',
     detail: warnings.length === 0 ? null : `${warnings.length} parser warning${warnings.length === 1 ? '' : 's'}: ${warnings[0]}${warnings.length > 1 ? '...' : ''}`,
-    fix: warnings.length > 0 ? 'review parser warnings in governance.md structure' : null,
+    fix: warnings.length > 0 ? `review parser warnings in ${sourceName} structure` : null,
   });
 
-  // Required sections
-  const requiredSections = ['Identity', 'Gates', 'Branch Strategy', 'Security'];
-  for (const section of requiredSections) {
-    const present = new RegExp(`^##\\s+${section}`, 'm').test(content);
+  // Required sections — shape depends on the source model.
+  const requiredSections = source.kind === 'agents-md'
+    // Fence model: identity is the `## Project:` heading; gates live in the
+    // managed fence (`## Quality Gates`); Security stays a human-zone section.
+    ? [['Project identity heading', /^##\s+Project:/m, 'add a `## Project: <name>` heading'],
+       ['Quality Gates (gates fence)', /^##\s+(Quality\s+)?Gates/m, 'run `crag analyze` to (re)generate the gates fence'],
+       ['Security section', /^##\s+Security/m, 'add a `## Security` section to the human zone']]
+    : [['Identity', /^##\s+Identity/m, `add a '## Identity' section to governance.md`],
+       ['Gates', /^##\s+Gates/m, `add a '## Gates' section to governance.md`],
+       ['Branch Strategy', /^##\s+Branch Strategy/m, `add a '## Branch Strategy' section to governance.md`],
+       ['Security', /^##\s+Security/m, `add a '## Security' section to governance.md`]];
+  for (const [label, re, fix] of requiredSections) {
+    const present = re.test(content);
     checks.push({
-      name: `has ${section} section`,
+      name: `has ${label}${source.kind === 'agents-md' ? '' : ' section'}`,
       status: present ? 'pass' : 'fail',
-      detail: present ? null : `missing ## ${section}`,
-      fix: present ? null : `add a '## ${section}' section to governance.md`,
+      detail: present ? null : `missing ${label} in ${sourceName}`,
+      fix: present ? null : fix,
     });
   }
 
@@ -405,12 +427,13 @@ function diagnoseHooks(cwd) {
 
 function diagnoseDrift(cwd) {
   const checks = [];
-  const govPath = path.join(cwd, '.claude', 'governance.md');
-  if (!fs.existsSync(govPath)) {
-    return { title: 'Drift', checks: [{ name: 'drift check skipped', status: 'warn', detail: 'no governance.md', fix: null }] };
+  const { resolveSource } = require('../governance/agents-source');
+  const source = resolveSource(cwd);
+  if (!source.exists || source.content == null) {
+    return { title: 'Drift', checks: [{ name: 'drift check skipped', status: 'warn', detail: 'no governance source (AGENTS.md / governance.md)', fix: null }] };
   }
 
-  const content = fs.readFileSync(govPath, 'utf-8');
+  const content = source.content;
 
   // Branch strategy alignment — detect from the `## Branch Strategy` section
   // rather than the whole file so unrelated prose ("feature branches in each
@@ -481,10 +504,11 @@ function diagnoseDrift(cwd) {
 function diagnoseSecurity(cwd) {
   const checks = [];
 
-  // governance.md should not contain literal secrets
-  const govPath = path.join(cwd, '.claude', 'governance.md');
-  if (fs.existsSync(govPath)) {
-    const content = fs.readFileSync(govPath, 'utf-8');
+  // The governance source (AGENTS.md / governance.md) must not contain secrets
+  const { resolveSource } = require('../governance/agents-source');
+  const source = resolveSource(cwd);
+  if (source.exists && source.content != null) {
+    const content = source.content;
     const SECRET_PATTERNS = [
       { pattern: /sk_live_[a-zA-Z0-9]{16,}/, label: 'Stripe live secret key' },
       { pattern: /sk_test_[a-zA-Z0-9]{16,}/, label: 'Stripe test secret key' },
@@ -577,6 +601,78 @@ function diagnoseEnvironment(cwd) {
   }
 
   return { title: 'Environment', checks };
+}
+
+// Gate routing — "crag = the loop": Gate is the always-on local LLM gateway
+// (default http://localhost:8790). This section checks whether each detected
+// coding-agent harness is actually pointed at it, so memory rules delivered
+// per-request by Gate are actually reachable. WARN-level only — Gate may not
+// be installed yet, so an unrouted harness is never a hard failure.
+const GATE_DEFAULT_URL = 'http://localhost:8790';
+const GATE_DEFAULT_HOST_PORT = 'localhost:8790';
+
+// harness target id -> { envVar, label }. Only harnesses with a well-known,
+// single env-var routing knob are listed. Everything else in .crag/config.json
+// (IDE extensions with no simple base-URL override, or unrecognized ids)
+// reports 'unknown' rather than guessing.
+const HARNESS_ROUTING = {
+  claude: { envVar: 'ANTHROPIC_BASE_URL', label: 'Claude Code' },
+  aider: { envVar: 'OPENAI_BASE_URL', label: 'Aider' },
+  cline: { envVar: 'OPENAI_BASE_URL', label: 'Cline' },
+  continue: { envVar: 'OPENAI_BASE_URL', label: 'Continue' },
+  goose: { envVar: 'OPENAI_BASE_URL', label: 'Goose' },
+};
+
+// Structural / CI targets from src/compile/targets.js that never issue LLM
+// requests themselves — not harnesses, excluded from Gate-routing entirely.
+const NON_HARNESS_TARGETS = new Set([
+  'agents-md', 'github', 'forgejo', 'husky', 'pre-commit', 'lefthook',
+  'gitlab', 'coderabbit', 'circleci', 'azuredevops',
+]);
+
+function diagnoseGateRouting(cwd, env = process.env) {
+  const checks = [];
+  const cfg = readConfig(cwd);
+  const targets = cfg && Array.isArray(cfg.targets) ? cfg.targets : [];
+  const harnesses = targets.filter((id) => !NON_HARNESS_TARGETS.has(id));
+
+  if (harnesses.length === 0) {
+    checks.push({
+      name: 'Gate routing',
+      status: 'warn',
+      detail: 'no compiled harness targets detected in .crag/config.json',
+      fix: "run 'crag compile' to detect targets, then re-run 'crag audit --env'",
+    });
+    return { title: 'Gate routing', checks };
+  }
+
+  for (const id of harnesses) {
+    const routing = HARNESS_ROUTING[id];
+    if (!routing) {
+      checks.push({
+        name: `${id}: Gate routing`,
+        status: 'warn',
+        detail: 'unknown routing mechanism for this harness — cannot verify Gate wiring',
+        fix: null,
+      });
+      continue;
+    }
+    const { envVar, label } = routing;
+    const value = env[envVar];
+    const routedToGate = !!value && value.includes(GATE_DEFAULT_HOST_PORT);
+    checks.push({
+      name: `${label}: routed through Gate`,
+      status: routedToGate ? 'pass' : 'warn',
+      detail: routedToGate
+        ? `${envVar}=${value}`
+        : value
+          ? `${envVar}=${value} (not pointed at Gate)`
+          : `${envVar} not set`,
+      fix: routedToGate ? null : `set ${envVar}=${GATE_DEFAULT_URL}`,
+    });
+  }
+
+  return { title: 'Gate routing', checks };
 }
 
 // ============================================================================

@@ -55,6 +55,27 @@ function artifactPath(cwd) {
 }
 
 /**
+ * Machine-local memory file `crag distill` writes for THIS repo's non-
+ * universal-scope principles ("crag = the loop": Gate, an always-on local
+ * LLM gateway, is the fs-watched reader of this file — it delivers memory
+ * rules per-request). This is deliberately NOT a governance artifact: it is
+ * never inlined into AGENTS.md and never committed. See src/governance/
+ * gitignore.js for the managed .gitignore entry that keeps it untracked.
+ */
+function localMemoryPath(cwd) {
+  return path.join(projectCragDir(cwd), 'AGENTS.local.md');
+}
+
+/**
+ * Machine-global counterpart: universal-scope principles, written once per
+ * machine (not per repo) to ~/.crag/AGENTS.local.md — mirrors the existing
+ * user/project scope split (see src/distill/render.js layerForScope).
+ */
+function userLocalMemoryPath() {
+  return path.join(userCragDir(), 'AGENTS.local.md');
+}
+
+/**
  * Composition activation gate — deliberately keyed on PROJECT-level opt-in
  * only (`<repo>/.crag/governance.src.md` or `.gen.md`), NOT the user layer.
  *
@@ -76,4 +97,7 @@ function hasSplitSources(cwd) {
   return fs.existsSync(p.projectSrc) || fs.existsSync(p.projectGen);
 }
 
-module.exports = { resolveHome, userCragDir, projectCragDir, layerPaths, artifactPath, hasSplitSources };
+module.exports = {
+  resolveHome, userCragDir, projectCragDir, layerPaths, artifactPath, hasSplitSources,
+  localMemoryPath, userLocalMemoryPath,
+};

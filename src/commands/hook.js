@@ -153,10 +153,11 @@ ${HOOK_MARKER} — installed by crag hook install
 # Regenerate: crag hook install${driftGate ? ' --drift-gate' : ''}
 # Remove:     crag hook uninstall
 
-# Auto-recompile when governance.md changes
+# Auto-recompile when the governance source changes (AGENTS.md is the
+# canonical source; .claude/governance.md is the legacy fallback)
 STAGED=$(git diff --cached --name-only 2>/dev/null)
-if echo "$STAGED" | grep -q "\\.claude/governance\\.md"; then
-  echo "  crag: governance.md changed, recompiling..."
+if echo "$STAGED" | grep -qE "^AGENTS\\.md$|\\.claude/governance\\.md"; then
+  echo "  crag: governance source changed, recompiling..."
   npx @whitehatd/crag compile --target all 2>/dev/null
   if [ $? -eq 0 ]; then
     # Re-stage compiled files (only those that exist)

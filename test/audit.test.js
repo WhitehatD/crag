@@ -142,14 +142,17 @@ test('audit: real gate present ⇒ placeholderOnly is false', () => {
 });
 
 test('audit: detects stale compiled file', () => {
+  // AGENTS.md-as-source model: AGENTS.md IS the source. Legacy governance.md is
+  // only a source when no AGENTS.md exists. Here governance.md is the (legacy)
+  // source and a compiled CLAUDE.md satellite has gone stale relative to it.
   const dir = mkProject({
     '.claude/governance.md': SAMPLE_GOV,
     'package.json': '{"scripts":{"test":"echo ok"}}',
-    'AGENTS.md': '# old content',
+    'CLAUDE.md': '# old content',
   });
-  // Make AGENTS.md older
+  // Make CLAUDE.md older than governance.md.
   const past = new Date(Date.now() - 60000);
-  fs.utimesSync(path.join(dir, 'AGENTS.md'), past, past);
+  fs.utimesSync(path.join(dir, 'CLAUDE.md'), past, past);
 
   let out;
   try {
@@ -158,8 +161,8 @@ test('audit: detects stale compiled file', () => {
     out = err.stdout || '';
   }
   const parsed = JSON.parse(out.trim());
-  assert.ok(parsed.stale.length > 0, 'should detect stale AGENTS.md');
-  assert.ok(parsed.stale.some(s => s.target === 'agents-md'));
+  assert.ok(parsed.stale.length > 0, 'should detect stale CLAUDE.md');
+  assert.ok(parsed.stale.some(s => s.target === 'claude'));
 });
 
 test('audit: current file reports in sync', () => {

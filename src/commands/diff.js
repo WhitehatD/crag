@@ -31,11 +31,16 @@ const { G, R, Y, C, D, X } = require('../colors');
 function renderGateDiff(args) {
   const jsonMode = args.includes('--json');
   const cwd = process.cwd();
-  const govPath = path.join(cwd, '.claude', 'governance.md');
 
-  requireGovernance(cwd);
+  // AGENTS.md-as-source: gates come from the AGENTS.md gates fence when the
+  // repo is on the new model; legacy .claude/governance.md otherwise.
+  const { resolveSource } = require('../governance/agents-source');
+  const source = resolveSource(cwd);
+  if (!source.exists) requireGovernance(cwd); // exits with consistent message
 
-  const content = readFileOrExit(fs, govPath, 'governance.md');
+  const content = source.content != null
+    ? source.content
+    : readFileOrExit(fs, source.path, 'governance source');
   const parsed = parseGovernance(content);
   if (parsed.warnings && parsed.warnings.length > 0 && !jsonMode) {
     for (const w of parsed.warnings) console.warn(`  ${Y}!${X} ${w}`);

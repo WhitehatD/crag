@@ -6,17 +6,26 @@
  * fetch (opt-in MCP, src/distill/fetch-principles.js)
  *   -> partition by scope (src/distill/render.js)
  *   -> render pure text per layer (src/distill/render.js)
- *   -> diff against on-disk .gen file, write (or report, in --check mode)
+ *   -> diff against on-disk .crag/AGENTS.local.md, write (or report, --check)
+ *
+ * "crag = the loop": Gate (an always-on local LLM gateway) delivers memory
+ * rules per-request, so memory rules must NEVER render into any committed
+ * file. distill's target is .crag/AGENTS.local.md (project scope) and
+ * ~/.crag/AGENTS.local.md (machine-global / universal scope) — both
+ * machine-local, both fs-watched by Gate, neither ever committed (see
+ * src/governance/gitignore.js for the managed .gitignore entry).
  *
  * This module is the only caller that combines the MCP fetch with a
- * filesystem write. It never touches .claude/governance.md — that's
- * composed separately, deterministically, by src/compile/compose.js,
- * which never imports anything under src/distill/ or src/mcp/.
+ * filesystem write. It never touches AGENTS.md or .claude/governance.md —
+ * those are composed separately, deterministically, by src/compile/compose.js
+ * and src/commands/compile.js, which never import anything under
+ * src/distill/ or src/mcp/.
  */
 
 const fs = require('fs');
 const { atomicWrite } = require('../compile/atomic-write');
-const { layerPaths } = require('../governance/layer-paths');
+const { localMemoryPath, userLocalMemoryPath } = require('../governance/layer-paths');
+const { ensureGitignoreEntries } = require('../governance/gitignore');
 const { fetchCompileEligiblePrinciples } = require('./fetch-principles');
 const { partitionByLayer, renderGenFile } = require('./render');
 
@@ -75,11 +84,14 @@ async function runDistill(opts = {}) {
 
   const asOf = new Date().toISOString();
   const partitioned = partitionByLayer(fetched.principles);
-  const paths = layerPaths(cwd);
 
+  // Every non-universal scope collapses to the ONE project-level file
+  // (partitionByLayer already does this via layerForScope); universal scope
+  // collapses to the ONE machine-global file. Two files total, never more —
+  // and neither is AGENTS.md, neither is committed.
   const plan = [
-    { layer: 'user', path: paths.userGen, principles: partitioned.user },
-    { layer: 'project', path: paths.projectGen, principles: partitioned.project },
+    { layer: 'user', path: userLocalMemoryPath(), principles: partitioned.user },
+    { layer: 'project', path: localMemoryPath(cwd), principles: partitioned.project },
   ];
 
   const layers = plan.map(({ layer, path: genPath, principles }) => {
@@ -102,6 +114,13 @@ async function runDistill(opts = {}) {
       wrote,
     };
   });
+
+  // Keep .crag/AGENTS.local.md out of git — idempotent, cheap, and safe to
+  // run on every non-check invocation regardless of whether the principle
+  // set changed (covers the case where a human deleted the gitignore entry).
+  if (!check) {
+    ensureGitignoreEntries(cwd, ['.crag/AGENTS.local.md']);
+  }
 
   return { configured: true, asOf, layers };
 }

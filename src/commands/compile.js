@@ -23,7 +23,7 @@ const { generateAzureDevOps } = require('../compile/azuredevops');
 const { generateScaffold } = require('../compile/scaffold');
 const { renderSatellite } = require('../compile/satellite');
 const { getTarget, allTargetIds } = require('../compile/targets');
-const { resolveTargets } = require('../compile/detect');
+const { resolveTargets, readConfig } = require('../compile/detect');
 const { compileGlobal } = require('../compile/global');
 const { assertMigrateSafe } = require('../compile/migrate-guard');
 const { cliError, readFileOrExit, EXIT_USER, EXIT_INTERNAL, requireGovernance } = require('../cli-errors');
@@ -38,11 +38,17 @@ const ALL_TARGETS = allTargetIds();
 
 function compile(args) {
   validateFlags('compile', args, {
-    boolean: ['--dry-run', '--verbose', '--force', '--global', '--refresh'],
+    boolean: ['--dry-run', '--verbose', '--force', '--force-fences', '--global', '--refresh', '--check'],
     string: ['--target'],
   });
+  const forceFences = args.includes('--force-fences');
   const dryRun = args.includes('--dry-run');
   const verbose = args.includes('--verbose');
+  const check = args.includes('--check');
+  // --check is the CI drift gate: recompute everything in-memory (a scratch
+  // dir, never the real cwd) and compare with what's on disk. Like --dry-run,
+  // it must never write to the real project.
+  const noWrite = dryRun || check;
 
   // --global: compile the machine-global user layer (~/.crag → ~/.agents/AGENTS.md
   // + per-tool global paths), independent of any project. Fully separate flow.
@@ -82,18 +88,39 @@ function compile(args) {
   // governance.md when a .gen layer exists but no .src seed does would
   // silently gut it. assertMigrateSafe exits with a clear message pointing at
   // `crag distill --migrate` instead of destroying the file.
-  assertMigrateSafe(cwd);
+  // AGENTS.md-as-source (docs/ARCHITECTURE.md): AGENTS.md is BOTH the human
+  // source and the canonical artifact. When it exists, it is THE source —
+  // satellites/CI derive from it, and its own managed fences are refreshed by
+  // analyze/distill (never the human zone). Legacy `.claude/governance.md`
+  // and the composed `.crag/` split remain the fallback for un-migrated repos;
+  // the #3615 migrate-guard and compose path only apply to that legacy flow.
+  const { resolveSource } = require('../governance/agents-source');
+  const source = resolveSource(cwd);
 
-  const composed = composeGovernance(cwd);
   let content;
-  if (composed) {
-    content = composed.content;
-    if (!args.includes('--dry-run')) {
-      atomicWrite(govPath, content);
+  let composed = null;
+  if (source.kind === 'agents-md') {
+    content = source.content;
+    // Opt-in machine-global inlining: .crag/config.json `"inlineGlobal": true`
+    // pulls the human zone of ~/.crag/AGENTS.md into a managed `crag:global`
+    // fence of THIS repo's AGENTS.md. Precedence: specificity wins locally;
+    // safety rules from above win on conflict.
+    if (!args.includes('--dry-run') && !check) {
+      const inlined = maybeInlineGlobal(cwd, content, { forceFences });
+      if (inlined !== null) content = inlined;
     }
   } else {
-    requireGovernance(cwd);
-    content = readFileOrExit(fs, govPath, 'governance.md');
+    assertMigrateSafe(cwd);
+    composed = composeGovernance(cwd);
+    if (composed) {
+      content = composed.content;
+      if (!args.includes('--dry-run') && !check) {
+        atomicWrite(govPath, content);
+      }
+    } else {
+      requireGovernance(cwd);
+      content = readFileOrExit(fs, govPath, 'governance.md');
+    }
   }
 
   const parsed = parseGovernance(content);
@@ -104,7 +131,7 @@ function compile(args) {
   const gateCount = Object.values(flat).flat().length;
 
   if (composed) {
-    const writeNote = args.includes('--dry-run') ? '(in-memory, --dry-run — not written)' : `→ ${path.relative(cwd, govPath)}`;
+    const writeNote = noWrite ? `(in-memory, --${check ? 'check' : 'dry-run'} — not written)` : `→ ${path.relative(cwd, govPath)}`;
     console.log(`  \x1b[36mcompose\x1b[0m .crag/ ${writeNote} \x1b[2m(${composed.genBulletsKept} distilled principle(s), ${composed.genBulletsOverflow} over budget)\x1b[0m`);
   }
 
@@ -170,9 +197,9 @@ function compile(args) {
   if (target === 'all') {
     targets = ALL_TARGETS;
   } else if (!target) {
-    const res = resolveTargets(cwd, { refresh: args.includes('--refresh'), persist: !dryRun });
+    const res = resolveTargets(cwd, { refresh: args.includes('--refresh'), persist: !noWrite });
     targets = res.targets;
-    console.log(`\n  \x1b[36mdetected\x1b[0m (${res.source === 'config' ? '.crag/config.json' : (dryRun ? 'repo scan, dry-run — config not written' : 'repo scan → .crag/config.json')}): ${targets.join(', ')}`);
+    console.log(`\n  \x1b[36mdetected\x1b[0m (${res.source === 'config' ? '.crag/config.json' : (noWrite ? `repo scan, ${check ? '--check' : 'dry-run'} — config not written` : 'repo scan → .crag/config.json')}): ${targets.join(', ')}`);
   } else {
     targets = [target];
   }
@@ -196,8 +223,38 @@ function compile(args) {
     process.exit(EXIT_USER);
   }
 
-  console.log(`\n  Compiling governance.md → ${targets.join(', ')}`);
+  const sourceLabel = source.kind === 'agents-md' ? 'AGENTS.md' : 'governance.md';
+  console.log(`\n  Compiling ${sourceLabel} → ${targets.join(', ')}`);
   console.log(`  ${gateCount} gates, ${parsed.runtimes.length} runtimes detected${dryRun ? ' (dry-run)' : ''}\n`);
+
+  // --check: the CI drift gate. Recompute the gates fence (agents-md target)
+  // and every compiled satellite output IN-MEMORY (a scratch dir, never the
+  // real cwd) and compare byte-for-byte with what's on disk. Zero writes,
+  // ever — exit 0 when everything is in sync, exit 1 on any drift.
+  if (check) {
+    const results = computeCheckDiff(cwd, targets, parsed, {
+      agentsMdInRun,
+      forceFences,
+      sourceAgentsMd: source.kind === 'agents-md' ? content : null,
+    });
+    console.log(`  crag compile --check — ${parsed.name || 'unnamed project'}\n`);
+    let drift = 0;
+    for (const r of results) {
+      if (r.status === 'in-sync') {
+        console.log(`  \x1b[32m✓\x1b[0m ${r.path} \x1b[2min sync\x1b[0m`);
+      } else if (r.status === 'error') {
+        console.log(`  \x1b[31m✗\x1b[0m ${r.path} \x1b[2m(generator error: ${r.detail})\x1b[0m`);
+        drift++;
+      } else {
+        console.log(`  \x1b[33m≠\x1b[0m ${r.path} \x1b[2mdrift — run \`crag compile\` to resync\x1b[0m`);
+        drift++;
+      }
+    }
+    console.log(drift > 0
+      ? `\n  ${drift}/${results.length} target(s) drifted — not written (--check is read-only).\n`
+      : `\n  All ${results.length} target(s) in sync.\n`);
+    process.exit(drift > 0 ? EXIT_USER : 0);
+  }
 
   // --dry-run: print the planned output paths without writing files.
   // With --verbose, also compute the byte size of each generated artifact
@@ -232,7 +289,11 @@ function compile(args) {
   let failures = 0;
   for (const t of targets) {
     try {
-      runGenerator(t, cwd, parsed, { agentsMdInRun });
+      runGenerator(t, cwd, parsed, {
+        agentsMdInRun,
+        forceFences,
+        sourceAgentsMd: source.kind === 'agents-md' ? content : null,
+      });
       if (verbose) {
         const outPath = planOutputPath(cwd, t);
         // A native satellite that read AGENTS.md writes no file — skip the
@@ -265,6 +326,63 @@ function compile(args) {
  * real compile path and by `computeArtifactSizes` (which runs the same
  * generators against a scratch dir for dry-run byte counts).
  */
+/**
+ * Opt-in inlining of the machine-global layer (~/.crag/AGENTS.md) into this
+ * repo's AGENTS.md, inside a managed `crag:global` fence.
+ *
+ * Gated on .crag/config.json `"inlineGlobal": true`. The inlined body is the
+ * HUMAN zone of the global source — its own managed fences (gates/memory) are
+ * stripped so gates stay single-sourced per project. Tamper policy matches the
+ * other fences: a hand-edited global fence is refused without --force-fences.
+ *
+ * Returns the updated document (also written to disk when changed), or null
+ * when inlining is off / unavailable / refused.
+ */
+function maybeInlineGlobal(cwd, content, opts = {}) {
+  const cfg = readConfig(cwd);
+  if (!cfg || cfg.inlineGlobal !== true) return null;
+
+  const { userCragDir } = require('../governance/layer-paths');
+  const globalSrcPath = path.join(userCragDir(), 'AGENTS.md');
+  if (!fs.existsSync(globalSrcPath)) return null;
+
+  const { writeFence, verifyFence, locateFence, diffFenceBodies } = require('../governance/fences');
+
+  // Strip the global source's own managed fences — inline the human zone only.
+  let globalHuman = fs.readFileSync(globalSrcPath, 'utf-8');
+  for (const kind of ['gates', 'memory', 'global']) {
+    const span = locateFence(globalHuman, kind);   // throws on ambiguity (loud)
+    if (span) globalHuman = globalHuman.slice(0, span.beginStart) + globalHuman.slice(span.endEnd);
+  }
+  globalHuman = globalHuman.replace(/^#\s+AGENTS\.md\s*$/m, '').replace(/\n{3,}/g, '\n\n').trim();
+
+  const fenceBody = [
+    '<!-- Inlined from ~/.crag/AGENTS.md by `crag compile` (.crag/config.json "inlineGlobal": true).',
+    '     Managed by crag — edit ~/.crag/AGENTS.md, not this fence.',
+    '     Precedence: specificity wins locally (rules above this fence outrank it for this',
+    '     project); safety rules from above win on conflict. -->',
+    '',
+    globalHuman,
+  ].join('\n');
+
+  const integ = verifyFence(content, 'global');   // throws on ambiguity
+  if (integ.tampered && !opts.forceFences) {
+    console.error('  \x1b[31m✗\x1b[0m AGENTS.md global fence was hand-edited since crag last wrote it.');
+    console.error('      Refusing to overwrite. Diff vs what crag would write:');
+    const diff = diffFenceBodies(integ.body, fenceBody);
+    if (diff) console.error(diff);
+    console.error('      Move the edit to the human zone (or ~/.crag/AGENTS.md), or re-run with --force-fences.');
+    return null;
+  }
+
+  const next = writeFence(content, 'global', fenceBody);
+  if (next !== content) {
+    atomicWrite(path.join(cwd, 'AGENTS.md'), next);
+    console.log('  \x1b[32m✓\x1b[0m AGENTS.md \x1b[2m(global fence inlined from ~/.crag/AGENTS.md)\x1b[0m');
+  }
+  return next;
+}
+
 function runGenerator(target, cwd, parsed, opts = {}) {
   // Satellite-class targets (claude/gemini/cline/zed/amazonq/aider/junie/goose/
   // kiro) route through the ONE shared renderer, which decides import-stub /
@@ -276,6 +394,10 @@ function runGenerator(target, cwd, parsed, opts = {}) {
       cwd,
       agentsMdInRun: !!opts.agentsMdInRun,
       importRef: opts.importRef,
+      // AGENTS.md-as-source: mirrors carry the AGENTS.md content VERBATIM
+      // (byte-deterministic; a re-render from parsed fields would drop
+      // human-zone text that only exists in the source).
+      sourceAgentsMd: opts.sourceAgentsMd || null,
     });
     return;
   }
@@ -285,7 +407,7 @@ function runGenerator(target, cwd, parsed, opts = {}) {
     case 'forgejo':    generateForgejo(cwd, parsed); break;
     case 'husky':      generateHusky(cwd, parsed); break;
     case 'pre-commit': generatePreCommitConfig(cwd, parsed); break;
-    case 'agents-md':  generateAgentsMd(cwd, parsed); break;
+    case 'agents-md':  generateAgentsMd(cwd, parsed, { forceFences: !!opts.forceFences }); break;
     case 'cursor':     generateCursorRules(cwd, parsed); break;
     case 'copilot':    generateCopilot(cwd, parsed); break;
     case 'continue':   generateContinue(cwd, parsed); break;
@@ -332,6 +454,76 @@ function computeArtifactSizes(parsed, targets) {
 }
 
 /**
+ * `crag compile --check` — the CI drift gate. Runs every real generator into
+ * a scratch temp directory (never the real cwd), pre-seeding it with the
+ * CURRENT on-disk copy of AGENTS.md and each target's current output so
+ * merge-aware generators (generateAgentsMd's fence-preserving branch,
+ * preserveCustomSections on structural targets) see the same baseline a real
+ * `crag compile` run would. The scratch output is then compared byte-for-byte
+ * against what's actually on disk. Zero writes to the real project, ever.
+ *
+ * Returns [{ target, path (relative), status: 'in-sync'|'drift'|'error', detail }].
+ */
+function computeCheckDiff(cwd, targets, parsed, opts = {}) {
+  const os = require('os');
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-compile-check-'));
+  const results = [];
+  // Silence generator console output during --check — only our own
+  // in-sync/drift summary should reach the terminal.
+  const realLog = console.log;
+  try {
+    const realAgentsMd = path.join(cwd, 'AGENTS.md');
+    if (fs.existsSync(realAgentsMd)) {
+      fs.copyFileSync(realAgentsMd, path.join(scratch, 'AGENTS.md'));
+    }
+    for (const t of targets) {
+      const outPath = planOutputPath(cwd, t);
+      if (outPath && fs.existsSync(outPath)) {
+        const dest = path.join(scratch, path.relative(cwd, outPath));
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.copyFileSync(outPath, dest);
+      }
+    }
+
+    console.log = () => {};
+    for (const t of targets) {
+      const outPath = planOutputPath(cwd, t);
+      const rel = outPath ? path.relative(cwd, outPath) : t;
+      const scratchPath = outPath ? path.join(scratch, path.relative(cwd, outPath)) : null;
+      let detail = null;
+      let status;
+      try {
+        runGenerator(t, scratch, parsed, {
+          agentsMdInRun: opts.agentsMdInRun,
+          forceFences: opts.forceFences,
+          sourceAgentsMd: opts.sourceAgentsMd,
+        });
+        const realExists = outPath ? fs.existsSync(outPath) : false;
+        const scratchExists = scratchPath ? fs.existsSync(scratchPath) : false;
+        if (!realExists && !scratchExists) {
+          status = 'in-sync'; // both correctly absent (e.g. a native-satellite skip)
+        } else if (realExists !== scratchExists) {
+          status = 'drift';
+          detail = realExists ? 'present on disk, would not be written' : 'missing on disk, would be written';
+        } else {
+          const real = fs.readFileSync(outPath);
+          const gen = fs.readFileSync(scratchPath);
+          status = real.equals(gen) ? 'in-sync' : 'drift';
+        }
+      } catch (err) {
+        status = 'error';
+        detail = err.message.split('\n')[0];
+      }
+      results.push({ target: t, path: rel, status, detail });
+    }
+  } finally {
+    console.log = realLog;
+    try { fs.rmSync(scratch, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
+  return results;
+}
+
+/**
  * Human-readable byte count: `"1.2 KB"`, `"456 B"`, `"12.8 KB"`. Kept
  * tiny on purpose — this is surface output, not a library function.
  */
@@ -356,4 +548,4 @@ function planOutputPath(cwd, target) {
   return path.join(cwd, ...entry.file.split('/'));
 }
 
-module.exports = { compile, ALL_TARGETS, planOutputPath, formatBytes, computeArtifactSizes, runGenerator };
+module.exports = { compile, ALL_TARGETS, planOutputPath, formatBytes, computeArtifactSizes, computeCheckDiff, runGenerator };
