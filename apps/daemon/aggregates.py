@@ -31,14 +31,18 @@ from fastapi import APIRouter
 _get_db = None
 _table_exists = None
 _claim_layer = None  # may be None if the claim layer isn't available
+_device_id = None    # Memory Sync v1: stable id of THIS device, if resolvable
 
 
-def bind(*, get_db, table_exists, claim_layer) -> None:
-    """Wire the daemon's DB accessors into this module. Called once at startup."""
-    global _get_db, _table_exists, _claim_layer
+def bind(*, get_db, table_exists, claim_layer, device_id=None) -> None:
+    """Wire the daemon's DB accessors into this module. Called once at startup.
+    `device_id` (Memory Sync v1) is optional so callers/tests that predate sync
+    keep working; when present it is surfaced in build_overview()."""
+    global _get_db, _table_exists, _claim_layer, _device_id
     _get_db = get_db
     _table_exists = table_exists
     _claim_layer = claim_layer
+    _device_id = device_id
 
 
 router = APIRouter()
@@ -76,6 +80,18 @@ def build_overview(conn, project: Optional[str] = None) -> dict:
     if _table_exists(conn, "claims"):
         counts["claims"] = trust["active_claims"]
 
+    # Memory Sync v1: how many synced principles await LOCAL re-verification.
+    synced_candidates = 0
+    if _table_exists(conn, "principles"):
+        try:
+            synced_candidates = conn.execute(
+                "SELECT COUNT(*) FROM principles WHERE status='candidate'"
+                + (" AND project = ?" if project else ""),
+                proj_params,
+            ).fetchone()[0]
+        except Exception:
+            synced_candidates = 0
+
     return {
         "trust_score": {"value": trust["value"], "verified": trust["verified"],
                         "active_claims": trust["active_claims"]},
@@ -83,6 +99,8 @@ def build_overview(conn, project: Optional[str] = None) -> dict:
         "needs_you": {"total": _needs_you_total(conn, project)},
         "today": _today_activity(conn, project),
         "health": {"daemon": "ok"},  # deep health lives in /stats + ops /infra
+        # Memory Sync v1: this device's stable identity + pending sync candidates.
+        "device": {"id": _device_id, "synced_candidates": synced_candidates},
         "generated_at": _now_iso(),
     }
 
@@ -240,6 +258,7 @@ def build_inbox(conn, project: Optional[str] = None, limit: int = 100) -> dict:
     items += _inbox_proposals(conn)
     items += _inbox_contradictions(conn)
     items += _inbox_stale_rules(conn, project)
+    items += _inbox_synced_candidates(conn, project)
     # Newest-first, stable; cap for payload sanity.
     items.sort(key=lambda i: i.get("created_at") or "", reverse=True)
     return {"items": items[: max(1, min(limit, 500))], "total": len(items)}
@@ -322,6 +341,66 @@ def _inbox_contradictions(conn) -> list:
     return out
 
 
+def _inbox_synced_candidates(conn, project: Optional[str]) -> list:
+    """Memory Sync v1 — principles that arrived from ANOTHER device and await
+    LOCAL grounding before they can become active/compile-eligible here.
+    "Insights and principles sync; truth does not": these are hypotheses this
+    device must re-verify, surfaced in Needs You so the operator sees what
+    another device is asserting that hasn't been proven locally yet."""
+    if not _table_exists(conn, "principles"):
+        return []
+    # The status='candidate' column ships with migration 035; degrade quietly
+    # on a pre-035 DB.
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(principles)").fetchall()}
+        if "status" not in cols or "origin_device_id" not in cols:
+            return []
+    except Exception:
+        return []
+    sql = ("SELECT id, content, project, origin_device_id, origin_hostname, "
+           "synced_at, sync_conflict_with FROM principles WHERE status='candidate'")
+    params: list = []
+    if project:
+        sql += " AND project = ?"
+        params.append(project)
+    out = []
+    for r in conn.execute(sql, params).fetchall():
+        d = dict(r)
+        verdict = "unverified-here"
+        if _claim_layer is not None:
+            try:
+                roll = _claim_layer.claim_rollup(conn, "principle", d["id"])
+                v = roll.get("verdict")
+                if v and v != "unverified":
+                    verdict = v
+            except Exception:
+                verdict = "unverified-here"
+        title = "Synced principle awaits local verification"
+        why = (f"Arrived via sync from {d.get('origin_hostname') or 'another device'} "
+               f"— must pass THIS device's grounding before it becomes active.")
+        if d.get("sync_conflict_with"):
+            why += (f" Overlaps local principle #{d['sync_conflict_with']} "
+                    "(candidate linked; local truth NOT overwritten).")
+        out.append({
+            "id": f"synced_candidate:{d['id']}",
+            "kind": "synced_candidate",
+            "title": title,
+            "why": why,
+            "evidence": {
+                "principle_id": d["id"],
+                "origin_device_id": d.get("origin_device_id"),
+                "origin_hostname": d.get("origin_hostname"),
+                "synced_at": d.get("synced_at"),
+                "liveness_verdict": verdict,
+                "conflict_with": d.get("sync_conflict_with"),
+            },
+            "actions": ["ground-now", "reject", "defer"],
+            "created_at": d.get("synced_at"),
+            "deadline": None,
+        })
+    return out
+
+
 def _inbox_stale_rules(conn, project: Optional[str]) -> list:
     """Compiled rules (principles) whose claim-health has drifted — the rule is
     live in governance but its evidence went stale, so it needs a re-distill."""
@@ -346,12 +425,26 @@ def _inbox_stale_rules(conn, project: Optional[str]) -> list:
 # Rules — the distilled-rule inventory (memory become law). The payoff view.
 # ----------------------------------------------------------------------------
 
+def _principle_active_filter(conn) -> str:
+    """Return " AND status='active'" iff the sync-candidacy column exists
+    (migration 035), else "". Keeps compiled-rule / export views free of synced
+    CANDIDATES ('truth does not sync') while degrading cleanly on a pre-035 DB
+    where every principle is implicitly active."""
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(principles)").fetchall()}
+        return " AND status='active'" if "status" in cols else ""
+    except Exception:
+        return ""
+
+
 def build_rules(conn, project: Optional[str] = None) -> dict:
     """Active principles with their live claim-health — the compiled governance
-    inventory. `stale=True` marks a rule whose evidence drifted."""
+    inventory. `stale=True` marks a rule whose evidence drifted. Synced
+    CANDIDATES are EXCLUDED — they are hypotheses, not compiled rules, until
+    they pass local grounding ('truth does not sync')."""
     if not _table_exists(conn, "principles"):
         return {"rules": []}
-    where = "WHERE superseded_by IS NULL"
+    where = "WHERE superseded_by IS NULL" + _principle_active_filter(conn)
     params: list = []
     if project:
         where += " AND project = ?"

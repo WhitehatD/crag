@@ -127,6 +127,18 @@ except ImportError as _cl_err:
     import builtins
     builtins.print(f"[daemon] claim_layer (grounding v3) not found ({_cl_err}) — running without claims")
 
+# Memory Sync v1: cross-device principle sync with LOCAL re-verification.
+# "Insights and principles sync; truth does not." Fail-soft: absent module ->
+# /sync/export + /sync/import simply don't mount.
+try:
+    import memory_sync as _memory_sync
+    import device_identity as _device_identity
+    _MEMORY_SYNC = True
+except ImportError as _ms_err:
+    _MEMORY_SYNC = False
+    import builtins
+    builtins.print(f"[daemon] memory_sync not found ({_ms_err}) — /sync/export /sync/import disabled")
+
 # Grounding v3 REV 3 — write-path governance (schema + secret-scan HARD gates,
 # advisory provenance, TRACE-style lifecycle resolver, staging router). Fail-soft
 # import: if absent the save path runs ungated exactly as before REV 3.
@@ -1890,6 +1902,46 @@ async def _grounding_sweep_loop() -> None:
                 n = await loop.run_in_executor(None, _sweep)
                 if n:
                     logger.info("grounding sweep: enqueued %d job(s) from flagged backlog", n)
+
+            # Memory Sync v1: promote synced CANDIDATES whose claims have now
+            # passed LOCAL grounding ('truth does not sync' — only local
+            # verification flips 'candidate' -> 'active'). Bounded, idempotent:
+            # try_promote_candidate is a no-op unless the rollup verdict is
+            # 'fresh'. A candidate whose claims fail locally simply stays a
+            # candidate, visible in Needs You.
+            if _MEMORY_SYNC and _CLAIM_LAYER:
+                def _promote():
+                    conn = get_db()
+                    try:
+                        if not _table_exists(conn, "principles"):
+                            return 0
+                        try:
+                            cols = {c[1] for c in conn.execute(
+                                "PRAGMA table_info(principles)").fetchall()}
+                        except Exception:
+                            return 0
+                        if "status" not in cols:
+                            return 0
+                        cand = conn.execute(
+                            "SELECT id FROM principles WHERE status='candidate' LIMIT 50"
+                        ).fetchall()
+                        promoted = 0
+                        for r in cand:
+                            res = _memory_sync.try_promote_candidate(
+                                conn, r["id"], claim_rollup=_claim_layer.claim_rollup)
+                            if res.get("promoted"):
+                                promoted += 1
+                        return promoted
+                    finally:
+                        conn.close()
+
+                try:
+                    p = await loop.run_in_executor(None, _promote)
+                    if p:
+                        logger.info("memory sync: promoted %d candidate(s) after local grounding", p)
+                except Exception as _pe:
+                    logger.debug("memory sync: candidate promotion sweep failed: %s", _pe)
+
             await asyncio.sleep(_GROUNDING_SWEEP_INTERVAL_S)
         except Exception as _se:
             logger.warning("grounding_sweep_loop: unhandled error: %s", _se)
@@ -2077,6 +2129,8 @@ try:
         get_db=get_db,
         table_exists=_table_exists,
         claim_layer=(_claim_layer if _CLAIM_LAYER else None),
+        # Memory Sync v1 — surface this device's stable id in /overview.
+        device_id=(_device_identity.get_device_id(DB_PATH) if _MEMORY_SYNC else None),
     )
     app.include_router(_aggregates.router)
 except ImportError as _agg_err:  # pragma: no cover
@@ -8836,6 +8890,17 @@ async def principles_export(
         conn = get_db()
         try:
             where = "WHERE superseded_by IS NULL"
+            # Memory Sync v1: synced CANDIDATES are never compile-eligible until
+            # they pass LOCAL grounding ('truth does not sync'). Exclude them
+            # from the distill back-edge. Fail-soft on a pre-035 DB (no status
+            # column -> every row is implicitly active).
+            try:
+                _pcols = {c[1] for c in conn.execute(
+                    "PRAGMA table_info(principles)").fetchall()}
+                if "status" in _pcols:
+                    where += " AND status='active'"
+            except Exception:
+                pass
             params: list = []
             if project:
                 where += " AND project = ?"
@@ -8876,6 +8941,89 @@ async def principles_export(
         "principles": principles,
         "as_of": datetime.now(timezone.utc).isoformat(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Memory Sync v1 — cross-device principle sync with LOCAL re-verification.
+# "Insights and principles sync; truth does not." A principle exported from
+# device A lands on device B as a CANDIDATE ('unverified-here') and must pass
+# B's OWN grounding before becoming compile-eligible / active on B. See
+# docs/memory-sync-v1.md for the full contract.
+# ---------------------------------------------------------------------------
+
+def _this_device_id() -> str:
+    """This device's stable id (generated once, persisted beside the DB)."""
+    return _device_identity.get_device_id(DB_PATH)
+
+
+class SyncImportBody(BaseModel):
+    """A memory-sync/v1 payload from ANOTHER device (the shape build_export
+    returns). Kept permissive — memory_sync.import_payload validates the schema
+    field and each principle defensively (fail-soft per row)."""
+    schema_version: str = Field("memory-sync/v1", alias="schema")
+    origin: dict = {}
+    generated_at: str = ""
+    cursor: str = ""
+    count: int = 0
+    principles: list = []
+
+    class Config:
+        populate_by_name = True
+
+
+if _MEMORY_SYNC:
+
+    @app.get("/sync/export")
+    async def sync_export(request: Request, since: str = "", limit: int = 500):
+        """Export locally-active principles + their atomic claims changed since
+        `since` (a monotonic '<updated_at>|<id>' cursor). Org-agnostic payload,
+        no local paths. The CLI relays this to crag-cloud for other devices."""
+        t0 = time.perf_counter()
+        device_id = _this_device_id()
+        host = _device_identity.hostname()
+
+        def _do():
+            conn = get_db()
+            try:
+                return _memory_sync.build_export(
+                    conn, device_id, host, since=since or None, limit=limit)
+            finally:
+                conn.close()
+
+        loop = asyncio.get_event_loop()
+        payload = await loop.run_in_executor(None, _do)
+        _log_request(request, "/sync/export", (time.perf_counter() - t0) * 1000)
+        return {"ok": True, **payload}
+
+    @app.post("/sync/import")
+    async def sync_import(request: Request, body: SyncImportBody):
+        """Import a memory-sync/v1 payload from another device. New principles
+        land as candidates ('unverified-here') that enter THIS device's
+        grounding queue; canonical claims LINK rather than duplicate; local
+        verified rows are never overwritten; re-import is a no-op."""
+        t0 = time.perf_counter()
+        device_id = _this_device_id()
+        payload = body.model_dump(by_alias=True)
+
+        def _do():
+            conn = get_db()
+            try:
+                enqueue = None
+                if _GROUNDING_V2 and _table_exists(conn, "grounding_jobs"):
+                    def enqueue(c, kind, pid):
+                        # Author a falsifier recipe for the candidate's claims,
+                        # then the reground/verify path runs them locally.
+                        return _gv2_enqueue_job(c, kind, pid, "author", priority=2)
+                return _memory_sync.import_payload(
+                    conn, payload, device_id, enqueue_grounding=enqueue)
+            finally:
+                conn.close()
+
+        loop = asyncio.get_event_loop()
+        result = await loop.run_in_executor(None, _do)
+        _log_request(request, "/sync/import", (time.perf_counter() - t0) * 1000)
+        status = 200 if result.get("ok") else 422
+        return JSONResponse(status_code=status, content=result)
 
 
 @app.get("/query/principles/{principle_id}")

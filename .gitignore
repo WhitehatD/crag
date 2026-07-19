@@ -53,3 +53,4 @@ Thumbs.db
 .vscode/
 .idea/
 .scratch-*/
+db/device_id
