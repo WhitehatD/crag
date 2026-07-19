@@ -3,10 +3,11 @@
 
 // Single-command version bump.
 // Usage:
-//   node scripts/bump-version.js patch   # 0.2.1 → 0.2.2
-//   node scripts/bump-version.js minor   # 0.2.1 → 0.3.0
-//   node scripts/bump-version.js major   # 0.2.1 → 1.0.0
-//   node scripts/bump-version.js 1.2.3   # explicit version
+//   node scripts/bump-version.js patch        # 0.2.1 → 0.2.2
+//   node scripts/bump-version.js minor        # 0.2.1 → 0.3.0
+//   node scripts/bump-version.js major        # 0.2.1 → 1.0.0
+//   node scripts/bump-version.js prerelease   # 1.0.0-alpha.1 → 1.0.0-alpha.2
+//   node scripts/bump-version.js 1.2.3        # explicit version
 //
 // What it does:
 //   1. Bumps package.json version
@@ -20,13 +21,13 @@
 const fs = require('fs');
 const path = require('path');
 
-const VALID_BUMPS = new Set(['patch', 'minor', 'major']);
+const VALID_BUMPS = new Set(['patch', 'minor', 'major', 'prerelease']);
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([a-zA-Z0-9.]+))?$/;
 
 function bumpSemver(current, kind) {
   const m = current.match(SEMVER_RE);
   if (!m) throw new Error(`invalid current version: ${current}`);
-  let [, major, minor, patch] = m;
+  let [, major, minor, patch, pre] = m;
   major = Number(major);
   minor = Number(minor);
   patch = Number(patch);
@@ -35,6 +36,23 @@ function bumpSemver(current, kind) {
     case 'patch': return `${major}.${minor}.${patch + 1}`;
     case 'minor': return `${major}.${minor + 1}.0`;
     case 'major': return `${major + 1}.0.0`;
+    case 'prerelease': {
+      // Bump the trailing numeric identifier of the prerelease suffix
+      // (alpha.1 → alpha.2). Auto-release uses this instead of patch/minor
+      // whenever the current version already carries a prerelease tag, so
+      // a 1.0.0-alpha.N series never accidentally jumps to 1.0.1 or 1.1.0.
+      if (!pre) {
+        throw new Error(`cannot bump prerelease: ${current} has no prerelease suffix`);
+      }
+      const parts = pre.split('.');
+      const last = parts[parts.length - 1];
+      if (/^\d+$/.test(last)) {
+        parts[parts.length - 1] = String(Number(last) + 1);
+      } else {
+        parts.push('1');
+      }
+      return `${major}.${minor}.${patch}-${parts.join('.')}`;
+    }
     default: throw new Error(`unknown bump kind: ${kind}`);
   }
 }
@@ -103,7 +121,7 @@ function bumpChangelog(newVersion) {
 function main() {
   const arg = process.argv[2];
   if (!arg) {
-    console.error('usage: node scripts/bump-version.js <patch|minor|major|X.Y.Z>');
+    console.error('usage: node scripts/bump-version.js <patch|minor|major|prerelease|X.Y.Z>');
     process.exit(2);
   }
 

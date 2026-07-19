@@ -1,6 +1,6 @@
 {
   "name": "@whitehatd/crag",
-  "version": "0.6.7",
+  "version": "1.0.0-alpha.1",
   "description": "Make every AI agent obey your codebase. One governance.md → compiled to CI, hooks, and every agent. No drift.",
   "bin": {
     "crag": "bin/crag.js",
@@ -10,7 +10,8 @@
     "test": "node test/all.js",
     "release:patch": "node scripts/bump-version.js patch",
     "release:minor": "node scripts/bump-version.js minor",
-    "release:major": "node scripts/bump-version.js major"
+    "release:major": "node scripts/bump-version.js major",
+    "release:prerelease": "node scripts/bump-version.js prerelease"
   },
   "keywords": [
     "claude-code",

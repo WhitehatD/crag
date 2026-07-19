@@ -10,7 +10,7 @@ const { cliError, cliWarn, EXIT_USER, requireGovernance, readFileOrExit } = requ
 const { requireAuth, readCredentials } = require('../cloud/auth');
 const { apiRequest } = require('../cloud/client');
 const { parseGovernance } = require('../governance/parse');
-const { engineUrl, getJson, printDownHint } = require('./cockpit-client');
+const { engineUrl, getJson, postJson, printDownHint } = require('./cockpit-client');
 
 /**
  * crag sync — synchronize governance.md and verified-memory with crag cloud.
@@ -23,11 +23,27 @@ const { engineUrl, getJson, printDownHint } = require('./cockpit-client');
  *   crag sync --memory     Push a verified-memory snapshot (trust + rules) to cloud
  *   crag sync --force      Force overwrite on conflict (with --push or --pull)
  *   crag sync --json       Machine-readable output (with --memory)
+ *
+ *   crag sync push         Memory Sync v1: engine export -> cloud sync-push
+ *   crag sync pull         Memory Sync v1: cloud sync-pull -> engine import
+ *
+ * `push`/`pull` are POSITIONAL subverbs (distinct from the `--push`/`--pull`
+ * FLAGS above, which drive the older governance.md snapshot sync). They
+ * implement the device<->cloud memory bridge documented in
+ * anchor/docs/memory-sync-v1.md — additive, does not change any existing
+ * `crag sync` behavior.
  */
 async function sync(args) {
   validateFlags('sync', args, {
     boolean: ['--push', '--pull', '--status', '--memory', '--force', '--json'],
   });
+
+  // Positional subverb, e.g. `crag sync push --json`. `args[0]` is the
+  // literal command name 'sync' here (bin/crag.js passes the full argv,
+  // not sliced) so it must be excluded from the search.
+  const sub = args.find((a) => !a.startsWith('-') && a !== 'sync');
+  if (sub === 'push') return syncPushMemory(args);
+  if (sub === 'pull') return syncPullMemory(args);
 
   if (args.includes('--memory')) return syncMemory(args);
   if (args.includes('--push')) return syncPush(args);
@@ -418,4 +434,151 @@ function memorySoftError(message, asJson) {
   process.exitCode = EXIT_USER;
 }
 
-module.exports = { sync, detectRepo, deviceId };
+// ── Memory Sync v1 — `crag sync push` / `crag sync pull` ──────────────────
+//
+// Implements the CLI verb contract from anchor/docs/memory-sync-v1.md §7:
+// the device<->cloud relay that carries VERIFIED insights/principles (never
+// raw truth) between two devices in the same crag-cloud org. Two
+// INDEPENDENT watermarks are involved (memory-sync-v1.md §2) and both are
+// persisted here, in this repo's .crag/sync-state.json:
+//
+//   exportCursor — the ENGINE's own high-water mark over
+//                  principles(updated_at, id) on THIS device. Passed back
+//                  as `?since=` on the next `GET /sync/export`.
+//   pullCursor   — the RELAY's plain bigserial row-id watermark over
+//                  memory_sync_payloads, scoped to (org, this device).
+//                  Passed back as `?since=` on the next
+//                  `GET /api/memory/sync-pull`. Has nothing to do with
+//                  exportCursor — the cloud never inspects payload.cursor.
+//
+// Reuses the exact engine-down / not-logged-in / auth plumbing as
+// syncMemory() above (same soft-exit idiom, same Windows libuv rationale).
+
+const SYNC_STATE_REL = ['.crag', 'sync-state.json'];
+
+/** Read this repo's local sync watermarks. Missing/invalid -> {}. */
+function readSyncState(cwd) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(cwd, ...SYNC_STATE_REL), 'utf-8'));
+  } catch {
+    return {};
+  }
+}
+
+/** Persist this repo's local sync watermarks (merge, not replace). */
+function writeSyncState(cwd, patch) {
+  const dir = path.join(cwd, SYNC_STATE_REL[0]);
+  fs.mkdirSync(dir, { recursive: true });
+  const state = { ...readSyncState(cwd), ...patch };
+  fs.writeFileSync(path.join(cwd, ...SYNC_STATE_REL), JSON.stringify(state, null, 2) + '\n', 'utf-8');
+  return state;
+}
+
+/**
+ * crag sync push — engine GET /sync/export?since=<exportCursor>
+ *                  -> cloud POST /api/memory/sync-push {device_id, payload}
+ *                  -> persist payload.cursor as the new exportCursor.
+ */
+async function syncPushMemory(args) {
+  const asJson = args.includes('--json');
+  const cwd = process.cwd();
+  const url = engineUrl();
+  const state = readSyncState(cwd);
+
+  const q = state.exportCursor ? `?since=${encodeURIComponent(state.exportCursor)}` : '';
+  const envelope = await getJson(url, `/sync/export${q}`);
+  if (!envelope) return memoryEngineDown(url, asJson);
+
+  const creds = readCredentials();
+  if (!creds || !creds.token) return memorySoftError('not logged in. Run crag login first.', asJson);
+
+  const device_id = deviceId();
+
+  let result;
+  try {
+    result = await apiRequest('POST', '/api/memory/sync-push', {
+      token: creds.token,
+      body: { device_id, payload: envelope },
+    });
+  } catch (err) {
+    return memorySoftError(`sync push failed: ${err.message}`, asJson);
+  }
+
+  const newCursor = envelope.cursor != null ? envelope.cursor : (state.exportCursor || null);
+  writeSyncState(cwd, { exportCursor: newCursor });
+
+  const count = typeof envelope.count === 'number' ? envelope.count : (Array.isArray(envelope.principles) ? envelope.principles.length : 0);
+
+  if (asJson) {
+    console.log(JSON.stringify({ ok: true, pushed: count, cursor: newCursor, pushId: result && result.id }));
+    return;
+  }
+
+  const G = '\x1b[32m'; const B = '\x1b[1m'; const D = '\x1b[2m'; const X = '\x1b[0m';
+  console.log(`\n  ${B}crag sync push${X}\n`);
+  console.log(`  ${G}\u2713${X} pushed ${count} principle${count === 1 ? '' : 's'} to cloud`);
+  console.log(`  ${D}Cursor${X}    ${newCursor || '(none — nothing exported yet)'}`);
+  console.log('');
+}
+
+/**
+ * crag sync pull — cloud GET /api/memory/sync-pull?device_id=&since=<pullCursor>
+ *                  -> for each payload row, engine POST /sync/import
+ *                  -> persist response.next_since as the new pullCursor.
+ */
+async function syncPullMemory(args) {
+  const asJson = args.includes('--json');
+  const cwd = process.cwd();
+  const url = engineUrl();
+  const state = readSyncState(cwd);
+
+  const creds = readCredentials();
+  if (!creds || !creds.token) return memorySoftError('not logged in. Run crag login first.', asJson);
+
+  const device_id = deviceId();
+  const since = state.pullCursor != null ? state.pullCursor : 0;
+
+  let result;
+  try {
+    result = await apiRequest(
+      'GET',
+      `/api/memory/sync-pull?device_id=${encodeURIComponent(device_id)}&since=${encodeURIComponent(since)}`,
+      { token: creds.token },
+    );
+  } catch (err) {
+    return memorySoftError(`sync pull failed: ${err.message}`, asJson);
+  }
+
+  const payloads = Array.isArray(result.payloads) ? result.payloads : [];
+
+  let imported = 0;
+  let linked = 0;
+  let candidates = 0;
+  for (const row of payloads) {
+    const imp = await postJson(url, '/sync/import', row.payload);
+    if (!imp) return memoryEngineDown(url, asJson);
+    imported += typeof imp.imported === 'number' ? imp.imported : 0;
+    linked += typeof imp.linked === 'number' ? imp.linked : 0;
+    candidates += typeof imp.candidates === 'number' ? imp.candidates : 0;
+  }
+
+  const nextSince = result.next_since != null ? result.next_since : since;
+  writeSyncState(cwd, { pullCursor: nextSince });
+
+  if (asJson) {
+    console.log(JSON.stringify({ ok: true, payloads: payloads.length, imported, linked, candidates, cursor: nextSince }));
+    return;
+  }
+
+  const G = '\x1b[32m'; const B = '\x1b[1m'; const D = '\x1b[2m'; const X = '\x1b[0m';
+  console.log(`\n  ${B}crag sync pull${X}\n`);
+  console.log(`  ${G}\u2713${X} pulled ${payloads.length} payload${payloads.length === 1 ? '' : 's'} from cloud`);
+  console.log(`  ${D}Imported${X}  ${imported}   ${D}Linked${X}  ${linked}   ${D}Candidates${X}  ${candidates}`);
+  console.log(`  ${D}Cursor${X}    ${nextSince}`);
+  console.log('');
+}
+
+module.exports = {
+  sync, detectRepo, deviceId, readSyncState, writeSyncState,
+  syncPushMemory, syncPullMemory,
+};

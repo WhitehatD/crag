@@ -161,7 +161,7 @@ crag audit --memory   # add the claim-health axis to audit
 
 ## Commands
 
-Regenerated from `crag --help` (v0.6.7):
+Regenerated from `crag --help` (v1.0.0-alpha.1):
 
 | Command | What it does |
 |---|---|
@@ -186,6 +186,7 @@ Regenerated from `crag --help` (v0.6.7):
 | `crag hooks install` | Wire SessionStart/SessionEnd into `.claude/settings.json` |
 | `crag workspace` | Monorepo map: workspace type, members, governance hierarchy |
 | `crag login` / `sync` / `team` | crag cloud: sync governance + verified-memory snapshots to [app.crag.sh](https://app.crag.sh) |
+| `crag sync push` / `crag sync pull` | Device↔cloud memory bridge: relay verified insights/principles through your org (see [memory-sync-v1](./anchor/docs/memory-sync-v1.md)) |
 
 <details>
 <summary><b>All compile targets (registry)</b></summary>

@@ -190,10 +190,22 @@ jobs:
 
           echo "Checking if $PKG_NAME@$VERSION is already on npm..."
           if npm view "$PKG_NAME@$VERSION" version >/dev/null 2>&1; then
-            echo "::notice::Version $VERSION is already published — auto-bumping patch"
+            # Prerelease-aware bump: a version carrying a "-" suffix (e.g.
+            # 1.0.0-alpha.1) is in an alpha/beta/rc series. Auto-bumping
+            # `patch` on top of that would silently jump 1.0.0-alpha.1 ->
+            # 1.0.1, abandoning the prerelease line. Instead bump the
+            # prerelease's own counter (alpha.1 -> alpha.2) so the series
+            # stays a series until a maintainer explicitly runs
+            # `npm run release:minor|major` to graduate it.
+            if [[ "$VERSION" == *-* ]]; then
+              BUMP_KIND="prerelease"
+            else
+              BUMP_KIND="patch"
+            fi
+            echo "::notice::Version $VERSION is already published — auto-bumping $BUMP_KIND"
 
             # Bump package.json + CHANGELOG.md via the existing script.
-            node scripts/bump-version.js patch
+            node scripts/bump-version.js "$BUMP_KIND"
 
             NEW_VERSION=$(node -p "require('./package.json').version")
             echo "Bumped $VERSION → $NEW_VERSION"
@@ -302,7 +314,20 @@ jobs:
         run: npm pack --dry-run
 
       - name: Publish to npm with SLSA provenance
-        run: npm publish --access=public --provenance
+        shell: bash
+        run: |
+          VERSION="${{ needs.gates.outputs.version }}"
+          if [[ "$VERSION" == *-* ]]; then
+            # Prerelease (e.g. 1.0.0-alpha.1) — publish under the `alpha`
+            # dist-tag so `npm install @whitehatd/crag` (no tag) does NOT
+            # default to it via npm's normal "latest wins" rule. Whether
+            # `latest` also gets repointed at it is a separate, explicit
+            # decision made in the next step.
+            echo "::notice::Publishing prerelease $VERSION with --tag alpha"
+            npm publish --access=public --provenance --tag alpha
+          else
+            npm publish --access=public --provenance
+          fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
@@ -321,6 +346,28 @@ jobs:
             sleep 15
           done
           echo "::warning::Registry did not confirm within 90s. The publish likely succeeded; verify manually."
+
+      - name: Point npm 'latest' dist-tag at this prerelease
+        if: contains(needs.gates.outputs.version, '-')
+        shell: bash
+        run: |
+          VERSION="${{ needs.gates.outputs.version }}"
+          PKG_NAME=$(node -p "require('./package.json').name")
+          # Operator decision (2026-07-19): during the 1.0.0-alpha.* series
+          # we deliberately ride BOTH dist-tags — `alpha` (set by the publish
+          # step above) AND `latest` — with the same version. Rationale: the
+          # prior 0.6.x line has a near-zero install base, so there is
+          # nobody to protect from an "unstable" latest; keeping `latest`
+          # pinned at 0.6.8 would mean the plain `npm install -g
+          # @whitehatd/crag` (no tag) silently installs a stale pre-loop
+          # build while the actual product moved on. Revisit this the
+          # moment 1.0.0 GA ships (drop this step; `latest` then means
+          # exactly what it says) or if the install base grows enough that
+          # an accidental alpha install becomes a real support burden.
+          npm dist-tag add "$PKG_NAME@$VERSION" latest
+          echo "::notice::$PKG_NAME@$VERSION tagged both 'alpha' and 'latest' (operator decision, see workflow comment)"
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Configure git identity
         shell: bash

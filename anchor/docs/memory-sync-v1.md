@@ -187,7 +187,7 @@ envelope.
 - **Deletion / retraction propagation** — a principle superseded or deleted on
   A does not currently un-sync a candidate already landed on B.
 
-## 7. CLI verb contract (future — for whoever implements `crag sync`)
+## 7. CLI verb contract (implemented — `crag sync push` / `crag sync pull`)
 
 ```
 crag sync push   =  engine GET /sync/export?since=<local engine cursor>
@@ -203,7 +203,10 @@ crag sync pull   =  cloud GET /api/memory/sync-pull?device_id=<mine>&since=<loca
 
 Both watermarks (§2) are local CLI state — the engine and cloud each expose a
 stateless windowed query; nothing server-side remembers "what device B has
-already seen" beyond the relay's own row ids.
+already seen" beyond the relay's own row ids. Local state lives at
+`.crag/sync-state.json` (`exportCursor` / `pullCursor`). Implementation:
+`src/commands/sync.js` (`syncPushMemory` / `syncPullMemory`); tests:
+`test/sync-memory.test.js`.
 
 ## 8. Reference implementation
 

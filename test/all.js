@@ -40,16 +40,29 @@ if (filters.length > 0) {
 
 console.log(`\nRunning ${testFiles.length} test file(s)...`);
 
-const start = Date.now();
-for (const file of testFiles) {
-  require(path.join(testDir, file));
-}
-const elapsed = Date.now() - start;
+async function main() {
+  const start = Date.now();
+  for (const file of testFiles) {
+    // Most test files run fully synchronously (or fire-and-forget async
+    // tests that don't touch shared global state, e.g. process.env/cwd).
+    // A few files serialize env-mutating async tests internally and export
+    // the completion promise (see distill.test.js / sync-memory.test.js) —
+    // await it here so those files' process.chdir()/env mutations can never
+    // interleave with the NEXT required file's.
+    const result = require(path.join(testDir, file));
+    if (result && typeof result.then === 'function') {
+      await result;
+    }
+  }
+  const elapsed = Date.now() - start;
 
-// Summary
-if (process.exitCode === 1) {
-  console.error(`\n\x1b[31m✗ Some tests failed\x1b[0m (${elapsed}ms)\n`);
-  process.exit(1);
-} else {
-  console.log(`\n\x1b[32m✓ All tests passed\x1b[0m (${elapsed}ms)\n`);
+  // Summary
+  if (process.exitCode === 1) {
+    console.error(`\n\x1b[31m✗ Some tests failed\x1b[0m (${elapsed}ms)\n`);
+    process.exit(1);
+  } else {
+    console.log(`\n\x1b[32m✓ All tests passed\x1b[0m (${elapsed}ms)\n`);
+  }
 }
+
+main();
