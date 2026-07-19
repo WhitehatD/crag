@@ -1,9 +1,14 @@
 # crag Anchor
 
-> **Unit tests for memory.** The verified-memory engine for [crag](https://crag.sh):
-> every memory an AI agent saves is decomposed into atomic claims, each claim gets an
-> executable falsifier, and a grounding loop re-verifies them against reality —
-> so recall returns *verified* facts, not stale notes.
+> **Unit tests for your agent's memory.** Every memory an AI agent saves is
+> decomposed into atomic claims, each claim gets an executable falsifier, and a
+> grounding loop re-verifies them against reality — so recall returns *verified*
+> facts, not stale notes.
+
+> 🧠 **Part of [crag](../README.md) — the memory engine of the loop.** crag is one
+> tool that captures agent lessons → verifies them against reality → compiles only
+> the proven ones into every agent's rules. Anchor is step 2: *verify*. Standalone
+> and monorepo layout: [`../README.md`](../README.md).
 
 ![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)
 ![Python: 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)

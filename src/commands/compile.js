@@ -476,6 +476,18 @@ function computeCheckDiff(cwd, targets, parsed, opts = {}) {
     if (fs.existsSync(realAgentsMd)) {
       fs.copyFileSync(realAgentsMd, path.join(scratch, 'AGENTS.md'));
     }
+    // Seed the runtime-detection manifests generators read from cwd
+    // (detectNodeVersion/detectPythonVersion/detectJavaVersion/... in the
+    // CI generators). Without these, scratch generation detects no runtime
+    // versions and reports false drift against the real compile output.
+    const DETECTION_MANIFESTS = [
+      'package.json', 'pyproject.toml', 'build.gradle.kts', 'build.gradle',
+      'pom.xml', 'go.mod', 'Cargo.toml', '.nvmrc', '.python-version',
+    ];
+    for (const m of DETECTION_MANIFESTS) {
+      const src = path.join(cwd, m);
+      if (fs.existsSync(src)) fs.copyFileSync(src, path.join(scratch, m));
+    }
     for (const t of targets) {
       const outPath = planOutputPath(cwd, t);
       if (outPath && fs.existsSync(outPath)) {
