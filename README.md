@@ -143,6 +143,7 @@ agent failure → insight → atomic claims, each with an executable test
 - A lesson becomes law only after its test has been re-run against reality. **Stale claims stop counting by omission** — no rot, no manual cleanup.
 - Recall returns a per-hit **liveness verdict** (`fresh` / `aging` / `unverified` / `revalidating` / `stale`) so the agent knows what to discount. Trust is *how recently a claim was re-grounded against reality*, not a number that only rises.
 - Every rule answers `crag why <id>` with its full evidence chain: session → insight → claim → verification → principle → rule.
+- Trust ramps as claims verify against reality — a new corpus starts low by design, not by bug; it climbs as grounding re-runs tests against your live system.
 
 **Memory rules are never committed to your repo.** They ride requests via Gate, and land machine-locally in `.crag/AGENTS.local.md` (git-ignored automatically). Your teammates never see your personal, machine-verified lessons in a diff — but your agents always do.
 
