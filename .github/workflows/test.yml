@@ -134,6 +134,72 @@ jobs:
           fi
           echo "OK: gate has no import of anchor/"
 
+  author-identity:
+    name: Author identity guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Verify commit authors/committers are allowlisted
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Author/committer emails allowed on this repo's commits. Co-author
+          # trailers (Co-Authored-By: Claude <noreply@anthropic.com>) are NOT
+          # git author/committer identity — `git log --format='%ae%n%ce'`
+          # never surfaces trailer text, so noreply@anthropic.com is
+          # intentionally absent from this list. Array (not a multi-line
+          # string) so no line accidentally carries baked-in YAML/shell
+          # indentation into the compared value.
+          allowlist=(
+            "alexc.forbusiness@gmail.com"
+            "41898282+github-actions[bot]@users.noreply.github.com"
+          )
+
+          range="origin/master..HEAD"
+          # Push-to-master: by the time this job checks out, origin/master
+          # already IS HEAD (the push already landed), so the range is empty
+          # and `git log` prints nothing. That's a pass, not a bypass — guard
+          # explicitly so an empty result never trips `set -e` or reads as a
+          # false failure.
+          emails="$(git log --format='%ae%n%ce' "$range" 2>/dev/null | sort -u || true)"
+
+          if [ -z "$emails" ]; then
+            echo "OK: no commits in range $range (push-to-master or empty compare) — nothing to check."
+            exit 0
+          fi
+
+          echo "Author/committer emails in range:"
+          echo "$emails"
+
+          strays=""
+          while IFS= read -r email; do
+            [ -z "$email" ] && continue
+            found=0
+            for allowed in "${allowlist[@]}"; do
+              if [ "$email" = "$allowed" ]; then
+                found=1
+                break
+              fi
+            done
+            if [ "$found" -eq 0 ]; then
+              strays="${strays}${email}"$'\n'
+            fi
+          done <<< "$emails"
+
+          if [ -n "$strays" ]; then
+            echo "FAIL: non-allowlisted author/committer email(s):"
+            echo "$strays"
+            echo "Allowlisted emails:"
+            printf '  %s\n' "${allowlist[@]}"
+            exit 1
+          fi
+
+          echo "OK: all commit authors/committers are allowlisted."
+
   gates:
     name: Governance gates + tests (Node ${{ matrix.node }} on ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
