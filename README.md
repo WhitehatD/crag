@@ -201,13 +201,15 @@ Full results: [`benchmarks/leaderboard.md`](./benchmarks/leaderboard.md) · [Liv
 
 ## The ecosystem
 
-Three sovereign pieces. Versioned contracts, no import dependencies, each valuable alone:
+"crag = the loop": three sovereign pieces, one monorepo. Each has a versioned contract, none imports another's code, each is valuable alone:
 
-| Piece | Role | Status |
-|---|---|---|
-| **crag** (this repo) | The deterministic compiler + CLI + MCP gateway. Governance in, exactly-what-your-tools-read out. | Shipping |
-| **[crag Anchor](https://github.com/WhitehatD/crag-anchor)** | Verified memory: claims with executable predicates, grounding against reality, trust scores, an embedded console. | Shipping |
-| **crag Gate** | The enforcement gateway: an OpenAI-compatible proxy that injects your compiled rules into *every* model request — the agent can't skip a rule that rides the request itself. | In design |
+| Piece | Path | Role | Status |
+|---|---|---|---|
+| **crag CLI** | repo root (`bin/`, `src/`) | The deterministic compiler + CLI + MCP gateway. Governance in, exactly-what-your-tools-read out. | Shipping |
+| **crag Anchor** | `anchor/` | Verified memory: claims with executable predicates, grounding against reality, trust scores, an embedded console. Published separately as `crag-anchor` (PyPI). | Shipping |
+| **crag Gate** | `gate/` | The enforcement gateway: an OpenAI-compatible proxy that injects your compiled rules into *every* model request — the agent can't skip a rule that rides the request itself. Published separately as `@whitehatd/crag-gate`. | Shipping |
+
+`anchor/` and `gate/` are excluded from the `@whitehatd/crag` npm package (they ship in this source tree only, for dogfooding via `crag up`/`crag down`); packaged users install the organs separately. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the sovereignty rule (no cross-organ imports — contracts only).
 
 Plus: [VS Code extension](https://marketplace.visualstudio.com/items?itemName=whitehatd.vscode-crag) · [crag.nvim](https://github.com/WhitehatD/crag.nvim) · [GitHub Action](https://github.com/WhitehatD/crag-audit-action) · [app.crag.sh](https://app.crag.sh) cloud console.
 
