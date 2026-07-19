@@ -247,8 +247,11 @@ async function testGitignorePreservesExistingContent() {
   });
 }
 
-// Serialize the env-mutating async tests (see NOTE above).
-(async () => {
+// Serialize the env-mutating async tests (see NOTE above). Exported so a
+// runner-level await (test/all.js) can block on completion before requiring
+// the next test file — otherwise this chain keeps mutating process.env/cwd
+// concurrently with any later file that does the same (e.g. sync-memory.test.js).
+module.exports = (async () => {
   await asyncTest('runDistill: no backend configured -> configured:false, no-op', testNoBackend);
   await asyncTest('runDistill --check: reports would-write WITHOUT touching disk or AGENTS.md', testCheckNoWrite);
   await asyncTest('runDistill (write): produces annotated AGENTS.local.md files, omits stale, gitignores them', testWriteProducesLocalMemoryFiles);

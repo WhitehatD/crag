@@ -113,6 +113,9 @@ function printUsage() {
     crag sync --memory                Push verified-memory snapshot (trust + rules) to cloud
     crag sync --force                 Force overwrite on conflict
 
+    crag sync push                    Memory Sync v1: engine export -> cloud (device<->org relay)
+    crag sync pull                    Memory Sync v1: cloud -> engine import (candidates, re-grounded locally)
+
     crag team                         Show current team
     crag team create <name>           Create a team
     crag team join <code>             Join with invite code
