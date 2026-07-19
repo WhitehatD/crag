@@ -35,7 +35,7 @@ function printUsage() {
     crag audit          Inspect umbrella: drift, gate reality, fences, environment
     crag hook install   Install pre-commit hook (auto-recompile on governance change)
     crag mcp             Start the crag-mcp gateway (governance tools + opt-in memory federation)
-    crag distill         Render verified memory principles into the AGENTS.md memory fence
+    crag distill         Render verified memory principles into .crag/AGENTS.local.md (Gate's local memory file)
     crag distill --check   Preview would-change diff without writing (CI-safe)
     crag distill --migrate Legacy: opt into the retired composed model (use \`crag migrate\` instead)
     crag memory up       Start the crag-anchor memory backend + wire .crag/mcp.json
@@ -118,8 +118,10 @@ function printUsage() {
 
   Governance is compiled, not hardcoded. AGENTS.md is the single human-edited
   source AND the canonical artifact: your free text is sacred; machine content
-  lives only in the managed crag:gates / crag:memory fences (\`crag analyze\` /
-  \`crag distill\`). \`crag compile\` derives every satellite + CI gate from it.
+  lives only in the managed crag:gates fence (\`crag analyze\`). \`crag compile\`
+  derives every satellite + CI gate from it. Memory principles never render
+  into a committed file — \`crag distill\` writes them to the machine-local
+  .crag/AGENTS.local.md that Gate (the local LLM gateway) reads per-request.
   Legacy repos: \`crag migrate\` folds .claude/governance.md in — nothing lost.
   `);
 }

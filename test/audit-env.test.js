@@ -374,6 +374,51 @@ test('audit --env: Environment section reports node and git', () => {
   assert.ok(envSection.checks.some(c => c.name === 'node version' && c.status === 'pass'));
 });
 
+// --- Gate routing check ---
+test('audit --env: Gate routing warns unset, passes when ANTHROPIC_BASE_URL points at Gate', () => {
+  const dir = mkProject({ 'README.md': 'x' });
+  fs.mkdirSync(path.join(dir, '.crag'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.crag', 'config.json'), JSON.stringify({ targets: ['claude'] }));
+
+  const unrouted = runDiagnostics(dir, { env: {} });
+  assert.strictEqual(statusOf(unrouted, 'Gate routing', 'Claude Code: routed through Gate'), 'warn');
+  const unroutedCheck = unrouted.sections.find(s => s.title === 'Gate routing').checks[0];
+  assert.strictEqual(unroutedCheck.fix, 'set ANTHROPIC_BASE_URL=http://localhost:8790');
+
+  const routed = runDiagnostics(dir, { env: { ANTHROPIC_BASE_URL: 'http://localhost:8790' } });
+  assert.strictEqual(statusOf(routed, 'Gate routing', 'Claude Code: routed through Gate'), 'pass');
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('audit --env: Gate routing reports unknown (warn, not fail) for undetectable harnesses', () => {
+  const dir = mkProject({ 'README.md': 'x' });
+  fs.mkdirSync(path.join(dir, '.crag'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.crag', 'config.json'), JSON.stringify({ targets: ['gemini'] }));
+
+  const report = runDiagnostics(dir, { env: {} });
+  const section = report.sections.find(s => s.title === 'Gate routing');
+  const check = section.checks[0];
+  assert.strictEqual(check.status, 'warn');
+  assert.ok(/unknown routing mechanism/i.test(check.detail));
+  assert.ok(section.checks.every(c => c.status !== 'fail'), 'Gate routing must never contribute a fail');
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('audit --env: Gate routing excludes structural/CI targets entirely', () => {
+  const dir = mkProject({ 'README.md': 'x' });
+  fs.mkdirSync(path.join(dir, '.crag'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.crag', 'config.json'), JSON.stringify({ targets: ['github', 'husky', 'agents-md'] }));
+
+  const report = runDiagnostics(dir, { env: {} });
+  const section = report.sections.find(s => s.title === 'Gate routing');
+  assert.strictEqual(section.checks.length, 1, 'no harnesses left after excluding structural targets');
+  assert.ok(/no compiled harness targets detected/i.test(section.checks[0].detail));
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 // --- Summary counts ---
 test('audit --env: summary counts add up correctly', () => {
   const dir = mkProject({ 'README.md': 'x' });

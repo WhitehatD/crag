@@ -190,18 +190,21 @@ async function testCheckNoWrite() {
     assert.ok(!proj.wrote && !user.wrote, '--check must not write');
 
     // Nothing on disk
-    assert.ok(!fs.existsSync(path.join(scratch, '.crag', 'governance.gen.md')));
-    assert.ok(!fs.existsSync(path.join(home, '.crag', 'governance.gen.md')));
+    assert.ok(!fs.existsSync(path.join(scratch, '.crag', 'AGENTS.local.md')));
+    assert.ok(!fs.existsSync(path.join(home, '.crag', 'AGENTS.local.md')));
+    // --check must never touch AGENTS.md either (memory rules never render
+    // into a committed file — Gate delivers them per-request instead).
+    assert.ok(!fs.existsSync(path.join(scratch, 'AGENTS.md')));
   });
 }
 
-async function testWriteProducesGen() {
+async function testWriteProducesLocalMemoryFiles() {
   await withMockBackend(E2E_PRINCIPLES, async ({ scratch, home }) => {
     const result = await runDistill({ cwd: scratch, check: false });
     assert.ok(result.layers.every((l) => l.wrote), `expected both layers written, got ${JSON.stringify(result.layers)}`);
 
-    const projPath = path.join(scratch, '.crag', 'governance.gen.md');
-    const userPath = path.join(home, '.crag', 'governance.gen.md');
+    const projPath = path.join(scratch, '.crag', 'AGENTS.local.md');
+    const userPath = path.join(home, '.crag', 'AGENTS.local.md');
     assert.ok(fs.existsSync(projPath) && fs.existsSync(userPath));
 
     const proj = fs.readFileSync(projPath, 'utf-8');
@@ -209,18 +212,45 @@ async function testWriteProducesGen() {
     assert.ok(user.includes('principle:12'), 'universal principle in user layer');
     assert.ok(proj.includes('principle:34'), 'project principle in project layer');
     assert.ok(!proj.includes('principle:56') && !user.includes('principle:56'), 'stale principle #56 omitted everywhere');
-    assert.ok(proj.includes('DO NOT EDIT BY HAND'), 'gen file carries the managed banner');
+    assert.ok(proj.includes('DO NOT EDIT BY HAND'), 'the local memory file carries the managed banner');
+
+    // Never rendered into AGENTS.md — Gate owns delivery, not a committed file.
+    assert.ok(!fs.existsSync(path.join(scratch, 'AGENTS.md')));
+
+    // .gitignore gets a managed entry so the machine-local file is never
+    // accidentally committed.
+    const gitignore = fs.readFileSync(path.join(scratch, '.gitignore'), 'utf-8');
+    assert.match(gitignore, /# crag:managed:begin[\s\S]*\.crag\/AGENTS\.local\.md[\s\S]*# crag:managed:end/);
 
     // Idempotent: a second write run is a no-op (unchanged), even though the
     // banner/adoption-date timestamp differs (substantive-signature compare).
     const again = await runDistill({ cwd: scratch, check: false });
     assert.ok(again.layers.every((l) => !l.changed), 'unchanged principle set -> no diff on rerun');
+
+    // .gitignore write is also idempotent — no duplicate entries, no
+    // duplicate managed block, on repeated distill runs.
+    const gitignoreAgain = fs.readFileSync(path.join(scratch, '.gitignore'), 'utf-8');
+    assert.strictEqual(gitignoreAgain, gitignore, 're-running distill must not churn .gitignore');
+    const occurrences = (gitignoreAgain.match(/# crag:managed:begin/g) || []).length;
+    assert.strictEqual(occurrences, 1, 'exactly one managed block, never duplicated');
+  });
+}
+
+async function testGitignorePreservesExistingContent() {
+  await withMockBackend(E2E_PRINCIPLES, async ({ scratch, home }) => {
+    fs.writeFileSync(path.join(scratch, '.gitignore'), 'node_modules/\ndist/\n');
+    await runDistill({ cwd: scratch, check: false });
+    const gitignore = fs.readFileSync(path.join(scratch, '.gitignore'), 'utf-8');
+    assert.match(gitignore, /node_modules\//);
+    assert.match(gitignore, /dist\//);
+    assert.match(gitignore, /\.crag\/AGENTS\.local\.md/);
   });
 }
 
 // Serialize the env-mutating async tests (see NOTE above).
 (async () => {
   await asyncTest('runDistill: no backend configured -> configured:false, no-op', testNoBackend);
-  await asyncTest('runDistill --check: reports would-write WITHOUT touching disk', testCheckNoWrite);
-  await asyncTest('runDistill (write): produces annotated .gen files, omits stale', testWriteProducesGen);
+  await asyncTest('runDistill --check: reports would-write WITHOUT touching disk or AGENTS.md', testCheckNoWrite);
+  await asyncTest('runDistill (write): produces annotated AGENTS.local.md files, omits stale, gitignores them', testWriteProducesLocalMemoryFiles);
+  await asyncTest('runDistill: preserves pre-existing .gitignore content byte-for-byte', testGitignorePreservesExistingContent);
 })();
