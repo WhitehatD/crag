@@ -111,3 +111,55 @@ test('compile --check: never touches .crag/config.json (no persisted detection)'
 
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+// Regression coverage: the two tests above only ever exercised `--target
+// claude` (a single satellite target, agents-md NOT part of that run). That
+// left a real gap — a multi-target run with agents-md IN the run (so
+// satellites take their agentsMd-driven branch) including a satellite-MIRROR
+// target (goose: agentsMd:'mirror', always renders the sourceAgentsMd-verbatim
+// branch) and the structural cursor target (parsed-field renderer, separate
+// code path entirely) was never asserted in sync via --check. Add it so any
+// future scratch-vs-real seeding regression on these classes fails loudly.
+test('compile --check: multi-target run (agents-md + goose satellite-mirror + cursor structural) -> in sync', () => {
+  const dir = mkProject();
+  // Presence of these dirs makes auto-detection pick up goose + cursor
+  // alongside agents-md, mirroring the real crag repo's target mix.
+  fs.mkdirSync(path.join(dir, '.goose'), { recursive: true });
+  fs.mkdirSync(path.join(dir, '.cursor'), { recursive: true });
+
+  const compileResult = runCrag(dir, ['compile']);
+  assert.strictEqual(compileResult.rc, 0, `setup compile failed: ${compileResult.stderr}`);
+
+  const goosePath = path.join(dir, '.goose', 'GOOSEHINTS');
+  const cursorPath = path.join(dir, '.cursor', 'rules', 'governance.mdc');
+  assert.ok(fs.existsSync(goosePath), 'sanity: goose mirror was written');
+  assert.ok(fs.existsSync(cursorPath), 'sanity: cursor rules were written');
+
+  const { rc, stdout } = runCrag(dir, ['compile', '--check']);
+  assert.strictEqual(rc, 0, `expected clean exit 0, got ${rc}: ${stdout}`);
+  assert.ok(/GOOSEHINTS[^\n]*in sync/i.test(stdout), `goose (satellite-mirror) not reported in sync:\n${stdout}`);
+  assert.ok(/governance\.mdc[^\n]*in sync/i.test(stdout), `cursor (structural) not reported in sync:\n${stdout}`);
+  assert.ok(/All \d+ target\(s\) in sync/i.test(stdout));
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('compile --check: hand-edited satellite-mirror (goose) in a multi-target run -> drift, exit 1', () => {
+  const dir = mkProject();
+  fs.mkdirSync(path.join(dir, '.goose'), { recursive: true });
+  fs.mkdirSync(path.join(dir, '.cursor'), { recursive: true });
+  runCrag(dir, ['compile']);
+
+  const goosePath = path.join(dir, '.goose', 'GOOSEHINTS');
+  const tampered = fs.readFileSync(goosePath, 'utf-8').replace('no secrets', 'HAND-EDITED no secrets');
+  fs.writeFileSync(goosePath, tampered);
+
+  const { rc, stdout } = runCrag(dir, ['compile', '--check']);
+  assert.strictEqual(rc, 1, `expected drift exit 1, got ${rc}: ${stdout}`);
+  assert.ok(/GOOSEHINTS[^\n]*drift/i.test(stdout), `expected GOOSEHINTS drift reported:\n${stdout}`);
+
+  // No writes from --check itself.
+  assert.strictEqual(fs.readFileSync(goosePath, 'utf-8'), tampered);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
