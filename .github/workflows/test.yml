@@ -283,6 +283,19 @@ jobs:
       - name: Run test suite
         run: node test/all.js
 
+      - name: crag compile --check (governance drift gate)
+        env:
+          CRAG_NO_UPDATE_CHECK: '1'
+        run: node bin/crag.js compile --check
+        # AGENTS.md is crag's own canonical governance source (tracked in
+        # git); compile --check recomputes every compiled target in-memory
+        # and diffs against what's checked in — no `analyze` needed first,
+        # unlike the smoke test below which regenerates .claude/ from
+        # scratch. If this step fails, a compiled target (CLAUDE.md, the
+        # CI workflow satellites, .husky/pre-commit, etc.) has drifted from
+        # AGENTS.md and must be regenerated via `crag compile --target all`
+        # before merging.
+
       - name: Compile all targets (smoke test)
         shell: bash
         env:

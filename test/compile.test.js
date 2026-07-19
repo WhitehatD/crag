@@ -347,6 +347,21 @@ test('github-actions: step name with colon is YAML-quoted', () => {
   });
 });
 
+test('github-actions: governance-guard.yml runs both audit --diff --ci AND compile --check', () => {
+  withTempDir((dir) => {
+    const parsed = {
+      name: 't', description: '', runtimes: ['node'],
+      gates: { code: { commands: [{ cmd: 'npm test', classification: 'MANDATORY' }], path: null, condition: null } },
+    };
+    generateGitHubActions(dir, parsed);
+    const yaml = fs.readFileSync(path.join(dir, '.github', 'workflows', 'governance-guard.yml'), 'utf-8');
+    assert.ok(yaml.includes('crag audit --diff --ci'), 'must still run the CI-vs-governance diff check');
+    assert.ok(yaml.includes('crag compile --check'), 'must also run the compiled-targets drift check');
+    // Two distinct steps, not one command tacked onto the other.
+    assert.ok(/- name:.*\n\s*run: crag compile --check/.test(yaml), 'compile --check should be its own step');
+  });
+});
+
 console.log('\n  compile/pre-commit.js');
 
 test('pre-commit: basic gate produces valid YAML', () => {
