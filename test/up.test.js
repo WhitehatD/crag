@@ -138,7 +138,7 @@ function listenEphemeral() {
   });
 }
 
-test('isPortOpen: detects a real listener on an ephemeral port (already-running case)', async () => {
+const isPortOpenTest1 = test('isPortOpen: detects a real listener on an ephemeral port (already-running case)', async () => {
   const server = await listenEphemeral();
   try {
     const port = server.address().port;
@@ -149,7 +149,7 @@ test('isPortOpen: detects a real listener on an ephemeral port (already-running 
   }
 });
 
-test('isPortOpen: returns false for a port nothing is listening on', async () => {
+const isPortOpenTest2 = test('isPortOpen: returns false for a port nothing is listening on', async () => {
   // Bind an ephemeral port, close it immediately, then probe the now-free port —
   // avoids hardcoding a port number that might collide with something real.
   const server = await listenEphemeral();
@@ -159,4 +159,11 @@ test('isPortOpen: returns false for a port nothing is listening on', async () =>
   assert.strictEqual(open, false);
 });
 
-module.exports = Promise.resolve();
+// Previously `module.exports = Promise.resolve()` was a stub that resolved
+// immediately and never actually waited for the two async isPortOpen tests
+// above (test() returns their real promise but nothing captured/awaited it).
+// test/all.js's `await result` on this file's export was a no-op — a
+// failure in either isPortOpen test could still be mid-flight when the
+// suite printed its final "All tests passed" summary. Now the export is the
+// real Promise.all of both async tests' completion.
+module.exports = Promise.all([isPortOpenTest1, isPortOpenTest2]);

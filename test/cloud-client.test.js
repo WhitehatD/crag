@@ -14,16 +14,27 @@ function test(name, fn) {
   }
 }
 
+// Collected so this file's module.exports can be a real completion promise
+// (see bottom of file). Previously asyncTest() ran fn() and attached a
+// .then()/.catch() but never returned or captured that promise, so every
+// asyncTest() call here was fire-and-forget: test/all.js's `await result`
+// awaited nothing (this file had no module.exports), meaning a failure in
+// any of these HTTP-mock tests could still be mid-flight when the suite
+// printed "All tests passed".
+const pendingAsyncTests = [];
+
 function asyncTest(name, fn) {
   const result = fn();
   if (result && typeof result.then === 'function') {
-    result
-      .then(() => console.log(`  \x1b[32m\u2713\x1b[0m ${name}`))
-      .catch(err => {
-        console.error(`  \x1b[31m\u2717\x1b[0m ${name}`);
-        console.error(`    ${err.message}`);
-        process.exitCode = 1;
-      });
+    pendingAsyncTests.push(
+      result
+        .then(() => console.log(`  \x1b[32m\u2713\x1b[0m ${name}`))
+        .catch(err => {
+          console.error(`  \x1b[31m\u2717\x1b[0m ${name}`);
+          console.error(`    ${err.message}`);
+          process.exitCode = 1;
+        })
+    );
   }
 }
 
@@ -222,3 +233,8 @@ asyncTest('apiRequest: 409 conflict has correct status', async () => {
     delete require.cache[require.resolve('../src/cloud/client')];
   }
 });
+
+// test/all.js awaits this before checking process.exitCode, so a failure in
+// any asyncTest() above is guaranteed to be reflected in the suite's final
+// summary line rather than settling after the summary already printed.
+module.exports = Promise.all(pendingAsyncTests);

@@ -20,15 +20,27 @@ function test(name, fn) {
   }
 }
 
-async function asyncTest(name, fn) {
-  try {
-    await fn();
-    console.log(`  \x1b[32m✓\x1b[0m ${name}`);
-  } catch (err) {
-    console.error(`  \x1b[31m✗\x1b[0m ${name}`);
-    console.error(`    ${err.stack || err.message}`);
-    process.exitCode = 1;
-  }
+// Collected so this file's module.exports can be a real completion promise
+// (see bottom of file). Previously every asyncTest() call below ran as an
+// unawaited async function call with no module.exports at all — test/all.js
+// awaited nothing for this file, so a failure in any of these MCP-protocol
+// tests (including the child-process spawns in runMcpServer) could still be
+// mid-flight when the suite printed "All tests passed".
+const pendingAsyncTests = [];
+
+function asyncTest(name, fn) {
+  const p = (async () => {
+    try {
+      await fn();
+      console.log(`  \x1b[32m✓\x1b[0m ${name}`);
+    } catch (err) {
+      console.error(`  \x1b[31m✗\x1b[0m ${name}`);
+      console.error(`    ${err.stack || err.message}`);
+      process.exitCode = 1;
+    }
+  })();
+  pendingAsyncTests.push(p);
+  return p;
 }
 
 console.log('\n  src/mcp/ — crag-mcp gateway');
@@ -294,3 +306,8 @@ test('boundary: no private/user-specific strings anywhere under src/ or bin/', (
   for (const d of dirs) walk(d);
   assert.deepStrictEqual(offenders, [], `boundary violation(s): ${offenders.join('; ')}`);
 });
+
+// test/all.js awaits this before checking process.exitCode, so a failure in
+// any asyncTest() above (including runMcpServer child-process spawns) is
+// guaranteed to be reflected in the suite's final summary line.
+module.exports = Promise.all(pendingAsyncTests);
