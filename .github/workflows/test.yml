@@ -15,6 +15,116 @@ permissions:
   contents: read
 
 jobs:
+  # Detects which organ trees changed so the gate/anchor jobs below only run
+  # when their own subtree is touched (they have their own CI at
+  # anchor/.github/workflows/ci.yml and gate's own test suite; this is a
+  # cheap monorepo-level smoke re-run gated on path, not a full matrix —
+  # see the "gates" job above for the root CLI's full cross-OS/Node matrix).
+  changes:
+    name: Detect changed organ paths
+    runs-on: ubuntu-latest
+    outputs:
+      gate: ${{ steps.filter.outputs.gate }}
+      anchor: ${{ steps.filter.outputs.anchor }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            gate:
+              - 'gate/**'
+            anchor:
+              - 'anchor/**'
+
+  gate:
+    name: gate package tests (path-filtered)
+    needs: changes
+    if: needs.changes.outputs.gate == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: gate
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '20'
+      - name: npm test
+        run: npm test
+
+  anchor:
+    name: anchor package tests (path-filtered)
+    needs: changes
+    if: needs.changes.outputs.anchor == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: anchor
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install package (all extras)
+        run: pip install -e '.[all]'
+      - name: Bootstrap schema-only fixture DB
+        shell: bash
+        run: |
+          # Same bootstrap this organ's own CI uses (anchor/.github/workflows/ci.yml)
+          # — several suites use LIVE_DB = REPO_ROOT/db/engine.db as a read-only
+          # schema source for their temp fixtures. db/*.db is gitignored.
+          python - <<'BOOTSTRAP'
+          import sqlite3, pathlib
+          db = pathlib.Path("db/engine.db")
+          conn = sqlite3.connect(db)
+          conn.executescript(pathlib.Path("db/schema.sql").read_text(encoding="utf-8"))
+          for m in sorted(pathlib.Path("db/migrations").glob("*.sql")):
+              try:
+                  conn.executescript(m.read_text(encoding="utf-8"))
+              except sqlite3.OperationalError as e:
+                  print(f"migration {m.name}: skipped ({e})")
+          conn.commit(); conn.close()
+          print("bootstrap schema DB ready:", db)
+          BOOTSTRAP
+      - name: Run test suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail=0
+          for t in apps/daemon/tests/test_*.py apps/mcp/tests/test_*.py db/tests/test_*.py; do
+            echo "=== $t ==="
+            if ! python "$t"; then
+              echo "FAILED: $t"
+              fail=1
+            fi
+          done
+          exit $fail
+
+  no-cross-imports:
+    name: Sovereignty check — no cross-organ imports
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: root CLI (bin/, src/) must not import anchor/ or gate/
+        shell: bash
+        run: |
+          set -e
+          if grep -rEn "require\(['\"][^'\"]*/(anchor|gate)/" bin src 2>/dev/null; then
+            echo "FAIL: root CLI (bin/ or src/) imports from anchor/ or gate/ — sovereignty violation"
+            exit 1
+          fi
+          echo "OK: root CLI has no cross-organ imports"
+      - name: gate must not import anchor/
+        shell: bash
+        run: |
+          set -e
+          if grep -rEn "require\(['\"][^'\"]*/anchor/" gate/src gate/bin 2>/dev/null; then
+            echo "FAIL: gate/ imports from anchor/ — sovereignty violation"
+            exit 1
+          fi
+          echo "OK: gate has no import of anchor/"
+
   gates:
     name: Governance gates + tests (Node ${{ matrix.node }} on ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
