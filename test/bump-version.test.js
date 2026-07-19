@@ -37,3 +37,32 @@ test('bumpSemver: invalid version throws', () => {
 test('bumpSemver: unknown kind throws', () => {
   assert.throws(() => bumpSemver('1.0.0', 'sideways'), /unknown bump kind/);
 });
+
+// --- bumpSemver: prerelease ---
+
+test('bumpSemver: prerelease increments trailing numeric identifier', () => {
+  assert.strictEqual(bumpSemver('1.0.0-alpha.1', 'prerelease'), '1.0.0-alpha.2');
+});
+
+test('bumpSemver: prerelease increments again from alpha.2', () => {
+  assert.strictEqual(bumpSemver('1.0.0-alpha.2', 'prerelease'), '1.0.0-alpha.3');
+});
+
+test('bumpSemver: prerelease double-digit rollover', () => {
+  assert.strictEqual(bumpSemver('1.0.0-alpha.9', 'prerelease'), '1.0.0-alpha.10');
+});
+
+test('bumpSemver: prerelease leaves major.minor.patch untouched', () => {
+  assert.strictEqual(bumpSemver('2.3.4-beta.7', 'prerelease'), '2.3.4-beta.8');
+});
+
+test('bumpSemver: prerelease with non-numeric suffix appends .1', () => {
+  assert.strictEqual(bumpSemver('1.0.0-rc', 'prerelease'), '1.0.0-rc.1');
+});
+
+test('bumpSemver: prerelease on a version with no prerelease suffix throws', () => {
+  assert.throws(
+    () => bumpSemver('1.0.0', 'prerelease'),
+    /cannot bump prerelease: 1\.0\.0 has no prerelease suffix/
+  );
+});

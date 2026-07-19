@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-alpha.1] — 2026-07-19
+
+First complete-loop prerelease. This is a SemVer prerelease, not GA — see
+"GA criteria" below for what still has to happen before `1.0.0` ships.
+
+### BREAKING
+- **Skills subsystem removed end-to-end**: `crag demo`, `crag init`,
+  `crag upgrade`, `crag skills` and the `.claude/skills/` scaffolding are
+  gone. Agent-facing behavior moves to hooks + MCP (crag-anchor), not a
+  bundled skill file.
+- **Inspect commands consolidated**: `crag check`, `crag doctor`, and
+  `crag diff` are folded into the `crag audit` umbrella — use
+  `crag audit --env` (was `check`/`doctor`) and `crag audit --diff` (was
+  `diff`). The standalone commands now print a redirect hint and exit
+  non-zero instead of running.
+- **`governance.md` retired as the compile source.** `AGENTS.md` is now
+  canonical, with crag-managed sections delimited by fences; `governance.md`
+  becomes a generated/legacy artifact rather than the thing you hand-edit.
+  Migration path: run `crag migrate` — it folds an existing
+  `.claude/governance.md` into a fence-model `AGENTS.md` and nothing is
+  lost (rules, gates, and principles all carry over).
+
+### Added
+- **Monorepo organs**: `anchor/` (the crag-anchor memory engine) and
+  `gate/` join the CLI at the repo root; `crag up` / `crag down` /
+  `crag up --status` start, stop, and probe the whole loop (anchor + gate)
+  from a single monorepo checkout.
+- **`crag compile --check`** — report compile drift without writing, for
+  CI (`crag audit --ci` already covered drift; `--check` is the narrower,
+  compile-only entry point).
+- **Memory sync v1**: the device↔cloud relay contract
+  (`anchor/docs/memory-sync-v1.md`) and the engine-side `/sync/export` +
+  `/sync/import` endpoints that back it.
+- **Machine-global governance**: `crag compile --global` composes
+  `~/.crag/governance.{src,gen}.md` into `~/.agents/AGENTS.md` and each
+  tool's own global config path, for rules that apply across every repo on
+  a machine, not just one.
+- **crag-anchor console v3**, shipped as part of the `anchor/` organ.
+- **Front-door launch materials**: a regenerated README, a vhs-recorded
+  demo GIF, and the self-migration story (`crag migrate` dogfooded on this
+  repo).
+
+### GA criteria
+`1.0.0` (dropping the `-alpha.N` suffix) ships once all of the following
+hold, not on a calendar date:
+- Public 3-OS CI (Linux/macOS/Windows) green for two consecutive weeks.
+- The anchor↔CLI coupling introduced in this release is generalized
+  (today it assumes the exact layout this monorepo ships with).
+- Console v3 is flipped on as the default cockpit surface, not opt-in.
+- External issue triage has run at least one full cycle (someone other
+  than the maintainer has filed and had a bug/feature request actioned).
+
 ## [0.6.7] — 2026-07-18
 
 ## [0.6.6] — 2026-07-17
@@ -512,7 +564,8 @@ Initial release under the `scaffold-cli` name.
 
 Initial capabilities: universal skills (pre-start-context, post-start-validation), interview-driven governance generation, 3 compile targets (github, husky, pre-commit), basic workspace support for monorepos via multi-level `governance.md`.
 
-[Unreleased]: https://github.com/WhitehatD/crag/compare/v0.6.7...HEAD
+[Unreleased]: https://github.com/WhitehatD/crag/compare/v1.0.0-alpha.1...HEAD
+[1.0.0-alpha.1]: https://github.com/WhitehatD/crag/compare/v0.6.7...v1.0.0-alpha.1
 [0.6.7]: https://github.com/WhitehatD/crag/compare/v0.6.6...v0.6.7
 [0.6.6]: https://github.com/WhitehatD/crag/compare/v0.6.5...v0.6.6
 [0.6.5]: https://github.com/WhitehatD/crag/compare/v0.6.4...v0.6.5
