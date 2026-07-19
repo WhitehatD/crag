@@ -1,0 +1,3 @@
+# The pip artifact ships the Apache-2.0 engine package plus its legal files.
+include NOTICE
+include LICENSE

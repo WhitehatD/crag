@@ -17,6 +17,7 @@ const { inbox } = require('./commands/inbox');
 const { why } = require('./commands/why');
 const { sessionStart, sessionEnd } = require('./commands/session');
 const { hooks } = require('./commands/hooks');
+const { up, down } = require('./commands/up');
 const { checkOnce } = require('./update/version-check');
 const { EXIT_USER } = require('./cli-errors');
 
@@ -41,6 +42,9 @@ function printUsage() {
     crag memory up       Start the crag-anchor memory backend + wire .crag/mcp.json
     crag memory status   Engine reachability + corpus stats (exit 1 when down)
     crag memory down     Stop the engine daemon
+    crag up              Start the loop (anchor + gate) from a monorepo checkout
+    crag up --status     Two-line ✓/✗ probe: anchor health + gate port
+    crag down            Stop only the processes \`crag up\` started (pidfile-owned)
     crag status          Cockpit: trust score, corpus counts, needs-you, today (--json)
     crag inbox           Review queue: items that need a human decision (--json)
     crag why <id>        Lineage receipt: rule → principle → claims → verification (--json)
@@ -176,6 +180,8 @@ function run(args) {
     case 'mcp':       mcp(args); break;
     case 'distill':   distill(args).catch(e => { console.error(e.message); process.exit(1); }); break;
     case 'memory':    memory(args.slice(1)).catch(e => { console.error(e.message); process.exit(1); }); break;
+    case 'up':        up(args.slice(1)).catch(e => { console.error(e.message); process.exit(1); }); break;
+    case 'down':      down(args.slice(1)).catch(e => { console.error(e.message); process.exit(1); }); break;
     case 'status':    status(args.slice(1)).catch(e => { console.error(e.message); process.exit(1); }); break;
     case 'inbox':     inbox(args.slice(1)).catch(e => { console.error(e.message); process.exit(1); }); break;
     case 'why':       why(args.slice(1)).catch(e => { console.error(e.message); process.exit(1); }); break;
