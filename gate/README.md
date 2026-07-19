@@ -1,6 +1,11 @@
 # crag Gate
 
-**The checkpoint every LLM request passes through.**
+**The rule rides the request.**
+
+> 🚦 **Part of [crag](../README.md) — the enforcement organ of the loop.** crag is
+> one tool that captures agent lessons → verifies them → compiles the proven ones
+> into rules → **enforces them on every model request** (that's Gate) → learns from
+> violations. Standalone and monorepo layout: [`../README.md`](../README.md).
 
 crag Gate is a universal, provider-neutral LLM gateway. Point any agentic
 harness at it with a one-line baseURL change and it:
