@@ -10,6 +10,7 @@ const { cliError, cliWarn, EXIT_USER, requireGovernance, readFileOrExit } = requ
 const { requireAuth, readCredentials } = require('../cloud/auth');
 const { apiRequest } = require('../cloud/client');
 const { parseGovernance } = require('../governance/parse');
+const { isGitAvailable, gitRequiredMessage } = require('../governance/git-env');
 const { engineUrl, getJson, postJson, printDownHint } = require('./cockpit-client');
 
 /**
@@ -101,6 +102,13 @@ function localHash(content) {
 }
 
 function repoOrExit(cwd) {
+  // Distinguish "git isn't installed" from "git is installed but has no
+  // GitHub remote configured" — the latter's message ("could not detect...")
+  // reads as a config problem and is misleading when the real cause is a
+  // missing git binary.
+  if (!isGitAvailable()) {
+    cliError(gitRequiredMessage('sync'), EXIT_USER);
+  }
   const repo = detectRepo(cwd);
   if (!repo) {
     cliError('could not detect GitHub repo from git remote. Sync requires a GitHub-hosted repository.', EXIT_USER);

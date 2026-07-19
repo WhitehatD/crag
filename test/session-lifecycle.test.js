@@ -238,7 +238,13 @@ function waitForPort(child, timeoutMs = 5000) {
   });
 }
 
-(async () => {
+// Captured (not fire-and-forget) so test/all.js's `await result` on this
+// file's module.exports genuinely waits for the async lifecycle tests below
+// to finish — see module.exports at the bottom of the file. Previously this
+// IIFE ran unawaited with no module.exports at all, so a failure inside it
+// could still be mid-flight (process.exitCode not yet set) when test/all.js
+// printed its "All tests passed" summary for the whole suite.
+const lifecycleTestsDone = (async () => {
   const { child, dir } = startMockDaemon();
   const port = await waitForPort(child);
   const url = `http://127.0.0.1:${port}`;
@@ -290,3 +296,8 @@ test('boundary: nothing under src/compile/ references the lifecycle files', () =
     assert.ok(!content.includes('cockpit-client'), `${f} must not import cockpit-client`);
   }
 });
+
+// test/all.js awaits this before checking process.exitCode, so a failure
+// inside the mock-daemon lifecycle tests above is guaranteed to be reflected
+// in the suite's final summary line.
+module.exports = lifecycleTestsDone;

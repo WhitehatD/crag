@@ -16,6 +16,8 @@
  * governance generation.
  */
 
+const { isSetupCommand } = require('./setup-classifier');
+
 /** Canonicalize `${{ matrix.X }}` and similar expressions to a single form. */
 function canonicalize(cmd) {
   return cmd
@@ -30,6 +32,19 @@ function canonicalize(cmd) {
 function isNoise(cmd) {
   const trimmed = cmd.trim();
   if (!trimmed) return true;
+
+  // Setup-vs-gate classifier (src/analyze/setup-classifier.js) — pure
+  // function shared with isGateCommand's would-be callers. Catches
+  // package-manager installs (pip3, apt/apt-get/apk/brew, cargo install,
+  // go install, ...), download/unpack pipelines (curl|tar, wget|tar, a
+  // bare leading `|` line-continuation fragment, bare tar/unzip), and
+  // single-dash version probes (`actionlint -version`) that the
+  // hand-rolled checks below didn't cover — e.g. `pip3 install
+  // 'ruff==0.13.3'`, `curl -sL .../actionlint.tar.gz | tar xz`, and
+  // `| tar xz -C /usr/local/bin actionlint` all leaked into the gates
+  // fence because the positive tool-name matcher in isGateCommand() saw
+  // "ruff"/"actionlint" as a substring and this filter didn't reject them.
+  if (isSetupCommand(trimmed)) return true;
 
   // Background processes are not gates (they're servers/daemons for tests)
   if (trimmed.endsWith('&') && !trimmed.endsWith('&&')) return true;

@@ -133,6 +133,12 @@ export default function Memory() {
                 {(trust?.verified ?? 0).toLocaleString()} verified of{" "}
                 {(trust?.active_claims ?? 0).toLocaleString()} active claims
               </div>
+              {trust?.value != null && trust.value < 0.4 && (
+                <div className="mt-1 text-[12px] text-[var(--color-muted)]">
+                  Trust ramps as claims verify against reality — new corpora
+                  start low. Run grounding to raise it.
+                </div>
+              )}
             </div>
             <div className="grid grid-cols-3 gap-3 sm:w-auto">
               <StatCard

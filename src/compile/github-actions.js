@@ -290,6 +290,13 @@ function generateGuardYaml(regenerateCmd, checkoutAction, setupNodeAction, nodeV
     '          fi',
     '          crag audit --diff --ci',
     '',
+    '      - name: Check compiled targets are in sync with governance',
+    '        run: crag compile --check',
+    '        # Read-only drift gate: recomputes every compiled target',
+    '        # (CLAUDE.md, AGENTS.md, agent-tool rule files, CI satellites,',
+    "        # hooks) in-memory and fails if any has drifted from what's",
+    '        # committed. Fixes with: crag compile --target all',
+    '',
   ].join('\n');
 }
 
