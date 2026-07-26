@@ -51,7 +51,12 @@ max_attempts = 3
 # On the anthropic-oauth provider the loop shares the Claude subscription
 # quota + the Headroom 60rpm/100Ktpm bucket with the interactive session, so
 # it must never burst. Env: CRAG_ANCHOR_GROUNDING_WORKER_CONCURRENCY
-worker_concurrency = 1
+# PAUSED 2026-07-27 (operator: "not run any grounding for now as the
+# grounding loop itself is not finished"). 0 workers = the sweep loop still
+# funnels grounding_due claims into the job queue (cheap, no LLM call) but
+# nothing DRAINS it, so zero LLM calls happen anywhere in the daemon. Reads
+# (/recall, claim rollups) are fully unaffected. Set back to 1 to resume.
+worker_concurrency = 0
 
 # Seconds the worker loop sleeps between drain attempts when idle.
 # Env: CRAG_ANCHOR_GROUNDING_WORKER_SLEEP
@@ -88,16 +93,37 @@ sweep_batch = 5
 #   ollama-local     — a locally-hosted model via Ollama's OpenAI-compatible
 #                      /v1 endpoint. Zero marginal cost, zero quota risk.
 # Env: CRAG_ANCHOR_GROUNDING_PROVIDER
-provider = "anthropic-oauth"
+# CHANGED 2026-07-27: was "anthropic-oauth", which authenticated grounding
+# with the Claude Code subscription OAuth token (~/.claude/.credentials.json)
+# from a separate process. Anthropic's Consumer Terms (enforced 2026-04-04)
+# prohibit using a Free/Pro/Max token "in any other product, tool, or
+# service". That was a live exposure, not hypothetical. DO NOT switch back.
+provider = "openai"
 
 # Primary (cheap-tier) model for routine authoring/adjudication.
 # Env: CRAG_ANCHOR_GROUNDING_MODEL
-model = "claude-haiku-4-5-20251001"
+# DeepSeek via OpenRouter — the Stage B wiring that
+# db/tests/manual_smoke_deepseek_e2e.py was written against but which was
+# never actually applied. Slugs verified against OpenRouter's live
+# /api/v1/models catalogue on 2026-07-27:
+#   deepseek-v4-flash  $0.140/M in, $0.280/M out, 1M ctx   <- primary
+#   deepseek-v4-pro    $0.435/M in, $0.870/M out, 1M ctx   <- escalation
+# v4-flash beats v3.2 ($0.269/$0.400, 164K ctx) on BOTH price and context,
+# so the intuitive "3.2 cheap / 4 strong" split is inverted by current
+# pricing — both tiers come from the v4 family instead (same prompt
+# behaviour, clean ~3x step up for the retry).
+# Paying cents beats the free tier: on OpenRouter ":free" variants the
+# payment is data retention/training, and these prompts carry source code.
+model = "deepseek/deepseek-v4-flash"
 
 # Stronger model used for one retry when the primary model produces a hard
 # case (malformed recipe output, or an "uncertain" adjudication verdict).
 # Env: CRAG_ANCHOR_GROUNDING_ESCALATION_MODEL
-escalation_model = "claude-sonnet-5"
+# MUST differ from `model` above — grounding_author.py gates escalation on
+# `escalation_model != active_model`, so collapsing them silently disables
+# the retry (verified: doing so fails 6 tests in
+# test_grounding_llm_config.py).
+escalation_model = "deepseek/deepseek-v4-pro"
 
 # Master switch for the escalation retry described above.
 # Env: CRAG_ANCHOR_GROUNDING_ESCALATION_ENABLED (1/0)
@@ -107,15 +133,18 @@ escalation_enabled = true
 # is the vendor endpoint (or a self-hosted gateway); for ollama-local this is
 # the Ollama server's OpenAI-compat base (e.g. http://localhost:11434/v1).
 # Env: CRAG_ANCHOR_LLM_BASE_URL
-base_url = "https://api.anthropic.com"
+base_url = "https://openrouter.ai/api/v1"
 
 # Where credentials come from.
 #   oauth-credentials     — read ~/.claude/.credentials.json (claudex OAuth)
 #   env:ANTHROPIC_API_KEY — direct Anthropic API key
 #   env:OPENAI_API_KEY    — direct OpenAI API key
+#   env:OPENROUTER_API_KEY — OpenRouter key (env var, else db/.openrouter-token)
 #   none                  — no auth required (local Ollama)
 # Env: CRAG_ANCHOR_GROUNDING_AUTH_SOURCE
-auth_source = "oauth-credentials"
+# OpenRouter key resolves via $OPENROUTER_API_KEY, else the gitignored
+# token file (CRAG_ANCHOR_OPENROUTER_TOKEN_FILE -> _read_openrouter_token()).
+auth_source = "env:OPENROUTER_API_KEY"
 
 # Per-stage output token ceilings. Raised from the old hardcoded 2048/512/512
 # split to a uniform 4096 default (2026-07-05 economics review: 512 was
@@ -173,6 +202,12 @@ pause_on_budget = true
 # base_url only for a dedicated gateway / metered-key deployment.
 # ---------------------------------------------------------------------------
 [models]
+# Per-role model overrides. These MUST be valid slugs for the ACTIVE provider
+# ([grounding.llm].provider) — e.g. Claude slugs on anthropic-*, OpenRouter
+# slugs on an OpenAI-compatible gateway. To run grounding on a different
+# provider/model, DO NOT edit this shipped default — set it in a local,
+# gitignored overlay (db/stack.local.toml, or $CRAG_ANCHOR_STACK_OVERLAY),
+# which deep-merges over this file. See docs/grounding-provider-config.md.
 # Cheap tier for the high-volume, low-judgment stages.
 decompose = "claude-haiku-4-5-20251001"
 classify  = "claude-haiku-4-5-20251001"
