@@ -18,7 +18,11 @@ Any new endpoint or tool MUST be registered here first.
 MANIFEST_VERSION = "2.0.0"
 
 # ---------------------------------------------------------------------------
-# Tool surface: authoritative list of all 25 MCP tools in C2+C3+D surface.
+# Tool surface: every callable crag Anchor capability (MCP tools AND HTTP-only
+# endpoints demoted from MCP for schema-tax reasons). "mcp": False marks the
+# latter; mcp_tool_count in render_guide() filters on this flag so it can never
+# silently drift from mcp-server.py's actual Tool() registrations again — see
+# db/tests/test_capabilities_manifest_sync.py, which asserts the two agree.
 # Format per tool:
 #   name        str  — matches MCP tool name exactly
 #   description str  — plain-text, ≤ 280 chars (fits one tweet; LLMs truncate)
@@ -75,6 +79,10 @@ TOOLS_MANIFEST: list[dict] = [
     },
     {
         "name": "recall_stats",
+        "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
+                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what 
+                       # makes mcp_tool_count truthful (was hardcoded len(TOOLS_MANIFEST) 
+                       # = 32, drifted from the 24 tools mcp-server.py actually registers).
         "category": "recall",
         "description": (
             "crag Anchor usage telemetry: hottest insights, top queries, dead-weight and cross-project "
@@ -88,6 +96,10 @@ TOOLS_MANIFEST: list[dict] = [
     },
     {
         "name": "recent_insights",
+        "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
+                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what 
+                       # makes mcp_tool_count truthful (was hardcoded len(TOOLS_MANIFEST) 
+                       # = 32, drifted from the 24 tools mcp-server.py actually registers).
         "category": "recall",
         "description": (
             "List recent insights for a project ordered by creation, confidence, or recall frequency. "
@@ -323,6 +335,10 @@ TOOLS_MANIFEST: list[dict] = [
     },
     {
         "name": "health_check",
+        "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
+                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what 
+                       # makes mcp_tool_count truthful (was hardcoded len(TOOLS_MANIFEST) 
+                       # = 32, drifted from the 24 tools mcp-server.py actually registers).
         "category": "ops",
         "description": (
             "Structured self-check of the crag Anchor across 5 failure classes (proxy cord, embedding "
@@ -461,6 +477,10 @@ TOOLS_MANIFEST: list[dict] = [
     # ── D self-describing ─────────────────────────────────────────────────
     {
         "name": "engine_guide",
+        "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
+                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what 
+                       # makes mcp_tool_count truthful (was hardcoded len(TOOLS_MANIFEST) 
+                       # = 32, drifted from the 24 tools mcp-server.py actually registers).
         "category": "meta",
         "description": (
             "Return a structured JSON guide to all crag Anchor tools, endpoints, and workflows. "
@@ -474,6 +494,10 @@ TOOLS_MANIFEST: list[dict] = [
     # ── E graph traversal (migration 027) ─────────────────────────────────
     {
         "name": "graph",
+        "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
+                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what 
+                       # makes mcp_tool_count truthful (was hardcoded len(TOOLS_MANIFEST) 
+                       # = 32, drifted from the 24 tools mcp-server.py actually registers).
         "category": "graph",
         "description": (
             "Graph v2 traversal. action='siblings': claims sharing canonical entities. "
@@ -493,6 +517,10 @@ TOOLS_MANIFEST: list[dict] = [
     # ── F disposition engine + governance back-edge ────────────────────────
     {
         "name": "disposition_list",
+        "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
+                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what 
+                       # makes mcp_tool_count truthful (was hardcoded len(TOOLS_MANIFEST) 
+                       # = 32, drifted from the 24 tools mcp-server.py actually registers).
         "category": "disposition",
         "description": (
             "List pending insights_staging entries by tier (t0 auto / t1 agent-delegable / "
@@ -508,6 +536,10 @@ TOOLS_MANIFEST: list[dict] = [
     },
     {
         "name": "disposition_resolve",
+        "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
+                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what 
+                       # makes mcp_tool_count truthful (was hardcoded len(TOOLS_MANIFEST) 
+                       # = 32, drifted from the 24 tools mcp-server.py actually registers).
         "category": "disposition",
         "description": (
             "Resolve a staging entry: accept (staging->corpus), reject, merge (into "
@@ -539,6 +571,10 @@ TOOLS_MANIFEST: list[dict] = [
     },
     {
         "name": "staging_triage",
+        "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
+                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what 
+                       # makes mcp_tool_count truthful (was hardcoded len(TOOLS_MANIFEST) 
+                       # = 32, drifted from the 24 tools mcp-server.py actually registers).
         "category": "disposition",
         "description": (
             "Read ONE staging entry + its tier + the matched policy rule — the "
@@ -692,7 +728,7 @@ def render_guide() -> dict:
         })
     return {
         "version": MANIFEST_VERSION,
-        "mcp_tool_count": len(TOOLS_MANIFEST),
+        "mcp_tool_count": len([t for t in TOOLS_MANIFEST if t.get("mcp", True)]),  # excludes HTTP-only-flagged entries — see "mcp": False above
         "endpoint_count": len(ENDPOINTS_MANIFEST),
         "tools_by_category": by_category,
         "endpoints": ENDPOINTS_MANIFEST,
