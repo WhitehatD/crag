@@ -151,6 +151,11 @@ TOOLS_MANIFEST: list[dict] = [
     },
     {
         "name": "suggest_tags",
+        "mcp": False,  # HTTP-only — folded into save_insight 2026-07-27 (it existed only as a
+                       # mandatory pre-call before save_insight; that workflow tax + the double
+                       # _embed_one() call on the same content are both gone now that save_insight
+                       # auto-suggests tags server-side when the caller leaves tags empty).
+                       # /suggest_tags HTTP endpoint stays live for CLI/console callers.
         "category": "write",
         "description": (
             "Suggest existing tags for draft insight content by semantic similarity. "

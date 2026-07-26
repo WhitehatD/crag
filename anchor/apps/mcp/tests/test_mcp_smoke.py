@@ -3,15 +3,17 @@
 MCP smoke test — WS3a consolidated surface + C2+C3+D extensions.
 
 Spawns mcp-server.py as a subprocess, sends JSON-RPC messages over stdin,
-and asserts that the tools/list response contains EXACTLY the 24 registered
+and asserts that the tools/list response contains EXACTLY the 23 registered
 tools after the 2026-07-18 tool-surface trim (8 ops/telemetry/disposition
-tools demoted to HTTP/CLI/console; their daemon endpoints remain).
+tools demoted to HTTP/CLI/console; their daemon endpoints remain) plus the
+2026-07-27 suggest_tags fold-in (absorbed into save_insight as automatic
+server-side behavior; its /suggest_tags HTTP endpoint remains).
 
 Also verifies one-directional parity: every MCP tool must be described in
 db/capabilities.py TOOLS_MANIFEST. The manifest is the daemon's FULL
 self-describing surface (drives /guide + /llms.txt) and legitimately still
-lists the 8 demoted tools as HTTP-reachable — so it is a SUPERSET of the MCP
-registry, not an exact mirror.
+lists the 8 demoted tools + suggest_tags as HTTP-reachable — so it is a
+SUPERSET of the MCP registry, not an exact mirror.
 
 Runs without a live crag Anchor daemon; tools/list needs no daemon connection
 (tool CALLS would return a loud structured error — there is no SQLite fallback).
@@ -39,13 +41,12 @@ MCP_SERVER = REPO_ROOT / "apps" / "mcp" / "mcp-server.py"
 # recent_insights, health_check, graph, engine_guide, disposition_list,
 # staging_triage, disposition_resolve.
 EXPECTED_TOOLS = {
-    # Unchanged (7)
+    # Unchanged (6)
     "recall",
     "recall_principle",
     "recall_by_entity",
     "list_principles",
     "save_insight",
-    "suggest_tags",
     "add_token_record",
     # Merged (8)
     "get",
@@ -56,7 +57,7 @@ EXPECTED_TOOLS = {
     "clear_suspect",
     "audit",
     "grounding",
-    # Absorbed (promote + distill)
+    # Absorbed (promote + distill; suggest_tags folded into save_insight 2026-07-27)
     "promote_insight",
     # C2 lifecycle + C3 brief (5)
     "session_diary",
@@ -69,7 +70,7 @@ EXPECTED_TOOLS = {
     "session_end",
     # Governance back-edge (1)
     "principles_export",
-}  # 24 tools
+}  # 23 tools
 
 # ── JSON-RPC helpers ──────────────────────────────────────────────────────────
 def rpc_bytes(method: str, params: dict | None = None, req_id: int = 1) -> bytes:
@@ -212,10 +213,13 @@ def main() -> int:
     # After the 2026-07-18 trim the MCP registry is a SUBSET of the manifest:
     # the manifest is the daemon's full self-describing surface (drives /guide
     # + /llms.txt) and legitimately still lists the 8 demoted, HTTP-reachable
-    # tools. So we require MCP ⊆ manifest, NOT an exact mirror.
+    # tools plus suggest_tags (folded into save_insight 2026-07-27; its
+    # /suggest_tags HTTP endpoint remains). So we require MCP ⊆ manifest, NOT
+    # an exact mirror.
     DEMOTED = {
         "recall_stats", "recent_insights", "health_check", "graph",
         "engine_guide", "disposition_list", "staging_triage", "disposition_resolve",
+        "suggest_tags",
     }
     try:
         import importlib.util as _ilu

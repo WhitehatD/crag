@@ -2,15 +2,19 @@
 """
 crag-anchor MCP Server -- verified cross-session memory for Claude Code / Cursor
 
-Exposes tools via stdio MCP protocol (consolidated surface, 24 tools after the
+Exposes tools via stdio MCP protocol (consolidated surface, 23 tools after the
 2026-07-18 tool-surface trim — 8 ops/telemetry/disposition tools demoted to
-HTTP/CLI/console; their daemon endpoints remain):
+HTTP/CLI/console — plus the 2026-07-27 suggest_tags fold-in — their daemon
+endpoints remain):
   unchanged: recall, recall_principle, recall_by_entity,
-             list_principles, save_insight, suggest_tags, add_token_record
+             list_principles, save_insight, add_token_record
   merged:    get (insight/principle x N ids), verify, update, supersede,
              arena (N pairs), clear_suspect (N pairs), audit
              (contradictions|drift), grounding (audit|check|clear)
-  absorbed:  promote_insight (1 id = promote, N ids + content = distill)
+  absorbed:  promote_insight (1 id = promote, N ids + content = distill),
+             save_insight (auto-suggests tags server-side when caller leaves
+             tags empty — suggest_tags is no longer a standalone MCP tool,
+             its /suggest_tags HTTP endpoint still exists for the CLI/console)
 
 Architecture:
   - Thin HTTP client of the crag Anchor daemon at 127.0.0.1:8786. Every tool is a
@@ -153,12 +157,6 @@ async def do_save_insight(content: str, type_: str = "gotcha", tags: str = "",
         "content": content, "type": type_, "tags": tags,
         "source_file": source_file, "project": project, "force": force,
         "role": role, "epic_tag": epic_tag, "session_id": session_id,
-    })
-
-
-async def do_suggest_tags(content: str, project: str = None, limit: int = 5) -> dict:
-    return await _daemon_request("POST", "/suggest_tags", {
-        "content": content, "project": project, "limit": limit
     })
 
 
@@ -712,29 +710,13 @@ async def list_tools() -> list:
                     "type": {"type": "string", "default": "gotcha",
                              "enum": ["gotcha", "pattern", "architecture", "decision", "bug-fix", "tool",
                                       "feedback", "user-context", "project-context", "reference"]},
-                    "tags": {"type": "string", "description": "Comma-separated tags"},
+                    "tags": {"type": "string", "description": "Comma-separated tags. Leave empty to auto-suggest from semantically similar existing insights (response includes auto_tags when this fires)."},
                     "source_file": {"type": "string", "description": "File path this insight refers to (optional)"},
                     "project": {"type": "string", "description": "Project scope (optional)"},
                     "force": {"type": "boolean", "default": False, "description": "Bypass the dedup guard"},
                     "role": {"type": "string", "description": "coordinator|subagent|operator (optional)"},
                     "epic_tag": {"type": "string", "description": "Sprint/epic label (optional)"},
                     "session_id": {"type": "string", "description": "Session id (optional)"},
-                },
-                "required": ["content"],
-            },
-        ),
-        Tool(
-            name="suggest_tags",
-            description=(
-                "Suggest existing tags for draft insight content by semantic similarity. Call before "
-                "save_insight to avoid creating near-duplicate tag variants."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "content": {"type": "string", "description": "Draft insight text"},
-                    "project": {"type": "string", "description": "Project scope (optional)"},
-                    "limit": {"type": "integer", "default": 5},
                 },
                 "required": ["content"],
             },
@@ -1141,12 +1123,6 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
                 arguments.get("role"),
                 arguments.get("epic_tag"),
                 arguments.get("session_id"),
-            )
-        elif name == "suggest_tags":
-            result = await do_suggest_tags(
-                arguments["content"],
-                arguments.get("project"),
-                arguments.get("limit", 5),
             )
         elif name == "add_token_record":
             result = await do_add_token_record(arguments)

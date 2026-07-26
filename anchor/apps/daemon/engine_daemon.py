@@ -1057,6 +1057,24 @@ def _do_save_insight_fast(content: str, type_: str, tags: str, source_file: str,
     # recent row (single-operator context = one active session per project).
     session_id = _resolve_session_id(conn, session_id, project)
 
+    # Auto-tag (2026-07-27): suggest_tags MCP tool folded into save_insight —
+    # it existed only as a mandatory pre-call before save_insight ("call
+    # suggest_tags before save_insight to avoid tag fragmentation"), so make
+    # that happen automatically server-side instead of costing every agent a
+    # second tool call + a second embedding of the same content. Only fires
+    # when the caller left tags empty AND an embedding is available; caller-
+    # supplied tags are never touched. Fail-soft: a suggestion bug must never
+    # block this hot write path — log and fall through with tags unchanged.
+    auto_tags: list = []
+    if (not tags or not tags.strip()) and new_vec is not None:
+        try:
+            _suggested, _ = _tag_suggestions_for_vec(conn, new_vec, project, 5)
+            if _suggested:
+                auto_tags = _suggested
+                tags = ", ".join(_suggested)
+        except Exception as _tag_exc:
+            logger.warning("save_insight: auto-tag suggestion failed (fail-soft, tags left as-is): %s", _tag_exc)
+
     _now_save = _utcnow_iso()
     conn.execute(
         """INSERT INTO insights (project, type, content, tags, status, source_file,
@@ -1094,6 +1112,8 @@ def _do_save_insight_fast(content: str, type_: str, tags: str, source_file: str,
     # advisory-only and surfaced separately under `lifecycle` so it never
     # collides with the enum callers may pattern-match on.
     _resp: dict = {"ok": True, "id": row_id, "auto_embedded": auto_embedded, "disposition": "accepted"}
+    if auto_tags:
+        _resp["auto_tags"] = auto_tags
     if _gate_advisories:
         _resp["advisories"] = _gate_advisories
     try:
@@ -1559,10 +1579,18 @@ def _do_distill(insight_ids: list, content: str, project: Optional[str],
     return {"ok": True, "principle_id": principle_id, "source_count": len(insight_ids)}
 
 
-def _do_suggest_tags(content: str, project: Optional[str], limit: int) -> dict:
-    if not _model_loaded:
-        return {"ok": False, "error": "embedding model not loaded yet"}
-    conn = get_db()
+def _tag_suggestions_for_vec(conn, new_vec, project: Optional[str], limit: int) -> tuple[list[str], list[dict]]:
+    """Core tag-suggestion logic, factored out so both the standalone
+    /suggest_tags endpoint AND the save_insight auto-tag path (2026-07-27,
+    suggest_tags MCP-tool folded into save_insight) can reuse it without a
+    second _embed_one() call on the same content.
+
+    Takes an ALREADY-COMPUTED embedding vector and an OPEN connection —
+    does not open or close `conn`; caller owns that lifecycle. Cosine-sims
+    against up to 500 recent active, tagged, embedded insights (project-scoped
+    if `project` given, else global), takes the top-20 neighbours, and returns
+    (suggested_tags, based_on) by tag frequency among those neighbours.
+    """
     if project:
         rows = conn.execute(
             """SELECT id, tags, embedding FROM insights
@@ -1576,15 +1604,9 @@ def _do_suggest_tags(content: str, project: Optional[str], limit: int) -> dict:
                WHERE status='active' AND embedding IS NOT NULL AND tags IS NOT NULL AND tags != ''
                ORDER BY id DESC LIMIT 500""",
         ).fetchall()
-    conn.close()
 
     if not rows:
-        return {"ok": True, "suggested_tags": [], "based_on": [], "message": "No embedded insights with tags found"}
-
-    try:
-        new_vec = np.frombuffer(_embed_one(content), dtype="float32")
-    except Exception as e:
-        return {"ok": False, "error": f"embed failed: {e}"}
+        return [], []
 
     ids = [r["id"] for r in rows]
     matrix = np.vstack([np.frombuffer(r["embedding"], dtype="float32") for r in rows])
@@ -1600,6 +1622,24 @@ def _do_suggest_tags(content: str, project: Optional[str], limit: int) -> dict:
             tag_counts[tag] = tag_counts.get(tag, 0) + 1
 
     suggested = sorted(tag_counts, key=lambda t: tag_counts[t], reverse=True)[:limit]
+    return suggested, based_on
+
+
+def _do_suggest_tags(content: str, project: Optional[str], limit: int) -> dict:
+    if not _model_loaded:
+        return {"ok": False, "error": "embedding model not loaded yet"}
+    conn = get_db()
+    try:
+        new_vec = np.frombuffer(_embed_one(content), dtype="float32")
+    except Exception as e:
+        conn.close()
+        return {"ok": False, "error": f"embed failed: {e}"}
+
+    suggested, based_on = _tag_suggestions_for_vec(conn, new_vec, project, limit)
+    conn.close()
+
+    if not based_on:
+        return {"ok": True, "suggested_tags": [], "based_on": [], "message": "No embedded insights with tags found"}
     return {"ok": True, "suggested_tags": suggested, "based_on": based_on}
 
 
