@@ -17,6 +17,15 @@ db/capture-state.db-shm
 db/.capture-token
 .capture-token
 
+# Grounding LLM provider API keys (never commit).
+db/.openrouter-token
+.openrouter-token
+
+# Device-local project -> filesystem-root registry (grounding cwd resolution).
+# Machine-specific absolute paths; each device/user has its own.
+db/.project-roots.toml
+.project-roots.toml
+
 # Token DBs (runtime data, local only).
 db/token-events.db
 db/token-events.db-wal

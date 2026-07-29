@@ -42,6 +42,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+import project_roots
+
 logger = logging.getLogger("crag-anchor")
 
 # Same-process mutual exclusion for the claim critical section. The daemon
@@ -192,9 +194,14 @@ def _is_read_only(step: str) -> bool:
     return True
 
 
-def run_recipe_steps(recipe: dict) -> list[str]:
-    """Execute each step in the recipe read-only.  Returns a parallel list of
-    verbatim output strings (empty on timeout/error/write-guard failure)."""
+def run_recipe_steps(recipe: dict, cwd: Optional[str] = None) -> list[str]:
+    """Execute each step in the recipe read-only, IN the claim's repository (cwd).
+    Returns a parallel list of verbatim output strings (empty on
+    timeout/error/write-guard failure).
+
+    cwd threads the same device-independence fix as claim_verify._run_ro: a
+    repo-relative recipe step is meaningless outside its project. cwd=None runs
+    in the daemon's dir (used only for genuinely project-less rows)."""
     steps = (recipe or {}).get("steps", [])
     outputs: list[str] = []
     for step in steps:
@@ -215,6 +222,7 @@ def run_recipe_steps(recipe: dict) -> list[str]:
                 capture_output=True, text=True,
                 timeout=_PROBE_TIMEOUT_SEC,
                 creationflags=_CREATE_NO_WINDOW,
+                cwd=cwd,
             )
             out = ((p.stdout or "") + (p.stderr or "")).strip()[:600]
         except subprocess.TimeoutExpired:
@@ -684,8 +692,18 @@ def _handle_reground(
             pass
         return None if inserted else "no recipe and author job already pending"
 
-    # Execute steps
-    step_outputs = run_recipe_steps(recipe)
+    # Execute steps IN the row's project repo (device-independence). claim_kind
+    # here is 'insight'/'principle' and claim_id is that row's id, so resolve the
+    # project directly off the row. Unresolvable -> cwd=None (daemon dir); the
+    # authoritative, fully-guarded path is claim-level claim_verify.verify_claim.
+    _tbl = "insights" if claim_kind == "insight" else "principles"
+    try:
+        _prow = conn.execute(f"SELECT project FROM {_tbl} WHERE id=?", (claim_id,)).fetchone()
+        _proj = _prow["project"] if _prow else None
+    except Exception:
+        _proj = None
+    _root = project_roots.resolve_root(conn, _proj)
+    step_outputs = run_recipe_steps(recipe, str(_root) if _root else None)
 
     # Fetch prior history for CoT re-feeding
     prior_history = fetch_prior_history(conn, claim_kind, claim_id, limit=5)

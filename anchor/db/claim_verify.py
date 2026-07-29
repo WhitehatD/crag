@@ -35,6 +35,7 @@ from lifecycle import _utcnow_iso  # noqa: E402
 import claim_layer  # noqa: E402
 import grounding_queue_v2 as gq2  # noqa: E402
 import grounding_config  # noqa: E402
+import project_roots  # noqa: E402
 
 _CREATE_NO_WINDOW = gq2._CREATE_NO_WINDOW
 _STEP_TIMEOUT = gq2._PROBE_TIMEOUT_SEC
@@ -53,9 +54,16 @@ def lane_for(predicate_class: str) -> str:
     return _LANE.get(predicate_class, "local")
 
 
-def _run_ro(cmd: str) -> str:
-    """Run a single read-only bash command through the SACRED guard. Returns
-    output (stdout+stderr, capped) or a sentinel string on skip/timeout."""
+def _run_ro(cmd: str, cwd: Optional[str] = None) -> str:
+    """Run a single read-only bash command through the SACRED guard, IN the
+    claim's repository (cwd). Returns output (stdout+stderr, capped) or a
+    sentinel string on skip/timeout.
+
+    cwd is the load-bearing device-independence fix: a repo-relative falsifier
+    (`grep X deploy.sh`, `git log ...`) is meaningless unless it runs in the
+    project the claim came from. cwd=None runs in the daemon's own dir — used
+    only for genuinely project-less claims (the caller yields
+    `unverifiable_here` for a scoped claim whose root it could not resolve)."""
     if not gq2._is_read_only(cmd):
         return "<skipped: write-token detected>"
     try:
@@ -63,6 +71,7 @@ def _run_ro(cmd: str) -> str:
             ["bash", "-lc", cmd],
             capture_output=True, text=True, timeout=_STEP_TIMEOUT,
             creationflags=_CREATE_NO_WINDOW,
+            cwd=cwd,
         )
         return ((p.stdout or "") + (p.stderr or "")).strip()[:600]
     except subprocess.TimeoutExpired:
@@ -75,12 +84,12 @@ def _run_ro(cmd: str) -> str:
 # P1 mechanical — read-only shell {cmd, expect}
 # ===========================================================================
 
-def verify_p1(spec: dict) -> dict:
+def verify_p1(spec: dict, cwd: Optional[str] = None) -> dict:
     cmd = str((spec or {}).get("cmd", "")).strip()
     expect = str((spec or {}).get("expect", "")).strip()
     if not cmd:
         return {"verdict": "uncertain", "reasoning": "no cmd in P1 spec", "evidence": ""}
-    out = _run_ro(cmd)
+    out = _run_ro(cmd, cwd)
     if out.startswith("<skipped") or out.startswith("<timeout") or out.startswith("<exec-error"):
         return {"verdict": "uncertain", "reasoning": f"probe error: {out}", "evidence": out}
     # No expect substring authored -> existence/non-empty semantics: pass if any output.
@@ -97,14 +106,14 @@ def verify_p1(spec: dict) -> dict:
 # P2 documentary — source anchor {file, load_bearing_substrings[]|region_hash}
 # ===========================================================================
 
-def verify_p2(spec: dict) -> dict:
+def verify_p2(spec: dict, cwd: Optional[str] = None) -> dict:
     spec = spec or {}
     f = str(spec.get("file", "") or "").strip()
     subs = spec.get("load_bearing_substrings") or []
     if not f:
         return {"verdict": "uncertain", "reasoning": "no file anchor in P2 spec", "evidence": ""}
     # 1. File must exist.
-    exists_out = _run_ro(f"test -e '{f}' && echo PRESENT || echo MISSING")
+    exists_out = _run_ro(f"test -e '{f}' && echo PRESENT || echo MISSING", cwd)
     if "MISSING" in exists_out:
         return {"verdict": "fail", "reasoning": f"anchor file missing: {f}", "evidence": exists_out}
     if "PRESENT" not in exists_out:
@@ -119,7 +128,7 @@ def verify_p2(spec: dict) -> dict:
         if not s:
             continue
         # Fixed-string grep (-F), quote for safety; guard still applies.
-        out = _run_ro(f"grep -Fq -- {json.dumps(s)} '{f}' && echo FOUND || echo ABSENT")
+        out = _run_ro(f"grep -Fq -- {json.dumps(s)} '{f}' && echo FOUND || echo ABSENT", cwd)
         ev_lines.append(f"{s}: {out}")
         if "FOUND" not in out:
             missing.append(s)
@@ -135,7 +144,7 @@ def verify_p2(spec: dict) -> dict:
 # P3 temporal — event assertion vs local ground truth (git log / events / ledger)
 # ===========================================================================
 
-def verify_p3(conn, claim_text: str, spec: dict) -> dict:
+def verify_p3(conn, claim_text: str, spec: dict, cwd: Optional[str] = None) -> dict:
     """Best-effort local-truth check. We look for corroboration of the event in
     git log (default branch) and, when a PR/commit ref is present, its presence.
     A P3 claim is a PAST event; absence of contradicting evidence => pass
@@ -149,7 +158,7 @@ def verify_p3(conn, claim_text: str, spec: dict) -> dict:
     m = re.search(r"\bcommit ([0-9a-f]{7,40})\b", text, re.I)
     if m:
         sha = m.group(1)
-        out = _run_ro(f"git cat-file -t {sha} 2>/dev/null || echo ABSENT")
+        out = _run_ro(f"git cat-file -t {sha} 2>/dev/null || echo ABSENT", cwd)
         ev_lines.append(f"commit {sha}: {out}")
         if "ABSENT" in out or out.strip() == "":
             return {"verdict": "fail", "reasoning": f"referenced commit {sha} not in history",
@@ -160,7 +169,7 @@ def verify_p3(conn, claim_text: str, spec: dict) -> dict:
     m = re.search(r"\bpr #?(\d+)\b", text, re.I)
     if m:
         pr = m.group(1)
-        out = _run_ro(f"git log --oneline -50 | grep -F '#{pr}' | head -3")
+        out = _run_ro(f"git log --oneline -50 | grep -F '#{pr}' | head -3", cwd)
         ev_lines.append(f"PR #{pr} in recent log: {out or '(none)'}")
         verdict = "pass" if out.strip() else "uncertain"
         return {"verdict": verdict,
@@ -186,7 +195,7 @@ _P4_VERDICT_SYSTEM = (
 )
 
 
-def verify_p4(claim_text: str, spec: dict, llm: Any) -> dict:
+def verify_p4(claim_text: str, spec: dict, llm: Any, cwd: Optional[str] = None) -> dict:
     spec = spec or {}
     sources = spec.get("sources") or []
     question = str(spec.get("question", "") or "").strip()
@@ -200,7 +209,7 @@ def verify_p4(claim_text: str, spec: dict, llm: Any) -> dict:
         s = str(s).strip()
         if not s:
             continue
-        gathered.append(f"$ {s}\n{_run_ro(s)}")
+        gathered.append(f"$ {s}\n{_run_ro(s, cwd)}")
     evidence = "\n\n".join(gathered)
 
     payload = (
@@ -245,6 +254,31 @@ def verify_claim(conn, claim_id: int, llm: Any = None) -> Optional[dict]:
     if pclass == claim_layer.P5_AXIOMATIC:
         return None  # terminal — never verified
 
+    # Device-independence: a repo-relative falsifier must run IN the claim's
+    # project on THIS machine. Resolve the project's root; if the claim is
+    # scoped to a project we cannot locate here, do NOT run the falsifier in a
+    # random dir (that fabricates a fail) — yield the neutral `unverifiable_here`
+    # verdict, logged to history but leaving last_verdict/grounding_due UNTOUCHED
+    # (zero trust-math impact; re-attempted if the repo later appears).
+    project = project_roots.project_for_claim(conn, claim_id)
+    root = project_roots.resolve_root(conn, project)
+    cwd = str(root) if root is not None else None
+    if project and root is None:
+        now = _utcnow_iso()
+        try:
+            conn.execute(
+                "INSERT INTO grounding_history (claim_kind, claim_id, ts, job_type, verdict, reasoning, evidence, recipe_version, lane) "
+                "VALUES ('claim', ?, ?, 'verify', 'unverifiable_here', ?, '', ?, ?)",
+                (claim_id, now, f"project '{project}' root not resolvable on this device",
+                 row["predicate_version"], lane_for(pclass)),
+            )
+            conn.commit()
+        except Exception as exc:
+            logger.warning("claim_verify: unverifiable_here log failed for claim %s: %s", claim_id, exc)
+        return {"verdict": "unverifiable_here",
+                "reasoning": f"project '{project}' not present on this device",
+                "evidence": ""}
+
     spec = {}
     if row["predicate_spec"]:
         try:
@@ -253,13 +287,13 @@ def verify_claim(conn, claim_id: int, llm: Any = None) -> Optional[dict]:
             spec = {}
 
     if pclass == claim_layer.P1_MECHANICAL:
-        result = verify_p1(spec)
+        result = verify_p1(spec, cwd)
     elif pclass == claim_layer.P2_DOCUMENTARY:
-        result = verify_p2(spec)
+        result = verify_p2(spec, cwd)
     elif pclass == claim_layer.P3_TEMPORAL:
-        result = verify_p3(conn, row["text"], spec)
+        result = verify_p3(conn, row["text"], spec, cwd)
     elif pclass == claim_layer.P4_SEMANTIC:
-        result = verify_p4(row["text"], spec, llm)
+        result = verify_p4(row["text"], spec, llm, cwd)
     else:
         result = {"verdict": "uncertain", "reasoning": f"unknown class {pclass!r}", "evidence": ""}
 
