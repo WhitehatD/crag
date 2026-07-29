@@ -92,11 +92,32 @@ def extract_entities(content: str) -> list:
         add(d, "domain", m.group(0))
 
     # --- paths ---
+    # A real filesystem path is one of:
+    #   (a) drive-absolute  — D:\... or C:/...        (self-delimiting, any OS's
+    #       author machine; kept verbatim, never truncated), or
+    #   (b) boundary-clean absolute — a leading separator NOT glued to a word
+    #       char, with >=2 non-empty segments (e.g. "/usr/bin/python").
+    # REJECTED: prose slashes where the separator is glued to a preceding word
+    # or number ("Fable/Opus-class" -> "/Opus-class", "90/30/1" -> "/30/1",
+    # "brain/db/brain.db" -> truncated "/db/brain.db"). A truncated/garbage path
+    # entity is worse than none: it yields `test -e '<garbage>'` -> false FAIL.
     for m in _PATTERNS["path"].finditer(content):
-        p = m.group(1).rstrip(".,;:)\"'")  # sentence punctuation, not path chars
-        # Require at least 2 non-empty path segments
+        raw = m.group(1)
+        p = raw.rstrip(".,;:)\"'")  # sentence punctuation, not path chars
+        if len(p) < 5:
+            continue
+        has_drive = bool(re.match(r"^[A-Za-z]:[\\/]", p))
+        if has_drive:
+            add(p, "path", p)
+            continue
+        # Non-drive: leading separator must be at a boundary (start / space /
+        # quote / paren / '='), never glued to an alnum or '._-' (prose slash).
+        start = m.start(1)
+        prev = content[start - 1] if start > 0 else ""
+        if prev and (prev.isalnum() or prev in "._-"):
+            continue
         segments = [s for s in p.replace("\\", "/").split("/") if s]
-        if len(segments) < 1 or len(p) < 5:
+        if len(segments) < 2:
             continue
         add(p, "path", p)
 
@@ -233,40 +254,53 @@ def falsifier_for(entity_type: str, value: str) -> dict:
     """
     v = (value or "").strip()
     if not v:
-        return {"kind": "none", "spec": None}
+        return {"kind": "none", "spec": None, "expect": ""}
 
     if entity_type == "ip":
+        # Network reachability has no stable output substring — leave expect
+        # empty so the template is rejected by _validate_p1_spec (specless, safe)
+        # rather than pretending a curl body proves the claim.
         return {"kind": "endpoint",
                 "spec": f"curl -sf --connect-timeout 5 http://{v}/ "
-                        f"# IP reachability; agent fills the port from the claim"}
+                        f"# IP reachability; agent fills the port from the claim",
+                "expect": ""}
     if entity_type == "domain":
         return {"kind": "endpoint",
                 "spec": f"curl -sf --connect-timeout 6 https://{v}/v1/health || "
-                        f"curl -sf --connect-timeout 6 https://{v}/"}
+                        f"curl -sf --connect-timeout 6 https://{v}/",
+                "expect": ""}
     if entity_type == "service":
         # A bare service name is NOT laptop-checkable without its host+port, and
         # a comment spec runs as a no-op (bash exit 0 = fake PASS). Emit no
         # falsifier — the agent may still health-check it at ground_check time
         # using principle #146, but the automated layer must not pretend it can.
-        return {"kind": "none", "spec": None}
+        return {"kind": "none", "spec": None, "expect": ""}
     if entity_type == "port":
+        # A matching config line echoes the port back -> expect the value.
         return {"kind": "grep_config",
-                "spec": f"grep -rn ':{v}\\b' {_CONFIG_GLOBS} 2>/dev/null"}
+                "spec": f"grep -rn ':{v}\\b' {_CONFIG_GLOBS} 2>/dev/null",
+                "expect": str(v)}
     if entity_type == "path":
         # absolute paths are decisively checkable; relative → grep
         if v.startswith("/") or (len(v) > 2 and v[1] == ":"):
-            return {"kind": "path_exists", "spec": f"test -e '{v}' && echo PRESENT || echo MISSING"}
-        return {"kind": "grep_symbol", "spec": f"grep -rn '{v}' . 2>/dev/null | head"}
+            return {"kind": "path_exists",
+                    "spec": f"test -e '{v}' && echo PRESENT || echo MISSING",
+                    "expect": "PRESENT"}
+        return {"kind": "grep_symbol",
+                "spec": f"grep -rn '{v}' . 2>/dev/null | head", "expect": str(v)}
     if entity_type == "file":
+        # find echoes the matching filename -> expect the name.
         return {"kind": "path_exists",
-                "spec": f"find . -name '{v}' -not -path '*/node_modules/*' 2>/dev/null | head"}
+                "spec": f"find . -name '{v}' -not -path '*/node_modules/*' 2>/dev/null | head",
+                "expect": str(v)}
     if entity_type == "classname":
         return {"kind": "grep_symbol",
-                "spec": f"grep -rn '\\b{v}\\b' {_CODE_GLOBS} 2>/dev/null | head"}
+                "spec": f"grep -rn '\\b{v}\\b' {_CODE_GLOBS} 2>/dev/null | head",
+                "expect": str(v)}
     if entity_type == "env_var":
         return {"kind": "grep_symbol",
-                "spec": f"grep -rn '\\b{v}\\b' . 2>/dev/null | head"}
-    return {"kind": "none", "spec": None}
+                "spec": f"grep -rn '\\b{v}\\b' . 2>/dev/null | head", "expect": str(v)}
+    return {"kind": "none", "spec": None, "expect": ""}
 
 
 # Doomed-by-design literals: storing the VALUE is the bug (it drifts every

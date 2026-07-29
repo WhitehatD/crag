@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import platform
 import re
 import sqlite3
 import sys
@@ -218,6 +219,33 @@ _FEEDBACK_MARKERS = re.compile(
     re.I,
 )
 
+# Host-runtime / ephemeral state: a live PID, uptime, "currently running",
+# "stale duplicate", "an earlier manual start" — a fact true only at ONE instant
+# on ONE machine, not a durable groundable fact. A shell probe for it yields a
+# spurious verdict (the PID is gone next reboot). Terminal P5. Deliberately does
+# NOT match config facts like "runs on port 8788" (those stay groundable P1).
+_EPHEMERAL_MARKERS = re.compile(
+    r"\b(PID\s*\d+|uptime|currently (?:running|listening|bound|active)|"
+    r"stale duplicate|zombie process|orphaned? process|"
+    r"(?:an?|the|from an?) earlier (?:manual )?(?:start|run|process|session)|"
+    r"(?:manually|manual) (?:started|start)|"
+    r"process (?:on|owning) :?\d{2,5}|running :?\d{2,5} process)\b",
+    re.I,
+)
+
+# Normative PROCESS rule: "requires/must/needs-to <practice-verb>" describes a
+# working practice ("cross-project work requires consulting the target memory"),
+# not a falsifiable fact. Distinguished from a factual "requires <noun>" ("the
+# endpoint requires BasicAuth") by the GERUND/verb object. Terminal P5 — there
+# is no empirical probe that invalidates a recommendation.
+_NORMATIVE_PRACTICE_MARKERS = re.compile(
+    r"\b(?:requires?|need(?:s|ing)? to|must)\s+"
+    r"(?:consult(?:ing)?|check(?:ing)?|verif(?:y|ying)|review(?:ing)?|"
+    r"read(?:ing)?|run(?:ning)?|us(?:e|ing)|follow(?:ing)?|ensur(?:e|ing)|"
+    r"confirm(?:ing)?|validat(?:e|ing))\b",
+    re.I,
+)
+
 # General-practice / craft-meta shape: imperative advice with NO documentary
 # subject. These are P5 (axiomatic terminal) even when the parent insight has a
 # source_file — the advice is not ABOUT that file's current content, so
@@ -285,6 +313,17 @@ def classify_claim(draft: ClaimDraft, source_file: Optional[str] = None) -> str:
     if _P5_MARKERS.search(text) or _FEEDBACK_MARKERS.search(text):
         return P5_AXIOMATIC
 
+    # Host-runtime / ephemeral state (a live PID, uptime, "stale duplicate",
+    # "earlier manual start") is true at one instant on one machine — not a
+    # durable groundable fact. Terminal P5 (probing it fabricates a verdict).
+    if _EPHEMERAL_MARKERS.search(text):
+        return P5_AXIOMATIC
+
+    # Normative process rule ("requires/must <practice-verb>") is a
+    # recommendation, not an empirically falsifiable fact. Terminal P5.
+    if _NORMATIVE_PRACTICE_MARKERS.search(text):
+        return P5_AXIOMATIC
+
     # General craft-practice lesson with no file subject of its own => P5. This
     # runs BEFORE the P2 source_file inheritance so imperative advice does not
     # get spuriously anchored to the parent insight's file (defect #3).
@@ -344,7 +383,55 @@ _P4_AUTHOR_SYSTEM = (
     'Return STRICT JSON: {"sources": ["<read-only bash cmd or file to consult>", '
     '...], "question": "<yes/no question a judge answers from the gathered '
     'evidence to decide if the claim still holds>"}. Sources must be read-only. '
-    "Output ONLY the JSON object."
+    "The question MUST be empirically FALSIFIABLE: a factual yes/no whose NO "
+    "answer would mean the claim is false. Do NOT ask leading/normative questions "
+    "(\"is X recommended/required/best practice?\") — those can only confirm and "
+    "never falsify. Output ONLY the JSON object."
+)
+
+
+def _host_profile() -> str:
+    """Runtime-detected description of THIS grounding host, appended to author
+    prompts so the LLM writes a falsifier that actually RUNS here. Detected at
+    author time (not import) — product-general: ships identically to every user
+    and describes whatever machine is grounding, Windows/Linux/macOS alike."""
+    osname = platform.system() or "unknown"
+    return (
+        f" HOST: this falsifier will run on {osname} via `bash -lc`, with the "
+        "current directory set to the claim's OWN project repository (POSIX "
+        "coreutils are available — git-bash/MSYS on Windows). Use ONLY portable, "
+        "repo-relative checks: git, grep, test -e, ls, cat of tracked files, "
+        "python -c. NEVER use process/OS inspection or absolute system paths "
+        "(ps, /proc, systemctl, service, journalctl, netstat, ss, lsof, pgrep, "
+        "tasklist, wmic, powershell, /etc, /var, /usr, /opt) — they are "
+        "non-portable and are not evidence about the claim. For a 'runs on port "
+        "N' style fact, grep the launcher/config file for the port, do not probe "
+        "a live socket."
+    )
+
+
+# Non-portable P1 command class: process/OS-state inspection commands that (a)
+# differ by OS or (b) probe live host state rather than durable repo evidence.
+# The empirical offenders (corpus survey 2026-07-20): `ps aux | ... /proc/...`,
+# `netstat -tlnp`, `systemctl`. Rejected so the claim persists specless
+# (rolls up 'unverified') instead of a Linux-only spec that false-FAILs on
+# Windows (or vice versa). Pairs with _P4_PATHGUESS_RE for absolute system dirs.
+_P1_NONPORTABLE_CMD_RE = re.compile(
+    r"(?:^|[\s|;&(])(?:ps|systemctl|service|journalctl|lsof|pgrep|pidof|"
+    r"netstat|ss|ifconfig|tasklist|taskkill|wmic|powershell|dmesg|uname|"
+    r"hostnamectl|launchctl)\b",
+    re.I,
+)
+
+# Normative/leading P4 question class: a question whose only answers confirm the
+# claim (or are unfalsifiable value judgments). Corpus example: "is consulting
+# the target project's memory a required or recommended practice?" — no answer
+# to that falsifies. Such claims should already be P5 (classify), but this is
+# defense-in-depth at author time so a leaked normative claim persists specless.
+_P4_NONFALSIFIABLE_Q_RE = re.compile(
+    r"\b(recommended|advis(?:able|ed)|best practice|good (?:idea|practice)|"
+    r"should (?:you|we|one|the agent|it be)|preferable|worth (?:doing|it))\b",
+    re.I,
 )
 
 
@@ -364,6 +451,12 @@ def _validate_p1_spec(spec: dict) -> Optional[dict]:
     # No-op stub class (echo/printf/true): always succeeds, verifies nothing.
     if _P1_NOOP_CMD_RE.match(cmd):
         logger.debug("claim_layer: P1 spec rejected as no-op stub: %r", cmd[:120])
+        return None
+    # OS-portability: reject process/OS-inspection commands and absolute system
+    # paths — they run differently (or not at all) across the machines that may
+    # ground this claim, and probe live host state, not durable repo evidence.
+    if _P1_NONPORTABLE_CMD_RE.search(cmd) or _P4_PATHGUESS_RE.search(cmd):
+        logger.debug("claim_layer: P1 spec rejected as non-portable/host-state: %r", cmd[:120])
         return None
     return {"cmd": cmd, "expect": expect, "safety_class": "read_only"}
 
@@ -413,6 +506,12 @@ def _validate_p4_spec(spec: dict) -> Optional[dict]:
     question = str(spec.get("question", "")).strip()
     if not isinstance(sources, list) or not sources or not question:
         return None
+    # Falsifiability: reject normative/leading questions ("is X recommended /
+    # best practice?") — their only answers confirm, so they can never falsify
+    # the claim. Such a claim should be P5; if it leaked to P4, persist specless.
+    if _P4_NONFALSIFIABLE_Q_RE.search(question):
+        logger.debug("claim_layer: P4 spec rejected — non-falsifiable question: %r", question[:120])
+        return None
     clean_sources = []
     for s in sources:
         s = str(s).strip()
@@ -440,7 +539,7 @@ def _author_via_llm(system: str, claim_text: str, llm: Any, role: str) -> Option
             llm,
             model=model,
             max_tokens=cfg.author_max_tokens,
-            messages=[{"role": "user", "content": system + "\n\nCLAIM:\n" + claim_text}],
+            messages=[{"role": "user", "content": system + _host_profile() + "\n\nCLAIM:\n" + claim_text}],
         )
         grounding_queue_v2.llm_client.record_usage(resp, model=model, provider=cfg.provider)
         text = resp.content[0].text if getattr(resp, "content", None) else ""
@@ -504,12 +603,20 @@ def author_predicate(draft: ClaimDraft, predicate_class: str, llm: Any = None,
 
     if predicate_class == P1_MECHANICAL:
         if llm is None:
-            # Fall back to the mechanical entity falsifier template.
+            # Fall back to the mechanical entity falsifier template — but route it
+            # through _validate_p1_spec like any P1 (C6). The template now carries
+            # a sound `expect` sentinel (entity_extract.falsifier_for); a template
+            # with no expect or a non-portable command is rejected (claim persists
+            # specless -> 'unverified') rather than persisted as an unjudgeable
+            # `expect:""` spec that grounding can never pass or fail meaningfully.
             for e in draft.entities:
                 fal = entity_extract.falsifier_for(e["entity_type"], e["entity"])
                 if fal.get("kind") not in (None, "none") and fal.get("spec"):
-                    return {"cmd": fal["spec"], "expect": "", "safety_class": "read_only",
-                            "authored_by": "template"}
+                    cand = _validate_p1_spec(
+                        {"cmd": fal["spec"], "expect": fal.get("expect", "")})
+                    if cand:
+                        cand["authored_by"] = "template"
+                        return cand
             return None
         spec = _author_via_llm(_P1_AUTHOR_SYSTEM, draft.text, llm, "author")
         return _validate_p1_spec(spec) if spec else None

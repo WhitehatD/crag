@@ -234,18 +234,36 @@ def run_T_STORE(conn, path: str):
         insight_id = data.get("id")
         check("T_STO_id", isinstance(insight_id, int), str(data))
 
-        # /main should be in entity_links but canonical_entity_id = NULL
+        # /main must NOT reach entity_links at all — rejected at EXTRACTION.
+        #
+        # This assertion was inverted when entity_extract tightened the path
+        # rule (>=2 segments, boundary-clean leading separator). Previously
+        # /main was stored with canonical_entity_id=NULL, on the theory that
+        # the NULL-canonical marker was sufficient to neutralize junk.
+        #
+        # It is not. The graph traversal queries do filter on
+        # `canonical_entity_id IS NOT NULL`, but claim_layer.py:352/359/613
+        # calls entity_extract.falsifier_for() over draft.entities — the raw
+        # EXTRACTION output — with no canonical filter anywhere in that path.
+        # So a prose slash surviving extraction ("origin/main" -> "/main",
+        # "brain/db/brain.db" -> "/db/brain.db") becomes a path_exists
+        # falsifier `test -e '<garbage>'`, which reports MISSING and marks a
+        # true claim FALSE. A false FAIL corrupts the trust axis exactly the
+        # way a vacuous PASS does, and it is not recoverable by a later
+        # canonicalization pass.
+        #
+        # Rejecting at extraction is therefore the load-bearing fix, and junk
+        # never entering is the correct post-condition. Nothing is deleted
+        # here (the data-permanence doctrine is about not DELETING retained
+        # rows) — the garbage is simply never manufactured.
         el_main = conn.execute(
             "SELECT canonical_entity_id FROM entity_links "
             "WHERE insight_id=? AND entity='/main' AND entity_type='path'",
             (insight_id,),
         ).fetchone()
-        check("T_STO_junk_stored", el_main is not None,
-              "junk path /main should still land in entity_links (append-only)")
-        if el_main:
-            check("T_STO_junk_no_canonical",
-                  el_main["canonical_entity_id"] is None,
-                  f"junk /main should have NULL canonical_entity_id, got {el_main['canonical_entity_id']}")
+        check("T_STO_junk_rejected", el_main is None,
+              "prose slash /main must be rejected at extraction, not stored "
+              f"(got row: {dict(el_main) if el_main else None})")
 
         # Port 8786 should be accepted and have a canonical_entity_id
         el_port = conn.execute(
