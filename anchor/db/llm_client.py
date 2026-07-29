@@ -231,6 +231,30 @@ _CREDS_FILE = Path(os.environ.get(
     str(Path.home() / ".claude" / ".credentials.json"),
 ))
 
+# OpenRouter (and any other OpenAI-compatible gateway reached through the
+# `openai` provider by pointing base_url at it) resolves its key from
+# $OPENROUTER_API_KEY first, else a gitignored one-line token file next to
+# this module. Kept separate from OPENAI_API_KEY so a real OpenAI key can
+# never accidentally be sent to a different gateway (and vice versa).
+_OPENROUTER_TOKEN_FILE = Path(os.environ.get(
+    "CRAG_ANCHOR_OPENROUTER_TOKEN_FILE",
+    str(Path(__file__).resolve().parent / ".openrouter-token"),
+))
+
+
+def _read_openrouter_token() -> Optional[str]:
+    env_key = os.environ.get("OPENROUTER_API_KEY")
+    if env_key:
+        return env_key.strip()
+    if _OPENROUTER_TOKEN_FILE.exists():
+        try:
+            token = _OPENROUTER_TOKEN_FILE.read_text(encoding="utf-8").strip()
+            return token or None
+        except OSError as exc:
+            logger.warning("llm_client: failed to read OpenRouter token from %s: %s", _OPENROUTER_TOKEN_FILE, exc)
+    return None
+
+
 PROXY_BASE_URL: str = _cfg.base_url
 GROUNDING_MODEL: str = _cfg.model
 
@@ -465,19 +489,36 @@ def _get_openai_client(cfg: "grounding_config.GroundingLLMConfig"):
     if not _HAVE_OPENAI:
         _warn_once("openai", "llm_client: 'openai' package not installed — LLM features disabled")
         return None
-    api_key = os.environ.get("OPENAI_API_KEY")
-    if not api_key:
-        _warn_once("openai", "llm_client: provider=openai but $OPENAI_API_KEY is unset — LLM features disabled")
-        return None
+
+    # A configured base_url pointing at an OpenAI-compatible gateway (e.g.
+    # OpenRouter) uses its own token, kept separate from OPENAI_API_KEY so a
+    # real OpenAI key never leaks to a different gateway and vice versa.
+    base_url = getattr(cfg, "base_url", None)
+    is_openrouter = bool(base_url) and "openrouter.ai" in base_url
+
+    if is_openrouter:
+        api_key = _read_openrouter_token()
+        if not api_key:
+            _warn_once("openai", "llm_client: provider=openai base_url=openrouter but no $OPENROUTER_API_KEY "
+                                  f"or token file at {_OPENROUTER_TOKEN_FILE} — LLM features disabled")
+            return None
+    else:
+        api_key = os.environ.get("OPENAI_API_KEY")
+        if not api_key:
+            _warn_once("openai", "llm_client: provider=openai but $OPENAI_API_KEY is unset — LLM features disabled")
+            return None
 
     cached = _clients_by_provider.get("openai")
     if cached is not None:
         return cached
     try:
-        raw = _openai_mod.OpenAI(api_key=api_key)
+        client_kwargs = {"api_key": api_key}
+        if base_url:
+            client_kwargs["base_url"] = base_url
+        raw = _openai_mod.OpenAI(**client_kwargs)
         client = _OpenAICompatClient(raw, cfg.timeout_sec)
         _clients_by_provider["openai"] = client
-        logger.info("llm_client: openai client initialized, model=%s", cfg.model)
+        logger.info("llm_client: openai client initialized, base_url=%s, model=%s", base_url or "(default)", cfg.model)
         return client
     except Exception as exc:
         logger.warning("llm_client: openai client init failed: %s", exc)
