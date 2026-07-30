@@ -62,6 +62,40 @@ test('gate declares no version and is unpublishable', () => {
   );
 });
 
+test('the release workflow stages exactly what a bump writes', () => {
+  // Regression guard. release.yml's auto-bump used to `git add package.json
+  // CHANGELOG.md` — a hardcoded list that went stale the moment the bump script
+  // also began writing anchor/crag_anchor/_version.py. The pushed bump commit
+  // would carry a new package.json and an old _version.py, redlining the
+  // cohesion test above on the NEXT push (the bump commit is [skip ci], so the
+  // break surfaces on someone else's unrelated change).
+  //
+  // The fix is structural: the script owns its write set and CI asks for it.
+  // This test fails if anyone reintroduces a hand-maintained list.
+  const { BUMP_WRITES } = require('../scripts/bump-version.js');
+
+  assert.ok(
+    BUMP_WRITES.includes('anchor/crag_anchor/_version.py'),
+    'BUMP_WRITES must include the generated anchor version file'
+  );
+  assert.ok(BUMP_WRITES.includes('package.json'), 'BUMP_WRITES must include package.json');
+
+  const wf = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'release.yml'), 'utf-8');
+  const bumpStep = wf.slice(wf.indexOf('bump-version.js'));
+
+  assert.match(
+    bumpStep,
+    /bump-version\.js --list-files\s*\|\s*xargs git add/,
+    'release.yml must stage the bump via `bump-version.js --list-files | xargs git add` ' +
+      'so the file list lives in exactly one place'
+  );
+  assert.ok(
+    !/git add package\.json/.test(wf),
+    'release.yml must NOT hardcode a `git add package.json ...` list — that list ' +
+      'drifts from BUMP_WRITES silently. Use --list-files.'
+  );
+});
+
 test('anchor console bundle declares no version and is unpublishable', () => {
   // The console is a build artifact of the memory plane, not a product. It was
   // the third place a stray hand-written 0.1.0 was found on 2026-07-30.

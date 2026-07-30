@@ -204,7 +204,9 @@ jobs:
             fi
             echo "::notice::Version $VERSION is already published — auto-bumping $BUMP_KIND"
 
-            # Bump package.json + CHANGELOG.md via the existing script.
+            # Bump the single crag version via the existing script. It writes
+            # package.json, CHANGELOG.md, and anchor/crag_anchor/_version.py
+            # (the generated Python version for the memory plane).
             node scripts/bump-version.js "$BUMP_KIND"
 
             NEW_VERSION=$(node -p "require('./package.json').version")
@@ -212,7 +214,10 @@ jobs:
 
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add package.json CHANGELOG.md
+            # Stage exactly what the bump wrote — the script owns the list, so
+            # adding a file to the bump propagates here without a second edit.
+            # A hardcoded list here silently dropped _version.py once already.
+            node scripts/bump-version.js --list-files | xargs git add --
             git commit -m "chore: auto-release v$NEW_VERSION [skip ci]
 
             Auto-bumped from v$VERSION by .github/workflows/release.yml

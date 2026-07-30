@@ -163,10 +163,31 @@ function bumpChangelog(newVersion) {
   return true;
 }
 
+// Every file a bump writes, repo-relative. This is the SINGLE source of truth
+// for the write set: `--list-files` prints it so CI can `git add` exactly what
+// the bump touched instead of maintaining a second copy of this list.
+//
+// Why it exists: release.yml's auto-bump used to `git add package.json
+// CHANGELOG.md` — a hardcoded list that was correct until this script started
+// writing anchor/crag_anchor/_version.py too. The bump commit would then land
+// with a bumped package.json and a stale _version.py, redlining the very
+// cohesion gate the version work added — on the NEXT push, because the bump
+// commit is [skip ci]. Adding a file below now propagates to CI for free, and
+// version-cohesion.test.js asserts CI still derives its list from here.
+const BUMP_WRITES = ['package.json', 'CHANGELOG.md', 'anchor/crag_anchor/_version.py'];
+
 function main() {
   const arg = process.argv[2];
+
+  // Machine-readable write set for CI. Must stay side-effect free.
+  if (arg === '--list-files') {
+    console.log(BUMP_WRITES.join('\n'));
+    return;
+  }
+
   if (!arg) {
     console.error('usage: node scripts/bump-version.js <patch|minor|major|prerelease|X.Y.Z>');
+    console.error('       node scripts/bump-version.js --list-files');
     process.exit(2);
   }
 
@@ -216,4 +237,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { bumpSemver, bumpPackageJson, bumpChangelog, bumpAnchorVersion, toPep440 };
+module.exports = { bumpSemver, bumpPackageJson, bumpChangelog, bumpAnchorVersion, toPep440, BUMP_WRITES };
