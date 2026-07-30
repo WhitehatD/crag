@@ -1,3 +1,17 @@
+# ── Private operator overlay ────────────────────────────────────────────────
+# ops/ is a SEPARATE, PRIVATE git repository nested inside this one. It holds
+# the deployment layer (launcher, scheduled tasks, backup targets, VPS
+# addresses, credential paths) plus experimental capabilities being proven
+# against a live corpus before they earn their way into anchor/.
+#
+# This exclusion is the ENFORCEMENT of principle #77 (shipped source carries no
+# operator-specific paths). Making it a mechanism rather than a convention means
+# no future commit can leak it by accident. Never remove this line.
+ops/
+
+# In-repo virtualenv holding the editable install of anchor/.
+.venv/
+
 # Dependencies (none used, but guard against future additions)
 node_modules/
 package-lock.json.bak
