@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Anchor crons ported into the monorepo** (`anchor/apps/cron/`): the
+  false-positive sweep, groundskeeper, and SLO-report loops now ship with the
+  engine instead of living out-of-tree. Configured via the new `[repo_roots]`
+  block in `anchor/db/stack.toml` (project slug → local checkout, used by
+  grep-class falsifiers); notifications are opt-in and off by default.
+- **MCP spec sync gate**: `anchor/packages/mcp-spec/generate.py` regenerates
+  `openmcp.json` from the live `tools/list` response, and
+  `anchor/apps/mcp/tests/test_openmcp_spec_sync.py` fails CI when the
+  committed descriptor drifts from the real 23-tool surface (the descriptor
+  had rotted to the pre-trim 30-tool surface).
+
+### Changed
+- **Private overlay convention**: the operator/ops overlay is a nested,
+  git-ignored `ops/` repo attaching through the documented module seam
+  (`CRAG_ANCHOR_MODULES` + `PYTHONPATH`), and the engine venv lives in-repo
+  (`.venv/`, git-ignored). Shipped source carries no operator paths.
+- **Dependency pin: `mcp>=1.0,<2`** for the Anchor MCP server. mcp 2.0
+  removes APIs the stdio server relies on; an unpinned install would break
+  the server on the next major.
+
 ## [1.0.0-alpha.1] — 2026-07-19
 
 First complete-loop prerelease. This is a SemVer prerelease, not GA — see

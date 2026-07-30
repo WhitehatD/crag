@@ -7,4 +7,5 @@ reliability layer for AI coding agents.
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 crag ships zero runtime dependencies. The optional memory backend
-(crag-engine) is a separate install and carries its own license.
+(crag Anchor, in this repository's anchor/ directory) is a separate
+install and is likewise Apache-2.0.

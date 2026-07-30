@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased — 2026-07-30
+
+### Added
+
+- **Crons ported into the tree** (`apps/cron/`): groundskeeper + SLO-report
+  (and the FP sweep) run from the engine checkout. New `[repo_roots]` config
+  block in `db/stack.toml` maps project slugs to local checkouts for
+  grep-class falsifiers; cron notifications are opt-in, off by default.
+- **MCP spec sync gate**: `packages/mcp-spec/generate.py` +
+  `apps/mcp/tests/test_openmcp_spec_sync.py` keep `openmcp.json` byte-exact
+  with the live 23-tool `tools/list` surface.
+
+### Changed
+
+- **`mcp>=1.0,<2` pin**: mcp 2.0 removes APIs the stdio server depends on —
+  treat a major bump as a migration, not an upgrade.
+- **Overlay convention**: private operator modules attach via
+  `CRAG_ANCHOR_MODULES` + `PYTHONPATH` from a git-ignored directory (e.g. a
+  nested private repo), riding an editable in-repo venv install — never a
+  fork, never patched into the engine.
+
 ## Unreleased — 2026-07-18
 
 ### Changed

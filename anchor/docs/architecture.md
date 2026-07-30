@@ -186,9 +186,14 @@ Fail-open: any client error returns `None` and the caller degrades gracefully.
 A private or superset deployment can extend the daemon with extra routes and
 console modules WITHOUT forking or editing the engine. The public daemon
 discovers overlay modules at startup (after the core routes mount) and mounts
-each one fail-soft. This is the dependency-inversion seam: the private
-`crag-engine-ops` repo pip-installs `crag-anchor` and ships its `ops_infra`
-overlay instead of maintaining a daemon fork.
+each one fail-soft. This is the dependency-inversion seam. The reference shape:
+an operator keeps a separate, private repo (or directory excluded by
+`.gitignore`) holding an overlay module, puts that directory on `PYTHONPATH`,
+and names the module in `CRAG_ANCHOR_MODULES` — the overlay rides whatever
+install of the engine is active (an editable `pip install -e anchor` checkout
+works fine) instead of maintaining a daemon fork. If a capability needs a seam
+that doesn't exist, the seam is added to the public engine; an overlay that
+patches around the seam has become a fork.
 
 **Two discovery channels** (unioned; an overlay listed in both loads once):
 
