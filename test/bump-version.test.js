@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const { bumpSemver } = require('../scripts/bump-version');
+const { bumpSemver, toPep440 } = require('../scripts/bump-version');
 
 function test(name, fn) {
   try {
@@ -65,4 +65,33 @@ test('bumpSemver: prerelease on a version with no prerelease suffix throws', () 
     () => bumpSemver('1.0.0', 'prerelease'),
     /cannot bump prerelease: 1\.0\.0 has no prerelease suffix/
   );
+});
+
+// --- toPep440 -------------------------------------------------------------
+// The bump has to write the same version into two ecosystems that spell
+// prereleases differently: `1.0.0-alpha.1` is valid semver and invalid PEP 440.
+// setuptools would normalize it at build time anyway; converting here means the
+// version in installed Python metadata is one we chose and can assert on.
+
+test('toPep440: release versions pass through unchanged', () => {
+  assert.strictEqual(toPep440('1.0.0'), '1.0.0');
+  assert.strictEqual(toPep440('0.6.8'), '0.6.8');
+  assert.strictEqual(toPep440('12.34.56'), '12.34.56');
+});
+
+test('toPep440: alpha/beta/rc channels map to a/b/rc', () => {
+  assert.strictEqual(toPep440('1.0.0-alpha.1'), '1.0.0a1');
+  assert.strictEqual(toPep440('1.0.0-beta.2'), '1.0.0b2');
+  assert.strictEqual(toPep440('1.0.0-rc.3'), '1.0.0rc3');
+});
+
+test('toPep440: channel with no ordinal implies 0', () => {
+  assert.strictEqual(toPep440('2.4.7-alpha'), '2.4.7a0');
+  assert.strictEqual(toPep440('2.4.7-rc'), '2.4.7rc0');
+});
+
+test('toPep440: unmappable prerelease channel throws instead of guessing', () => {
+  // Shipping Python metadata that silently disagrees with package.json is worse
+  // than refusing the bump — fail at release time, not at install time.
+  assert.throws(() => toPep440('1.0.0-nightly'), /PEP 440/);
 });

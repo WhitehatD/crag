@@ -88,6 +88,20 @@ def _health_status(url: str, timeout: float = 2.0):
 
 
 def _version() -> str:
+    """Report crag's version — Anchor does not have one of its own.
+
+    The in-tree generated value wins over installed metadata on purpose: an
+    editable install records the version that was current when `pip install -e .`
+    last ran, so after a version bump `--version` would report a stale number
+    until someone happened to reinstall. Reading the checkout makes the answer
+    track the source tree, which is what a `-e` install claims to do anyway.
+    """
+    try:
+        from crag_anchor._version import CRAG_VERSION
+
+        return CRAG_VERSION
+    except Exception:
+        pass
     try:
         from importlib.metadata import version
 

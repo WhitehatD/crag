@@ -1,7 +1,6 @@
 {
   "name": "crag-anchor-console",
   "private": true,
-  "version": "0.1.0",
   "type": "module",
   "description": "Embedded operator console for the crag Anchor daemon — served at /console.",
   "scripts": {
