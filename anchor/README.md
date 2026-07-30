@@ -145,8 +145,9 @@ overridable via `CRAG_ANCHOR_*` env vars or `db/stack.toml`.
 ## Relation to crag
 
 [crag](https://crag.sh) (`npm i -g @whitehatd/crag`) is the deterministic
-**governance compiler**: one `governance.md` source of truth, compiled into
-every agent format (CLAUDE.md, .cursorrules, AGENTS.md, hooks). crag Anchor is
+**governance compiler**: one canonical `AGENTS.md` source of truth, compiled
+into every agent format (CLAUDE.md, Cursor/Copilot rules, CI gates, hooks —
+legacy `governance.md` files fold in via `crag migrate`). crag Anchor is
 the **memory + verification engine** underneath it: verified insights distill
 into principles, and principles whose claims roll up *fresh* can compile back
 into governance rules (`crag distill`). Compiler + engine, one product: rules
