@@ -1,6 +1,6 @@
 # coding: utf-8
-# crag Anchor daemon runtime configuration — grounding LLM + cost governance
-# (Phase 1b, insight #3339). Every key below can be overridden by an
+# crag Anchor daemon runtime configuration — grounding LLM + cost governance.
+# Every key below can be overridden by an
 # environment variable at process start; env always wins over this file.
 # This file ships with sane, currently-in-production defaults — editing it
 # (or setting the matching env var) is the ONLY way to change grounding LLM
@@ -54,29 +54,26 @@
 # Env: CRAG_ANCHOR_GROUNDING_MAX_ATTEMPTS
 max_attempts = 3
 
-# How many async worker threads drain the job queue concurrently.
-# BREATHING-CORD (2026-07-06): kept at 1 so there is never more than one
-# in-flight grounding LLM call. Combined with min_call_interval_sec below,
-# ONE worker makes the drain rate globally deterministic (~1 job / interval).
-# On the anthropic-oauth provider the loop shares the Claude subscription
-# quota + the Headroom 60rpm/100Ktpm bucket with the interactive session, so
-# it must never burst. Env: CRAG_ANCHOR_GROUNDING_WORKER_CONCURRENCY
-# PAUSED 2026-07-27 (operator: "not run any grounding for now as the
-# grounding loop itself is not finished"). 0 workers = the sweep loop still
-# funnels grounding_due claims into the job queue (cheap, no LLM call) but
-# nothing DRAINS it, so zero LLM calls happen anywhere in the daemon. Reads
-# (/recall, claim rollups) are fully unaffected. Set back to 1 to resume.
-worker_concurrency = 0
+# How many async worker threads drain the job queue concurrently. 2 is a
+# deliberately gentle default: combined with min_call_interval_sec below the
+# drain rate stays low and predictable. If your LLM backend shares a
+# rate-limit bucket or plan quota with an interactive session, keep this at 1
+# so there is never more than one in-flight grounding call; set it to 0 to
+# pause draining entirely (the sweep loop still queues grounding_due claims —
+# cheap, no LLM calls — and reads (/recall, claim rollups) are unaffected).
+# Env: CRAG_ANCHOR_GROUNDING_WORKER_CONCURRENCY
+worker_concurrency = 2
 
 # Seconds the worker loop sleeps between drain attempts when idle.
 # Env: CRAG_ANCHOR_GROUNDING_WORKER_SLEEP
 poll_interval_sec = 5
 
 # Minimum seconds between successive LLM-calling drains — the REAL rate limit.
-# 8s => at most ~7 grounding jobs/min, well under the 60rpm Headroom bucket, so
-# the loop drains the backlog steadily without ever starving the interactive
-# session. This paces the CALLS; it does not pause the loop. Tune this (not the
-# daily budget) to trade drain speed vs. quota headroom.
+# 8s => at most ~7 grounding jobs/min, comfortably under a typical shared
+# 60rpm bucket, so the loop drains the backlog steadily without starving an
+# interactive session on the same backend. This paces the CALLS; it does not
+# pause the loop. Tune this (not the daily budget) to trade drain speed vs.
+# quota headroom.
 # Env: CRAG_ANCHOR_GROUNDING_MIN_CALL_INTERVAL
 min_call_interval_sec = 8
 
@@ -146,7 +143,7 @@ escalation_enabled = true
 base_url = "https://openrouter.ai/api/v1"
 
 # Where credentials come from.
-#   oauth-credentials     — read ~/.claude/.credentials.json (claudex OAuth)
+#   oauth-credentials     — read ~/.claude/.credentials.json (Claude Code OAuth)
 #   env:ANTHROPIC_API_KEY — direct Anthropic API key
 #   env:OPENAI_API_KEY    — direct OpenAI API key
 #   env:OPENROUTER_API_KEY — OpenRouter key (env var, else db/.openrouter-token)
@@ -206,10 +203,11 @@ pause_on_budget = true
 # escalation model (verdict/adjudicate) — delete this section and v3 still works.
 #
 # ROUTING ISOLATION (enforced in db/claim_layer.py assert_no_interactive_proxy):
-# background roles NEVER route via a local interactive-session proxy
-# (:8788 / :8787). For anthropic-oauth, leave base_url unset so the SDK talks
-# DIRECTLY to api.anthropic.com with the oauth token (batch-paced). Set
-# base_url only for a dedicated gateway / metered-key deployment.
+# background roles NEVER route via a local interactive-session proxy (the
+# guard refuses base_urls on the common local-proxy ports). For
+# anthropic-oauth, leave base_url unset so the SDK talks DIRECTLY to
+# api.anthropic.com with the oauth token (batch-paced). Set base_url only for
+# a dedicated gateway / metered-key deployment.
 # ---------------------------------------------------------------------------
 [models]
 # Per-role model overrides. These MUST be valid slugs for the ACTIVE provider
@@ -218,19 +216,23 @@ pause_on_budget = true
 # provider/model, DO NOT edit this shipped default — set it in a local,
 # gitignored overlay (db/stack.local.toml, or $CRAG_ANCHOR_STACK_OVERLAY),
 # which deep-merges over this file. See docs/grounding-provider-config.md.
-# Cheap tier for the high-volume, low-judgment stages.
-decompose = "claude-haiku-4-5-20251001"
-classify  = "claude-haiku-4-5-20251001"
-author    = "claude-haiku-4-5-20251001"
+# Shipped defaults match the shipped provider above ("openai" via OpenRouter):
+# cheap tier for the high-volume, low-judgment stages, stronger tier for the
+# judgment stages. On a different provider, override per-role with slugs that
+# provider accepts (e.g. Claude slugs on anthropic-*).
+decompose = "deepseek/deepseek-v4-flash"
+classify  = "deepseek/deepseek-v4-flash"
+author    = "deepseek/deepseek-v4-flash"
 # Stronger tier for the judgment stages (semantic verdict + contradiction adjudication).
-verdict   = "claude-haiku-4-5-20251001"
-adjudicate = "claude-sonnet-5"
+verdict   = "deepseek/deepseek-v4-flash"
+adjudicate = "deepseek/deepseek-v4-pro"
 # Autonomic capture's mining role (docs/architecture.md REV 6/9/11) — cheap
 # tier, same routing-isolation guard as every other role (claim_layer.
 # assert_no_interactive_proxy). Falls back to the grounding primary model if
 # this key is absent.
-extract   = "claude-haiku-4-5-20251001"
-# base_url: UNSET => anthropic-oauth talks directly to api.anthropic.com.
+extract   = "deepseek/deepseek-v4-flash"
+# base_url: UNSET => defaults to [grounding.llm].base_url (and anthropic-oauth
+# talks directly to api.anthropic.com).
 # base_url = "https://api.anthropic.com"
 
 # ---------------------------------------------------------------------------
@@ -269,9 +271,10 @@ max_candidates_per_session_run = 20
 # Env: CRAG_ANCHOR_CAPTURE_DEDUP_SIMILARITY
 dedup_similarity = 0.92
 
-# Model used for the 'extract' role if [models].extract above is absent.
+# Model used for the 'extract' role if [models].extract above is absent. Must
+# be valid for the active [grounding.llm].provider (shipped: OpenRouter).
 # Env: CRAG_ANCHOR_CAPTURE_EXTRACT_MODEL_FALLBACK
-extract_model_fallback = "claude-haiku-4-5-20251001"
+extract_model_fallback = "deepseek/deepseek-v4-flash"
 
 # --- REV 8 (D8): in-daemon capture background task -------------------------
 # When true, the daemon runs the tailer->extractor->emit cycle itself as an
