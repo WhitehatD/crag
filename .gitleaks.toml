@@ -1,0 +1,33 @@
+# gitleaks configuration for the crag monorepo.
+#
+# Added 2026-07-30 (publication-readiness verification, defect D8): scanning
+# the unpushed history with stock rules produced 3 false positives — the
+# generic-api-key rule fires on Claude model-name strings sitting next to the
+# word "anthropic" in grounding test fixtures (commit 3573152). Without this
+# allowlist, the first CI run that adds gitleaks — or the first outside scan of
+# the published repo — reports "leaks" that are model slugs.
+#
+# Keep this file MINIMAL. Every allowlist entry must name what it excuses and
+# why; a broad regex here would blind the scanner to real keys.
+
+[extend]
+# Inherit the default gitleaks ruleset; entries below only ADD allowances.
+useDefault = true
+
+[allowlist]
+description = "Model-name slugs in test fixtures are not credentials"
+
+# Claude/DeepSeek model identifiers (e.g. claude-haiku-4-5-20251001,
+# deepseek/deepseek-v4-flash) adjacent to provider words trip the
+# generic-api-key entropy heuristic. They are public strings.
+regexes = [
+  '''claude-[a-z]+-[0-9][-0-9a-z]*''',
+  '''deepseek/deepseek-[-0-9a-z.]+''',
+]
+
+# Grounding test fixtures exercise provider-config parsing with realistic
+# model slugs by design.
+paths = [
+  '''anchor/db/tests/test_grounding_llm_config\.py''',
+  '''anchor/db/tests/test_grounding_autoresolve\.py''',
+]
