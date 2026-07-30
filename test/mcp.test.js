@@ -287,7 +287,7 @@ test('boundary: `crag --version` still reports the package version (pure CLI pat
   assert.ok(out.includes(pkg.version), `expected version ${pkg.version} in output: ${out}`);
 });
 
-test('boundary: no private/user-specific strings in shipped trees (src, bin, anchor, gate, docs, benchmarks)', () => {
+test('boundary: no private/user-specific strings in any shipped tree', () => {
   // The operator's private infrastructure vocabulary must never appear in
   // public files as if it were product architecture. Two pattern classes:
   // identity leaks (usernames, IPs, domains, local disk layout), and
@@ -314,7 +314,7 @@ test('boundary: no private/user-specific strings in shipped trees (src, bin, anc
     /D:[\\/]+playground/i,
     /\/d\/playground/i,
   ];
-  const dirs = ['src', 'bin', 'anchor', 'gate', 'docs', 'benchmarks'].map((d) => path.join(repoRoot, d));
+  const dirs = ['src', 'bin', 'anchor', 'gate', 'docs', 'benchmarks', 'actions'].map((d) => path.join(repoRoot, d));
   const SKIP_DIRS = new Set([
     'node_modules', 'dist', 'build', 'out', '__pycache__', '.venv', 'venv',
     '.git', '.pytest_cache', '.ruff_cache',
