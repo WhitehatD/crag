@@ -308,7 +308,7 @@ def falsifier_for(entity_type: str, value: str) -> dict:
 # an infra claim); the WEAK semver signal yields to topology because bare
 # \d+.\d+.\d+ collides with IPv4 (203.0.113.10 must classify as topology, not obs).
 _OBS_STRONG = [
-    re.compile(r"\bcustom\.\d+\b"),                    # claudex 2.1.92-custom.8
+    re.compile(r"\bcustom\.\d+\b"),                    # harness build tags like 2.1.92-custom.8
     re.compile(r"\b[0-9a-f]{40,64}\b", re.I),          # git/sha256 hashes
     re.compile(r"[\w./-]+\.(?:py|ts|tsx|java|ps1|sh|sql):\d{1,5}\b"),  # file.py:467 line refs
     re.compile(r"\b\d[\d,]{2,}\s+(?:rows|tokens|insights|links|bytes|refs|commits)\b", re.I),  # counts
@@ -330,7 +330,7 @@ def classify_volatility(content: str) -> str:
         return None
     low = content.lower()
     # invariant: safety/architectural absolutes that should rarely re-ground
-    if any(k in low for k in ("breathing cord", "never kill", "never push", "never run",
+    if any(k in low for k in ("never kill", "never push", "never run",
                               "safety rule", "must never", "always use")):
         return "invariant"
     # strong observation: line-refs / hashes / build-tags / counts always drift

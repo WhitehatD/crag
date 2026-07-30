@@ -124,7 +124,7 @@
 
 | Repo | Error |
 |---|---|
-| servo/servo | clone failed: Cloning into 'D:\playground\crag\benchmarks\leaderboard-repos\servo__servo'...
+| servo/servo | clone failed: Cloning into '<repo>\benchmarks\leaderboard-repos\servo__servo'...
 Updatin |
 
 ## Key Findings

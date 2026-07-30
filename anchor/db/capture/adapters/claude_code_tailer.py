@@ -9,7 +9,7 @@ config, NEVER hardcoded — see db/capture/config.py transcript_glob) —
 compaction-proof and crash-proof by construction:
 
   - Compaction affects the agent's live CONTEXT, not the on-disk transcript;
-    claudex appends every turn to the JSONL as it completes, so the durable
+    Claude Code appends every turn to the JSONL as it completes, so the durable
     record survives compaction untouched (rev 8).
   - A per-file BYTE-OFFSET watermark (db/capture/state.py) makes the tailer
     resumable across restarts/crashes: re-running after a crash mid-session

@@ -19,7 +19,7 @@
 --     resolution, mirrors audit_contradictions -> arena/clear_suspect).
 --
 -- volatility_class semantics:
---   invariant   - near-permanent (breathing cord, safety rules) — slow re-ground
+--   invariant   - near-permanent (safety rules, architectural absolutes) — slow re-ground
 --   topology    - IPs/ports/paths/services — re-ground on migration / on probe
 --   observation - doomed-by-design literals (version/SHA/line/count) — never promote
 

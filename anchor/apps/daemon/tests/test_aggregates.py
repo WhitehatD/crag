@@ -3,8 +3,9 @@
 """Surface aggregates test suite — /overview /inbox /rules /console/modules.
 
 The read-model that feeds ALL four surface consumers (CLI status/inbox/why,
-console nav, app.crag.sh snapshot, ops Infra overlay). ONE contract, so this
-suite pins its shapes (infra-playbook docs/system-integration-map.md §2).
+console nav, app.crag.sh snapshot, overlay Infra module). ONE contract, so this
+suite pins its shapes — a surface must never re-derive an aggregate it can
+read, and these assertions are what keeps the shapes from drifting apart.
 
 Standalone (no pytest — mirrors test_disposition_engine.py).
 

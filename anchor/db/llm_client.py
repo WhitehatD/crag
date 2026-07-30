@@ -76,9 +76,9 @@ except ImportError:
 #   401 authentication_error  — the Claude Code OAuth token (read fresh per
 #     call from ~/.claude/.credentials.json) is mid-refresh / momentarily
 #     invalid.
-#   429 rate_limit_error      — Headroom's shared TokenBucketRateLimiter
-#     throttles the background grounding burst against the same bucket the
-#     interactive session uses.
+#   429 rate_limit_error      — an upstream (provider or gateway) rate limiter
+#     throttles the background grounding burst, often against a bucket shared
+#     with an interactive session.
 #
 # Pre-fix, the grounding call sites caught these as generic exceptions and
 # RECORDED THEM AS A VERDICT ({"verdict":"uncertain","reasoning":"LLM call
@@ -315,10 +315,10 @@ def clear_last_usage() -> None:
 
 
 def _read_oauth_token() -> Optional[str]:
-    """Read the live OAuth access token from claudex's credentials cache.
+    """Read the live OAuth access token from the harness credentials cache.
 
-    Called once per LLM request (cheap — a small JSON read) so that if
-    claudex refreshes the token, the crag Anchor daemon picks up the new one on
+    Called once per LLM request (cheap — a small JSON read) so that when the
+    harness refreshes the token, the crag Anchor daemon picks up the new one on
     the next call without needing its own refresh logic.
     Returns None if file is missing/malformed.
     """
@@ -441,7 +441,8 @@ def _get_anthropic_oauth_client(cfg: "grounding_config.GroundingLLMConfig"):
         _warn_once(
             "anthropic-oauth",
             f"llm_client: no OAuth token at {_CREDS_FILE} — LLM features disabled "
-            "(run `claudex` once to authenticate)",
+            "(sign in to the harness once to populate it, or switch "
+            "[grounding.llm].provider to an API-key backend)",
         )
         return None
 

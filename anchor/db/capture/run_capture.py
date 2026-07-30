@@ -78,15 +78,15 @@ _INTERACTIVE_PROXY_PORTS = (":8788", ":8787")
 
 def _get_extract_llm():
     """Best-effort role client for the 'extract' role, routing-isolation
-    enforced (doctrine: background roles NEVER route through the interactive
-    session's :8788 model-router / :8787 Headroom proxy).
+    enforced (doctrine: background roles NEVER route through the proxy an
+    interactive session is using — see _INTERACTIVE_PROXY_PORTS).
 
-    claim_layer.get_role_client already refuses a proxy base_url and, for
+    claim_layer.get_role_client already refuses such a base_url and, for
     anthropic-oauth, builds a DIRECT (api.anthropic.com) client with no
     explicit base_url. BUT the Anthropic SDK silently honors ANTHROPIC_BASE_URL
-    from the environment — which claudex sets to the :8788 interactive proxy —
-    so a naively-constructed client leaks background extraction traffic onto
-    the operator's live lane. We neutralize any interactive-proxy env base_url
+    from the environment — which a harness may well have set to its own local
+    proxy — so a naively-constructed client leaks background extraction traffic
+    onto the interactive lane. We neutralize any interactive-proxy env base_url
     ONLY for the duration of client construction (the SDK pins base_url at
     __init__), so the extract role gets a genuinely direct lane. This lives
     here, in the capture worker, precisely so claim_layer core is imported,

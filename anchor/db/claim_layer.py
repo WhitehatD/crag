@@ -971,7 +971,9 @@ def claim_rollup(conn, parent_kind: str, parent_id: int) -> dict:
 #    Routing isolation is enforced in code (assert_no_interactive_proxy).
 # ===========================================================================
 
-# Interactive proxy ports the background grounding roles must NEVER route via.
+# Loopback ports an interactive agent session's local proxy commonly binds.
+# Background grounding roles must NEVER route via them: a background burst
+# behind the same bucket as a live session steals that session's rate limit.
 _INTERACTIVE_PROXY_PORTS = (":8788", ":8787")
 
 _ROLE_KEYS = ("decompose", "classify", "author", "verdict", "adjudicate")
@@ -1006,9 +1008,9 @@ def assert_no_interactive_proxy(base_url: str, role: str = "") -> None:
     Raises RuntimeError if the configured base_url points at either. Callers
     that build a grounding role client MUST call this first.
 
-    EXCEPTION: anthropic-oauth's DEFAULT deployment historically routes grounding
-    through :8788 (it has no metered key). The doctrine says the *v3 background
-    roles* should use a direct api.anthropic.com base_url for oauth. This guard
+    EXCEPTION: an anthropic-oauth deployment historically routed grounding
+    through such a proxy (it has no metered key). The doctrine says the *v3
+    background roles* use a direct api.anthropic.com base_url for oauth. This guard
     is enforced for the v3 claim-layer role clients specifically; it is not
     retroactively applied to the v2 author/adjudicate path (kept one release).
     """

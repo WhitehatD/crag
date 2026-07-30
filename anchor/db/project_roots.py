@@ -17,8 +17,8 @@ Resolution order for a project slug:
 Product-general: no hardcoded slugs or paths. The same engine ships to every
 user; each user's own session_meta / override file fills their registry.
 
-MSYS note: session_meta.cwd may be captured in git-bash form ('/d/playground/x')
-on Windows; `_normalize_root` maps that back to an OS path ('D:/playground/x')
+MSYS note: session_meta.cwd may be captured in git-bash form ('/d/src/x')
+on Windows; `_normalize_root` maps that back to an OS path ('D:/src/x')
 and every candidate is confirmed to exist on THIS filesystem before use.
 """
 from __future__ import annotations

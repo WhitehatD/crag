@@ -1,11 +1,10 @@
 # Cross-OS Proof — Local Box Matrix
 
-Date: 2026-07-19 · Repo: `D:/playground/crag` @ `a0508542492f51c86c1662b13e9f25805f50c3a4` (master)
+Date: 2026-07-19 · Commit: `a0508542492f51c86c1662b13e9f25805f50c3a4` (master)
 Host: Windows 11, bash (git-bash), Docker Desktop 29.2.0 (linux containers)
 
-CI cannot run tonight (nothing pushed to origin — 48 local commits ahead). This is local box
-proof: real containers + real native runs, standing in for the GH Actions matrix before the
-launch push.
+Local box proof recorded ahead of the public CI run: real containers + real native runs,
+standing in for the GH Actions matrix.
 
 ## Result table
 
@@ -30,9 +29,9 @@ All boxes green. No product-code failures found. One real CI/test.yml gap found 
 **Ubuntu 22.04/24.04 (root + gate), git-bash on Windows, MSYS_NO_PATHCONV=1 to stop path
 mangling, source shipped in via `git archive` tar (see quirks):**
 ```bash
-git archive --format=tar HEAD > /d/playground/crag-src.tar   # 5.4MB, no .git/node_modules
+git archive --format=tar HEAD > /tmp/crag-src.tar   # 5.4MB, no .git/node_modules
 MSYS_NO_PATHCONV=1 docker run --rm \
-  -v /d/playground/crag-src.tar:/crag-src.tar:ro \
+  -v /tmp/crag-src.tar:/crag-src.tar:ro \
   ubuntu:22.04 bash -c '
     apt-get update -qq && apt-get install -qq -y curl ca-certificates gnupg git
     curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -qq -y nodejs
@@ -46,7 +45,7 @@ MSYS_NO_PATHCONV=1 docker run --rm \
 **Anchor (Docker, matches `.github/workflows/test.yml` "anchor" job exactly — full `[all]`
 extras, schema-bootstrap, then `apps/daemon/tests`, `apps/mcp/tests`, `db/tests`):**
 ```bash
-MSYS_NO_PATHCONV=1 docker run --rm -v /d/playground/crag-src.tar:/crag-src.tar:ro python:3.12 bash -c '
+MSYS_NO_PATHCONV=1 docker run --rm -v /tmp/crag-src.tar:/crag-src.tar:ro python:3.12 bash -c '
   mkdir -p /crag && tar -xf /crag-src.tar -C /crag && cd /crag/anchor
   pip install -q -e ".[all]"
   python -c "import sqlite3,pathlib; ..."   # schema.sql + migrations/*.sql bootstrap, same as CI

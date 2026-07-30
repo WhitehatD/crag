@@ -14,7 +14,7 @@
     "aiConfigs": [],
     "aiConfigCount": 0,
     "score": 100,
-    "error": "clone failed: Cloning into 'D:\\playground\\crag\\benchmarks\\leaderboard-repos\\servo__servo'...\nUpdating files:   0% (2/134252)\rUpdating files:   0% (818/134252)\rUpdating files:   1% (1343/134252)\rUpdating files:   1%",
+    "error": "clone failed: Cloning into '<repo>\\benchmarks\\leaderboard-repos\\servo__servo'...\nUpdating files:   0% (2/134252)\rUpdating files:   0% (818/134252)\rUpdating files:   1% (1343/134252)\rUpdating files:   1%",
     "timestamp": "2026-04-15T12:51:41.833Z"
   },
   {

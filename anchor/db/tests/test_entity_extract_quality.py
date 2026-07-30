@@ -78,14 +78,14 @@ check("A2 no-truncated-path :: brain/db/brain.db",
       f"got: {truncated}")
 
 # --- Positive: REAL drive-absolute paths are kept verbatim ---------------------
-win_bs = path_entities(r"the live corpus DB is at D:\playground\brain\db\brain.db today")
+win_bs = path_entities(r"the live corpus DB is at D:\data\corpus\db\engine.db today")
 check("POS win-backslash kept whole",
-      any(p.replace('\\', '/').endswith("playground/brain/db/brain.db") for p in win_bs),
+      any(p.replace('\\', '/').endswith("data/corpus/db/engine.db") for p in win_bs),
       f"got: {win_bs}")
 
-win_fs = path_entities("the daemon runs from D:/playground/crag/anchor on this box")
+win_fs = path_entities("the daemon runs from D:/src/crag/anchor on this box")
 check("POS win-forwardslash kept whole",
-      any(p.endswith("playground/crag/anchor") for p in win_fs),
+      any(p.endswith("src/crag/anchor") for p in win_fs),
       f"got: {win_fs}")
 
 posix = path_entities("config lives in /usr/local/etc/crag.toml on the server")

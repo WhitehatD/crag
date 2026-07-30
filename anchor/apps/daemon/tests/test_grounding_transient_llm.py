@@ -10,7 +10,7 @@ transient transport failures used to be recorded AS A VERDICT
 ({"verdict":"uncertain","reasoning":"LLM call failed: <exc>"}), which re-flagged
 the claim so the queue could never drain:
   * 401 authentication_error — OAuth token mid-refresh.
-  * 429 rate_limit_error     — shared Headroom bucket throttled.
+  * 429 rate_limit_error     — a shared upstream rate-limit bucket throttled.
 
 The fix: llm_client.call_with_retry retries these transient classes and, on
 exhaustion, raises the DISTINCT TransientLLMError. The grounding call sites

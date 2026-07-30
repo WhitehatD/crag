@@ -1,10 +1,10 @@
-// Infra — the ops overlay's page shell. This file ships in the PUBLIC console
+// Infra — an overlay module's page shell. This file ships in the stock console
 // (harmless: the /infra/* endpoints simply don't exist there, so every query
-// below fails soft to an empty state). On the private ops daemon
-// (brain/apps/daemon/ops_infra.py) the same three endpoints are live and this
-// page renders real data. That split — nav from the manifest, page shell in
-// core, data from the overlay — is the module seam described in
-// infra-playbook docs/system-integration-map.md §3.
+// below fails soft to an empty state). A deployment that mounts an operator
+// module via CRAG_ANCHOR_MODULES serves those same three endpoints, and this
+// page then renders real data. That split — nav from the manifest, page shell
+// in core, data from the overlay — is the module seam: a page never assumes
+// its endpoints exist, so core and overlay ship independently.
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { Section, Table, Row, Cell, RefreshBar, truncate } from "../components/primitives";
@@ -91,9 +91,10 @@ function StackSection() {
       {isLoading && <Skeleton rows={3} />}
       {(isError || (data && data.services.length === 0)) && !isLoading && (
         <TeachingEmpty title="No stack services reported">
-          This panel probes the laptop-local stack (watchdog, headroom proxy,
-          model router). It stays empty when the `/infra/stack` endpoint isn't
-          mounted on this daemon.
+          This panel renders whatever services an operator module reports —
+          daemons, proxies, watchdogs, whatever that deployment runs. It stays
+          empty when no module mounting `/infra/stack` is loaded (see
+          CRAG_ANCHOR_MODULES).
         </TeachingEmpty>
       )}
       {data && data.services.length > 0 && (

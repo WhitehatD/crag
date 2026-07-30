@@ -83,7 +83,6 @@ def _tbl(claim_kind: str) -> str:
 # gate that catches prose no keyword list can enumerate. See that function's
 # docstring for the two-gate policy this backstop feeds into.
 _HIGH_STAKES_PATTERNS = [
-    re.compile(r"\bbreathing cord\b", re.I),
     re.compile(r"\bnever\b", re.I),
     re.compile(r"\bmust not\b", re.I),
     re.compile(r"\bdo not\b", re.I),

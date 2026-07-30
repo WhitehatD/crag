@@ -2,9 +2,9 @@
 """Gateway capture adapter — TODO STUB (docs/architecture.md REV 10/11).
 
 This is the documented interface for the UNIVERSAL capture backbone: a
-capture-aware, OpenAI-and-Anthropic-compatible model-API proxy (generalizing
-the stack's existing model-router :8788 / Headroom :8787 pattern) that any
-harness reaches by pointing OPENAI_BASE_URL / ANTHROPIC_BASE_URL at it.
+capture-aware, OpenAI-and-Anthropic-compatible model-API proxy (the same shape
+crag Gate already implements for rule injection) that any harness reaches by
+pointing OPENAI_BASE_URL / ANTHROPIC_BASE_URL at it.
 Every current and future agent that merely makes LLM API calls (Codex CLI,
 aider, raw LangGraph, OpenAI Agents SDK, ...) is captured with ZERO per-
 harness integration, because capture happens at the API boundary every

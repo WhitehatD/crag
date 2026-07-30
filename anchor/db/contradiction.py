@@ -3,8 +3,8 @@
 
 Called from _do_save_insight + _do_distill after the row is inserted and
 embedded.  Finds top-3 cosine-similar existing rows (same project, active)
-above threshold 0.70.  For each, asks Haiku via the local proxy stack: 'does
-NEW contradict OLD?'  Returns a 0..1 score.  Scores >= 0.90 flag the OLDER row
+above threshold 0.70.  For each, asks the configured LLM backend: 'does NEW
+contradict OLD?'  Returns a 0..1 score.  Scores >= 0.90 flag the OLDER row
 as suspect and record a contradiction_events row.
 
 WS2 T4 raised both defaults (cosine 0.55→0.70, entail 0.70→0.90) to cut the
@@ -13,23 +13,19 @@ queue grew 16→25, proving precision has to move upstream of the detector, not
 downstream of it. Both remain env-overridable (CRAG_ANCHOR_CONTRA_COSINE /
 CRAG_ANCHOR_CONTRA_ENTAIL).
 
-Authentication architecture
----------------------------
-The crag Anchor daemon does NOT use ANTHROPIC_API_KEY directly. Claude Code (claudex)
-authenticates via OAuth against Claude.ai consumer accounts (token cached at
-`~/.claude/.credentials.json` under `.claudeAiOauth.accessToken`). Every
-claudex API call goes through the local proxy chain:
-  client -> model-router (:8788) -> Headroom (:8787) -> api.anthropic.com
-Headroom carries the OAuth-bearer auth and Anthropic accepts it via the
-`anthropic-beta: oauth-2025-04-20` header (handled by the Anthropic SDK when
-`auth_token=` is passed instead of `api_key=`).
+Authentication
+--------------
+This module owns no credentials of its own. It calls whatever LLM backend
+`db/llm_client.py` resolves from `db/stack.toml` `[grounding.llm]` — an API
+key, a local model, or (where the deployment's terms allow it) a harness OAuth
+token. Deployments commonly place an API-gateway/proxy chain in front of the
+provider for caching, rate limiting, or cost accounting; this module is
+indifferent to that: it asks llm_client for a client and uses it.
 
-This module mirrors that chain: it reads the OAuth access token from
-`~/.claude/.credentials.json` and points the Anthropic SDK at
-`http://localhost:8788` (the model-router). That way:
-  - No separate API key required (no extra cost-source, no rotation work).
-  - Calls inherit the same compression + caching the user's claudex traffic gets.
-  - If claudex re-auths, the crag Anchor daemon picks up the new token on next call.
+One deployment note carried over from that shape: when the resolved backend is
+a gateway shared with an interactive session, the entailment calls below
+compete for the same rate-limit bucket. The cost cap documented at the bottom
+of this docstring is what keeps that competition bounded.
 
 Conservative defaults (WS2 T4 — precision-at-source; raised to cut FP rate)
 ---------------------------------------------------------------------------
@@ -43,12 +39,12 @@ Conservative defaults (WS2 T4 — precision-at-source; raised to cut FP rate)
   MAX_NEIGHBORS    = 3     -- cap cost to ~3 Haiku calls per save
   Env overrides preserved: CRAG_ANCHOR_CONTRA_COSINE / CRAG_ANCHOR_CONTRA_ENTAIL.
 
-Cost cap: 3 calls × ~50 tokens = ~150 tokens / save. Routed through Headroom
-so cache hits + compression reduce real cost further.
+Cost cap: 3 calls x ~50 tokens = ~150 tokens / save. A caching gateway in
+front of the provider reduces the real cost further.
 
-Fail-open: if the OAuth token file is missing, expired, the proxy chain is
-unreachable, or the Haiku call errors, the insight is saved normally; no
-flagging occurs. A WARNING is logged.
+Fail-open: if credentials are missing or expired, the backend is unreachable,
+or the entailment call errors, the insight is saved normally; no flagging
+occurs. A WARNING is logged.
 """
 from __future__ import annotations
 

@@ -1,7 +1,8 @@
 """transcript_tokens.py — Pure transcript-based token parser for crag Anchor daemon.
 
-Replaces the broken Headroom-counter-diff approach with authoritative
-per-session token sums read directly from Claude Code JSONL transcripts.
+Replaces the broken proxy-counter-diff approach (differencing a gateway's
+running counters, which mis-attributed retries) with authoritative per-session
+token sums read directly from Claude Code JSONL transcripts.
 
 Each assistant message in the JSONL carries:
   message.usage.input_tokens                  — fresh (non-cached) input

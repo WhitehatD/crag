@@ -1335,7 +1335,7 @@ def _enrich_insight(conn, insight_id: int, content: str, project: Optional[str],
     except Exception as e:
         logger.warning("Entity extraction failed for insight %s: %s", insight_id, e)
 
-    # 3. Phase 9: contradiction detection (Haiku via model-router proxy -- the slow part)
+    # 3. Phase 9: contradiction detection (an LLM entailment call -- the slow part)
     try:
         if emb_bytes:
             flagged = _detect_contradictions(conn, "insight", insight_id, content, emb_bytes, project)
@@ -1883,9 +1883,9 @@ async def _grounding_worker_loop(worker_id: int) -> None:
 
             did_work = await loop.run_in_executor(None, _drain)
             # Pace LLM-calling drains: after a job was processed, wait
-            # _GROUNDING_MIN_CALL_INTERVAL_S before the next one so the loop
-            # can't burst-429 the shared Headroom bucket / Claude subscription
-            # the interactive session depends on (breathing-cord protection).
+            # _GROUNDING_MIN_CALL_INTERVAL_S before the next one so this
+            # background loop can't burst a rate-limit bucket it shares with
+            # an interactive session (or exhaust a shared plan quota).
             # With worker_concurrency=1 this is the global call rate limit:
             # ~1 job per interval. Idle -> normal poll sleep. Interval 0 falls
             # back to a small sleep to avoid a busy loop.
@@ -2159,10 +2159,10 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="crag Anchor daemon", version=VERSION, lifespan=lifespan)
 
-# Read-model aggregates for the surface consumers (CLI/console/cloud/ops) —
-# /overview /inbox /rules /console/modules. ONE contract, four consumers
-# (infra-playbook docs/system-integration-map.md §2). Fail-soft: if the module
-# is absent the daemon simply runs without those routes.
+# Read-model aggregates for the surface consumers (CLI/console/cloud/overlay)
+# — /overview /inbox /rules /console/modules. ONE contract, four consumers, so
+# no surface re-derives an aggregate. Fail-soft: if the module is absent the
+# daemon simply runs without those routes.
 try:
     import aggregates as _aggregates
     _aggregates.bind(
@@ -10032,7 +10032,7 @@ async def backfill_token_ledger(request: Request, project: Optional[str] = None)
     """Scan all ~/.claude/projects transcripts and UPSERT one token_ledger row each.
 
     This is the one-shot repair for historical sessions that had no token data
-    (or garbage data from the old Headroom-counter-diff hook).
+    (or garbage data from the superseded proxy-counter-diff hook).
 
     Query params:
         project  — optional project filter (only sessions whose session_meta.project

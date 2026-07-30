@@ -4,7 +4,7 @@
 -- The dashboard's per-project token breakdown showed ~100% of recent rows
 -- as project='unknown' even though projects were clearly known. Root cause:
 --   - claude-code does not send the `x-claude-project` header on API calls.
---   - model-router stores `metadata.user_id` (a JSON blob) as token_events.session_id
+--   - a token-accounting gateway stores `metadata.user_id` (a JSON blob) as token_events.session_id
 --     verbatim, so token_events.project ends up NULL.
 --   - engine.db `sessions` table has no `session_id` column — its session_ids
 --     are date-time keys from engine-cli (`20260409-045851`), entirely
@@ -20,7 +20,7 @@
 -- Population strategy:
 --   - A claude-code UserPromptSubmit hook UPSERTs on every prompt
 --     (idempotent; only `last_seen_at` changes on repeated calls).
---   - model-router can also UPSERT on first request per session — read-path
+--   - such a gateway can also UPSERT on first request per session — read-path
 --     resolution falls back to this if the hook missed.
 
 CREATE TABLE IF NOT EXISTS session_meta (

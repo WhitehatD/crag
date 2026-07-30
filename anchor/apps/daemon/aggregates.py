@@ -1,9 +1,11 @@
 """Read-model aggregates for the surface consumers (CLI, console, cloud, ops).
 
 ONE contract, four consumers. `crag status`/`inbox`/`why`, the embedded
-console nav, the app.crag.sh snapshot push, and the ops Infra overlay all read
-these same shapes — so they are defined ONCE here and mounted as a router on
-the daemon. See infra-playbook docs/system-integration-map.md §2.
+console nav, the app.crag.sh snapshot push, and any overlay Infra module all
+read these same shapes — so they are defined ONCE here and mounted as a router
+on the daemon. The invariant: a surface renders the read-model, it never
+re-derives it. Two surfaces disagreeing about "the trust score" is a bug this
+module structurally prevents.
 
 Design invariants:
 - READ-ONLY. Nothing here mutates state; every function takes an open sqlite

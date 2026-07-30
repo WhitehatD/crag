@@ -3,7 +3,8 @@
 "Invisible in, receipt out." A session's context-load and end-capture are
 HTTP METHODS invoked by deterministic harness hooks (SessionStart / SessionEnd
 command shims → the `crag` CLI → these routes), never a skill the agent must
-remember. See infra-playbook docs/crag-system-design.md §3 laws 1-2.
+remember. The invariant: capture and context-load must not depend on the agent
+choosing to call something. Prompts suggest; hooks enforce.
 
 Two endpoints, both thin and fast:
 
