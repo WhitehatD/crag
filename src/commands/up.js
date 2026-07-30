@@ -17,7 +17,7 @@
  *     (Task Scheduler, systemd, another terminal) — `crag up` must not try
  *     to double-start it or report an error in that case.
  *   - Only processes THIS command spawned get a pidfile under
- *     ~/.crag/run/<organ>.json. `crag down` only ever kills a PID it owns
+ *     ~/.crag/run/<plane>.json. `crag down` only ever kills a PID it owns
  *     (read from that pidfile) — never "whatever is holding the port".
  *   - Kept deliberately small and dependency-free (built-in http/net/child_process
  *     only), matching the rest of the CLI's zero-dep invariant.
@@ -46,19 +46,19 @@ function gateUrl() { return process.env.CRAG_GATE_URL || `http://127.0.0.1:${gat
 // parent of this file's directory IS the repo root.
 function repoRoot() { return path.resolve(__dirname, '..', '..'); }
 
-// ── Pidfiles (~/.crag/run/<organ>.json) ─────────────────────────────────────
+// ── Pidfiles (~/.crag/run/<plane>.json) ─────────────────────────────────────
 
 function runDir() { return path.join(userCragDir(), 'run'); }
-function pidFilePath(organ) { return path.join(runDir(), `${organ}.json`); }
+function pidFilePath(plane) { return path.join(runDir(), `${plane}.json`); }
 
-function writePidFile(organ, data) {
-  atomicWrite(pidFilePath(organ), JSON.stringify(data, null, 2) + '\n');
+function writePidFile(plane, data) {
+  atomicWrite(pidFilePath(plane), JSON.stringify(data, null, 2) + '\n');
 }
-function readPidFile(organ) {
-  try { return JSON.parse(fs.readFileSync(pidFilePath(organ), 'utf-8')); } catch { return null; }
+function readPidFile(plane) {
+  try { return JSON.parse(fs.readFileSync(pidFilePath(plane), 'utf-8')); } catch { return null; }
 }
-function removePidFile(organ) {
-  try { fs.unlinkSync(pidFilePath(organ)); } catch { /* already gone */ }
+function removePidFile(plane) {
+  try { fs.unlinkSync(pidFilePath(plane)); } catch { /* already gone */ }
 }
 
 /** Signal-0 liveness probe. Works cross-platform (Node emulates it on Windows). */
@@ -131,7 +131,7 @@ function resolvePython() {
   return null;
 }
 
-// ── Organ startup ────────────────────────────────────────────────────────
+// ── Plane startup ────────────────────────────────────────────────────────
 
 async function startAnchor(root) {
   const host = '127.0.0.1';
@@ -279,20 +279,20 @@ async function up(args) {
 
 async function down(args) {
   validateFlags('down', args, {});
-  for (const organ of ['anchor', 'gate']) {
-    const data = readPidFile(organ);
+  for (const plane of ['anchor', 'gate']) {
+    const data = readPidFile(plane);
     if (!data || !data.pid) {
-      console.log(`  ${GRAY}\u00b7${X} ${organ}: no pidfile (not started by \`crag up\`)`);
+      console.log(`  ${GRAY}\u00b7${X} ${plane}: no pidfile (not started by \`crag up\`)`);
       continue;
     }
     if (!isAlive(data.pid)) {
-      console.log(`  ${GRAY}\u00b7${X} ${organ}: pidfile stale (pid ${data.pid} not running) \u2014 removed`);
-      removePidFile(organ);
+      console.log(`  ${GRAY}\u00b7${X} ${plane}: pidfile stale (pid ${data.pid} not running) \u2014 removed`);
+      removePidFile(plane);
       continue;
     }
     killProcess(data.pid);
-    removePidFile(organ);
-    console.log(`  ${G}\u2713${X} ${organ}: stopped (pid ${data.pid})`);
+    removePidFile(plane);
+    console.log(`  ${G}\u2713${X} ${plane}: stopped (pid ${data.pid})`);
   }
 }
 

@@ -15,13 +15,13 @@ permissions:
   contents: read
 
 jobs:
-  # Detects which organ trees changed so the gate/anchor jobs below only run
+  # Detects which plane trees changed so the gate/anchor jobs below only run
   # when their own subtree is touched (they have their own CI at
   # anchor/.github/workflows/ci.yml and gate's own test suite; this is a
   # cheap monorepo-level smoke re-run gated on path, not a full matrix —
   # see the "gates" job above for the root CLI's full cross-OS/Node matrix).
   changes:
-    name: Detect changed organ paths
+    name: Detect changed plane paths
     runs-on: ubuntu-latest
     outputs:
       gate: ${{ steps.filter.outputs.gate }}
@@ -80,7 +80,7 @@ jobs:
       - name: Bootstrap schema-only fixture DB
         shell: bash
         run: |
-          # Same bootstrap this organ's own CI uses (anchor/.github/workflows/ci.yml)
+          # Same bootstrap this plane's own CI uses (anchor/.github/workflows/ci.yml)
           # — several suites use LIVE_DB = REPO_ROOT/db/engine.db as a read-only
           # schema source for their temp fixtures. db/*.db is gitignored.
           python - <<'BOOTSTRAP'
@@ -111,7 +111,7 @@ jobs:
           exit $fail
 
   no-cross-imports:
-    name: Sovereignty check — no cross-organ imports
+    name: Sovereignty check — no cross-plane imports
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -123,7 +123,7 @@ jobs:
             echo "FAIL: root CLI (bin/ or src/) imports from anchor/ or gate/ — sovereignty violation"
             exit 1
           fi
-          echo "OK: root CLI has no cross-organ imports"
+          echo "OK: root CLI has no cross-plane imports"
       - name: gate must not import anchor/
         shell: bash
         run: |

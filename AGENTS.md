@@ -24,6 +24,43 @@ Stack: node
 - Type: cli
 - Entry: bin/crag.js, bin/crag-mcp.js
 
+## Planes (naming convention — use this vocabulary)
+
+crag is **one product with three planes**. A plane is named for *when and where
+it acts*, not for how it is packaged. Call them **planes** — never "organs"
+(retired 2026-07-30), never "sub-packages", never "sub-repos".
+
+| Plane | Path | Acts |
+|---|---|---|
+| **Control** | `bin/`, `src/` (the `crag` CLI) | at author/compile time — decides what the rules are |
+| **Memory** | `anchor/` | continuously, out of band — decides what is still true |
+| **Enforcement** | `gate/` | inline, in the request path — decides what reaches the model |
+
+"Module" and "component" are already taken in this codebase (Python/ES/Go
+modules; UI components), which is why neither is the term. Full rationale:
+`docs/ARCHITECTURE.md` → "Why 'plane'".
+
+Planes are sovereign in code: **no cross-plane imports**, contracts only. CI job
+`no-cross-imports` in `.github/workflows/test.yml` enforces it.
+
+## Versioning — one product, one version
+
+**The `version` in the root `package.json` is the only version anyone edits by
+hand.** Planes are parts of that version, not products beside it.
+
+- `gate/package.json` — no `version`, `"private": true`.
+- `anchor/pyproject.toml` — `dynamic = ["version"]`, resolved from
+  `anchor/crag_anchor/_version.py`.
+- `anchor/crag_anchor/_version.py` — **generated**. Never hand-edit. Written by
+  `scripts/bump-version.js`, which also converts semver → PEP 440
+  (`1.0.0-alpha.1` → `1.0.0a1`).
+- `anchor/apps/console/package.json` + its lockfile — no `version`.
+
+To bump: `node scripts/bump-version.js <patch|minor|major|prerelease>`. Never
+edit a plane's version to "match" — there is nothing to match.
+`test/version-cohesion.test.js` fails the build on drift or on any attempt to
+reintroduce a per-plane version.
+
 ## Key Directories
 - `.circleci/` — CI/CD
 - `.github/` — CI/CD

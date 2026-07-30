@@ -2,7 +2,7 @@
 
 **The rule rides the request.**
 
-> 🚦 **Part of [crag](../README.md) — the enforcement organ of the loop.** crag is
+> 🚦 **Part of [crag](../README.md) — the enforcement plane of the loop.** crag is
 > one tool that captures agent lessons → verifies them → compiles the proven ones
 > into rules → **enforces them on every model request** (that's Gate) → learns from
 > violations. Standalone and monorepo layout: [`../README.md`](../README.md).

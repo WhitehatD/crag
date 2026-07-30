@@ -66,15 +66,15 @@ flowchart LR
 4. **Enforce** — the local Gate injects your compiled rules into *every* model request. The agent can't skip a rule that rides the request it's answering.
 5. **Learn** — violations and failures flow back into memory, and the loop closes.
 
-Three organs, one monorepo, each standalone-valuable and connected only by versioned contracts (no cross-organ imports):
+**One product, three planes.** crag's parts are distinguished by *when and where they act*, not by packaging. Each is standalone-runnable, and they are connected only by versioned contracts — never by imports:
 
-| Organ | Path | One-liner | Distribution |
+| Plane | Path | Acts | One-liner |
 |---|---|---|---|
-| **crag CLI** | root (`bin/`, `src/`) | The deterministic compiler + CLI + MCP gateway. Rules in, exactly-what-your-tools-read out. | **published** — `@whitehatd/crag` (npm) |
-| **crag Anchor** | `anchor/` | Unit tests for your agent's memory: claims with executable tests, grounded against reality. | PyPI (`crag-anchor`) **planned**; today: run it from this repo (`pip install -e anchor`) |
-| **crag Gate** | `gate/` | The rule rides the request: an OpenAI/Anthropic-compatible proxy that injects your rules into every call. | npm (`@whitehatd/crag-gate`) **planned**; today: run it from this repo (`node gate/bin/crag-gate.js`) |
+| **Control** — the `crag` CLI | root (`bin/`, `src/`) | at author/compile time | The deterministic compiler + CLI + MCP gateway. Rules in, exactly-what-your-tools-read out. |
+| **Memory** — crag Anchor | `anchor/` | continuously, out of band | Unit tests for your agent's memory: claims with executable tests, grounded against reality. |
+| **Enforcement** — crag Gate | `gate/` | inline, in the request path | The rule rides the request: an OpenAI/Anthropic-compatible proxy that injects your rules into every call. |
 
-`anchor/` and `gate/` are **excluded from the `@whitehatd/crag` npm tarball** — they ship in this source tree, and today that source tree is the only way to run them: clone the monorepo and start both with `crag up`. Independent per-organ packages are planned, not published.
+**crag has exactly one version** — the `version` in the root `package.json`. Planes are parts of that version, never separately versioned: bumping Anchor means bumping crag. Neither plane is published on its own today (`crag-anchor` on PyPI and `@whitehatd/crag-gate` on npm both 404), and both are excluded from the `@whitehatd/crag` tarball — so the source tree is the only way to run them: clone the monorepo and start both with `crag up`. If they are ever published separately, they ship crag's version rather than one of their own.
 
 ---
 
@@ -278,7 +278,7 @@ Full results: [`benchmarks/leaderboard.md`](./benchmarks/leaderboard.md) · [Liv
 
 ## The ecosystem
 
-Beyond the three organs above: [VS Code extension](https://marketplace.visualstudio.com/items?itemName=whitehatd.vscode-crag) · [crag.nvim](https://github.com/WhitehatD/crag.nvim) · [GitHub Action](https://github.com/WhitehatD/crag-audit-action) · [app.crag.sh](https://app.crag.sh) cloud console. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the sovereignty rule (no cross-organ imports — contracts only).
+Beyond the three planes above: [VS Code extension](https://marketplace.visualstudio.com/items?itemName=whitehatd.vscode-crag) · [crag.nvim](https://github.com/WhitehatD/crag.nvim) · [GitHub Action](https://github.com/WhitehatD/crag-audit-action) · [app.crag.sh](https://app.crag.sh) cloud console. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the sovereignty rule (no cross-plane imports — contracts only).
 
 ---
 

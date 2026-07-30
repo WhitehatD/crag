@@ -20,6 +20,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   had rotted to the pre-trim 30-tool surface).
 
 ### Changed
+- **One product, one version.** `gate/` and `anchor/` no longer carry versions
+  of their own. Both had a hand-written `0.1.0` that was never published
+  anywhere (`crag-anchor` on PyPI and `@whitehatd/crag-gate` on npm both 404)
+  and that nothing kept in step with the real version. The root
+  `package.json` is now the only hand-edited version: `gate/package.json` is
+  versionless + `"private": true`, `anchor/pyproject.toml` uses
+  `dynamic = ["version"]` resolved from a generated `crag_anchor/_version.py`
+  (written by `scripts/bump-version.js`, semver → PEP 440), and
+  `anchor/apps/console/package.json` is versionless too.
+  `test/version-cohesion.test.js` makes drift a red build. Bumping a plane now
+  means bumping crag.
+- **"Organs" are now "planes".** The three parts of crag are named by *when and
+  where they act*: the **control plane** (`bin/`, `src/` — the CLI),
+  the **memory plane** (`anchor/`), and the **enforcement plane** (`gate/`).
+  "Organ" described nothing actionable; "module" and "component" already mean
+  other things in this codebase. Docs, the `no-cross-plane-imports` CI job, and
+  `src/commands/up.js` use the new term — pidfile names on disk are unchanged.
 - **Private overlay convention**: the operator/ops overlay is a nested,
   git-ignored `ops/` repo attaching through the documented module seam
   (`CRAG_ANCHOR_MODULES` + `PYTHONPATH`), and the engine venv lives in-repo
