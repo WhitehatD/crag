@@ -287,15 +287,55 @@ test('boundary: `crag --version` still reports the package version (pure CLI pat
   assert.ok(out.includes(pkg.version), `expected version ${pkg.version} in output: ${out}`);
 });
 
-test('boundary: no private/user-specific strings anywhere under src/ or bin/', () => {
-  const bannedPatterns = [/alexc/i, /playground\/brain/i, /headroom-venv/i, /46\.62\./, /ciocandco/i];
-  const dirs = [path.join(repoRoot, 'src'), path.join(repoRoot, 'bin')];
+test('boundary: no private/user-specific strings in shipped trees (src, bin, anchor, gate, docs, benchmarks)', () => {
+  // The operator's private infrastructure vocabulary must never appear in
+  // public files as if it were product architecture. Two pattern classes:
+  // identity leaks (usernames, IPs, domains, local disk layout), and
+  // private-stack vocabulary (the operator's proxy/router/runbook names).
+  // Notes on the trickier ones:
+  //  - /Headroom/ is case-SENSITIVE. Lowercase "headroom" is legitimate
+  //    English ("quota headroom") and the shipped token-ledger schema keeps a
+  //    lowercase legacy column, headroom_savings_pct. The capitalised proper
+  //    noun is what names the private proxy.
+  //  - test/fixture/e2e directories are skipped: they carry seeded
+  //    bug-reproduction strings, not architecture claims.
+  const bannedPatterns = [
+    /alexc/i,
+    /playground\/brain/i,
+    /headroom-venv/i,
+    /46\.62\./,
+    /ciocandco/i,
+    /infra-playbook/i,
+    /model-router/i,
+    /breathing[ -]cord/i,
+    /claudex/i,
+    /Headroom/,
+    /headroom proxy/i,
+    /D:[\\/]+playground/i,
+    /\/d\/playground/i,
+  ];
+  const dirs = ['src', 'bin', 'anchor', 'gate', 'docs', 'benchmarks'].map((d) => path.join(repoRoot, d));
+  const SKIP_DIRS = new Set([
+    'node_modules', 'dist', 'build', 'out', '__pycache__', '.venv', 'venv',
+    '.git', '.pytest_cache', '.ruff_cache',
+    // seeded fixtures / reproduction data — not architecture claims
+    'tests', 'test', 'e2e', 'fixtures', '__fixtures__',
+    // local benchmark scratch (untracked clones + raw run output)
+    'leaderboard-repos', 'repos', 'repos2', 'repos3',
+    'raw', 'raw-tier2', 'raw2', 'raw3', 'full-capability',
+  ]);
+  const EXTS = new Set([
+    '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.md', '.sql',
+    '.toml', '.json', '.jsonl', '.yml', '.yaml', '.sh', '.ps1', '.txt',
+    '.html', '.css',
+  ]);
   const offenders = [];
   function walk(dir) {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else if (entry.name.endsWith('.js')) {
+      if (entry.isDirectory()) {
+        if (!SKIP_DIRS.has(entry.name)) walk(full);
+      } else if (EXTS.has(path.extname(entry.name).toLowerCase())) {
         const content = fs.readFileSync(full, 'utf-8');
         for (const pat of bannedPatterns) {
           if (pat.test(content)) offenders.push(`${full} matches ${pat}`);
@@ -303,7 +343,9 @@ test('boundary: no private/user-specific strings anywhere under src/ or bin/', (
       }
     }
   }
-  for (const d of dirs) walk(d);
+  for (const d of dirs) {
+    if (fs.existsSync(d)) walk(d);
+  }
   assert.deepStrictEqual(offenders, [], `boundary violation(s): ${offenders.join('; ')}`);
 });
 

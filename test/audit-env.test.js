@@ -199,7 +199,7 @@ test('audit --env: hooks section with hardcoded Windows path warns', () => {
     '.claude/hooks/sandbox-guard.sh': `#!/bin/bash\n# rtk-hook-version: 3\n`,
     '.claude/settings.local.json': JSON.stringify({
       hooks: {
-        PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'C:/Users/alexc/tools/run.sh' }] }],
+        PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'C:/Users/someuser/tools/run.sh' }] }],
       },
     }),
     '.claude/skills/pre-start-context/SKILL.md': `---\nname: pre-start-context\nversion: 0.2.0\n---\nbody\n`,
@@ -215,7 +215,7 @@ test('audit --env: permissions.allow with local paths is fine (not flagged)', ()
     '.claude/governance.md': '# Governance\n## Identity\n- Project: x\n## Gates\n- test\n## Branch Strategy\n- Trunk\n## Security\n- none\n',
     '.claude/hooks/sandbox-guard.sh': `#!/bin/bash\n# rtk-hook-version: 3\n`,
     '.claude/settings.local.json': JSON.stringify({
-      permissions: { allow: ['Bash(/c/Users/alexc/mytool:*)'] },
+      permissions: { allow: ['Bash(/c/Users/someuser/mytool:*)'] },
       hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'bash $CLAUDE_PROJECT_DIR/.claude/hooks/sandbox-guard.sh' }] }] },
     }),
     '.claude/skills/pre-start-context/SKILL.md': `---\nname: pre-start-context\nversion: 0.2.0\n---\nbody\n`,

@@ -76,7 +76,7 @@ test('sanitizeProjectName: handles non-string input', () => {
 test('sanitizeProjectName: leaves normal names unchanged', () => {
   assert.strictEqual(sanitizeProjectName('crag'), 'crag');
   assert.strictEqual(sanitizeProjectName('@whitehatd/crag'), 'whitehatd/crag');
-  assert.strictEqual(sanitizeProjectName('infra-playbook'), 'infra-playbook');
+  assert.strictEqual(sanitizeProjectName('ops-playbook'), 'ops-playbook');
 });
 
 // --- mergeWithExisting: section order preservation ---
