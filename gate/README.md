@@ -44,10 +44,18 @@ ecosystem is the `gate-events/v1` event schema (below).
 
 ## Quickstart
 
+crag Gate is **not published to npm yet** — run it from a monorepo checkout.
+There is nothing to install (zero runtime dependencies, Node builtins only):
+
 ```bash
-npx @whitehatd/crag-gate init      # writes crag-gate.json
-npx @whitehatd/crag-gate start     # listens on :8790
+git clone https://github.com/WhitehatD/crag && cd crag
+node gate/bin/crag-gate.js init      # writes crag-gate.json
+node gate/bin/crag-gate.js start     # listens on :8790
 ```
+
+The `@whitehatd/crag-gate` package is **planned, not released**; until it
+ships, read every `npx @whitehatd/crag-gate <cmd>` below as
+`node gate/bin/crag-gate.js <cmd>`.
 
 Then point your harness's base URL at `http://localhost:8790`:
 

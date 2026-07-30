@@ -68,13 +68,13 @@ flowchart LR
 
 Three organs, one monorepo, each standalone-valuable and connected only by versioned contracts (no cross-organ imports):
 
-| Organ | Path | One-liner | Artifact |
+| Organ | Path | One-liner | Distribution |
 |---|---|---|---|
-| **crag CLI** | root (`bin/`, `src/`) | The deterministic compiler + CLI + MCP gateway. Rules in, exactly-what-your-tools-read out. | `@whitehatd/crag` (npm) |
-| **crag Anchor** | `anchor/` | Unit tests for your agent's memory: claims with executable tests, grounded against reality. | `crag-anchor` (PyPI) |
-| **crag Gate** | `gate/` | The rule rides the request: an OpenAI/Anthropic-compatible proxy that injects your rules into every call. | `@whitehatd/crag-gate` (npm) |
+| **crag CLI** | root (`bin/`, `src/`) | The deterministic compiler + CLI + MCP gateway. Rules in, exactly-what-your-tools-read out. | **published** — `@whitehatd/crag` (npm) |
+| **crag Anchor** | `anchor/` | Unit tests for your agent's memory: claims with executable tests, grounded against reality. | PyPI (`crag-anchor`) **planned**; today: run it from this repo (`pip install -e anchor`) |
+| **crag Gate** | `gate/` | The rule rides the request: an OpenAI/Anthropic-compatible proxy that injects your rules into every call. | npm (`@whitehatd/crag-gate`) **planned**; today: run it from this repo (`node gate/bin/crag-gate.js`) |
 
-`anchor/` and `gate/` are **excluded from the `@whitehatd/crag` npm tarball** — they ship in this source tree for dogfooding via `crag up` / `crag down`. Packaged users install each organ on its own.
+`anchor/` and `gate/` are **excluded from the `@whitehatd/crag` npm tarball** — they ship in this source tree, and today that source tree is the only way to run them: clone the monorepo and start both with `crag up`. Independent per-organ packages are planned, not published.
 
 ---
 

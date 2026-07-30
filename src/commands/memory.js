@@ -15,8 +15,9 @@
  * The determinism guarantee of `crag compile` / `crag audit` (offline mode)
  * is untouched — the engine is an OPT-IN backend that this command manages.
  *
- * The engine itself (crag-anchor) is a separate install:
- *   pip install crag-anchor        (or the docker image)
+ * The engine itself (crag Anchor) is a separate install. It is NOT published
+ * to PyPI yet — today it is installed from a monorepo checkout:
+ *   git clone https://github.com/WhitehatD/crag && pip install -e crag/anchor
  * `crag memory up` shells out to the `crag-anchor` CLI when present and
  * fails with actionable install instructions when not. crag stays
  * zero-dependency — no python, no engine code, is vendored here.
@@ -101,9 +102,12 @@ function registerConfig(cwd, force) {
 
 const INSTALL_HINT = `crag Anchor is not installed (the \`crag-anchor\` CLI is not on PATH).
 
-  Install it:
-    pip install crag-anchor          # local daemon (recommended)
-  or run the docker image — see the crag-anchor README.
+  Anchor is not on PyPI yet — install it from source:
+    git clone https://github.com/WhitehatD/crag
+    cd crag && python3 -m venv .venv && . .venv/bin/activate
+    pip install -e "anchor[embeddings]"
+  (Windows: .venv\\Scripts\\activate. Docker/systemd/launchd paths are in
+  anchor/packaging/README.md.)
 
   Then re-run: crag memory up`;
 
