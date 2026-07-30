@@ -18,7 +18,7 @@ Three processes, one datastore:
 agent session (Claude Code / Cursor)
    │ stdio (MCP protocol)
    ▼
-apps/mcp/mcp-server.py        ← 30 MCP tools; a THIN HTTP client. No SQLite
+apps/mcp/mcp-server.py        ← 23 MCP tools; a THIN HTTP client. No SQLite
    │ HTTP, localhost             fallback: if the daemon is down it returns a
    ▼                             loud structured error, never stale data.
 apps/daemon/engine_daemon.py  ← FastAPI daemon, default bind 127.0.0.1:8786.

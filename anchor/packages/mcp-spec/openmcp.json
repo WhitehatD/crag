@@ -1,8 +1,8 @@
 {
   "$schema": "https://openmcp.ai/schema/v1/descriptor.json",
   "name": "crag-anchor",
-  "version": "0.3.2",
-  "description": "crag Anchor cross-session memory — 26 MCP tools (generated from capabilities.TOOLS_MANIFEST).",
+  "version": "0.4.0",
+  "description": "crag Anchor cross-session memory — 23 MCP tools (generated from the live mcp-server.py tools/list response; regenerate with packages/mcp-spec/generate.py).",
   "transport": "stdio",
   "tools": [
     {
@@ -21,6 +21,7 @@
           },
           "topk": {
             "type": "integer",
+            "default": 5,
             "description": "Number of top insights to return (1-20)"
           },
           "session_id": {
@@ -73,7 +74,17 @@
           },
           "entity_type": {
             "type": "string",
-            "description": "port|ip|domain|path|service|classname|env_var|file"
+            "enum": [
+              "port",
+              "ip",
+              "domain",
+              "path",
+              "service",
+              "classname",
+              "env_var",
+              "file"
+            ],
+            "description": "Narrow match to one entity type (optional)"
           },
           "project": {
             "type": "string",
@@ -81,58 +92,12 @@
           },
           "limit": {
             "type": "integer",
-            "description": "Max rows (default 20)"
+            "default": 20
           }
         },
         "required": [
           "entity"
         ]
-      }
-    },
-    {
-      "name": "recall_stats",
-      "description": "Engine usage telemetry: hottest insights, top queries, dead-weight and cross-project promotion candidates. Weekly memory-health check.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "project": {
-            "type": "string",
-            "description": "Project scope (optional)"
-          },
-          "days": {
-            "type": "integer",
-            "description": "Lookback window in days (default 7)"
-          }
-        }
-      }
-    },
-    {
-      "name": "recent_insights",
-      "description": "List recent insights for a project ordered by creation, confidence, or recall frequency. Use at session end to spot promotion/distillation candidates.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "project": {
-            "type": "string",
-            "description": "Project scope (optional)"
-          },
-          "days": {
-            "type": "integer",
-            "description": "Recency window in days (default 30)"
-          },
-          "type": {
-            "type": "string",
-            "description": "Type filter, e.g. gotcha|pattern|decision"
-          },
-          "limit": {
-            "type": "integer",
-            "description": "Max rows (default 50)"
-          },
-          "order_by": {
-            "type": "string",
-            "description": "created_desc|confidence_desc|recalled_desc"
-          }
-        }
       }
     },
     {
@@ -147,13 +112,34 @@
           },
           "limit": {
             "type": "integer",
+            "default": 20,
             "description": "Max rows; keep <= 20 (50 overflows context)"
           },
           "q": {
             "type": "string",
             "description": "Content substring filter (optional)"
           }
-        }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "principles_export",
+      "description": "Export principles for the crag-distill governance back-edge. compile_eligible=true (default) returns ONLY principles whose linked claims roll up fresh — the set that compiles into governance. compile_eligible=false returns all active principles with their honest claim_health for observability. This is the tool `crag distill` calls; response shape matches its contract.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project": {
+            "type": "string",
+            "description": "Project scope (optional)"
+          },
+          "compile_eligible": {
+            "type": "boolean",
+            "default": true,
+            "description": "Filter to fresh/passing claim_health only"
+          }
+        },
+        "required": []
       }
     },
     {
@@ -168,11 +154,23 @@
           },
           "type": {
             "type": "string",
-            "description": "gotcha|pattern|architecture|decision|bug-fix|tool|feedback|user-context|project-context|reference"
+            "default": "gotcha",
+            "enum": [
+              "gotcha",
+              "pattern",
+              "architecture",
+              "decision",
+              "bug-fix",
+              "tool",
+              "feedback",
+              "user-context",
+              "project-context",
+              "reference"
+            ]
           },
           "tags": {
             "type": "string",
-            "description": "Comma-separated tags"
+            "description": "Comma-separated tags. Leave empty to auto-suggest from semantically similar existing insights (response includes auto_tags when this fires)."
           },
           "source_file": {
             "type": "string",
@@ -184,6 +182,7 @@
           },
           "force": {
             "type": "boolean",
+            "default": false,
             "description": "Bypass the dedup guard"
           },
           "role": {
@@ -205,78 +204,52 @@
       }
     },
     {
-      "name": "suggest_tags",
-      "description": "Suggest existing tags for draft insight content by semantic similarity. Call before save_insight to avoid creating near-duplicate tag variants.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "content": {
-            "type": "string",
-            "description": "Draft insight text"
-          },
-          "limit": {
-            "type": "integer",
-            "description": "Max suggestions (default 5)"
-          },
-          "project": {
-            "type": "string",
-            "description": "Project scope (optional)"
-          }
-        },
-        "required": [
-          "content"
-        ]
-      }
-    },
-    {
       "name": "add_token_record",
       "description": "Append one session row to the token ledger (cost plus recall hit/miss counters). Call at the end of every session.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "project": {
-            "type": "string",
-            "description": "Project slug"
+            "type": "string"
           },
           "session_id": {
-            "type": "string",
-            "description": "Stable session UUID"
+            "type": "string"
           },
           "task_summary": {
-            "type": "string",
-            "description": "One-line description of session work"
+            "type": "string"
           },
           "tokens_in": {
-            "type": "integer",
-            "description": "Total input tokens"
+            "type": "integer"
           },
           "tokens_out": {
-            "type": "integer",
-            "description": "Total output tokens"
+            "type": "integer"
           },
           "cache_hits": {
-            "type": "integer",
-            "description": "Cache-hit count"
+            "type": "integer"
           },
           "cache_misses": {
-            "type": "integer",
-            "description": "Cache-miss count"
+            "type": "integer"
           },
           "rtk_savings_pct": {
-            "type": "string",
-            "description": "RTK token reduction %"
+            "type": "number"
           },
           "headroom_savings_pct": {
-            "type": "string",
-            "description": "Headroom savings %"
+            "type": "number"
           },
           "wall_time_sec": {
-            "type": "integer",
-            "description": "Wall clock seconds"
+            "type": "number"
           },
           "model": {
-            "type": "string",
-            "description": "Model ID used"
+            "type": "string"
+          },
+          "cache_read_tokens": {
+            "type": "integer"
+          },
+          "cache_write_tokens": {
+            "type": "integer"
+          },
+          "fresh_input_tokens": {
+            "type": "integer"
           },
           "recall_hits": {
             "type": "integer",
@@ -308,14 +281,19 @@
         "properties": {
           "kind": {
             "type": "string",
-            "description": "insight or principle"
+            "enum": [
+              "insight",
+              "principle"
+            ],
+            "description": "Row type: insight (raw memory) or principle (distilled high-trust)"
           },
           "ids": {
             "type": "array",
             "items": {
               "type": "integer"
             },
-            "description": "List of integer IDs to fetch"
+            "minItems": 1,
+            "description": "IDs to fetch (1 or more)"
           }
         },
         "required": [
@@ -332,14 +310,22 @@
         "properties": {
           "kind": {
             "type": "string",
-            "description": "insight or principle"
+            "enum": [
+              "insight",
+              "principle"
+            ],
+            "description": "Row type: insight (raw memory) or principle (distilled high-trust)"
           },
           "id": {
             "type": "integer",
-            "description": "Row ID"
+            "description": "ID of the claim to verify"
           },
           "status": {
             "type": "string",
+            "enum": [
+              "verified",
+              "stale"
+            ],
             "description": "verified = still true; stale = contradicted by reality"
           }
         },
@@ -358,11 +344,15 @@
         "properties": {
           "kind": {
             "type": "string",
-            "description": "insight or principle"
+            "enum": [
+              "insight",
+              "principle"
+            ],
+            "description": "Row type: insight (raw memory) or principle (distilled high-trust)"
           },
           "id": {
             "type": "integer",
-            "description": "Row ID"
+            "description": "ID of the row to patch"
           },
           "content": {
             "type": "string",
@@ -377,7 +367,7 @@
             "description": "Insight-only: file path the insight refers to"
           },
           "confidence": {
-            "type": "string",
+            "type": "number",
             "description": "Principle-only: new confidence 0.0-1.0"
           }
         },
@@ -395,7 +385,11 @@
         "properties": {
           "kind": {
             "type": "string",
-            "description": "insight or principle"
+            "enum": [
+              "insight",
+              "principle"
+            ],
+            "description": "Row type: insight (raw memory) or principle (distilled high-trust)"
           },
           "loser_id": {
             "type": "integer",
@@ -425,17 +419,30 @@
         "properties": {
           "pairs": {
             "type": "array",
+            "minItems": 1,
             "items": {
-              "type": "integer"
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "minItems": 2
             },
             "description": "ID groups to adjudicate, e.g. [[12, 34]] or [[1, 2], [3, 4]]"
           },
           "strategy": {
             "type": "string",
+            "enum": [
+              "auto",
+              "recency",
+              "evidence",
+              "confidence",
+              "merge"
+            ],
             "description": "auto=majority vote; recency=newest wins; merge needs merged_content"
           },
           "dry_run": {
             "type": "boolean",
+            "default": false,
             "description": "Preview verdicts without writing"
           },
           "merged_content": {
@@ -461,8 +468,9 @@
         "properties": {
           "pairs": {
             "type": "array",
+            "minItems": 1,
             "items": {
-              "type": "integer"
+              "type": "object"
             },
             "description": "Entries of shape {id} or {a_id, b_id}; per-entry reason optional"
           },
@@ -484,6 +492,11 @@
         "properties": {
           "kind": {
             "type": "string",
+            "enum": [
+              "contradictions",
+              "grounding",
+              "drift"
+            ],
             "description": "contradictions = suspect pairs; grounding = drifted claims; drift = stale-pattern scan"
           },
           "project": {
@@ -493,10 +506,6 @@
           "pattern": {
             "type": "string",
             "description": "drift only (required): SQL LIKE substring, e.g. an old IP"
-          },
-          "limit": {
-            "type": "integer",
-            "description": "audit only: max rows (default 100)"
           }
         },
         "required": [
@@ -506,13 +515,21 @@
     },
     {
       "name": "grounding",
-      "description": "Grounded-memory triage + autonomous resolution. audit=list drift queue; check=get falsifier+liveness; clear=resolve row. jobs=list v2 work queue; history=chain-of-thought; stats=depth+throughput. proposals=list escalations awaiting review; decide=approve|reject a proposal; resolutions=recent autonomous resolutions; revert=undo one; economics=LLM provider/budget/cost.",
+      "description": "Grounded-memory triage. action='audit' lists drift-flagged claims; 'check' returns a claim's falsifier + liveness stamp; 'clear' resolves the queue row after you re-verify. action='jobs' lists grounding work queue; 'history' returns chain-of-thought for one claim; 'stats' returns queue depth + throughput counters.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "action": {
             "type": "string",
-            "description": "audit|check|clear|jobs|history|stats|proposals|resolutions|economics|decide|revert"
+            "enum": [
+              "audit",
+              "check",
+              "clear",
+              "jobs",
+              "history",
+              "stats"
+            ],
+            "description": "audit=list queue; check=get falsifier; clear=resolve row; jobs=list v2 work queue; history=chain-of-thought; stats=queue depth"
           },
           "project": {
             "type": "string",
@@ -520,11 +537,16 @@
           },
           "limit": {
             "type": "integer",
-            "description": "audit/jobs/proposals/resolutions: max rows (default 100)"
+            "default": 100,
+            "description": "audit/jobs only: max rows"
           },
           "claim_kind": {
             "type": "string",
-            "description": "check/clear/history: kind of the claim (insight|principle)"
+            "enum": [
+              "insight",
+              "principle"
+            ],
+            "description": "check/clear/history: kind of the claim"
           },
           "claim_id": {
             "type": "integer",
@@ -532,7 +554,13 @@
           },
           "resolution": {
             "type": "string",
-            "description": "clear only: verified|dismissed|noted"
+            "enum": [
+              "verified",
+              "dismissed",
+              "noted"
+            ],
+            "default": "verified",
+            "description": "clear only: why the row closes"
           },
           "grounded_against": {
             "type": "string",
@@ -544,19 +572,7 @@
           },
           "status": {
             "type": "string",
-            "description": "jobs/proposals: filter by status (pending|running|done|failed|approved|rejected)"
-          },
-          "proposal_id": {
-            "type": "integer",
-            "description": "decide only: ID of the resolution_proposal to act on"
-          },
-          "decision": {
-            "type": "string",
-            "description": "decide only: approve|reject"
-          },
-          "resolution_id": {
-            "type": "integer",
-            "description": "revert only: ID of the autonomous resolution to undo"
+            "description": "jobs only: filter by status (pending|running|done|failed)"
           }
         },
         "required": [
@@ -575,6 +591,7 @@
             "items": {
               "type": "integer"
             },
+            "minItems": 1,
             "description": "Insight IDs; a single ID promotes, several merge"
           },
           "content": {
@@ -592,14 +609,6 @@
       }
     },
     {
-      "name": "health_check",
-      "description": "Structured self-check of the crag Anchor across 5 failure classes (proxy cord, embedding backlog, DB corruption, token ledger, VPS tunnel). Call before risky operations.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {}
-      }
-    },
-    {
       "name": "session_diary",
       "description": "Read or write session diary entries. action='add' appends a session record; action='get' returns recent sessions for a project (default last 5).",
       "inputSchema": {
@@ -607,11 +616,15 @@
         "properties": {
           "action": {
             "type": "string",
-            "description": "add|get"
+            "enum": [
+              "add",
+              "get"
+            ],
+            "description": "add = append a session; get = list recent sessions"
           },
           "project": {
             "type": "string",
-            "description": "Project slug (required for add; filter for get)"
+            "description": "Project slug (required)"
           },
           "date": {
             "type": "string",
@@ -641,13 +654,22 @@
             "type": "string",
             "description": "add: planned follow-on work"
           },
+          "duration": {
+            "type": "string",
+            "description": "add: session duration (free text)"
+          },
+          "raw_markdown": {
+            "type": "string",
+            "description": "add: raw markdown diary entry"
+          },
           "session_uuid": {
             "type": "string",
             "description": "add: Claude session UUID (migration 029) — when set, enriches the ONE canonical sessions row for this session instead of inserting a new fragmented date-row. Omit for legacy/manual behavior."
           },
           "limit": {
             "type": "integer",
-            "description": "get: max rows to return (default 5)"
+            "default": 5,
+            "description": "get: max rows (default 5)"
           }
         },
         "required": [
@@ -663,7 +685,10 @@
         "properties": {
           "action": {
             "type": "string",
-            "description": "get|set"
+            "enum": [
+              "get",
+              "set"
+            ]
           },
           "project": {
             "type": "string",
@@ -708,19 +733,32 @@
         "properties": {
           "action": {
             "type": "string",
-            "description": "list|add|claim|complete|bulk_expire"
+            "enum": [
+              "list",
+              "add",
+              "claim",
+              "complete",
+              "bulk_expire"
+            ]
           },
           "project": {
             "type": "string",
-            "description": "Project scope filter / target"
+            "description": "Project scope / target"
           },
           "priority": {
             "type": "string",
-            "description": "critical|high|normal|low (filter or value)"
+            "enum": [
+              "critical",
+              "high",
+              "normal",
+              "low"
+            ],
+            "description": "Event priority"
           },
           "limit": {
             "type": "integer",
-            "description": "list: max rows (default 20)"
+            "default": 20,
+            "description": "list: max rows"
           },
           "source": {
             "type": "string",
@@ -752,7 +790,11 @@
           },
           "status": {
             "type": "string",
-            "description": "complete: completed|failed"
+            "enum": [
+              "completed",
+              "failed"
+            ],
+            "description": "complete: outcome status"
           },
           "result": {
             "type": "string",
@@ -776,9 +818,11 @@
           },
           "days": {
             "type": "integer",
-            "description": "Lookback window in days (default 7)"
+            "default": 7,
+            "description": "Lookback window in days"
           }
-        }
+        },
+        "required": []
       }
     },
     {
@@ -798,121 +842,22 @@
       }
     },
     {
-      "name": "engine_guide",
-      "description": "Return a structured JSON guide to all engine tools, endpoints, and workflows. Call when you are new to the crag Anchor system or want to know what's available.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "format": {
-            "type": "string",
-            "description": "json (default) | text"
-          }
-        }
-      }
-    },
-    {
-      "name": "graph",
-      "description": "Graph v2 traversal. action='siblings': claims sharing canonical entities. action='neighbors': entity info + typed relations + claims count. action='impact': 1-hop entity neighborhood + all linked claims.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "action": {
-            "type": "string",
-            "description": "siblings|neighbors|impact"
-          },
-          "claim_kind": {
-            "type": "string",
-            "description": "siblings: insight|principle"
-          },
-          "claim_id": {
-            "type": "integer",
-            "description": "siblings: integer claim ID"
-          },
-          "entity": {
-            "type": "string",
-            "description": "neighbors/impact: raw entity value"
-          },
-          "entity_type": {
-            "type": "string",
-            "description": "neighbors/impact: port|ip|domain|path|service|file|classname|env_var"
-          },
-          "limit": {
-            "type": "integer",
-            "description": "siblings/neighbors: max results (default 20)"
-          }
-        },
-        "required": [
-          "action"
-        ]
-      }
-    },
-    {
-      "name": "disposition_list",
-      "description": "List pending insights_staging entries by tier (t0 auto / t1 agent-delegable / t2 human). Call before draining or triaging the staging proposal ledger.",
+      "name": "session_start",
+      "description": "Deterministic-loop context payload for session start: ONE composed bundle — overview (trust/counts/today), the top true-t2 needs-you items, stale-rules count, and the last session diary row. Invoked by the harness SessionStart hook via the CLI; prompts suggest, hooks enforce.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "project": {
             "type": "string",
-            "description": "Scope to a project (optional)"
-          },
-          "tier": {
-            "type": "string",
-            "description": "t0|t1|t2 (optional)"
-          },
-          "status": {
-            "type": "string",
-            "description": "Ledger status filter (default 'pending'; '' = all)"
-          },
-          "limit": {
-            "type": "integer",
-            "description": "Max rows (default 100, <=500)"
+            "description": "Project scope (optional)"
           }
         },
         "required": []
       }
     },
     {
-      "name": "disposition_resolve",
-      "description": "Resolve a staging entry: accept (staging->corpus), reject, merge (into target_id via supersede), or defer. Capability-gated at t1/t2; actor attribution is mandatory.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "staging_id": {
-            "type": "integer",
-            "description": "insights_staging row id"
-          },
-          "action": {
-            "type": "string",
-            "description": "accept|reject|merge|defer"
-          },
-          "actor": {
-            "type": "string",
-            "description": "Who/what decided - REQUIRED"
-          },
-          "capability": {
-            "type": "string",
-            "description": "granted|human_approved (omit for none)"
-          },
-          "target_id": {
-            "type": "integer",
-            "description": "merge: existing insight id to merge into"
-          },
-          "reason": {
-            "type": "string",
-            "description": "Why (audit trail)"
-          }
-        },
-        "required": [
-          "staging_id",
-          "action",
-          "actor"
-        ]
-      }
-    },
-    {
-      "name": "principles_export",
-      "description": "Export principles for the governance back-edge. compile_eligible=true (default) returns ONLY principles whose linked claims roll up fresh.",
+      "name": "session_end",
+      "description": "Deterministic-loop end-capture: records a session-end marker and returns the payoff numbers (captured/verified/promoted today). FAST + fail-open — invoked by the harness SessionEnd hook via the CLI.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -920,28 +865,16 @@
             "type": "string",
             "description": "Project scope (optional)"
           },
-          "compile_eligible": {
-            "type": "boolean",
-            "description": "Filter to fresh/passing claim_health only (default true)"
+          "session_id": {
+            "type": "string",
+            "description": "Session UUID (optional)"
+          },
+          "summary": {
+            "type": "string",
+            "description": "One-line session summary (optional)"
           }
         },
         "required": []
-      }
-    },
-    {
-      "name": "staging_triage",
-      "description": "Read ONE staging entry + its tier + the matched policy rule. Call before disposition_resolve on an ambiguous (t1/t2) entry.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "staging_id": {
-            "type": "integer",
-            "description": "insights_staging row id"
-          }
-        },
-        "required": [
-          "staging_id"
-        ]
       }
     }
   ]

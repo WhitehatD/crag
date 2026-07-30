@@ -47,7 +47,7 @@ broken memory.**
 Claude Code / Cursor session
         │  (stdio)
         ▼
-crag-anchor-mcp ──── 30 MCP tools, thin HTTP client, no local state
+crag-anchor-mcp ──── 23 MCP tools, thin HTTP client, no local state
         │  (HTTP, localhost)
         ▼
 crag-anchor daemon ── FastAPI on 127.0.0.1:8786
@@ -154,16 +154,26 @@ that are derived from verified reality, not vibes.
 
 ## MCP surface
 
-30 tools — recall (`recall`, `recall_principle`, `recall_by_entity`), knowledge
-capture (`save_insight`, `suggest_tags`), lifecycle (`get`, `verify`, `update`,
-`supersede`, `promote_insight`), governance queues (`audit`, `arena`,
-`clear_suspect`, `grounding`), disposition (`disposition_list`,
-`disposition_resolve`, `staging_triage`), session state (`session_diary`,
-`project_context`, `events`, `brief`), telemetry (`recall_stats`,
-`recent_insights`, `cost_report`, `add_token_record`, `health_check`),
-governance export (`principles_export`), and introspection (`engine_guide`,
-`graph`). Full table in
-[packages/mcp-spec/README.md](packages/mcp-spec/README.md).
+**23 tools** — recall (`recall`, `recall_principle`, `recall_by_entity`,
+`list_principles`), knowledge capture (`save_insight` — tags are suggested
+server-side when omitted), lifecycle (`get`, `verify`, `update`, `supersede`,
+`promote_insight`), governance queues (`audit`, `arena`, `clear_suspect`,
+`grounding`), session state (`session_diary`, `project_context`, `events`,
+`brief`, `session_start`, `session_end`), telemetry (`cost_report`,
+`add_token_record`), and governance export (`principles_export`).
+
+Eight capabilities are **HTTP-only, not MCP tools**: they were demoted from the
+MCP surface on 2026-07-18 because every tool schema taxes every session's
+context. Reach them over the daemon API instead — `recall_stats`,
+`recent_insights`, `health_check` (`GET /fail_mode_check`), `graph`
+(`/graph/*`), `engine_guide` (`GET /guide`, `GET /llms.txt`),
+`disposition_list`, `staging_triage`, `disposition_resolve` (the inbox
+surface). `suggest_tags` was folded into `save_insight` on 2026-07-27.
+
+The descriptor at
+[packages/mcp-spec/openmcp.json](packages/mcp-spec/openmcp.json) is generated
+from the live server and gated in CI, so this count cannot silently rot — full
+table in [packages/mcp-spec/README.md](packages/mcp-spec/README.md).
 
 ## Development
 

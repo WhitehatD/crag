@@ -11,7 +11,9 @@ Test groups:
   T_CLAIM_REL  — claim_relations seeding: superseded_by, source_insights, contradictions.
   T_ENTITY_REL — entity_relations heuristic seeding: ip+port, service+port, domain+ip.
   T_TRAVERSE   — traversal endpoint shapes: /graph/siblings, /graph/neighbors, /graph/impact.
-  T_SMOKE      — smoke: 26 tools (graph added), bidirectional parity.
+  T_SMOKE      — delegates to the MCP smoke test (exact tool surface +
+                 manifest parity); graph is HTTP-only, so it must NOT appear
+                 as an MCP tool there.
 
 Exit codes: 0 = all pass, 1 = any failure.
 
@@ -633,11 +635,11 @@ def run_T_TRAVERSE(conn, path: str):
 
 
 # ---------------------------------------------------------------------------
-# T_SMOKE — 26 tools, bidirectional parity
+# T_SMOKE — exact MCP tool surface + manifest parity
 # ---------------------------------------------------------------------------
 
 def run_T_SMOKE():
-    """MCP smoke: 26 tools, bidirectional parity (graph added)."""
+    """MCP smoke: the exact registered tool surface, and manifest parity."""
     print("\n[T_SMOKE]")
     import subprocess
     result = subprocess.run(
@@ -646,7 +648,7 @@ def run_T_SMOKE():
         capture_output=True, text=True,
     )
     passed = result.returncode == 0
-    check("T_SMK_26_tools_parity", passed,
+    check("T_SMK_tool_surface_parity", passed,
           result.stdout[-300:] + result.stderr[-300:])
 
 
