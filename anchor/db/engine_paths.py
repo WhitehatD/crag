@@ -56,6 +56,22 @@ _SOURCE_DEFAULTS: dict[str, str] = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Optional project-slug → repo-root map.
+#
+# Grounding falsifiers of kind grep_config / grep_symbol need a working
+# directory to grep in, resolved from the claim's project slug. That mapping is
+# 100% deployment-specific (it is the operator's own checkout layout), so it
+# ships EMPTY and is configured out-of-band via the [repo_roots] block in
+# db/stack.toml or per-slug env (CRAG_ANCHOR_REPO_ROOT_<SLUG_UPPER>, with
+# non-alphanumerics folded to "_"). An unmapped slug simply yields None and the
+# probe falls back to an absolute-path grep — never fatal.
+# ---------------------------------------------------------------------------
+def _slug_env_name(slug: str) -> str:
+    safe = "".join(ch if ch.isalnum() else "_" for ch in slug)
+    return f"CRAG_ANCHOR_REPO_ROOT_{safe.upper()}"
+
+
 @dataclass(frozen=True)
 class EnginePaths:
     # Core filesystem layout.
@@ -67,6 +83,8 @@ class EnginePaths:
     daemon_port: int      # "CRAG_ANCHOR_DAEMON_PORT" (default 8786)
     # Optional external sources (each individually optional / fail-soft).
     sources: dict[str, Path] = field(default_factory=dict)
+    # Optional project-slug → repo-root map (see _slug_env_name above).
+    repo_roots: dict[str, Path] = field(default_factory=dict)
 
     @property
     def daemon_url(self) -> str:
@@ -75,6 +93,22 @@ class EnginePaths:
     def source(self, key: str) -> Optional[Path]:
         """Return an external source Path by key, or None if not configured."""
         return self.sources.get(key)
+
+    def repo_root(self, slug: Optional[str]) -> Optional[Path]:
+        """Return the configured repo root for a project slug, else None.
+
+        Falls back to the env-name-normalized form, because an env-only entry
+        (CRAG_ANCHOR_REPO_ROOT_LEYODA_CRM) cannot express the hyphen in the
+        slug it configures ("leyoda-crm"). Declaring the slug in stack.toml
+        preserves it exactly; this fallback makes the env-only path work too.
+        """
+        if not slug:
+            return None
+        hit = self.repo_roots.get(slug)
+        if hit is not None:
+            return hit
+        normalized = "".join(ch if ch.isalnum() else "_" for ch in slug).lower()
+        return self.repo_roots.get(normalized)
 
 
 def _load_toml() -> dict:
@@ -144,6 +178,21 @@ def _build_paths() -> EnginePaths:
         if resolved:
             sources[key] = Path(resolved)
 
+    # ── repo roots ── ships EMPTY; every entry comes from [repo_roots] in
+    #    stack.toml, each overridable by CRAG_ANCHOR_REPO_ROOT_<SLUG_UPPER>.
+    #    Env-only slugs are picked up too, so a slug absent from the toml can
+    #    still be supplied by the environment alone.
+    repo_roots: dict[str, Path] = {}
+    for slug, toml_val in _section(doc, "repo_roots").items():
+        resolved = _resolve(_slug_env_name(slug), toml_val, "")
+        if resolved:
+            repo_roots[slug] = Path(resolved)
+    for env_key, env_val in os.environ.items():
+        if not env_key.startswith("CRAG_ANCHOR_REPO_ROOT_") or not env_val:
+            continue
+        slug = env_key[len("CRAG_ANCHOR_REPO_ROOT_"):].lower()
+        repo_roots.setdefault(slug, Path(env_val))
+
     return EnginePaths(
         home=home,
         db_path=db_path,
@@ -151,6 +200,7 @@ def _build_paths() -> EnginePaths:
         daemon_host=daemon_host,
         daemon_port=daemon_port,
         sources=sources,
+        repo_roots=repo_roots,
     )
 
 

@@ -38,6 +38,16 @@
 # history_db        = "/path/to/history.db"
 # notify_token_file = "/path/to/notify.token"   # the token lives INSIDE this file, not here
 
+[repo_roots]
+# Optional map of project slug -> local repo root, used by grounding falsifiers
+# of kind grep_config / grep_symbol to pick a working directory from a claim's
+# project. Ships EMPTY: this is your checkout layout, not something the engine
+# can know. Per-slug env override: CRAG_ANCHOR_REPO_ROOT_<SLUG_UPPER>
+# (non-alphanumerics folded to "_", e.g. leyoda-crm -> ..._LEYODA_CRM).
+# An unmapped slug is not an error — the probe greps without a cwd, which is
+# correct for the absolute-path specs the resolvability gate guarantees.
+# myproject = "/home/me/src/myproject"
+
 [grounding]
 # How many times a failed job is retried before landing in 'failed' status
 # (mechanically_unverifiable jobs bypass this and go terminal after 1 try).
