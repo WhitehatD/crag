@@ -26,9 +26,13 @@ and `command_output` is the single escape hatch, capability-scoped:
 
     argv[] only, NEVER a shell string -- so pipes, redirects, $( ), backticks,
     `;` and `&&` are not "blocked", they simply have no interpreter to mean
-    anything to. argv[0] is resolved against an allowlist with per-binary
-    read-only screens. An output assertion is REQUIRED (a bare exit-0 proves
-    nothing). Env is scrubbed, cwd pinned, output capped, timeout enforced.
+    anything to. argv[0] must be a BARE command name (no slash, backslash, or
+    drive letter) checked against an allowlist with per-binary read-only screens,
+    then resolved through the OS's own PATH search at execution time -- a
+    path in argv[0] would let it name any file on disk sharing an allowed
+    tool's name, which the allowlist does not mean to trust. An output
+    assertion is REQUIRED (a bare exit-0 proves nothing). Env is scrubbed,
+    cwd pinned, output capped, timeout enforced.
 
 OUTCOMES vs STATES
 ------------------
@@ -181,6 +185,17 @@ _DOCKER_READONLY_SUBCOMMANDS = frozenset({
     "ps", "inspect", "images", "image", "version", "info", "port", "top", "stats",
 })
 
+# `docker image` (and any future namespace command) is itself in the
+# top-level allowlist so `docker image ls`/`docker image inspect` work, but
+# that namespace ALSO has mutating second-level verbs (`docker image rm`,
+# `docker image prune`, `docker image build`) that a first-token-only screen
+# would wave through. Every namespace-style subcommand needs its own
+# second-level denylist.
+_DOCKER_NAMESPACE_FORBIDDEN = {
+    "image": frozenset({"rm", "remove", "prune", "build", "tag", "push", "pull",
+                        "load", "import", "save"}),
+}
+
 _SYSTEMCTL_READONLY_SUBCOMMANDS = frozenset({
     "is-active", "is-enabled", "is-failed", "status", "show", "list-units",
     "list-unit-files", "list-timers", "cat",
@@ -238,11 +253,17 @@ def _screen_git(args: list) -> Optional[str]:
 def _screen_docker(args: list) -> Optional[str]:
     if _is_version_probe(args):
         return None
-    sub = next((a for a in args if not a.startswith("-")), None)
+    positionals = [a for a in args if not a.startswith("-")]
+    sub = positionals[0] if positionals else None
     if sub is None:
         return "docker: no subcommand"
     if sub not in _DOCKER_READONLY_SUBCOMMANDS:
         return f"docker: subcommand '{sub}' is not read-only"
+    forbidden = _DOCKER_NAMESPACE_FORBIDDEN.get(sub)
+    if forbidden:
+        verb = positionals[1] if len(positionals) > 1 else None
+        if verb in forbidden:
+            return f"docker: '{sub} {verb}' is not read-only"
     return None
 
 
@@ -283,6 +304,31 @@ def _screen_find(args: list) -> Optional[str]:
     return None
 
 
+def _screen_sort(args: list) -> Optional[str]:
+    """`sort -o file` / `--output=file` writes its result to disk. Every other
+    sort flag only affects the read/compare/emit behaviour of stdout."""
+    for a in args:
+        if a == "-o" or a == "--output" or a.startswith("--output="):
+            return "sort: '-o'/'--output' writes a file"
+    return None
+
+
+_DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _has_path_component(name: str) -> bool:
+    """True if `name` is anything other than a bare command word.
+
+    The allowlist is checked against argv[0]'s BASENAME. If argv[0] were
+    allowed to be a path, that basename check trusts any file on disk that
+    happens to share an allowed tool's name -- 'C:/an/untrusted/checkout/git'
+    passes the same gate as the real git and then EXECUTES THAT FILE, not the
+    system binary the allowlist means to vouch for. Requiring a bare name
+    forces resolution through the OS's own PATH search at execution time,
+    onto whatever the system actually calls 'git'."""
+    return "/" in name or "\\" in name or bool(_DRIVE_LETTER_RE.match(name))
+
+
 def _screen_version_only(args: list) -> Optional[str]:
     """Binaries reachable ONLY to answer 'what version is installed here'.
 
@@ -302,6 +348,15 @@ def _screen_sc(args: list) -> Optional[str]:
     return None
 
 
+def _screen_tail(args: list) -> Optional[str]:
+    """`tail -f` never returns. The timeout would catch it, but burning the
+    full budget on every run to learn nothing is not a check."""
+    for a in args:
+        if a in ("-f", "-F", "--follow") or a.startswith("--follow="):
+            return "tail: follow mode never terminates"
+    return None
+
+
 #: binary basename -> optional screen over the remaining argv.
 ALLOWED_BINARIES: dict = {
     "git": _screen_git,
@@ -310,9 +365,9 @@ ALLOWED_BINARIES: dict = {
     "ls": None,
     "cat": None,
     "head": None,
-    "tail": None,
+    "tail": _screen_tail,
     "wc": None,
-    "sort": None,
+    "sort": _screen_sort,
     "uniq": None,
     "jq": None,
     "find": _screen_find,
@@ -658,7 +713,15 @@ def _v_command_output(s: dict) -> SpecVerdict:
     for a in argv:
         if "\x00" in a or "\n" in a or "\r" in a:
             return SpecVerdict(False, "command_output argv entries may not contain control characters")
-    binary = Path(argv[0]).name.lower()
+    if _has_path_component(argv[0]):
+        return SpecVerdict(
+            False,
+            f"command_output argv[0] ({argv[0]!r}) must be a BARE command name, never a path — "
+            "a path lets argv[0] name any file on disk that happens to share an allowed "
+            "binary's name, which is not the same binary the allowlist means to trust. "
+            "The executor resolves the real tool from PATH at execution time",
+        )
+    binary = argv[0].lower()
     if binary not in ALLOWED_BINARIES:
         return SpecVerdict(
             False,
@@ -1098,20 +1161,30 @@ def _x_git_history(spec: dict, ctx: ExecContext) -> CheckResult:
 
 def _x_command_output(spec: dict, ctx: ExecContext) -> CheckResult:
     argv = list(spec["argv"])
-    binary = Path(argv[0]).name.lower()
+    binary = argv[0]
     receipt = "command_output " + " ".join(argv)
 
     # Re-screen at EXECUTION time, not just at authoring time. A row can be
     # edited, imported, or restored from a backup written by an older build;
     # the allowlist has to hold at the moment of execution or it is decoration.
+    # This also re-enforces the bare-command-name rule below: a row saved
+    # before that rule existed must not get a pass on age.
     verdict = validate_spec("command_output", spec)
     if not verdict.ok:
         return CheckResult("error", None, receipt, "", "spec rejected at execution",
                            error=verdict.reason)
 
-    if shutil.which(argv[0]) is None and not Path(argv[0]).exists():
+    # Resolve the BARE name to one concrete path via the OS's own search, and
+    # execute exactly that resolved path -- never argv[0] as typed. This is
+    # what makes the binary allowlist mean "the real git", not "whatever file
+    # on this filesystem happens to be named git": there is no argv[0] a spec
+    # can supply that names a file directly, so there is nothing here for a
+    # path-based impersonation to attach to.
+    resolved = shutil.which(binary)
+    if resolved is None:
         return CheckResult("unverifiable_here", False, receipt, "",
                            f"'{binary}' is not installed here")
+    argv = [resolved] + argv[1:]
 
     cwd = None
     if spec.get("cwd"):

@@ -372,6 +372,45 @@ def run_T_CMD():
                              {"argv": ["sc", "stop", "Spooler"], "expect": {"stdout_matches": "x"}})
     check("T_CMD_SC_STOP_REJECTED", not v.ok, v.reason)
 
+    # argv[0] must be a BARE command name. Accepting a path lets it name ANY
+    # file on disk sharing an allowed tool's basename, executed verbatim at
+    # that literal path — not the system binary the allowlist means to trust.
+    for label, path in (
+        ("forward-slash path", "D:/anything/git"),
+        ("dot-dot traversal", "/usr/bin/../bin/git"),
+        ("backslash path", "C:\\evil\\git"),
+    ):
+        v = checks.validate_spec("command_output",
+                                 {"argv": [path, "log"], "expect": {"stdout_matches": "x"}})
+        check(f"T_CMD_ARGV0_PATH_REJECTED[{label}]",
+              not v.ok and "BARE command name" in (v.reason or ""), v.reason)
+
+    # `docker image` is itself an allowed top-level subcommand (so `image ls`
+    # / `image inspect` work) — its mutating second-level verbs must still be
+    # screened, not waved through because the namespace token matched.
+    v = checks.validate_spec("command_output",
+                             {"argv": ["docker", "image", "rm", "x"], "expect": {"stdout_matches": "x"}})
+    check("T_CMD_DOCKER_IMAGE_RM_REJECTED", not v.ok and "not read-only" in (v.reason or ""), v.reason)
+    v = checks.validate_spec("command_output",
+                             {"argv": ["docker", "image", "ls"], "expect": {"stdout_matches": ".*"}})
+    check("T_CMD_DOCKER_IMAGE_LS_ACCEPTED", v.ok, v.reason)
+
+    # `sort` had no screen at all — `-o`/`--output` writes a file.
+    v = checks.validate_spec("command_output",
+                             {"argv": ["sort", "-o", "out.txt", "in.txt"], "expect": {"stdout_matches": "x"}})
+    check("T_CMD_SORT_OUTPUT_REJECTED", not v.ok and "writes a file" in (v.reason or ""), v.reason)
+    v = checks.validate_spec("command_output",
+                             {"argv": ["sort", "in.txt"], "expect": {"stdout_matches": ".*"}})
+    check("T_CMD_SORT_PLAIN_ACCEPTED", v.ok, v.reason)
+
+    # `tail -f` never returns — it would just burn the whole timeout budget.
+    v = checks.validate_spec("command_output",
+                             {"argv": ["tail", "-f", "x.log"], "expect": {"stdout_matches": "x"}})
+    check("T_CMD_TAIL_FOLLOW_REJECTED", not v.ok and "never terminates" in (v.reason or ""), v.reason)
+    v = checks.validate_spec("command_output",
+                             {"argv": ["tail", "-n", "5", "x.log"], "expect": {"stdout_matches": ".*"}})
+    check("T_CMD_TAIL_N_ACCEPTED", v.ok, v.reason)
+
     if shutil.which("git") is not None:
         r = run("command_output",
                 {"argv": ["git", "--version"], "expect": {"stdout_matches": r"git version \d"}})
