@@ -118,7 +118,22 @@ OUTCOMES: tuple = ("pass", "fail", "unverifiable_here", "error")
 
 # Caps. Evidence is a receipt, not a payload -- it exists so a human can go
 # look, and anything longer is stored in neither the row nor the ledger.
-_READ_CAP = 64 * 1024        # bytes pulled from a file / HTTP body
+_READ_CAP = 64 * 1024        # bytes pulled from an HTTP body / command output — an
+                              # EVIDENCE cap (how much of a response to remember),
+                              # not a correctness bound. Kept small on purpose.
+
+# Separate, much larger cap for file_contains/config_key: reading a file to
+# search it is not "evidence", it's the WHOLE INPUT to the check. Found live,
+# 2026-08-01: engine_daemon.py is 528KB; the pattern being searched for sat at
+# char offset 153,256 -- 2.4x past the old shared 64KB cap. The check silently
+# read only the first 64KB, found nothing, and reported a confident FAIL
+# ("born refuted") on a file that in fact contained the pattern. A check that
+# executes against truncated data and still reports a definitive answer is
+# worse than unverifiable_here: it's a wrong answer delivered with full
+# confidence. 8MB comfortably covers any real source file; _read_text also
+# now reports whether it truncated, so the caller can downgrade a
+# no-match-under-truncation to unverifiable_here instead of a false fail.
+_FILE_READ_CAP = 8 * 1024 * 1024
 _EVIDENCE_CAP = 400          # chars persisted per run
 _DEFAULT_TIMEOUT = 10.0
 _MAX_TIMEOUT = 30.0
@@ -941,9 +956,17 @@ def _resolve_path(raw: str, spec: dict, ctx: ExecContext) -> Optional[Path]:
 # The six mechanical kinds
 # ---------------------------------------------------------------------------
 
-def _read_text(path: Path) -> str:
+def _read_text(path: Path) -> tuple:
+    """Return (text, truncated). `truncated=True` means there was more file
+    beyond what we read -- the caller must not treat a no-match as a
+    definitive fail in that case, only a match (found early, truncation
+    irrelevant) or a parse failure (also definitive) are trustworthy."""
     with io.open(path, "r", encoding="utf-8", errors="replace") as fh:
-        return fh.read(_READ_CAP)
+        text = fh.read(_FILE_READ_CAP + 1)
+    truncated = len(text) > _FILE_READ_CAP
+    if truncated:
+        text = text[:_FILE_READ_CAP]
+    return text, truncated
 
 
 def _x_file_contains(spec: dict, ctx: ExecContext) -> CheckResult:
@@ -960,13 +983,22 @@ def _x_file_contains(spec: dict, ctx: ExecContext) -> CheckResult:
     if path.is_dir():
         return CheckResult("error", True, receipt, "", "target is a directory")
     try:
-        text = _read_text(path)
+        text, truncated = _read_text(path)
     except OSError as exc:
         return CheckResult("error", True, receipt, "", "unreadable", error=str(exc))
     try:
         found, sample = _match(text, spec["pattern"], spec["mode"], spec.get("ignore_case", False))
     except ValueError as exc:
         return CheckResult("error", True, receipt, "", "bad pattern", error=str(exc))
+    if truncated and not found:
+        # A match found in the read portion is still definitive (present, or
+        # -- for expect=absent -- proof the pattern is NOT absent). Only the
+        # negative is uncertain under truncation: the pattern could still be
+        # in the part we didn't read. Reporting fail here would be exactly
+        # the false-negative this cap exists to prevent.
+        return CheckResult("unverifiable_here", True, receipt, "",
+                           f"file exceeds the {_FILE_READ_CAP // (1024*1024)}MB read cap; "
+                           "no match in the portion read, but the rest is unsearched")
     want = spec["expect"] == "present"
     ok = (found == want)
     evidence = scrub(sample) if sample else ("match found" if found else "no match in file")
@@ -975,45 +1007,56 @@ def _x_file_contains(spec: dict, ctx: ExecContext) -> CheckResult:
 
 
 def _load_config(path: Path) -> tuple:
-    """Return (document, error_reason). Format from the extension; a parser is
-    only ever asked to READ."""
+    """Return (document, error_reason, truncated). Format from the extension;
+    a parser is only ever asked to READ.
+
+    `.toml` deliberately reads the WHOLE file with no cap (tomllib needs a
+    complete document to parse at all -- an unbounded correct read beats a
+    capped one that guarantees a parse failure). Every line-based format goes
+    through `_read_text`'s cap + truncation flag instead, same as
+    file_contains, since those formats can produce a plausible-looking partial
+    document under truncation rather than a clean parse error."""
     suffix = path.suffix.lower()
     name = path.name.lower()
     try:
         if suffix == ".json":
-            return json.loads(_read_text(path)), None
+            text, truncated = _read_text(path)
+            return json.loads(text), None, truncated
         if suffix == ".toml":
             if tomllib is None:
-                return None, "toml parser unavailable"
+                return None, "toml parser unavailable", False
             with io.open(path, "rb") as fh:
-                return tomllib.load(fh), None
+                return tomllib.load(fh), None, False
         if suffix in (".ini", ".cfg", ".conf", ".properties"):
+            text, truncated = _read_text(path)
             cp = configparser.ConfigParser(strict=False, interpolation=None)
-            cp.read_string(_read_text(path))
-            return {s: dict(cp.items(s)) for s in cp.sections()}, None
+            cp.read_string(text)
+            return {s: dict(cp.items(s)) for s in cp.sections()}, None, truncated
         if suffix == ".env" or name.startswith(".env"):
+            text, truncated = _read_text(path)
             doc = {}
-            for line in _read_text(path).splitlines():
+            for line in text.splitlines():
                 line = line.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, v = line.split("=", 1)
                 doc[k.strip()] = v.strip().strip("'\"")
-            return doc, None
+            return doc, None, truncated
         if suffix in (".yaml", ".yml"):
             # No YAML parser ships with the engine, and adding one to read a
             # key is not worth the dependency. A flat line-scoped scan answers
             # the overwhelmingly common "does key X say Y" without pretending
             # to understand anchors, merges or nesting.
+            text, truncated = _read_text(path)
             doc = {}
-            for line in _read_text(path).splitlines():
+            for line in text.splitlines():
                 m = re.match(r"^\s*([A-Za-z0-9_.\-]+)\s*:\s*(.*?)\s*$", line)
                 if m and m.group(2) != "":
                     doc.setdefault(m.group(1), m.group(2).strip("'\""))
-            return doc, None
+            return doc, None, truncated
     except Exception as exc:
-        return None, f"parse failed: {exc}"
-    return None, f"unsupported config format '{suffix or path.name}'"
+        return None, f"parse failed: {exc}", False
+    return None, f"unsupported config format '{suffix or path.name}'", False
 
 
 def _dig(doc: Any, key: str) -> tuple:
@@ -1042,12 +1085,18 @@ def _x_config_key(spec: dict, ctx: ExecContext) -> CheckResult:
     receipt = f"config_key {path}:{spec['key']} expect {spec['expect']}"
     if not path.exists():
         return CheckResult("unverifiable_here", False, receipt, "", "target file does not exist")
-    doc, err = _load_config(path)
+    doc, err, truncated = _load_config(path)
     if err:
         # The file is there but could not be read as a document: the check did
         # not execute, so it cannot report failing.
         return CheckResult("unverifiable_here", True, receipt, "", err)
     found, value = _dig(doc, spec["key"])
+    if truncated and not found:
+        # Same rule as file_contains: a partial document can only prove a key
+        # IS there, never that it isn't -- the rest is unread.
+        return CheckResult("unverifiable_here", True, receipt, "",
+                           f"file exceeds the {_FILE_READ_CAP // (1024*1024)}MB read cap; "
+                           "key not found in the portion read, but the rest is unsearched")
     expect = spec["expect"]
     if expect == "exists":
         ok = found
