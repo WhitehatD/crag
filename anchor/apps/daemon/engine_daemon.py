@@ -482,371 +482,374 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
     conn = get_db()
 
     # Cosine search
-    cosine_scores: dict[int, float] = {}
-    embed_available = False
-    # Phase A recall-filter telemetry: track pre/post-supersede-filter candidate counts
-    _rfe_pre: int = 0
-    _rfe_post: int = 0
-    if _model_loaded:
-        try:
-            query_vec = np.frombuffer(_embed_one(query), dtype="float32")
-            embed_available = True
-            proj_clause = "(i.project = ? OR i.project IS NULL)" if project else "1=1"
-            emb_params = [project] if project else []
-            # Count total embedded insights WITHOUT supersede filter (pre-filter)
-            try:
-                _rfe_pre = conn.execute(
-                    f"SELECT COUNT(*) FROM insights WHERE status='active' AND embedding IS NOT NULL AND {proj_clause}",
-                    emb_params,
-                ).fetchone()[0]
-            except Exception:
-                pass
-            emb_rows = conn.execute(
-                f"""SELECT i.id, i.embedding FROM insights i
-                    WHERE i.status='active' AND i.embedding IS NOT NULL
-                          AND i.superseded_by IS NULL AND {proj_clause}""",
-                emb_params,
-            ).fetchall()
-            _rfe_post = len(emb_rows)
-            if emb_rows:
-                ids = [r["id"] for r in emb_rows]
-                matrix = np.vstack([np.frombuffer(r["embedding"], dtype="float32") for r in emb_rows])
-                sims = matrix @ query_vec
-                cosine_scores = {ids[i]: float(sims[i]) for i in range(len(ids))}
-        except Exception as e:
-            logger.warning("Cosine embed failed: %s", e)
-
-    # FTS5 search
-    fts_scores: dict[int, float] = {}
-    fts_rows = []
     try:
-        fts_sql = """SELECT i.id, fts.rank AS fts_rank
-                     FROM insights_fts fts
-                     JOIN insights i ON i.id = fts.rowid
-                     WHERE insights_fts MATCH ? AND i.status='active'
-                       AND i.superseded_by IS NULL"""
-        fts_params = [query]
-        if project:
-            fts_sql += " AND (i.project = ? OR i.project IS NULL)"
-            fts_params.append(project)
-        fts_sql += " ORDER BY fts.rank LIMIT 50"
-        fts_rows = conn.execute(fts_sql, fts_params).fetchall()
-        if fts_rows:
-            ranks = [r["fts_rank"] for r in fts_rows]
-            min_r, max_r = min(ranks), max(ranks)
-            rng = max_r - min_r if max_r != min_r else 1.0
-            for r in fts_rows:
-                fts_scores[r["id"]] = 1.0 - (r["fts_rank"] - min_r) / rng
-    except Exception as _fts_exc:
-        logger.warning("FTS5 recall degraded to cosine-only: %s", _fts_exc)
-
-    # Candidate union
-    cosine_top = sorted(cosine_scores, key=lambda x: cosine_scores[x], reverse=True)[:30]
-    candidate_ids = list(set(cosine_top + [r["id"] for r in fts_rows]))
-
-    if not candidate_ids:
-        conn.close()
-        return {"query": query, "insights": [], "principles": [], "count": 0, "embed_available": embed_available}
-
-    placeholders = ",".join("?" * len(candidate_ids))
-    # Phase 25 — grounding columns + falsifier status. Gated on the falsifiers
-    # table so the daemon is safe to restart BEFORE or AFTER migrate 023 runs.
-    _grounding_on = _table_exists(conn, "falsifiers")
-    if _grounding_on:
-        candidates = conn.execute(
-            f"SELECT i.id, i.project, i.type, i.content, i.tags, i.source_file, i.confidence, "
-            f"i.suspect_of, i.suspect_reason, i.suspect_score, i.suspect_detected_at, "
-            f"i.volatility_class, i.grounded_at, i.grounding_due, "
-            f"f.last_result AS falsifier_result, f.kind AS falsifier_kind, "
-            f"f.spec AS falsifier_spec, f.entity_type AS falsifier_entity_type "
-            f"FROM insights i "
-            f"LEFT JOIN falsifiers f ON f.claim_kind='insight' AND f.claim_id=i.id "
-            f"WHERE i.id IN ({placeholders})",
-            candidate_ids,
-        ).fetchall()
-    else:
-        candidates = conn.execute(
-            f"SELECT id, project, type, content, tags, source_file, confidence, "
-            f"suspect_of, suspect_reason, suspect_score, suspect_detected_at "
-            f"FROM insights WHERE id IN ({placeholders})",
-            candidate_ids,
-        ).fetchall()
-
-    insight_list = []
-    for r in candidates:
-        cos = cosine_scores.get(r["id"], 0.0)
-        fts = fts_scores.get(r["id"], 0.0)
-        conf = r["confidence"] if r["confidence"] is not None else 0.5
-        if embed_available and cosine_scores:
-            hybrid = round(scoring.HYBRID_W_COSINE * cos + scoring.HYBRID_W_FTS * fts
-                           + scoring.HYBRID_W_CONF * conf, 4)
-        else:
-            hybrid = round(scoring.NOEMB_W_FTS * fts + scoring.NOEMB_W_CONF * conf, 4)
-
-        # Phase 18 — score breakdown (always included; 3 extra floats, negligible overhead)
-        if embed_available and cosine_scores:
-            _breakdown = {
-                "cosine_weighted":     round(scoring.HYBRID_W_COSINE * cos,  4),
-                "fts_weighted":        round(scoring.HYBRID_W_FTS * fts,  4),
-                "confidence_weighted": round(scoring.HYBRID_W_CONF * conf, 4),
-                "formula": scoring.HYBRID_FORMULA,
-            }
-        else:
-            _breakdown = {
-                "cosine_weighted":     0.0,
-                "fts_weighted":        round(scoring.NOEMB_W_FTS * fts,  4),
-                "confidence_weighted": round(scoring.NOEMB_W_CONF * conf, 4),
-                "formula": scoring.NOEMB_FORMULA,
-            }
-        item: dict = {
-            "id": r["id"], "type": r["type"], "project": r["project"],
-            "content": r["content"][:200] if snippet else r["content"],
-            "confidence": conf, "score": hybrid,
-            "cosine": round(cos, 4), "fts": round(fts, 4),
-            "breakdown": _breakdown,
-        }
-        if not snippet:
-            item["tags"] = r["tags"]
-            item["source_file"] = r["source_file"]
-        # Phase 9: contradiction annotation (read-only; does not affect rank)
-        if r["suspect_of"]:
-            item["_conflict"] = {
-                "suspect_of": r["suspect_of"],
-                "reason": r["suspect_reason"],
-                "score": r["suspect_score"],
-                "detected_at": r["suspect_detected_at"],
-            }
-        # Phase 25: Tier-1 liveness stamp (pure column reads — NO I/O on hot path)
-        if _grounding_on:
-            _liv = _liveness_stamp(
-                r["grounded_at"], r["volatility_class"], r["grounding_due"],
-                r["falsifier_result"], r["falsifier_kind"],
-            )
-            item["liveness"] = _liv
-            # Rev-5 §5.5 — server-side stale banner (never suppresses the hit).
-            _attach_stale_banner(item, _liv)
-            # WS2 T3d — consume the grounding verdict in ranking. Transparent,
-            # post-score multiplier (stale ×0.75, revalidating ×0.90; else ×1.0).
-            # Recorded in the breakdown so the score change is never a black box.
-            _mult = scoring.liveness_multiplier(_liv.get("verdict"))
-            if _mult != 1.0:
-                _pre = item["score"]
-                item["score"] = round(_pre * _mult, 4)
-                _breakdown["liveness_verdict"] = _liv.get("verdict")
-                _breakdown["liveness_multiplier"] = _mult
-                _breakdown["score_pre_liveness"] = _pre
-            else:
-                _breakdown["liveness_verdict"] = _liv.get("verdict")
-                _breakdown["liveness_multiplier"] = 1.0
-            # Grounding v3: claims_summary per hit (additive; never mutates the
-            # existing liveness/score contract). Fail-soft — a missing claims
-            # table or any error just omits the field. Cheap: one indexed join.
-            if _CLAIM_LAYER and _table_exists(conn, "claims"):
+        cosine_scores: dict[int, float] = {}
+        embed_available = False
+        # Phase A recall-filter telemetry: track pre/post-supersede-filter candidate counts
+        _rfe_pre: int = 0
+        _rfe_post: int = 0
+        if _model_loaded:
+            try:
+                query_vec = np.frombuffer(_embed_one(query), dtype="float32")
+                embed_available = True
+                proj_clause = "(i.project = ? OR i.project IS NULL)" if project else "1=1"
+                emb_params = [project] if project else []
+                # Count total embedded insights WITHOUT supersede filter (pre-filter)
                 try:
-                    _roll = _claim_layer.claim_rollup(conn, "insight", r["id"])
-                    _cs = _roll.get("claims_summary", {})
-                    if _cs.get("total"):
-                        item["claims_summary"] = {
-                            "total": _cs.get("total", 0),
-                            "fresh": _cs.get("fresh", 0),
-                            "stale": _cs.get("stale", 0),
-                            "axiomatic": _cs.get("axiomatic", 0),
-                            "claim_verdict": _roll.get("verdict"),
-                            "fresh_fraction": _roll.get("fresh_fraction"),
-                        }
+                    _rfe_pre = conn.execute(
+                        f"SELECT COUNT(*) FROM insights WHERE status='active' AND embedding IS NOT NULL AND {proj_clause}",
+                        emb_params,
+                    ).fetchone()[0]
                 except Exception:
                     pass
-            # Grounding v2: recall-as-trigger — aging/stale/unverified hits get
-            # re-grounded off the hot path (single INSERT OR IGNORE, no LLM call).
-            if _GROUNDING_V2 and _table_exists(conn, "grounding_jobs"):
-                _liv_v = _liv.get("verdict", "")
-                if _liv_v in ("aging", "stale", "unverified"):
-                    try:
-                        # r is sqlite3.Row — use bracket access, not .get().
-                        # Explicit parentheses to avoid operator-precedence ambiguity
-                        # between `or` and `not in`.
-                        _has_recipe = bool(
-                            r["falsifier_spec"]
-                            or (r["falsifier_kind"] not in (None, "none"))
-                        )
-                        _jtype = "reground" if _has_recipe else "author"
-                        _gv2_enqueue_job(conn, "insight", r["id"], _jtype)
-                    except Exception:
-                        pass  # never let recall-trigger fail recall itself
-        insight_list.append(item)
+                emb_rows = conn.execute(
+                    f"""SELECT i.id, i.embedding FROM insights i
+                        WHERE i.status='active' AND i.embedding IS NOT NULL
+                              AND i.superseded_by IS NULL AND {proj_clause}""",
+                    emb_params,
+                ).fetchall()
+                _rfe_post = len(emb_rows)
+                if emb_rows:
+                    ids = [r["id"] for r in emb_rows]
+                    matrix = np.vstack([np.frombuffer(r["embedding"], dtype="float32") for r in emb_rows])
+                    sims = matrix @ query_vec
+                    cosine_scores = {ids[i]: float(sims[i]) for i in range(len(ids))}
+            except Exception as e:
+                logger.warning("Cosine embed failed: %s", e)
 
-    insight_list.sort(key=lambda x: x["score"], reverse=True)
-    insight_list = insight_list[:topk]
-
-    # Principles — hybrid: cosine over embedded principles + LIKE fallback
-    principle_rows = []
-    if _model_loaded and cosine_scores:
+        # FTS5 search
+        fts_scores: dict[int, float] = {}
+        fts_rows = []
         try:
-            # Cosine search over principles with embeddings
-            p_proj_clause = "(project = ? OR project IS NULL)" if project else "1=1"
-            p_emb_params = [project] if project else []
+            fts_sql = """SELECT i.id, fts.rank AS fts_rank
+                         FROM insights_fts fts
+                         JOIN insights i ON i.id = fts.rowid
+                         WHERE insights_fts MATCH ? AND i.status='active'
+                           AND i.superseded_by IS NULL"""
+            fts_params = [query]
+            if project:
+                fts_sql += " AND (i.project = ? OR i.project IS NULL)"
+                fts_params.append(project)
+            fts_sql += " ORDER BY fts.rank LIMIT 50"
+            fts_rows = conn.execute(fts_sql, fts_params).fetchall()
+            if fts_rows:
+                ranks = [r["fts_rank"] for r in fts_rows]
+                min_r, max_r = min(ranks), max(ranks)
+                rng = max_r - min_r if max_r != min_r else 1.0
+                for r in fts_rows:
+                    fts_scores[r["id"]] = 1.0 - (r["fts_rank"] - min_r) / rng
+        except Exception as _fts_exc:
+            logger.warning("FTS5 recall degraded to cosine-only: %s", _fts_exc)
+
+        # Candidate union
+        cosine_top = sorted(cosine_scores, key=lambda x: cosine_scores[x], reverse=True)[:30]
+        candidate_ids = list(set(cosine_top + [r["id"] for r in fts_rows]))
+
+        if not candidate_ids:
+            conn.close()
+            return {"query": query, "insights": [], "principles": [], "count": 0, "embed_available": embed_available}
+
+        placeholders = ",".join("?" * len(candidate_ids))
+        # Phase 25 — grounding columns + falsifier status. Gated on the falsifiers
+        # table so the daemon is safe to restart BEFORE or AFTER migrate 023 runs.
+        _grounding_on = _table_exists(conn, "falsifiers")
+        if _grounding_on:
+            candidates = conn.execute(
+                f"SELECT i.id, i.project, i.type, i.content, i.tags, i.source_file, i.confidence, "
+                f"i.suspect_of, i.suspect_reason, i.suspect_score, i.suspect_detected_at, "
+                f"i.volatility_class, i.grounded_at, i.grounding_due, "
+                f"f.last_result AS falsifier_result, f.kind AS falsifier_kind, "
+                f"f.spec AS falsifier_spec, f.entity_type AS falsifier_entity_type "
+                f"FROM insights i "
+                f"LEFT JOIN falsifiers f ON f.claim_kind='insight' AND f.claim_id=i.id "
+                f"WHERE i.id IN ({placeholders})",
+                candidate_ids,
+            ).fetchall()
+        else:
+            candidates = conn.execute(
+                f"SELECT id, project, type, content, tags, source_file, confidence, "
+                f"suspect_of, suspect_reason, suspect_score, suspect_detected_at "
+                f"FROM insights WHERE id IN ({placeholders})",
+                candidate_ids,
+            ).fetchall()
+
+        insight_list = []
+        for r in candidates:
+            cos = cosine_scores.get(r["id"], 0.0)
+            fts = fts_scores.get(r["id"], 0.0)
+            conf = r["confidence"] if r["confidence"] is not None else 0.5
+            if embed_available and cosine_scores:
+                hybrid = round(scoring.HYBRID_W_COSINE * cos + scoring.HYBRID_W_FTS * fts
+                               + scoring.HYBRID_W_CONF * conf, 4)
+            else:
+                hybrid = round(scoring.NOEMB_W_FTS * fts + scoring.NOEMB_W_CONF * conf, 4)
+
+            # Phase 18 — score breakdown (always included; 3 extra floats, negligible overhead)
+            if embed_available and cosine_scores:
+                _breakdown = {
+                    "cosine_weighted":     round(scoring.HYBRID_W_COSINE * cos,  4),
+                    "fts_weighted":        round(scoring.HYBRID_W_FTS * fts,  4),
+                    "confidence_weighted": round(scoring.HYBRID_W_CONF * conf, 4),
+                    "formula": scoring.HYBRID_FORMULA,
+                }
+            else:
+                _breakdown = {
+                    "cosine_weighted":     0.0,
+                    "fts_weighted":        round(scoring.NOEMB_W_FTS * fts,  4),
+                    "confidence_weighted": round(scoring.NOEMB_W_CONF * conf, 4),
+                    "formula": scoring.NOEMB_FORMULA,
+                }
+            item: dict = {
+                "id": r["id"], "type": r["type"], "project": r["project"],
+                "content": r["content"][:200] if snippet else r["content"],
+                "confidence": conf, "score": hybrid,
+                "cosine": round(cos, 4), "fts": round(fts, 4),
+                "breakdown": _breakdown,
+            }
+            if not snippet:
+                item["tags"] = r["tags"]
+                item["source_file"] = r["source_file"]
+            # Phase 9: contradiction annotation (read-only; does not affect rank)
+            if r["suspect_of"]:
+                item["_conflict"] = {
+                    "suspect_of": r["suspect_of"],
+                    "reason": r["suspect_reason"],
+                    "score": r["suspect_score"],
+                    "detected_at": r["suspect_detected_at"],
+                }
+            # Phase 25: Tier-1 liveness stamp (pure column reads — NO I/O on hot path)
+            if _grounding_on:
+                _liv = _liveness_stamp(
+                    r["grounded_at"], r["volatility_class"], r["grounding_due"],
+                    r["falsifier_result"], r["falsifier_kind"],
+                )
+                item["liveness"] = _liv
+                # Rev-5 §5.5 — server-side stale banner (never suppresses the hit).
+                _attach_stale_banner(item, _liv)
+                # WS2 T3d — consume the grounding verdict in ranking. Transparent,
+                # post-score multiplier (stale ×0.75, revalidating ×0.90; else ×1.0).
+                # Recorded in the breakdown so the score change is never a black box.
+                _mult = scoring.liveness_multiplier(_liv.get("verdict"))
+                if _mult != 1.0:
+                    _pre = item["score"]
+                    item["score"] = round(_pre * _mult, 4)
+                    _breakdown["liveness_verdict"] = _liv.get("verdict")
+                    _breakdown["liveness_multiplier"] = _mult
+                    _breakdown["score_pre_liveness"] = _pre
+                else:
+                    _breakdown["liveness_verdict"] = _liv.get("verdict")
+                    _breakdown["liveness_multiplier"] = 1.0
+                # Grounding v3: claims_summary per hit (additive; never mutates the
+                # existing liveness/score contract). Fail-soft — a missing claims
+                # table or any error just omits the field. Cheap: one indexed join.
+                if _CLAIM_LAYER and _table_exists(conn, "claims"):
+                    try:
+                        _roll = _claim_layer.claim_rollup(conn, "insight", r["id"])
+                        _cs = _roll.get("claims_summary", {})
+                        if _cs.get("total"):
+                            item["claims_summary"] = {
+                                "total": _cs.get("total", 0),
+                                "fresh": _cs.get("fresh", 0),
+                                "stale": _cs.get("stale", 0),
+                                "axiomatic": _cs.get("axiomatic", 0),
+                                "claim_verdict": _roll.get("verdict"),
+                                "fresh_fraction": _roll.get("fresh_fraction"),
+                            }
+                    except Exception:
+                        pass
+                # Grounding v2: recall-as-trigger — aging/stale/unverified hits get
+                # re-grounded off the hot path (single INSERT OR IGNORE, no LLM call).
+                if _GROUNDING_V2 and _table_exists(conn, "grounding_jobs"):
+                    _liv_v = _liv.get("verdict", "")
+                    if _liv_v in ("aging", "stale", "unverified"):
+                        try:
+                            # r is sqlite3.Row — use bracket access, not .get().
+                            # Explicit parentheses to avoid operator-precedence ambiguity
+                            # between `or` and `not in`.
+                            _has_recipe = bool(
+                                r["falsifier_spec"]
+                                or (r["falsifier_kind"] not in (None, "none"))
+                            )
+                            _jtype = "reground" if _has_recipe else "author"
+                            _gv2_enqueue_job(conn, "insight", r["id"], _jtype)
+                        except Exception:
+                            pass  # never let recall-trigger fail recall itself
+            insight_list.append(item)
+
+        insight_list.sort(key=lambda x: x["score"], reverse=True)
+        insight_list = insight_list[:topk]
+
+        # Principles — hybrid: cosine over embedded principles + LIKE fallback
+        principle_rows = []
+        if _model_loaded and cosine_scores:
+            try:
+                # Cosine search over principles with embeddings
+                p_proj_clause = "(project = ? OR project IS NULL)" if project else "1=1"
+                p_emb_params = [project] if project else []
+                _pg_cols = (", p.volatility_class, p.grounded_at, p.grounding_due, "
+                            "f.last_result AS falsifier_result, f.kind AS falsifier_kind") if _grounding_on else ""
+                _pg_join = (" LEFT JOIN falsifiers f ON f.claim_kind='principle' AND f.claim_id=p.id") if _grounding_on else ""
+                p_emb_rows = conn.execute(
+                    f"SELECT p.id, p.project, p.content, p.tags, p.confidence, p.embedding, "
+                    f"p.suspect_of, p.suspect_reason, p.suspect_score, p.suspect_detected_at{_pg_cols} "
+                    f"FROM principles p{_pg_join} "
+                    f"WHERE p.embedding IS NOT NULL AND {p_proj_clause}",
+                    p_emb_params,
+                ).fetchall()
+                if p_emb_rows:
+                    p_ids = [r["id"] for r in p_emb_rows]
+                    p_matrix = np.vstack([np.frombuffer(r["embedding"], dtype="float32") for r in p_emb_rows])
+                    p_sims = p_matrix @ query_vec
+                    # Sort by cosine similarity, return top 5 above threshold
+                    scored = sorted(
+                        [(p_ids[i], float(p_sims[i]), p_emb_rows[i]) for i in range(len(p_ids))],
+                        key=lambda x: x[1], reverse=True
+                    )[:5]
+                    principle_rows = [r for _, sim, r in scored if sim > 0.15]
+            except Exception as e:
+                logger.warning("Principle cosine search failed: %s", e)
+
+        if not principle_rows:
+            # LIKE fallback (catches non-embedded principles + low-similarity semantic misses)
+            p_params = [f"%{query}%"]
             _pg_cols = (", p.volatility_class, p.grounded_at, p.grounding_due, "
                         "f.last_result AS falsifier_result, f.kind AS falsifier_kind") if _grounding_on else ""
             _pg_join = (" LEFT JOIN falsifiers f ON f.claim_kind='principle' AND f.claim_id=p.id") if _grounding_on else ""
-            p_emb_rows = conn.execute(
-                f"SELECT p.id, p.project, p.content, p.tags, p.confidence, p.embedding, "
-                f"p.suspect_of, p.suspect_reason, p.suspect_score, p.suspect_detected_at{_pg_cols} "
-                f"FROM principles p{_pg_join} "
-                f"WHERE p.embedding IS NOT NULL AND {p_proj_clause}",
-                p_emb_params,
-            ).fetchall()
-            if p_emb_rows:
-                p_ids = [r["id"] for r in p_emb_rows]
-                p_matrix = np.vstack([np.frombuffer(r["embedding"], dtype="float32") for r in p_emb_rows])
-                p_sims = p_matrix @ query_vec
-                # Sort by cosine similarity, return top 5 above threshold
-                scored = sorted(
-                    [(p_ids[i], float(p_sims[i]), p_emb_rows[i]) for i in range(len(p_ids))],
-                    key=lambda x: x[1], reverse=True
-                )[:5]
-                principle_rows = [r for _, sim, r in scored if sim > 0.15]
-        except Exception as e:
-            logger.warning("Principle cosine search failed: %s", e)
-
-    if not principle_rows:
-        # LIKE fallback (catches non-embedded principles + low-similarity semantic misses)
-        p_params = [f"%{query}%"]
-        _pg_cols = (", p.volatility_class, p.grounded_at, p.grounding_due, "
-                    "f.last_result AS falsifier_result, f.kind AS falsifier_kind") if _grounding_on else ""
-        _pg_join = (" LEFT JOIN falsifiers f ON f.claim_kind='principle' AND f.claim_id=p.id") if _grounding_on else ""
-        p_sql = (
-            "SELECT p.id, p.project, p.content, p.tags, p.confidence, "
-            "p.suspect_of, p.suspect_reason, p.suspect_score, p.suspect_detected_at" + _pg_cols + " "
-            "FROM principles p" + _pg_join + " WHERE p.content LIKE ?"
-        )
-        if project:
-            p_sql += " AND (p.project = ? OR p.project IS NULL)"
-            p_params.append(project)
-        p_sql += " ORDER BY p.confidence DESC LIMIT 5"
-        principle_rows = conn.execute(p_sql, p_params).fetchall()
-
-    # Log recall events — deduped by session+query fingerprint to prevent spam inflation
-    if session_id and insight_list and _table_exists(conn, "recall_events"):
-        import hashlib
-        fp = hashlib.sha256(f"{session_id}:{query.lower().strip()}".encode()).hexdigest()[:16]
-        already_logged = conn.execute(
-            "SELECT 1 FROM recall_events WHERE fingerprint = ? LIMIT 1", (fp,)
-        ).fetchone()
-        if not already_logged:
-            for rank, hit in enumerate(insight_list):
-                conn.execute(
-                    """INSERT INTO recall_events (insight_id, session_id, query, hit_rank, fingerprint,
-                                                  role, epic_tag)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                    (hit["id"], session_id, query, rank, fp if rank == 0 else None, role, epic_tag),
-                )
-            conn.commit()
-
-    # Phase 25 / WS2 T3b — Tier-2 grounding enqueue: stale/aging/unverified hits
-    # trigger re-grounding. HARD INVARIANT: DB-only, no network/disk/process I/O.
-    # WS2 fixes the 949-vs-9 divergence: the flag and the queue row are now set
-    # ATOMICALLY (both or neither) in ONE debounced branch, and ONLY when the
-    # claim's falsifier is actually locally resolvable (else it can never clear —
-    # so we leave it honestly 'unverified' rather than manufacture a dead flag).
-    if _grounding_on and insight_list:
-        try:
-            # Build id -> (falsifier kind, spec, entity_type) from the candidate rows
-            # (joined in the SELECT above — no extra query).
-            _fal_by_id: dict = {}
-            for _cr in candidates:
-                _fal_by_id[_cr["id"]] = (
-                    _cr["falsifier_kind"],
-                    _cr["falsifier_spec"] if "falsifier_spec" in _cr.keys() else None,
-                    _cr["falsifier_entity_type"] if "falsifier_entity_type" in _cr.keys() else None,
-                )
-            _one_hour_ago = (__import__("datetime").datetime.utcnow()
-                             - __import__("datetime").timedelta(hours=1)
-                             ).strftime("%Y-%m-%d %H:%M:%S")
-            for _hit in insight_list:
-                _liv = _hit.get("liveness", {})
-                if _liv.get("verdict") not in ("stale", "aging", "unverified"):
-                    continue
-                _iid = _hit["id"]
-                _fk, _fs, _fet = _fal_by_id.get(_iid, (None, None, None))
-                # Resolvability gate (shared predicate): if we can't check it from
-                # the local host, do NOT flag — keeps grounding_due honest.
-                if not lifecycle.falsifier_resolvable(_fk, _fs, _fet):
-                    continue
-                # Debounce: skip if already flagged or grounded within 1h
-                _chk = conn.execute(
-                    "SELECT grounding_due, grounded_at FROM insights WHERE id=?", (_iid,)
-                ).fetchone()
-                if _chk and (
-                    _chk["grounding_due"]
-                    or (_chk["grounded_at"] and _chk["grounded_at"] >= _one_hour_ago)
-                ):
-                    continue
-                # ATOMIC: flag + queue together (both or neither).
-                conn.execute(
-                    "INSERT OR IGNORE INTO grounding_queue "
-                    "(claim_kind, claim_id, reason, trigger_src) VALUES ('insight',?,?,?)",
-                    (_iid, "volatile_stale", "recall"),
-                )
-                conn.execute(
-                    "UPDATE insights SET grounding_due=1 WHERE id=?", (_iid,)
-                )
-            conn.commit()
-        except Exception as _gq_exc:
-            logger.debug("Phase 25 Tier-2 enqueue skipped: %s", _gq_exc)
-
-    # Phase A: recall filter telemetry — fire-and-forget, never raises.
-    # Records pre/post supersede-filter candidate counts for /api/data_quality recall_filter_pct KPI.
-    if _rfe_pre > 0 and _table_exists(conn, "recall_filter_events"):
-        try:
-            import hashlib as _hl
-            from datetime import datetime as _dt, timezone as _tz
-            _rfe_ts = _dt.now(_tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            _rfe_fp = _hl.sha256((query or "").encode()).hexdigest()[:16]
-            conn.execute(
-                "INSERT INTO recall_filter_events "
-                "(ts, project, candidates_pre_filter, candidates_post_filter, query_fingerprint) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (_rfe_ts, project, _rfe_pre, _rfe_post, _rfe_fp),
+            p_sql = (
+                "SELECT p.id, p.project, p.content, p.tags, p.confidence, "
+                "p.suspect_of, p.suspect_reason, p.suspect_score, p.suspect_detected_at" + _pg_cols + " "
+                "FROM principles p" + _pg_join + " WHERE p.content LIKE ?"
             )
-            conn.commit()
-        except Exception as _rfe_exc:
-            logger.debug("recall_filter_events insert skipped: %s", _rfe_exc)
+            if project:
+                p_sql += " AND (p.project = ? OR p.project IS NULL)"
+                p_params.append(project)
+            p_sql += " ORDER BY p.confidence DESC LIMIT 5"
+            principle_rows = conn.execute(p_sql, p_params).fetchall()
 
-    conn.close()
+        # Log recall events — deduped by session+query fingerprint to prevent spam inflation
+        if session_id and insight_list and _table_exists(conn, "recall_events"):
+            import hashlib
+            fp = hashlib.sha256(f"{session_id}:{query.lower().strip()}".encode()).hexdigest()[:16]
+            already_logged = conn.execute(
+                "SELECT 1 FROM recall_events WHERE fingerprint = ? LIMIT 1", (fp,)
+            ).fetchone()
+            if not already_logged:
+                for rank, hit in enumerate(insight_list):
+                    conn.execute(
+                        """INSERT INTO recall_events (insight_id, session_id, query, hit_rank, fingerprint,
+                                                      role, epic_tag)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        (hit["id"], session_id, query, rank, fp if rank == 0 else None, role, epic_tag),
+                    )
+                conn.commit()
 
-    elapsed_ms = (time.perf_counter() - t0) * 1000
-    _stats["recall_times_ms"].append(elapsed_ms)
-    if len(_stats["recall_times_ms"]) > 1000:
-        _stats["recall_times_ms"] = _stats["recall_times_ms"][-500:]
+        # Phase 25 / WS2 T3b — Tier-2 grounding enqueue: stale/aging/unverified hits
+        # trigger re-grounding. HARD INVARIANT: DB-only, no network/disk/process I/O.
+        # WS2 fixes the 949-vs-9 divergence: the flag and the queue row are now set
+        # ATOMICALLY (both or neither) in ONE debounced branch, and ONLY when the
+        # claim's falsifier is actually locally resolvable (else it can never clear —
+        # so we leave it honestly 'unverified' rather than manufacture a dead flag).
+        if _grounding_on and insight_list:
+            try:
+                # Build id -> (falsifier kind, spec, entity_type) from the candidate rows
+                # (joined in the SELECT above — no extra query).
+                _fal_by_id: dict = {}
+                for _cr in candidates:
+                    _fal_by_id[_cr["id"]] = (
+                        _cr["falsifier_kind"],
+                        _cr["falsifier_spec"] if "falsifier_spec" in _cr.keys() else None,
+                        _cr["falsifier_entity_type"] if "falsifier_entity_type" in _cr.keys() else None,
+                    )
+                _one_hour_ago = (__import__("datetime").datetime.utcnow()
+                                 - __import__("datetime").timedelta(hours=1)
+                                 ).strftime("%Y-%m-%d %H:%M:%S")
+                for _hit in insight_list:
+                    _liv = _hit.get("liveness", {})
+                    if _liv.get("verdict") not in ("stale", "aging", "unverified"):
+                        continue
+                    _iid = _hit["id"]
+                    _fk, _fs, _fet = _fal_by_id.get(_iid, (None, None, None))
+                    # Resolvability gate (shared predicate): if we can't check it from
+                    # the local host, do NOT flag — keeps grounding_due honest.
+                    if not lifecycle.falsifier_resolvable(_fk, _fs, _fet):
+                        continue
+                    # Debounce: skip if already flagged or grounded within 1h
+                    _chk = conn.execute(
+                        "SELECT grounding_due, grounded_at FROM insights WHERE id=?", (_iid,)
+                    ).fetchone()
+                    if _chk and (
+                        _chk["grounding_due"]
+                        or (_chk["grounded_at"] and _chk["grounded_at"] >= _one_hour_ago)
+                    ):
+                        continue
+                    # ATOMIC: flag + queue together (both or neither).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO grounding_queue "
+                        "(claim_kind, claim_id, reason, trigger_src) VALUES ('insight',?,?,?)",
+                        (_iid, "volatile_stale", "recall"),
+                    )
+                    conn.execute(
+                        "UPDATE insights SET grounding_due=1 WHERE id=?", (_iid,)
+                    )
+                conn.commit()
+            except Exception as _gq_exc:
+                logger.debug("Phase 25 Tier-2 enqueue skipped: %s", _gq_exc)
 
-    # Build principle dicts with Phase 9 conflict annotation
-    principles_list = []
-    for r in principle_rows:
-        pd: dict = {"id": r["id"], "content": r["content"], "confidence": r["confidence"]}
-        if r["suspect_of"]:
-            pd["_conflict"] = {
-                "suspect_of": r["suspect_of"],
-                "reason": r["suspect_reason"],
-                "score": r["suspect_score"],
-                "detected_at": r["suspect_detected_at"],
-            }
-        # Phase 25: Tier-1 liveness stamp for principles (highest-trust layer)
-        if _grounding_on:
-            pd["liveness"] = _liveness_stamp(
-                r["grounded_at"], r["volatility_class"], r["grounding_due"],
-                r["falsifier_result"], r["falsifier_kind"],
-            )
-            # Rev-5 §5.5 — server-side stale banner (never suppresses the hit).
-            _attach_stale_banner(pd, pd["liveness"])
-        principles_list.append(pd)
+        # Phase A: recall filter telemetry — fire-and-forget, never raises.
+        # Records pre/post supersede-filter candidate counts for /api/data_quality recall_filter_pct KPI.
+        if _rfe_pre > 0 and _table_exists(conn, "recall_filter_events"):
+            try:
+                import hashlib as _hl
+                from datetime import datetime as _dt, timezone as _tz
+                _rfe_ts = _dt.now(_tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                _rfe_fp = _hl.sha256((query or "").encode()).hexdigest()[:16]
+                conn.execute(
+                    "INSERT INTO recall_filter_events "
+                    "(ts, project, candidates_pre_filter, candidates_post_filter, query_fingerprint) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (_rfe_ts, project, _rfe_pre, _rfe_post, _rfe_fp),
+                )
+                conn.commit()
+            except Exception as _rfe_exc:
+                logger.debug("recall_filter_events insert skipped: %s", _rfe_exc)
 
-    return {
-        "query": query,
-        "insights": insight_list,
-        "principles": principles_list,
-        "count": len(insight_list) + len(principles_list),
-        "embed_available": embed_available,
-    }
+        conn.close()
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        _stats["recall_times_ms"].append(elapsed_ms)
+        if len(_stats["recall_times_ms"]) > 1000:
+            _stats["recall_times_ms"] = _stats["recall_times_ms"][-500:]
+
+        # Build principle dicts with Phase 9 conflict annotation
+        principles_list = []
+        for r in principle_rows:
+            pd: dict = {"id": r["id"], "content": r["content"], "confidence": r["confidence"]}
+            if r["suspect_of"]:
+                pd["_conflict"] = {
+                    "suspect_of": r["suspect_of"],
+                    "reason": r["suspect_reason"],
+                    "score": r["suspect_score"],
+                    "detected_at": r["suspect_detected_at"],
+                }
+            # Phase 25: Tier-1 liveness stamp for principles (highest-trust layer)
+            if _grounding_on:
+                pd["liveness"] = _liveness_stamp(
+                    r["grounded_at"], r["volatility_class"], r["grounding_due"],
+                    r["falsifier_result"], r["falsifier_kind"],
+                )
+                # Rev-5 §5.5 — server-side stale banner (never suppresses the hit).
+                _attach_stale_banner(pd, pd["liveness"])
+            principles_list.append(pd)
+
+        return {
+            "query": query,
+            "insights": insight_list,
+            "principles": principles_list,
+            "count": len(insight_list) + len(principles_list),
+            "embed_available": embed_available,
+        }
+    finally:
+        conn.close()
 
 
 def _do_recall_principle(topic: str, project: Optional[str]) -> dict:
@@ -854,65 +857,68 @@ def _do_recall_principle(topic: str, project: Optional[str]) -> dict:
     conn = get_db()
 
     # Try cosine search first if model is loaded
-    rows = []
-    if _model_loaded and topic:
-        try:
-            topic_vec = np.frombuffer(_embed_one(topic), dtype="float32")
-            p_proj_clause = "(project = ? OR project IS NULL)" if project else "1=1"
-            p_params = [project] if project else []
-            p_emb_rows = conn.execute(
-                f"SELECT id, project, content, tags, confidence, source_insights, embedding, "
-                f"suspect_of, suspect_reason, suspect_score, suspect_detected_at FROM principles "
-                f"WHERE embedding IS NOT NULL AND superseded_by IS NULL AND {p_proj_clause}",
-                p_params,
-            ).fetchall()
-            if p_emb_rows:
-                p_ids = [r["id"] for r in p_emb_rows]
-                p_matrix = np.vstack([np.frombuffer(r["embedding"], dtype="float32") for r in p_emb_rows])
-                p_sims = p_matrix @ topic_vec
-                scored = sorted(
-                    [(p_ids[i], float(p_sims[i]), p_emb_rows[i]) for i in range(len(p_ids))],
-                    key=lambda x: x[1], reverse=True
-                )[:10]
-                rows = [r for _, sim, r in scored if sim > 0.10]
-        except Exception as e:
-            logger.warning("Principle cosine search failed in recall_principle: %s", e)
+    try:
+        rows = []
+        if _model_loaded and topic:
+            try:
+                topic_vec = np.frombuffer(_embed_one(topic), dtype="float32")
+                p_proj_clause = "(project = ? OR project IS NULL)" if project else "1=1"
+                p_params = [project] if project else []
+                p_emb_rows = conn.execute(
+                    f"SELECT id, project, content, tags, confidence, source_insights, embedding, "
+                    f"suspect_of, suspect_reason, suspect_score, suspect_detected_at FROM principles "
+                    f"WHERE embedding IS NOT NULL AND superseded_by IS NULL AND {p_proj_clause}",
+                    p_params,
+                ).fetchall()
+                if p_emb_rows:
+                    p_ids = [r["id"] for r in p_emb_rows]
+                    p_matrix = np.vstack([np.frombuffer(r["embedding"], dtype="float32") for r in p_emb_rows])
+                    p_sims = p_matrix @ topic_vec
+                    scored = sorted(
+                        [(p_ids[i], float(p_sims[i]), p_emb_rows[i]) for i in range(len(p_ids))],
+                        key=lambda x: x[1], reverse=True
+                    )[:10]
+                    rows = [r for _, sim, r in scored if sim > 0.10]
+            except Exception as e:
+                logger.warning("Principle cosine search failed in recall_principle: %s", e)
 
-    if not rows:
-        # LIKE fallback
-        params = [f"%{topic}%"]
-        sql = (
-            "SELECT id, project, content, tags, confidence, source_insights, "
-            "suspect_of, suspect_reason, suspect_score, suspect_detected_at "
-            "FROM principles WHERE content LIKE ?"
-        )
-        if project:
-            sql += " AND (project = ? OR project IS NULL)"
-            params.append(project)
-        sql += " ORDER BY confidence DESC LIMIT 10"
-        rows = conn.execute(sql, params).fetchall()
+        if not rows:
+            # LIKE fallback
+            params = [f"%{topic}%"]
+            sql = (
+                "SELECT id, project, content, tags, confidence, source_insights, "
+                "suspect_of, suspect_reason, suspect_score, suspect_detected_at "
+                "FROM principles WHERE content LIKE ?"
+            )
+            if project:
+                sql += " AND (project = ? OR project IS NULL)"
+                params.append(project)
+            sql += " ORDER BY confidence DESC LIMIT 10"
+            rows = conn.execute(sql, params).fetchall()
 
-    conn.close()
+        conn.close()
 
-    # Build result dicts including Phase 9 conflict annotation
-    _PRINCIPLE_KEYS = ("id", "project", "content", "tags", "confidence", "source_insights")
-    principles_out = []
-    for r in rows:
-        d = {k: r[k] for k in _PRINCIPLE_KEYS if k in r.keys()}
-        if r["suspect_of"]:
-            d["_conflict"] = {
-                "suspect_of": r["suspect_of"],
-                "reason": r["suspect_reason"],
-                "score": r["suspect_score"],
-                "detected_at": r["suspect_detected_at"],
-            }
-        principles_out.append(d)
+        # Build result dicts including Phase 9 conflict annotation
+        _PRINCIPLE_KEYS = ("id", "project", "content", "tags", "confidence", "source_insights")
+        principles_out = []
+        for r in rows:
+            d = {k: r[k] for k in _PRINCIPLE_KEYS if k in r.keys()}
+            if r["suspect_of"]:
+                d["_conflict"] = {
+                    "suspect_of": r["suspect_of"],
+                    "reason": r["suspect_reason"],
+                    "score": r["suspect_score"],
+                    "detected_at": r["suspect_detected_at"],
+                }
+            principles_out.append(d)
 
-    return {
-        "topic": topic,
-        "principles": principles_out,
-        "count": len(principles_out),
-    }
+        return {
+            "topic": topic,
+            "principles": principles_out,
+            "count": len(principles_out),
+        }
+    finally:
+        conn.close()
 
 
 _SYNTHETIC_SESSION_RE = re.compile(r"^mcp-\d+$")
@@ -973,156 +979,159 @@ def _do_save_insight_fast(content: str, type_: str, tags: str, source_file: str,
     # machine-readable reason and the insight is NEVER persisted to `insights`.
     # Provenance is ADVISORY only (see write_gate.py docstring / T_DIRECT,
     # 2026-07-04 staging-tier removal) -- it is surfaced on success, not blocking.
-    _gate_advisories: list = []
     try:
-        import write_gate as _write_gate
-        _schema_verdict = _write_gate.check_schema(content, type_, tags, source_file, session_id, role)
-        if not _schema_verdict.ok:
-            staged_id = _write_gate.route_to_staging(conn, content, type_, project, _schema_verdict.reason)
-            conn.close()
-            return {
-                "ok": False, "staged": True, "staged_id": staged_id,
-                "disposition": "staged",
-                "reason": _schema_verdict.reason,
-                "message": "Write rejected by schema gate, routed to insights_staging for review.",
-            }, None
-        _gate_advisories = list(_schema_verdict.advisories)
-        _secret_hit = _write_gate.scan_content_secrets(content)
-        if _secret_hit:
-            _reason = f"secret_scan:{_secret_hit}"
-            staged_id = _write_gate.route_to_staging(conn, content, type_, project, _reason)
-            conn.close()
-            return {
-                "ok": False, "staged": True, "staged_id": staged_id,
-                "disposition": "staged",
-                "reason": _reason,
-                "message": "Write rejected by secret scan, routed to insights_staging for review.",
-            }, None
-    except Exception as _gate_exc:
-        # Fail-open: a write_gate bug must never block a legitimate save.
-        logger.warning("save_insight: write_gate hard gates raised (fail-open): %s", _gate_exc)
-
-    # Compute embedding ONCE (was previously computed twice -- once for dup check, once for storage)
-    new_emb_bytes = None
-    new_vec = None
-    if _model_loaded:
+        _gate_advisories: list = []
         try:
-            new_emb_bytes = _embed_one(content)
-            new_vec = np.frombuffer(new_emb_bytes, dtype="float32")
-        except Exception as e:
-            logger.warning("save_insight embed failed: %s", e)
+            import write_gate as _write_gate
+            _schema_verdict = _write_gate.check_schema(content, type_, tags, source_file, session_id, role)
+            if not _schema_verdict.ok:
+                staged_id = _write_gate.route_to_staging(conn, content, type_, project, _schema_verdict.reason)
+                conn.close()
+                return {
+                    "ok": False, "staged": True, "staged_id": staged_id,
+                    "disposition": "staged",
+                    "reason": _schema_verdict.reason,
+                    "message": "Write rejected by schema gate, routed to insights_staging for review.",
+                }, None
+            _gate_advisories = list(_schema_verdict.advisories)
+            _secret_hit = _write_gate.scan_content_secrets(content)
+            if _secret_hit:
+                _reason = f"secret_scan:{_secret_hit}"
+                staged_id = _write_gate.route_to_staging(conn, content, type_, project, _reason)
+                conn.close()
+                return {
+                    "ok": False, "staged": True, "staged_id": staged_id,
+                    "disposition": "staged",
+                    "reason": _reason,
+                    "message": "Write rejected by secret scan, routed to insights_staging for review.",
+                }, None
+        except Exception as _gate_exc:
+            # Fail-open: a write_gate bug must never block a legitimate save.
+            logger.warning("save_insight: write_gate hard gates raised (fail-open): %s", _gate_exc)
 
-    candidates = []
-    if not force:
-        rows = conn.execute(
-            """SELECT id, content, embedding FROM insights WHERE status='active' AND (project = ? OR project IS NULL)
-               ORDER BY created_at DESC LIMIT 300""",
-            (project,),
-        ).fetchall()
-        cosine_used = False
-        if new_vec is not None:
-            embedded = [r for r in rows if r["embedding"] is not None]
-            if embedded:
-                matrix = np.vstack([np.frombuffer(r["embedding"], dtype="float32") for r in embedded])
-                sims = matrix @ new_vec
-                for i, sim in enumerate(sims):
-                    if sim >= scoring.DEDUP_COSINE_THRESHOLD:
-                        candidates.append({
-                            "id": embedded[i]["id"],
-                            "content": embedded[i]["content"][:120],
-                            "similarity": round(float(sim), 3),
-                        })
-                cosine_used = True
-        if not cosine_used:
-            shingles_new = compute_shingles(content)
-            for row in rows:
-                sim = jaccard(shingles_new, compute_shingles(row["content"]))
-                if sim >= scoring.DEDUP_JACCARD_THRESHOLD:
-                    candidates.append({"id": row["id"], "content": row["content"][:120], "similarity": round(sim, 2)})
-        if candidates:
-            conn.close()
-            _top_dup = max(candidates, key=lambda c: c.get("similarity", 0))
-            return {
-                "ok": False, "duplicate": True, "candidates": candidates,
-                "disposition": f"merged_into:{_top_dup['id']}",
-                "message": "Similar insight exists. Use force=true to insert anyway, or distill instead.",
-            }, None
+        # Compute embedding ONCE (was previously computed twice -- once for dup check, once for storage)
+        new_emb_bytes = None
+        new_vec = None
+        if _model_loaded:
+            try:
+                new_emb_bytes = _embed_one(content)
+                new_vec = np.frombuffer(new_emb_bytes, dtype="float32")
+            except Exception as e:
+                logger.warning("save_insight embed failed: %s", e)
 
-    # session_id root fix (2026-07-06): MCP callers send a synthetic per-process
-    # id ("mcp-<pid>") or nothing, so insights.session_id was mostly NULL/synthetic
-    # — which broke the ROI epic→session join (COUNT(DISTINCT session_id) = 0) and
-    # role derivation. Resolve to the real claude session UUID via session_meta,
-    # written by the SessionStart hook keyed by project. Conservative: only when
-    # the incoming id is empty or the synthetic mcp-<pid> form, and only from a
-    # recent row (single-operator context = one active session per project).
-    session_id = _resolve_session_id(conn, session_id, project)
+        candidates = []
+        if not force:
+            rows = conn.execute(
+                """SELECT id, content, embedding FROM insights WHERE status='active' AND (project = ? OR project IS NULL)
+                   ORDER BY created_at DESC LIMIT 300""",
+                (project,),
+            ).fetchall()
+            cosine_used = False
+            if new_vec is not None:
+                embedded = [r for r in rows if r["embedding"] is not None]
+                if embedded:
+                    matrix = np.vstack([np.frombuffer(r["embedding"], dtype="float32") for r in embedded])
+                    sims = matrix @ new_vec
+                    for i, sim in enumerate(sims):
+                        if sim >= scoring.DEDUP_COSINE_THRESHOLD:
+                            candidates.append({
+                                "id": embedded[i]["id"],
+                                "content": embedded[i]["content"][:120],
+                                "similarity": round(float(sim), 3),
+                            })
+                    cosine_used = True
+            if not cosine_used:
+                shingles_new = compute_shingles(content)
+                for row in rows:
+                    sim = jaccard(shingles_new, compute_shingles(row["content"]))
+                    if sim >= scoring.DEDUP_JACCARD_THRESHOLD:
+                        candidates.append({"id": row["id"], "content": row["content"][:120], "similarity": round(sim, 2)})
+            if candidates:
+                conn.close()
+                _top_dup = max(candidates, key=lambda c: c.get("similarity", 0))
+                return {
+                    "ok": False, "duplicate": True, "candidates": candidates,
+                    "disposition": f"merged_into:{_top_dup['id']}",
+                    "message": "Similar insight exists. Use force=true to insert anyway, or distill instead.",
+                }, None
 
-    # Auto-tag (2026-07-27): suggest_tags MCP tool folded into save_insight —
-    # it existed only as a mandatory pre-call before save_insight ("call
-    # suggest_tags before save_insight to avoid tag fragmentation"), so make
-    # that happen automatically server-side instead of costing every agent a
-    # second tool call + a second embedding of the same content. Only fires
-    # when the caller left tags empty AND an embedding is available; caller-
-    # supplied tags are never touched. Fail-soft: a suggestion bug must never
-    # block this hot write path — log and fall through with tags unchanged.
-    auto_tags: list = []
-    if (not tags or not tags.strip()) and new_vec is not None:
+        # session_id root fix (2026-07-06): MCP callers send a synthetic per-process
+        # id ("mcp-<pid>") or nothing, so insights.session_id was mostly NULL/synthetic
+        # — which broke the ROI epic→session join (COUNT(DISTINCT session_id) = 0) and
+        # role derivation. Resolve to the real claude session UUID via session_meta,
+        # written by the SessionStart hook keyed by project. Conservative: only when
+        # the incoming id is empty or the synthetic mcp-<pid> form, and only from a
+        # recent row (single-operator context = one active session per project).
+        session_id = _resolve_session_id(conn, session_id, project)
+
+        # Auto-tag (2026-07-27): suggest_tags MCP tool folded into save_insight —
+        # it existed only as a mandatory pre-call before save_insight ("call
+        # suggest_tags before save_insight to avoid tag fragmentation"), so make
+        # that happen automatically server-side instead of costing every agent a
+        # second tool call + a second embedding of the same content. Only fires
+        # when the caller left tags empty AND an embedding is available; caller-
+        # supplied tags are never touched. Fail-soft: a suggestion bug must never
+        # block this hot write path — log and fall through with tags unchanged.
+        auto_tags: list = []
+        if (not tags or not tags.strip()) and new_vec is not None:
+            try:
+                _suggested, _ = _tag_suggestions_for_vec(conn, new_vec, project, 5)
+                if _suggested:
+                    auto_tags = _suggested
+                    tags = ", ".join(_suggested)
+            except Exception as _tag_exc:
+                logger.warning("save_insight: auto-tag suggestion failed (fail-soft, tags left as-is): %s", _tag_exc)
+
+        _now_save = _utcnow_iso()
+        conn.execute(
+            """INSERT INTO insights (project, type, content, tags, status, source_file,
+                                     role, epic_tag, session_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)""",
+            (project, type_, content, tags, source_file, role, epic_tag, session_id,
+             _now_save, _now_save),
+        )
+        conn.commit()
+        row_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+        auto_embedded = False
+        if new_emb_bytes is not None:
+            try:
+                conn.execute("UPDATE insights SET embedding = ? WHERE id = ?", (new_emb_bytes, row_id))
+                conn.commit()
+                auto_embedded = True
+            except Exception as e:
+                logger.warning("save_insight embed UPDATE failed for #%s: %s", row_id, e)
+
+        conn.close()
+
+        # REV 3 write-path governance: lifecycle resolver is ADVISORY-only here —
+        # it annotates the response but never changes the insert decision already
+        # made above (dedup guard is unchanged, T_DEDUP-tested). `candidates` at
+        # this point is always [] (a non-empty list would have short-circuited to
+        # the duplicate-rejection return above), so in practice this only surfaces
+        # explicit "supersedes/replaces #N" verbs; noop/update dispositions are
+        # not reachable post-insert by construction.
+        # `disposition` mirrors the REV 3 brief's three-value contract
+        # (accepted|staged|merged_into:<id>) across ALL save_insight outcomes —
+        # "accepted" here because a row WAS inserted; "staged"/"merged_into:<id>"
+        # are set on the HARD-gate and dedup-reject returns above respectively.
+        # The richer TRACE-style lifecycle verdict (noop/update/supersede/new) is
+        # advisory-only and surfaced separately under `lifecycle` so it never
+        # collides with the enum callers may pattern-match on.
+        _resp: dict = {"ok": True, "id": row_id, "auto_embedded": auto_embedded, "disposition": "accepted"}
+        if auto_tags:
+            _resp["auto_tags"] = auto_tags
+        if _gate_advisories:
+            _resp["advisories"] = _gate_advisories
         try:
-            _suggested, _ = _tag_suggestions_for_vec(conn, new_vec, project, 5)
-            if _suggested:
-                auto_tags = _suggested
-                tags = ", ".join(_suggested)
-        except Exception as _tag_exc:
-            logger.warning("save_insight: auto-tag suggestion failed (fail-soft, tags left as-is): %s", _tag_exc)
-
-    _now_save = _utcnow_iso()
-    conn.execute(
-        """INSERT INTO insights (project, type, content, tags, status, source_file,
-                                 role, epic_tag, session_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)""",
-        (project, type_, content, tags, source_file, role, epic_tag, session_id,
-         _now_save, _now_save),
-    )
-    conn.commit()
-    row_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-
-    auto_embedded = False
-    if new_emb_bytes is not None:
-        try:
-            conn.execute("UPDATE insights SET embedding = ? WHERE id = ?", (new_emb_bytes, row_id))
-            conn.commit()
-            auto_embedded = True
-        except Exception as e:
-            logger.warning("save_insight embed UPDATE failed for #%s: %s", row_id, e)
-
-    conn.close()
-
-    # REV 3 write-path governance: lifecycle resolver is ADVISORY-only here —
-    # it annotates the response but never changes the insert decision already
-    # made above (dedup guard is unchanged, T_DEDUP-tested). `candidates` at
-    # this point is always [] (a non-empty list would have short-circuited to
-    # the duplicate-rejection return above), so in practice this only surfaces
-    # explicit "supersedes/replaces #N" verbs; noop/update dispositions are
-    # not reachable post-insert by construction.
-    # `disposition` mirrors the REV 3 brief's three-value contract
-    # (accepted|staged|merged_into:<id>) across ALL save_insight outcomes —
-    # "accepted" here because a row WAS inserted; "staged"/"merged_into:<id>"
-    # are set on the HARD-gate and dedup-reject returns above respectively.
-    # The richer TRACE-style lifecycle verdict (noop/update/supersede/new) is
-    # advisory-only and surfaced separately under `lifecycle` so it never
-    # collides with the enum callers may pattern-match on.
-    _resp: dict = {"ok": True, "id": row_id, "auto_embedded": auto_embedded, "disposition": "accepted"}
-    if auto_tags:
-        _resp["auto_tags"] = auto_tags
-    if _gate_advisories:
-        _resp["advisories"] = _gate_advisories
-    try:
-        _lifecycle = _write_gate.resolve_lifecycle(content, candidates)
-        if _lifecycle.get("action") != "new":
-            _resp["lifecycle"] = _lifecycle
-    except Exception as _lc_exc:
-        logger.debug("save_insight: resolve_lifecycle failed (advisory, non-blocking): %s", _lc_exc)
-    return _resp, new_emb_bytes
+            _lifecycle = _write_gate.resolve_lifecycle(content, candidates)
+            if _lifecycle.get("action") != "new":
+                _resp["lifecycle"] = _lifecycle
+        except Exception as _lc_exc:
+            logger.debug("save_insight: resolve_lifecycle failed (advisory, non-blocking): %s", _lc_exc)
+        return _resp, new_emb_bytes
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1406,8 +1415,10 @@ def _do_save_insight_post(row_id: int, content: str, project: Optional[str], emb
     set by the fast path, so emb_bytes is passed through and not recomputed).
     """
     conn = get_db()
-    _enrich_insight(conn, row_id, content, project, emb_bytes)
-    conn.close()
+    try:
+        _enrich_insight(conn, row_id, content, project, emb_bytes)
+    finally:
+        conn.close()
 
 
 def _do_promote_insight(conn, insight_id: int, actor: str = "operator",
@@ -1457,55 +1468,58 @@ def _do_verify_insight(id_: int, status: str) -> dict:
     if status not in ("verified", "stale"):
         return {"ok": False, "error": "status must be 'verified' or 'stale'"}
     conn = get_db()
-    row = conn.execute(
-        "SELECT id, confidence, verify_count, verify_streak, promoted_to FROM insights WHERE id = ?", (id_,)
-    ).fetchone()
-    if not row:
+    try:
+        row = conn.execute(
+            "SELECT id, confidence, verify_count, verify_streak, promoted_to FROM insights WHERE id = ?", (id_,)
+        ).fetchone()
+        if not row:
+            conn.close()
+            return {"ok": False, "error": f"insight {id_} not found"}
+
+        conf = row["confidence"] or 0.5
+        vcount = row["verify_count"] or 0
+        streak = row["verify_streak"] or 0
+        already_promoted = row["promoted_to"]
+
+        if status == "verified":
+            new_conf = min(1.0, conf + scoring.VERIFY_INSIGHT_UP)
+            new_streak = streak + 1
+            new_status = "active"
+        else:
+            new_conf = max(0.0, conf - scoring.VERIFY_INSIGHT_DOWN)
+            new_streak = 0
+            new_status = "stale" if new_conf < scoring.STALE_STATUS_FLOOR else "active"
+
+        new_vcount = vcount + 1
+        _verify_now = _utcnow_iso()
+        conn.execute(
+            """UPDATE insights SET confidence = ?, verify_count = ?, verify_streak = ?,
+                                    status = ?, verified_at = ?, updated_at = ?
+               WHERE id = ?""",
+            (new_conf, new_vcount, new_streak, new_status, _verify_now, _verify_now, id_),
+        )
+
+        # WS2 T1 — auto-promote gate: the DOCUMENTED lifecycle, previously vaporware.
+        # A 'verified' bump that crosses ALL thresholds AND is not already promoted
+        # auto-promotes to a principle in the SAME transaction, audited as 'auto-promote'.
+        auto_promoted = None
+        if (status == "verified" and already_promoted is None
+                and new_conf >= scoring.AUTO_PROMOTE_MIN_CONFIDENCE
+                and new_vcount >= scoring.AUTO_PROMOTE_MIN_VERIFY_COUNT
+                and new_streak >= scoring.AUTO_PROMOTE_MIN_VERIFY_STREAK):
+            promo = _do_promote_insight(conn, id_, actor="auto-promote")
+            if promo.get("ok"):
+                auto_promoted = promo["principle_id"]
+
+        conn.commit()
         conn.close()
-        return {"ok": False, "error": f"insight {id_} not found"}
-
-    conf = row["confidence"] or 0.5
-    vcount = row["verify_count"] or 0
-    streak = row["verify_streak"] or 0
-    already_promoted = row["promoted_to"]
-
-    if status == "verified":
-        new_conf = min(1.0, conf + scoring.VERIFY_INSIGHT_UP)
-        new_streak = streak + 1
-        new_status = "active"
-    else:
-        new_conf = max(0.0, conf - scoring.VERIFY_INSIGHT_DOWN)
-        new_streak = 0
-        new_status = "stale" if new_conf < scoring.STALE_STATUS_FLOOR else "active"
-
-    new_vcount = vcount + 1
-    _verify_now = _utcnow_iso()
-    conn.execute(
-        """UPDATE insights SET confidence = ?, verify_count = ?, verify_streak = ?,
-                                status = ?, verified_at = ?, updated_at = ?
-           WHERE id = ?""",
-        (new_conf, new_vcount, new_streak, new_status, _verify_now, _verify_now, id_),
-    )
-
-    # WS2 T1 — auto-promote gate: the DOCUMENTED lifecycle, previously vaporware.
-    # A 'verified' bump that crosses ALL thresholds AND is not already promoted
-    # auto-promotes to a principle in the SAME transaction, audited as 'auto-promote'.
-    auto_promoted = None
-    if (status == "verified" and already_promoted is None
-            and new_conf >= scoring.AUTO_PROMOTE_MIN_CONFIDENCE
-            and new_vcount >= scoring.AUTO_PROMOTE_MIN_VERIFY_COUNT
-            and new_streak >= scoring.AUTO_PROMOTE_MIN_VERIFY_STREAK):
-        promo = _do_promote_insight(conn, id_, actor="auto-promote")
-        if promo.get("ok"):
-            auto_promoted = promo["principle_id"]
-
-    conn.commit()
-    conn.close()
-    result = {"ok": True, "id": id_, "new_confidence": round(new_conf, 3),
-              "verify_count": new_vcount, "status": new_status}
-    if auto_promoted is not None:
-        result["auto_promoted"] = auto_promoted
-    return result
+        result = {"ok": True, "id": id_, "new_confidence": round(new_conf, 3),
+                  "verify_count": new_vcount, "status": new_status}
+        if auto_promoted is not None:
+            result["auto_promoted"] = auto_promoted
+        return result
+    finally:
+        conn.close()
 
 
 def _do_distill(insight_ids: list, content: str, project: Optional[str],
@@ -1515,68 +1529,71 @@ def _do_distill(insight_ids: list, content: str, project: Optional[str],
         return {"ok": False, "error": "insight_ids and content are required"}
     insight_ids = list(dict.fromkeys(insight_ids))
     conn = get_db()
-    placeholders = ",".join("?" * len(insight_ids))
-    rows = conn.execute(f"SELECT id, project FROM insights WHERE id IN ({placeholders})", insight_ids).fetchall()
-    if len(rows) != len(insight_ids):
-        conn.close()
-        return {"ok": False, "error": "some insight_ids do not exist"}
+    try:
+        placeholders = ",".join("?" * len(insight_ids))
+        rows = conn.execute(f"SELECT id, project FROM insights WHERE id IN ({placeholders})", insight_ids).fetchall()
+        if len(rows) != len(insight_ids):
+            conn.close()
+            return {"ok": False, "error": "some insight_ids do not exist"}
 
-    detected_project = project or rows[0]["project"]
-    source_str = ",".join(str(r["id"]) for r in rows)
+        detected_project = project or rows[0]["project"]
+        source_str = ",".join(str(r["id"]) for r in rows)
 
-    conn.execute(
-        """INSERT INTO principles (project, content, source_insights, confidence,
-                                   role, epic_tag, session_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (detected_project, content, source_str, scoring.PROMOTE_SEED_CONFIDENCE,
-         role, epic_tag, session_id, _utcnow_iso(), _utcnow_iso()),
-    )
-    conn.commit()
-    principle_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-    conn.execute(
-        f"UPDATE insights SET promoted_to = ? WHERE id IN ({placeholders})",
-        [principle_id] + insight_ids,
-    )
-    conn.commit()
+        conn.execute(
+            """INSERT INTO principles (project, content, source_insights, confidence,
+                                       role, epic_tag, session_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (detected_project, content, source_str, scoring.PROMOTE_SEED_CONFIDENCE,
+             role, epic_tag, session_id, _utcnow_iso(), _utcnow_iso()),
+        )
+        conn.commit()
+        principle_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            f"UPDATE insights SET promoted_to = ? WHERE id IN ({placeholders})",
+            [principle_id] + insight_ids,
+        )
+        conn.commit()
 
-    # Embed the new principle for semantic recall
-    if _model_loaded:
+        # Embed the new principle for semantic recall
+        if _model_loaded:
+            try:
+                emb_bytes = _embed_one(content)
+                conn.execute("UPDATE principles SET embedding = ? WHERE id = ?", (emb_bytes, principle_id))
+                conn.commit()
+            except Exception as e:
+                logger.warning("Failed to embed new principle %s: %s", principle_id, e)
+
+        # Phase 7: extract entities and link them to the principle
         try:
-            emb_bytes = _embed_one(content)
-            conn.execute("UPDATE principles SET embedding = ? WHERE id = ?", (emb_bytes, principle_id))
+            entities = extract_entities(content)
+            for ent in entities:
+                conn.execute(
+                    "INSERT OR IGNORE INTO entity_links (principle_id, entity, entity_type, raw_match) VALUES (?, ?, ?, ?)",
+                    (principle_id, ent["entity"], ent["entity_type"], ent["raw_match"]),
+                )
             conn.commit()
         except Exception as e:
-            logger.warning("Failed to embed new principle %s: %s", principle_id, e)
+            logger.warning("Entity extraction failed for principle %s: %s", principle_id, e)
 
-    # Phase 7: extract entities and link them to the principle
-    try:
-        entities = extract_entities(content)
-        for ent in entities:
-            conn.execute(
-                "INSERT OR IGNORE INTO entity_links (principle_id, entity, entity_type, raw_match) VALUES (?, ?, ?, ?)",
-                (principle_id, ent["entity"], ent["entity_type"], ent["raw_match"]),
-            )
-        conn.commit()
-    except Exception as e:
-        logger.warning("Entity extraction failed for principle %s: %s", principle_id, e)
-
-    # Phase 9: contradiction detection for the new principle (graceful -- never blocks distill)
-    try:
-        emb_row = conn.execute("SELECT embedding FROM principles WHERE id = ?", (principle_id,)).fetchone()
-        if emb_row and emb_row["embedding"]:
-            flagged = _detect_contradictions(
-                conn, "principle", principle_id, content, emb_row["embedding"], detected_project
-            )
-            if flagged:
-                logger.info(
-                    "Phase 9: distill flagged %d contradiction(s) for principle %d: %s",
-                    len(flagged), principle_id, flagged,
+        # Phase 9: contradiction detection for the new principle (graceful -- never blocks distill)
+        try:
+            emb_row = conn.execute("SELECT embedding FROM principles WHERE id = ?", (principle_id,)).fetchone()
+            if emb_row and emb_row["embedding"]:
+                flagged = _detect_contradictions(
+                    conn, "principle", principle_id, content, emb_row["embedding"], detected_project
                 )
-    except Exception as e:
-        logger.warning("Phase 9 contradiction detection failed for principle %s: %s", principle_id, e)
+                if flagged:
+                    logger.info(
+                        "Phase 9: distill flagged %d contradiction(s) for principle %d: %s",
+                        len(flagged), principle_id, flagged,
+                    )
+        except Exception as e:
+            logger.warning("Phase 9 contradiction detection failed for principle %s: %s", principle_id, e)
 
-    conn.close()
-    return {"ok": True, "principle_id": principle_id, "source_count": len(insight_ids)}
+        conn.close()
+        return {"ok": True, "principle_id": principle_id, "source_count": len(insight_ids)}
+    finally:
+        conn.close()
 
 
 def _tag_suggestions_for_vec(conn, new_vec, project: Optional[str], limit: int) -> tuple[list[str], list[dict]]:
@@ -1630,13 +1647,14 @@ def _do_suggest_tags(content: str, project: Optional[str], limit: int) -> dict:
         return {"ok": False, "error": "embedding model not loaded yet"}
     conn = get_db()
     try:
-        new_vec = np.frombuffer(_embed_one(content), dtype="float32")
-    except Exception as e:
-        conn.close()
-        return {"ok": False, "error": f"embed failed: {e}"}
+        try:
+            new_vec = np.frombuffer(_embed_one(content), dtype="float32")
+        except Exception as e:
+            return {"ok": False, "error": f"embed failed: {e}"}
 
-    suggested, based_on = _tag_suggestions_for_vec(conn, new_vec, project, limit)
-    conn.close()
+        suggested, based_on = _tag_suggestions_for_vec(conn, new_vec, project, limit)
+    finally:
+        conn.close()
 
     if not based_on:
         return {"ok": True, "suggested_tags": [], "based_on": [], "message": "No embedded insights with tags found"}
@@ -1646,76 +1664,79 @@ def _do_suggest_tags(content: str, project: Optional[str], limit: int) -> dict:
 def _do_recall_stats(project: Optional[str], days: int) -> dict:
     conn = get_db()
 
-    hot = conn.execute(
-        """SELECT i.id, i.type, i.content, i.confidence,
-                   COUNT(re.id) AS hits,
-                   COUNT(DISTINCT re.session_id) AS distinct_sessions
-            FROM recall_events re
-            JOIN insights i ON i.id = re.insight_id
-            WHERE re.recalled_at > ? AND i.status='active'
-                  AND i.superseded_by IS NULL
-                  AND (? IS NULL OR i.project = ? OR i.project IS NULL)
-            GROUP BY i.id ORDER BY hits DESC LIMIT 10""",
-        # Python ISO cutoff — SQLite datetime('now', ...) emits the space-format
-        # boundary that mis-compares against canonical ISO-T rows (principle #121).
-        ((datetime.now(timezone.utc) - timedelta(days=days)).isoformat(), project, project),
-    ).fetchall()
+    try:
+        hot = conn.execute(
+            """SELECT i.id, i.type, i.content, i.confidence,
+                       COUNT(re.id) AS hits,
+                       COUNT(DISTINCT re.session_id) AS distinct_sessions
+                FROM recall_events re
+                JOIN insights i ON i.id = re.insight_id
+                WHERE re.recalled_at > ? AND i.status='active'
+                      AND i.superseded_by IS NULL
+                      AND (? IS NULL OR i.project = ? OR i.project IS NULL)
+                GROUP BY i.id ORDER BY hits DESC LIMIT 10""",
+            # Python ISO cutoff — SQLite datetime('now', ...) emits the space-format
+            # boundary that mis-compares against canonical ISO-T rows (principle #121).
+            ((datetime.now(timezone.utc) - timedelta(days=days)).isoformat(), project, project),
+        ).fetchall()
 
-    # WS4 honest metrics: recall_events writes ONE ROW PER HIT (topk rows per
-    # invocation), so COUNT(*) over-counts a query's "times" by its topk. Count
-    # DISTINCT invocations via COUNT(DISTINCT recalled_at); expose the raw row
-    # count separately as hits_total.
-    # Assumption: recalled_at is second-resolution, so two identical queries
-    # fired within the same second collapse to one invocation. That collision
-    # is negligible for usage telemetry (agents don't fire the same query twice
-    # per second) and never inflates the count.
-    queries = conn.execute(
-        """SELECT query,
-                  COUNT(DISTINCT recalled_at) AS times,
-                  COUNT(*) AS hits_total,
-                  COUNT(DISTINCT session_id) AS distinct_sessions
-            FROM recall_events
-            WHERE recalled_at > ? AND query IS NOT NULL
-            GROUP BY query ORDER BY times DESC LIMIT 10""",
-        ((datetime.now(timezone.utc) - timedelta(days=days)).isoformat(),),
-    ).fetchall()
+        # WS4 honest metrics: recall_events writes ONE ROW PER HIT (topk rows per
+        # invocation), so COUNT(*) over-counts a query's "times" by its topk. Count
+        # DISTINCT invocations via COUNT(DISTINCT recalled_at); expose the raw row
+        # count separately as hits_total.
+        # Assumption: recalled_at is second-resolution, so two identical queries
+        # fired within the same second collapse to one invocation. That collision
+        # is negligible for usage telemetry (agents don't fire the same query twice
+        # per second) and never inflates the count.
+        queries = conn.execute(
+            """SELECT query,
+                      COUNT(DISTINCT recalled_at) AS times,
+                      COUNT(*) AS hits_total,
+                      COUNT(DISTINCT session_id) AS distinct_sessions
+                FROM recall_events
+                WHERE recalled_at > ? AND query IS NOT NULL
+                GROUP BY query ORDER BY times DESC LIMIT 10""",
+            ((datetime.now(timezone.utc) - timedelta(days=days)).isoformat(),),
+        ).fetchall()
 
-    dead = conn.execute(
-        """SELECT i.id, i.type, substr(i.content, 1, 80) AS snippet, i.confidence, i.created_at
-            FROM insights i
-            WHERE i.status='active' AND i.superseded_by IS NULL
-                  AND i.created_at < datetime('now', '-30 days')
-                  AND (? IS NULL OR i.project = ?)
-                  AND NOT EXISTS (
-                      SELECT 1 FROM recall_events re
-                      WHERE re.insight_id = i.id
-                        AND re.recalled_at > datetime('now', '-30 days')
-                  )
-            ORDER BY i.confidence ASC, i.created_at ASC LIMIT 20""",
-        (project, project),
-    ).fetchall()
+        dead = conn.execute(
+            """SELECT i.id, i.type, substr(i.content, 1, 80) AS snippet, i.confidence, i.created_at
+                FROM insights i
+                WHERE i.status='active' AND i.superseded_by IS NULL
+                      AND i.created_at < datetime('now', '-30 days')
+                      AND (? IS NULL OR i.project = ?)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM recall_events re
+                          WHERE re.insight_id = i.id
+                            AND re.recalled_at > datetime('now', '-30 days')
+                      )
+                ORDER BY i.confidence ASC, i.created_at ASC LIMIT 20""",
+            (project, project),
+        ).fetchall()
 
-    promote = conn.execute(
-        """SELECT i.id, i.project, substr(i.content, 1, 100) AS snippet,
-                   COUNT(DISTINCT re.session_id) AS distinct_sessions,
-                   COUNT(re.id) AS total_recalls
-            FROM recall_events re
-            JOIN insights i ON i.id = re.insight_id
-            WHERE i.status='active' AND i.superseded_by IS NULL AND i.project IS NOT NULL
-                  AND re.recalled_at > datetime('now', '-30 days')
-            GROUP BY i.id
-            HAVING distinct_sessions >= 3
-            ORDER BY distinct_sessions DESC, total_recalls DESC LIMIT 10""",
-    ).fetchall()
+        promote = conn.execute(
+            """SELECT i.id, i.project, substr(i.content, 1, 100) AS snippet,
+                       COUNT(DISTINCT re.session_id) AS distinct_sessions,
+                       COUNT(re.id) AS total_recalls
+                FROM recall_events re
+                JOIN insights i ON i.id = re.insight_id
+                WHERE i.status='active' AND i.superseded_by IS NULL AND i.project IS NOT NULL
+                      AND re.recalled_at > datetime('now', '-30 days')
+                GROUP BY i.id
+                HAVING distinct_sessions >= 3
+                ORDER BY distinct_sessions DESC, total_recalls DESC LIMIT 10""",
+        ).fetchall()
 
-    conn.close()
-    return {
-        "ok": True, "project": project, "days": days,
-        "hot_insights": [dict(r) for r in hot],
-        "top_queries": [dict(r) for r in queries],
-        "dead_weight": [dict(r) for r in dead],
-        "cross_project_candidates": [dict(r) for r in promote],
-    }
+        conn.close()
+        return {
+            "ok": True, "project": project, "days": days,
+            "hot_insights": [dict(r) for r in hot],
+            "top_queries": [dict(r) for r in queries],
+            "dead_weight": [dict(r) for r in dead],
+            "cross_project_candidates": [dict(r) for r in promote],
+        }
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -2693,19 +2714,22 @@ def _check_embedding_backlog() -> dict:
     """Backlog of insights with NULL embedding (embedding queue lag)."""
     try:
         conn = get_db()
-        row = conn.execute(
-            "SELECT COUNT(*) FROM insights WHERE embedding IS NULL AND status='active'"
-        ).fetchone()
-        backlog = row[0]
-        if backlog == 0:
-            status, detail = "ok", "no backlog"
-        elif backlog < 5:
-            status, detail = "ok", f"{backlog} pending (normal)"
-        elif backlog < 25:
-            status, detail = "degraded", f"{backlog} pending — embedding queue lagging"
-        else:
-            status, detail = "down", f"{backlog} pending — run backfill-embeddings"
-        return {"class": "embedding_backlog", "severity": "medium", "status": status, "detail": detail}
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM insights WHERE embedding IS NULL AND status='active'"
+            ).fetchone()
+            backlog = row[0]
+            if backlog == 0:
+                status, detail = "ok", "no backlog"
+            elif backlog < 5:
+                status, detail = "ok", f"{backlog} pending (normal)"
+            elif backlog < 25:
+                status, detail = "degraded", f"{backlog} pending — embedding queue lagging"
+            else:
+                status, detail = "down", f"{backlog} pending — run backfill-embeddings"
+            return {"class": "embedding_backlog", "severity": "medium", "status": status, "detail": detail}
+        finally:
+            conn.close()
     except Exception as exc:
         return {"class": "embedding_backlog", "severity": "medium", "status": "error", "detail": str(exc)[:200]}
 
@@ -2714,12 +2738,68 @@ def _check_db_integrity() -> dict:
     """PRAGMA integrity_check — full scan is slow on large DBs; use quick_check."""
     try:
         conn = get_db()
-        result = conn.execute("PRAGMA quick_check(1)").fetchone()
-        status = "ok" if result and result[0] == "ok" else "down"
-        return {"class": "db_corruption", "severity": "critical", "status": status,
-                "detail": result[0] if result else "no result"}
+        try:
+            result = conn.execute("PRAGMA quick_check(1)").fetchone()
+            status = "ok" if result and result[0] == "ok" else "down"
+            return {"class": "db_corruption", "severity": "critical", "status": status,
+                    "detail": result[0] if result else "no result"}
+        finally:
+            conn.close()
     except Exception as exc:
         return {"class": "db_corruption", "severity": "critical", "status": "down",
+                "detail": str(exc)[:200]}
+
+
+def _check_write_path() -> dict:
+    """Synthetic WRITE probe — proves the write path is not wedged.
+
+    Every other check here is a READ. On 2026-07-31 the daemon's entire write
+    path was dead for 20+ minutes (a connection leaked mid-transaction held the
+    WAL write lock, so every writer got SQLITE_BUSY) while /health and every
+    read check stayed green: the outage was INVISIBLE to self-check. A read
+    proves the DB is reachable; only a write proves it is writable.
+
+    Deliberately uses a SHORT busy_timeout (3s, vs the 15s of normal traffic):
+    the probe must report a wedged lock quickly rather than block the checker
+    for the full request timeout.
+
+    `_write_probe` is a single-row probe cell (CHECK id = 1), created on demand
+    — not a migration, not an event log, and never DELETEd (upsert only), so it
+    is outside the data-permanence retention rules by construction.
+    """
+    t0 = time.perf_counter()
+    try:
+        conn = get_db()
+        try:
+            conn.execute("PRAGMA busy_timeout = 3000")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS _write_probe ("
+                "  id INTEGER PRIMARY KEY CHECK (id = 1),"
+                "  ts TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO _write_probe (id, ts) VALUES (1, ?) "
+                "ON CONFLICT(id) DO UPDATE SET ts = excluded.ts",
+                (_utcnow_iso(),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        return {"class": "write_path", "severity": "high", "status": "ok",
+                "detail": f"write roundtrip {elapsed_ms:.1f}ms"}
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg or "timeout" in msg:
+            return {
+                "class": "write_path", "severity": "high", "status": "down",
+                "detail": "write path wedged — a leaked connection may hold the "
+                          "WAL lock; restart via ops/launcher/restart-anchor.ps1",
+            }
+        return {"class": "write_path", "severity": "high", "status": "down",
+                "detail": str(exc)[:200]}
+    except Exception as exc:
+        return {"class": "write_path", "severity": "high", "status": "error",
                 "detail": str(exc)[:200]}
 
 
@@ -2727,15 +2807,18 @@ def _check_token_ledger_freshness() -> dict:
     """Last token_ledger entry should be within 7d (low-severity hint, not a true failure)."""
     try:
         conn = get_db()
-        row = conn.execute(
-            "SELECT MAX(created_at) FROM token_ledger"
-        ).fetchone()
-        if row is None or row[0] is None:
+        try:
+            row = conn.execute(
+                "SELECT MAX(created_at) FROM token_ledger"
+            ).fetchone()
+            if row is None or row[0] is None:
+                return {"class": "token_ledger", "severity": "low", "status": "ok",
+                        "detail": "no entries yet (cold start)"}
+            last = row[0]
             return {"class": "token_ledger", "severity": "low", "status": "ok",
-                    "detail": "no entries yet (cold start)"}
-        last = row[0]
-        return {"class": "token_ledger", "severity": "low", "status": "ok",
-                "detail": f"last entry: {last}"}
+                    "detail": f"last entry: {last}"}
+        finally:
+            conn.close()
     except Exception as exc:
         return {"class": "token_ledger", "severity": "low", "status": "error",
                 "detail": str(exc)[:200]}
@@ -2755,6 +2838,7 @@ async def fail_mode_check(request: Request):
     checks = await asyncio.gather(
         loop.run_in_executor(None, _check_embedding_backlog),
         loop.run_in_executor(None, _check_db_integrity),
+        loop.run_in_executor(None, _check_write_path),
         loop.run_in_executor(None, _check_token_ledger_freshness),
     )
 
@@ -2789,27 +2873,30 @@ async def stats(request: Request):
     db_size = DB_PATH.stat().st_size if DB_PATH.exists() else 0
 
     conn = get_db()
-    insight_counts = {
-        "active": conn.execute("SELECT COUNT(*) FROM insights WHERE status='active'").fetchone()[0],
-        "total": conn.execute("SELECT COUNT(*) FROM insights").fetchone()[0],
-        "principles": conn.execute("SELECT COUNT(*) FROM principles").fetchone()[0],
-    }
-    conn.close()
+    try:
+        insight_counts = {
+            "active": conn.execute("SELECT COUNT(*) FROM insights WHERE status='active'").fetchone()[0],
+            "total": conn.execute("SELECT COUNT(*) FROM insights").fetchone()[0],
+            "principles": conn.execute("SELECT COUNT(*) FROM principles").fetchone()[0],
+        }
+        conn.close()
 
-    payload = {
-        "requests_served": _stats["requests_served"],
-        "embed_avg_ms": round(sum(embed_times) / len(embed_times), 2) if embed_times else 0,
-        "recall_avg_ms": round(sum(recall_times) / len(recall_times), 2) if recall_times else 0,
-        "last_restart": _stats["last_restart"],
-        "model_name": "sentence-transformers/all-MiniLM-L6-v2",
-        "dims": 384,
-        "db_size_bytes": db_size,
-        "insight_counts": insight_counts,
-        "model_loaded": _model_loaded,
-        "uptime_seconds": round(time.time() - _start_time, 1),
-    }
-    _log_request(request, "/stats", (time.perf_counter() - t0) * 1000)
-    return payload
+        payload = {
+            "requests_served": _stats["requests_served"],
+            "embed_avg_ms": round(sum(embed_times) / len(embed_times), 2) if embed_times else 0,
+            "recall_avg_ms": round(sum(recall_times) / len(recall_times), 2) if recall_times else 0,
+            "last_restart": _stats["last_restart"],
+            "model_name": "sentence-transformers/all-MiniLM-L6-v2",
+            "dims": 384,
+            "db_size_bytes": db_size,
+            "insight_counts": insight_counts,
+            "model_loaded": _model_loaded,
+            "uptime_seconds": round(time.time() - _start_time, 1),
+        }
+        _log_request(request, "/stats", (time.perf_counter() - t0) * 1000)
+        return payload
+    finally:
+        conn.close()
 
 
 @app.get("/metrics", response_class=PlainTextResponse)
@@ -2819,48 +2906,54 @@ async def metrics(request: Request):
     recall_times = _stats["recall_times_ms"]
 
     conn = get_db()
-    active_insights = conn.execute("SELECT COUNT(*) FROM insights WHERE status='active'").fetchone()[0]
-    conn.close()
+    try:
+        active_insights = conn.execute("SELECT COUNT(*) FROM insights WHERE status='active'").fetchone()[0]
+        conn.close()
 
-    lines = [
-        "# HELP crag_anchor_requests_total Total requests served",
-        "# TYPE crag_anchor_requests_total counter",
-        f"crag_anchor_requests_total {_stats['requests_served']}",
-        "# HELP crag_anchor_model_loaded 1 if embedding model is loaded",
-        "# TYPE crag_anchor_model_loaded gauge",
-        f"crag_anchor_model_loaded {1 if _model_loaded else 0}",
-        "# HELP crag_anchor_embed_avg_ms Average embedding time (ms)",
-        "# TYPE crag_anchor_embed_avg_ms gauge",
-        f"crag_anchor_embed_avg_ms {round(sum(embed_times)/len(embed_times), 2) if embed_times else 0}",
-        "# HELP crag_anchor_recall_avg_ms Average recall time (ms)",
-        "# TYPE crag_anchor_recall_avg_ms gauge",
-        f"crag_anchor_recall_avg_ms {round(sum(recall_times)/len(recall_times), 2) if recall_times else 0}",
-        "# HELP crag_anchor_active_insights Active insights count",
-        "# TYPE crag_anchor_active_insights gauge",
-        f"crag_anchor_active_insights {active_insights}",
-        "# HELP crag_anchor_uptime_seconds Daemon uptime in seconds",
-        "# TYPE crag_anchor_uptime_seconds gauge",
-        f"crag_anchor_uptime_seconds {round(time.time() - _start_time, 1)}",
-    ]
-    _log_request(request, "/metrics", (time.perf_counter() - t0) * 1000)
-    return "\n".join(lines) + "\n"
+        lines = [
+            "# HELP crag_anchor_requests_total Total requests served",
+            "# TYPE crag_anchor_requests_total counter",
+            f"crag_anchor_requests_total {_stats['requests_served']}",
+            "# HELP crag_anchor_model_loaded 1 if embedding model is loaded",
+            "# TYPE crag_anchor_model_loaded gauge",
+            f"crag_anchor_model_loaded {1 if _model_loaded else 0}",
+            "# HELP crag_anchor_embed_avg_ms Average embedding time (ms)",
+            "# TYPE crag_anchor_embed_avg_ms gauge",
+            f"crag_anchor_embed_avg_ms {round(sum(embed_times)/len(embed_times), 2) if embed_times else 0}",
+            "# HELP crag_anchor_recall_avg_ms Average recall time (ms)",
+            "# TYPE crag_anchor_recall_avg_ms gauge",
+            f"crag_anchor_recall_avg_ms {round(sum(recall_times)/len(recall_times), 2) if recall_times else 0}",
+            "# HELP crag_anchor_active_insights Active insights count",
+            "# TYPE crag_anchor_active_insights gauge",
+            f"crag_anchor_active_insights {active_insights}",
+            "# HELP crag_anchor_uptime_seconds Daemon uptime in seconds",
+            "# TYPE crag_anchor_uptime_seconds gauge",
+            f"crag_anchor_uptime_seconds {round(time.time() - _start_time, 1)}",
+        ]
+        _log_request(request, "/metrics", (time.perf_counter() - t0) * 1000)
+        return "\n".join(lines) + "\n"
+    finally:
+        conn.close()
 
 
 @app.get("/insight/{id}")
 async def get_insight(id: int, request: Request):
     t0 = time.perf_counter()
     conn = get_db()
-    row = conn.execute(
-        """SELECT id, project, type, content, tags, source_file, confidence,
-                  verify_count, verify_streak, status, created_at, updated_at, promoted_to
-           FROM insights WHERE id = ?""",
-        (id,),
-    ).fetchone()
-    conn.close()
-    _log_request(request, f"/insight/{id}", (time.perf_counter() - t0) * 1000)
-    if not row:
-        return JSONResponse({"ok": False, "error": f"insight {id} not found"}, status_code=404)
-    return {"ok": True, "insight": dict(row)}
+    try:
+        row = conn.execute(
+            """SELECT id, project, type, content, tags, source_file, confidence,
+                      verify_count, verify_streak, status, created_at, updated_at, promoted_to
+               FROM insights WHERE id = ?""",
+            (id,),
+        ).fetchone()
+        conn.close()
+        _log_request(request, f"/insight/{id}", (time.perf_counter() - t0) * 1000)
+        if not row:
+            return JSONResponse({"ok": False, "error": f"insight {id} not found"}, status_code=404)
+        return {"ok": True, "insight": dict(row)}
+    finally:
+        conn.close()
 
 
 @app.post("/query/get_batch")
@@ -2883,27 +2976,30 @@ async def query_get_batch(body: GetBatchBody, request: Request):
 
     def _do():
         conn = get_db()
-        placeholders = ",".join("?" * len(ids))
-        if kind == "insight":
-            rows = conn.execute(
-                f"""SELECT id, project, type, content, tags, source_file, confidence,
-                           verify_count, verify_streak, status, created_at, updated_at,
-                           promoted_to
-                    FROM insights WHERE id IN ({placeholders})""",
-                ids,
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                f"""SELECT id, project, content, tags, confidence, source_insights,
-                           created_at, updated_at
-                    FROM principles WHERE id IN ({placeholders})""",
-                ids,
-            ).fetchall()
-        conn.close()
-        found = [dict(r) for r in rows]
-        found_ids = {r["id"] for r in found}
-        not_found = [i for i in ids if i not in found_ids]
-        return {"ok": True, "found": found, "not_found": not_found}
+        try:
+            placeholders = ",".join("?" * len(ids))
+            if kind == "insight":
+                rows = conn.execute(
+                    f"""SELECT id, project, type, content, tags, source_file, confidence,
+                               verify_count, verify_streak, status, created_at, updated_at,
+                               promoted_to
+                        FROM insights WHERE id IN ({placeholders})""",
+                    ids,
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""SELECT id, project, content, tags, confidence, source_insights,
+                               created_at, updated_at
+                        FROM principles WHERE id IN ({placeholders})""",
+                    ids,
+                ).fetchall()
+            conn.close()
+            found = [dict(r) for r in rows]
+            found_ids = {r["id"] for r in found}
+            not_found = [i for i in ids if i not in found_ids]
+            return {"ok": True, "found": found, "not_found": not_found}
+        finally:
+            conn.close()
 
     result = await loop.run_in_executor(None, _do)
     _log_request(request, "/query/get_batch", (time.perf_counter() - t0) * 1000)
@@ -3149,24 +3245,27 @@ async def recall_feedback(body: RecallFeedbackBody, request: Request):
 
     def _do():
         conn = get_db()
-        cur = conn.execute(
-            "INSERT INTO recall_feedback "
-            "(query, project, insight_id, feedback, actual_rank, expected_rank, note, session_id, role) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                body.query,
-                body.project,
-                body.insight_id,
-                body.feedback,
-                body.actual_rank,
-                body.expected_rank,
-                note,
-                body.session_id,
-                body.role,
-            ),
-        )
-        conn.commit()
-        return cur.lastrowid
+        try:
+            cur = conn.execute(
+                "INSERT INTO recall_feedback "
+                "(query, project, insight_id, feedback, actual_rank, expected_rank, note, session_id, role) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    body.query,
+                    body.project,
+                    body.insight_id,
+                    body.feedback,
+                    body.actual_rank,
+                    body.expected_rank,
+                    note,
+                    body.session_id,
+                    body.role,
+                ),
+            )
+            conn.commit()
+            return cur.lastrowid
+        finally:
+            conn.close()
 
     fid = await asyncio.get_event_loop().run_in_executor(None, _do)
     return JSONResponse(content={"ok": True, "id": fid, "query": body.query})
@@ -3179,13 +3278,16 @@ async def list_recall_feedback(request: Request, limit: int = 50):
 
     def _do():
         conn = get_db()
-        rows = conn.execute(
-            "SELECT id, created_at, query, project, insight_id, feedback, "
-            "       actual_rank, expected_rank, note, session_id, role "
-            "FROM recall_feedback ORDER BY id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        try:
+            rows = conn.execute(
+                "SELECT id, created_at, query, project, insight_id, feedback, "
+                "       actual_rank, expected_rank, note, session_id, role "
+                "FROM recall_feedback ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
 
     rows = await asyncio.get_event_loop().run_in_executor(None, _do)
     return JSONResponse(content={"ok": True, "rows": rows, "count": len(rows)})
@@ -3232,96 +3334,99 @@ async def recall_explore(body: RecallExploreBody, request: Request):
 
     # Fetch embeddings + confidence for each candidate
     conn = get_db()
-    ids = [c["id"] for c in candidates[:topk_recall]]
-    placeholders = ",".join("?" * len(ids)) if ids else "0"
-    rows = {
-        r["id"]: r
-        for r in conn.execute(
-            f"SELECT id, confidence, embedding FROM insights WHERE id IN ({placeholders})",
-            ids,
-        ).fetchall()
-    }
-
-    # FTS scores for ALL top-200 candidates (for normalization)
-    fts_map: dict[int, float] = {}
     try:
-        fts_rows = conn.execute(
-            "SELECT i.id, bm25(insights_fts) AS rank FROM insights_fts "
-            "JOIN insights i ON i.id=insights_fts.rowid "
-            "WHERE insights_fts MATCH ? ORDER BY rank LIMIT 200",
-            (body.query,),
-        ).fetchall()
-        raw_map = {r["id"]: r["rank"] for r in fts_rows}
-        if raw_map:
-            worst = max(raw_map.values())
-            best  = min(raw_map.values())
-            for iid, raw in raw_map.items():
-                if raw == 0.0:
-                    fts_map[iid] = 0.0
-                elif worst == best:
-                    fts_map[iid] = 1.0
-                else:
-                    fts_map[iid] = max(0.0, (worst - raw) / (worst - best + 1e-9))
-    except Exception as _fts_exc:
-        logger.debug("recall_explore: FTS scoring degraded to cosine-only: %s", _fts_exc)
+        ids = [c["id"] for c in candidates[:topk_recall]]
+        placeholders = ",".join("?" * len(ids)) if ids else "0"
+        rows = {
+            r["id"]: r
+            for r in conn.execute(
+                f"SELECT id, confidence, embedding FROM insights WHERE id IN ({placeholders})",
+                ids,
+            ).fetchall()
+        }
 
-    conn.close()
+        # FTS scores for ALL top-200 candidates (for normalization)
+        fts_map: dict[int, float] = {}
+        try:
+            fts_rows = conn.execute(
+                "SELECT i.id, bm25(insights_fts) AS rank FROM insights_fts "
+                "JOIN insights i ON i.id=insights_fts.rowid "
+                "WHERE insights_fts MATCH ? ORDER BY rank LIMIT 200",
+                (body.query,),
+            ).fetchall()
+            raw_map = {r["id"]: r["rank"] for r in fts_rows}
+            if raw_map:
+                worst = max(raw_map.values())
+                best  = min(raw_map.values())
+                for iid, raw in raw_map.items():
+                    if raw == 0.0:
+                        fts_map[iid] = 0.0
+                    elif worst == best:
+                        fts_map[iid] = 1.0
+                    else:
+                        fts_map[iid] = max(0.0, (worst - raw) / (worst - best + 1e-9))
+        except Exception as _fts_exc:
+            logger.debug("recall_explore: FTS scoring degraded to cosine-only: %s", _fts_exc)
 
-    results = []
-    for rank_idx, c in enumerate(candidates[:body.topk]):
-        iid = c["id"]
-        db_row = rows.get(iid)
-        conf = float(db_row["confidence"]) if db_row and db_row["confidence"] is not None else 0.5
+        conn.close()
 
-        cos_raw = 0.0
-        if embed_available and q_emb is not None and db_row and db_row["embedding"]:
-            i_emb = np.frombuffer(db_row["embedding"], dtype=np.float32)
-            if i_emb.shape[0] == q_emb.shape[0]:
-                cos_raw = float(np.dot(q_emb, i_emb) / (np.linalg.norm(q_emb) * np.linalg.norm(i_emb) + 1e-9))
-                cos_raw = max(0.0, min(1.0, cos_raw))
+        results = []
+        for rank_idx, c in enumerate(candidates[:body.topk]):
+            iid = c["id"]
+            db_row = rows.get(iid)
+            conf = float(db_row["confidence"]) if db_row and db_row["confidence"] is not None else 0.5
 
-        fts_raw = fts_map.get(iid, 0.0)
+            cos_raw = 0.0
+            if embed_available and q_emb is not None and db_row and db_row["embedding"]:
+                i_emb = np.frombuffer(db_row["embedding"], dtype=np.float32)
+                if i_emb.shape[0] == q_emb.shape[0]:
+                    cos_raw = float(np.dot(q_emb, i_emb) / (np.linalg.norm(q_emb) * np.linalg.norm(i_emb) + 1e-9))
+                    cos_raw = max(0.0, min(1.0, cos_raw))
 
-        if embed_available:
-            hybrid = round(scoring.HYBRID_W_COSINE * cos_raw + scoring.HYBRID_W_FTS * fts_raw
-                           + scoring.HYBRID_W_CONF * conf, 4)
-            formula = scoring.HYBRID_FORMULA
-        else:
-            hybrid = round(scoring.NOEMB_W_FTS * fts_raw + scoring.NOEMB_W_CONF * conf, 4)
-            formula = scoring.NOEMB_FORMULA
+            fts_raw = fts_map.get(iid, 0.0)
 
-        results.append({
-            "rank": rank_idx + 1,
-            "id": iid,
-            "score": c.get("score", hybrid),
-            "content_preview": (c.get("content") or "")[:200],
-            "type": c.get("type"),
-            "project": c.get("project"),
-            "confidence": conf,
-            "breakdown": {
-                "cosine_raw": round(cos_raw, 4) if embed_available else None,
-                "cosine_weighted": round(scoring.HYBRID_W_COSINE * cos_raw, 4) if embed_available else None,
-                "fts_raw": round(fts_raw, 4),
-                "fts_weighted": round((scoring.HYBRID_W_FTS if embed_available else scoring.NOEMB_W_FTS) * fts_raw, 4),
-                "confidence_weighted": round((scoring.HYBRID_W_CONF if embed_available else scoring.NOEMB_W_CONF) * conf, 4),
-                "hybrid_score": hybrid,
-                "formula": formula,
-            },
-            "url": f"/o/insight/{iid}",
+            if embed_available:
+                hybrid = round(scoring.HYBRID_W_COSINE * cos_raw + scoring.HYBRID_W_FTS * fts_raw
+                               + scoring.HYBRID_W_CONF * conf, 4)
+                formula = scoring.HYBRID_FORMULA
+            else:
+                hybrid = round(scoring.NOEMB_W_FTS * fts_raw + scoring.NOEMB_W_CONF * conf, 4)
+                formula = scoring.NOEMB_FORMULA
+
+            results.append({
+                "rank": rank_idx + 1,
+                "id": iid,
+                "score": c.get("score", hybrid),
+                "content_preview": (c.get("content") or "")[:200],
+                "type": c.get("type"),
+                "project": c.get("project"),
+                "confidence": conf,
+                "breakdown": {
+                    "cosine_raw": round(cos_raw, 4) if embed_available else None,
+                    "cosine_weighted": round(scoring.HYBRID_W_COSINE * cos_raw, 4) if embed_available else None,
+                    "fts_raw": round(fts_raw, 4),
+                    "fts_weighted": round((scoring.HYBRID_W_FTS if embed_available else scoring.NOEMB_W_FTS) * fts_raw, 4),
+                    "confidence_weighted": round((scoring.HYBRID_W_CONF if embed_available else scoring.NOEMB_W_CONF) * conf, 4),
+                    "hybrid_score": hybrid,
+                    "formula": formula,
+                },
+                "url": f"/o/insight/{iid}",
+            })
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        _log_request(request, "/recall_explore", elapsed_ms, query=body.query)
+        return JSONResponse(content={
+            "ok": True,
+            "query": body.query,
+            "project": body.project,
+            "topk_requested": body.topk,
+            "total_candidates": len(candidates),
+            "embed_available": embed_available,
+            "elapsed_ms": round(elapsed_ms, 1),
+            "results": results,
         })
-
-    elapsed_ms = (time.perf_counter() - t0) * 1000
-    _log_request(request, "/recall_explore", elapsed_ms, query=body.query)
-    return JSONResponse(content={
-        "ok": True,
-        "query": body.query,
-        "project": body.project,
-        "topk_requested": body.topk,
-        "total_candidates": len(candidates),
-        "embed_available": embed_available,
-        "elapsed_ms": round(elapsed_ms, 1),
-        "results": results,
-    })
+    finally:
+        conn.close()
 
 
 class RecallExplainBody(BaseModel):
@@ -3344,147 +3449,150 @@ async def recall_explain(body: RecallExplainBody, request: Request):
 
     # Validate insight exists + fetch embedding from same row
     conn = get_db()
-    row = conn.execute(
-        "SELECT id, content, type, project, confidence, source_file, embedding "
-        "FROM insights WHERE id=? AND superseded_by IS NULL",
-        (body.insight_id,),
-    ).fetchone()
-    if not row:
+    try:
+        row = conn.execute(
+            "SELECT id, content, type, project, confidence, source_file, embedding "
+            "FROM insights WHERE id=? AND superseded_by IS NULL",
+            (body.insight_id,),
+        ).fetchone()
+        if not row:
+            conn.close()
+            return JSONResponse(
+                {"ok": False, "error": f"insight {body.insight_id} not found or superseded"},
+                status_code=404,
+            )
+
+        insight_conf = row["confidence"]
+
+        # Embed query (_embed_one returns bytes; convert to np.float32 array)
+        try:
+            q_emb_bytes = await loop.run_in_executor(None, _embed_one, body.query)
+            q_emb = np.frombuffer(q_emb_bytes, dtype="float32")
+            embed_available = True
+        except Exception:
+            q_emb = None
+            embed_available = False
+
+        # FTS score for this specific insight (normalized vs the best/worst in top-200)
+        fts_raw = 0.0
+        try:
+            fts_rows = conn.execute(
+                "SELECT i.id, bm25(insights_fts) AS rank FROM insights_fts "
+                "JOIN insights i ON i.id=insights_fts.rowid "
+                "WHERE insights_fts MATCH ? ORDER BY rank LIMIT 200",
+                (body.query,),
+            ).fetchall()
+            fts_map = {r["id"]: r["rank"] for r in fts_rows}
+            raw = fts_map.get(body.insight_id, 0.0)
+            if raw != 0.0 and len(fts_map) > 1:
+                worst = max(fts_map.values())  # bm25: less-negative = worse
+                best  = min(fts_map.values())  # bm25: more-negative = better
+                fts_raw = max(0.0, (worst - raw) / (worst - best + 1e-9)) if worst != best else 1.0
+            elif raw != 0.0:
+                fts_raw = 1.0
+        except Exception as _fts_exc:
+            logger.debug("recall_explain: FTS scoring degraded: %s", _fts_exc)
+
+        # Cosine score using insight's embedding (already fetched in row above)
+        cos_raw = 0.0
+        if embed_available and q_emb is not None and row["embedding"]:
+            i_emb = np.frombuffer(row["embedding"], dtype=np.float32)
+            if i_emb.shape[0] == q_emb.shape[0]:
+                cos_raw = float(np.dot(q_emb, i_emb) / (np.linalg.norm(q_emb) * np.linalg.norm(i_emb) + 1e-9))
+                cos_raw = max(0.0, min(1.0, cos_raw))
         conn.close()
-        return JSONResponse(
-            {"ok": False, "error": f"insight {body.insight_id} not found or superseded"},
-            status_code=404,
+
+        # Compute hybrid score and breakdown
+        if embed_available:
+            hybrid = round(scoring.HYBRID_W_COSINE * cos_raw + scoring.HYBRID_W_FTS * fts_raw
+                           + scoring.HYBRID_W_CONF * insight_conf, 4)
+            breakdown = {
+                "cosine_raw":          round(cos_raw, 4),
+                "cosine_weighted":     round(scoring.HYBRID_W_COSINE * cos_raw, 4),
+                "fts_raw":             round(fts_raw, 4),
+                "fts_weighted":        round(scoring.HYBRID_W_FTS * fts_raw, 4),
+                "confidence_raw":      round(insight_conf, 4),
+                "confidence_weighted": round(scoring.HYBRID_W_CONF * insight_conf, 4),
+                "hybrid_score":        hybrid,
+                "formula": scoring.HYBRID_FORMULA,
+            }
+        else:
+            hybrid = round(scoring.NOEMB_W_FTS * fts_raw + scoring.NOEMB_W_CONF * insight_conf, 4)
+            breakdown = {
+                "cosine_raw":          None,
+                "cosine_weighted":     None,
+                "fts_raw":             round(fts_raw, 4),
+                "fts_weighted":        round(scoring.NOEMB_W_FTS * fts_raw, 4),
+                "confidence_raw":      round(insight_conf, 4),
+                "confidence_weighted": round(scoring.NOEMB_W_CONF * insight_conf, 4),
+                "hybrid_score":        hybrid,
+                "formula": scoring.NOEMB_FORMULA,
+            }
+
+        # Run a wider recall (topk=20) to know the competitive landscape
+        recall_dict = _do_recall(body.query, body.project, 20, None, True)
+        candidates = recall_dict.get("insights", [])
+        found_in_recall = any(c["id"] == body.insight_id for c in candidates)
+        top_score = candidates[0]["score"] if candidates else 0.0
+        insight_rank = next(
+            (i + 1 for i, c in enumerate(candidates) if c["id"] == body.insight_id), None
         )
 
-    insight_conf = row["confidence"]
+        # Diagnosis
+        if found_in_recall:
+            diagnosis = f"Insight #{body.insight_id} ranked #{insight_rank} in top-20 recall."
+        elif hybrid < 0.10:
+            diagnosis = (
+                f"Score {hybrid:.4f} is very low. "
+                f"Cosine={cos_raw:.3f} (content phrasing mismatch), "
+                f"FTS={fts_raw:.3f} (low lexical overlap). "
+                "Try updating the insight with query-aligned keywords via update_insight."
+            )
+        elif cos_raw < 0.25 and fts_raw < 0.20:
+            diagnosis = (
+                f"Score {hybrid:.4f} is below the top score ({top_score:.4f}). "
+                "Both semantic (cosine) and lexical (FTS) signals are weak — "
+                "the insight wording doesn't align with this query. "
+                "Consider update_insight to add synonyms or paraphrases."
+            )
+        elif cos_raw > 0.35 and fts_raw < 0.10:
+            diagnosis = (
+                f"Score {hybrid:.4f}. Semantic match is reasonable (cosine={cos_raw:.3f}) "
+                "but FTS5 doesn't find this insight — missing key terms from the query. "
+                "Adding exact query terms to the insight content would improve recall."
+            )
+        elif cos_raw < 0.15 and fts_raw > 0.30:
+            diagnosis = (
+                f"Score {hybrid:.4f}. Lexical match is good (fts={fts_raw:.3f}) "
+                "but semantic (cosine={cos_raw:.3f}) is weak — embedding may be stale. "
+                "Try: python engine-cli.py backfill-embeddings"
+            )
+        else:
+            diagnosis = (
+                f"Score {hybrid:.4f} vs top score {top_score:.4f}. "
+                "Within normal range but displaced by higher-scoring candidates. "
+                "Increase confidence via verify_insight to boost recall priority."
+            )
 
-    # Embed query (_embed_one returns bytes; convert to np.float32 array)
-    try:
-        q_emb_bytes = await loop.run_in_executor(None, _embed_one, body.query)
-        q_emb = np.frombuffer(q_emb_bytes, dtype="float32")
-        embed_available = True
-    except Exception:
-        q_emb = None
-        embed_available = False
-
-    # FTS score for this specific insight (normalized vs the best/worst in top-200)
-    fts_raw = 0.0
-    try:
-        fts_rows = conn.execute(
-            "SELECT i.id, bm25(insights_fts) AS rank FROM insights_fts "
-            "JOIN insights i ON i.id=insights_fts.rowid "
-            "WHERE insights_fts MATCH ? ORDER BY rank LIMIT 200",
-            (body.query,),
-        ).fetchall()
-        fts_map = {r["id"]: r["rank"] for r in fts_rows}
-        raw = fts_map.get(body.insight_id, 0.0)
-        if raw != 0.0 and len(fts_map) > 1:
-            worst = max(fts_map.values())  # bm25: less-negative = worse
-            best  = min(fts_map.values())  # bm25: more-negative = better
-            fts_raw = max(0.0, (worst - raw) / (worst - best + 1e-9)) if worst != best else 1.0
-        elif raw != 0.0:
-            fts_raw = 1.0
-    except Exception as _fts_exc:
-        logger.debug("recall_explain: FTS scoring degraded: %s", _fts_exc)
-
-    # Cosine score using insight's embedding (already fetched in row above)
-    cos_raw = 0.0
-    if embed_available and q_emb is not None and row["embedding"]:
-        i_emb = np.frombuffer(row["embedding"], dtype=np.float32)
-        if i_emb.shape[0] == q_emb.shape[0]:
-            cos_raw = float(np.dot(q_emb, i_emb) / (np.linalg.norm(q_emb) * np.linalg.norm(i_emb) + 1e-9))
-            cos_raw = max(0.0, min(1.0, cos_raw))
-    conn.close()
-
-    # Compute hybrid score and breakdown
-    if embed_available:
-        hybrid = round(scoring.HYBRID_W_COSINE * cos_raw + scoring.HYBRID_W_FTS * fts_raw
-                       + scoring.HYBRID_W_CONF * insight_conf, 4)
-        breakdown = {
-            "cosine_raw":          round(cos_raw, 4),
-            "cosine_weighted":     round(scoring.HYBRID_W_COSINE * cos_raw, 4),
-            "fts_raw":             round(fts_raw, 4),
-            "fts_weighted":        round(scoring.HYBRID_W_FTS * fts_raw, 4),
-            "confidence_raw":      round(insight_conf, 4),
-            "confidence_weighted": round(scoring.HYBRID_W_CONF * insight_conf, 4),
-            "hybrid_score":        hybrid,
-            "formula": scoring.HYBRID_FORMULA,
+        _log_request(request, "/recall_explain", (time.perf_counter() - t0) * 1000,
+                     insight_id=body.insight_id, found=found_in_recall)
+        return {
+            "ok": True,
+            "insight_id": body.insight_id,
+            "query": body.query,
+            "found_in_recall": found_in_recall,
+            "insight_rank": insight_rank,
+            "top_score": top_score,
+            "breakdown": breakdown,
+            "diagnosis": diagnosis,
+            "insight": {
+                "id": row["id"], "content": row["content"][:300],
+                "type": row["type"], "confidence": insight_conf,
+                "source_file": row["source_file"],
+            },
         }
-    else:
-        hybrid = round(scoring.NOEMB_W_FTS * fts_raw + scoring.NOEMB_W_CONF * insight_conf, 4)
-        breakdown = {
-            "cosine_raw":          None,
-            "cosine_weighted":     None,
-            "fts_raw":             round(fts_raw, 4),
-            "fts_weighted":        round(scoring.NOEMB_W_FTS * fts_raw, 4),
-            "confidence_raw":      round(insight_conf, 4),
-            "confidence_weighted": round(scoring.NOEMB_W_CONF * insight_conf, 4),
-            "hybrid_score":        hybrid,
-            "formula": scoring.NOEMB_FORMULA,
-        }
-
-    # Run a wider recall (topk=20) to know the competitive landscape
-    recall_dict = _do_recall(body.query, body.project, 20, None, True)
-    candidates = recall_dict.get("insights", [])
-    found_in_recall = any(c["id"] == body.insight_id for c in candidates)
-    top_score = candidates[0]["score"] if candidates else 0.0
-    insight_rank = next(
-        (i + 1 for i, c in enumerate(candidates) if c["id"] == body.insight_id), None
-    )
-
-    # Diagnosis
-    if found_in_recall:
-        diagnosis = f"Insight #{body.insight_id} ranked #{insight_rank} in top-20 recall."
-    elif hybrid < 0.10:
-        diagnosis = (
-            f"Score {hybrid:.4f} is very low. "
-            f"Cosine={cos_raw:.3f} (content phrasing mismatch), "
-            f"FTS={fts_raw:.3f} (low lexical overlap). "
-            "Try updating the insight with query-aligned keywords via update_insight."
-        )
-    elif cos_raw < 0.25 and fts_raw < 0.20:
-        diagnosis = (
-            f"Score {hybrid:.4f} is below the top score ({top_score:.4f}). "
-            "Both semantic (cosine) and lexical (FTS) signals are weak — "
-            "the insight wording doesn't align with this query. "
-            "Consider update_insight to add synonyms or paraphrases."
-        )
-    elif cos_raw > 0.35 and fts_raw < 0.10:
-        diagnosis = (
-            f"Score {hybrid:.4f}. Semantic match is reasonable (cosine={cos_raw:.3f}) "
-            "but FTS5 doesn't find this insight — missing key terms from the query. "
-            "Adding exact query terms to the insight content would improve recall."
-        )
-    elif cos_raw < 0.15 and fts_raw > 0.30:
-        diagnosis = (
-            f"Score {hybrid:.4f}. Lexical match is good (fts={fts_raw:.3f}) "
-            "but semantic (cosine={cos_raw:.3f}) is weak — embedding may be stale. "
-            "Try: python engine-cli.py backfill-embeddings"
-        )
-    else:
-        diagnosis = (
-            f"Score {hybrid:.4f} vs top score {top_score:.4f}. "
-            "Within normal range but displaced by higher-scoring candidates. "
-            "Increase confidence via verify_insight to boost recall priority."
-        )
-
-    _log_request(request, "/recall_explain", (time.perf_counter() - t0) * 1000,
-                 insight_id=body.insight_id, found=found_in_recall)
-    return {
-        "ok": True,
-        "insight_id": body.insight_id,
-        "query": body.query,
-        "found_in_recall": found_in_recall,
-        "insight_rank": insight_rank,
-        "top_score": top_score,
-        "breakdown": breakdown,
-        "diagnosis": diagnosis,
-        "insight": {
-            "id": row["id"], "content": row["content"][:300],
-            "type": row["type"], "confidence": insight_conf,
-            "source_file": row["source_file"],
-        },
-    }
+    finally:
+        conn.close()
 
 
 @app.get("/recall_stats")
@@ -3529,88 +3637,91 @@ async def recall_by_entity(body: RecallByEntityBody, request: Request):
     t0 = time.perf_counter()
     conn = get_db()
 
-    canonical_ids: list[int] = []
-    junk_rejected = False
-    if body.entity_type:
-        try:
-            norm = _normalize_entity(body.entity_type, body.entity)
-        except Exception:
-            norm = {"canonical": body.entity, "reject": False, "reason": None}
-        if norm.get("reject"):
-            junk_rejected = True
-        else:
+    try:
+        canonical_ids: list[int] = []
+        junk_rejected = False
+        if body.entity_type:
             try:
-                ec_rows = conn.execute(
-                    "SELECT id FROM entity_canonical WHERE entity_type = ? AND canonical = ?",
-                    (body.entity_type, norm["canonical"]),
-                ).fetchall()
-                canonical_ids = [r["id"] for r in ec_rows]
-            except sqlite3.OperationalError:
-                canonical_ids = []  # entity_canonical absent — pre-027 schema
+                norm = _normalize_entity(body.entity_type, body.entity)
+            except Exception:
+                norm = {"canonical": body.entity, "reject": False, "reason": None}
+            if norm.get("reject"):
+                junk_rejected = True
+            else:
+                try:
+                    ec_rows = conn.execute(
+                        "SELECT id FROM entity_canonical WHERE entity_type = ? AND canonical = ?",
+                        (body.entity_type, norm["canonical"]),
+                    ).fetchall()
+                    canonical_ids = [r["id"] for r in ec_rows]
+                except sqlite3.OperationalError:
+                    canonical_ids = []  # entity_canonical absent — pre-027 schema
 
-    if junk_rejected:
+        if junk_rejected:
+            conn.close()
+            _log_request(request, "/recall_by_entity", (time.perf_counter() - t0) * 1000,
+                         project=body.project)
+            return {"ok": True, "entity": body.entity, "entity_type": body.entity_type,
+                    "count": 0, "results": [], "note": "entity rejected as junk"}
+
+        if canonical_ids:
+            placeholders = ",".join("?" * len(canonical_ids))
+            where = [f"el.canonical_entity_id IN ({placeholders})"]
+            params: list = list(canonical_ids)
+        else:
+            # Fallback: no canonical row found (not yet backfilled, table absent,
+            # or entity_type omitted) — raw-string match, same as pre-graph-v2.
+            where = ["el.entity = ?"]
+            # normalize entity for domain and service lookups
+            params = [body.entity.lower() if body.entity_type in ("domain", "service") else body.entity]
+            if body.entity_type:
+                where.append("el.entity_type = ?")
+                params.append(body.entity_type)
+
+        project_clause = ""
+        if body.project:
+            project_clause = " AND (i.project = ? OR i.project IS NULL OR p.project = ? OR p.project IS NULL)"
+            params.extend([body.project, body.project])
+
+        sql = f"""
+            SELECT
+                el.entity, el.entity_type, el.raw_match,
+                i.id AS insight_id, i.project AS insight_project, i.type AS insight_type,
+                i.content AS insight_content, i.confidence AS insight_conf,
+                p.id AS principle_id, p.project AS principle_project,
+                p.content AS principle_content, p.confidence AS principle_conf
+            FROM entity_links el
+            LEFT JOIN insights i ON el.insight_id = i.id AND i.status = 'active'
+            LEFT JOIN principles p ON el.principle_id = p.id
+            WHERE {' AND '.join(where)}{project_clause}
+            LIMIT ?
+        """
+        params.append(body.limit)
+        rows = conn.execute(sql, params).fetchall()
         conn.close()
+
+        results = []
+        for r in rows:
+            if r["insight_id"]:
+                results.append({
+                    "kind": "insight", "id": r["insight_id"], "project": r["insight_project"],
+                    "type": r["insight_type"], "content": r["insight_content"],
+                    "confidence": r["insight_conf"],
+                    "entity": r["entity"], "entity_type": r["entity_type"], "raw": r["raw_match"],
+                })
+            elif r["principle_id"]:
+                results.append({
+                    "kind": "principle", "id": r["principle_id"], "project": r["principle_project"],
+                    "content": r["principle_content"], "confidence": r["principle_conf"],
+                    "entity": r["entity"], "entity_type": r["entity_type"], "raw": r["raw_match"],
+                })
+
         _log_request(request, "/recall_by_entity", (time.perf_counter() - t0) * 1000,
                      project=body.project)
         return {"ok": True, "entity": body.entity, "entity_type": body.entity_type,
-                "count": 0, "results": [], "note": "entity rejected as junk"}
-
-    if canonical_ids:
-        placeholders = ",".join("?" * len(canonical_ids))
-        where = [f"el.canonical_entity_id IN ({placeholders})"]
-        params: list = list(canonical_ids)
-    else:
-        # Fallback: no canonical row found (not yet backfilled, table absent,
-        # or entity_type omitted) — raw-string match, same as pre-graph-v2.
-        where = ["el.entity = ?"]
-        # normalize entity for domain and service lookups
-        params = [body.entity.lower() if body.entity_type in ("domain", "service") else body.entity]
-        if body.entity_type:
-            where.append("el.entity_type = ?")
-            params.append(body.entity_type)
-
-    project_clause = ""
-    if body.project:
-        project_clause = " AND (i.project = ? OR i.project IS NULL OR p.project = ? OR p.project IS NULL)"
-        params.extend([body.project, body.project])
-
-    sql = f"""
-        SELECT
-            el.entity, el.entity_type, el.raw_match,
-            i.id AS insight_id, i.project AS insight_project, i.type AS insight_type,
-            i.content AS insight_content, i.confidence AS insight_conf,
-            p.id AS principle_id, p.project AS principle_project,
-            p.content AS principle_content, p.confidence AS principle_conf
-        FROM entity_links el
-        LEFT JOIN insights i ON el.insight_id = i.id AND i.status = 'active'
-        LEFT JOIN principles p ON el.principle_id = p.id
-        WHERE {' AND '.join(where)}{project_clause}
-        LIMIT ?
-    """
-    params.append(body.limit)
-    rows = conn.execute(sql, params).fetchall()
-    conn.close()
-
-    results = []
-    for r in rows:
-        if r["insight_id"]:
-            results.append({
-                "kind": "insight", "id": r["insight_id"], "project": r["insight_project"],
-                "type": r["insight_type"], "content": r["insight_content"],
-                "confidence": r["insight_conf"],
-                "entity": r["entity"], "entity_type": r["entity_type"], "raw": r["raw_match"],
-            })
-        elif r["principle_id"]:
-            results.append({
-                "kind": "principle", "id": r["principle_id"], "project": r["principle_project"],
-                "content": r["principle_content"], "confidence": r["principle_conf"],
-                "entity": r["entity"], "entity_type": r["entity_type"], "raw": r["raw_match"],
-            })
-
-    _log_request(request, "/recall_by_entity", (time.perf_counter() - t0) * 1000,
-                 project=body.project)
-    return {"ok": True, "entity": body.entity, "entity_type": body.entity_type,
-            "count": len(results), "results": results}
+                "count": len(results), "results": results}
+    finally:
+        conn.close()
 
 
 # ── Phase 13 — Memory arena (supersede edges + adjudication) ──────────────────
@@ -3795,16 +3906,19 @@ async def arena(body: ArenaBody, request: Request):
     loop = asyncio.get_event_loop()
     def _do():
         conn = get_db()
-        result = _do_arena(
-            conn, body.insight_ids, body.strategy, body.project,
-            merged_content=body.merged_content, dry_run=body.dry_run,
-            allow_resupersede=body.allow_resupersede,
-            role=body.role, epic_tag=body.epic_tag, session_id=body.session_id,
-        )
-        if result.get("ok") and not body.dry_run:
-            conn.commit()
-        conn.close()
-        return result
+        try:
+            result = _do_arena(
+                conn, body.insight_ids, body.strategy, body.project,
+                merged_content=body.merged_content, dry_run=body.dry_run,
+                allow_resupersede=body.allow_resupersede,
+                role=body.role, epic_tag=body.epic_tag, session_id=body.session_id,
+            )
+            if result.get("ok") and not body.dry_run:
+                conn.commit()
+            conn.close()
+            return result
+        finally:
+            conn.close()
     result = await loop.run_in_executor(None, _do)
     _log_request(request, "/arena", (time.perf_counter() - t0) * 1000, project=body.project)
     # v2.6 SSE — broadcast arena_verdict to live subscribers
@@ -3892,22 +4006,25 @@ async def audit_contradictions(request: Request, project: Optional[str] = None):
     loop = asyncio.get_event_loop()
     def _do():
         conn = get_db()
-        sql = (
-            "SELECT id, project, type, confidence, "
-            "       substr(content, 1, 200) AS snippet, "
-            "       suspect_of, suspect_score, suspect_detected_at, "
-            "       created_at, updated_at "
-            "FROM insights "
-            "WHERE suspect_of IS NOT NULL AND superseded_by IS NULL"
-        )
-        params = []
-        if project:
-            sql += " AND project = ?"
-            params.append(project)
-        sql += " ORDER BY suspect_detected_at DESC LIMIT 200"
-        rows = conn.execute(sql, params).fetchall()
-        return {"ok": True, "count": len(rows),
-                "contradictions": [dict(r) for r in rows]}
+        try:
+            sql = (
+                "SELECT id, project, type, confidence, "
+                "       substr(content, 1, 200) AS snippet, "
+                "       suspect_of, suspect_score, suspect_detected_at, "
+                "       created_at, updated_at "
+                "FROM insights "
+                "WHERE suspect_of IS NOT NULL AND superseded_by IS NULL"
+            )
+            params = []
+            if project:
+                sql += " AND project = ?"
+                params.append(project)
+            sql += " ORDER BY suspect_detected_at DESC LIMIT 200"
+            rows = conn.execute(sql, params).fetchall()
+            return {"ok": True, "count": len(rows),
+                    "contradictions": [dict(r) for r in rows]}
+        finally:
+            conn.close()
     return await loop.run_in_executor(None, _do)
 
 
@@ -3917,21 +4034,24 @@ async def audit_drift(body: AuditDriftBody, request: Request):
     loop = asyncio.get_event_loop()
     def _do():
         conn = get_db()
-        sql = (
-            "SELECT id, project, type, confidence, "
-            "       substr(content, 1, 240) AS snippet, "
-            "       source_file, tags, created_at "
-            "FROM insights "
-            "WHERE content LIKE ? AND superseded_by IS NULL"
-        )
-        params = ["%" + body.pattern + "%"]
-        if body.project:
-            sql += " AND project = ?"
-            params.append(body.project)
-        sql += " ORDER BY created_at DESC LIMIT 200"
-        rows = conn.execute(sql, params).fetchall()
-        return {"ok": True, "pattern": body.pattern, "count": len(rows),
-                "matches": [dict(r) for r in rows]}
+        try:
+            sql = (
+                "SELECT id, project, type, confidence, "
+                "       substr(content, 1, 240) AS snippet, "
+                "       source_file, tags, created_at "
+                "FROM insights "
+                "WHERE content LIKE ? AND superseded_by IS NULL"
+            )
+            params = ["%" + body.pattern + "%"]
+            if body.project:
+                sql += " AND project = ?"
+                params.append(body.project)
+            sql += " ORDER BY created_at DESC LIMIT 200"
+            rows = conn.execute(sql, params).fetchall()
+            return {"ok": True, "pattern": body.pattern, "count": len(rows),
+                    "matches": [dict(r) for r in rows]}
+        finally:
+            conn.close()
     return await loop.run_in_executor(None, _do)
 
 
@@ -4019,32 +4139,35 @@ async def clear_suspect_batch(body: ClearSuspectBatchBody, request: Request):
 
     def _do():
         conn = get_db()
-        cleared: list[int] = []
-        noop: list[int] = []
-        not_found: list[int] = []
-        errors: list[dict] = []
         try:
-            for entry in entries:
-                targets: list[int] = []
-                if entry.get("id") is not None:
-                    targets.append(int(entry["id"]))
-                if entry.get("a_id") is not None:
-                    targets.append(int(entry["a_id"]))
-                if entry.get("b_id") is not None:
-                    targets.append(int(entry["b_id"]))
-                if not targets:
-                    errors.append({"entry": entry, "error": "provide {id} or {a_id, b_id}"})
-                    continue
-                c, n, nf = _clear_suspect_ids(conn, targets)
-                cleared.extend(c)
-                noop.extend(n)
-                not_found.extend(nf)
-            conn.commit()
+            cleared: list[int] = []
+            noop: list[int] = []
+            not_found: list[int] = []
+            errors: list[dict] = []
+            try:
+                for entry in entries:
+                    targets: list[int] = []
+                    if entry.get("id") is not None:
+                        targets.append(int(entry["id"]))
+                    if entry.get("a_id") is not None:
+                        targets.append(int(entry["a_id"]))
+                    if entry.get("b_id") is not None:
+                        targets.append(int(entry["b_id"]))
+                    if not targets:
+                        errors.append({"entry": entry, "error": "provide {id} or {a_id, b_id}"})
+                        continue
+                    c, n, nf = _clear_suspect_ids(conn, targets)
+                    cleared.extend(c)
+                    noop.extend(n)
+                    not_found.extend(nf)
+                conn.commit()
+            finally:
+                conn.close()
+            return {"ok": True, "cleared": cleared, "noop": noop,
+                    "not_found": not_found, "errors": errors,
+                    "total_processed": len(entries), "reason": default_reason}
         finally:
             conn.close()
-        return {"ok": True, "cleared": cleared, "noop": noop,
-                "not_found": not_found, "errors": errors,
-                "total_processed": len(entries), "reason": default_reason}
 
     result = await loop.run_in_executor(None, _do)
     _log_request(request, "/clear_suspect_batch", 0.0)
@@ -4062,26 +4185,29 @@ async def arena_batch(body: ArenaBatchBody, request: Request):
 
     def _do():
         conn = get_db()
-        results: list[dict] = []
-        errors: list[dict] = []
-        for grp in groups:
-            if not isinstance(grp, list) or len(grp) < 2:
-                errors.append({"pair": grp, "error": "each pair needs >= 2 ids"})
-                continue
-            try:
-                r = _do_arena(
-                    conn, grp, body.strategy, body.project,
-                    merged_content=body.merged_content, dry_run=body.dry_run,
-                    role=body.role, epic_tag=body.epic_tag, session_id=body.session_id,
-                )
-                results.append({"pair": grp, **r})
-            except Exception as exc:
-                errors.append({"pair": grp, "error": f"{type(exc).__name__}: {exc}"})
-        if not body.dry_run:
-            conn.commit()
-        conn.close()
-        return {"ok": True, "results": results, "errors": errors,
-                "total_processed": len(groups), "dry_run": body.dry_run}
+        try:
+            results: list[dict] = []
+            errors: list[dict] = []
+            for grp in groups:
+                if not isinstance(grp, list) or len(grp) < 2:
+                    errors.append({"pair": grp, "error": "each pair needs >= 2 ids"})
+                    continue
+                try:
+                    r = _do_arena(
+                        conn, grp, body.strategy, body.project,
+                        merged_content=body.merged_content, dry_run=body.dry_run,
+                        role=body.role, epic_tag=body.epic_tag, session_id=body.session_id,
+                    )
+                    results.append({"pair": grp, **r})
+                except Exception as exc:
+                    errors.append({"pair": grp, "error": f"{type(exc).__name__}: {exc}"})
+            if not body.dry_run:
+                conn.commit()
+            conn.close()
+            return {"ok": True, "results": results, "errors": errors,
+                    "total_processed": len(groups), "dry_run": body.dry_run}
+        finally:
+            conn.close()
 
     result = await loop.run_in_executor(None, _do)
     _log_request(request, "/arena_batch", 0.0, project=body.project)
@@ -4169,13 +4295,16 @@ async def ground_enqueue(body: GroundEnqueueBody):
 
     def _do():
         conn = get_db()
-        if not _table_exists(conn, "grounding_queue"):
-            return {"ok": False, "error": "grounding not migrated (run crag-anchor-cli migrate)"}
-        now = datetime.now(timezone.utc).isoformat()
-        ok = _ground_enqueue_row(conn, body.claim_kind, body.claim_id, body.reason,
-                                 body.trigger_src, body.detail, now)
-        conn.commit()
-        return {"ok": ok, "claim_kind": body.claim_kind, "claim_id": body.claim_id, "enqueued": ok}
+        try:
+            if not _table_exists(conn, "grounding_queue"):
+                return {"ok": False, "error": "grounding not migrated (run crag-anchor-cli migrate)"}
+            now = datetime.now(timezone.utc).isoformat()
+            ok = _ground_enqueue_row(conn, body.claim_kind, body.claim_id, body.reason,
+                                     body.trigger_src, body.detail, now)
+            conn.commit()
+            return {"ok": ok, "claim_kind": body.claim_kind, "claim_id": body.claim_id, "enqueued": ok}
+        finally:
+            conn.close()
 
     return await loop.run_in_executor(None, _do)
 
@@ -4188,41 +4317,44 @@ async def ground_enqueue_by_source(body: GroundEnqueueBySourceBody):
 
     def _do():
         conn = get_db()
-        if not _table_exists(conn, "grounding_queue"):
-            return {"ok": False, "error": "grounding not migrated (run crag-anchor-cli migrate)"}
-        now = datetime.now(timezone.utc).isoformat()
-        ins: set[int] = set()
-        prin: set[int] = set()
-        for raw in (body.paths or []):
-            p = (raw or "").replace("\\", "/").strip()
-            if not p:
-                continue
-            suffix = "%" + p              # repo-relative suffix match (precise for git paths)
-            base = "%" + p.rsplit("/", 1)[-1]
-            # source_file on insights (suffix match)
-            for (iid,) in conn.execute(
-                "SELECT id FROM insights WHERE status='active' AND source_file IS NOT NULL "
-                "AND source_file LIKE ?", (suffix,)).fetchall():
-                ins.add(iid)
-            # file/path entity_links (suffix or basename)
-            for r in conn.execute(
-                "SELECT insight_id, principle_id FROM entity_links "
-                "WHERE entity_type IN ('file','path') AND (entity LIKE ? OR entity LIKE ?)",
-                (suffix, base)).fetchall():
-                if r["insight_id"]:
-                    ins.add(r["insight_id"])
-                if r["principle_id"]:
-                    prin.add(r["principle_id"])
-        cap = max(1, int(body.cap or 100))
-        enq = 0
-        for cid in list(ins)[:cap]:
-            if _ground_enqueue_row(conn, "insight", cid, body.reason, body.trigger_src, body.detail, now):
-                enq += 1
-        for cid in list(prin)[:cap]:
-            if _ground_enqueue_row(conn, "principle", cid, body.reason, body.trigger_src, body.detail, now):
-                enq += 1
-        conn.commit()
-        return {"ok": True, "matched_insights": len(ins), "matched_principles": len(prin), "enqueued": enq}
+        try:
+            if not _table_exists(conn, "grounding_queue"):
+                return {"ok": False, "error": "grounding not migrated (run crag-anchor-cli migrate)"}
+            now = datetime.now(timezone.utc).isoformat()
+            ins: set[int] = set()
+            prin: set[int] = set()
+            for raw in (body.paths or []):
+                p = (raw or "").replace("\\", "/").strip()
+                if not p:
+                    continue
+                suffix = "%" + p              # repo-relative suffix match (precise for git paths)
+                base = "%" + p.rsplit("/", 1)[-1]
+                # source_file on insights (suffix match)
+                for (iid,) in conn.execute(
+                    "SELECT id FROM insights WHERE status='active' AND source_file IS NOT NULL "
+                    "AND source_file LIKE ?", (suffix,)).fetchall():
+                    ins.add(iid)
+                # file/path entity_links (suffix or basename)
+                for r in conn.execute(
+                    "SELECT insight_id, principle_id FROM entity_links "
+                    "WHERE entity_type IN ('file','path') AND (entity LIKE ? OR entity LIKE ?)",
+                    (suffix, base)).fetchall():
+                    if r["insight_id"]:
+                        ins.add(r["insight_id"])
+                    if r["principle_id"]:
+                        prin.add(r["principle_id"])
+            cap = max(1, int(body.cap or 100))
+            enq = 0
+            for cid in list(ins)[:cap]:
+                if _ground_enqueue_row(conn, "insight", cid, body.reason, body.trigger_src, body.detail, now):
+                    enq += 1
+            for cid in list(prin)[:cap]:
+                if _ground_enqueue_row(conn, "principle", cid, body.reason, body.trigger_src, body.detail, now):
+                    enq += 1
+            conn.commit()
+            return {"ok": True, "matched_insights": len(ins), "matched_principles": len(prin), "enqueued": enq}
+        finally:
+            conn.close()
 
     return await loop.run_in_executor(None, _do)
 
@@ -4246,74 +4378,77 @@ async def ground_candidates(limit: int = 50, project: Optional[str] = None,
 
     def _do():
         conn = get_db()
-        if not _table_exists(conn, "grounding_queue"):
-            return {"ok": False, "error": "grounding not migrated"}
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=topology_stale_days)).isoformat()
-        proj_i = " AND (project = ? OR project IS NULL)" if project else ""
+        try:
+            if not _table_exists(conn, "grounding_queue"):
+                return {"ok": False, "error": "grounding not migrated"}
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=topology_stale_days)).isoformat()
+            proj_i = " AND (project = ? OR project IS NULL)" if project else ""
 
-        # cold_only filter: exclude (claim_kind, claim_id) pairs that already have
-        # a pending or running job in grounding_jobs. Implemented as a NOT EXISTS
-        # subquery so we never need to load the full jobs table client-side.
-        cold_i = (
-            " AND NOT EXISTS (SELECT 1 FROM grounding_jobs gj"
-            " WHERE gj.claim_kind='insight' AND gj.claim_id=insights.id"
-            " AND gj.status IN ('pending','running'))"
-            if cold_only and _GROUNDING_V2 and _table_exists(conn, "grounding_jobs")
-            else ""
-        )
-        cold_p = (
-            " AND NOT EXISTS (SELECT 1 FROM grounding_jobs gj"
-            " WHERE gj.claim_kind='principle' AND gj.claim_id=principles.id"
-            " AND gj.status IN ('pending','running'))"
-            if cold_only and _GROUNDING_V2 and _table_exists(conn, "grounding_jobs")
-            else ""
-        )
+            # cold_only filter: exclude (claim_kind, claim_id) pairs that already have
+            # a pending or running job in grounding_jobs. Implemented as a NOT EXISTS
+            # subquery so we never need to load the full jobs table client-side.
+            cold_i = (
+                " AND NOT EXISTS (SELECT 1 FROM grounding_jobs gj"
+                " WHERE gj.claim_kind='insight' AND gj.claim_id=insights.id"
+                " AND gj.status IN ('pending','running'))"
+                if cold_only and _GROUNDING_V2 and _table_exists(conn, "grounding_jobs")
+                else ""
+            )
+            cold_p = (
+                " AND NOT EXISTS (SELECT 1 FROM grounding_jobs gj"
+                " WHERE gj.claim_kind='principle' AND gj.claim_id=principles.id"
+                " AND gj.status IN ('pending','running'))"
+                if cold_only and _GROUNDING_V2 and _table_exists(conn, "grounding_jobs")
+                else ""
+            )
 
-        out = []
-        sql_i = (
-            "SELECT id, project, content, source_file, volatility_class, grounded_at, grounding_due "
-            "FROM insights WHERE superseded_by IS NULL AND (status IS NULL OR status='active') "
-            "AND (grounding_due = 1 OR (volatility_class='topology' AND (grounded_at IS NULL OR grounded_at < ?)))"
-            + proj_i + cold_i +
-            " ORDER BY grounding_due DESC, COALESCE(last_recalled_at,'') DESC LIMIT ?"
-        )
-        pi = [cutoff] + ([project] if project else []) + [limit]
-        for r in conn.execute(sql_i, pi).fetchall():
-            out.append(("insight", r))
-        proj_p = " AND (project = ? OR project IS NULL)" if project else ""
-        sql_p = (
-            "SELECT id, project, content, NULL AS source_file, volatility_class, grounded_at, grounding_due "
-            "FROM principles WHERE superseded_by IS NULL "
-            "AND (grounding_due = 1 OR (volatility_class='topology' AND (grounded_at IS NULL OR grounded_at < ?)))"
-            + proj_p + cold_p +
-            " ORDER BY grounding_due DESC, confidence DESC LIMIT ?"
-        )
-        pp = [cutoff] + ([project] if project else []) + [limit]
-        for r in conn.execute(sql_p, pp).fetchall():
-            out.append(("principle", r))
+            out = []
+            sql_i = (
+                "SELECT id, project, content, source_file, volatility_class, grounded_at, grounding_due "
+                "FROM insights WHERE superseded_by IS NULL AND (status IS NULL OR status='active') "
+                "AND (grounding_due = 1 OR (volatility_class='topology' AND (grounded_at IS NULL OR grounded_at < ?)))"
+                + proj_i + cold_i +
+                " ORDER BY grounding_due DESC, COALESCE(last_recalled_at,'') DESC LIMIT ?"
+            )
+            pi = [cutoff] + ([project] if project else []) + [limit]
+            for r in conn.execute(sql_i, pi).fetchall():
+                out.append(("insight", r))
+            proj_p = " AND (project = ? OR project IS NULL)" if project else ""
+            sql_p = (
+                "SELECT id, project, content, NULL AS source_file, volatility_class, grounded_at, grounding_due "
+                "FROM principles WHERE superseded_by IS NULL "
+                "AND (grounding_due = 1 OR (volatility_class='topology' AND (grounded_at IS NULL OR grounded_at < ?)))"
+                + proj_p + cold_p +
+                " ORDER BY grounding_due DESC, confidence DESC LIMIT ?"
+            )
+            pp = [cutoff] + ([project] if project else []) + [limit]
+            for r in conn.execute(sql_p, pp).fetchall():
+                out.append(("principle", r))
 
-        cands = []
-        for kind, r in out[:limit]:
-            fr = conn.execute(
-                "SELECT kind, spec, entity, entity_type, tier FROM falsifiers WHERE claim_kind=? AND claim_id=?",
-                (kind, r["id"]),
-            ).fetchone()
-            if fr:
-                fal = {"kind": fr["kind"], "spec": fr["spec"], "entity": fr["entity"],
-                       "entity_type": fr["entity_type"]}
-                tier = fr["tier"] or "A"  # pre-v26 rows have tier=NULL, treat as Tier-A
-            else:
-                fal = derive_falsifier(r["content"] or "")
-                tier = "A"  # un-authored claims are Tier-A until worker runs
-            cands.append({
-                "claim_kind": kind, "claim_id": r["id"], "project": r["project"],
-                "volatility_class": r["volatility_class"], "grounded_at": r["grounded_at"],
-                "grounding_due": bool(r["grounding_due"]), "source_file": r["source_file"],
-                "falsifier": fal,
-                "tier": tier,
-            })
-        return {"ok": True, "count": len(cands), "candidates": cands,
-                "cold_only": cold_only}
+            cands = []
+            for kind, r in out[:limit]:
+                fr = conn.execute(
+                    "SELECT kind, spec, entity, entity_type, tier FROM falsifiers WHERE claim_kind=? AND claim_id=?",
+                    (kind, r["id"]),
+                ).fetchone()
+                if fr:
+                    fal = {"kind": fr["kind"], "spec": fr["spec"], "entity": fr["entity"],
+                           "entity_type": fr["entity_type"]}
+                    tier = fr["tier"] or "A"  # pre-v26 rows have tier=NULL, treat as Tier-A
+                else:
+                    fal = derive_falsifier(r["content"] or "")
+                    tier = "A"  # un-authored claims are Tier-A until worker runs
+                cands.append({
+                    "claim_kind": kind, "claim_id": r["id"], "project": r["project"],
+                    "volatility_class": r["volatility_class"], "grounded_at": r["grounded_at"],
+                    "grounding_due": bool(r["grounding_due"]), "source_file": r["source_file"],
+                    "falsifier": fal,
+                    "tier": tier,
+                })
+            return {"ok": True, "count": len(cands), "candidates": cands,
+                    "cold_only": cold_only}
+        finally:
+            conn.close()
 
     return await loop.run_in_executor(None, _do)
 
@@ -4343,14 +4478,17 @@ async def ground_jobs_enqueue(body: GroundJobsEnqueueBody):
 
     def _do():
         conn = get_db()
-        if not _table_exists(conn, "grounding_jobs"):
-            return {"ok": False, "error": "grounding_jobs table missing (run crag-anchor-cli migrate)"}
-        inserted = _gv2_enqueue_job(conn, body.claim_kind, body.claim_id,
-                                    body.job_type, priority=body.priority)
-        conn.commit()
-        return {"ok": True, "inserted": inserted,
-                "claim_kind": body.claim_kind, "claim_id": body.claim_id,
-                "job_type": body.job_type}
+        try:
+            if not _table_exists(conn, "grounding_jobs"):
+                return {"ok": False, "error": "grounding_jobs table missing (run crag-anchor-cli migrate)"}
+            inserted = _gv2_enqueue_job(conn, body.claim_kind, body.claim_id,
+                                        body.job_type, priority=body.priority)
+            conn.commit()
+            return {"ok": True, "inserted": inserted,
+                    "claim_kind": body.claim_kind, "claim_id": body.claim_id,
+                    "job_type": body.job_type}
+        finally:
+            conn.close()
 
     return await loop.run_in_executor(None, _do)
 
@@ -4366,42 +4504,45 @@ async def ground_record(body: GroundRecordBody):
 
     def _do():
         conn = get_db()
-        if not _table_exists(conn, "falsifiers"):
-            return {"ok": False, "error": "grounding not migrated"}
-        tbl = _ground_tbl(body.claim_kind)
-        now = datetime.now(timezone.utc).isoformat()
-        _ground_upsert_falsifier(conn, body.claim_kind, body.claim_id, body.kind, body.spec,
-                                 body.entity, body.entity_type, body.result, body.detail, now)
-        if body.result == "pass":
-            ga = body.grounded_against or f"probe:{body.kind}@{now[:19]}"
-            conn.execute(f"UPDATE {tbl} SET grounded_at=?, grounded_against=?, grounding_due=0 WHERE id=?",
-                         (now, ga, body.claim_id))
-            conn.execute(
-                "UPDATE grounding_queue SET status='resolved', resolved_at=?, resolved_by='cron', "
-                "resolution='falsifier_pass' WHERE claim_kind=? AND claim_id=? AND status='open'",
-                (now, body.claim_kind, body.claim_id),
-            )
-        elif body.result == "fail":
-            _ground_enqueue_row(conn, body.claim_kind, body.claim_id, "falsifier_fail",
-                                body.trigger_src or "cron", (body.detail or "")[:500], now)
-        conn.commit()
-        _ground_audit_inline(conn, "ground_record", body.claim_kind, body.claim_id,
-                             {"kind": body.kind, "result": body.result},
-                             {"result": body.result}, (body.detail or "")[:200])
-        conn.commit()
-        # Grounding v2 (A3): if verdict/reasoning/evidence provided, append history row.
-        if _GROUNDING_V2 and body.verdict and _table_exists(conn, "grounding_history"):
-            try:
-                from grounding_queue_v2 import append_history as _append_history
-                _append_history(
-                    conn, body.claim_kind, body.claim_id,
-                    "reground", body.verdict, body.reasoning,
-                    body.evidence, body.recipe_version,
+        try:
+            if not _table_exists(conn, "falsifiers"):
+                return {"ok": False, "error": "grounding not migrated"}
+            tbl = _ground_tbl(body.claim_kind)
+            now = datetime.now(timezone.utc).isoformat()
+            _ground_upsert_falsifier(conn, body.claim_kind, body.claim_id, body.kind, body.spec,
+                                     body.entity, body.entity_type, body.result, body.detail, now)
+            if body.result == "pass":
+                ga = body.grounded_against or f"probe:{body.kind}@{now[:19]}"
+                conn.execute(f"UPDATE {tbl} SET grounded_at=?, grounded_against=?, grounding_due=0 WHERE id=?",
+                             (now, ga, body.claim_id))
+                conn.execute(
+                    "UPDATE grounding_queue SET status='resolved', resolved_at=?, resolved_by='cron', "
+                    "resolution='falsifier_pass' WHERE claim_kind=? AND claim_id=? AND status='open'",
+                    (now, body.claim_kind, body.claim_id),
                 )
-                conn.commit()
-            except Exception as _he:
-                logger.debug("ground_record: grounding_history append failed: %s", _he)
-        return {"ok": True, "claim_kind": body.claim_kind, "claim_id": body.claim_id, "result": body.result}
+            elif body.result == "fail":
+                _ground_enqueue_row(conn, body.claim_kind, body.claim_id, "falsifier_fail",
+                                    body.trigger_src or "cron", (body.detail or "")[:500], now)
+            conn.commit()
+            _ground_audit_inline(conn, "ground_record", body.claim_kind, body.claim_id,
+                                 {"kind": body.kind, "result": body.result},
+                                 {"result": body.result}, (body.detail or "")[:200])
+            conn.commit()
+            # Grounding v2 (A3): if verdict/reasoning/evidence provided, append history row.
+            if _GROUNDING_V2 and body.verdict and _table_exists(conn, "grounding_history"):
+                try:
+                    from grounding_queue_v2 import append_history as _append_history
+                    _append_history(
+                        conn, body.claim_kind, body.claim_id,
+                        "reground", body.verdict, body.reasoning,
+                        body.evidence, body.recipe_version,
+                    )
+                    conn.commit()
+                except Exception as _he:
+                    logger.debug("ground_record: grounding_history append failed: %s", _he)
+            return {"ok": True, "claim_kind": body.claim_kind, "claim_id": body.claim_id, "result": body.result}
+        finally:
+            conn.close()
 
     return await loop.run_in_executor(None, _do)
 
@@ -4414,42 +4555,45 @@ async def ground_audit(project: Optional[str] = None, limit: int = 50):
 
     def _do():
         conn = get_db()
-        if not _table_exists(conn, "grounding_queue"):
-            return {"ok": True, "count": 0, "queue": []}
-        rows = conn.execute(
-            "SELECT id, claim_kind, claim_id, reason, trigger_src, detail, enqueued_at "
-            "FROM grounding_queue WHERE status='open' ORDER BY enqueued_at DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        queue = []
-        for q in rows:
-            tbl = _ground_tbl(q["claim_kind"])
-            claim = conn.execute(
-                f"SELECT id, project, content, confidence, volatility_class, grounded_at FROM {tbl} WHERE id=?",
-                (q["claim_id"],),
-            ).fetchone() if tbl else None
-            if claim is None:
-                continue
-            if project and claim["project"] is not None and claim["project"] != project:
-                continue
-            fr = conn.execute(
-                "SELECT kind, spec, last_result, last_detail FROM falsifiers WHERE claim_kind=? AND claim_id=?",
-                (q["claim_kind"], q["claim_id"]),
-            ).fetchone()
-            queue.append({
-                "queue_id": q["id"], "claim_kind": q["claim_kind"], "claim_id": q["claim_id"],
-                "reason": q["reason"], "trigger_src": q["trigger_src"], "enqueued_at": q["enqueued_at"],
-                "project": claim["project"], "confidence": claim["confidence"],
-                "volatility_class": claim["volatility_class"], "grounded_at": claim["grounded_at"],
-                "snippet": (claim["content"] or "")[:240],
-                "falsifier": ({"kind": fr["kind"], "spec": fr["spec"],
-                               "last_result": fr["last_result"],
-                               # truncate: probe output can be arbitrarily long and this
-                               # queue is loaded into agent context (WS5 residual fix)
-                               "last_detail": (fr["last_detail"] or "")[:160]} if fr
-                              else derive_falsifier(claim["content"] or "")),
-            })
-        return {"ok": True, "count": len(queue), "queue": queue}
+        try:
+            if not _table_exists(conn, "grounding_queue"):
+                return {"ok": True, "count": 0, "queue": []}
+            rows = conn.execute(
+                "SELECT id, claim_kind, claim_id, reason, trigger_src, detail, enqueued_at "
+                "FROM grounding_queue WHERE status='open' ORDER BY enqueued_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            queue = []
+            for q in rows:
+                tbl = _ground_tbl(q["claim_kind"])
+                claim = conn.execute(
+                    f"SELECT id, project, content, confidence, volatility_class, grounded_at FROM {tbl} WHERE id=?",
+                    (q["claim_id"],),
+                ).fetchone() if tbl else None
+                if claim is None:
+                    continue
+                if project and claim["project"] is not None and claim["project"] != project:
+                    continue
+                fr = conn.execute(
+                    "SELECT kind, spec, last_result, last_detail FROM falsifiers WHERE claim_kind=? AND claim_id=?",
+                    (q["claim_kind"], q["claim_id"]),
+                ).fetchone()
+                queue.append({
+                    "queue_id": q["id"], "claim_kind": q["claim_kind"], "claim_id": q["claim_id"],
+                    "reason": q["reason"], "trigger_src": q["trigger_src"], "enqueued_at": q["enqueued_at"],
+                    "project": claim["project"], "confidence": claim["confidence"],
+                    "volatility_class": claim["volatility_class"], "grounded_at": claim["grounded_at"],
+                    "snippet": (claim["content"] or "")[:240],
+                    "falsifier": ({"kind": fr["kind"], "spec": fr["spec"],
+                                   "last_result": fr["last_result"],
+                                   # truncate: probe output can be arbitrarily long and this
+                                   # queue is loaded into agent context (WS5 residual fix)
+                                   "last_detail": (fr["last_detail"] or "")[:160]} if fr
+                                  else derive_falsifier(claim["content"] or "")),
+                })
+            return {"ok": True, "count": len(queue), "queue": queue}
+        finally:
+            conn.close()
 
     return await loop.run_in_executor(None, _do)
 
@@ -4465,33 +4609,36 @@ async def ground_check(claim_kind: str = "insight", claim_id: int = 0):
 
     def _do():
         conn = get_db()
-        grounding_on = _table_exists(conn, "falsifiers")
-        extra = ", volatility_class, grounded_at, grounded_against, grounding_due" if grounding_on else ""
-        row = conn.execute(
-            f"SELECT id, project, content, source_file, confidence{extra} FROM {tbl} WHERE id=?",
-            (claim_id,),
-        ).fetchone()
-        if row is None:
-            return {"ok": False, "error": f"{claim_kind} {claim_id} not found"}
-        fr = conn.execute(
-            "SELECT kind, spec, entity, entity_type, last_result, last_detail, last_run_at "
-            "FROM falsifiers WHERE claim_kind=? AND claim_id=?",
-            (claim_kind, claim_id),
-        ).fetchone() if grounding_on else None
-        fal = dict(fr) if fr else derive_falsifier(row["content"] or "")
-        live = None
-        if grounding_on:
-            live = _liveness_stamp(row["grounded_at"], row["volatility_class"], row["grounding_due"],
-                                   fr["last_result"] if fr else None, fr["kind"] if fr else None)
-        return {
-            "ok": True, "claim_kind": claim_kind, "claim_id": claim_id,
-            "project": row["project"], "content": row["content"],
-            "source_file": row["source_file"], "confidence": row["confidence"],
-            "volatility_class": (row["volatility_class"] if grounding_on else classify_volatility(row["content"] or "")),
-            "falsifier": fal, "liveness": live,
-            "hint": "Run the falsifier (read-only) via Bash; then verify_insight(stale) / supersede / "
-                    "update_principle to fix, and clear_grounding to close the queue row.",
-        }
+        try:
+            grounding_on = _table_exists(conn, "falsifiers")
+            extra = ", volatility_class, grounded_at, grounded_against, grounding_due" if grounding_on else ""
+            row = conn.execute(
+                f"SELECT id, project, content, source_file, confidence{extra} FROM {tbl} WHERE id=?",
+                (claim_id,),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "error": f"{claim_kind} {claim_id} not found"}
+            fr = conn.execute(
+                "SELECT kind, spec, entity, entity_type, last_result, last_detail, last_run_at "
+                "FROM falsifiers WHERE claim_kind=? AND claim_id=?",
+                (claim_kind, claim_id),
+            ).fetchone() if grounding_on else None
+            fal = dict(fr) if fr else derive_falsifier(row["content"] or "")
+            live = None
+            if grounding_on:
+                live = _liveness_stamp(row["grounded_at"], row["volatility_class"], row["grounding_due"],
+                                       fr["last_result"] if fr else None, fr["kind"] if fr else None)
+            return {
+                "ok": True, "claim_kind": claim_kind, "claim_id": claim_id,
+                "project": row["project"], "content": row["content"],
+                "source_file": row["source_file"], "confidence": row["confidence"],
+                "volatility_class": (row["volatility_class"] if grounding_on else classify_volatility(row["content"] or "")),
+                "falsifier": fal, "liveness": live,
+                "hint": "Run the falsifier (read-only) via Bash; then verify_insight(stale) / supersede / "
+                        "update_principle to fix, and clear_grounding to close the queue row.",
+            }
+        finally:
+            conn.close()
 
     return await loop.run_in_executor(None, _do)
 
@@ -4508,27 +4655,30 @@ async def ground_clear(body: GroundClearBody):
 
     def _do():
         conn = get_db()
-        if not _table_exists(conn, "grounding_queue"):
-            return {"ok": False, "error": "grounding not migrated"}
-        now = datetime.now(timezone.utc).isoformat()
-        status = "dismissed" if body.resolution == "dismissed" else "resolved"
-        n = conn.execute(
-            "UPDATE grounding_queue SET status=?, resolved_at=?, resolved_by='agent', resolution=? "
-            "WHERE claim_kind=? AND claim_id=? AND status='open'",
-            (status, now, body.resolution, body.claim_kind, body.claim_id),
-        ).rowcount
-        if body.resolution == "verified":
-            ga = body.grounded_against or f"agent-verified@{now[:19]}"
-            conn.execute(f"UPDATE {tbl} SET grounded_at=?, grounded_against=?, grounding_due=0 WHERE id=?",
-                         (now, ga, body.claim_id))
-        elif body.resolution == "dismissed":
-            conn.execute(f"UPDATE {tbl} SET grounding_due=0 WHERE id=?", (body.claim_id,))
-        conn.commit()
-        _ground_audit_inline(conn, "ground_clear", body.claim_kind, body.claim_id,
-                             {"resolution": body.resolution}, {"closed": n}, body.reason)
-        conn.commit()
-        return {"ok": True, "claim_kind": body.claim_kind, "claim_id": body.claim_id,
-                "resolution": body.resolution, "closed": n}
+        try:
+            if not _table_exists(conn, "grounding_queue"):
+                return {"ok": False, "error": "grounding not migrated"}
+            now = datetime.now(timezone.utc).isoformat()
+            status = "dismissed" if body.resolution == "dismissed" else "resolved"
+            n = conn.execute(
+                "UPDATE grounding_queue SET status=?, resolved_at=?, resolved_by='agent', resolution=? "
+                "WHERE claim_kind=? AND claim_id=? AND status='open'",
+                (status, now, body.resolution, body.claim_kind, body.claim_id),
+            ).rowcount
+            if body.resolution == "verified":
+                ga = body.grounded_against or f"agent-verified@{now[:19]}"
+                conn.execute(f"UPDATE {tbl} SET grounded_at=?, grounded_against=?, grounding_due=0 WHERE id=?",
+                             (now, ga, body.claim_id))
+            elif body.resolution == "dismissed":
+                conn.execute(f"UPDATE {tbl} SET grounding_due=0 WHERE id=?", (body.claim_id,))
+            conn.commit()
+            _ground_audit_inline(conn, "ground_clear", body.claim_kind, body.claim_id,
+                                 {"resolution": body.resolution}, {"closed": n}, body.reason)
+            conn.commit()
+            return {"ok": True, "claim_kind": body.claim_kind, "claim_id": body.claim_id,
+                    "resolution": body.resolution, "closed": n}
+        finally:
+            conn.close()
 
     return await loop.run_in_executor(None, _do)
 
@@ -6090,51 +6240,54 @@ async def inject_for_task(request: Request, body: InjectForTaskBody):
     def _fetch():
         conn = get_db()
         # Try project-specific first
-        rows = conn.execute(
-            """SELECT tc.rank, tc.insight_id, tc.principle_id
-               FROM task_clusters tc
-               WHERE tc.task_type = ? AND tc.project = ?
-               ORDER BY tc.rank ASC LIMIT ?""",
-            (body.task_type, body.project, body.limit),
-        ).fetchall() if body.project else []
-
-        # Fall back to global if no project-specific rows
-        if not rows:
+        try:
             rows = conn.execute(
                 """SELECT tc.rank, tc.insight_id, tc.principle_id
                    FROM task_clusters tc
-                   WHERE tc.task_type = ? AND tc.project IS NULL
+                   WHERE tc.task_type = ? AND tc.project = ?
                    ORDER BY tc.rank ASC LIMIT ?""",
-                (body.task_type, body.limit),
-            ).fetchall()
+                (body.task_type, body.project, body.limit),
+            ).fetchall() if body.project else []
 
-        insights_out = []
-        principles_out = []
-        for r in rows:
-            if r["insight_id"] is not None:
-                row = conn.execute(
-                    "SELECT id, project, type, content, tags, confidence FROM insights WHERE id = ?",
-                    (r["insight_id"],),
-                ).fetchone()
-                if row:
-                    insights_out.append({
-                        "id": row["id"], "project": row["project"], "type": row["type"],
-                        "content": row["content"], "tags": row["tags"], "confidence": row["confidence"],
-                        "rank": r["rank"],
-                    })
-            elif r["principle_id"] is not None:
-                row = conn.execute(
-                    "SELECT id, project, content, tags, confidence FROM principles WHERE id = ?",
-                    (r["principle_id"],),
-                ).fetchone()
-                if row:
-                    principles_out.append({
-                        "id": row["id"], "project": row["project"],
-                        "content": row["content"], "tags": row["tags"], "confidence": row["confidence"],
-                        "rank": r["rank"],
-                    })
-        conn.close()
-        return insights_out, principles_out
+            # Fall back to global if no project-specific rows
+            if not rows:
+                rows = conn.execute(
+                    """SELECT tc.rank, tc.insight_id, tc.principle_id
+                       FROM task_clusters tc
+                       WHERE tc.task_type = ? AND tc.project IS NULL
+                       ORDER BY tc.rank ASC LIMIT ?""",
+                    (body.task_type, body.limit),
+                ).fetchall()
+
+            insights_out = []
+            principles_out = []
+            for r in rows:
+                if r["insight_id"] is not None:
+                    row = conn.execute(
+                        "SELECT id, project, type, content, tags, confidence FROM insights WHERE id = ?",
+                        (r["insight_id"],),
+                    ).fetchone()
+                    if row:
+                        insights_out.append({
+                            "id": row["id"], "project": row["project"], "type": row["type"],
+                            "content": row["content"], "tags": row["tags"], "confidence": row["confidence"],
+                            "rank": r["rank"],
+                        })
+                elif r["principle_id"] is not None:
+                    row = conn.execute(
+                        "SELECT id, project, content, tags, confidence FROM principles WHERE id = ?",
+                        (r["principle_id"],),
+                    ).fetchone()
+                    if row:
+                        principles_out.append({
+                            "id": row["id"], "project": row["project"],
+                            "content": row["content"], "tags": row["tags"], "confidence": row["confidence"],
+                            "rank": r["rank"],
+                        })
+            conn.close()
+            return insights_out, principles_out
+        finally:
+            conn.close()
 
     insights, principles = await loop.run_in_executor(None, _fetch)
     _log_request(request, "/inject_for_task", (time.perf_counter() - t0) * 1000,
@@ -6159,85 +6312,88 @@ async def seed_task_clusters(request: Request):
             return {"ok": False, "error": "Embedding model not loaded yet"}
 
         conn = get_db()
-        total_inserted = 0
-        cluster_counts: dict[str, int] = {}
+        try:
+            total_inserted = 0
+            cluster_counts: dict[str, int] = {}
 
-        # Pre-load all active insights with embeddings (skip superseded — Phase 13).
-        all_insights = conn.execute(
-            "SELECT id, project, content, embedding FROM insights "
-            "WHERE status='active' AND embedding IS NOT NULL AND superseded_by IS NULL"
-        ).fetchall()
-        # Pre-load all principles with embeddings (skip superseded — Phase 13).
-        all_principles = conn.execute(
-            "SELECT id, project, content, embedding FROM principles "
-            "WHERE embedding IS NOT NULL AND superseded_by IS NULL"
-        ).fetchall()
+            # Pre-load all active insights with embeddings (skip superseded — Phase 13).
+            all_insights = conn.execute(
+                "SELECT id, project, content, embedding FROM insights "
+                "WHERE status='active' AND embedding IS NOT NULL AND superseded_by IS NULL"
+            ).fetchall()
+            # Pre-load all principles with embeddings (skip superseded — Phase 13).
+            all_principles = conn.execute(
+                "SELECT id, project, content, embedding FROM principles "
+                "WHERE embedding IS NOT NULL AND superseded_by IS NULL"
+            ).fetchall()
 
-        for task_type, seed_prompt in TASK_TYPE_SEEDS.items():
-            cluster_counts[task_type] = 0
-            seed_vec = np.frombuffer(_embed_one(seed_prompt), dtype="float32")
+            for task_type, seed_prompt in TASK_TYPE_SEEDS.items():
+                cluster_counts[task_type] = 0
+                seed_vec = np.frombuffer(_embed_one(seed_prompt), dtype="float32")
 
-            # Score insights
-            scored_insights = []
-            for r in all_insights:
-                vec = np.frombuffer(r["embedding"], dtype="float32")
-                sim = float(seed_vec @ vec)
-                if sim >= 0.30:
-                    scored_insights.append((sim, r))
-            scored_insights.sort(key=lambda x: x[0], reverse=True)
-            top_insights = scored_insights[:8]
+                # Score insights
+                scored_insights = []
+                for r in all_insights:
+                    vec = np.frombuffer(r["embedding"], dtype="float32")
+                    sim = float(seed_vec @ vec)
+                    if sim >= 0.30:
+                        scored_insights.append((sim, r))
+                scored_insights.sort(key=lambda x: x[0], reverse=True)
+                top_insights = scored_insights[:8]
 
-            # Score principles
-            scored_principles = []
-            for r in all_principles:
-                vec = np.frombuffer(r["embedding"], dtype="float32")
-                sim = float(seed_vec @ vec)
-                if sim >= 0.30:
-                    scored_principles.append((sim, r))
-            scored_principles.sort(key=lambda x: x[0], reverse=True)
-            top_principles = scored_principles[:8]
+                # Score principles
+                scored_principles = []
+                for r in all_principles:
+                    vec = np.frombuffer(r["embedding"], dtype="float32")
+                    sim = float(seed_vec @ vec)
+                    if sim >= 0.30:
+                        scored_principles.append((sim, r))
+                scored_principles.sort(key=lambda x: x[0], reverse=True)
+                top_principles = scored_principles[:8]
 
-            # Insert: global (NULL project) for all top hits
-            for rank, (sim, r) in enumerate(top_insights):
-                try:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO task_clusters (task_type, project, insight_id, rank) VALUES (?, NULL, ?, ?)",
-                        (task_type, r["id"], rank),
-                    )
-                    total_inserted += conn.execute("SELECT changes()").fetchone()[0]
-                    # Also insert project-specific row if insight has a project
-                    if r["project"]:
+                # Insert: global (NULL project) for all top hits
+                for rank, (sim, r) in enumerate(top_insights):
+                    try:
                         conn.execute(
-                            "INSERT OR IGNORE INTO task_clusters (task_type, project, insight_id, rank) VALUES (?, ?, ?, ?)",
-                            (task_type, r["project"], r["id"], rank),
+                            "INSERT OR IGNORE INTO task_clusters (task_type, project, insight_id, rank) VALUES (?, NULL, ?, ?)",
+                            (task_type, r["id"], rank),
                         )
                         total_inserted += conn.execute("SELECT changes()").fetchone()[0]
-                except Exception as e:
-                    logger.warning("seed_task_clusters insight insert error: %s", e)
+                        # Also insert project-specific row if insight has a project
+                        if r["project"]:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO task_clusters (task_type, project, insight_id, rank) VALUES (?, ?, ?, ?)",
+                                (task_type, r["project"], r["id"], rank),
+                            )
+                            total_inserted += conn.execute("SELECT changes()").fetchone()[0]
+                    except Exception as e:
+                        logger.warning("seed_task_clusters insight insert error: %s", e)
 
-            for rank, (sim, r) in enumerate(top_principles):
-                try:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO task_clusters (task_type, project, principle_id, rank) VALUES (?, NULL, ?, ?)",
-                        (task_type, r["id"], rank),
-                    )
-                    total_inserted += conn.execute("SELECT changes()").fetchone()[0]
-                    if r["project"]:
+                for rank, (sim, r) in enumerate(top_principles):
+                    try:
                         conn.execute(
-                            "INSERT OR IGNORE INTO task_clusters (task_type, project, principle_id, rank) VALUES (?, ?, ?, ?)",
-                            (task_type, r["project"], r["id"], rank),
+                            "INSERT OR IGNORE INTO task_clusters (task_type, project, principle_id, rank) VALUES (?, NULL, ?, ?)",
+                            (task_type, r["id"], rank),
                         )
                         total_inserted += conn.execute("SELECT changes()").fetchone()[0]
-                except Exception as e:
-                    logger.warning("seed_task_clusters principle insert error: %s", e)
+                        if r["project"]:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO task_clusters (task_type, project, principle_id, rank) VALUES (?, ?, ?, ?)",
+                                (task_type, r["project"], r["id"], rank),
+                            )
+                            total_inserted += conn.execute("SELECT changes()").fetchone()[0]
+                    except Exception as e:
+                        logger.warning("seed_task_clusters principle insert error: %s", e)
 
-            conn.commit()
-            cluster_counts[task_type] = conn.execute(
-                "SELECT COUNT(*) FROM task_clusters WHERE task_type = ?", (task_type,)
-            ).fetchone()[0]
+                conn.commit()
+                cluster_counts[task_type] = conn.execute(
+                    "SELECT COUNT(*) FROM task_clusters WHERE task_type = ?", (task_type,)
+                ).fetchone()[0]
 
-        conn.close()
-        return {"ok": True, "clusters": cluster_counts, "total_rows_inserted": total_inserted}
+            conn.close()
+            return {"ok": True, "clusters": cluster_counts, "total_rows_inserted": total_inserted}
+        finally:
+            conn.close()
 
     result = await loop.run_in_executor(None, _do_seed)
     _log_request(request, "/admin/seed_task_clusters", (time.perf_counter() - t0) * 1000)
@@ -6249,19 +6405,22 @@ async def list_entities(request: Request, prefix: str = "", entity_type: Optiona
     """Autocomplete-style: list distinct entities matching prefix."""
     t0 = time.perf_counter()
     conn = get_db()
-    where = ["entity LIKE ?"]
-    params = [f"{prefix}%"]
-    if entity_type:
-        where.append("entity_type = ?")
-        params.append(entity_type)
-    sql = f"""SELECT entity, entity_type, COUNT(*) AS occurrences
-              FROM entity_links WHERE {' AND '.join(where)}
-              GROUP BY entity, entity_type ORDER BY occurrences DESC LIMIT ?"""
-    params.append(limit)
-    rows = conn.execute(sql, params).fetchall()
-    conn.close()
-    _log_request(request, "/entities", (time.perf_counter() - t0) * 1000)
-    return {"ok": True, "entities": [dict(r) for r in rows]}
+    try:
+        where = ["entity LIKE ?"]
+        params = [f"{prefix}%"]
+        if entity_type:
+            where.append("entity_type = ?")
+            params.append(entity_type)
+        sql = f"""SELECT entity, entity_type, COUNT(*) AS occurrences
+                  FROM entity_links WHERE {' AND '.join(where)}
+                  GROUP BY entity, entity_type ORDER BY occurrences DESC LIMIT ?"""
+        params.append(limit)
+        rows = conn.execute(sql, params).fetchall()
+        conn.close()
+        _log_request(request, "/entities", (time.perf_counter() - t0) * 1000)
+        return {"ok": True, "entities": [dict(r) for r in rows]}
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -6280,39 +6439,42 @@ async def scan_contradictions(request: Request):
 
     def _do():
         conn = get_db()
-        scanned = 0
-        flagged_total = 0
+        try:
+            scanned = 0
+            flagged_total = 0
 
-        for kind, table in [("insight", "insights"), ("principle", "principles")]:
-            status_clause = "AND status='active'" if kind == "insight" else ""
-            rows = conn.execute(
-                f"SELECT id, project, content, embedding FROM {table} "
-                f"WHERE embedding IS NOT NULL AND suspect_detected_at IS NULL {status_clause}"
-            ).fetchall()
+            for kind, table in [("insight", "insights"), ("principle", "principles")]:
+                status_clause = "AND status='active'" if kind == "insight" else ""
+                rows = conn.execute(
+                    f"SELECT id, project, content, embedding FROM {table} "
+                    f"WHERE embedding IS NOT NULL AND suspect_detected_at IS NULL {status_clause}"
+                ).fetchall()
 
-            for row in rows:
-                try:
-                    flagged = _detect_contradictions(
-                        conn, kind, row["id"], row["content"], row["embedding"], row["project"]
-                    )
-                    flagged_total += len(flagged)
-                except Exception as exc:
-                    logger.warning("scan_contradictions: detection failed for %s %d: %s", kind, row["id"], exc)
+                for row in rows:
+                    try:
+                        flagged = _detect_contradictions(
+                            conn, kind, row["id"], row["content"], row["embedding"], row["project"]
+                        )
+                        flagged_total += len(flagged)
+                    except Exception as exc:
+                        logger.warning("scan_contradictions: detection failed for %s %d: %s", kind, row["id"], exc)
 
-                # Mark scanned even if no contradiction found, so we never re-scan unless forced
-                try:
-                    conn.execute(
-                        f"UPDATE {table} SET suspect_detected_at = ? "
-                        f"WHERE id = ? AND suspect_detected_at IS NULL",
-                        (_utcnow_iso(), row["id"]),
-                    )
-                    conn.commit()
-                    scanned += 1
-                except Exception as exc:
-                    logger.warning("scan_contradictions: timestamp update failed for %s %d: %s", kind, row["id"], exc)
+                    # Mark scanned even if no contradiction found, so we never re-scan unless forced
+                    try:
+                        conn.execute(
+                            f"UPDATE {table} SET suspect_detected_at = ? "
+                            f"WHERE id = ? AND suspect_detected_at IS NULL",
+                            (_utcnow_iso(), row["id"]),
+                        )
+                        conn.commit()
+                        scanned += 1
+                    except Exception as exc:
+                        logger.warning("scan_contradictions: timestamp update failed for %s %d: %s", kind, row["id"], exc)
 
-        conn.close()
-        return {"scanned": scanned, "flagged": flagged_total}
+            conn.close()
+            return {"scanned": scanned, "flagged": flagged_total}
+        finally:
+            conn.close()
 
     result = await loop.run_in_executor(None, _do)
     _log_request(request, "/admin/scan_contradictions", (time.perf_counter() - t0) * 1000)
@@ -6327,12 +6489,14 @@ def _persist_broadcast(kind: str, payload_json: str, subscriber_count: int) -> N
     """Write one row to broadcast_events for audit/stats purposes."""
     try:
         conn = get_db()
-        conn.execute(
-            "INSERT INTO broadcast_events (kind, payload, subscriber_count) VALUES (?, ?, ?)",
-            (kind, payload_json, subscriber_count),
-        )
-        conn.commit()
-        conn.close()
+        try:
+            conn.execute(
+                "INSERT INTO broadcast_events (kind, payload, subscriber_count) VALUES (?, ?, ?)",
+                (kind, payload_json, subscriber_count),
+            )
+            conn.commit()
+        finally:
+            conn.close()
     except Exception as exc:
         logger.warning("broadcast_events insert failed: %s", exc)
 
@@ -6476,16 +6640,14 @@ async def query_insights(
                     d.pop("falsifier_kind", None),
                 )
                 out_rows.append(d)
-            conn.close()
             return {
                 "rows": out_rows,
                 "total": total,
                 "limit": limit,
                 "offset": offset,
             }
-        except Exception as exc:
+        finally:
             conn.close()
-            raise exc
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _do)
@@ -6500,58 +6662,61 @@ async def query_insight_detail(request: Request, insight_id: int):
 
     def _do():
         conn = get_db()
-        row = conn.execute(
-            """
-            SELECT i.id, i.content, i.type, i.tags, i.project, i.confidence,
-                   i.created_at, i.last_recalled_at, i.suspect_of, i.status,
-                   (SELECT COUNT(*) FROM recall_events re WHERE re.insight_id = i.id)
-                       AS recall_count
-            FROM insights i WHERE i.id = ?
-            """,
-            (insight_id,),
-        ).fetchone()
-        if row is None:
-            conn.close()
-            return None
-
-        contradictions = conn.execute(
-            """
-            SELECT ce.id AS new_id, ce.old_id AS suspect_of_id,
-                   ce.new_kind, ce.old_kind, ce.cosine_sim AS score,
-                   ce.detected_at AS decided_at,
-                   substr(COALESCE(i2.content,''), 1, 200) AS old_content
-            FROM contradiction_events ce
-            LEFT JOIN insights i2 ON ce.old_kind = 'insight' AND ce.old_id = i2.id
-            WHERE ce.new_id = ? OR ce.old_id = ?
-            ORDER BY ce.detected_at DESC LIMIT 5
-            """,
-            (insight_id, insight_id),
-        ).fetchall()
-
-        # Linked entities (console drawer mini-graph anchor) + claims rollup.
-        entities: list = []
-        if _table_exists(conn, "entity_links"):
-            entities = [dict(r) for r in conn.execute(
-                "SELECT entity, entity_type FROM entity_links "
-                "WHERE insight_id = ? ORDER BY id LIMIT 20",
+        try:
+            row = conn.execute(
+                """
+                SELECT i.id, i.content, i.type, i.tags, i.project, i.confidence,
+                       i.created_at, i.last_recalled_at, i.suspect_of, i.status,
+                       (SELECT COUNT(*) FROM recall_events re WHERE re.insight_id = i.id)
+                           AS recall_count
+                FROM insights i WHERE i.id = ?
+                """,
                 (insight_id,),
-            ).fetchall()]
-        claims_summary = None
-        if _CLAIM_LAYER and _table_exists(conn, "claims"):
-            try:
-                _roll = _claim_layer.claim_rollup(conn, "insight", insight_id)
-                if _roll.get("claims_summary", {}).get("total"):
-                    claims_summary = {
-                        **_roll["claims_summary"],
-                        "claim_verdict": _roll.get("verdict"),
-                        "fresh_fraction": _roll.get("fresh_fraction"),
-                    }
-            except Exception:
-                pass
-        conn.close()
-        return {"insight": dict(row), "entities": entities,
-                "claims_summary": claims_summary,
-                "contradictions": [dict(c) for c in contradictions]}
+            ).fetchone()
+            if row is None:
+                conn.close()
+                return None
+
+            contradictions = conn.execute(
+                """
+                SELECT ce.id AS new_id, ce.old_id AS suspect_of_id,
+                       ce.new_kind, ce.old_kind, ce.cosine_sim AS score,
+                       ce.detected_at AS decided_at,
+                       substr(COALESCE(i2.content,''), 1, 200) AS old_content
+                FROM contradiction_events ce
+                LEFT JOIN insights i2 ON ce.old_kind = 'insight' AND ce.old_id = i2.id
+                WHERE ce.new_id = ? OR ce.old_id = ?
+                ORDER BY ce.detected_at DESC LIMIT 5
+                """,
+                (insight_id, insight_id),
+            ).fetchall()
+
+            # Linked entities (console drawer mini-graph anchor) + claims rollup.
+            entities: list = []
+            if _table_exists(conn, "entity_links"):
+                entities = [dict(r) for r in conn.execute(
+                    "SELECT entity, entity_type FROM entity_links "
+                    "WHERE insight_id = ? ORDER BY id LIMIT 20",
+                    (insight_id,),
+                ).fetchall()]
+            claims_summary = None
+            if _CLAIM_LAYER and _table_exists(conn, "claims"):
+                try:
+                    _roll = _claim_layer.claim_rollup(conn, "insight", insight_id)
+                    if _roll.get("claims_summary", {}).get("total"):
+                        claims_summary = {
+                            **_roll["claims_summary"],
+                            "claim_verdict": _roll.get("verdict"),
+                            "fresh_fraction": _roll.get("fresh_fraction"),
+                        }
+                except Exception:
+                    pass
+            conn.close()
+            return {"insight": dict(row), "entities": entities,
+                    "claims_summary": claims_summary,
+                    "contradictions": [dict(c) for c in contradictions]}
+        finally:
+            conn.close()
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _do)
@@ -6569,54 +6734,57 @@ def _query_entity_detail_sync(entity_type: str, entity: str) -> dict:
     the legacy path-segment route. Returns the canonical envelope dict."""
     conn = get_db()
     # Insight backlinks
-    insight_rows = conn.execute(
-        """SELECT el.insight_id AS id,
-                  substr(i.content, 1, 120) AS snippet,
-                  i.type, i.project, i.confidence, i.created_at
-           FROM entity_links el
-           JOIN insights i ON el.insight_id = i.id
-           WHERE el.entity = ? AND el.entity_type = ? AND el.insight_id IS NOT NULL
-           ORDER BY i.created_at DESC LIMIT 50""",
-        (entity, entity_type),
-    ).fetchall()
-    # Principle backlinks
-    principle_rows = conn.execute(
-        """SELECT el.principle_id AS id,
-                  substr(p.content, 1, 120) AS snippet,
-                  p.project, p.confidence, p.created_at
-           FROM entity_links el
-           JOIN principles p ON el.principle_id = p.id
-           WHERE el.entity = ? AND el.entity_type = ? AND el.principle_id IS NOT NULL
-           ORDER BY p.created_at DESC LIMIT 50""",
-        (entity, entity_type),
-    ).fetchall()
-    # Aggregate stats
-    agg = conn.execute(
-        """SELECT MIN(COALESCE(i.created_at, p.created_at)) AS first_mention,
-                  MAX(COALESCE(i.created_at, p.created_at)) AS last_mention,
-                  COUNT(*) AS mention_count
-           FROM entity_links el
-           LEFT JOIN insights i ON el.insight_id = i.id
-           LEFT JOIN principles p ON el.principle_id = p.id
-           WHERE el.entity = ? AND el.entity_type = ?""",
-        (entity, entity_type),
-    ).fetchone()
+    try:
+        insight_rows = conn.execute(
+            """SELECT el.insight_id AS id,
+                      substr(i.content, 1, 120) AS snippet,
+                      i.type, i.project, i.confidence, i.created_at
+               FROM entity_links el
+               JOIN insights i ON el.insight_id = i.id
+               WHERE el.entity = ? AND el.entity_type = ? AND el.insight_id IS NOT NULL
+               ORDER BY i.created_at DESC LIMIT 50""",
+            (entity, entity_type),
+        ).fetchall()
+        # Principle backlinks
+        principle_rows = conn.execute(
+            """SELECT el.principle_id AS id,
+                      substr(p.content, 1, 120) AS snippet,
+                      p.project, p.confidence, p.created_at
+               FROM entity_links el
+               JOIN principles p ON el.principle_id = p.id
+               WHERE el.entity = ? AND el.entity_type = ? AND el.principle_id IS NOT NULL
+               ORDER BY p.created_at DESC LIMIT 50""",
+            (entity, entity_type),
+        ).fetchall()
+        # Aggregate stats
+        agg = conn.execute(
+            """SELECT MIN(COALESCE(i.created_at, p.created_at)) AS first_mention,
+                      MAX(COALESCE(i.created_at, p.created_at)) AS last_mention,
+                      COUNT(*) AS mention_count
+               FROM entity_links el
+               LEFT JOIN insights i ON el.insight_id = i.id
+               LEFT JOIN principles p ON el.principle_id = p.id
+               WHERE el.entity = ? AND el.entity_type = ?""",
+            (entity, entity_type),
+        ).fetchone()
 
-    if not insight_rows and not principle_rows:
-        return {"ok": False, "error": f"no entity '{entity_type}:{entity}' found"}
+        if not insight_rows and not principle_rows:
+            return {"ok": False, "error": f"no entity '{entity_type}:{entity}' found"}
 
-    return {
-        "ok": True,
-        "entity": {
-            "entity_type": entity_type,
-            "entity": entity,
-            "insight_links": [dict(r) for r in insight_rows],
-            "principle_links": [dict(r) for r in principle_rows],
-            "first_mention_at": agg["first_mention"] if agg else None,
-            "last_mention_at": agg["last_mention"] if agg else None,
-            "mention_count": agg["mention_count"] if agg else 0,
-        },
-    }
+        return {
+            "ok": True,
+            "entity": {
+                "entity_type": entity_type,
+                "entity": entity,
+                "insight_links": [dict(r) for r in insight_rows],
+                "principle_links": [dict(r) for r in principle_rows],
+                "first_mention_at": agg["first_mention"] if agg else None,
+                "last_mention_at": agg["last_mention"] if agg else None,
+                "mention_count": agg["mention_count"] if agg else 0,
+            },
+        }
+    finally:
+        conn.close()
 
 
 @app.get("/query/entity/{entity_type}")
@@ -6651,40 +6819,43 @@ async def query_session(request: Request, session_id: str):
 
     def _do():
         conn = get_db()
-        row = conn.execute(
-            "SELECT session_uuid, project, cwd, started_at, last_seen_at, source "
-            "FROM session_meta WHERE session_uuid = ?",
-            (session_id,),
-        ).fetchone()
-        if not row:
-            return {"ok": False, "error": f"session_id '{session_id}' not in session_meta"}
+        try:
+            row = conn.execute(
+                "SELECT session_uuid, project, cwd, started_at, last_seen_at, source "
+                "FROM session_meta WHERE session_uuid = ?",
+                (session_id,),
+            ).fetchone()
+            if not row:
+                return {"ok": False, "error": f"session_id '{session_id}' not in session_meta"}
 
-        session = dict(row)
+            session = dict(row)
 
-        # Per-session aggregates (counts; cheap because session_id is indexed)
-        session["insights_saved_count"] = conn.execute(
-            "SELECT COUNT(*) FROM insights WHERE session_id = ?", (session_id,),
-        ).fetchone()[0]
-        session["recalls_count"] = conn.execute(
-            "SELECT COUNT(*) FROM recall_events WHERE session_id = ?", (session_id,),
-        ).fetchone()[0]
+            # Per-session aggregates (counts; cheap because session_id is indexed)
+            session["insights_saved_count"] = conn.execute(
+                "SELECT COUNT(*) FROM insights WHERE session_id = ?", (session_id,),
+            ).fetchone()[0]
+            session["recalls_count"] = conn.execute(
+                "SELECT COUNT(*) FROM recall_events WHERE session_id = ?", (session_id,),
+            ).fetchone()[0]
 
-        # token_ledger aggregate (per Phase 17: hits/misses/in/out)
-        tk = conn.execute(
-            "SELECT SUM(tokens_in)        AS tokens_in_total, "
-            "       SUM(tokens_out)       AS tokens_out_total, "
-            "       SUM(recall_hits)      AS recall_hits_total, "
-            "       SUM(recall_misses)    AS recall_misses_total, "
-            "       SUM(novel_saves)      AS novel_saves_total, "
-            "       SUM(repeated_errors)  AS repeated_errors_total "
-            "FROM token_ledger WHERE session_id = ?", (session_id,),
-        ).fetchone()
-        if tk:
-            for k in ("tokens_in_total", "tokens_out_total", "recall_hits_total",
-                      "recall_misses_total", "novel_saves_total", "repeated_errors_total"):
-                session[k] = tk[k] or 0
+            # token_ledger aggregate (per Phase 17: hits/misses/in/out)
+            tk = conn.execute(
+                "SELECT SUM(tokens_in)        AS tokens_in_total, "
+                "       SUM(tokens_out)       AS tokens_out_total, "
+                "       SUM(recall_hits)      AS recall_hits_total, "
+                "       SUM(recall_misses)    AS recall_misses_total, "
+                "       SUM(novel_saves)      AS novel_saves_total, "
+                "       SUM(repeated_errors)  AS repeated_errors_total "
+                "FROM token_ledger WHERE session_id = ?", (session_id,),
+            ).fetchone()
+            if tk:
+                for k in ("tokens_in_total", "tokens_out_total", "recall_hits_total",
+                          "recall_misses_total", "novel_saves_total", "repeated_errors_total"):
+                    session[k] = tk[k] or 0
 
-        return {"ok": True, "session": session}
+            return {"ok": True, "session": session}
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, f"/query/session/{session_id}", (time.perf_counter() - t0) * 1000)
@@ -6717,20 +6888,23 @@ def _audit_log(actor: str, action: str, target_class: Optional[str],
                note: Optional[str], session_id: Optional[str]) -> int:
     """Insert one row into operator_audit_log. Returns audit row id."""
     conn = get_db()
-    cur = conn.execute(
-        "INSERT INTO operator_audit_log "
-        "(actor, action, target_class, target_id, payload, result, note, session_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            actor, action, target_class, target_id,
-            json.dumps(payload)[:4000],
-            json.dumps(result)[:4000],
-            (note or "")[:500],
-            session_id,
-        ),
-    )
-    conn.commit()
-    return cur.lastrowid
+    try:
+        cur = conn.execute(
+            "INSERT INTO operator_audit_log "
+            "(actor, action, target_class, target_id, payload, result, note, session_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                actor, action, target_class, target_id,
+                json.dumps(payload)[:4000],
+                json.dumps(result)[:4000],
+                (note or "")[:500],
+                session_id,
+            ),
+        )
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
 
 
 @app.post("/operator/action")
@@ -6932,36 +7106,39 @@ async def operator_audit_log(
 
     def _do():
         conn = get_db()
-        where = []
-        args: list = []
-        if action:
-            where.append("action = ?")
-            args.append(action)
-        if target_class:
-            where.append("target_class = ?")
-            args.append(target_class)
-        if target_id:
-            where.append("target_id = ?")
-            args.append(target_id)
-        clause = ("WHERE " + " AND ".join(where)) if where else ""
-        rows = conn.execute(
-            f"SELECT id, created_at, actor, action, target_class, target_id, "
-            f"       payload, result, note, session_id "
-            f"FROM operator_audit_log {clause} "
-            f"ORDER BY id DESC LIMIT ?",
-            (*args, limit),
-        ).fetchall()
-        out = []
-        for r in rows:
-            d = dict(r)
-            # Parse JSON columns for easier UI rendering
-            for k in ("payload", "result"):
-                try:
-                    d[k] = json.loads(d[k]) if d[k] else None
-                except Exception:
-                    pass
-            out.append(d)
-        return out
+        try:
+            where = []
+            args: list = []
+            if action:
+                where.append("action = ?")
+                args.append(action)
+            if target_class:
+                where.append("target_class = ?")
+                args.append(target_class)
+            if target_id:
+                where.append("target_id = ?")
+                args.append(target_id)
+            clause = ("WHERE " + " AND ".join(where)) if where else ""
+            rows = conn.execute(
+                f"SELECT id, created_at, actor, action, target_class, target_id, "
+                f"       payload, result, note, session_id "
+                f"FROM operator_audit_log {clause} "
+                f"ORDER BY id DESC LIMIT ?",
+                (*args, limit),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                # Parse JSON columns for easier UI rendering
+                for k in ("payload", "result"):
+                    try:
+                        d[k] = json.loads(d[k]) if d[k] else None
+                    except Exception:
+                        pass
+                out.append(d)
+            return out
+        finally:
+            conn.close()
 
     rows = await asyncio.get_event_loop().run_in_executor(None, _do)
     return JSONResponse(content={"ok": True, "count": len(rows), "rows": rows})
@@ -6994,143 +7171,146 @@ async def search_fanout(request: Request, q: str, limit: int = 8):
 
     def _do():
         conn = get_db()
-        results: list[dict] = []
+        try:
+            results: list[dict] = []
 
-        # Numeric → ID shortcut row(s).  Surface insight + principle by that
-        # exact id at the top.
-        if q.isdigit():
-            qid = int(q)
+            # Numeric → ID shortcut row(s).  Surface insight + principle by that
+            # exact id at the top.
+            if q.isdigit():
+                qid = int(q)
+                try:
+                    ins = conn.execute(
+                        "SELECT id, substr(content,1,80) AS preview, project, type FROM insights WHERE id=?",
+                        (qid,),
+                    ).fetchone()
+                    if ins:
+                        results.append({
+                            "kind": "insight",
+                            "id": ins["id"],
+                            "title": f"insight #{ins['id']}",
+                            "subtitle": f"{ins['type']} · {ins['project']} · {ins['preview']}",
+                            "score": 1.0,
+                        })
+                except Exception:
+                    pass
+                try:
+                    pr = conn.execute(
+                        "SELECT id, substr(content,1,80) AS preview, project FROM principles WHERE id=?",
+                        (qid,),
+                    ).fetchone()
+                    if pr:
+                        results.append({
+                            "kind": "principle",
+                            "id": pr["id"],
+                            "title": f"principle #{pr['id']}",
+                            "subtitle": f"{pr['project']} · {pr['preview']}",
+                            "score": 1.0,
+                        })
+                except Exception:
+                    pass
+
+            # Insights — FTS5 if available, fall back to LIKE
             try:
-                ins = conn.execute(
-                    "SELECT id, substr(content,1,80) AS preview, project, type FROM insights WHERE id=?",
-                    (qid,),
-                ).fetchone()
-                if ins:
-                    results.append({
-                        "kind": "insight",
-                        "id": ins["id"],
-                        "title": f"insight #{ins['id']}",
-                        "subtitle": f"{ins['type']} · {ins['project']} · {ins['preview']}",
-                        "score": 1.0,
-                    })
+                rows = conn.execute(
+                    "SELECT i.id, substr(i.content,1,80) AS preview, i.project, i.type, "
+                    "       bm25(insights_fts) AS rank "
+                    "FROM insights_fts JOIN insights i ON i.id = insights_fts.rowid "
+                    "WHERE insights_fts MATCH ? AND i.superseded_by IS NULL "
+                    "ORDER BY rank LIMIT ?",
+                    (q, limit),
+                ).fetchall()
             except Exception:
-                pass
+                rows = conn.execute(
+                    "SELECT id, substr(content,1,80) AS preview, project, type "
+                    "FROM insights WHERE content LIKE ? AND superseded_by IS NULL "
+                    "ORDER BY confidence DESC LIMIT ?",
+                    (f"%{q}%", limit),
+                ).fetchall()
+            for r in rows:
+                results.append({
+                    "kind": "insight",
+                    "id": r["id"],
+                    "title": f"insight #{r['id']}: {r['preview']}",
+                    "subtitle": f"{r['type']} · {r['project']}",
+                })
+
+            # Principles
             try:
-                pr = conn.execute(
-                    "SELECT id, substr(content,1,80) AS preview, project FROM principles WHERE id=?",
-                    (qid,),
-                ).fetchone()
-                if pr:
+                rows = conn.execute(
+                    "SELECT id, substr(content,1,80) AS preview, project "
+                    "FROM principles WHERE content LIKE ? ORDER BY confidence DESC LIMIT ?",
+                    (f"%{q}%", limit),
+                ).fetchall()
+                for r in rows:
                     results.append({
                         "kind": "principle",
-                        "id": pr["id"],
-                        "title": f"principle #{pr['id']}",
-                        "subtitle": f"{pr['project']} · {pr['preview']}",
-                        "score": 1.0,
+                        "id": r["id"],
+                        "title": f"principle #{r['id']}: {r['preview']}",
+                        "subtitle": f"{r['project']}",
                     })
             except Exception:
                 pass
 
-        # Insights — FTS5 if available, fall back to LIKE
-        try:
-            rows = conn.execute(
-                "SELECT i.id, substr(i.content,1,80) AS preview, i.project, i.type, "
-                "       bm25(insights_fts) AS rank "
-                "FROM insights_fts JOIN insights i ON i.id = insights_fts.rowid "
-                "WHERE insights_fts MATCH ? AND i.superseded_by IS NULL "
-                "ORDER BY rank LIMIT ?",
-                (q, limit),
-            ).fetchall()
-        except Exception:
-            rows = conn.execute(
-                "SELECT id, substr(content,1,80) AS preview, project, type "
-                "FROM insights WHERE content LIKE ? AND superseded_by IS NULL "
-                "ORDER BY confidence DESC LIMIT ?",
-                (f"%{q}%", limit),
-            ).fetchall()
-        for r in rows:
-            results.append({
-                "kind": "insight",
-                "id": r["id"],
-                "title": f"insight #{r['id']}: {r['preview']}",
-                "subtitle": f"{r['type']} · {r['project']}",
-            })
+            # Sessions — by id, role, or task_summary substring
+            try:
+                rows = conn.execute(
+                    "SELECT DISTINCT session_id, role, MAX(created_at) AS latest_ts, "
+                    "       project, task_summary "
+                    "FROM token_ledger WHERE session_id IS NOT NULL AND session_id != '' "
+                    "  AND (session_id LIKE ? OR role LIKE ? OR task_summary LIKE ?) "
+                    "GROUP BY session_id ORDER BY latest_ts DESC LIMIT ?",
+                    (f"%{q}%", f"%{q}%", f"%{q}%", limit),
+                ).fetchall()
+                for r in rows:
+                    short = (r["session_id"] or "")[:12]
+                    results.append({
+                        "kind": "session",
+                        "id": r["session_id"],
+                        "title": f"session {short}…",
+                        "subtitle": f"{r['role'] or '?'} · {r['project'] or '?'} · {(r['task_summary'] or '')[:60]}",
+                    })
+            except Exception:
+                pass
 
-        # Principles
-        try:
-            rows = conn.execute(
-                "SELECT id, substr(content,1,80) AS preview, project "
-                "FROM principles WHERE content LIKE ? ORDER BY confidence DESC LIMIT ?",
-                (f"%{q}%", limit),
-            ).fetchall()
-            for r in rows:
-                results.append({
-                    "kind": "principle",
-                    "id": r["id"],
-                    "title": f"principle #{r['id']}: {r['preview']}",
-                    "subtitle": f"{r['project']}",
-                })
-        except Exception:
-            pass
+            # Entities (port/ip/file/service/etc.) — fuzzy match across types
+            try:
+                rows = conn.execute(
+                    "SELECT DISTINCT entity_type, entity AS entity_value, COUNT(*) AS mentions "
+                    "FROM entity_links WHERE entity LIKE ? "
+                    "GROUP BY entity_type, entity ORDER BY mentions DESC LIMIT ?",
+                    (f"%{q}%", limit),
+                ).fetchall()
+                for r in rows:
+                    results.append({
+                        "kind": "entity",
+                        "id": f"{r['entity_type']}/{r['entity_value']}",
+                        "title": f"{r['entity_type']}: {r['entity_value']}",
+                        "subtitle": f"{r['mentions']} mention{'s' if r['mentions'] != 1 else ''}",
+                    })
+            except Exception:
+                pass
 
-        # Sessions — by id, role, or task_summary substring
-        try:
-            rows = conn.execute(
-                "SELECT DISTINCT session_id, role, MAX(created_at) AS latest_ts, "
-                "       project, task_summary "
-                "FROM token_ledger WHERE session_id IS NOT NULL AND session_id != '' "
-                "  AND (session_id LIKE ? OR role LIKE ? OR task_summary LIKE ?) "
-                "GROUP BY session_id ORDER BY latest_ts DESC LIMIT ?",
-                (f"%{q}%", f"%{q}%", f"%{q}%", limit),
-            ).fetchall()
-            for r in rows:
-                short = (r["session_id"] or "")[:12]
-                results.append({
-                    "kind": "session",
-                    "id": r["session_id"],
-                    "title": f"session {short}…",
-                    "subtitle": f"{r['role'] or '?'} · {r['project'] or '?'} · {(r['task_summary'] or '')[:60]}",
-                })
-        except Exception:
-            pass
+            # Epics — by tag substring
+            try:
+                rows = conn.execute(
+                    "SELECT epic_tag, COUNT(*) AS count FROM insights "
+                    "WHERE epic_tag IS NOT NULL AND epic_tag != '' AND epic_tag LIKE ? "
+                    "GROUP BY epic_tag ORDER BY count DESC LIMIT ?",
+                    (f"%{q}%", limit),
+                ).fetchall()
+                for r in rows:
+                    results.append({
+                        "kind": "epic",
+                        "id": r["epic_tag"],
+                        "title": f"epic: {r['epic_tag']}",
+                        "subtitle": f"{r['count']} insight{'s' if r['count'] != 1 else ''}",
+                    })
+            except Exception:
+                pass
 
-        # Entities (port/ip/file/service/etc.) — fuzzy match across types
-        try:
-            rows = conn.execute(
-                "SELECT DISTINCT entity_type, entity AS entity_value, COUNT(*) AS mentions "
-                "FROM entity_links WHERE entity LIKE ? "
-                "GROUP BY entity_type, entity ORDER BY mentions DESC LIMIT ?",
-                (f"%{q}%", limit),
-            ).fetchall()
-            for r in rows:
-                results.append({
-                    "kind": "entity",
-                    "id": f"{r['entity_type']}/{r['entity_value']}",
-                    "title": f"{r['entity_type']}: {r['entity_value']}",
-                    "subtitle": f"{r['mentions']} mention{'s' if r['mentions'] != 1 else ''}",
-                })
-        except Exception:
-            pass
-
-        # Epics — by tag substring
-        try:
-            rows = conn.execute(
-                "SELECT epic_tag, COUNT(*) AS count FROM insights "
-                "WHERE epic_tag IS NOT NULL AND epic_tag != '' AND epic_tag LIKE ? "
-                "GROUP BY epic_tag ORDER BY count DESC LIMIT ?",
-                (f"%{q}%", limit),
-            ).fetchall()
-            for r in rows:
-                results.append({
-                    "kind": "epic",
-                    "id": r["epic_tag"],
-                    "title": f"epic: {r['epic_tag']}",
-                    "subtitle": f"{r['count']} insight{'s' if r['count'] != 1 else ''}",
-                })
-        except Exception:
-            pass
-
-        return {"ok": True, "q": q, "results": results, "total": len(results)}
+            return {"ok": True, "q": q, "results": results, "total": len(results)}
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, "/search", (time.perf_counter() - t0) * 1000)
@@ -7178,117 +7358,120 @@ async def operator_diff_since(request: Request, since: str, project: Optional[st
 
     def _do():
         conn = get_db()
-        proj_clause = "AND project = ?" if project else ""
-        proj_args: tuple = (project,) if project else ()
+        try:
+            proj_clause = "AND project = ?" if project else ""
+            proj_args: tuple = (project,) if project else ()
 
-        # ── New contradictions (insights flagged suspect_of since `since`) ──
-        contrad_rows = conn.execute(
-            f"SELECT id AS suspect_id, suspect_of AS contradicts_id, "
-            f"       substr(content, 1, 80) AS preview, suspect_reason, project "
-            f"FROM insights "
-            f"WHERE suspect_of IS NOT NULL "
-            f"  AND suspect_detected_at IS NOT NULL "
-            f"  AND suspect_detected_at >= ? {proj_clause} "
-            f"ORDER BY suspect_detected_at DESC LIMIT 10",
-            (since, *proj_args),
-        ).fetchall()
-        contrad_count = conn.execute(
-            f"SELECT COUNT(*) AS c FROM insights "
-            f"WHERE suspect_of IS NOT NULL "
-            f"  AND suspect_detected_at IS NOT NULL "
-            f"  AND suspect_detected_at >= ? {proj_clause}",
-            (since, *proj_args),
-        ).fetchone()["c"]
+            # ── New contradictions (insights flagged suspect_of since `since`) ──
+            contrad_rows = conn.execute(
+                f"SELECT id AS suspect_id, suspect_of AS contradicts_id, "
+                f"       substr(content, 1, 80) AS preview, suspect_reason, project "
+                f"FROM insights "
+                f"WHERE suspect_of IS NOT NULL "
+                f"  AND suspect_detected_at IS NOT NULL "
+                f"  AND suspect_detected_at >= ? {proj_clause} "
+                f"ORDER BY suspect_detected_at DESC LIMIT 10",
+                (since, *proj_args),
+            ).fetchall()
+            contrad_count = conn.execute(
+                f"SELECT COUNT(*) AS c FROM insights "
+                f"WHERE suspect_of IS NOT NULL "
+                f"  AND suspect_detected_at IS NOT NULL "
+                f"  AND suspect_detected_at >= ? {proj_clause}",
+                (since, *proj_args),
+            ).fetchone()["c"]
 
-        # ── New decay candidates (insights that crossed into decay window) ──
-        # An insight becomes a decay candidate once it satisfies: superseded_by
-        # IS NULL AND conf<0.5 AND age>30d AND no recall in 60d.  Approximate
-        # "newly entered decay" as insights whose verified_at >= since AND
-        # confidence < 0.5 — these are recent confidence drops.
-        decay_rows = conn.execute(
-            f"SELECT id, substr(content, 1, 80) AS preview, project, confidence "
-            f"FROM insights "
-            f"WHERE superseded_by IS NULL "
-            f"  AND verified_at IS NOT NULL AND verified_at >= ? "
-            f"  AND confidence < 0.5 {proj_clause} "
-            f"ORDER BY verified_at DESC LIMIT 10",
-            (since, *proj_args),
-        ).fetchall()
-        decay_count = conn.execute(
-            f"SELECT COUNT(*) AS c FROM insights "
-            f"WHERE superseded_by IS NULL "
-            f"  AND verified_at IS NOT NULL AND verified_at >= ? "
-            f"  AND confidence < 0.5 {proj_clause}",
-            (since, *proj_args),
-        ).fetchone()["c"]
+            # ── New decay candidates (insights that crossed into decay window) ──
+            # An insight becomes a decay candidate once it satisfies: superseded_by
+            # IS NULL AND conf<0.5 AND age>30d AND no recall in 60d.  Approximate
+            # "newly entered decay" as insights whose verified_at >= since AND
+            # confidence < 0.5 — these are recent confidence drops.
+            decay_rows = conn.execute(
+                f"SELECT id, substr(content, 1, 80) AS preview, project, confidence "
+                f"FROM insights "
+                f"WHERE superseded_by IS NULL "
+                f"  AND verified_at IS NOT NULL AND verified_at >= ? "
+                f"  AND confidence < 0.5 {proj_clause} "
+                f"ORDER BY verified_at DESC LIMIT 10",
+                (since, *proj_args),
+            ).fetchall()
+            decay_count = conn.execute(
+                f"SELECT COUNT(*) AS c FROM insights "
+                f"WHERE superseded_by IS NULL "
+                f"  AND verified_at IS NOT NULL AND verified_at >= ? "
+                f"  AND confidence < 0.5 {proj_clause}",
+                (since, *proj_args),
+            ).fetchone()["c"]
 
-        # ── New arena verdicts since ─────────────────────────────────────────
-        # arena_events uses `ts` (not created_at)
-        arena_rows = conn.execute(
-            f"SELECT id, ts AS created_at, strategy, verdict, project "
-            f"FROM arena_events WHERE ts >= ? {proj_clause} "
-            f"ORDER BY id DESC LIMIT 10",
-            (since, *proj_args),
-        ).fetchall()
-        arena_count = conn.execute(
-            f"SELECT COUNT(*) AS c FROM arena_events WHERE ts >= ? {proj_clause}",
-            (since, *proj_args),
-        ).fetchone()["c"]
+            # ── New arena verdicts since ─────────────────────────────────────────
+            # arena_events uses `ts` (not created_at)
+            arena_rows = conn.execute(
+                f"SELECT id, ts AS created_at, strategy, verdict, project "
+                f"FROM arena_events WHERE ts >= ? {proj_clause} "
+                f"ORDER BY id DESC LIMIT 10",
+                (since, *proj_args),
+            ).fetchall()
+            arena_count = conn.execute(
+                f"SELECT COUNT(*) AS c FROM arena_events WHERE ts >= ? {proj_clause}",
+                (since, *proj_args),
+            ).fetchone()["c"]
 
-        # ── New principles since ─────────────────────────────────────────────
-        principle_rows = conn.execute(
-            f"SELECT id, created_at, substr(content, 1, 80) AS preview, project "
-            f"FROM principles WHERE created_at >= ? {proj_clause} "
-            f"ORDER BY id DESC LIMIT 10",
-            (since, *proj_args),
-        ).fetchall()
-        principle_count = conn.execute(
-            f"SELECT COUNT(*) AS c FROM principles WHERE created_at >= ? {proj_clause}",
-            (since, *proj_args),
-        ).fetchone()["c"]
+            # ── New principles since ─────────────────────────────────────────────
+            principle_rows = conn.execute(
+                f"SELECT id, created_at, substr(content, 1, 80) AS preview, project "
+                f"FROM principles WHERE created_at >= ? {proj_clause} "
+                f"ORDER BY id DESC LIMIT 10",
+                (since, *proj_args),
+            ).fetchall()
+            principle_count = conn.execute(
+                f"SELECT COUNT(*) AS c FROM principles WHERE created_at >= ? {proj_clause}",
+                (since, *proj_args),
+            ).fetchone()["c"]
 
-        # ── Session ends (token_ledger entries with new session_id) ──────────
-        # token_ledger row written at session end — its created_at IS the
-        # session-end timestamp.
-        sess_rows = conn.execute(
-            f"SELECT session_id, created_at, tokens_in, tokens_out, "
-            f"       recall_hits, recall_misses, task_summary, project "
-            f"FROM token_ledger "
-            f"WHERE created_at >= ? AND session_id IS NOT NULL AND session_id != '' "
-            f"  {proj_clause} ORDER BY id DESC LIMIT 10",
-            (since, *proj_args),
-        ).fetchall()
-        sess_count = conn.execute(
-            f"SELECT COUNT(DISTINCT session_id) AS c FROM token_ledger "
-            f"WHERE created_at >= ? AND session_id IS NOT NULL AND session_id != '' {proj_clause}",
-            (since, *proj_args),
-        ).fetchone()["c"]
+            # ── Session ends (token_ledger entries with new session_id) ──────────
+            # token_ledger row written at session end — its created_at IS the
+            # session-end timestamp.
+            sess_rows = conn.execute(
+                f"SELECT session_id, created_at, tokens_in, tokens_out, "
+                f"       recall_hits, recall_misses, task_summary, project "
+                f"FROM token_ledger "
+                f"WHERE created_at >= ? AND session_id IS NOT NULL AND session_id != '' "
+                f"  {proj_clause} ORDER BY id DESC LIMIT 10",
+                (since, *proj_args),
+            ).fetchall()
+            sess_count = conn.execute(
+                f"SELECT COUNT(DISTINCT session_id) AS c FROM token_ledger "
+                f"WHERE created_at >= ? AND session_id IS NOT NULL AND session_id != '' {proj_clause}",
+                (since, *proj_args),
+            ).fetchone()["c"]
 
-        # ── Operator actions since (audit log) ───────────────────────────────
-        action_rows = conn.execute(
-            "SELECT id, created_at, actor, action, target_class, target_id "
-            "FROM operator_audit_log WHERE created_at >= ? "
-            "ORDER BY id DESC LIMIT 10",
-            (since,),
-        ).fetchall()
-        action_count = conn.execute(
-            "SELECT COUNT(*) AS c FROM operator_audit_log WHERE created_at >= ?",
-            (since,),
-        ).fetchone()["c"]
+            # ── Operator actions since (audit log) ───────────────────────────────
+            action_rows = conn.execute(
+                "SELECT id, created_at, actor, action, target_class, target_id "
+                "FROM operator_audit_log WHERE created_at >= ? "
+                "ORDER BY id DESC LIMIT 10",
+                (since,),
+            ).fetchall()
+            action_count = conn.execute(
+                "SELECT COUNT(*) AS c FROM operator_audit_log WHERE created_at >= ?",
+                (since,),
+            ).fetchone()["c"]
 
-        return {
-            "ok": True,
-            "since": since,
-            "project": project,
-            "deltas": {
-                "contradictions":   {"count": contrad_count,   "samples": [dict(r) for r in contrad_rows]},
-                "decay":            {"count": decay_count,     "samples": [dict(r) for r in decay_rows]},
-                "arena_verdicts":   {"count": arena_count,     "samples": [dict(r) for r in arena_rows]},
-                "principles":       {"count": principle_count, "samples": [dict(r) for r in principle_rows]},
-                "session_ends":     {"count": sess_count,      "samples": [dict(r) for r in sess_rows]},
-                "operator_actions": {"count": action_count,    "samples": [dict(r) for r in action_rows]},
-            },
-        }
+            return {
+                "ok": True,
+                "since": since,
+                "project": project,
+                "deltas": {
+                    "contradictions":   {"count": contrad_count,   "samples": [dict(r) for r in contrad_rows]},
+                    "decay":            {"count": decay_count,     "samples": [dict(r) for r in decay_rows]},
+                    "arena_verdicts":   {"count": arena_count,     "samples": [dict(r) for r in arena_rows]},
+                    "principles":       {"count": principle_count, "samples": [dict(r) for r in principle_rows]},
+                    "session_ends":     {"count": sess_count,      "samples": [dict(r) for r in sess_rows]},
+                    "operator_actions": {"count": action_count,    "samples": [dict(r) for r in action_rows]},
+                },
+            }
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, "/operator/diff_since", (time.perf_counter() - t0) * 1000)
@@ -7310,71 +7493,74 @@ async def operator_queues(request: Request, project: Optional[str] = None):
     def _do():
         conn = get_db()
         # Contradictions
-        proj_clause = "AND i.project = ?" if project else ""
-        proj_args: tuple = (project,) if project else ()
-        contradiction_rows = conn.execute(
-            f"SELECT i.id AS suspect_id, i.suspect_of AS contradicts_id, "
-            f"       substr(i.content, 1, 80) AS suspect_preview, "
-            f"       i.suspect_reason, i.project "
-            f"FROM insights i WHERE i.suspect_of IS NOT NULL "
-            f"AND i.superseded_by IS NULL {proj_clause} "
-            f"ORDER BY i.id DESC LIMIT 10",
-            proj_args,
-        ).fetchall()
-        contradiction_count = conn.execute(
-            f"SELECT COUNT(*) AS c FROM insights i "
-            f"WHERE i.suspect_of IS NOT NULL AND i.superseded_by IS NULL {proj_clause}",
-            proj_args,
-        ).fetchone()["c"]
+        try:
+            proj_clause = "AND i.project = ?" if project else ""
+            proj_args: tuple = (project,) if project else ()
+            contradiction_rows = conn.execute(
+                f"SELECT i.id AS suspect_id, i.suspect_of AS contradicts_id, "
+                f"       substr(i.content, 1, 80) AS suspect_preview, "
+                f"       i.suspect_reason, i.project "
+                f"FROM insights i WHERE i.suspect_of IS NOT NULL "
+                f"AND i.superseded_by IS NULL {proj_clause} "
+                f"ORDER BY i.id DESC LIMIT 10",
+                proj_args,
+            ).fetchall()
+            contradiction_count = conn.execute(
+                f"SELECT COUNT(*) AS c FROM insights i "
+                f"WHERE i.suspect_of IS NOT NULL AND i.superseded_by IS NULL {proj_clause}",
+                proj_args,
+            ).fetchone()["c"]
 
-        # Decay candidates (same query as /query/roi)
-        decay_rows = conn.execute(
-            f"SELECT id, type, substr(content, 1, 80) AS preview, project, confidence, "
-            f"       julianday('now') - julianday(created_at) AS age_days "
-            f"FROM insights "
-            f"WHERE superseded_by IS NULL AND confidence < 0.5 "
-            f"  AND (last_recalled_at IS NULL OR "
-            f"       julianday('now') - julianday(last_recalled_at) > 60) "
-            f"  AND julianday('now') - julianday(created_at) > 30 "
-            f"  {('AND project = ?' if project else '')} "
-            f"ORDER BY age_days DESC LIMIT 10",
-            proj_args,
-        ).fetchall()
-        decay_count = conn.execute(
-            f"SELECT COUNT(*) AS c FROM insights "
-            f"WHERE superseded_by IS NULL AND confidence < 0.5 "
-            f"  AND (last_recalled_at IS NULL OR "
-            f"       julianday('now') - julianday(last_recalled_at) > 60) "
-            f"  AND julianday('now') - julianday(created_at) > 30 "
-            f"  {('AND project = ?' if project else '')}",
-            proj_args,
-        ).fetchone()["c"]
+            # Decay candidates (same query as /query/roi)
+            decay_rows = conn.execute(
+                f"SELECT id, type, substr(content, 1, 80) AS preview, project, confidence, "
+                f"       julianday('now') - julianday(created_at) AS age_days "
+                f"FROM insights "
+                f"WHERE superseded_by IS NULL AND confidence < 0.5 "
+                f"  AND (last_recalled_at IS NULL OR "
+                f"       julianday('now') - julianday(last_recalled_at) > 60) "
+                f"  AND julianday('now') - julianday(created_at) > 30 "
+                f"  {('AND project = ?' if project else '')} "
+                f"ORDER BY age_days DESC LIMIT 10",
+                proj_args,
+            ).fetchall()
+            decay_count = conn.execute(
+                f"SELECT COUNT(*) AS c FROM insights "
+                f"WHERE superseded_by IS NULL AND confidence < 0.5 "
+                f"  AND (last_recalled_at IS NULL OR "
+                f"       julianday('now') - julianday(last_recalled_at) > 60) "
+                f"  AND julianday('now') - julianday(created_at) > 30 "
+                f"  {('AND project = ?' if project else '')}",
+                proj_args,
+            ).fetchone()["c"]
 
-        # Recent actions
-        recent_rows = conn.execute(
-            "SELECT id, created_at, actor, action, target_class, target_id "
-            "FROM operator_audit_log ORDER BY id DESC LIMIT 5"
-        ).fetchall()
+            # Recent actions
+            recent_rows = conn.execute(
+                "SELECT id, created_at, actor, action, target_class, target_id "
+                "FROM operator_audit_log ORDER BY id DESC LIMIT 5"
+            ).fetchall()
 
-        decay_out = []
-        for r in decay_rows:
-            d = dict(r)
-            d["age_days"] = round(d.get("age_days") or 0, 1)
-            decay_out.append(d)
+            decay_out = []
+            for r in decay_rows:
+                d = dict(r)
+                d["age_days"] = round(d.get("age_days") or 0, 1)
+                decay_out.append(d)
 
-        return {
-            "ok": True,
-            "project": project,
-            "contradictions": {
-                "count": contradiction_count,
-                "samples": [dict(r) for r in contradiction_rows],
-            },
-            "decay": {
-                "count": decay_count,
-                "samples": decay_out,
-            },
-            "recent_actions": [dict(r) for r in recent_rows],
-        }
+            return {
+                "ok": True,
+                "project": project,
+                "contradictions": {
+                    "count": contradiction_count,
+                    "samples": [dict(r) for r in contradiction_rows],
+                },
+                "decay": {
+                    "count": decay_count,
+                    "samples": decay_out,
+                },
+                "recent_actions": [dict(r) for r in recent_rows],
+            }
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     return JSONResponse(content=result)
@@ -7701,78 +7887,81 @@ async def query_graph(
 
     def _do():
         conn = get_db()
-        nodes: dict[str, dict] = {}
-        edges: list[dict] = []
-        seen_edges: set[tuple] = set()
-        frontier: list[tuple[str, str, int]] = [(focus_class, focus_id, 0)]
-        visited: set[tuple[str, str]] = set()
+        try:
+            nodes: dict[str, dict] = {}
+            edges: list[dict] = []
+            seen_edges: set[tuple] = set()
+            frontier: list[tuple[str, str, int]] = [(focus_class, focus_id, 0)]
+            visited: set[tuple[str, str]] = set()
 
-        def _add_node(kls: str, id_: str, label: str, **extras) -> str:
-            key = f"{kls}:{id_}"
-            if key not in nodes:
-                nodes[key] = {
-                    "id": key,
-                    "type": kls,
-                    "label": label[:80],
-                    "url": f"/o/{kls}/{id_}",
-                    **extras,
-                }
-            return key
+            def _add_node(kls: str, id_: str, label: str, **extras) -> str:
+                key = f"{kls}:{id_}"
+                if key not in nodes:
+                    nodes[key] = {
+                        "id": key,
+                        "type": kls,
+                        "label": label[:80],
+                        "url": f"/o/{kls}/{id_}",
+                        **extras,
+                    }
+                return key
 
-        def _add_edge(from_key: str, to_key: str, etype: str, label: str = "") -> None:
-            tup = (from_key, to_key, etype)
-            if tup in seen_edges:
-                return
-            if from_key == to_key:
-                return
-            seen_edges.add(tup)
-            edges.append({"from": from_key, "to": to_key, "type": etype, "label": label})
+            def _add_edge(from_key: str, to_key: str, etype: str, label: str = "") -> None:
+                tup = (from_key, to_key, etype)
+                if tup in seen_edges:
+                    return
+                if from_key == to_key:
+                    return
+                seen_edges.add(tup)
+                edges.append({"from": from_key, "to": to_key, "type": etype, "label": label})
 
-        def _load_insight(iid: int) -> Optional[dict]:
-            row = conn.execute(
-                "SELECT id, type, content, project, confidence, "
-                "       superseded_by, suspect_of, epic_tag, session_id "
-                "FROM insights WHERE id = ?",
-                (iid,),
-            ).fetchone()
-            return dict(row) if row else None
+            def _load_insight(iid: int) -> Optional[dict]:
+                row = conn.execute(
+                    "SELECT id, type, content, project, confidence, "
+                    "       superseded_by, suspect_of, epic_tag, session_id "
+                    "FROM insights WHERE id = ?",
+                    (iid,),
+                ).fetchone()
+                return dict(row) if row else None
 
-        def _load_principle(pid: int) -> Optional[dict]:
-            row = conn.execute(
-                "SELECT id, content, confidence, project, source_insights "
-                "FROM principles WHERE id = ?",
-                (pid,),
-            ).fetchone()
-            return dict(row) if row else None
+            def _load_principle(pid: int) -> Optional[dict]:
+                row = conn.execute(
+                    "SELECT id, content, confidence, project, source_insights "
+                    "FROM principles WHERE id = ?",
+                    (pid,),
+                ).fetchone()
+                return dict(row) if row else None
 
-        while frontier and len(nodes) < max_nodes:
-            kls, id_, hop = frontier.pop(0)
-            if (kls, id_) in visited:
-                continue
-            visited.add((kls, id_))
+            while frontier and len(nodes) < max_nodes:
+                kls, id_, hop = frontier.pop(0)
+                if (kls, id_) in visited:
+                    continue
+                visited.add((kls, id_))
 
-            # Pass frontier only when we haven't reached the depth limit yet,
-            # so newly discovered neighbours get enqueued for expansion.
-            next_frontier = frontier if hop < depth else None
-            _emit_node_edges(
-                conn, kls, id_,
-                _add_node, _add_edge,
-                frontier=next_frontier,
-                hop=hop,
-            )
+                # Pass frontier only when we haven't reached the depth limit yet,
+                # so newly discovered neighbours get enqueued for expansion.
+                next_frontier = frontier if hop < depth else None
+                _emit_node_edges(
+                    conn, kls, id_,
+                    _add_node, _add_edge,
+                    frontier=next_frontier,
+                    hop=hop,
+                )
 
-        return {
-            "ok": True,
-            "focal": {"class": focus_class, "id": focus_id},
-            "nodes": list(nodes.values()),
-            "edges": edges,
-            "meta": {
-                "nodes_returned": len(nodes),
-                "edges_returned": len(edges),
-                "depth": depth,
-                "hit_cap": len(nodes) >= max_nodes,
-            },
-        }
+            return {
+                "ok": True,
+                "focal": {"class": focus_class, "id": focus_id},
+                "nodes": list(nodes.values()),
+                "edges": edges,
+                "meta": {
+                    "nodes_returned": len(nodes),
+                    "edges_returned": len(edges),
+                    "depth": depth,
+                    "hit_cap": len(nodes) >= max_nodes,
+                },
+            }
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, "/query/graph", (time.perf_counter() - t0) * 1000)
@@ -7850,224 +8039,136 @@ async def query_graph_global(
 
     def _do():  # noqa: C901 (complexity OK — single responsibility)
         conn = get_db()
-        nodes: dict[str, dict] = {}
-        edges: list[dict] = []
-        seen_edges: set[tuple] = set()
+        try:
+            nodes: dict[str, dict] = {}
+            edges: list[dict] = []
+            seen_edges: set[tuple] = set()
 
-        def _add_node(kls: str, id_: str, label: str, **extras) -> str:
-            key = f"{kls}:{id_}"
-            if key not in nodes:
-                nodes[key] = {"id": key, "type": kls,
-                              "label": label[:120] if label else "", **extras}
-            return key
+            def _add_node(kls: str, id_: str, label: str, **extras) -> str:
+                key = f"{kls}:{id_}"
+                if key not in nodes:
+                    nodes[key] = {"id": key, "type": kls,
+                                  "label": label[:120] if label else "", **extras}
+                return key
 
-        def _add_edge(src: str, dst: str, etype: str, label: str = ""):
-            if src == dst:
-                return
-            sig = (src, dst, etype)
-            if sig in seen_edges:
-                return
-            seen_edges.add(sig)
-            edges.append({"from": src, "to": dst, "type": etype, "label": label})
+            def _add_edge(src: str, dst: str, etype: str, label: str = ""):
+                if src == dst:
+                    return
+                sig = (src, dst, etype)
+                if sig in seen_edges:
+                    return
+                seen_edges.add(sig)
+                edges.append({"from": src, "to": dst, "type": etype, "label": label})
 
-        # ── Build filter WHERE clause (same for insights + totals count) ──
-        where: list[str] = ["status = 'active' OR status IS NULL"]
-        args: list = []
-        if project:
-            where.append("project = ?")
-            args.append(project)
-        if type:
-            where.append("type = ?")
-            args.append(type)
-        if min_confidence is not None:
-            where.append("confidence >= ?")
-            args.append(float(min_confidence))
-        if since:
-            where.append("created_at >= ?")
-            args.append(since)
-        if tag:
-            where.append("tags LIKE ?")
-            args.append(f"%{tag}%")
-        if epic_tag:
-            where.append("epic_tag = ?")
-            args.append(epic_tag)
-        if role:
-            where.append("role = ?")
-            args.append(role)
-        where_sql = " AND ".join(where)
-
-        # Structural-scope clause: same filters as where_sql but WITHOUT the
-        # status predicate.  Supersede/contradiction chains are structural
-        # history — a stale/superseded endpoint (e.g. a loser insight) must
-        # still be seeded so its edge appears.  Excluding stale rows here was
-        # the root cause of supersede 29/30 (the all-stale pair loser=70 →
-        # winner=129 was dropped because loser 70 was status='stale').
-        struct_where: list[str] = []
-        struct_args: list = []
-        if project:
-            struct_where.append("project = ?")
-            struct_args.append(project)
-        if type:
-            struct_where.append("type = ?")
-            struct_args.append(type)
-        if min_confidence is not None:
-            struct_where.append("confidence >= ?")
-            struct_args.append(float(min_confidence))
-        if since:
-            struct_where.append("created_at >= ?")
-            struct_args.append(since)
-        if tag:
-            struct_where.append("tags LIKE ?")
-            struct_args.append(f"%{tag}%")
-        if role:
-            struct_where.append("role = ?")
-            struct_args.append(role)
-        struct_where_sql = (" AND ".join(struct_where)) if struct_where else "1=1"
-
-        # ── Count totals for honest elision metadata ──────────────────────
-        total_insights = conn.execute(
-            f"SELECT COUNT(*) FROM insights WHERE {where_sql}", args
-        ).fetchone()[0]
-        total_principles = conn.execute("SELECT COUNT(*) FROM principles").fetchone()[0]
-        total_sessions = conn.execute(
-            f"SELECT COUNT(DISTINCT session_id) FROM insights "
-            f"WHERE session_id IS NOT NULL AND {where_sql}", args
-        ).fetchone()[0]
-        total_epics = conn.execute(
-            f"SELECT COUNT(DISTINCT epic_tag) FROM insights "
-            f"WHERE epic_tag IS NOT NULL AND {where_sql}", args
-        ).fetchone()[0]
-
-        # ── Build want-set from include_* flags ──────────────────────────
-        # entity_link is handled separately (hub-only filter in step 4).
-        # In overview mode, session_member / epic_member edges are SUPPRESSED:
-        # sessions/epics become collapsed cluster nodes (one node each) and the
-        # high-cardinality membership edges are hidden behind the cluster.  The
-        # member edges (and the per-member insight seeding) are reachable via
-        # cluster expand-on-demand (focal focus_class=session|epic).
-        want: set[str] = {"promoted_to"}
-        if not overview:
-            want.add("session_member")
-            want.add("epic_member")
-        if include_supersedes:
-            want.add("supersede")
-        if include_contradictions:
-            want.add("contradiction")
-
-        # Cluster bookkeeping (overview only): count member edges hidden behind
-        # each collapsed cluster node so the UI can disclose the elision.
-        collapsed_session_count = 0
-        collapsed_epic_count = 0
-        collapsed_member_edges_hidden = 0
-
-        # ── Step 1: Seed ALL structural endpoints FIRST (never truncate) ──
-        # Plan principle #4: "structural skeleton is NEVER truncated."
-        # We pull every insight that participates in ANY structural edge —
-        # supersede (winner + loser), contradiction (suspect + target),
-        # session members, epic members — plus all principles (promoted_to).
-        # This guarantees the full supersede/contradiction/promoted_to/
-        # session_member/epic_member edge sets appear in global.
-
-        def _seed_insight(iid: int) -> None:
-            """Add a single insight node by id (no-op if already present)."""
-            key = f"insight:{iid}"
-            if key in nodes:
-                return
-            r = conn.execute(
-                "SELECT id, substr(content,1,90) AS preview, project, type, confidence "
-                "FROM insights WHERE id = ?",
-                (iid,),
-            ).fetchone()
-            if r:
-                r = dict(r)
-                _add_node(
-                    "insight", str(r["id"]), r["preview"],
-                    project=r.get("project"),
-                    confidence=r.get("confidence"),
-                    insight_type=r.get("type"),
-                )
-
-        # Supersede: both winner and loser.  NO status filter (struct_where_sql)
-        # — a superseded loser is status='stale'/'superseded' by definition, and
-        # excluding it would drop the very edge we want to show.  Both endpoints
-        # are seeded UPFRONT so the emission pass finds them in the snapshot.
-        if include_supersedes:
-            for row in conn.execute(
-                f"SELECT id, superseded_by FROM insights "
-                f"WHERE superseded_by IS NOT NULL AND {struct_where_sql}",
-                struct_args,
-            ).fetchall():
-                _seed_insight(row["id"])
-                _seed_insight(row["superseded_by"])
-
-        # Contradiction: both suspect and target.  NO status filter.
-        if include_contradictions:
-            for row in conn.execute(
-                f"SELECT id, suspect_of FROM insights "
-                f"WHERE suspect_of IS NOT NULL AND {struct_where_sql}",
-                struct_args,
-            ).fetchall():
-                _seed_insight(row["id"])
-                _seed_insight(row["suspect_of"])
-
-        # All principles (promoted_to) + their source insights
-        if include_principles:
-            p_where: list[str] = []
-            p_args: list = []
+            # ── Build filter WHERE clause (same for insights + totals count) ──
+            where: list[str] = ["status = 'active' OR status IS NULL"]
+            args: list = []
             if project:
-                p_where.append("project = ?")
-                p_args.append(project)
+                where.append("project = ?")
+                args.append(project)
+            if type:
+                where.append("type = ?")
+                args.append(type)
             if min_confidence is not None:
-                p_where.append("confidence >= ?")
-                p_args.append(float(min_confidence))
-            p_sql = ("WHERE " + " AND ".join(p_where)) if p_where else ""
-            for pr in conn.execute(
-                f"SELECT id, substr(content,1,90) AS preview, project, "
-                f"       confidence, source_insights "
-                f"FROM principles {p_sql} ORDER BY confidence DESC",
-                p_args,
-            ).fetchall():
-                pr = dict(pr)
-                _add_node(
-                    "principle", str(pr["id"]), pr["preview"],
-                    project=pr.get("project"),
-                    confidence=pr.get("confidence"),
-                )
-                if pr.get("source_insights"):
-                    for sid in str(pr["source_insights"]).split(","):
-                        sid = sid.strip()
-                        if sid.isdigit():
-                            _seed_insight(int(sid))
+                where.append("confidence >= ?")
+                args.append(float(min_confidence))
+            if since:
+                where.append("created_at >= ?")
+                args.append(since)
+            if tag:
+                where.append("tags LIKE ?")
+                args.append(f"%{tag}%")
+            if epic_tag:
+                where.append("epic_tag = ?")
+                args.append(epic_tag)
+            if role:
+                where.append("role = ?")
+                args.append(role)
+            where_sql = " AND ".join(where)
 
-        # All sessions (distinct, subject to filter).
-        #   overview: emit ONE collapsed cluster node per session carrying
-        #             member_count + collapsed=true; do NOT seed members nor
-        #             emit member edges (expand on-demand via focal).
-        #   full:     emit the session node + every member insight (member
-        #             edges are emitted later in the structural drain).
-        for sr in conn.execute(
-            f"SELECT session_id, COUNT(*) AS member_count FROM insights "
-            f"WHERE session_id IS NOT NULL AND {where_sql} "
-            f"GROUP BY session_id",
-            args,
-        ).fetchall():
-            sess_id = sr["session_id"]
-            member_count = sr["member_count"]
-            short = sess_id[:12] + ("…" if len(sess_id) > 12 else "")
-            if overview:
-                _add_node(
-                    "session", sess_id, f"session {short}",
-                    collapsed=True, member_count=member_count,
-                )
-                collapsed_session_count += 1
-                collapsed_member_edges_hidden += member_count
-            else:
-                _add_node("session", sess_id, f"session {short}")
-                for r in conn.execute(
-                    f"SELECT id, substr(content,1,90) AS preview, project, type, confidence "
-                    f"FROM insights WHERE session_id = ? AND {where_sql}",
-                    [sess_id] + args,
-                ).fetchall():
+            # Structural-scope clause: same filters as where_sql but WITHOUT the
+            # status predicate.  Supersede/contradiction chains are structural
+            # history — a stale/superseded endpoint (e.g. a loser insight) must
+            # still be seeded so its edge appears.  Excluding stale rows here was
+            # the root cause of supersede 29/30 (the all-stale pair loser=70 →
+            # winner=129 was dropped because loser 70 was status='stale').
+            struct_where: list[str] = []
+            struct_args: list = []
+            if project:
+                struct_where.append("project = ?")
+                struct_args.append(project)
+            if type:
+                struct_where.append("type = ?")
+                struct_args.append(type)
+            if min_confidence is not None:
+                struct_where.append("confidence >= ?")
+                struct_args.append(float(min_confidence))
+            if since:
+                struct_where.append("created_at >= ?")
+                struct_args.append(since)
+            if tag:
+                struct_where.append("tags LIKE ?")
+                struct_args.append(f"%{tag}%")
+            if role:
+                struct_where.append("role = ?")
+                struct_args.append(role)
+            struct_where_sql = (" AND ".join(struct_where)) if struct_where else "1=1"
+
+            # ── Count totals for honest elision metadata ──────────────────────
+            total_insights = conn.execute(
+                f"SELECT COUNT(*) FROM insights WHERE {where_sql}", args
+            ).fetchone()[0]
+            total_principles = conn.execute("SELECT COUNT(*) FROM principles").fetchone()[0]
+            total_sessions = conn.execute(
+                f"SELECT COUNT(DISTINCT session_id) FROM insights "
+                f"WHERE session_id IS NOT NULL AND {where_sql}", args
+            ).fetchone()[0]
+            total_epics = conn.execute(
+                f"SELECT COUNT(DISTINCT epic_tag) FROM insights "
+                f"WHERE epic_tag IS NOT NULL AND {where_sql}", args
+            ).fetchone()[0]
+
+            # ── Build want-set from include_* flags ──────────────────────────
+            # entity_link is handled separately (hub-only filter in step 4).
+            # In overview mode, session_member / epic_member edges are SUPPRESSED:
+            # sessions/epics become collapsed cluster nodes (one node each) and the
+            # high-cardinality membership edges are hidden behind the cluster.  The
+            # member edges (and the per-member insight seeding) are reachable via
+            # cluster expand-on-demand (focal focus_class=session|epic).
+            want: set[str] = {"promoted_to"}
+            if not overview:
+                want.add("session_member")
+                want.add("epic_member")
+            if include_supersedes:
+                want.add("supersede")
+            if include_contradictions:
+                want.add("contradiction")
+
+            # Cluster bookkeeping (overview only): count member edges hidden behind
+            # each collapsed cluster node so the UI can disclose the elision.
+            collapsed_session_count = 0
+            collapsed_epic_count = 0
+            collapsed_member_edges_hidden = 0
+
+            # ── Step 1: Seed ALL structural endpoints FIRST (never truncate) ──
+            # Plan principle #4: "structural skeleton is NEVER truncated."
+            # We pull every insight that participates in ANY structural edge —
+            # supersede (winner + loser), contradiction (suspect + target),
+            # session members, epic members — plus all principles (promoted_to).
+            # This guarantees the full supersede/contradiction/promoted_to/
+            # session_member/epic_member edge sets appear in global.
+
+            def _seed_insight(iid: int) -> None:
+                """Add a single insight node by id (no-op if already present)."""
+                key = f"insight:{iid}"
+                if key in nodes:
+                    return
+                r = conn.execute(
+                    "SELECT id, substr(content,1,90) AS preview, project, type, confidence "
+                    "FROM insights WHERE id = ?",
+                    (iid,),
+                ).fetchone()
+                if r:
                     r = dict(r)
                     _add_node(
                         "insight", str(r["id"]), r["preview"],
@@ -8076,29 +8177,86 @@ async def query_graph_global(
                         insight_type=r.get("type"),
                     )
 
-        # All epics (distinct, subject to filter).  Same overview/full split.
-        if include_epics:
-            for er in conn.execute(
-                f"SELECT epic_tag, COUNT(*) AS member_count FROM insights "
-                f"WHERE epic_tag IS NOT NULL AND epic_tag != '' AND {where_sql} "
-                f"GROUP BY epic_tag ORDER BY epic_tag",
+            # Supersede: both winner and loser.  NO status filter (struct_where_sql)
+            # — a superseded loser is status='stale'/'superseded' by definition, and
+            # excluding it would drop the very edge we want to show.  Both endpoints
+            # are seeded UPFRONT so the emission pass finds them in the snapshot.
+            if include_supersedes:
+                for row in conn.execute(
+                    f"SELECT id, superseded_by FROM insights "
+                    f"WHERE superseded_by IS NOT NULL AND {struct_where_sql}",
+                    struct_args,
+                ).fetchall():
+                    _seed_insight(row["id"])
+                    _seed_insight(row["superseded_by"])
+
+            # Contradiction: both suspect and target.  NO status filter.
+            if include_contradictions:
+                for row in conn.execute(
+                    f"SELECT id, suspect_of FROM insights "
+                    f"WHERE suspect_of IS NOT NULL AND {struct_where_sql}",
+                    struct_args,
+                ).fetchall():
+                    _seed_insight(row["id"])
+                    _seed_insight(row["suspect_of"])
+
+            # All principles (promoted_to) + their source insights
+            if include_principles:
+                p_where: list[str] = []
+                p_args: list = []
+                if project:
+                    p_where.append("project = ?")
+                    p_args.append(project)
+                if min_confidence is not None:
+                    p_where.append("confidence >= ?")
+                    p_args.append(float(min_confidence))
+                p_sql = ("WHERE " + " AND ".join(p_where)) if p_where else ""
+                for pr in conn.execute(
+                    f"SELECT id, substr(content,1,90) AS preview, project, "
+                    f"       confidence, source_insights "
+                    f"FROM principles {p_sql} ORDER BY confidence DESC",
+                    p_args,
+                ).fetchall():
+                    pr = dict(pr)
+                    _add_node(
+                        "principle", str(pr["id"]), pr["preview"],
+                        project=pr.get("project"),
+                        confidence=pr.get("confidence"),
+                    )
+                    if pr.get("source_insights"):
+                        for sid in str(pr["source_insights"]).split(","):
+                            sid = sid.strip()
+                            if sid.isdigit():
+                                _seed_insight(int(sid))
+
+            # All sessions (distinct, subject to filter).
+            #   overview: emit ONE collapsed cluster node per session carrying
+            #             member_count + collapsed=true; do NOT seed members nor
+            #             emit member edges (expand on-demand via focal).
+            #   full:     emit the session node + every member insight (member
+            #             edges are emitted later in the structural drain).
+            for sr in conn.execute(
+                f"SELECT session_id, COUNT(*) AS member_count FROM insights "
+                f"WHERE session_id IS NOT NULL AND {where_sql} "
+                f"GROUP BY session_id",
                 args,
             ).fetchall():
-                etag = er["epic_tag"]
-                member_count = er["member_count"]
+                sess_id = sr["session_id"]
+                member_count = sr["member_count"]
+                short = sess_id[:12] + ("…" if len(sess_id) > 12 else "")
                 if overview:
                     _add_node(
-                        "epic", etag, f"epic: {etag}",
+                        "session", sess_id, f"session {short}",
                         collapsed=True, member_count=member_count,
                     )
-                    collapsed_epic_count += 1
+                    collapsed_session_count += 1
                     collapsed_member_edges_hidden += member_count
                 else:
-                    _add_node("epic", etag, f"epic: {etag}")
+                    _add_node("session", sess_id, f"session {short}")
                     for r in conn.execute(
                         f"SELECT id, substr(content,1,90) AS preview, project, type, confidence "
-                        f"FROM insights WHERE epic_tag = ? AND {where_sql}",
-                        [etag] + args,
+                        f"FROM insights WHERE session_id = ? AND {where_sql}",
+                        [sess_id] + args,
                     ).fetchall():
                         r = dict(r)
                         _add_node(
@@ -8108,125 +8266,274 @@ async def query_graph_global(
                             insight_type=r.get("type"),
                         )
 
-        # ── Emit all structural edges for the seeded nodes ────────────────
-        # WORKLIST DRAIN (not a one-shot snapshot): _emit_node_edges can ADD
-        # new structural endpoints DURING emission (e.g. a winner discovered
-        # while emitting its loser, then that winner's OTHER loser).  A snapshot
-        # taken before emission would miss those — this was the second cause of
-        # the supersede 29/30 gap.  We process a worklist and enqueue any newly
-        # added insight/principle node until the structural closure is complete.
-        emitted: set[str] = set()
-        worklist: list[str] = [
-            k for k in nodes
-            if k.split(":", 1)[0] in ("insight", "principle")
-        ]
-        while worklist:
-            key = worklist.pop()
-            if key in emitted:
-                continue
-            emitted.add(key)
-            parts = key.split(":", 1)
-            if len(parts) != 2:
-                continue
-            kls_k, id_k = parts
-            if kls_k not in ("insight", "principle"):
-                continue
-            before = set(nodes.keys())
-            _emit_node_edges(
-                conn, kls_k, id_k,
-                _add_node, _add_edge,
-                frontier=None,   # global mode — no BFS expansion
-                hop=0,
-                want=want,
+            # All epics (distinct, subject to filter).  Same overview/full split.
+            if include_epics:
+                for er in conn.execute(
+                    f"SELECT epic_tag, COUNT(*) AS member_count FROM insights "
+                    f"WHERE epic_tag IS NOT NULL AND epic_tag != '' AND {where_sql} "
+                    f"GROUP BY epic_tag ORDER BY epic_tag",
+                    args,
+                ).fetchall():
+                    etag = er["epic_tag"]
+                    member_count = er["member_count"]
+                    if overview:
+                        _add_node(
+                            "epic", etag, f"epic: {etag}",
+                            collapsed=True, member_count=member_count,
+                        )
+                        collapsed_epic_count += 1
+                        collapsed_member_edges_hidden += member_count
+                    else:
+                        _add_node("epic", etag, f"epic: {etag}")
+                        for r in conn.execute(
+                            f"SELECT id, substr(content,1,90) AS preview, project, type, confidence "
+                            f"FROM insights WHERE epic_tag = ? AND {where_sql}",
+                            [etag] + args,
+                        ).fetchall():
+                            r = dict(r)
+                            _add_node(
+                                "insight", str(r["id"]), r["preview"],
+                                project=r.get("project"),
+                                confidence=r.get("confidence"),
+                                insight_type=r.get("type"),
+                            )
+
+            # ── Emit all structural edges for the seeded nodes ────────────────
+            # WORKLIST DRAIN (not a one-shot snapshot): _emit_node_edges can ADD
+            # new structural endpoints DURING emission (e.g. a winner discovered
+            # while emitting its loser, then that winner's OTHER loser).  A snapshot
+            # taken before emission would miss those — this was the second cause of
+            # the supersede 29/30 gap.  We process a worklist and enqueue any newly
+            # added insight/principle node until the structural closure is complete.
+            emitted: set[str] = set()
+            worklist: list[str] = [
+                k for k in nodes
+                if k.split(":", 1)[0] in ("insight", "principle")
+            ]
+            while worklist:
+                key = worklist.pop()
+                if key in emitted:
+                    continue
+                emitted.add(key)
+                parts = key.split(":", 1)
+                if len(parts) != 2:
+                    continue
+                kls_k, id_k = parts
+                if kls_k not in ("insight", "principle"):
+                    continue
+                before = set(nodes.keys())
+                _emit_node_edges(
+                    conn, kls_k, id_k,
+                    _add_node, _add_edge,
+                    frontier=None,   # global mode — no BFS expansion
+                    hop=0,
+                    want=want,
+                )
+                # Enqueue any newly added structural nodes for their own emission.
+                for new_key in set(nodes.keys()) - before:
+                    if (new_key not in emitted
+                            and new_key.split(":", 1)[0] in ("insight", "principle")):
+                        worklist.append(new_key)
+
+            # Record how many nodes we have after fully seeding the structural skeleton.
+            structural_node_count = len(nodes)
+
+            # ── Step 2: Top-up with degree-ranked insights (fill remaining budget) ─
+            # The structural skeleton is ALWAYS complete regardless of max_nodes.
+            # The effective node budget is the structural floor PLUS whatever
+            # max_nodes allows on top (never less than the floor — max_nodes only
+            # governs the non-structural tail).  We split the headroom between
+            # top-up insights and hub entities.
+            hub_entity_budget = 0 if overview else 250
+            headroom = max(0, max_nodes - structural_node_count)
+            if overview:
+                # Overview = backbone only.  No degree-ranked insight top-up and no
+                # hub entities — the structural skeleton plus collapsed clusters IS
+                # the view.  This keeps the node count at the structural floor
+                # (target ≤ ~250) and removes the entity layer entirely.
+                topup_budget = 0
+            else:
+                # Give insight top-up the headroom not reserved for hub entities, but
+                # always allow at least a small insight top-up so hub-entity edges
+                # have member insights to attach to even when max_nodes is tight.
+                topup_budget = max(headroom - hub_entity_budget, min(headroom, 50))
+
+            if topup_budget > 0:
+                ranked_rows = conn.execute(
+                    f"""
+                    SELECT i.id,
+                           substr(i.content, 1, 90) AS preview,
+                           i.project, i.type, i.confidence, i.session_id,
+                           COALESCE(el.link_count, 0)
+                             + CASE WHEN i.superseded_by IS NOT NULL THEN 1 ELSE 0 END
+                             + CASE WHEN i.suspect_of    IS NOT NULL THEN 1 ELSE 0 END
+                             + CASE WHEN i.session_id    IS NOT NULL THEN 1 ELSE 0 END
+                             + CASE WHEN i.epic_tag      IS NOT NULL THEN 1 ELSE 0 END
+                             AS degree
+                    FROM insights i
+                    LEFT JOIN (
+                        SELECT insight_id, COUNT(*) AS link_count
+                        FROM entity_links GROUP BY insight_id
+                    ) el ON el.insight_id = i.id
+                    WHERE {where_sql}
+                    ORDER BY degree DESC, i.confidence DESC
+                    """,
+                    args,
+                ).fetchall()
+                added = 0
+                for r in ranked_rows:
+                    if added >= topup_budget:
+                        break
+                    r = dict(r)
+                    key = f"insight:{r['id']}"
+                    if key not in nodes:
+                        _add_node(
+                            "insight", str(r["id"]), r["preview"],
+                            project=r.get("project"),
+                            confidence=r.get("confidence"),
+                            insight_type=r.get("type"),
+                        )
+                        # Emit structural edges for this newly added insight too
+                        _emit_node_edges(
+                            conn, "insight", str(r["id"]),
+                            _add_node, _add_edge,
+                            frontier=None,
+                            hop=0,
+                            want=want,
+                        )
+                        added += 1
+
+            # nodes_total estimate (before hub entities are appended)
+            _nodes_total_estimate = (total_insights + total_principles
+                                     + total_sessions + total_epics)
+
+            if not nodes:
+                return {
+                    "ok": True,
+                    "nodes": [], "edges": [], "focal": None,
+                    "meta": {
+                        "nodes_returned": 0, "edges_returned": 0,
+                        "nodes_total": _nodes_total_estimate,
+                        "edges_total": 0,
+                        "global": True,
+                        "view": view,
+                        "collapsed_clusters": {
+                            "sessions": collapsed_session_count,
+                            "epics": collapsed_epic_count,
+                            "member_edges_hidden": collapsed_member_edges_hidden,
+                        },
+                        "filters_applied": {
+                            "project": project, "type": type,
+                            "min_confidence": min_confidence, "since": since,
+                            "tag": tag, "entity_type": entity_type,
+                            "epic_tag": epic_tag, "role": role,
+                            "view": view,
+                        },
+                    },
+                }
+
+            # ── Step 3: Hub entity nodes (degree ≥ 2 among all insight nodes) ─
+            # Singletons excluded; hubs ranked by degree; capped at hub_entity_budget.
+            if include_entities:
+                sel_iids = [int(k.split(":")[1]) for k in nodes if k.startswith("insight:")]
+                if sel_iids:
+                    placeholders = ",".join("?" * len(sel_iids))
+                    et_where = f"insight_id IN ({placeholders})"
+                    et_args = list(sel_iids)
+                    if entity_type:
+                        et_where += " AND entity_type = ?"
+                        et_args.append(entity_type)
+                    hub_rows = conn.execute(
+                        f"SELECT entity_type, entity AS entity_value, "
+                        f"       COUNT(DISTINCT insight_id) AS degree "
+                        f"FROM entity_links "
+                        f"WHERE {et_where} "
+                        f"GROUP BY entity_type, entity_value "
+                        f"HAVING degree >= 2 "
+                        f"ORDER BY degree DESC LIMIT ?",
+                        et_args + [hub_entity_budget],
+                    ).fetchall()
+                    for hr in hub_rows:
+                        hr = dict(hr)
+                        ent_id = f"{hr['entity_type']}/{hr['entity_value']}"
+                        ent_key = _add_node(
+                            "entity", ent_id, hr["entity_value"],
+                            entity_type=hr["entity_type"],
+                        )
+                        for elink in conn.execute(
+                            f"SELECT insight_id FROM entity_links "
+                            f"WHERE entity_type = ? AND entity = ? "
+                            f"AND insight_id IN ({placeholders})",
+                            [hr["entity_type"], hr["entity_value"]] + sel_iids,
+                        ).fetchall():
+                            src_key = f"insight:{elink['insight_id']}"
+                            if src_key in nodes:
+                                _add_edge(src_key, ent_key, "entity_link", hr["entity_type"])
+
+            # ── Step 5: Count totals for honest elision metadata ─────────────
+            # Count total possible structural edges (for meta reporting)
+            total_supersede_edges = conn.execute(
+                f"SELECT COUNT(*) FROM insights "
+                f"WHERE superseded_by IS NOT NULL AND {where_sql}", args
+            ).fetchone()[0]
+            total_contradiction_edges = conn.execute(
+                f"SELECT COUNT(*) FROM insights "
+                f"WHERE suspect_of IS NOT NULL AND {where_sql}", args
+            ).fetchone()[0]
+            total_promoted_edges = conn.execute(
+                "SELECT COUNT(*) FROM ("
+                "  SELECT source_insights FROM principles WHERE source_insights IS NOT NULL"
+                ") sub"
+            ).fetchone()[0]
+            # entity_links count among selected insights for a more accurate total
+            _sel_iids_for_count = [
+                int(k.split(":")[1]) for k in nodes if k.startswith("insight:")
+            ]
+            if _sel_iids_for_count and include_entities:
+                _ph = ",".join("?" * len(_sel_iids_for_count))
+                _et_clause = f"insight_id IN ({_ph})"
+                if entity_type:
+                    _et_clause += " AND entity_type = ?"
+                    _sel_iids_for_count.append(entity_type)
+                total_entity_edges = conn.execute(
+                    f"SELECT COUNT(*) FROM entity_links WHERE {_et_clause}",
+                    _sel_iids_for_count,
+                ).fetchone()[0]
+            else:
+                total_entity_edges = 0
+            total_edges_est = max(
+                len(edges),
+                total_supersede_edges
+                + total_contradiction_edges
+                + total_promoted_edges
+                + total_entity_edges,
             )
-            # Enqueue any newly added structural nodes for their own emission.
-            for new_key in set(nodes.keys()) - before:
-                if (new_key not in emitted
-                        and new_key.split(":", 1)[0] in ("insight", "principle")):
-                    worklist.append(new_key)
 
-        # Record how many nodes we have after fully seeding the structural skeleton.
-        structural_node_count = len(nodes)
+            # Per-kind edge counts in result
+            edge_kinds: dict[str, int] = {}
+            for e in edges:
+                edge_kinds[e["type"]] = edge_kinds.get(e["type"], 0) + 1
 
-        # ── Step 2: Top-up with degree-ranked insights (fill remaining budget) ─
-        # The structural skeleton is ALWAYS complete regardless of max_nodes.
-        # The effective node budget is the structural floor PLUS whatever
-        # max_nodes allows on top (never less than the floor — max_nodes only
-        # governs the non-structural tail).  We split the headroom between
-        # top-up insights and hub entities.
-        hub_entity_budget = 0 if overview else 250
-        headroom = max(0, max_nodes - structural_node_count)
-        if overview:
-            # Overview = backbone only.  No degree-ranked insight top-up and no
-            # hub entities — the structural skeleton plus collapsed clusters IS
-            # the view.  This keeps the node count at the structural floor
-            # (target ≤ ~250) and removes the entity layer entirely.
-            topup_budget = 0
-        else:
-            # Give insight top-up the headroom not reserved for hub entities, but
-            # always allow at least a small insight top-up so hub-entity edges
-            # have member insights to attach to even when max_nodes is tight.
-            topup_budget = max(headroom - hub_entity_budget, min(headroom, 50))
-
-        if topup_budget > 0:
-            ranked_rows = conn.execute(
-                f"""
-                SELECT i.id,
-                       substr(i.content, 1, 90) AS preview,
-                       i.project, i.type, i.confidence, i.session_id,
-                       COALESCE(el.link_count, 0)
-                         + CASE WHEN i.superseded_by IS NOT NULL THEN 1 ELSE 0 END
-                         + CASE WHEN i.suspect_of    IS NOT NULL THEN 1 ELSE 0 END
-                         + CASE WHEN i.session_id    IS NOT NULL THEN 1 ELSE 0 END
-                         + CASE WHEN i.epic_tag      IS NOT NULL THEN 1 ELSE 0 END
-                         AS degree
-                FROM insights i
-                LEFT JOIN (
-                    SELECT insight_id, COUNT(*) AS link_count
-                    FROM entity_links GROUP BY insight_id
-                ) el ON el.insight_id = i.id
-                WHERE {where_sql}
-                ORDER BY degree DESC, i.confidence DESC
-                """,
-                args,
-            ).fetchall()
-            added = 0
-            for r in ranked_rows:
-                if added >= topup_budget:
-                    break
-                r = dict(r)
-                key = f"insight:{r['id']}"
-                if key not in nodes:
-                    _add_node(
-                        "insight", str(r["id"]), r["preview"],
-                        project=r.get("project"),
-                        confidence=r.get("confidence"),
-                        insight_type=r.get("type"),
-                    )
-                    # Emit structural edges for this newly added insight too
-                    _emit_node_edges(
-                        conn, "insight", str(r["id"]),
-                        _add_node, _add_edge,
-                        frontier=None,
-                        hop=0,
-                        want=want,
-                    )
-                    added += 1
-
-        # nodes_total estimate (before hub entities are appended)
-        _nodes_total_estimate = (total_insights + total_principles
-                                 + total_sessions + total_epics)
-
-        if not nodes:
             return {
                 "ok": True,
-                "nodes": [], "edges": [], "focal": None,
+                "nodes": list(nodes.values()),
+                "edges": edges,
+                "focal": None,
                 "meta": {
-                    "nodes_returned": 0, "edges_returned": 0,
-                    "nodes_total": _nodes_total_estimate,
-                    "edges_total": 0,
+                    "nodes_returned": len(nodes),
+                    # Clamp so nodes_total is never < nodes_returned (structural
+                    # expansion can add nodes beyond the pre-expansion estimate).
+                    "nodes_total": max(len(nodes), _nodes_total_estimate),
+                    "edges_returned": len(edges),
+                    "edges_total": total_edges_est,
+                    "hit_cap": len(nodes) >= max_nodes,
+                    "edge_kinds": edge_kinds,
                     "global": True,
                     "view": view,
+                    # Cluster disclosure (overview only): how many session/epic
+                    # cluster nodes are collapsed and how many member edges are
+                    # hidden behind them.  In full view these are all 0 (members
+                    # are materialized as individual edges).
                     "collapsed_clusters": {
                         "sessions": collapsed_session_count,
                         "epics": collapsed_epic_count,
@@ -8237,132 +8544,17 @@ async def query_graph_global(
                         "min_confidence": min_confidence, "since": since,
                         "tag": tag, "entity_type": entity_type,
                         "epic_tag": epic_tag, "role": role,
+                        "include_supersedes": include_supersedes,
+                        "include_contradictions": include_contradictions,
+                        "include_entities": include_entities,
+                        "include_principles": include_principles,
+                        "include_epics": include_epics,
                         "view": view,
                     },
                 },
             }
-
-        # ── Step 3: Hub entity nodes (degree ≥ 2 among all insight nodes) ─
-        # Singletons excluded; hubs ranked by degree; capped at hub_entity_budget.
-        if include_entities:
-            sel_iids = [int(k.split(":")[1]) for k in nodes if k.startswith("insight:")]
-            if sel_iids:
-                placeholders = ",".join("?" * len(sel_iids))
-                et_where = f"insight_id IN ({placeholders})"
-                et_args = list(sel_iids)
-                if entity_type:
-                    et_where += " AND entity_type = ?"
-                    et_args.append(entity_type)
-                hub_rows = conn.execute(
-                    f"SELECT entity_type, entity AS entity_value, "
-                    f"       COUNT(DISTINCT insight_id) AS degree "
-                    f"FROM entity_links "
-                    f"WHERE {et_where} "
-                    f"GROUP BY entity_type, entity_value "
-                    f"HAVING degree >= 2 "
-                    f"ORDER BY degree DESC LIMIT ?",
-                    et_args + [hub_entity_budget],
-                ).fetchall()
-                for hr in hub_rows:
-                    hr = dict(hr)
-                    ent_id = f"{hr['entity_type']}/{hr['entity_value']}"
-                    ent_key = _add_node(
-                        "entity", ent_id, hr["entity_value"],
-                        entity_type=hr["entity_type"],
-                    )
-                    for elink in conn.execute(
-                        f"SELECT insight_id FROM entity_links "
-                        f"WHERE entity_type = ? AND entity = ? "
-                        f"AND insight_id IN ({placeholders})",
-                        [hr["entity_type"], hr["entity_value"]] + sel_iids,
-                    ).fetchall():
-                        src_key = f"insight:{elink['insight_id']}"
-                        if src_key in nodes:
-                            _add_edge(src_key, ent_key, "entity_link", hr["entity_type"])
-
-        # ── Step 5: Count totals for honest elision metadata ─────────────
-        # Count total possible structural edges (for meta reporting)
-        total_supersede_edges = conn.execute(
-            f"SELECT COUNT(*) FROM insights "
-            f"WHERE superseded_by IS NOT NULL AND {where_sql}", args
-        ).fetchone()[0]
-        total_contradiction_edges = conn.execute(
-            f"SELECT COUNT(*) FROM insights "
-            f"WHERE suspect_of IS NOT NULL AND {where_sql}", args
-        ).fetchone()[0]
-        total_promoted_edges = conn.execute(
-            "SELECT COUNT(*) FROM ("
-            "  SELECT source_insights FROM principles WHERE source_insights IS NOT NULL"
-            ") sub"
-        ).fetchone()[0]
-        # entity_links count among selected insights for a more accurate total
-        _sel_iids_for_count = [
-            int(k.split(":")[1]) for k in nodes if k.startswith("insight:")
-        ]
-        if _sel_iids_for_count and include_entities:
-            _ph = ",".join("?" * len(_sel_iids_for_count))
-            _et_clause = f"insight_id IN ({_ph})"
-            if entity_type:
-                _et_clause += " AND entity_type = ?"
-                _sel_iids_for_count.append(entity_type)
-            total_entity_edges = conn.execute(
-                f"SELECT COUNT(*) FROM entity_links WHERE {_et_clause}",
-                _sel_iids_for_count,
-            ).fetchone()[0]
-        else:
-            total_entity_edges = 0
-        total_edges_est = max(
-            len(edges),
-            total_supersede_edges
-            + total_contradiction_edges
-            + total_promoted_edges
-            + total_entity_edges,
-        )
-
-        # Per-kind edge counts in result
-        edge_kinds: dict[str, int] = {}
-        for e in edges:
-            edge_kinds[e["type"]] = edge_kinds.get(e["type"], 0) + 1
-
-        return {
-            "ok": True,
-            "nodes": list(nodes.values()),
-            "edges": edges,
-            "focal": None,
-            "meta": {
-                "nodes_returned": len(nodes),
-                # Clamp so nodes_total is never < nodes_returned (structural
-                # expansion can add nodes beyond the pre-expansion estimate).
-                "nodes_total": max(len(nodes), _nodes_total_estimate),
-                "edges_returned": len(edges),
-                "edges_total": total_edges_est,
-                "hit_cap": len(nodes) >= max_nodes,
-                "edge_kinds": edge_kinds,
-                "global": True,
-                "view": view,
-                # Cluster disclosure (overview only): how many session/epic
-                # cluster nodes are collapsed and how many member edges are
-                # hidden behind them.  In full view these are all 0 (members
-                # are materialized as individual edges).
-                "collapsed_clusters": {
-                    "sessions": collapsed_session_count,
-                    "epics": collapsed_epic_count,
-                    "member_edges_hidden": collapsed_member_edges_hidden,
-                },
-                "filters_applied": {
-                    "project": project, "type": type,
-                    "min_confidence": min_confidence, "since": since,
-                    "tag": tag, "entity_type": entity_type,
-                    "epic_tag": epic_tag, "role": role,
-                    "include_supersedes": include_supersedes,
-                    "include_contradictions": include_contradictions,
-                    "include_entities": include_entities,
-                    "include_principles": include_principles,
-                    "include_epics": include_epics,
-                    "view": view,
-                },
-            },
-        }
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, "/query/graph_global", (time.perf_counter() - t0) * 1000)
@@ -8384,177 +8576,180 @@ async def query_roi(request: Request, days: int = 30, project: Optional[str] = N
 
     def _do():
         conn = get_db()
-        proj_clause = "AND project = ?" if project else ""
-        proj_args: tuple = (project,) if project else ()
+        try:
+            proj_clause = "AND project = ?" if project else ""
+            proj_args: tuple = (project,) if project else ()
 
-        # ── Daily series ────────────────────────────────────────────────────
-        # COUNT DISTINCT session_id (ignoring NULL/empty) — Phase 17 made
-        # session_id mandatory but historical rows have NULL/empty. Counting
-        # rows directly inflated session counts ~10× per day. The correct
-        # number is unique sessions, not unique ledger rows.
-        daily_q = f"""
-            SELECT date(created_at) AS day,
-                   COUNT(DISTINCT NULLIF(session_id, '')) AS sessions,
-                   COUNT(*) AS ledger_rows,
-                   COALESCE(SUM(tokens_in), 0) AS tokens_in,
-                   COALESCE(SUM(tokens_out), 0) AS tokens_out,
-                   COALESCE(SUM(recall_hits), 0) AS hits,
-                   COALESCE(SUM(recall_misses), 0) AS misses,
-                   COALESCE(SUM(repeated_errors), 0) AS errors,
-                   COALESCE(SUM(novel_saves), 0) AS novel
-            FROM token_ledger
-            WHERE date(created_at) >= date('now', '-{days} days') {proj_clause}
-            GROUP BY day ORDER BY day ASC
-        """
-        daily_rows = [dict(r) for r in conn.execute(daily_q, proj_args).fetchall()]
+            # ── Daily series ────────────────────────────────────────────────────
+            # COUNT DISTINCT session_id (ignoring NULL/empty) — Phase 17 made
+            # session_id mandatory but historical rows have NULL/empty. Counting
+            # rows directly inflated session counts ~10× per day. The correct
+            # number is unique sessions, not unique ledger rows.
+            daily_q = f"""
+                SELECT date(created_at) AS day,
+                       COUNT(DISTINCT NULLIF(session_id, '')) AS sessions,
+                       COUNT(*) AS ledger_rows,
+                       COALESCE(SUM(tokens_in), 0) AS tokens_in,
+                       COALESCE(SUM(tokens_out), 0) AS tokens_out,
+                       COALESCE(SUM(recall_hits), 0) AS hits,
+                       COALESCE(SUM(recall_misses), 0) AS misses,
+                       COALESCE(SUM(repeated_errors), 0) AS errors,
+                       COALESCE(SUM(novel_saves), 0) AS novel
+                FROM token_ledger
+                WHERE date(created_at) >= date('now', '-{days} days') {proj_clause}
+                GROUP BY day ORDER BY day ASC
+            """
+            daily_rows = [dict(r) for r in conn.execute(daily_q, proj_args).fetchall()]
 
-        # ── Per-role rollup ─────────────────────────────────────────────────
-        # Bug B2 fix (2026-05-29): old query did token_ledger LEFT JOIN insights
-        # ON i.session_id=tl.session_id — a many-to-one JOIN that fan-out
-        # inflated every SUM (→ 119,293,870,843 garbage tokens).
-        # Fix: use token_ledger.role directly (populated by /ingest/session_tokens
-        # and the backfill endpoint).  One row per session, no fan-out.
-        role_q = f"""
-            SELECT COALESCE(NULLIF(role, ''), '(unknown)') AS role,
-                   COUNT(*) AS sessions,
-                   COALESCE(SUM(recall_hits), 0) AS hits,
-                   COALESCE(SUM(recall_misses), 0) AS misses,
-                   COALESCE(SUM(novel_saves), 0) AS novel,
-                   COALESCE(SUM(repeated_errors), 0) AS errors,
-                   COALESCE(SUM(tokens_in + tokens_out), 0) AS tokens
-            FROM token_ledger
-            WHERE date(created_at) >= date('now', '-{days} days') {('AND project = ?' if project else '')}
-            GROUP BY COALESCE(NULLIF(role, ''), '(unknown)')
-            ORDER BY sessions DESC LIMIT 10
-        """
-        role_rows = [dict(r) for r in conn.execute(role_q, proj_args).fetchall()]
+            # ── Per-role rollup ─────────────────────────────────────────────────
+            # Bug B2 fix (2026-05-29): old query did token_ledger LEFT JOIN insights
+            # ON i.session_id=tl.session_id — a many-to-one JOIN that fan-out
+            # inflated every SUM (→ 119,293,870,843 garbage tokens).
+            # Fix: use token_ledger.role directly (populated by /ingest/session_tokens
+            # and the backfill endpoint).  One row per session, no fan-out.
+            role_q = f"""
+                SELECT COALESCE(NULLIF(role, ''), '(unknown)') AS role,
+                       COUNT(*) AS sessions,
+                       COALESCE(SUM(recall_hits), 0) AS hits,
+                       COALESCE(SUM(recall_misses), 0) AS misses,
+                       COALESCE(SUM(novel_saves), 0) AS novel,
+                       COALESCE(SUM(repeated_errors), 0) AS errors,
+                       COALESCE(SUM(tokens_in + tokens_out), 0) AS tokens
+                FROM token_ledger
+                WHERE date(created_at) >= date('now', '-{days} days') {('AND project = ?' if project else '')}
+                GROUP BY COALESCE(NULLIF(role, ''), '(unknown)')
+                ORDER BY sessions DESC LIMIT 10
+            """
+            role_rows = [dict(r) for r in conn.execute(role_q, proj_args).fetchall()]
 
-        # ── Per-epic rollup ─────────────────────────────────────────────────
-        # Bug C fix (2026-05-29): old query COUNT(DISTINCT i.session_id) returned
-        # 0 because insights.session_id was mostly NULL.
-        # Fix: join token_ledger via session_id to count real sessions per epic.
-        # session_meta is the authoritative session→project map; we use it to
-        # attribute sessions to epics via the insights.session_id foreign key.
-        # Historical insights with NULL session_id contribute to insight count
-        # but not to the session count — documented as best-effort heuristic.
-        epic_q = f"""
-            SELECT i.epic_tag,
-                   COUNT(DISTINCT tl.session_id) AS sessions,
-                   COUNT(i.id) AS insights_saved,
-                   AVG(i.confidence) AS avg_confidence
-            FROM insights i
-            LEFT JOIN token_ledger tl ON tl.session_id = i.session_id
-                AND tl.session_id IS NOT NULL AND tl.session_id != ''
-            WHERE i.epic_tag IS NOT NULL AND i.epic_tag != ''
-              AND date(i.created_at) >= date('now', '-{days} days')
-              {('AND i.project = ?' if project else '')}
-            GROUP BY i.epic_tag ORDER BY insights_saved DESC LIMIT 15
-        """
-        epic_rows = [dict(r) for r in conn.execute(epic_q, proj_args).fetchall()]
+            # ── Per-epic rollup ─────────────────────────────────────────────────
+            # Bug C fix (2026-05-29): old query COUNT(DISTINCT i.session_id) returned
+            # 0 because insights.session_id was mostly NULL.
+            # Fix: join token_ledger via session_id to count real sessions per epic.
+            # session_meta is the authoritative session→project map; we use it to
+            # attribute sessions to epics via the insights.session_id foreign key.
+            # Historical insights with NULL session_id contribute to insight count
+            # but not to the session count — documented as best-effort heuristic.
+            epic_q = f"""
+                SELECT i.epic_tag,
+                       COUNT(DISTINCT tl.session_id) AS sessions,
+                       COUNT(i.id) AS insights_saved,
+                       AVG(i.confidence) AS avg_confidence
+                FROM insights i
+                LEFT JOIN token_ledger tl ON tl.session_id = i.session_id
+                    AND tl.session_id IS NOT NULL AND tl.session_id != ''
+                WHERE i.epic_tag IS NOT NULL AND i.epic_tag != ''
+                  AND date(i.created_at) >= date('now', '-{days} days')
+                  {('AND i.project = ?' if project else '')}
+                GROUP BY i.epic_tag ORDER BY insights_saved DESC LIMIT 15
+            """
+            epic_rows = [dict(r) for r in conn.execute(epic_q, proj_args).fetchall()]
 
-        # ── Decay candidates ───────────────────────────────────────────────
-        decay_q = f"""
-            SELECT id, type, content, project, confidence,
-                   last_recalled_at, created_at,
-                   julianday('now') - julianday(created_at) AS age_days
-            FROM insights
-            WHERE superseded_by IS NULL
-              AND confidence < 0.5
-              AND (last_recalled_at IS NULL OR
-                   julianday('now') - julianday(last_recalled_at) > 60)
-              AND julianday('now') - julianday(created_at) > 30
-              {('AND project = ?' if project else '')}
-            ORDER BY age_days DESC LIMIT 25
-        """
-        decay_rows = [dict(r) for r in conn.execute(decay_q, proj_args).fetchall()]
-        # truncate content to 120 chars for payload size
-        for r in decay_rows:
-            r["content"] = (r.get("content") or "")[:120]
-            r["age_days"] = round(r.get("age_days") or 0, 1)
+            # ── Decay candidates ───────────────────────────────────────────────
+            decay_q = f"""
+                SELECT id, type, content, project, confidence,
+                       last_recalled_at, created_at,
+                       julianday('now') - julianday(created_at) AS age_days
+                FROM insights
+                WHERE superseded_by IS NULL
+                  AND confidence < 0.5
+                  AND (last_recalled_at IS NULL OR
+                       julianday('now') - julianday(last_recalled_at) > 60)
+                  AND julianday('now') - julianday(created_at) > 30
+                  {('AND project = ?' if project else '')}
+                ORDER BY age_days DESC LIMIT 25
+            """
+            decay_rows = [dict(r) for r in conn.execute(decay_q, proj_args).fetchall()]
+            # truncate content to 120 chars for payload size
+            for r in decay_rows:
+                r["content"] = (r.get("content") or "")[:120]
+                r["age_days"] = round(r.get("age_days") or 0, 1)
 
-        # ── Summary ─────────────────────────────────────────────────────────
-        total_hits = sum(d["hits"] for d in daily_rows)
-        total_misses = sum(d["misses"] for d in daily_rows)
-        total_novel = sum(d["novel"] for d in daily_rows)
-        total_errors = sum(d["errors"] for d in daily_rows)
-        total_tokens = sum(d["tokens_in"] + d["tokens_out"] for d in daily_rows)
+            # ── Summary ─────────────────────────────────────────────────────────
+            total_hits = sum(d["hits"] for d in daily_rows)
+            total_misses = sum(d["misses"] for d in daily_rows)
+            total_novel = sum(d["novel"] for d in daily_rows)
+            total_errors = sum(d["errors"] for d in daily_rows)
+            total_tokens = sum(d["tokens_in"] + d["tokens_out"] for d in daily_rows)
 
-        # ── USD cost: MODEL-AWARE (WS4) ─────────────────────────────────────
-        # Previously hardcoded $3/$15 per 1M for all rows. token_ledger has a
-        # `model` column; price each model group at its canonical rate from
-        # packages/pricing/pricing.py. Rows with unknown/NULL model are priced
-        # at the default model (claude-fable-5) and counted honestly in
-        # priced_with_default_model_rows (no silent assumption).
-        model_q = f"""
-            SELECT COALESCE(NULLIF(model, ''), '') AS model,
-                   COALESCE(SUM(tokens_in), 0) AS tokens_in,
-                   COALESCE(SUM(tokens_out), 0) AS tokens_out,
-                   COUNT(*) AS rows
-            FROM token_ledger
-            WHERE date(created_at) >= date('now', '-{days} days') {proj_clause}
-            GROUP BY model
-        """
-        model_rows = [dict(r) for r in conn.execute(model_q, proj_args).fetchall()]
-        total_cost_usd = 0.0
-        priced_with_default_model_rows = 0
-        per_model_cost = []
-        for mr in model_rows:
-            model_name = mr["model"]
-            if model_name:
-                rates = _get_model_rates(model_name)
-            else:
-                rates = _get_model_rates(_DEFAULT_COST_MODEL)
-                priced_with_default_model_rows += mr["rows"]
-            cost = (
-                mr["tokens_in"] * rates["input"]
-                + mr["tokens_out"] * rates["output"]
-            ) / 1_000_000
-            total_cost_usd += cost
-            per_model_cost.append({
-                "model": model_name or f"(unknown→{_DEFAULT_COST_MODEL})",
-                "tokens_in": mr["tokens_in"],
-                "tokens_out": mr["tokens_out"],
-                "rows": mr["rows"],
-                "cost_usd": round(cost, 4),
-            })
-        hit_rate_pct = (total_hits / (total_hits + total_misses) * 100) if (total_hits + total_misses) > 0 else 0
-        cost_per_hit = (total_cost_usd / total_hits) if total_hits > 0 else 0
+            # ── USD cost: MODEL-AWARE (WS4) ─────────────────────────────────────
+            # Previously hardcoded $3/$15 per 1M for all rows. token_ledger has a
+            # `model` column; price each model group at its canonical rate from
+            # packages/pricing/pricing.py. Rows with unknown/NULL model are priced
+            # at the default model (claude-fable-5) and counted honestly in
+            # priced_with_default_model_rows (no silent assumption).
+            model_q = f"""
+                SELECT COALESCE(NULLIF(model, ''), '') AS model,
+                       COALESCE(SUM(tokens_in), 0) AS tokens_in,
+                       COALESCE(SUM(tokens_out), 0) AS tokens_out,
+                       COUNT(*) AS rows
+                FROM token_ledger
+                WHERE date(created_at) >= date('now', '-{days} days') {proj_clause}
+                GROUP BY model
+            """
+            model_rows = [dict(r) for r in conn.execute(model_q, proj_args).fetchall()]
+            total_cost_usd = 0.0
+            priced_with_default_model_rows = 0
+            per_model_cost = []
+            for mr in model_rows:
+                model_name = mr["model"]
+                if model_name:
+                    rates = _get_model_rates(model_name)
+                else:
+                    rates = _get_model_rates(_DEFAULT_COST_MODEL)
+                    priced_with_default_model_rows += mr["rows"]
+                cost = (
+                    mr["tokens_in"] * rates["input"]
+                    + mr["tokens_out"] * rates["output"]
+                ) / 1_000_000
+                total_cost_usd += cost
+                per_model_cost.append({
+                    "model": model_name or f"(unknown→{_DEFAULT_COST_MODEL})",
+                    "tokens_in": mr["tokens_in"],
+                    "tokens_out": mr["tokens_out"],
+                    "rows": mr["rows"],
+                    "cost_usd": round(cost, 4),
+                })
+            hit_rate_pct = (total_hits / (total_hits + total_misses) * 100) if (total_hits + total_misses) > 0 else 0
+            cost_per_hit = (total_cost_usd / total_hits) if total_hits > 0 else 0
 
-        # Top-level distinct session count (not sum of daily — a session can
-        # span multiple days and would otherwise be double-counted)
-        sess_q = (
-            "SELECT COUNT(DISTINCT NULLIF(session_id, '')) AS s, "
-            "       COUNT(*) AS rows FROM token_ledger "
-            f"WHERE date(created_at) >= date('now', '-{days} days') {proj_clause}"
-        )
-        sess_row = conn.execute(sess_q, proj_args).fetchone()
-        distinct_sessions = sess_row["s"] or 0
-        ledger_rows = sess_row["rows"] or 0
+            # Top-level distinct session count (not sum of daily — a session can
+            # span multiple days and would otherwise be double-counted)
+            sess_q = (
+                "SELECT COUNT(DISTINCT NULLIF(session_id, '')) AS s, "
+                "       COUNT(*) AS rows FROM token_ledger "
+                f"WHERE date(created_at) >= date('now', '-{days} days') {proj_clause}"
+            )
+            sess_row = conn.execute(sess_q, proj_args).fetchone()
+            distinct_sessions = sess_row["s"] or 0
+            ledger_rows = sess_row["rows"] or 0
 
-        return {
-            "ok": True,
-            "days": days,
-            "project": project,
-            "summary": {
-                "sessions_total": distinct_sessions,
-                "ledger_rows_total": ledger_rows,
-                "tokens_total": total_tokens,
-                "cost_usd_total": round(total_cost_usd, 4),
-                "cost_basis": "model-aware (packages/pricing); unknown-model rows priced at " + _DEFAULT_COST_MODEL,
-                "priced_with_default_model_rows": priced_with_default_model_rows,
-                "recall_hits_total": total_hits,
-                "recall_misses_total": total_misses,
-                "hit_rate_pct": round(hit_rate_pct, 1),
-                "repeated_errors_total": total_errors,
-                "novel_saves_total": total_novel,
-                "cost_per_recall_hit_usd": round(cost_per_hit, 6),
-            },
-            "cost_by_model": per_model_cost,
-            "daily": daily_rows,
-            "by_role": role_rows,
-            "by_epic": epic_rows,
-            "decay_candidates": decay_rows,
-        }
+            return {
+                "ok": True,
+                "days": days,
+                "project": project,
+                "summary": {
+                    "sessions_total": distinct_sessions,
+                    "ledger_rows_total": ledger_rows,
+                    "tokens_total": total_tokens,
+                    "cost_usd_total": round(total_cost_usd, 4),
+                    "cost_basis": "model-aware (packages/pricing); unknown-model rows priced at " + _DEFAULT_COST_MODEL,
+                    "priced_with_default_model_rows": priced_with_default_model_rows,
+                    "recall_hits_total": total_hits,
+                    "recall_misses_total": total_misses,
+                    "hit_rate_pct": round(hit_rate_pct, 1),
+                    "repeated_errors_total": total_errors,
+                    "novel_saves_total": total_novel,
+                    "cost_per_recall_hit_usd": round(cost_per_hit, 6),
+                },
+                "cost_by_model": per_model_cost,
+                "daily": daily_rows,
+                "by_role": role_rows,
+                "by_epic": epic_rows,
+                "decay_candidates": decay_rows,
+            }
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, "/query/roi", (time.perf_counter() - t0) * 1000)
@@ -8594,101 +8789,104 @@ async def query_slo(request: Request):
         # p99 from the persistent recall_timings table over the report window.
         # Fall back to the in-memory ring buffer only when the table is absent
         # or empty (fresh restart before any recall). `source` records which.
-        p_source = "recall_timings"
-        table_ms: list[float] = []
         try:
-            cutoff = (
-                datetime.now(timezone.utc) - timedelta(days=window_days)
-            ).isoformat()
-            table_ms = sorted(
-                r[0] for r in conn.execute(
-                    "SELECT duration_ms FROM recall_timings WHERE ts >= ?",
-                    (cutoff,),
-                ).fetchall()
-                if r[0] is not None
-            )
-        except Exception:
-            table_ms = []
+            p_source = "recall_timings"
+            table_ms: list[float] = []
+            try:
+                cutoff = (
+                    datetime.now(timezone.utc) - timedelta(days=window_days)
+                ).isoformat()
+                table_ms = sorted(
+                    r[0] for r in conn.execute(
+                        "SELECT duration_ms FROM recall_timings WHERE ts >= ?",
+                        (cutoff,),
+                    ).fetchall()
+                    if r[0] is not None
+                )
+            except Exception:
+                table_ms = []
 
-        if table_ms:
-            all_ms = table_ms
-        else:
-            all_ms = sorted([e["elapsed_ms"] for e in _recall_slow_log])
-            p_source = "ring_buffer"
+            if table_ms:
+                all_ms = table_ms
+            else:
+                all_ms = sorted([e["elapsed_ms"] for e in _recall_slow_log])
+                p_source = "ring_buffer"
 
-        recall_p99_ms = round(_p(all_ms, 99), 1)
-        recall_p95_ms = round(_p(all_ms, 95), 1)
-        recall_p50_ms = round(_p(all_ms, 50), 1)
+            recall_p99_ms = round(_p(all_ms, 99), 1)
+            recall_p95_ms = round(_p(all_ms, 95), 1)
+            recall_p50_ms = round(_p(all_ms, 50), 1)
 
-        # Hit rate + accuracy from last 30d token_ledger (self-reported counters)
-        hits_row = conn.execute(
-            "SELECT COALESCE(SUM(recall_hits), 0) AS hits, "
-            "       COALESCE(SUM(recall_misses), 0) AS misses, "
-            "       COALESCE(SUM(repeated_errors), 0) AS errors "
-            "FROM token_ledger WHERE date(created_at) >= date('now', '-30 days')"
-        ).fetchone()
-        h = hits_row["hits"]
-        m = hits_row["misses"]
-        e = hits_row["errors"]
-        hit_rate = (h / (h + m) * 100) if (h + m) > 0 else 0
-        # Clamp to [0, 100]: repeated_errors can exceed hits+misses (e.g. errors
-        # logged in sessions with zero recalls), which previously produced a
-        # nonsensical NEGATIVE accuracy percentage on the SLO card.
-        accuracy = max(0.0, min(100.0, (1 - e / max(h + m, 1)) * 100))
+            # Hit rate + accuracy from last 30d token_ledger (self-reported counters)
+            hits_row = conn.execute(
+                "SELECT COALESCE(SUM(recall_hits), 0) AS hits, "
+                "       COALESCE(SUM(recall_misses), 0) AS misses, "
+                "       COALESCE(SUM(repeated_errors), 0) AS errors "
+                "FROM token_ledger WHERE date(created_at) >= date('now', '-30 days')"
+            ).fetchone()
+            h = hits_row["hits"]
+            m = hits_row["misses"]
+            e = hits_row["errors"]
+            hit_rate = (h / (h + m) * 100) if (h + m) > 0 else 0
+            # Clamp to [0, 100]: repeated_errors can exceed hits+misses (e.g. errors
+            # logged in sessions with zero recalls), which previously produced a
+            # nonsensical NEGATIVE accuracy percentage on the SLO card.
+            accuracy = max(0.0, min(100.0, (1 - e / max(h + m, 1)) * 100))
 
-        # Activity presence: distinct days with a token_ledger row in last 30.
-        # NOT a percentage — presence is a measurement, uptime% was a projection.
-        days_active = conn.execute(
-            "SELECT COUNT(DISTINCT date(created_at)) AS d FROM token_ledger "
-            "WHERE date(created_at) >= date('now', '-30 days')"
-        ).fetchone()["d"]
+            # Activity presence: distinct days with a token_ledger row in last 30.
+            # NOT a percentage — presence is a measurement, uptime% was a projection.
+            days_active = conn.execute(
+                "SELECT COUNT(DISTINCT date(created_at)) AS d FROM token_ledger "
+                "WHERE date(created_at) >= date('now', '-30 days')"
+            ).fetchone()["d"]
 
-        return {
-            "ok": True,
-            "as_of": datetime.now(timezone.utc).isoformat(),
-            "slis": [
-                {
-                    "name": "recall_p99_ms",
-                    "value": recall_p99_ms,
-                    "target": 500,
-                    "unit": "ms",
-                    "comparator": "lt",
-                    "status": "OK" if recall_p99_ms < 500 else "BREACH",
-                    "extras": {
-                        "p50_ms": recall_p50_ms,
-                        "p95_ms": recall_p95_ms,
-                        "source": p_source,
-                        "sample_count": len(all_ms),
+            return {
+                "ok": True,
+                "as_of": datetime.now(timezone.utc).isoformat(),
+                "slis": [
+                    {
+                        "name": "recall_p99_ms",
+                        "value": recall_p99_ms,
+                        "target": 500,
+                        "unit": "ms",
+                        "comparator": "lt",
+                        "status": "OK" if recall_p99_ms < 500 else "BREACH",
+                        "extras": {
+                            "p50_ms": recall_p50_ms,
+                            "p95_ms": recall_p95_ms,
+                            "source": p_source,
+                            "sample_count": len(all_ms),
+                        },
                     },
-                },
-                {
-                    "name": "hit_rate_pct",
-                    "value": round(hit_rate, 1),
-                    "target": 80,
-                    "unit": "%",
-                    "comparator": "gte",
-                    "status": "OK" if hit_rate >= 80 else "BREACH",
-                    "extras": {"hits": h, "misses": m},
-                },
-                {
-                    "name": "self_reported_accuracy_pct",
-                    "value": round(accuracy, 1),
-                    "target": 95,
-                    "unit": "%",
-                    "comparator": "gte",
-                    "status": "OK" if accuracy >= 95 else "BREACH",
-                    "basis": "self-reported by agent sessions",
-                    "extras": {"repeated_errors": e},
-                },
-                {
-                    "name": "days_active",
-                    "value": days_active,
-                    "unit": "days",
-                    "note": "activity presence, not uptime",
-                    "extras": {"window_days": window_days},
-                },
-            ],
-        }
+                    {
+                        "name": "hit_rate_pct",
+                        "value": round(hit_rate, 1),
+                        "target": 80,
+                        "unit": "%",
+                        "comparator": "gte",
+                        "status": "OK" if hit_rate >= 80 else "BREACH",
+                        "extras": {"hits": h, "misses": m},
+                    },
+                    {
+                        "name": "self_reported_accuracy_pct",
+                        "value": round(accuracy, 1),
+                        "target": 95,
+                        "unit": "%",
+                        "comparator": "gte",
+                        "status": "OK" if accuracy >= 95 else "BREACH",
+                        "basis": "self-reported by agent sessions",
+                        "extras": {"repeated_errors": e},
+                    },
+                    {
+                        "name": "days_active",
+                        "value": days_active,
+                        "unit": "days",
+                        "note": "activity presence, not uptime",
+                        "extras": {"window_days": window_days},
+                    },
+                ],
+            }
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, "/query/slo", (time.perf_counter() - t0) * 1000)
@@ -8707,17 +8905,20 @@ async def query_session_recalls(request: Request, session_id: str):
         conn = get_db()
         # NOTE: recall_events stores time in `recalled_at`, no `project` column.
         # We JOIN insights to surface project context when present.
-        rows = conn.execute(
-            "SELECT re.id, re.recalled_at AS ts, re.query, "
-            "       COALESCE(i.project, p.project) AS project, "
-            "       re.role, re.epic_tag, re.hit_rank "
-            "FROM recall_events re "
-            "LEFT JOIN insights i ON i.id = re.insight_id "
-            "LEFT JOIN principles p ON p.id = re.principle_id "
-            "WHERE re.session_id = ? ORDER BY re.id ASC LIMIT 500",
-            (session_id,),
-        ).fetchall()
-        return {"ok": True, "rows": [dict(r) for r in rows]}
+        try:
+            rows = conn.execute(
+                "SELECT re.id, re.recalled_at AS ts, re.query, "
+                "       COALESCE(i.project, p.project) AS project, "
+                "       re.role, re.epic_tag, re.hit_rank "
+                "FROM recall_events re "
+                "LEFT JOIN insights i ON i.id = re.insight_id "
+                "LEFT JOIN principles p ON p.id = re.principle_id "
+                "WHERE re.session_id = ? ORDER BY re.id ASC LIMIT 500",
+                (session_id,),
+            ).fetchall()
+            return {"ok": True, "rows": [dict(r) for r in rows]}
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, f"/query/session/{session_id}/recalls", (time.perf_counter() - t0) * 1000)
@@ -8735,13 +8936,16 @@ async def query_session_insights(request: Request, session_id: str):
     def _do():
         conn = get_db()
         # superseded_by is an INTEGER in engine.db (references insights.id)
-        rows = conn.execute(
-            "SELECT id, created_at, type, content, project, role, epic_tag, confidence "
-            "FROM insights WHERE session_id = ? AND superseded_by IS NULL "
-            "ORDER BY id ASC LIMIT 200",
-            (session_id,),
-        ).fetchall()
-        return {"ok": True, "rows": [dict(r) for r in rows]}
+        try:
+            rows = conn.execute(
+                "SELECT id, created_at, type, content, project, role, epic_tag, confidence "
+                "FROM insights WHERE session_id = ? AND superseded_by IS NULL "
+                "ORDER BY id ASC LIMIT 200",
+                (session_id,),
+            ).fetchall()
+            return {"ok": True, "rows": [dict(r) for r in rows]}
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, f"/query/session/{session_id}/insights", (time.perf_counter() - t0) * 1000)
@@ -8759,12 +8963,15 @@ async def query_session_arena(request: Request, session_id: str):
     def _do():
         conn = get_db()
         # arena_events uses `ts` not `created_at`
-        rows = conn.execute(
-            "SELECT id, ts AS created_at, strategy, verdict, role, epic_tag "
-            "FROM arena_events WHERE session_id = ? ORDER BY id ASC LIMIT 200",
-            (session_id,),
-        ).fetchall()
-        return {"ok": True, "rows": [dict(r) for r in rows]}
+        try:
+            rows = conn.execute(
+                "SELECT id, ts AS created_at, strategy, verdict, role, epic_tag "
+                "FROM arena_events WHERE session_id = ? ORDER BY id ASC LIMIT 200",
+                (session_id,),
+            ).fetchall()
+            return {"ok": True, "rows": [dict(r) for r in rows]}
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, f"/query/session/{session_id}/arena", (time.perf_counter() - t0) * 1000)
@@ -8787,25 +8994,28 @@ async def query_session_supersedes(request: Request, session_id: str):
         # session marked as a superseder (the winner) by finding the row that
         # another insight points superseded_by at.
         # Simpler: find losers whose superseded_at is known + winner via superseded_by.
-        rows = conn.execute(
-            "SELECT l.id AS loser_id, l.superseded_by AS winner_id, "
-            "       l.supersede_reason AS reason, l.superseded_at AS created_at "
-            "FROM insights l "
-            "WHERE l.superseded_by IS NOT NULL "
-            "  AND EXISTS (SELECT 1 FROM insights w WHERE w.id = l.superseded_by "
-            "              AND (w.session_id = ? OR l.session_id = ?)) "
-            "ORDER BY l.id ASC LIMIT 100",
-            (session_id, session_id),
-        ).fetchall()
-        out = []
-        for r in rows:
-            out.append({
-                "winner_id": r["winner_id"],
-                "loser_id": r["loser_id"],
-                "reason": r["reason"] or "superseded",
-                "created_at": r["created_at"] or "",
-            })
-        return {"ok": True, "rows": out}
+        try:
+            rows = conn.execute(
+                "SELECT l.id AS loser_id, l.superseded_by AS winner_id, "
+                "       l.supersede_reason AS reason, l.superseded_at AS created_at "
+                "FROM insights l "
+                "WHERE l.superseded_by IS NOT NULL "
+                "  AND EXISTS (SELECT 1 FROM insights w WHERE w.id = l.superseded_by "
+                "              AND (w.session_id = ? OR l.session_id = ?)) "
+                "ORDER BY l.id ASC LIMIT 100",
+                (session_id, session_id),
+            ).fetchall()
+            out = []
+            for r in rows:
+                out.append({
+                    "winner_id": r["winner_id"],
+                    "loser_id": r["loser_id"],
+                    "reason": r["reason"] or "superseded",
+                    "created_at": r["created_at"] or "",
+                })
+            return {"ok": True, "rows": out}
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, f"/query/session/{session_id}/supersedes", (time.perf_counter() - t0) * 1000)
@@ -8823,14 +9033,17 @@ async def query_session_token_record(request: Request, session_id: str):
 
     def _do():
         conn = get_db()
-        row = conn.execute(
-            "SELECT id, created_at, tokens_in, tokens_out, "
-            "       recall_hits, recall_misses, novel_saves, repeated_errors, "
-            "       task_summary, model "
-            "FROM token_ledger WHERE session_id = ? ORDER BY id DESC LIMIT 1",
-            (session_id,),
-        ).fetchone()
-        return {"ok": True, "row": dict(row) if row else {}}
+        try:
+            row = conn.execute(
+                "SELECT id, created_at, tokens_in, tokens_out, "
+                "       recall_hits, recall_misses, novel_saves, repeated_errors, "
+                "       task_summary, model "
+                "FROM token_ledger WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            return {"ok": True, "row": dict(row) if row else {}}
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, f"/query/session/{session_id}/token_record", (time.perf_counter() - t0) * 1000)
@@ -8852,48 +9065,51 @@ async def query_principles(
 
     def _do():
         conn = get_db()
-        where_clauses: list[str] = []
-        params: list = []
+        try:
+            where_clauses: list[str] = []
+            params: list = []
 
-        if project:
-            where_clauses.append("project = ?")
-            params.append(project)
-        if q:
-            where_clauses.append("content LIKE ?")
-            params.append(f"%{q}%")
+            if project:
+                where_clauses.append("project = ?")
+                params.append(project)
+            if q:
+                where_clauses.append("content LIKE ?")
+                params.append(f"%{q}%")
 
-        # where_clauses reference the principles table; prefix with p. for the join.
-        pwhere = [c.replace("project", "p.project") for c in where_clauses]
-        pwhere = [c.replace("content", "p.content") for c in pwhere]
-        where_sql = ("WHERE " + " AND ".join(pwhere)) if pwhere else ""
-        total = conn.execute(
-            f"SELECT COUNT(*) FROM principles p {where_sql}", params
-        ).fetchone()[0]
-        rows = conn.execute(
-            f"""
-            SELECT p.id, p.content, p.project, p.confidence, p.created_at, p.updated_at,
-                   p.grounded_at, p.volatility_class, p.grounding_due,
-                   f.last_result AS falsifier_result, f.kind AS falsifier_kind
-            FROM principles p
-            LEFT JOIN falsifiers f
-                   ON f.claim_kind = 'principle' AND f.claim_id = p.id
-            {where_sql}
-            ORDER BY p.confidence DESC, p.updated_at DESC
-            LIMIT ? OFFSET ?
-            """,
-            params + [limit, offset],
-        ).fetchall()
-        out_rows = []
-        for r in rows:
-            d = dict(r)
-            d["liveness"] = _liveness_stamp(
-                d.pop("grounded_at", None), d.pop("volatility_class", None),
-                d.pop("grounding_due", 0), d.pop("falsifier_result", None),
-                d.pop("falsifier_kind", None),
-            )
-            out_rows.append(d)
-        conn.close()
-        return {"rows": out_rows, "total": total, "limit": limit, "offset": offset}
+            # where_clauses reference the principles table; prefix with p. for the join.
+            pwhere = [c.replace("project", "p.project") for c in where_clauses]
+            pwhere = [c.replace("content", "p.content") for c in pwhere]
+            where_sql = ("WHERE " + " AND ".join(pwhere)) if pwhere else ""
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM principles p {where_sql}", params
+            ).fetchone()[0]
+            rows = conn.execute(
+                f"""
+                SELECT p.id, p.content, p.project, p.confidence, p.created_at, p.updated_at,
+                       p.grounded_at, p.volatility_class, p.grounding_due,
+                       f.last_result AS falsifier_result, f.kind AS falsifier_kind
+                FROM principles p
+                LEFT JOIN falsifiers f
+                       ON f.claim_kind = 'principle' AND f.claim_id = p.id
+                {where_sql}
+                ORDER BY p.confidence DESC, p.updated_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                params + [limit, offset],
+            ).fetchall()
+            out_rows = []
+            for r in rows:
+                d = dict(r)
+                d["liveness"] = _liveness_stamp(
+                    d.pop("grounded_at", None), d.pop("volatility_class", None),
+                    d.pop("grounding_due", 0), d.pop("falsifier_result", None),
+                    d.pop("falsifier_kind", None),
+                )
+                out_rows.append(d)
+            conn.close()
+            return {"rows": out_rows, "total": total, "limit": limit, "offset": offset}
+        finally:
+            conn.close()
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _do)
@@ -9073,13 +9289,16 @@ async def query_principle_detail(request: Request, principle_id: int):
 
     def _do():
         conn = get_db()
-        row = conn.execute(
-            "SELECT id, content, project, confidence, created_at, updated_at "
-            "FROM principles WHERE id = ?",
-            (principle_id,),
-        ).fetchone()
-        conn.close()
-        return dict(row) if row else None
+        try:
+            row = conn.execute(
+                "SELECT id, content, project, confidence, created_at, updated_at "
+                "FROM principles WHERE id = ?",
+                (principle_id,),
+            ).fetchone()
+            conn.close()
+            return dict(row) if row else None
+        finally:
+            conn.close()
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _do)
@@ -9107,50 +9326,53 @@ async def query_entities(
 
     def _do():
         conn = get_db()
-        where_clauses = ["1=1"]
-        params: list = []
-        if prefix:
-            where_clauses.append("el.entity LIKE ?")
-            params.append(f"{prefix}%")
-        if entity_type:
-            where_clauses.append("el.entity_type = ?")
-            params.append(entity_type)
-        where_sql = " AND ".join(where_clauses)
+        try:
+            where_clauses = ["1=1"]
+            params: list = []
+            if prefix:
+                where_clauses.append("el.entity LIKE ?")
+                params.append(f"{prefix}%")
+            if entity_type:
+                where_clauses.append("el.entity_type = ?")
+                params.append(entity_type)
+            where_sql = " AND ".join(where_clauses)
 
-        total = conn.execute(
-            f"""SELECT COUNT(DISTINCT el.entity || '|' || el.entity_type)
-                FROM entity_links el WHERE {where_sql}""",
-            params,
-        ).fetchone()[0]
+            total = conn.execute(
+                f"""SELECT COUNT(DISTINCT el.entity || '|' || el.entity_type)
+                    FROM entity_links el WHERE {where_sql}""",
+                params,
+            ).fetchone()[0]
 
-        rows = conn.execute(
-            f"""
-            SELECT el.entity, el.entity_type,
-                   COUNT(*) AS link_count,
-                   GROUP_CONCAT(DISTINCT COALESCE(i.project, '')) AS projects
-            FROM entity_links el
-            LEFT JOIN insights i ON el.insight_id = i.id
-            WHERE {where_sql}
-            GROUP BY el.entity, el.entity_type
-            ORDER BY link_count DESC
-            LIMIT ? OFFSET ?
-            """,
-            params + [limit, offset],
-        ).fetchall()
-        conn.close()
+            rows = conn.execute(
+                f"""
+                SELECT el.entity, el.entity_type,
+                       COUNT(*) AS link_count,
+                       GROUP_CONCAT(DISTINCT COALESCE(i.project, '')) AS projects
+                FROM entity_links el
+                LEFT JOIN insights i ON el.insight_id = i.id
+                WHERE {where_sql}
+                GROUP BY el.entity, el.entity_type
+                ORDER BY link_count DESC
+                LIMIT ? OFFSET ?
+                """,
+                params + [limit, offset],
+            ).fetchall()
+            conn.close()
 
-        def _norm(row: dict) -> dict:
-            raw = row.get("projects") or ""
-            if isinstance(raw, str):
-                row = {**row, "projects": [p for p in raw.split(",") if p]}
-            return row
+            def _norm(row: dict) -> dict:
+                raw = row.get("projects") or ""
+                if isinstance(raw, str):
+                    row = {**row, "projects": [p for p in raw.split(",") if p]}
+                return row
 
-        return {
-            "rows": [_norm(dict(r)) for r in rows],
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-        }
+            return {
+                "rows": [_norm(dict(r)) for r in rows],
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+            }
+        finally:
+            conn.close()
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _do)
@@ -9171,21 +9393,24 @@ async def query_task_clusters(
 
     def _do():
         conn = get_db()
-        total = conn.execute(
-            "SELECT COUNT(DISTINCT task_type || '/' || COALESCE(project,'')) FROM task_clusters"
-        ).fetchone()[0]
-        rows = conn.execute(
-            """
-            SELECT task_type, project, COUNT(*) AS count
-            FROM task_clusters
-            GROUP BY task_type, project
-            ORDER BY count DESC
-            LIMIT ? OFFSET ?
-            """,
-            (limit, offset),
-        ).fetchall()
-        conn.close()
-        return {"rows": [dict(r) for r in rows], "total": total, "limit": limit, "offset": offset}
+        try:
+            total = conn.execute(
+                "SELECT COUNT(DISTINCT task_type || '/' || COALESCE(project,'')) FROM task_clusters"
+            ).fetchone()[0]
+            rows = conn.execute(
+                """
+                SELECT task_type, project, COUNT(*) AS count
+                FROM task_clusters
+                GROUP BY task_type, project
+                ORDER BY count DESC
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
+            ).fetchall()
+            conn.close()
+            return {"rows": [dict(r) for r in rows], "total": total, "limit": limit, "offset": offset}
+        finally:
+            conn.close()
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _do)
@@ -9208,24 +9433,27 @@ async def query_recall_events(
         conn = get_db()
         # Phase A.4: count only canonical rows (hit_rank = 0) — rank>0 rows are
         # analytics filler (one per insight returned) and must not be shown.
-        total = conn.execute(
-            "SELECT COUNT(*) FROM recall_events WHERE hit_rank = 0"
-        ).fetchone()[0]
-        rows = conn.execute(
-            """
-            SELECT id, substr(query, 1, 120) AS query, session_id,
-                   (SELECT COUNT(*) FROM recall_events r2
-                    WHERE r2.fingerprint = re.fingerprint AND re.fingerprint IS NOT NULL) AS hits,
-                   recalled_at AS created_at
-            FROM recall_events re
-            WHERE re.hit_rank = 0
-            ORDER BY recalled_at DESC
-            LIMIT ? OFFSET ?
-            """,
-            (limit, offset),
-        ).fetchall()
-        conn.close()
-        return {"rows": [dict(r) for r in rows], "total": total, "limit": limit, "offset": offset}
+        try:
+            total = conn.execute(
+                "SELECT COUNT(*) FROM recall_events WHERE hit_rank = 0"
+            ).fetchone()[0]
+            rows = conn.execute(
+                """
+                SELECT id, substr(query, 1, 120) AS query, session_id,
+                       (SELECT COUNT(*) FROM recall_events r2
+                        WHERE r2.fingerprint = re.fingerprint AND re.fingerprint IS NOT NULL) AS hits,
+                       recalled_at AS created_at
+                FROM recall_events re
+                WHERE re.hit_rank = 0
+                ORDER BY recalled_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
+            ).fetchall()
+            conn.close()
+            return {"rows": [dict(r) for r in rows], "total": total, "limit": limit, "offset": offset}
+        finally:
+            conn.close()
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _do)
@@ -9240,15 +9468,18 @@ async def query_recall(request: Request, recall_id: int):
 
     def _do():
         conn = get_db()
-        row = conn.execute(
-            """SELECT id, insight_id, principle_id, session_id, query, hit_rank,
-                      recalled_at, fingerprint, role, epic_tag
-               FROM recall_events WHERE id = ?""",
-            (recall_id,),
-        ).fetchone()
-        if not row:
-            return {"ok": False, "error": f"recall_events id {recall_id} not found"}
-        return {"ok": True, "recall": dict(row)}
+        try:
+            row = conn.execute(
+                """SELECT id, insight_id, principle_id, session_id, query, hit_rank,
+                          recalled_at, fingerprint, role, epic_tag
+                   FROM recall_events WHERE id = ?""",
+                (recall_id,),
+            ).fetchone()
+            if not row:
+                return {"ok": False, "error": f"recall_events id {recall_id} not found"}
+            return {"ok": True, "recall": dict(row)}
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, f"/query/recall/{recall_id}", (time.perf_counter() - t0) * 1000)
@@ -9262,15 +9493,18 @@ async def query_arena(request: Request, arena_id: int):
 
     def _do():
         conn = get_db()
-        row = conn.execute(
-            """SELECT id, ts, project, input_insight_ids, winner_insight_id, strategy,
-                      rationale, merged_insight_id, verdict, role, epic_tag, session_id
-               FROM arena_events WHERE id = ?""",
-            (arena_id,),
-        ).fetchone()
-        if not row:
-            return {"ok": False, "error": f"arena_events id {arena_id} not found"}
-        return {"ok": True, "arena": dict(row)}
+        try:
+            row = conn.execute(
+                """SELECT id, ts, project, input_insight_ids, winner_insight_id, strategy,
+                          rationale, merged_insight_id, verdict, role, epic_tag, session_id
+                   FROM arena_events WHERE id = ?""",
+                (arena_id,),
+            ).fetchone()
+            if not row:
+                return {"ok": False, "error": f"arena_events id {arena_id} not found"}
+            return {"ok": True, "arena": dict(row)}
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, f"/query/arena/{arena_id}", (time.perf_counter() - t0) * 1000)
@@ -9284,26 +9518,29 @@ async def query_contradiction(request: Request, insight_id: int):
 
     def _do():
         conn = get_db()
-        suspect = conn.execute(
-            """SELECT id, content, type, project, confidence, suspect_of,
-                      suspect_reason, suspect_score, suspect_detected_at,
-                      role, epic_tag, session_id, created_at
-               FROM insights WHERE id = ? AND suspect_of IS NOT NULL""",
-            (insight_id,),
-        ).fetchone()
-        if not suspect:
-            return {"ok": False, "error": f"insight {insight_id} has no active suspect_of edge"}
-        contradicts_id = suspect["suspect_of"]
-        contradicts = conn.execute(
-            """SELECT id, content, type, project, confidence, role, epic_tag, session_id, created_at
-               FROM insights WHERE id = ?""",
-            (contradicts_id,),
-        ).fetchone()
-        return {
-            "ok": True,
-            "suspect": dict(suspect),
-            "contradicts": dict(contradicts) if contradicts else None,
-        }
+        try:
+            suspect = conn.execute(
+                """SELECT id, content, type, project, confidence, suspect_of,
+                          suspect_reason, suspect_score, suspect_detected_at,
+                          role, epic_tag, session_id, created_at
+                   FROM insights WHERE id = ? AND suspect_of IS NOT NULL""",
+                (insight_id,),
+            ).fetchone()
+            if not suspect:
+                return {"ok": False, "error": f"insight {insight_id} has no active suspect_of edge"}
+            contradicts_id = suspect["suspect_of"]
+            contradicts = conn.execute(
+                """SELECT id, content, type, project, confidence, role, epic_tag, session_id, created_at
+                   FROM insights WHERE id = ?""",
+                (contradicts_id,),
+            ).fetchone()
+            return {
+                "ok": True,
+                "suspect": dict(suspect),
+                "contradicts": dict(contradicts) if contradicts else None,
+            }
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, f"/query/contradiction/{insight_id}", (time.perf_counter() - t0) * 1000)
@@ -9318,49 +9555,52 @@ async def query_epic(request: Request, epic_tag: str):
 
     def _do():
         conn = get_db()
-        insights = conn.execute(
-            """SELECT id, substr(content, 1, 120) AS snippet, type, project,
-                      confidence, role, created_at, session_id
-               FROM insights WHERE epic_tag = ? AND status = 'active'
-               ORDER BY created_at DESC LIMIT 100""",
-            (epic_tag,),
-        ).fetchall()
-        principles = conn.execute(
-            """SELECT id, substr(content, 1, 120) AS snippet, project, confidence,
-                      role, created_at, session_id
-               FROM principles WHERE epic_tag = ? AND superseded_by IS NULL
-               ORDER BY created_at DESC LIMIT 50""",
-            (epic_tag,),
-        ).fetchall()
-        arena_rows = conn.execute(
-            """SELECT id, ts, project, strategy, verdict, winner_insight_id, role, session_id
-               FROM arena_events WHERE epic_tag = ?
-               ORDER BY ts DESC LIMIT 50""",
-            (epic_tag,),
-        ).fetchall()
-        sessions = conn.execute(
-            """SELECT DISTINCT session_id FROM insights
-               WHERE epic_tag = ? AND session_id IS NOT NULL""",
-            (epic_tag,),
-        ).fetchall()
+        try:
+            insights = conn.execute(
+                """SELECT id, substr(content, 1, 120) AS snippet, type, project,
+                          confidence, role, created_at, session_id
+                   FROM insights WHERE epic_tag = ? AND status = 'active'
+                   ORDER BY created_at DESC LIMIT 100""",
+                (epic_tag,),
+            ).fetchall()
+            principles = conn.execute(
+                """SELECT id, substr(content, 1, 120) AS snippet, project, confidence,
+                          role, created_at, session_id
+                   FROM principles WHERE epic_tag = ? AND superseded_by IS NULL
+                   ORDER BY created_at DESC LIMIT 50""",
+                (epic_tag,),
+            ).fetchall()
+            arena_rows = conn.execute(
+                """SELECT id, ts, project, strategy, verdict, winner_insight_id, role, session_id
+                   FROM arena_events WHERE epic_tag = ?
+                   ORDER BY ts DESC LIMIT 50""",
+                (epic_tag,),
+            ).fetchall()
+            sessions = conn.execute(
+                """SELECT DISTINCT session_id FROM insights
+                   WHERE epic_tag = ? AND session_id IS NOT NULL""",
+                (epic_tag,),
+            ).fetchall()
 
-        if not insights and not principles and not arena_rows:
-            return {"ok": False, "error": f"no records found with epic_tag '{epic_tag}'"}
+            if not insights and not principles and not arena_rows:
+                return {"ok": False, "error": f"no records found with epic_tag '{epic_tag}'"}
 
-        return {
-            "ok": True,
-            "epic": {
-                "epic_tag": epic_tag,
-                "insights_count": len(insights),
-                "principles_count": len(principles),
-                "arena_verdicts_count": len(arena_rows),
-                "sessions_count": len(sessions),
-                "insights": [dict(r) for r in insights],
-                "principles": [dict(r) for r in principles],
-                "arena_verdicts": [dict(r) for r in arena_rows],
-                "sessions": [r["session_id"] for r in sessions],
-            },
-        }
+            return {
+                "ok": True,
+                "epic": {
+                    "epic_tag": epic_tag,
+                    "insights_count": len(insights),
+                    "principles_count": len(principles),
+                    "arena_verdicts_count": len(arena_rows),
+                    "sessions_count": len(sessions),
+                    "insights": [dict(r) for r in insights],
+                    "principles": [dict(r) for r in principles],
+                    "arena_verdicts": [dict(r) for r in arena_rows],
+                    "sessions": [r["session_id"] for r in sessions],
+                },
+            }
+        finally:
+            conn.close()
 
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, f"/query/epic/{epic_tag}", (time.perf_counter() - t0) * 1000)
@@ -9380,26 +9620,29 @@ async def query_contradictions(
 
     def _do():
         conn = get_db()
-        total = conn.execute("SELECT COUNT(*) FROM contradiction_events").fetchone()[0]
-        rows = conn.execute(
-            """
-            SELECT ce.id AS new_id, ce.old_id AS suspect_of_id,
-                   ce.new_kind, ce.old_kind, ce.cosine_sim AS score,
-                   ce.haiku_response AS model, ce.detected_at AS decided_at,
-                   substr(COALESCE(i_new.content, p_new.content, ''), 1, 200) AS new_content,
-                   substr(COALESCE(i_old.content, p_old.content, ''), 1, 200) AS old_content
-            FROM contradiction_events ce
-            LEFT JOIN insights  i_new ON ce.new_kind = 'insight'   AND ce.new_id = i_new.id
-            LEFT JOIN principles p_new ON ce.new_kind = 'principle' AND ce.new_id = p_new.id
-            LEFT JOIN insights  i_old ON ce.old_kind = 'insight'   AND ce.old_id = i_old.id
-            LEFT JOIN principles p_old ON ce.old_kind = 'principle' AND ce.old_id = p_old.id
-            ORDER BY ce.detected_at DESC
-            LIMIT ? OFFSET ?
-            """,
-            (limit, offset),
-        ).fetchall()
-        conn.close()
-        return {"rows": [dict(r) for r in rows], "total": total, "limit": limit, "offset": offset}
+        try:
+            total = conn.execute("SELECT COUNT(*) FROM contradiction_events").fetchone()[0]
+            rows = conn.execute(
+                """
+                SELECT ce.id AS new_id, ce.old_id AS suspect_of_id,
+                       ce.new_kind, ce.old_kind, ce.cosine_sim AS score,
+                       ce.haiku_response AS model, ce.detected_at AS decided_at,
+                       substr(COALESCE(i_new.content, p_new.content, ''), 1, 200) AS new_content,
+                       substr(COALESCE(i_old.content, p_old.content, ''), 1, 200) AS old_content
+                FROM contradiction_events ce
+                LEFT JOIN insights  i_new ON ce.new_kind = 'insight'   AND ce.new_id = i_new.id
+                LEFT JOIN principles p_new ON ce.new_kind = 'principle' AND ce.new_id = p_new.id
+                LEFT JOIN insights  i_old ON ce.old_kind = 'insight'   AND ce.old_id = i_old.id
+                LEFT JOIN principles p_old ON ce.old_kind = 'principle' AND ce.old_id = p_old.id
+                ORDER BY ce.detected_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
+            ).fetchall()
+            conn.close()
+            return {"rows": [dict(r) for r in rows], "total": total, "limit": limit, "offset": offset}
+        finally:
+            conn.close()
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _do)
@@ -9421,37 +9664,40 @@ async def query_broadcasts(
     def _do():
         import json as _json
         conn = get_db()
-        total = conn.execute("SELECT COUNT(*) FROM broadcast_events").fetchone()[0]
-        rows = conn.execute(
-            """
-            SELECT id, kind, payload,
-                   emitted_at AS ts, subscriber_count
-            FROM broadcast_events
-            ORDER BY emitted_at DESC
-            LIMIT ? OFFSET ?
-            """,
-            (limit, offset),
-        ).fetchall()
-        conn.close()
+        try:
+            total = conn.execute("SELECT COUNT(*) FROM broadcast_events").fetchone()[0]
+            rows = conn.execute(
+                """
+                SELECT id, kind, payload,
+                       emitted_at AS ts, subscriber_count
+                FROM broadcast_events
+                ORDER BY emitted_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
+            ).fetchall()
+            conn.close()
 
-        # Phase A.4: server-side parse. broadcast_events.payload stores the
-        # full broadcaster envelope: {"kind": k, "ts": t, "payload": {...}}.
-        # Return a structured `inner` dict instead of raw JSON-in-JSON string.
-        result_rows = []
-        for r in rows:
-            row = dict(r)
-            raw = row.pop("payload", None) or ""
-            inner: dict = {}
-            try:
-                envelope = _json.loads(raw)
-                # The broadcaster wraps: {"kind": ..., "ts": ..., "payload": {…}}
-                inner = envelope.get("payload") or {}
-            except Exception:
-                pass
-            row["inner"] = inner
-            result_rows.append(row)
+            # Phase A.4: server-side parse. broadcast_events.payload stores the
+            # full broadcaster envelope: {"kind": k, "ts": t, "payload": {...}}.
+            # Return a structured `inner` dict instead of raw JSON-in-JSON string.
+            result_rows = []
+            for r in rows:
+                row = dict(r)
+                raw = row.pop("payload", None) or ""
+                inner: dict = {}
+                try:
+                    envelope = _json.loads(raw)
+                    # The broadcaster wraps: {"kind": ..., "ts": ..., "payload": {…}}
+                    inner = envelope.get("payload") or {}
+                except Exception:
+                    pass
+                row["inner"] = inner
+                result_rows.append(row)
 
-        return {"rows": result_rows, "total": total, "limit": limit, "offset": offset}
+            return {"rows": result_rows, "total": total, "limit": limit, "offset": offset}
+        finally:
+            conn.close()
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _do)
@@ -9509,53 +9755,56 @@ async def update_insight(body: UpdateInsightBody, request: Request):
 
     def _do():
         conn = get_db()
-        sets = []
-        params: dict = {}
-        for field, val in [("content", body.content), ("tags", body.tags), ("source_file", body.source_file)]:
-            if val is not None:
-                sets.append(f"{field} = :{field}")
-                params[field] = val
-        if not sets:
-            conn.close()
-            return {"ok": False, "error": "no fields to update — supply at least one of: content, tags, source_file"}
-        sets.append("updated_at = :updated_at")
-        params["updated_at"] = _utcnow_iso()
-        params["id"] = body.id
-        cur = conn.execute(f"UPDATE insights SET {', '.join(sets)} WHERE id = :id", params)
-        conn.commit()
-        if cur.rowcount == 0:
-            conn.close()
-            return {"ok": False, "error": f"insight {body.id} not found"}
-        # Re-enrich on content change — parity with /update_principle and with
-        # the MCP `update` contract ("re-embeds on content change"). Without
-        # this the row keeps the OLD content's embedding (semantic recall
-        # drifts), stale entity_links (recall_by_entity + falsifier derivation
-        # anchor on entities the content no longer mentions), and a falsifier
-        # derived from the old claim. Stale links are deleted first because
-        # _enrich_insight's INSERT OR IGNORE alone never removes them.
-        reenriched = False
-        if body.content is not None:
-            try:
-                proj_row = conn.execute(
-                    "SELECT project FROM insights WHERE id = ?", (body.id,)
-                ).fetchone()
-                conn.execute("DELETE FROM entity_links WHERE insight_id = ?", (body.id,))
-                conn.commit()
-                _enrich_insight(conn, body.id, body.content,
-                                proj_row["project"] if proj_row else None)
-                reenriched = True
-            except Exception as e:
-                logger.warning("update_insight re-enrichment failed for #%s: %s", body.id, e)
-        conn.close()
-        out = {"ok": True, "id": body.id, "reenriched": reenriched}
-        # Every mutation auditable (doctrine) — parity with /update_principle.
         try:
-            _audit_log("agent", "update_insight", "insight", str(body.id),
-                       {k: (v[:120] if isinstance(v, str) else v) for k, v in params.items() if k != "id"},
-                       out, None, None)
-        except Exception:
-            pass
-        return out
+            sets = []
+            params: dict = {}
+            for field, val in [("content", body.content), ("tags", body.tags), ("source_file", body.source_file)]:
+                if val is not None:
+                    sets.append(f"{field} = :{field}")
+                    params[field] = val
+            if not sets:
+                conn.close()
+                return {"ok": False, "error": "no fields to update — supply at least one of: content, tags, source_file"}
+            sets.append("updated_at = :updated_at")
+            params["updated_at"] = _utcnow_iso()
+            params["id"] = body.id
+            cur = conn.execute(f"UPDATE insights SET {', '.join(sets)} WHERE id = :id", params)
+            conn.commit()
+            if cur.rowcount == 0:
+                conn.close()
+                return {"ok": False, "error": f"insight {body.id} not found"}
+            # Re-enrich on content change — parity with /update_principle and with
+            # the MCP `update` contract ("re-embeds on content change"). Without
+            # this the row keeps the OLD content's embedding (semantic recall
+            # drifts), stale entity_links (recall_by_entity + falsifier derivation
+            # anchor on entities the content no longer mentions), and a falsifier
+            # derived from the old claim. Stale links are deleted first because
+            # _enrich_insight's INSERT OR IGNORE alone never removes them.
+            reenriched = False
+            if body.content is not None:
+                try:
+                    proj_row = conn.execute(
+                        "SELECT project FROM insights WHERE id = ?", (body.id,)
+                    ).fetchone()
+                    conn.execute("DELETE FROM entity_links WHERE insight_id = ?", (body.id,))
+                    conn.commit()
+                    _enrich_insight(conn, body.id, body.content,
+                                    proj_row["project"] if proj_row else None)
+                    reenriched = True
+                except Exception as e:
+                    logger.warning("update_insight re-enrichment failed for #%s: %s", body.id, e)
+            conn.close()
+            out = {"ok": True, "id": body.id, "reenriched": reenriched}
+            # Every mutation auditable (doctrine) — parity with /update_principle.
+            try:
+                _audit_log("agent", "update_insight", "insight", str(body.id),
+                           {k: (v[:120] if isinstance(v, str) else v) for k, v in params.items() if k != "id"},
+                           out, None, None)
+            except Exception:
+                pass
+            return out
+        finally:
+            conn.close()
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _do)
@@ -9576,43 +9825,46 @@ async def update_principle(body: UpdatePrincipleBody, request: Request):
 
     def _do():
         conn = get_db()
-        row = conn.execute("SELECT id, content FROM principles WHERE id = ?", (body.id,)).fetchone()
-        if not row:
-            conn.close()
-            return {"ok": False, "error": f"principle {body.id} not found"}
-        sets = []
-        params: dict = {}
-        for field, val in [("content", body.content), ("confidence", body.confidence), ("tags", body.tags)]:
-            if val is not None:
-                sets.append(f"{field} = :{field}")
-                params[field] = val
-        if not sets:
-            conn.close()
-            return {"ok": False, "error": "no fields to update — supply at least one of: content, confidence, tags"}
-        sets.append("updated_at = :updated_at")
-        params["updated_at"] = _utcnow_iso()
-        params["id"] = body.id
-        conn.execute(f"UPDATE principles SET {', '.join(sets)} WHERE id = :id", params)
-        conn.commit()
-        # Re-embed on content change so recall_principle semantic match stays accurate.
-        reembedded = False
-        if body.content is not None:
-            try:
-                emb_bytes = _embed_one(body.content)
-                conn.execute("UPDATE principles SET embedding = ? WHERE id = ?", (emb_bytes, body.id))
-                conn.commit()
-                reembedded = True
-            except Exception as e:
-                logger.warning("Failed to re-embed principle %s after update: %s", body.id, e)
-        conn.close()
-        out = {"ok": True, "id": body.id, "reembedded": reembedded}
         try:
-            _audit_log("agent", "update_principle", "principle", str(body.id),
-                       {k: (v[:120] if isinstance(v, str) else v) for k, v in params.items() if k != "id"},
-                       out, None, None)
-        except Exception:
-            pass
-        return out
+            row = conn.execute("SELECT id, content FROM principles WHERE id = ?", (body.id,)).fetchone()
+            if not row:
+                conn.close()
+                return {"ok": False, "error": f"principle {body.id} not found"}
+            sets = []
+            params: dict = {}
+            for field, val in [("content", body.content), ("confidence", body.confidence), ("tags", body.tags)]:
+                if val is not None:
+                    sets.append(f"{field} = :{field}")
+                    params[field] = val
+            if not sets:
+                conn.close()
+                return {"ok": False, "error": "no fields to update — supply at least one of: content, confidence, tags"}
+            sets.append("updated_at = :updated_at")
+            params["updated_at"] = _utcnow_iso()
+            params["id"] = body.id
+            conn.execute(f"UPDATE principles SET {', '.join(sets)} WHERE id = :id", params)
+            conn.commit()
+            # Re-embed on content change so recall_principle semantic match stays accurate.
+            reembedded = False
+            if body.content is not None:
+                try:
+                    emb_bytes = _embed_one(body.content)
+                    conn.execute("UPDATE principles SET embedding = ? WHERE id = ?", (emb_bytes, body.id))
+                    conn.commit()
+                    reembedded = True
+                except Exception as e:
+                    logger.warning("Failed to re-embed principle %s after update: %s", body.id, e)
+            conn.close()
+            out = {"ok": True, "id": body.id, "reembedded": reembedded}
+            try:
+                _audit_log("agent", "update_principle", "principle", str(body.id),
+                           {k: (v[:120] if isinstance(v, str) else v) for k, v in params.items() if k != "id"},
+                           out, None, None)
+            except Exception:
+                pass
+            return out
+        finally:
+            conn.close()
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _do)
@@ -9636,27 +9888,30 @@ async def supersede_principle(body: SupersedePrincipleBody, request: Request):
         if body.loser_id == body.winner_id:
             return {"ok": False, "error": "loser_id and winner_id must differ"}
         conn = get_db()
-        for pid, label in [(body.loser_id, "loser"), (body.winner_id, "winner")]:
-            if conn.execute("SELECT 1 FROM principles WHERE id = ?", (pid,)).fetchone() is None:
-                conn.close()
-                return {"ok": False, "error": f"{label} principle #{pid} not found"}
-        now = _utcnow_iso()
-        conn.execute(
-            """UPDATE principles SET superseded_by = ?, superseded_at = ?,
-                                     supersede_reason = ?, updated_at = ?
-               WHERE id = ?""",
-            (body.winner_id, now, f"manual:{body.reason or 'manual'}", now, body.loser_id),
-        )
-        conn.commit()
-        conn.close()
-        out = {"ok": True, "superseded": body.loser_id, "by": body.winner_id, "reason": body.reason}
         try:
-            _audit_log("agent", "supersede_principle", "principle", str(body.loser_id),
-                       {"loser_id": body.loser_id, "winner_id": body.winner_id, "reason": body.reason or "manual"},
-                       out, None, body.session_id)
-        except Exception:
-            pass
-        return out
+            for pid, label in [(body.loser_id, "loser"), (body.winner_id, "winner")]:
+                if conn.execute("SELECT 1 FROM principles WHERE id = ?", (pid,)).fetchone() is None:
+                    conn.close()
+                    return {"ok": False, "error": f"{label} principle #{pid} not found"}
+            now = _utcnow_iso()
+            conn.execute(
+                """UPDATE principles SET superseded_by = ?, superseded_at = ?,
+                                         supersede_reason = ?, updated_at = ?
+                   WHERE id = ?""",
+                (body.winner_id, now, f"manual:{body.reason or 'manual'}", now, body.loser_id),
+            )
+            conn.commit()
+            conn.close()
+            out = {"ok": True, "superseded": body.loser_id, "by": body.winner_id, "reason": body.reason}
+            try:
+                _audit_log("agent", "supersede_principle", "principle", str(body.loser_id),
+                           {"loser_id": body.loser_id, "winner_id": body.winner_id, "reason": body.reason or "manual"},
+                           out, None, body.session_id)
+            except Exception:
+                pass
+            return out
+        finally:
+            conn.close()
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _do)
@@ -9676,24 +9931,27 @@ async def verify_principle(body: VerifyPrincipleBody, request: Request):
         if body.status not in ("verified", "stale"):
             return {"ok": False, "error": "status must be 'verified' or 'stale'"}
         conn = get_db()
-        row = conn.execute("SELECT id, confidence FROM principles WHERE id = ?", (body.id,)).fetchone()
-        if not row:
-            conn.close()
-            return {"ok": False, "error": f"principle {body.id} not found"}
-        conf = row["confidence"] if row["confidence"] is not None else scoring.PROMOTE_SEED_CONFIDENCE
-        new_conf = (min(1.0, conf + scoring.VERIFY_PRINCIPLE_UP) if body.status == "verified"
-                    else max(0.0, conf - scoring.VERIFY_PRINCIPLE_DOWN))
-        conn.execute("UPDATE principles SET confidence = ?, updated_at = ? WHERE id = ?",
-                     (new_conf, _utcnow_iso(), body.id))
-        conn.commit()
-        conn.close()
-        out = {"ok": True, "id": body.id, "new_confidence": round(new_conf, 3), "status": body.status}
         try:
-            _audit_log("agent", "verify_principle", "principle", str(body.id),
-                       {"status": body.status}, out, None, None)
-        except Exception:
-            pass
-        return out
+            row = conn.execute("SELECT id, confidence FROM principles WHERE id = ?", (body.id,)).fetchone()
+            if not row:
+                conn.close()
+                return {"ok": False, "error": f"principle {body.id} not found"}
+            conf = row["confidence"] if row["confidence"] is not None else scoring.PROMOTE_SEED_CONFIDENCE
+            new_conf = (min(1.0, conf + scoring.VERIFY_PRINCIPLE_UP) if body.status == "verified"
+                        else max(0.0, conf - scoring.VERIFY_PRINCIPLE_DOWN))
+            conn.execute("UPDATE principles SET confidence = ?, updated_at = ? WHERE id = ?",
+                         (new_conf, _utcnow_iso(), body.id))
+            conn.commit()
+            conn.close()
+            out = {"ok": True, "id": body.id, "new_confidence": round(new_conf, 3), "status": body.status}
+            try:
+                _audit_log("agent", "verify_principle", "principle", str(body.id),
+                           {"status": body.status}, out, None, None)
+            except Exception:
+                pass
+            return out
+        finally:
+            conn.close()
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _do)
@@ -9714,66 +9972,69 @@ async def token_record(body: TokenRecordBody, request: Request):
 
     def _do():
         conn = get_db()
-        conn.execute(
-            """INSERT INTO token_ledger
-               (session_id, project, task_summary, tokens_in, tokens_out,
-                cache_hits, cache_misses, rtk_savings_pct, headroom_savings_pct,
-                wall_time_sec, model, cache_read_tokens, cache_write_tokens, fresh_input_tokens,
-                recall_hits, recall_misses, repeated_errors, novel_saves, role)
-               VALUES
-               (:session_id, :project, :task_summary, :tokens_in, :tokens_out,
-                :cache_hits, :cache_misses, :rtk_savings_pct, :headroom_savings_pct,
-                :wall_time_sec, :model, :cache_read_tokens, :cache_write_tokens, :fresh_input_tokens,
-                :recall_hits, :recall_misses, :repeated_errors, :novel_saves, :role)
-               ON CONFLICT(session_id) DO UPDATE SET
-                 project               = COALESCE(excluded.project, token_ledger.project),
-                 task_summary          = COALESCE(excluded.task_summary, token_ledger.task_summary),
-                 tokens_in             = excluded.tokens_in,
-                 tokens_out            = excluded.tokens_out,
-                 cache_hits            = excluded.cache_hits,
-                 cache_misses          = excluded.cache_misses,
-                 rtk_savings_pct       = excluded.rtk_savings_pct,
-                 headroom_savings_pct  = excluded.headroom_savings_pct,
-                 wall_time_sec         = excluded.wall_time_sec,
-                 model                 = COALESCE(excluded.model, token_ledger.model),
-                 cache_read_tokens     = excluded.cache_read_tokens,
-                 cache_write_tokens    = excluded.cache_write_tokens,
-                 fresh_input_tokens    = excluded.fresh_input_tokens,
-                 recall_hits           = excluded.recall_hits,
-                 recall_misses         = excluded.recall_misses,
-                 repeated_errors       = excluded.repeated_errors,
-                 novel_saves           = excluded.novel_saves,
-                 role                  = COALESCE(excluded.role, token_ledger.role)
-               """,
-            {
-                "session_id": body.session_id,
-                "project": body.project,
-                "task_summary": body.task_summary,
-                "tokens_in": body.tokens_in,
-                "tokens_out": body.tokens_out,
-                "cache_hits": body.cache_hits,
-                "cache_misses": body.cache_misses,
-                "rtk_savings_pct": body.rtk_savings_pct,
-                "headroom_savings_pct": body.headroom_savings_pct,
-                "wall_time_sec": body.wall_time_sec,
-                "model": body.model,
-                "cache_read_tokens": body.cache_read_tokens,
-                "cache_write_tokens": body.cache_write_tokens,
-                "fresh_input_tokens": body.fresh_input_tokens,
-                "recall_hits": body.recall_hits,
-                "recall_misses": body.recall_misses,
-                "repeated_errors": body.repeated_errors,
-                "novel_saves": body.novel_saves,
-                "role": body.role,  # from TokenRecordBody.role (COALESCE keeps existing if None)
-            },
-        )
-        conn.commit()
-        row = conn.execute(
-            "SELECT id FROM token_ledger WHERE session_id = ?", (body.session_id,)
-        ).fetchone()
-        row_id = row[0] if row else conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-        conn.close()
-        return {"ok": True, "id": row_id}
+        try:
+            conn.execute(
+                """INSERT INTO token_ledger
+                   (session_id, project, task_summary, tokens_in, tokens_out,
+                    cache_hits, cache_misses, rtk_savings_pct, headroom_savings_pct,
+                    wall_time_sec, model, cache_read_tokens, cache_write_tokens, fresh_input_tokens,
+                    recall_hits, recall_misses, repeated_errors, novel_saves, role)
+                   VALUES
+                   (:session_id, :project, :task_summary, :tokens_in, :tokens_out,
+                    :cache_hits, :cache_misses, :rtk_savings_pct, :headroom_savings_pct,
+                    :wall_time_sec, :model, :cache_read_tokens, :cache_write_tokens, :fresh_input_tokens,
+                    :recall_hits, :recall_misses, :repeated_errors, :novel_saves, :role)
+                   ON CONFLICT(session_id) DO UPDATE SET
+                     project               = COALESCE(excluded.project, token_ledger.project),
+                     task_summary          = COALESCE(excluded.task_summary, token_ledger.task_summary),
+                     tokens_in             = excluded.tokens_in,
+                     tokens_out            = excluded.tokens_out,
+                     cache_hits            = excluded.cache_hits,
+                     cache_misses          = excluded.cache_misses,
+                     rtk_savings_pct       = excluded.rtk_savings_pct,
+                     headroom_savings_pct  = excluded.headroom_savings_pct,
+                     wall_time_sec         = excluded.wall_time_sec,
+                     model                 = COALESCE(excluded.model, token_ledger.model),
+                     cache_read_tokens     = excluded.cache_read_tokens,
+                     cache_write_tokens    = excluded.cache_write_tokens,
+                     fresh_input_tokens    = excluded.fresh_input_tokens,
+                     recall_hits           = excluded.recall_hits,
+                     recall_misses         = excluded.recall_misses,
+                     repeated_errors       = excluded.repeated_errors,
+                     novel_saves           = excluded.novel_saves,
+                     role                  = COALESCE(excluded.role, token_ledger.role)
+                   """,
+                {
+                    "session_id": body.session_id,
+                    "project": body.project,
+                    "task_summary": body.task_summary,
+                    "tokens_in": body.tokens_in,
+                    "tokens_out": body.tokens_out,
+                    "cache_hits": body.cache_hits,
+                    "cache_misses": body.cache_misses,
+                    "rtk_savings_pct": body.rtk_savings_pct,
+                    "headroom_savings_pct": body.headroom_savings_pct,
+                    "wall_time_sec": body.wall_time_sec,
+                    "model": body.model,
+                    "cache_read_tokens": body.cache_read_tokens,
+                    "cache_write_tokens": body.cache_write_tokens,
+                    "fresh_input_tokens": body.fresh_input_tokens,
+                    "recall_hits": body.recall_hits,
+                    "recall_misses": body.recall_misses,
+                    "repeated_errors": body.repeated_errors,
+                    "novel_saves": body.novel_saves,
+                    "role": body.role,  # from TokenRecordBody.role (COALESCE keeps existing if None)
+                },
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT id FROM token_ledger WHERE session_id = ?", (body.session_id,)
+            ).fetchone()
+            row_id = row[0] if row else conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.close()
+            return {"ok": True, "id": row_id}
+        finally:
+            conn.close()
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _do)
@@ -9869,79 +10130,82 @@ async def ingest_session_tokens(body: SessionTokensBody, request: Request):
             }
 
         conn = get_db()
-        role = _derive_role_for_session(conn, body.session_id)
+        try:
+            role = _derive_role_for_session(conn, body.session_id)
 
-        conn.execute(
-            """INSERT INTO token_ledger
-               (session_id, project, task_summary,
-                tokens_in, tokens_out,
-                fresh_input_tokens, cache_read_tokens, cache_write_tokens,
-                model, role,
-                recall_hits, recall_misses, repeated_errors, novel_saves,
-                cache_hits, cache_misses, rtk_savings_pct, headroom_savings_pct, wall_time_sec)
-               VALUES
-               (:session_id, :project, :task_summary,
-                :tokens_in, :tokens_out,
-                :fresh_input_tokens, :cache_read_tokens, :cache_write_tokens,
-                :model, :role,
-                :recall_hits, :recall_misses, :repeated_errors, :novel_saves,
-                0, 0, 0, 0, 0)
-               ON CONFLICT(session_id) DO UPDATE SET
-                 tokens_in             = excluded.tokens_in,
-                 tokens_out            = excluded.tokens_out,
-                 fresh_input_tokens    = excluded.fresh_input_tokens,
-                 cache_read_tokens     = excluded.cache_read_tokens,
-                 cache_write_tokens    = excluded.cache_write_tokens,
-                 model                 = COALESCE(excluded.model, token_ledger.model),
-                 role                  = COALESCE(excluded.role, token_ledger.role),
-                 project               = COALESCE(excluded.project, token_ledger.project),
-                 task_summary          = COALESCE(excluded.task_summary, token_ledger.task_summary),
-                 recall_hits           = CASE WHEN excluded.recall_hits > 0
-                                             THEN excluded.recall_hits
-                                             ELSE token_ledger.recall_hits END,
-                 recall_misses         = CASE WHEN excluded.recall_misses > 0
-                                             THEN excluded.recall_misses
-                                             ELSE token_ledger.recall_misses END,
-                 repeated_errors       = CASE WHEN excluded.repeated_errors > 0
-                                             THEN excluded.repeated_errors
-                                             ELSE token_ledger.repeated_errors END,
-                 novel_saves           = CASE WHEN excluded.novel_saves > 0
-                                             THEN excluded.novel_saves
-                                             ELSE token_ledger.novel_saves END
-               """,
-            {
+            conn.execute(
+                """INSERT INTO token_ledger
+                   (session_id, project, task_summary,
+                    tokens_in, tokens_out,
+                    fresh_input_tokens, cache_read_tokens, cache_write_tokens,
+                    model, role,
+                    recall_hits, recall_misses, repeated_errors, novel_saves,
+                    cache_hits, cache_misses, rtk_savings_pct, headroom_savings_pct, wall_time_sec)
+                   VALUES
+                   (:session_id, :project, :task_summary,
+                    :tokens_in, :tokens_out,
+                    :fresh_input_tokens, :cache_read_tokens, :cache_write_tokens,
+                    :model, :role,
+                    :recall_hits, :recall_misses, :repeated_errors, :novel_saves,
+                    0, 0, 0, 0, 0)
+                   ON CONFLICT(session_id) DO UPDATE SET
+                     tokens_in             = excluded.tokens_in,
+                     tokens_out            = excluded.tokens_out,
+                     fresh_input_tokens    = excluded.fresh_input_tokens,
+                     cache_read_tokens     = excluded.cache_read_tokens,
+                     cache_write_tokens    = excluded.cache_write_tokens,
+                     model                 = COALESCE(excluded.model, token_ledger.model),
+                     role                  = COALESCE(excluded.role, token_ledger.role),
+                     project               = COALESCE(excluded.project, token_ledger.project),
+                     task_summary          = COALESCE(excluded.task_summary, token_ledger.task_summary),
+                     recall_hits           = CASE WHEN excluded.recall_hits > 0
+                                                 THEN excluded.recall_hits
+                                                 ELSE token_ledger.recall_hits END,
+                     recall_misses         = CASE WHEN excluded.recall_misses > 0
+                                                 THEN excluded.recall_misses
+                                                 ELSE token_ledger.recall_misses END,
+                     repeated_errors       = CASE WHEN excluded.repeated_errors > 0
+                                                 THEN excluded.repeated_errors
+                                                 ELSE token_ledger.repeated_errors END,
+                     novel_saves           = CASE WHEN excluded.novel_saves > 0
+                                                 THEN excluded.novel_saves
+                                                 ELSE token_ledger.novel_saves END
+                   """,
+                {
+                    "session_id": body.session_id,
+                    "project": body.project,
+                    "task_summary": body.task_summary or "auto-ingested from transcript",
+                    "tokens_in": tok["tokens_in"],
+                    "tokens_out": tok["tokens_out"],
+                    "fresh_input_tokens": tok["fresh_input_tokens"],
+                    "cache_read_tokens": tok["cache_read_tokens"],
+                    "cache_write_tokens": tok["cache_write_tokens"],
+                    "model": tok.get("model"),
+                    "role": role,
+                    "recall_hits": body.recall_hits or 0,
+                    "recall_misses": body.recall_misses or 0,
+                    "repeated_errors": body.repeated_errors or 0,
+                    "novel_saves": body.novel_saves or 0,
+                },
+            )
+            conn.commit()
+            conn.close()
+
+            return {
+                "ok": True,
                 "session_id": body.session_id,
-                "project": body.project,
-                "task_summary": body.task_summary or "auto-ingested from transcript",
                 "tokens_in": tok["tokens_in"],
                 "tokens_out": tok["tokens_out"],
-                "fresh_input_tokens": tok["fresh_input_tokens"],
                 "cache_read_tokens": tok["cache_read_tokens"],
                 "cache_write_tokens": tok["cache_write_tokens"],
+                "fresh_input_tokens": tok["fresh_input_tokens"],
                 "model": tok.get("model"),
                 "role": role,
-                "recall_hits": body.recall_hits or 0,
-                "recall_misses": body.recall_misses or 0,
-                "repeated_errors": body.repeated_errors or 0,
-                "novel_saves": body.novel_saves or 0,
-            },
-        )
-        conn.commit()
-        conn.close()
-
-        return {
-            "ok": True,
-            "session_id": body.session_id,
-            "tokens_in": tok["tokens_in"],
-            "tokens_out": tok["tokens_out"],
-            "cache_read_tokens": tok["cache_read_tokens"],
-            "cache_write_tokens": tok["cache_write_tokens"],
-            "fresh_input_tokens": tok["fresh_input_tokens"],
-            "model": tok.get("model"),
-            "role": role,
-            "transcript_found": transcript_found,
-            "upserted": True,
-        }
+                "transcript_found": transcript_found,
+                "upserted": True,
+            }
+        finally:
+            conn.close()
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _do)
@@ -10048,84 +10312,87 @@ async def backfill_token_ledger(request: Request, project: Optional[str] = None)
     def _do():
         conn = get_db()
 
-        processed = 0
-        with_transcripts = 0
-        skipped = 0
-        errors: list = []
+        try:
+            processed = 0
+            with_transcripts = 0
+            skipped = 0
+            errors: list = []
 
-        for session_uuid, t_path in iter_all_transcripts():
-            try:
-                # Check session_meta for project attribution
-                meta = conn.execute(
-                    "SELECT project FROM session_meta WHERE session_uuid = ?",
-                    (session_uuid,),
-                ).fetchone()
+            for session_uuid, t_path in iter_all_transcripts():
+                try:
+                    # Check session_meta for project attribution
+                    meta = conn.execute(
+                        "SELECT project FROM session_meta WHERE session_uuid = ?",
+                        (session_uuid,),
+                    ).fetchone()
 
-                session_project = meta["project"] if meta else "unknown"
+                    session_project = meta["project"] if meta else "unknown"
 
-                if project and session_project != project:
-                    skipped += 1
-                    continue
+                    if project and session_project != project:
+                        skipped += 1
+                        continue
 
-                tok = parse_transcript(t_path)
-                role = _derive_role_for_session(conn, session_uuid)
+                    tok = parse_transcript(t_path)
+                    role = _derive_role_for_session(conn, session_uuid)
 
-                conn.execute(
-                    """INSERT INTO token_ledger
-                       (session_id, project,
-                        tokens_in, tokens_out,
-                        fresh_input_tokens, cache_read_tokens, cache_write_tokens,
-                        model, role,
-                        task_summary, cache_hits, cache_misses,
-                        rtk_savings_pct, headroom_savings_pct, wall_time_sec,
-                        recall_hits, recall_misses, repeated_errors, novel_saves)
-                       VALUES
-                       (:session_id, :project,
-                        :tokens_in, :tokens_out,
-                        :fresh_input_tokens, :cache_read_tokens, :cache_write_tokens,
-                        :model, :role,
-                        'backfill', 0, 0, 0, 0, 0, 0, 0, 0, 0)
-                       ON CONFLICT(session_id) DO UPDATE SET
-                         tokens_in          = excluded.tokens_in,
-                         tokens_out         = excluded.tokens_out,
-                         fresh_input_tokens = excluded.fresh_input_tokens,
-                         cache_read_tokens  = excluded.cache_read_tokens,
-                         cache_write_tokens = excluded.cache_write_tokens,
-                         model              = COALESCE(excluded.model, token_ledger.model),
-                         role               = COALESCE(excluded.role, token_ledger.role),
-                         project            = COALESCE(excluded.project, token_ledger.project)
-                    """,
-                    {
-                        "session_id": session_uuid,
-                        "project": session_project,
-                        "tokens_in": tok["tokens_in"],
-                        "tokens_out": tok["tokens_out"],
-                        "fresh_input_tokens": tok["fresh_input_tokens"],
-                        "cache_read_tokens": tok["cache_read_tokens"],
-                        "cache_write_tokens": tok["cache_write_tokens"],
-                        "model": tok.get("model"),
-                        "role": role,
-                    },
-                )
-                processed += 1
-                if tok["tokens_in"] > 0 or tok["tokens_out"] > 0:
-                    with_transcripts += 1
+                    conn.execute(
+                        """INSERT INTO token_ledger
+                           (session_id, project,
+                            tokens_in, tokens_out,
+                            fresh_input_tokens, cache_read_tokens, cache_write_tokens,
+                            model, role,
+                            task_summary, cache_hits, cache_misses,
+                            rtk_savings_pct, headroom_savings_pct, wall_time_sec,
+                            recall_hits, recall_misses, repeated_errors, novel_saves)
+                           VALUES
+                           (:session_id, :project,
+                            :tokens_in, :tokens_out,
+                            :fresh_input_tokens, :cache_read_tokens, :cache_write_tokens,
+                            :model, :role,
+                            'backfill', 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                           ON CONFLICT(session_id) DO UPDATE SET
+                             tokens_in          = excluded.tokens_in,
+                             tokens_out         = excluded.tokens_out,
+                             fresh_input_tokens = excluded.fresh_input_tokens,
+                             cache_read_tokens  = excluded.cache_read_tokens,
+                             cache_write_tokens = excluded.cache_write_tokens,
+                             model              = COALESCE(excluded.model, token_ledger.model),
+                             role               = COALESCE(excluded.role, token_ledger.role),
+                             project            = COALESCE(excluded.project, token_ledger.project)
+                        """,
+                        {
+                            "session_id": session_uuid,
+                            "project": session_project,
+                            "tokens_in": tok["tokens_in"],
+                            "tokens_out": tok["tokens_out"],
+                            "fresh_input_tokens": tok["fresh_input_tokens"],
+                            "cache_read_tokens": tok["cache_read_tokens"],
+                            "cache_write_tokens": tok["cache_write_tokens"],
+                            "model": tok.get("model"),
+                            "role": role,
+                        },
+                    )
+                    processed += 1
+                    if tok["tokens_in"] > 0 or tok["tokens_out"] > 0:
+                        with_transcripts += 1
 
-            except Exception as e:
-                errors.append({"session_id": session_uuid, "error": str(e)[:200]})
-                if len(errors) >= 10:
-                    break  # stop collecting errors after 10
+                except Exception as e:
+                    errors.append({"session_id": session_uuid, "error": str(e)[:200]})
+                    if len(errors) >= 10:
+                        break  # stop collecting errors after 10
 
-        conn.commit()
-        conn.close()
+            conn.commit()
+            conn.close()
 
-        return {
-            "ok": True,
-            "sessions_processed": processed,
-            "sessions_with_transcripts": with_transcripts,
-            "sessions_skipped": skipped,
-            "sample_errors": errors,
-        }
+            return {
+                "ok": True,
+                "sessions_processed": processed,
+                "sessions_with_transcripts": with_transcripts,
+                "sessions_skipped": skipped,
+                "sample_errors": errors,
+            }
+        finally:
+            conn.close()
 
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _do)
