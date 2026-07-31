@@ -195,6 +195,20 @@ except Exception as _cap_err:  # broad: capture subtree has optional deps
     import builtins
     builtins.print(f"[daemon] capture task modules not found ({_cap_err}) — in-process capture disabled")
 
+# THE LOOP v2 step 1 — the save contract. `assertions` owns authoring/
+# persistence/proposals/notices; `checks` is the executor that decides what is
+# true. Fail-soft import: without them the save path behaves exactly as it did
+# before assertions existed (capture is sacred — a missing executor must never
+# cost a memory).
+try:
+    import assertions as _assertions          # noqa: E402
+    import checks as _checks                  # noqa: E402
+    _ASSERTIONS = True
+except ImportError as _as_err:
+    _ASSERTIONS = False
+    import builtins
+    builtins.print(f"[daemon] assertions/checks not found ({_as_err}) — saves store story only")
+
 # WS4 — canonical per-model pricing (packages/pricing/pricing.py). Used for
 # model-aware ROI cost math instead of a hardcoded $3/$15 blend.
 sys.path.insert(0, str(CRAG_ANCHOR_ROOT))
@@ -968,7 +982,8 @@ def _resolve_session_id(conn, session_id: Optional[str], project: Optional[str])
 def _do_save_insight_fast(content: str, type_: str, tags: str, source_file: str,
                           project: Optional[str], force: bool,
                           role: Optional[str] = None, epic_tag: Optional[str] = None,
-                          session_id: Optional[str] = None):
+                          session_id: Optional[str] = None,
+                          assertions: Optional[list] = None):
     """Fast path: dup check + INSERT + commit + embed. Returns (result_dict, emb_bytes).
 
     Slow work (entity extraction, contradiction detection, broadcast) moves to
@@ -1110,6 +1125,31 @@ def _do_save_insight_fast(content: str, type_: str, tags: str, source_file: str,
             except Exception as e:
                 logger.warning("save_insight embed UPDATE failed for #%s: %s", row_id, e)
 
+        # ── THE LOOP v2: the checks the agent just proved ──────────────────
+        # (device id stamps host-specific checks so they return
+        # unverifiable_here on other machines instead of a false fail)
+        # Authoring is validation + INSERT, nothing more: no embedding, no
+        # model call, no execution. The birth-run happens after the response,
+        # off this path. Every failure here is contained to the assertion --
+        # the insight is already committed above and capture is sacred.
+        _assert_result: dict = {}
+        _assert_proposals: list = []
+        if _ASSERTIONS:
+            try:
+                if assertions:
+                    _assert_result = _assertions.author(
+                        conn, row_id, assertions,
+                        device_id=_device_id_or_none(), authored_by=(role or "agent"),
+                    )
+                if not _assert_result.get("accepted"):
+                    # Nothing proved: hand back drafts for the facts the prose
+                    # names. A proposal is a draft the agent completes, never a
+                    # guess the machine stores on its behalf.
+                    _assert_proposals = _assertions.propose_for_content(content)
+            except Exception as _as_exc:
+                logger.warning("save_insight: assertion authoring failed "
+                               "(insight #%s kept): %s", row_id, _as_exc)
+
         conn.close()
 
         # REV 3 write-path governance: lifecycle resolver is ADVISORY-only here —
@@ -1137,6 +1177,22 @@ def _do_save_insight_fast(content: str, type_: str, tags: str, source_file: str,
                 _resp["lifecycle"] = _lifecycle
         except Exception as _lc_exc:
             logger.debug("save_insight: resolve_lifecycle failed (advisory, non-blocking): %s", _lc_exc)
+
+        # Assertions ride in their own keys so a caller that predates them
+        # sees an unchanged response. `verification` is the honest headline:
+        # an insight with no checks is story, not a failure to verify.
+        if _ASSERTIONS:
+            _accepted = _assert_result.get("accepted") or []
+            _errors = _assert_result.get("errors") or []
+            _resp["verification"] = "checked" if _accepted else "no-check"
+            if _accepted:
+                _resp["assertions"] = _accepted
+            if _errors:
+                # Rejected checks, with the reason and a typed re-author
+                # proposal. The insight above is already saved.
+                _resp["assertion_errors"] = _errors
+            if _assert_proposals:
+                _resp["proposals"] = _assert_proposals
         return _resp, new_emb_bytes
     finally:
         conn.close()
@@ -2429,6 +2485,11 @@ class SaveInsightBody(BaseModel):
     role: Optional[str] = None        # 'coordinator'|'subagent'|'operator'
     epic_tag: Optional[str] = None    # e.g. 'phase-16', 'vps-migration'
     session_id: Optional[str] = None  # CLAUDE_SESSION_ID at save time
+    # THE LOOP v2 — the checks the agent just proved, authored in-band:
+    #   [{"claim": "<proposition>", "kind": "<dispatch>", "spec": {...}}, ...]
+    # Optional and NEVER blocking: a rejected assertion is a rejected
+    # assertion, never a rejected memory.
+    assertions: Optional[list] = None
 
 
 class SaveBatchBody(BaseModel):
@@ -3123,6 +3184,71 @@ async def recall_principle(body: RecallPrincipleBody, request: Request):
     return result
 
 
+# ── THE LOOP v2: birth-run ────────────────────────────────────────────────
+# "The executor runs them once, outside any write transaction. An assertion
+# failing AT BIRTH bounces back with the evidence."
+#
+# No time budget is imposed and no request ever waits: the save has already
+# returned. Results are written as they land and delivered by the mailbox
+# (/notices) on whatever the next tool call happens to be. A check that
+# finishes during the save's own response window still rides back immediately;
+# a slow one arrives a beat later instead of being truncated by a timer.
+
+def _device_id_or_none() -> Optional[str]:
+    try:
+        return _device_identity.get_device_id(DB_PATH)
+    except Exception:
+        return None
+
+
+def _exec_context(conn):
+    """Executor context over an ALREADY-OPEN connection.
+
+    Takes the caller's connection rather than opening its own: the executor
+    needs the DB only to answer "where does this project live on this device",
+    and a second connection would be a second thing to leak."""
+    def _root(project: str):
+        try:
+            import project_roots
+            return project_roots.resolve_root(conn, project)
+        except Exception:
+            return None
+
+    return _checks.ExecContext(resolve_root=_root, device_id=_device_id_or_none())
+
+
+def _do_birth_run(insight_id: int) -> int:
+    """Run every assertion of one insight once. Synchronous; called in the
+    thread executor so it never blocks the event loop. Returns rows run."""
+    conn = get_db()
+    try:
+        ctx = _exec_context(conn)
+        ran = 0
+        pending = _assertions.pending_for_insight(conn, insight_id)
+        for a in pending:
+            try:
+                res = _checks.run_check(a["kind"], a["spec"], ctx,
+                                        a["host_scope"], a["trust"])
+                _assertions.record_run(conn, a["id"], res)
+                ran += 1
+            except Exception as exc:
+                logger.warning("birth-run: assertion #%s raised: %s", a["id"], exc)
+        return ran
+    finally:
+        conn.close()
+
+
+async def _birth_run_bg(insight_id: int):
+    """Fire-and-forget birth-run. Never raises."""
+    try:
+        loop = asyncio.get_event_loop()
+        ran = await loop.run_in_executor(None, _do_birth_run, insight_id)
+        if ran:
+            logger.info("birth-run: executed %d assertion(s) for insight #%d", ran, insight_id)
+    except Exception as exc:
+        logger.warning("birth-run failed for insight #%d: %s", insight_id, exc)
+
+
 async def _save_insight_bg(row_id: int, content: str, project: Optional[str],
                            type_: str, tags: str, emb_bytes: Optional[bytes]):
     """Fire-and-forget: runs the slow Phase 7/9/10 work AFTER the client has
@@ -3172,7 +3298,7 @@ async def save_insight(body: SaveInsightBody, request: Request):
     result, emb_bytes = await loop.run_in_executor(
         None, _do_save_insight_fast,
         body.content, body.type, body.tags, body.source_file, body.project, body.force,
-        body.role, body.epic_tag, body.session_id
+        body.role, body.epic_tag, body.session_id, body.assertions
     )
     _log_request(request, "/save_insight", (time.perf_counter() - t0) * 1000, project=body.project)
     # Schedule slow work (entity links + contradiction + broadcast) as background
@@ -3181,6 +3307,10 @@ async def save_insight(body: SaveInsightBody, request: Request):
         asyncio.create_task(
             _save_insight_bg(result["id"], body.content, body.project, body.type, body.tags, emb_bytes)
         )
+        # Birth-run: prove (or refute) the checks that just arrived. Scheduled,
+        # never awaited -- the response above is already on its way out.
+        if _ASSERTIONS and result.get("assertions"):
+            asyncio.create_task(_birth_run_bg(result["id"]))
         # v2.6 SSE — broadcast insight_saved immediately (don't wait for bg task)
         asyncio.create_task(_sse_publish("insight_saved", {
             "id": result["id"],
@@ -3189,6 +3319,126 @@ async def save_insight(body: SaveInsightBody, request: Request):
             "preview": body.content[:80] if body.content else "",
         }))
     return result
+
+
+# ── THE LOOP v2: assertion surfaces ───────────────────────────────────────
+
+def _assertions_unavailable() -> dict:
+    return {"ok": False, "error": "assertions layer unavailable (db/assertions.py not importable)"}
+
+
+@app.get("/notices")
+async def notices(limit: int = 20, mark: bool = True):
+    """The mailbox: assertion state changes that have not been delivered yet.
+
+    Drained on the way out of an MCP tool result, so a birth-run's verdict
+    rides along with whatever the agent asked for next. Returns {} when there
+    is nothing to say -- silence costs the caller nothing."""
+    if not _ASSERTIONS:
+        return {}
+    def _work():
+        conn = get_db()
+        try:
+            return _assertions.drain_notices(conn, limit=max(1, min(int(limit), 100)),
+                                             mark=bool(mark))
+        finally:
+            conn.close()
+    return await asyncio.get_event_loop().run_in_executor(None, _work)
+
+
+@app.get("/assertions")
+async def get_assertions(insight_id: int, runs: bool = True):
+    """Drill-down: one insight's checks and every receipt behind them.
+
+    Every verification number any surface shows has to lead here. A metric with
+    no path to its underlying records is a black box."""
+    if not _ASSERTIONS:
+        return _assertions_unavailable()
+    def _work():
+        conn = get_db()
+        try:
+            return _assertions.for_insight(conn, int(insight_id), with_runs=bool(runs))
+        finally:
+            conn.close()
+    return await asyncio.get_event_loop().run_in_executor(None, _work)
+
+
+class AssertionRunBody(BaseModel):
+    id: int
+
+
+@app.post("/assertions/run")
+async def run_assertion(body: AssertionRunBody):
+    """Re-run one assertion on demand. Appends a ledger row like any other run."""
+    if not _ASSERTIONS:
+        return _assertions_unavailable()
+    def _work():
+        conn = get_db()
+        try:
+            row = conn.execute(
+                "SELECT id, kind, spec_json, host_scope, trust FROM assertions WHERE id = ?",
+                (int(body.id),),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "error": f"assertion #{body.id} not found"}
+            spec = json.loads(row["spec_json"])
+            res = _checks.run_check(row["kind"], spec, _exec_context(conn),
+                                    row["host_scope"], row["trust"])
+            out = _assertions.record_run(conn, row["id"], res)
+            out["data"] = {
+                "receipt": _assertions.verbatim(res.receipt),
+                "evidence": _assertions.verbatim(res.evidence),
+                "reason": _assertions.verbatim(res.reason),
+            }
+            out["target_present"] = res.target_present
+            out["duration_ms"] = res.duration_ms
+            return out
+        finally:
+            conn.close()
+    return await asyncio.get_event_loop().run_in_executor(None, _work)
+
+
+class ReanchorBody(BaseModel):
+    id: int
+    kind: str
+    spec: dict
+    entailment_basis: str
+    accepted_by: str = "agent"
+    note: Optional[str] = None
+
+
+@app.post("/assertions/reanchor")
+async def reanchor_assertion(body: ReanchorBody):
+    """Replace an assertion's EVIDENCE while its PROPOSITION stays fixed.
+
+    `entailment_basis` is required: it records why the new evidence implies the
+    ORIGINAL proposition rather than merely resembling it. Without that record,
+    a repair pass can quietly weaken what you believed you had proved."""
+    if not _ASSERTIONS:
+        return _assertions_unavailable()
+    def _work():
+        conn = get_db()
+        try:
+            return _assertions.reanchor(conn, int(body.id), body.kind, body.spec,
+                                        body.entailment_basis, body.accepted_by, body.note)
+        finally:
+            conn.close()
+    return await asyncio.get_event_loop().run_in_executor(None, _work)
+
+
+@app.get("/assertions/history")
+async def assertion_history(id: int):
+    """Every evidence substitution this proposition has been through."""
+    if not _ASSERTIONS:
+        return _assertions_unavailable()
+    def _work():
+        conn = get_db()
+        try:
+            return {"ok": True, "assertion_id": int(id),
+                    "anchors": _assertions.anchor_history(conn, int(id))}
+        finally:
+            conn.close()
+    return await asyncio.get_event_loop().run_in_executor(None, _work)
 
 
 @app.post("/verify_insight")

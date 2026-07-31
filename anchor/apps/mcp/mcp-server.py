@@ -122,6 +122,47 @@ async def _daemon_request(method: str, path: str, json_body: dict = None) -> dic
         return {"ok": False, "error": _DAEMON_DOWN_ERROR, "detail": str(e)}
 
 
+# Mailbox drain budget. Deliberately tiny and deliberately fail-silent: the
+# notices are a courtesy rider on someone else's answer, so they must never
+# delay it, and a daemon hiccup must never turn a good tool result into an
+# error. Anything undelivered simply waits for the next call.
+_NOTICES_TIMEOUT = 1.0
+_notices_client = None
+
+
+def _get_notices_client():
+    """One keep-alive client for the rider.
+
+    This runs on EVERY tool result, so building a fresh AsyncClient per call
+    (~19ms of setup) would be a tax on recall to deliver something that is
+    usually empty. One client, one connection, reused for the process."""
+    global _notices_client
+    if _notices_client is None:
+        import httpx
+        _notices_client = httpx.AsyncClient(timeout=_NOTICES_TIMEOUT)
+    return _notices_client
+
+
+async def _attach_notices(result):
+    """Merge undelivered assertion verdicts into an outgoing tool result."""
+    if not isinstance(result, dict) or "crag_notices" in result:
+        return result
+    if result.get("ok") is False:
+        # An error result usually means the daemon itself is unreachable --
+        # don't spend the notices timeout discovering that a second time.
+        return result
+    try:
+        r = await _get_notices_client().get(f"{DAEMON_URL}/notices")
+        if r.status_code != 200:
+            return result
+        notices = r.json()
+    except Exception:
+        return result
+    if isinstance(notices, dict) and notices.get("items"):
+        result["crag_notices"] = notices
+    return result
+
+
 def _provenance(role: str = None, epic_tag: str = None, session_id: str = None) -> dict:
     """Provenance triplet forwarded on every write-path call. session_id falls
     back to the stable per-process id so ledgers are always attributable."""
@@ -152,11 +193,13 @@ async def do_recall_principle(topic: str, project: str = None) -> dict:
 
 async def do_save_insight(content: str, type_: str = "gotcha", tags: str = "",
                           source_file: str = "", project: str = None, force: bool = False,
-                          role: str = None, epic_tag: str = None, session_id: str = None) -> dict:
+                          role: str = None, epic_tag: str = None, session_id: str = None,
+                          assertions: list = None) -> dict:
     return await _daemon_request("POST", "/save_insight", {
         "content": content, "type": type_, "tags": tags,
         "source_file": source_file, "project": project, "force": force,
         "role": role, "epic_tag": epic_tag, "session_id": session_id,
+        "assertions": assertions,
     })
 
 
@@ -701,12 +744,64 @@ async def list_tools() -> list:
             name="save_insight",
             description=(
                 "Persist a memory across sessions; dedup-guarded and auto-embedded for recall. Save "
-                "confirmed root causes, gotchas, patterns, decisions, and corrective user feedback."
+                "confirmed root causes, gotchas, patterns, decisions, and corrective user feedback.\n\n"
+                "Pass `assertions` with the CHECKS YOU JUST RAN to prove this. You grepped a file, "
+                "curled an endpoint, read a config, ran git log — keep the check, not just the "
+                "sentence, and the memory can re-prove itself later instead of quietly rotting. "
+                "Each assertion is {claim, kind, spec}; the executor runs them right after the save "
+                "and the verdict comes back on your next tool call. Nothing here can block the "
+                "save: a rejected check is returned in `assertion_errors`, the insight still lands. "
+                "Saving with no assertions is fine and honest — it is recorded as story, never "
+                "presented as verified."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "content": {"type": "string", "description": "Full insight text — detailed enough to be actionable later"},
+                    "assertions": {
+                        "type": "array",
+                        "description": (
+                            "The checks that prove this insight, authored from what you actually "
+                            "ran. Anchor each one to a CONTRACT or BEHAVIOUR, not to a spelling: "
+                            "ask 'would this still pass if someone refactored the internals "
+                            "without changing any behaviour?' — if no, climb a rung (a public env "
+                            "var beats a private `_variable`)."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "claim": {
+                                    "type": "string",
+                                    "description": (
+                                        "The proposition in words, self-contained: it names its "
+                                        "evidence AND states a concrete criterion. 'Does the doc "
+                                        "still describe the architecture?' names nothing; 'config "
+                                        "and doc both say the daemon binds :8786' names both sides."
+                                    ),
+                                },
+                                "kind": {
+                                    "type": "string",
+                                    "enum": ["file_contains", "config_key", "port", "http",
+                                             "git_history", "command_output", "judged"],
+                                    "description": (
+                                        "file_contains {path, pattern, mode?: substring|regex, "
+                                        "expect?: present|absent} · config_key {path, key, expect: "
+                                        "exists|absent|equals|matches, value?} · port {host, port, "
+                                        "expect?: open|closed} · http {url, expect_status?, "
+                                        "body_matches?} GET only · git_history {repo|project, "
+                                        "matches, rev?, path?, mode?: log|file_at_rev} · "
+                                        "command_output {argv[], expect:{stdout_matches|"
+                                        "stdout_not_matches|equals}} — argv list only, no shell, "
+                                        "read-only binaries, an output criterion is required "
+                                        "because a bare exit-0 proves nothing · judged {question, "
+                                        "evidence[]} stored but only run with a model key"
+                                    ),
+                                },
+                                "spec": {"type": "object", "description": "Typed fields for the kind — see above"},
+                            },
+                            "required": ["claim", "kind", "spec"],
+                        },
+                    },
                     "type": {"type": "string", "default": "gotcha",
                              "enum": ["gotcha", "pattern", "architecture", "decision", "bug-fix", "tool",
                                       "feedback", "user-context", "project-context", "reference"]},
@@ -1123,6 +1218,7 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
                 arguments.get("role"),
                 arguments.get("epic_tag"),
                 arguments.get("session_id"),
+                arguments.get("assertions"),
             )
         elif name == "add_token_record":
             result = await do_add_token_record(arguments)
@@ -1238,6 +1334,17 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
             result = {"ok": False, "error": f"unknown tool: {name}"}
     except Exception as e:
         result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    # ── THE LOOP v2: the ride-along mailbox ────────────────────────────────
+    # A birth-run is never waited on and never given a deadline. Its verdict is
+    # delivered here instead: whatever has finished by the time ANY next tool
+    # call returns rides back with it. A local grep that completed during the
+    # save's own response window arrives immediately; a slow HTTP probe arrives
+    # a beat later, intact, rather than truncated by a timer.
+    #
+    # `crag_notices` is DATA plus daemon-generated PROPOSALS, never prose: it
+    # cannot become a channel for stored text to address the agent directly.
+    result = await _attach_notices(result)
 
     is_error = isinstance(result, dict) and result.get("ok") is False
     return CallToolResult(

@@ -144,13 +144,48 @@
     },
     {
       "name": "save_insight",
-      "description": "Persist a memory across sessions; dedup-guarded and auto-embedded for recall. Save confirmed root causes, gotchas, patterns, decisions, and corrective user feedback.",
+      "description": "Persist a memory across sessions; dedup-guarded and auto-embedded for recall. Save confirmed root causes, gotchas, patterns, decisions, and corrective user feedback.\n\nPass `assertions` with the CHECKS YOU JUST RAN to prove this. You grepped a file, curled an endpoint, read a config, ran git log — keep the check, not just the sentence, and the memory can re-prove itself later instead of quietly rotting. Each assertion is {claim, kind, spec}; the executor runs them right after the save and the verdict comes back on your next tool call. Nothing here can block the save: a rejected check is returned in `assertion_errors`, the insight still lands. Saving with no assertions is fine and honest — it is recorded as story, never presented as verified.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "content": {
             "type": "string",
             "description": "Full insight text — detailed enough to be actionable later"
+          },
+          "assertions": {
+            "type": "array",
+            "description": "The checks that prove this insight, authored from what you actually ran. Anchor each one to a CONTRACT or BEHAVIOUR, not to a spelling: ask 'would this still pass if someone refactored the internals without changing any behaviour?' — if no, climb a rung (a public env var beats a private `_variable`).",
+            "items": {
+              "type": "object",
+              "properties": {
+                "claim": {
+                  "type": "string",
+                  "description": "The proposition in words, self-contained: it names its evidence AND states a concrete criterion. 'Does the doc still describe the architecture?' names nothing; 'config and doc both say the daemon binds :8786' names both sides."
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "file_contains",
+                    "config_key",
+                    "port",
+                    "http",
+                    "git_history",
+                    "command_output",
+                    "judged"
+                  ],
+                  "description": "file_contains {path, pattern, mode?: substring|regex, expect?: present|absent} · config_key {path, key, expect: exists|absent|equals|matches, value?} · port {host, port, expect?: open|closed} · http {url, expect_status?, body_matches?} GET only · git_history {repo|project, matches, rev?, path?, mode?: log|file_at_rev} · command_output {argv[], expect:{stdout_matches|stdout_not_matches|equals}} — argv list only, no shell, read-only binaries, an output criterion is required because a bare exit-0 proves nothing · judged {question, evidence[]} stored but only run with a model key"
+                },
+                "spec": {
+                  "type": "object",
+                  "description": "Typed fields for the kind — see above"
+                }
+              },
+              "required": [
+                "claim",
+                "kind",
+                "spec"
+              ]
+            }
           },
           "type": {
             "type": "string",
