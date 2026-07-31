@@ -127,6 +127,14 @@ except ImportError as _cl_err:
     import builtins
     builtins.print(f"[daemon] claim_layer (grounding v3) not found ({_cl_err}) — running without claims")
 
+# The legacy server-side decomposer is OFF unless explicitly re-enabled. It is
+# superseded by save-time, agent-authored checks and it serialized the write
+# path (see the long note at its call site in _enrich_insight). Read paths that
+# only QUERY existing claims stay gated on _CLAIM_LAYER alone and are unaffected.
+_LEGACY_CLAIM_LAYER_ENABLED = os.environ.get(
+    "CRAG_ANCHOR_LEGACY_CLAIM_LAYER", ""
+).strip().lower() in ("1", "true", "yes", "on")
+
 # Memory Sync v1: cross-device principle sync with LOCAL re-verification.
 # "Insights and principles sync; truth does not." Fail-soft: absent module ->
 # /sync/export + /sync/import simply don't mount.
@@ -1368,7 +1376,22 @@ def _enrich_insight(conn, insight_id: int, content: str, project: Optional[str],
     # client (direct api.anthropic.com for oauth — never the interactive :8788
     # proxy). llm=None => rule-only classification + template predicates (still
     # 100%-covered), the daemon degrades cleanly when the LLM is unavailable.
-    if _CLAIM_LAYER:
+    #
+    # DISABLED BY DEFAULT 2026-07-31 (operator decision). Two reasons:
+    #   1. MEASURED HARM. This step runs heavy compute (decompose + embed +
+    #      classify + predicate authoring, ~10 claims/insight) INTERLEAVED WITH
+    #      INSERTS on the caller's connection, so it holds the single WAL write
+    #      lock for minutes: insight #4048 took 3m21s (save 16:34:08 ->
+    #      claim_layer 16:37:29), during which every other session's save failed
+    #      with SQLITE_BUSY after the 15s busy_timeout. Concurrent agent
+    #      sessions are the normal deployment; this alone made writes unreliable.
+    #   2. SUPERSEDED BY DESIGN. The claim contract is now "an insight is prose
+    #      plus the checks that actually exist", authored in-band by the calling
+    #      agent at save time -- there is no server-side decomposer, no P1-P5,
+    #      and no classification step. See docs/THE-LOOP.md section 2.
+    # Set CRAG_ANCHOR_LEGACY_CLAIM_LAYER=1 to re-enable the legacy path (kept
+    # only so the historical corpus stays reproducible; not a supported mode).
+    if _CLAIM_LAYER and _LEGACY_CLAIM_LAYER_ENABLED:
         try:
             src_row = conn.execute(
                 "SELECT source_file FROM insights WHERE id=?", (insight_id,)
