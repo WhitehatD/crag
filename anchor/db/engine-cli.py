@@ -2803,6 +2803,49 @@ def cmd_lookup_session(args):
     print(json.dumps(dict(row) if row else None))
 
 
+def cmd_taxonomy_scan(args):
+    """Measure the live corpus against the v2 family/class taxonomy. READ-ONLY.
+
+    Current understanding per docs/THE-LOOP.md section 2 (2026-07-28): the P1-P5
+    numbering is superseded by four families (auto/judged/attested/derived) and
+    twelve classes. claim_layer.py still implements P1-P5 end-to-end; this
+    command exists to find out what the new taxonomy would DO to the real corpus
+    before anything is migrated — including how many claims it declines to
+    classify, which is the signal for revising the taxonomy itself.
+
+    Opens the DB in SQLite read-only URI mode and issues no writes at all: the
+    daemon owns this file, and a measurement must never be able to perturb what
+    it measures.
+    """
+    sys.path.insert(0, str(DB_DIR))
+    import claim_taxonomy
+
+    # Sample snippets carry raw corpus text, which contains non-ASCII (em-dashes,
+    # accented names). The report's own strings are ASCII, but the DATA is not, and
+    # a legacy console codepage would abort the whole scan on one snippet. Scoped
+    # to this command so no other subcommand's stream behaviour changes.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    if not DB_PATH.exists():
+        print(json.dumps({"ok": False, "error": f"DB not found: {DB_PATH}"}))
+        sys.exit(1)
+
+    conn = sqlite3.connect(f"file:{DB_PATH.as_posix()}?mode=ro", uri=True)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        report = claim_taxonomy.scan_corpus(
+            conn, samples_per_class=getattr(args, "samples", None) or claim_taxonomy.SAMPLES_PER_CLASS)
+    finally:
+        conn.close()
+
+    report["db"] = str(DB_PATH)
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(claim_taxonomy.render_report(report))
+
+
 def cmd_migrate(_args):
     """Apply any unapplied migration files from the migrations/ directory."""
     conn = get_db()
@@ -2985,6 +3028,13 @@ def main():
 
     sub.add_parser("migrate")
 
+    p = sub.add_parser("taxonomy-scan",
+                       help="READ-ONLY: classify the corpus under the v2 family/class taxonomy "
+                            "(THE-LOOP section 2) and print the legacy x v2 cross-tab. Writes nothing.")
+    p.add_argument("--json", action="store_true", help="Emit the raw report as JSON")
+    p.add_argument("--samples", type=int, default=None,
+                   help="Sample rows to show per class (default 5)")
+
     # Phase 12 — Session metadata (claude session → project canonical mapping)
     p = sub.add_parser("register-session", help="UPSERT a session_uuid → project mapping")
     p.add_argument("json", help='JSON: {"session_uuid":"...","project":"...","cwd":"...","source":"hook|router|manual"}')
@@ -3100,6 +3150,8 @@ def main():
         "salvage-staged": cmd_salvage_staged,
         # Phase 5 crag Anchor daemon
         "recall-stats": cmd_recall_stats,
+        # Claim taxonomy v2 measurement (read-only)
+        "taxonomy-scan": cmd_taxonomy_scan,
     }
     cmd_map[args.command](args)
 
