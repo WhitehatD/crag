@@ -39,10 +39,17 @@ off the write path, and the verdict arrives on your **next tool call** as
 | good assertions | rows created `unchecked`, birth-run scheduled |
 | a malformed / unrunnable spec | that assertion is rejected into `assertion_errors` with a reason and a typed re-author proposal — **the insight still lands** |
 | no assertions | the insight is recorded `no-check` and the response carries `proposals` — drafts for the facts the prose names |
+| `assertions` sent as a JSON string, or one object instead of a list | recovered, not rejected — a stringified array is parsed, a single `{claim,kind,spec}` is wrapped |
 
 Saving with no assertions is fine and honest. Story is first-class: it carries
 why a thing is so and what it cost to learn. It is simply never presented as
 verified.
+
+This holds at the transport boundary, not just inside the authoring function:
+`assertions` is typed loosely on the wire specifically so a malformed shape
+cannot reject the whole save before the recovery logic above ever runs — the
+two shapes a tool caller sends by accident (a stringified array, a bare
+object) are exactly the ones that get recovered.
 
 ## The kinds
 
@@ -191,13 +198,30 @@ implicitly, by being saved. A denylist is the wrong shape for that surface.
 - **No shell, anywhere.** `command_output` takes `argv[]`. Pipes, redirects,
   `$( )`, backticks, `;` and `&&` are not blocked — they have no interpreter to
   mean anything to.
-- **Binary allowlist with per-binary read-only screens.** `git` may `log`,
-  `show`, `rev-parse`, `diff`, `status`, … and may not `push`, `commit`,
-  `checkout`. `curl` may not `-o`, `-X`, `--data`, `-T`. `find` may not
-  `-delete`/`-exec`. Interpreters (`bash`, `sh`, `cmd`, `powershell`, `node -e`,
-  `python -c`) are absent by design: "run this script and see what it says" is
-  not a check, it is code. `python`/`node`/`npm` are reachable only for a
-  `--version` probe. Adding a binary is a code change plus a test.
+- **`argv[0]` must be a bare command name** — no slash, backslash, or drive
+  letter. Checking the allowlist by basename alone would let `argv[0]` name
+  *any file on disk* sharing a trusted tool's name, executed at that literal
+  path; requiring a bare name and resolving it through the OS's own PATH
+  search at execution time closes that off structurally.
+- **Binary allowlist with per-binary read-only screens** — and a screen is
+  never "one obvious flag", it is the tool's *actual* write/execute surface.
+  `git`'s **leading options are an allowlist, not a skip-until-the-verb**:
+  only `-C <dir>` may precede the subcommand, because `-c core.sshCommand=`,
+  `-c diff.external=`, and `--exec-path=` each make git run an arbitrary
+  command, and `--output`/`-o` writes a patch regardless of subcommand.
+  `curl` is restricted to `http`/`https` (not `file://`, which just reads the
+  local filesystem) and may not `-o`/`-X`/`--data`/`-T`/`--libcurl`/`-c`
+  (cookie jar)/`--etag-save`. `rg` may not `--pre`/`--pre-glob` (spawns an
+  external command per matched file). `jq` may not `--rawfile`/`--slurpfile`
+  (binds an extra file the check never declared). `find` may not
+  `-delete`/`-exec`/`-fprint`/`-fprint0`. `uniq`'s second file operand is an
+  *output* path taken by bare position, no flag at all — capped at one.
+  `docker stats` requires `--no-stream`; `netstat` may not `-c`. Interpreters
+  (`bash`, `sh`, `cmd`, `powershell`, `node -e`, `python -c`) are absent by
+  design: "run this script and see what it says" is not a check, it is code.
+  `python`/`node`/`npm` are reachable only for a `--version` probe. Adding a
+  binary — or trusting a new flag on an existing one — is a code change plus
+  a test, evaluated against what the flag actually does, not what it's named.
 - **An output criterion is required.** A bare `exit: 0` proves the command ran,
   not that anything is true.
 - **Scrubbed environment.** A check sees `PATH` and a short allowlist — never
@@ -216,6 +240,24 @@ implicitly, by being saved. A denylist is the wrong shape for that surface.
   explicit adoption. Knowledge spreads; execution does not.
 - **Append-only run ledger.** Every execution records its receipt, so any
   number a surface shows leads back to the records under it.
+
+### What is NOT confined (known, by design)
+
+`project` is a **resolver, not a sandbox**. It answers "where does this repo
+live on this device"; it does not fence a check inside that directory. A
+`file_contains` / `config_key` / `git_history` spec may name any absolute path,
+and `../` is not rejected — so **a check can read any file the daemon itself
+can read**. That is deliberate: host-scoped checks about real infrastructure
+point at absolute paths outside any repo, which is the whole reason
+`host_scope` exists.
+
+The safety net is evidence scrubbing, not path confinement: whatever a check
+reads passes `write_gate.scan_content_secrets` before any of it is stored, so
+a check that stumbles onto a credential redacts rather than files it. If crag
+ever executes assertions authored somewhere less trusted than the operator's
+own session, this is the boundary that has to change first — which is why
+imported `command_output` already requires explicit adoption rather than
+inheriting local trust.
 
 ## Endpoints
 

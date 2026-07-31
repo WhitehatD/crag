@@ -411,6 +411,98 @@ def run_T_CMD():
                              {"argv": ["tail", "-n", "5", "x.log"], "expect": {"stdout_matches": ".*"}})
     check("T_CMD_TAIL_N_ACCEPTED", v.ok, v.reason)
 
+    # `rg --pre <hook>` spawns an ARBITRARY EXTERNAL COMMAND per matched file
+    # — confirmed live code execution during adversarial review.
+    v = checks.validate_spec("command_output",
+                             {"argv": ["rg", "--pre", "hook.bat", "x", "y.txt"],
+                              "expect": {"stdout_matches": "x"}})
+    check("T_CMD_RG_PRE_REJECTED", not v.ok and "external command" in (v.reason or ""), v.reason)
+    v = checks.validate_spec("command_output",
+                             {"argv": ["rg", "pattern", "file.txt"], "expect": {"stdout_matches": ".*"}})
+    check("T_CMD_RG_PLAIN_ACCEPTED", v.ok, v.reason)
+
+    # git's LEADING options are an allowlist, not a blind skip: `-c
+    # core.sshCommand=`, `-c core.gitProxy=`, `--exec-path=` all make git run
+    # an arbitrary command. Confirmed live via `git -c core.sshCommand=touch
+    # ... ls-remote` during adversarial review — only '-C <dir>' is permitted.
+    for label, argv in (
+        ("git -c core.sshCommand", ["git", "-c", "core.sshCommand=touch pwned", "ls-remote", "x"]),
+        ("git --exec-path", ["git", "--exec-path=D:/evil", "log"]),
+        ("git -c anything", ["git", "-c", "color.ui=false", "log"]),
+    ):
+        v = checks.validate_spec("command_output", {"argv": argv, "expect": {"stdout_matches": "x"}})
+        check(f"T_CMD_GIT_LEADING_OPTION_REJECTED[{label}]",
+              not v.ok and "leading option" in (v.reason or ""), v.reason)
+    v = checks.validate_spec("command_output",
+                             {"argv": ["git", "-C", "D:/x", "log"], "expect": {"stdout_matches": ".*"}})
+    check("T_CMD_GIT_DASH_C_ACCEPTED", v.ok, v.reason)
+
+    # `git diff --output=<file>` writes a patch to disk — confirmed live.
+    v = checks.validate_spec("command_output",
+                             {"argv": ["git", "diff", "--output=out.patch"], "expect": {"stdout_matches": "x"}})
+    check("T_CMD_GIT_DIFF_OUTPUT_REJECTED", not v.ok and "writes a file" in (v.reason or ""), v.reason)
+
+    # find's -fprint0 is the null-delimited sibling of the already-blocked
+    # -fprint — same file-write primitive, missed the first pass.
+    v = checks.validate_spec("command_output",
+                             {"argv": ["find", ".", "-fprint0", "out"], "expect": {"stdout_matches": "x"}})
+    check("T_CMD_FIND_FPRINT0_REJECTED", not v.ok, v.reason)
+
+    # curl side channels beyond the original write-flag set — all confirmed
+    # live during adversarial review.
+    for label, argv in (
+        ("--libcurl", ["curl", "--libcurl", "out.c", "http://x"]),
+        ("-c cookie-jar", ["curl", "-c", "out.txt", "http://x"]),
+        ("--etag-save", ["curl", "--etag-save", "out.txt", "http://x"]),
+    ):
+        v = checks.validate_spec("command_output", {"argv": argv, "expect": {"stdout_matches": "x"}})
+        check(f"T_CMD_CURL_SIDECHANNEL_REJECTED[{label}]", not v.ok, v.reason)
+
+    # curl is not scheme-restricted to http(s) by construction — file:// reads
+    # the local filesystem outright, bypassing every path guard the other
+    # kinds have. Confirmed live: curl file:///<path> returned file contents.
+    v = checks.validate_spec("command_output",
+                             {"argv": ["curl", "file:///D:/secrets.txt"], "expect": {"stdout_matches": ".*"}})
+    check("T_CMD_CURL_FILE_SCHEME_REJECTED", not v.ok and "http/https" in (v.reason or ""), v.reason)
+    v = checks.validate_spec("command_output",
+                             {"argv": ["curl", "https://example.com/"], "expect": {"stdout_matches": ".*"}})
+    check("T_CMD_CURL_HTTPS_ACCEPTED", v.ok, v.reason)
+
+    # uniq's second operand is an OUTPUT path taken purely by position, no
+    # flag involved — `uniq in out` writes `out`. Confirmed live.
+    v = checks.validate_spec("command_output",
+                             {"argv": ["uniq", "in.txt", "out.txt"], "expect": {"stdout_matches": "x"}})
+    check("T_CMD_UNIQ_TWO_FILES_REJECTED", not v.ok and "OUTPUT path" in (v.reason or ""), v.reason)
+    v = checks.validate_spec("command_output",
+                             {"argv": ["uniq", "in.txt"], "expect": {"stdout_matches": ".*"}})
+    check("T_CMD_UNIQ_ONE_FILE_ACCEPTED", v.ok, v.reason)
+    v = checks.validate_spec("command_output",
+                             {"argv": ["uniq", "-f", "2", "in.txt"], "expect": {"stdout_matches": ".*"}})
+    check("T_CMD_UNIQ_SKIP_FIELDS_ACCEPTED", v.ok, v.reason)
+
+    # jq --rawfile/--slurpfile bind an extra file into the filter's
+    # variables — a hidden read outside the check's declared target.
+    v = checks.validate_spec("command_output",
+                             {"argv": ["jq", "-n", "--rawfile", "x", "secret.txt", "$x"],
+                              "expect": {"stdout_matches": ".*"}})
+    check("T_CMD_JQ_RAWFILE_REJECTED", not v.ok and "outside the declared spec" in (v.reason or ""), v.reason)
+    v = checks.validate_spec("command_output",
+                             {"argv": ["jq", ".", "file.json"], "expect": {"stdout_matches": ".*"}})
+    check("T_CMD_JQ_PLAIN_ACCEPTED", v.ok, v.reason)
+
+    # `docker stats` with no --no-stream streams indefinitely.
+    v = checks.validate_spec("command_output",
+                             {"argv": ["docker", "stats"], "expect": {"stdout_matches": "x"}})
+    check("T_CMD_DOCKER_STATS_NO_STREAM_FLAG_REJECTED", not v.ok, v.reason)
+    v = checks.validate_spec("command_output",
+                             {"argv": ["docker", "stats", "--no-stream"], "expect": {"stdout_matches": ".*"}})
+    check("T_CMD_DOCKER_STATS_NO_STREAM_ACCEPTED", v.ok, v.reason)
+
+    # `netstat -c` repeats indefinitely.
+    v = checks.validate_spec("command_output",
+                             {"argv": ["netstat", "-c"], "expect": {"stdout_matches": "x"}})
+    check("T_CMD_NETSTAT_CONTINUOUS_REJECTED", not v.ok, v.reason)
+
     if shutil.which("git") is not None:
         r = run("command_output",
                 {"argv": ["git", "--version"], "expect": {"stdout_matches": r"git version \d"}})

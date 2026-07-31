@@ -205,15 +205,24 @@ _NPM_READONLY_SUBCOMMANDS = frozenset({"ls", "list", "view", "outdated", "root",
 
 # curl flags that write a file, change the method, or send a body.
 _CURL_FORBIDDEN_FLAGS = (
-    "-o", "-O", "--output", "--remote-name", "--create-dirs",
-    "-X", "--request", "-d", "--data", "--data-raw", "--data-binary",
+    "-o", "-O", "--output", "--remote-name", "--remote-name-all", "--create-dirs",
+    "--output-dir", "-X", "--request", "-d", "--data", "--data-raw", "--data-binary",
     "--data-urlencode", "-T", "--upload-file", "-F", "--form",
     "-K", "--config", "--trace", "--trace-ascii", "--dump-header", "-D",
+    # File-write side channels that have nothing to do with fetching a URL:
+    # --libcurl emits a C source file reproducing the request; -c/--cookie-jar
+    # and --etag-save persist server-supplied state to an author-chosen path.
+    "--libcurl", "-c", "--cookie-jar", "--etag-save",
 )
 
 # find primaries that execute or delete.
 _FIND_FORBIDDEN_FLAGS = ("-delete", "-exec", "-execdir", "-ok", "-okdir",
-                         "-fls", "-fprint", "-fprintf")
+                         "-fls", "-fprint", "-fprint0", "-fprintf")
+
+# rg preprocessor hooks spawn an ARBITRARY EXTERNAL COMMAND per matched file --
+# this is code execution, not a read, regardless of what the command claims
+# to filter.
+_RG_FORBIDDEN_FLAGS = ("--pre", "--pre-glob")
 
 # Version probes: the only reason these binaries are reachable at all.
 _VERSION_ONLY_FLAGS = frozenset({"--version", "-v", "-V", "version"})
@@ -229,18 +238,36 @@ def _is_version_probe(args: list) -> bool:
 def _screen_git(args: list) -> Optional[str]:
     if _is_version_probe(args):
         return None
+
+    # `git diff --output=<file>` writes a patch to disk. Applies to any
+    # subcommand, so it is screened across the whole argv, not just the head.
+    for a in args:
+        if a == "-o" or a == "--output" or a.startswith("--output="):
+            return "git: '-o'/'--output' writes a file"
+
+    # Leading options are an ALLOWLIST, never a blind skip.
+    #
+    # git's pre-verb options are a code-execution surface, not decoration:
+    # `-c core.sshCommand=<cmd>`, `-c core.gitProxy=<cmd>`, `-c
+    # diff.external=<cmd>` and `-c protocol.ext.allow=always` all make git
+    # invoke an arbitrary command, and `--exec-path=<dir>` redirects where git
+    # finds the helper binaries it execs. Skipping unrecognised dash-tokens to
+    # get to the verb therefore hands the whole allowlist away: the verb ends
+    # up read-only while the option next to it runs anything.
+    #
+    # There is no read-only check that needs to set git config, so `-c` is not
+    # permitted at all. `-C <dir>` only chooses which repository to read.
     sub = None
     i = 0
     while i < len(args):
         a = args[i]
-        # `git -C <dir>` / `-c key=val` are positional-prefix options the
-        # executor itself uses for git_history; allow them before the verb.
-        if a == "-C" or a == "-c":
+        if a == "-C":
             i += 2
             continue
         if a.startswith("-"):
-            i += 1
-            continue
+            return (f"git: leading option '{a}' is not permitted — only '-C <dir>' may precede "
+                    f"the subcommand (options like -c/--exec-path can make git execute "
+                    f"arbitrary commands)")
         sub = a
         break
     if sub is None:
@@ -264,6 +291,32 @@ def _screen_docker(args: list) -> Optional[str]:
         verb = positionals[1] if len(positionals) > 1 else None
         if verb in forbidden:
             return f"docker: '{sub} {verb}' is not read-only"
+    if sub == "stats" and "--no-stream" not in args:
+        # Without --no-stream, `docker stats` streams forever. The executor's
+        # timeout would still bound it, but a check that structurally cannot
+        # finish should be rejected at authoring, not discovered by waiting
+        # out its whole budget for nothing.
+        return "docker: 'stats' without --no-stream streams indefinitely"
+    return None
+
+
+def _screen_netstat(args: list) -> Optional[str]:
+    for a in args:
+        if a in ("-c", "--continuous"):
+            return "netstat: '-c'/'--continuous' repeats indefinitely"
+    return None
+
+
+def _screen_jq(args: list) -> Optional[str]:
+    """--rawfile/--slurpfile bind an EXTRA file into the filter's variables --
+    a hidden read that never appears as the check's declared target. (A
+    pathologically recursive filter like `def f: f; f` is a different problem
+    -- it is bounded by the executor's own timeout the same as any other hang,
+    the same reason `docker stats`/`tail -f` are rejected up front rather than
+    left to time out for nothing.)"""
+    for a in args:
+        if a in ("--rawfile", "--slurpfile") or a.startswith(("--rawfile=", "--slurpfile=")):
+            return f"jq: '{a.split('=')[0]}' reads a file outside the declared spec"
     return None
 
 
@@ -289,11 +342,33 @@ def _screen_npm(args: list) -> Optional[str]:
     return None
 
 
+_URL_SCHEME_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*)://")
+
+
 def _screen_curl(args: list) -> Optional[str]:
     for a in args:
         for bad in _CURL_FORBIDDEN_FLAGS:
             if a == bad or a.startswith(bad + "="):
                 return f"curl: flag '{bad}' writes or sends"
+    for a in args:
+        if a.startswith("-"):
+            continue
+        m = _URL_SCHEME_RE.match(a)
+        if m and m.group(1).lower() not in ("http", "https"):
+            # curl's non-http(s) schemes are not "fetching a URL": file://
+            # reads the local filesystem, and curl also implements
+            # ftp/scp/sftp/smb/telnet/gopher/dict/ldap — each a different
+            # capability than "make an HTTP request", none of it what a
+            # read-only check is supposed to mean.
+            return f"curl: scheme '{m.group(1)}://' is not http/https"
+    return None
+
+
+def _screen_rg(args: list) -> Optional[str]:
+    for a in args:
+        for bad in _RG_FORBIDDEN_FLAGS:
+            if a == bad or a.startswith(bad + "="):
+                return f"rg: flag '{bad}' runs an external command per file"
     return None
 
 
@@ -301,6 +376,33 @@ def _screen_find(args: list) -> Optional[str]:
     for a in args:
         if a in _FIND_FORBIDDEN_FLAGS:
             return f"find: primary '{a}' executes or deletes"
+    return None
+
+
+_UNIQ_VALUE_FLAGS = ("-f", "--skip-fields", "-s", "--skip-chars", "-w", "--check-chars")
+
+
+def _screen_uniq(args: list) -> Optional[str]:
+    """uniq's SECOND file operand is an output path, taken purely by
+    position -- `uniq in out` writes `out`, no flag involved. Cap the
+    non-option operands at one (the input)."""
+    positionals = 0
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in _UNIQ_VALUE_FLAGS:
+            i += 2
+            continue
+        if any(a.startswith(f + "=") for f in _UNIQ_VALUE_FLAGS if f.startswith("--")):
+            i += 1
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        positionals += 1
+        i += 1
+    if positionals > 1:
+        return "uniq: a second file argument is an OUTPUT path — only the input file is permitted"
     return None
 
 
@@ -361,21 +463,21 @@ def _screen_tail(args: list) -> Optional[str]:
 ALLOWED_BINARIES: dict = {
     "git": _screen_git,
     "grep": None,
-    "rg": None,
+    "rg": _screen_rg,
     "ls": None,
     "cat": None,
     "head": None,
     "tail": _screen_tail,
     "wc": None,
     "sort": _screen_sort,
-    "uniq": None,
-    "jq": None,
+    "uniq": _screen_uniq,
+    "jq": _screen_jq,
     "find": _screen_find,
     "curl": _screen_curl,
     "docker": _screen_docker,
     "systemctl": _screen_systemctl,
     "ss": None,
-    "netstat": None,
+    "netstat": _screen_netstat,
     "tasklist": None,
     "sc": _screen_sc,
     "sc.exe": _screen_sc,

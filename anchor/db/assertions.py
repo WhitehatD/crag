@@ -158,10 +158,25 @@ def author(conn: sqlite3.Connection, insight_id: int, items: Any,
 
     Returns {"accepted": [row-dicts], "errors": [{...,"proposal":{...}}]}.
     NEVER raises on bad input and NEVER rejects the insight: a rejected
-    assertion is a rejected assertion, nothing more."""
+    assertion is a rejected assertion, nothing more.
+
+    `items` is tolerated in the two shapes a tool caller routinely produces by
+    accident instead of the documented list-of-objects: a JSON-encoded STRING
+    (the array got stringified somewhere in the call chain) and a single bare
+    {claim, kind, spec} OBJECT (one assertion, not wrapped in a list). Both are
+    obviously-intended and cheap to recover; anything else falls through to
+    the explicit 'must be a list' rejection below, which — like every other
+    rejection in this function — costs the CHECK, never the memory."""
     out: dict = {"accepted": [], "errors": []}
     if not items:
         return out
+    if isinstance(items, str):
+        try:
+            items = json.loads(items)
+        except (TypeError, ValueError):
+            pass  # falls through to the type check below with the original string
+    if isinstance(items, dict):
+        items = [items]
     if not isinstance(items, list):
         out["errors"].append({
             "reason": "'assertions' must be a list",

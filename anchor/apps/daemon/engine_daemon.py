@@ -2489,7 +2489,16 @@ class SaveInsightBody(BaseModel):
     #   [{"claim": "<proposition>", "kind": "<dispatch>", "spec": {...}}, ...]
     # Optional and NEVER blocking: a rejected assertion is a rejected
     # assertion, never a rejected memory.
-    assertions: Optional[list] = None
+    #
+    # Typed as Any, not list, ON PURPOSE. A `list` annotation makes Pydantic
+    # reject the WHOLE REQUEST with a 422 the instant the shape is wrong —
+    # a stringified array (a routine LLM tool-call slip) or a single
+    # {claim,kind,spec} object sent unwrapped would lose the memory before
+    # the handler, and the write_gate below, ever run. assertions.author()
+    # coerces both of those shapes and rejects anything else per-item,
+    # never per-request, which is the actual contract: a bad assertion is
+    # a bad assertion, never a bad SAVE.
+    assertions: Optional[Any] = None
 
 
 class SaveBatchBody(BaseModel):

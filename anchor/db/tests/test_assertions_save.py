@@ -148,10 +148,42 @@ def run_T_CAPTURE():
     check("T_CAPTURE_ONLY_VALID_ROWS_STORED",
           con.execute("SELECT COUNT(*) c FROM assertions WHERE insight_id=?", (iid,)).fetchone()["c"] == 1)
 
-    # A non-list payload is a caller bug, not a reason to lose the memory.
+    # A non-list, non-recoverable payload is a caller bug, not a reason to
+    # lose the memory.
     res2 = A.author(con, iid, "not a list", device_id="devA")
     check("T_CAPTURE_GARBAGE_PAYLOAD_SURVIVES",
           res2["accepted"] == [] and len(res2["errors"]) == 1, str(res2))
+    con.close()
+
+
+def run_T_CAPTURE_SHAPE_COERCION():
+    print("\nT_CAPTURE_SHAPE — the two shapes a caller sends by accident, recovered")
+    # These two shapes must NEVER reach the daemon as a 422: SaveInsightBody
+    # types `assertions` as Any specifically so Pydantic cannot reject the
+    # WHOLE REQUEST before author() gets a chance to recover it here.
+    con = build_db()
+
+    # (1) The array got stringified somewhere in the tool-call chain.
+    iid1 = seed_insight(con)
+    stringified = json.dumps([GOOD])
+    res = A.author(con, iid1, stringified, device_id="devA")
+    check("T_CAPTURE_STRINGIFIED_ARRAY_PARSED",
+          len(res["accepted"]) == 1 and res["errors"] == [], str(res))
+    check("T_CAPTURE_STRINGIFIED_ARRAY_STORED",
+          con.execute("SELECT COUNT(*) c FROM assertions WHERE insight_id=?", (iid1,)).fetchone()["c"] == 1)
+
+    # (2) One assertion sent bare, not wrapped in a list.
+    iid2 = seed_insight(con)
+    res2 = A.author(con, iid2, dict(GOOD), device_id="devA")
+    check("T_CAPTURE_BARE_OBJECT_WRAPPED",
+          len(res2["accepted"]) == 1 and res2["errors"] == [], str(res2))
+
+    # A string that is JSON but not an array/object (e.g. a stray '"5"') falls
+    # through to the ordinary type rejection — recovered where recoverable,
+    # rejected (not crashed, not silently dropped) where it genuinely isn't.
+    res3 = A.author(con, iid2, "5", device_id="devA")
+    check("T_CAPTURE_NON_CONTAINER_JSON_REJECTED_NOT_CRASHED",
+          res3["accepted"] == [] and len(res3["errors"]) == 1, str(res3))
     con.close()
 
 
@@ -390,6 +422,7 @@ def run_T_DATA():
 
 def main():
     run_T_CAPTURE()
+    run_T_CAPTURE_SHAPE_COERCION()
     run_T_BIRTH()
     run_T_PROP()
     run_T_MAILBOX()
