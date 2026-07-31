@@ -580,6 +580,110 @@ def run_T_SCRUB():
 # outcome -> state
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# substrate_cache dedup (THE-LOOP step 2)
+# ---------------------------------------------------------------------------
+
+def run_T_CACHE():
+    print("\nT_CACHE — substrate_cache dedup (THE-LOOP step 2)")
+
+    # file_contains: two DIFFERENT patterns against the SAME file share one
+    # read, and each still gets its OWN correct verdict — the cache holds
+    # the raw read, never a verdict, so a shared read must never collapse
+    # two different assertions into one answer.
+    shared = TMP / "shared.txt"
+    shared.write_text("alpha PATTERN_A beta\n", encoding="utf-8")
+    calls = {"n": 0}
+    _orig_read_text = checks._read_text
+
+    def _counting_read_text(path):
+        calls["n"] += 1
+        return _orig_read_text(path)
+
+    checks._read_text = _counting_read_text
+    try:
+        cache: dict = {}
+        r1 = run("file_contains", {"path": str(shared), "pattern": "PATTERN_A"}, substrate_cache=cache)
+        r2 = run("file_contains", {"path": str(shared), "pattern": "PATTERN_B_NOT_HERE"}, substrate_cache=cache)
+        check("T_CACHE_FILE_ONE_READ", calls["n"] == 1, f"read {calls['n']} times, expected 1")
+        check("T_CACHE_FILE_INDEPENDENT_VERDICT_PASS", r1.outcome == "pass", r1.outcome)
+        check("T_CACHE_FILE_INDEPENDENT_VERDICT_FAIL",
+              r2.outcome == "fail" and r2.target_present is True, f"{r2.outcome}/{r2.target_present}")
+        check("T_CACHE_FILE_ONE_KEY", len(cache) == 1, str(list(cache.keys())))
+
+        other = TMP / "other.txt"
+        other.write_text("gamma\n", encoding="utf-8")
+        run("file_contains", {"path": str(other), "pattern": "gamma"}, substrate_cache=cache)
+        check("T_CACHE_FILE_SECOND_FILE_NEW_KEY", len(cache) == 2, str(list(cache.keys())))
+        check("T_CACHE_FILE_TOTAL_READS", calls["n"] == 2, f"read {calls['n']} times, expected 2")
+    finally:
+        checks._read_text = _orig_read_text
+
+    # substrate_cache=None (the default — birth-run and the on-demand
+    # /assertions/run both call run_check this way) must behave identically
+    # to a cache hit/miss: no cache, no sharing, still correct.
+    r = run("file_contains", {"path": str(shared), "pattern": "PATTERN_A"})
+    check("T_CACHE_NONE_STILL_WORKS", r.outcome == "pass", r.outcome)
+
+    # config_key: two different keys against the same file share one parse.
+    cfg = TMP / "cache_cfg.json"
+    cfg.write_text(json.dumps({"a": 1, "b": 2}), encoding="utf-8")
+    _orig_load_config = checks._load_config
+    load_calls = {"n": 0}
+
+    def _counting_load_config(path):
+        load_calls["n"] += 1
+        return _orig_load_config(path)
+
+    checks._load_config = _counting_load_config
+    try:
+        cache2: dict = {}
+        ra = run("config_key", {"path": str(cfg), "key": "a", "expect": "equals", "value": "1"},
+                substrate_cache=cache2)
+        rb = run("config_key", {"path": str(cfg), "key": "b", "expect": "equals", "value": "999"},
+                substrate_cache=cache2)
+        check("T_CACHE_CONFIG_ONE_LOAD", load_calls["n"] == 1, f"loaded {load_calls['n']} times")
+        check("T_CACHE_CONFIG_INDEPENDENT_PASS", ra.outcome == "pass", ra.outcome)
+        check("T_CACHE_CONFIG_INDEPENDENT_FAIL", rb.outcome == "fail", rb.outcome)
+    finally:
+        checks._load_config = _orig_load_config
+
+    # http: two assertions with DIFFERENT criteria against the SAME url
+    # share one fetch. A dedicated counting handler (not the shared
+    # _Handler from T_HTTP) so this section's request count is exact.
+    class _CountingHandler(http.server.BaseHTTPRequestHandler):
+        hits = {"n": 0}
+
+        def do_GET(self):
+            _CountingHandler.hits["n"] += 1
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):  # noqa: N802
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _CountingHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        url = f"http://127.0.0.1:{port}/health"
+        cache3: dict = {}
+        rh1 = run("http", {"url": url, "expect_status": 200}, substrate_cache=cache3)
+        rh2 = run("http", {"url": url, "expect_status": 404}, substrate_cache=cache3)
+        check("T_CACHE_HTTP_ONE_FETCH", _CountingHandler.hits["n"] == 1,
+              f"fetched {_CountingHandler.hits['n']} times")
+        check("T_CACHE_HTTP_INDEPENDENT_PASS", rh1.outcome == "pass", rh1.outcome)
+        check("T_CACHE_HTTP_INDEPENDENT_FAIL", rh2.outcome == "fail", rh2.outcome)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def run_T_STATE():
     print("\nT_STATE — outcome/state mapping")
     check("T_STATE_PASS", checks.state_for("pass", "unchecked") == "passing")
@@ -609,6 +713,7 @@ def main():
     run_T_CMD()
     run_T_SCOPE()
     run_T_SCRUB()
+    run_T_CACHE()
     run_T_STATE()
 
     total = len(PASSES) + len(FAILURES)

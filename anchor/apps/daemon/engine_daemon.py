@@ -37,6 +37,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -2211,6 +2212,10 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_retry_model_load_async())
     logger.info(f"daemon ready version={VERSION} port={PORT} model_loaded={_model_loaded}")
     asyncio.create_task(_decay_loop())  # WS2 T2 — weekly confidence decay
+    if _ASSERTIONS:
+        asyncio.create_task(_assertion_sweep_loop())  # THE-LOOP v2 step 2 — background reverify
+        logger.info("assertion sweep loop started (interval=%ss batch=%d)",
+                   _ASSERTIONS_SWEEP_INTERVAL_S, _ASSERTIONS_SWEEP_BATCH)
     if _GROUNDING_V2:
         # Startup recovery: a previous process that died mid-job leaves rows
         # stuck in status='running' forever (observed 2026-07-06: 2 jobs from
@@ -3146,6 +3151,17 @@ async def recall(body: RecallBody, request: Request):
             _conn.close()
     except Exception:
         pass
+    # THE-LOOP v2 step 2 — access-triggered re-verification: whatever just
+    # surfaced to an agent is the highest-value thing to have checked.
+    # Fire-and-forget, scheduled AFTER `result` is built so it can never add
+    # latency to this response.
+    if _ASSERTIONS:
+        try:
+            _hit_ids = [h["id"] for h in (result or {}).get("insights", []) if h.get("id") is not None]
+            if _hit_ids:
+                asyncio.create_task(_reverify_insights_bg(_hit_ids))
+        except Exception:
+            pass
     return result
 
 
@@ -3226,23 +3242,78 @@ def _exec_context(conn):
     return _checks.ExecContext(resolve_root=_root, device_id=_device_id_or_none())
 
 
+# In-process claim guard, NOT a durable queue: two batches (a sweep tick and
+# a concurrent access trigger, or several concurrent access triggers on the
+# same hot insight) can otherwise both pass "not run recently enough" at the
+# same instant and BOTH execute the same assertion — a thundering herd
+# against whatever the check reads. For file_contains/config_key/git_history
+# that only wastes a redundant local read; for http/port/command_output it
+# is a real amplification against an external endpoint or subprocess, which
+# `min_age_sec`'s check-then-act read cannot prevent on its own (it only
+# throttles across TIME, not across CONCURRENT batches). This is
+# check-and-claim under one lock: whichever batch claims an id first runs
+# it; every other concurrent batch skips that row outright — its result
+# covers the need. Best-effort and in-memory ONLY: a crash mid-batch just
+# loses the claim with the process, nothing is stranded and nothing needs
+# orphan recovery (the exact machinery THE-LOOP step 2 deliberately avoided
+# reimplementing from the legacy job queue — this is a much smaller problem
+# than that queue solved, and does not need that queue's answer).
+_INFLIGHT_ASSERTION_IDS: set = set()
+_INFLIGHT_LOCK = threading.Lock()
+
+
+def _run_and_record_batch(conn, ctx, rows: list) -> int:
+    """Execute a batch of assertion rows, sharing ONE substrate_cache across
+    the whole batch so N rows reading the same file/URL cost one read, not N
+    (THE-LOOP step 2 dedup — see checks.run_check's `substrate_cache` param).
+    The cache is keyed by each executor's own resolved path/URL, so rows
+    need not be pre-grouped by `substrate_fp` for the dedup to land — any two
+    rows resolving to the same underlying read hit the same cache entry
+    regardless of batch order.
+
+    Shared by birth-run (batch = one insight's assertions), the background
+    sweep (batch = the next due_for_reverify page), and access-triggered
+    re-verification (batch = the assertions of whatever insights were just
+    surfaced) — the dedup logic exists exactly once, and so does the
+    in-flight claim guard above.
+
+    Fail-open per row: one executor fault must never stop the rest of the
+    batch, same contract birth-run always had. Returns the count actually
+    run (rows skipped because another concurrent batch already claimed them
+    are not counted — they did not run HERE, correctly)."""
+    cache: dict = {}
+    ran = 0
+    claimed: list = []
+    try:
+        for a in rows:
+            aid = a["id"]
+            with _INFLIGHT_LOCK:
+                if aid in _INFLIGHT_ASSERTION_IDS:
+                    continue  # a concurrent batch already owns this row right now
+                _INFLIGHT_ASSERTION_IDS.add(aid)
+            claimed.append(aid)
+            try:
+                res = _checks.run_check(a["kind"], a["spec"], ctx, a["host_scope"],
+                                        a["trust"], substrate_cache=cache)
+                _assertions.record_run(conn, a["id"], res)
+                ran += 1
+            except Exception as exc:
+                logger.warning("assertion run: #%s raised: %s", a["id"], exc)
+    finally:
+        if claimed:
+            with _INFLIGHT_LOCK:
+                _INFLIGHT_ASSERTION_IDS.difference_update(claimed)
+    return ran
+
+
 def _do_birth_run(insight_id: int) -> int:
     """Run every assertion of one insight once. Synchronous; called in the
     thread executor so it never blocks the event loop. Returns rows run."""
     conn = get_db()
     try:
         ctx = _exec_context(conn)
-        ran = 0
         pending = _assertions.pending_for_insight(conn, insight_id)
-        for a in pending:
-            try:
-                res = _checks.run_check(a["kind"], a["spec"], ctx,
-                                        a["host_scope"], a["trust"])
-                _assertions.record_run(conn, a["id"], res)
-                ran += 1
-            except Exception as exc:
-                logger.warning("birth-run: assertion #%s raised: %s", a["id"], exc)
-        return ran
+        return _run_and_record_batch(conn, ctx, pending)
     finally:
         conn.close()
 
@@ -3256,6 +3327,102 @@ async def _birth_run_bg(insight_id: int):
             logger.info("birth-run: executed %d assertion(s) for insight #%d", ran, insight_id)
     except Exception as exc:
         logger.warning("birth-run failed for insight #%d: %s", insight_id, exc)
+
+
+# ── THE LOOP v2 step 2: background sweep + access-triggered re-verification ─
+# docs/THE-LOOP.md, "Build state (honest) and order", step 2: "...what
+# remains here is the async re-run queue with substrate-fingerprint dedup
+# ... and access-triggered re-verification." An assertion previously only
+# ever ran twice (birth, on-demand /assertions/run) — nothing caught a check
+# that was true at birth and silently drifted false. Two mechanisms close
+# that, matching the Scope section's "verification runs at save, on recall,
+# and continuously in background": a sweep that keeps cycling the whole
+# corpus (below), and access-triggered re-runs hooked into /recall and
+# GET /assertions (see those handlers). Relying on access-triggering ALONE
+# is the exact failure the legacy grounding queue lived: 449 flagged claims
+# rotted because most insights are never recalled
+# (anchor/docs/legacy-grounding-inventory.md:398-401, "reground barely
+# runs") — so both mechanisms exist, deliberately.
+#
+# No queue TABLE, no claim/lock/orphan-recovery state machine: the legacy
+# grounding_jobs queue paid hard for that machinery (a claiming UPDATE under
+# SQLITE_BUSY is a lost race, not a success — ~20% double-counted; a crash
+# mid-job stranded rows in 'running' forever) to protect a SHARED,
+# RATE-LIMITED LLM budget. Assertion checks are local, free, and read-only —
+# there is nothing to protect from a second worker — so a stateless due-scan
+# (assertions.due_for_reverify, every skip condition in the SQL, never a
+# Python-loop skip — see that function's docstring for the starvation trap
+# it avoids) sidesteps the whole class instead of reimplementing it.
+
+_ASSERTIONS_SWEEP_CFG = _assertions.sweep_config() if _ASSERTIONS else {}
+_ASSERTIONS_SWEEP_INTERVAL_S: float = float(_ASSERTIONS_SWEEP_CFG.get("reverify_sweep_interval_sec", 180))
+_ASSERTIONS_SWEEP_BATCH: int = int(_ASSERTIONS_SWEEP_CFG.get("reverify_batch", 25))
+_ASSERTIONS_SWEEP_MIN_AGE_S: int = int(_ASSERTIONS_SWEEP_CFG.get("reverify_min_age_sec", 900))
+_ASSERTIONS_ACCESS_MIN_AGE_S: int = int(_ASSERTIONS_SWEEP_CFG.get("access_min_age_sec", 60))
+
+
+def _do_assertion_sweep_tick() -> int:
+    """One sweep tick: pull the next due batch, run it, record it. Synchronous
+    — called in the thread executor so it never blocks the event loop."""
+    conn = get_db()
+    try:
+        ctx = _exec_context(conn)
+        due = _assertions.due_for_reverify(
+            conn, limit=_ASSERTIONS_SWEEP_BATCH, device_id=_device_id_or_none(),
+            min_age_sec=_ASSERTIONS_SWEEP_MIN_AGE_S,
+        )
+        return _run_and_record_batch(conn, ctx, due)
+    finally:
+        conn.close()
+
+
+async def _assertion_sweep_loop():
+    """Background re-verification. Mirrors _grounding_sweep_loop's shape:
+    fixed-interval tick, blocking work in the thread pool, fail-open on any
+    exception so one bad tick can never kill the loop."""
+    loop = asyncio.get_event_loop()
+    while True:
+        try:
+            if _ASSERTIONS:
+                ran = await loop.run_in_executor(None, _do_assertion_sweep_tick)
+                if ran:
+                    logger.info("assertion sweep: re-ran %d assertion(s)", ran)
+            await asyncio.sleep(_ASSERTIONS_SWEEP_INTERVAL_S)
+        except Exception as exc:
+            logger.warning("assertion sweep: unhandled error: %s", exc)
+            await asyncio.sleep(_ASSERTIONS_SWEEP_INTERVAL_S)
+
+
+def _do_reverify_insights(insight_ids: list, limit: int = 50) -> int:
+    """Re-run the assertions of whichever insights were just SURFACED to an
+    agent (a recall hit, a drill-down read) — touching a memory re-proves it.
+    Synchronous; called in the thread executor. `limit` bounds one access's
+    burst so a wide recall can never turn into an unbounded execution spike."""
+    conn = get_db()
+    try:
+        ctx = _exec_context(conn)
+        rows = _assertions.for_insight_ids(conn, insight_ids, limit=limit,
+                                           min_age_sec=_ASSERTIONS_ACCESS_MIN_AGE_S,
+                                           device_id=_device_id_or_none())
+        return _run_and_record_batch(conn, ctx, rows)
+    finally:
+        conn.close()
+
+
+async def _reverify_insights_bg(insight_ids: list):
+    """Fire-and-forget access-triggered re-verification. Never raises, never
+    delays the response that triggered it — scheduled with
+    asyncio.create_task exactly like birth-run."""
+    if not insight_ids or not _ASSERTIONS:
+        return
+    try:
+        loop = asyncio.get_event_loop()
+        ran = await loop.run_in_executor(None, _do_reverify_insights, insight_ids)
+        if ran:
+            logger.info("access-triggered reverify: re-ran %d assertion(s) for %d insight(s)",
+                       ran, len(insight_ids))
+    except Exception as exc:
+        logger.warning("access-triggered reverify failed for %s: %s", insight_ids, exc)
 
 
 async def _save_insight_bg(row_id: int, content: str, project: Optional[str],
@@ -3369,7 +3536,12 @@ async def get_assertions(insight_id: int, runs: bool = True):
             return _assertions.for_insight(conn, int(insight_id), with_runs=bool(runs))
         finally:
             conn.close()
-    return await asyncio.get_event_loop().run_in_executor(None, _work)
+    result = await asyncio.get_event_loop().run_in_executor(None, _work)
+    # THE-LOOP v2 step 2 — access-triggered re-verification: an explicit
+    # drill-down into one insight's checks is the strongest access signal
+    # there is. Fire-and-forget, after the response is already built.
+    asyncio.create_task(_reverify_insights_bg([int(insight_id)]))
+    return result
 
 
 class AssertionRunBody(BaseModel):

@@ -307,10 +307,22 @@ def run_T_MAILBOX():
     check("T_MAILBOX_EXACTLY_ONCE", A.drain_notices(con) == {},
           "a delivered verdict must not be delivered twice")
 
-    A.record_run(con, n["items"][0]["assertion_id"],
-                 checks.CheckResult("pass", True, "re-run", "still there"))
+    # An UNCHANGED re-run (same outcome, same state) must NOT redeliver —
+    # THE-LOOP step 2 made runs continuous (a background sweep, an access
+    # trigger), so "any new run redelivers" would turn the mailbox's own
+    # documented contract ("delivery is exactly-once") into a repeat of an
+    # unchanged verdict every time the sweep re-confirms it.
+    unchanged_id = n["items"][0]["assertion_id"]
+    check("T_MAILBOX_UNCHANGED_SETUP_IS_PASSING", n["items"][0]["status"] == "passing", str(n["items"][0]))
+    A.record_run(con, unchanged_id, checks.CheckResult("pass", True, "re-run", "still there"))
+    check("T_MAILBOX_UNCHANGED_RUN_DOES_NOT_REDELIVER", A.drain_notices(con) == {},
+          "same outcome, same state — nothing changed for the agent to be told")
+
+    # A genuine TRANSITION (pass -> fail) must still redeliver, exactly once.
+    A.record_run(con, unchanged_id, checks.CheckResult("fail", True, "re-run", "now missing"))
     again = A.drain_notices(con)
-    check("T_MAILBOX_NEW_RUN_REDELIVERS", len(again.get("items", [])) == 1, str(again))
+    check("T_MAILBOX_TRANSITION_REDELIVERS", len(again.get("items", [])) == 1, str(again))
+    check("T_MAILBOX_TRANSITION_EXACTLY_ONCE", A.drain_notices(con) == {})
 
     peek = A.drain_notices(con, mark=False)
     check("T_MAILBOX_PEEK_DOES_NOT_CONSUME", peek == {} or peek == A.drain_notices(con, mark=False))
@@ -417,6 +429,109 @@ def run_T_DATA():
 
 
 # ---------------------------------------------------------------------------
+# THE LOOP v2 step 2: the background re-run scan + the access-triggered read
+# ---------------------------------------------------------------------------
+
+def run_T_DUE():
+    print("\nT_DUE — due_for_reverify: every skip condition lives in the SQL")
+    con = build_db()
+    iid = seed_insight(con)
+    res = A.author(con, iid, [
+        GOOD, REFUTED,
+        {"claim": "a judged claim needs a model key to resolve",
+         "kind": "judged", "spec": {"question": "is this true?", "evidence": ["somewhere"]}},
+    ], device_id="devA")
+    check("T_DUE_SETUP_ACCEPTED", len(res["accepted"]) == 3, str(res))
+
+    # An imported command_output waits for explicit adoption — author() a
+    # second time onto the same insight with trust='imported'.
+    res2 = A.author(con, iid, [
+        {"claim": "an imported command", "kind": "command_output",
+         "spec": {"argv": ["whoami"], "expect": {"stdout_matches": "."}}},
+    ], device_id="devA", trust="imported")
+    check("T_DUE_IMPORTED_ACCEPTED", len(res2["accepted"]) == 1, str(res2))
+
+    # Nothing has ever run. due_for_reverify must return ONLY the two
+    # mechanical, local, unchecked assertions — judged and imported
+    # command_output are permanently excluded from the scan, not merely
+    # deprioritized (the legacy queue put exactly this kind of skip
+    # condition in the Python loop and starved its own tail; this must be
+    # the SQL doing the exclusion, not the caller filtering after the fact).
+    due = A.due_for_reverify(con, limit=10, min_age_sec=0)
+    kinds = sorted(a["kind"] for a in due)
+    check("T_DUE_EXCLUDES_JUDGED_AND_IMPORTED", kinds == ["file_contains", "file_contains"], str(kinds))
+    check("T_DUE_COUNT", len(due) == 2, str(len(due)))
+
+    due1 = A.due_for_reverify(con, limit=1, min_age_sec=0)
+    check("T_DUE_LIMIT", len(due1) == 1, str(len(due1)))
+
+    # Oldest-unchecked-first, NULL first: run GOOD now (gives it a real
+    # last_run_at); REFUTED has never run (still NULL) and must sort ahead
+    # of it on the next scan.
+    good_id = next(a["id"] for a in due if a["spec"].get("pattern") == GOOD["spec"]["pattern"])
+    A.record_run(con, good_id, checks.CheckResult("pass", True, "r", "e"))
+    due_after = A.due_for_reverify(con, limit=10, min_age_sec=0)
+    check("T_DUE_NULL_FIRST", due_after and due_after[0]["id"] != good_id,
+          str([a["id"] for a in due_after]))
+
+    # min_age_sec is a RATE LIMIT ON THE EXECUTOR, not a trust TTL: it must
+    # not resurrect a just-run assertion, but it must never hold back one
+    # that has NEVER run (there is no elapsed time to floor against).
+    due_floored = A.due_for_reverify(con, limit=10, min_age_sec=3600)
+    ids_floored = [a["id"] for a in due_floored]
+    check("T_DUE_MIN_AGE_EXCLUDES_JUST_RUN", good_id not in ids_floored, str(ids_floored))
+    check("T_DUE_MIN_AGE_STILL_INCLUDES_NEVER_RUN", len(ids_floored) == 1, str(ids_floored))
+    con.close()
+
+
+def run_T_ACCESS_BATCH():
+    print("\nT_ACCESS_BATCH — for_insight_ids: the access-triggered read")
+    con = build_db()
+    iid1 = seed_insight(con, "insight one")
+    iid2 = seed_insight(con, "insight two")
+    A.author(con, iid1, [GOOD], device_id="devA")
+    A.author(con, iid2, [REFUTED], device_id="devA")
+
+    rows = A.for_insight_ids(con, [iid1, iid2])
+    check("T_ACCESS_BATCH_BOTH_INSIGHTS", {r["insight_id"] for r in rows} == {iid1, iid2}, str(rows))
+    check("T_ACCESS_BATCH_EMPTY_IDS", A.for_insight_ids(con, []) == [])
+    check("T_ACCESS_BATCH_NONE_FILTERED_OUT", A.for_insight_ids(con, [None, None]) == [])
+
+    rows_limited = A.for_insight_ids(con, [iid1, iid2], limit=1)
+    check("T_ACCESS_BATCH_LIMIT", len(rows_limited) == 1, str(len(rows_limited)))
+
+    # An insight with no assertions is a no-op, not an error.
+    iid3 = seed_insight(con, "no checks here")
+    check("T_ACCESS_BATCH_NO_ASSERTIONS_EMPTY", A.for_insight_ids(con, [iid3]) == [])
+
+    # judged / imported command_output are excluded here too, same as
+    # due_for_reverify — an access trigger must not attempt to run a check
+    # that can never resolve without a key or without explicit adoption.
+    iid4 = seed_insight(con, "judged and imported live here")
+    A.author(con, iid4, [
+        {"claim": "a judged claim needs a model key to resolve",
+         "kind": "judged", "spec": {"question": "is this true?", "evidence": ["somewhere"]}},
+    ], device_id="devA")
+    A.author(con, iid4, [
+        {"claim": "an imported command", "kind": "command_output",
+         "spec": {"argv": ["whoami"], "expect": {"stdout_matches": "."}}},
+    ], device_id="devA", trust="imported")
+    check("T_ACCESS_BATCH_EXCLUDES_JUDGED_AND_IMPORTED", A.for_insight_ids(con, [iid4]) == [])
+
+    # min_age_sec: a just-run assertion is skipped under a real floor, but
+    # an assertion that has NEVER run is never held back by it (there is no
+    # elapsed time to floor against).
+    rows5 = A.for_insight_ids(con, [iid1, iid2], min_age_sec=0)
+    a_id = rows5[0]["id"]
+    A.record_run(con, a_id, checks.CheckResult("pass", True, "r", "e"))
+    rows_floored = A.for_insight_ids(con, [iid1, iid2], min_age_sec=3600)
+    ids_floored = [r["id"] for r in rows_floored]
+    check("T_ACCESS_BATCH_MIN_AGE_EXCLUDES_JUST_RUN", a_id not in ids_floored, str(ids_floored))
+    check("T_ACCESS_BATCH_MIN_AGE_STILL_INCLUDES_NEVER_RUN", len(ids_floored) == 1, str(ids_floored))
+    con.close()
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -429,6 +544,8 @@ def main():
     run_T_NOCHECK()
     run_T_PROPOSE()
     run_T_DATA()
+    run_T_DUE()
+    run_T_ACCESS_BATCH()
 
     total = len(PASSES) + len(FAILURES)
     print(f"\n{'=' * 60}")

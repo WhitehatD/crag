@@ -969,7 +969,38 @@ def _read_text(path: Path) -> tuple:
     return text, truncated
 
 
-def _x_file_contains(spec: dict, ctx: ExecContext) -> CheckResult:
+def _cached_file_read(path: Path, substrate_cache: Optional[dict]) -> tuple:
+    """Return (text, truncated, error) for one file, reading at most once per
+    cache. `error` is None | 'missing' | 'dir' | an OSError string.
+
+    THE-LOOP step 2 dedup: "fifty assertions about one unchanged file must
+    cost one grep." The cache holds the RAW READ ONLY, never a verdict — two
+    assertions sharing a substrate can carry different patterns/keys, so only
+    the I/O is shared; each caller still evaluates its own criterion against
+    the shared text. `substrate_cache` is a plain dict the caller owns for the
+    lifetime of one drain tick (a sweep batch or one access-triggered batch);
+    passing None (the default, and what birth-run / on-demand runs use)
+    disables caching entirely and this degrades to a fresh read every time."""
+    key = ("file", str(path))
+    if substrate_cache is not None and key in substrate_cache:
+        return substrate_cache[key]
+    if not path.exists():
+        result = (None, False, "missing")
+    elif path.is_dir():
+        result = (None, False, "dir")
+    else:
+        try:
+            text, truncated = _read_text(path)
+            result = (text, truncated, None)
+        except OSError as exc:
+            result = (None, False, str(exc))
+    if substrate_cache is not None:
+        substrate_cache[key] = result
+    return result
+
+
+def _x_file_contains(spec: dict, ctx: ExecContext,
+                      substrate_cache: Optional[dict] = None) -> CheckResult:
     raw = spec["path"]
     path = _resolve_path(raw, spec, ctx)
     if path is None:
@@ -977,15 +1008,14 @@ def _x_file_contains(spec: dict, ctx: ExecContext) -> CheckResult:
                            f"file_contains {raw}", "",
                            "relative path and no project root on this device")
     receipt = f"file_contains {path} /{spec['pattern']}/ ({spec['mode']}, expect {spec['expect']})"
-    if not path.exists():
+    text, truncated, err = _cached_file_read(path, substrate_cache)
+    if err == "missing":
         return CheckResult("unverifiable_here", False, receipt, "",
                            "target file does not exist")
-    if path.is_dir():
+    if err == "dir":
         return CheckResult("error", True, receipt, "", "target is a directory")
-    try:
-        text, truncated = _read_text(path)
-    except OSError as exc:
-        return CheckResult("error", True, receipt, "", "unreadable", error=str(exc))
+    if err:
+        return CheckResult("error", True, receipt, "", "unreadable", error=err)
     try:
         found, sample = _match(text, spec["pattern"], spec["mode"], spec.get("ignore_case", False))
     except ValueError as exc:
@@ -1076,16 +1106,33 @@ def _dig(doc: Any, key: str) -> tuple:
     return True, cur
 
 
-def _x_config_key(spec: dict, ctx: ExecContext) -> CheckResult:
+def _cached_config_load(path: Path, substrate_cache: Optional[dict]) -> Optional[tuple]:
+    """Return (document, error_reason, truncated), or None if the file does
+    not exist — parsed at most once per cache. Same read-once-apply-many
+    shape as `_cached_file_read`; the parsed document is safe to share
+    because every `config_key` assertion still runs its own `_dig` against
+    it, so a shared parse never substitutes for a shared verdict."""
+    key = ("config", str(path))
+    if substrate_cache is not None and key in substrate_cache:
+        return substrate_cache[key]
+    result = _load_config(path) if path.exists() else None
+    if substrate_cache is not None:
+        substrate_cache[key] = result
+    return result
+
+
+def _x_config_key(spec: dict, ctx: ExecContext,
+                   substrate_cache: Optional[dict] = None) -> CheckResult:
     raw = spec["path"]
     path = _resolve_path(raw, spec, ctx)
     if path is None:
         return CheckResult("unverifiable_here", None, f"config_key {raw}:{spec['key']}", "",
                            "relative path and no project root on this device")
     receipt = f"config_key {path}:{spec['key']} expect {spec['expect']}"
-    if not path.exists():
+    loaded = _cached_config_load(path, substrate_cache)
+    if loaded is None:
         return CheckResult("unverifiable_here", False, receipt, "", "target file does not exist")
-    doc, err, truncated = _load_config(path)
+    doc, err, truncated = loaded
     if err:
         # The file is there but could not be read as a document: the check did
         # not execute, so it cannot report failing.
@@ -1111,7 +1158,8 @@ def _x_config_key(spec: dict, ctx: ExecContext) -> CheckResult:
                        None if ok else f"expect {expect} not satisfied")
 
 
-def _x_port(spec: dict, ctx: ExecContext) -> CheckResult:
+def _x_port(spec: dict, ctx: ExecContext,
+            substrate_cache: Optional[dict] = None) -> CheckResult:
     host, port = spec["host"], int(spec["port"])
     receipt = f"port {host}:{port} expect {spec['expect']}"
     if not ctx.allow_network:
@@ -1204,26 +1252,51 @@ def _http_get(url: str, timeout: float) -> tuple:
         return None, "", f"{type(exc).__name__}: {exc}", _conn_error_class(exc)
 
 
-def _x_http(spec: dict, ctx: ExecContext) -> CheckResult:
+def _cached_http_fetch(url: str, timeout: float, substrate_cache: Optional[dict]) -> tuple:
+    """Return (status, body, err, ecls), fetched at most once per cache.
+
+    The "never a fail on the first miss" one-retry policy is applied HERE,
+    once, before the result is cached — so a cache hit from a second
+    assertion on the same URL never re-triggers the retry (it would only
+    delay a result the first caller already resolved) and never loses it
+    (the retried outcome is exactly what gets cached and shared).
+
+    `timeout` is part of the cache key, not just an argument: unlike a file
+    read or a config parse, the fetch RESULT can depend on how long the
+    caller was willing to wait (a slow endpoint reads as `pass` under a 10s
+    budget and `unverifiable_here` under a 0.3s one). Two assertions on the
+    same URL with different timeouts must never share a cache entry — if
+    they did, whichever one ran first would silently hand its timeout
+    budget's outcome to the other, order-dependently. Two assertions that
+    DO carry the same timeout (the common case: most callers use the
+    default) still dedup exactly as before."""
+    key = ("http", url, timeout)
+    if substrate_cache is not None and key in substrate_cache:
+        return substrate_cache[key]
+    status, body, err, ecls = _http_get(url, timeout)
+    if status is None and ecls != "refused":
+        time.sleep(0.25)
+        status, body, err, ecls = _http_get(url, timeout)
+    result = (status, body, err, ecls)
+    if substrate_cache is not None:
+        substrate_cache[key] = result
+    return result
+
+
+def _x_http(spec: dict, ctx: ExecContext,
+            substrate_cache: Optional[dict] = None) -> CheckResult:
     url = spec["url"]
     receipt = f"http GET {url}"
     if not ctx.allow_network:
         return CheckResult("unverifiable_here", None, receipt, "", "network checks disabled")
     timeout = float(spec.get("timeout_s") or _DEFAULT_TIMEOUT)
-    status, body, err, ecls = _http_get(url, timeout)
+    status, body, err, ecls = _cached_http_fetch(url, timeout, substrate_cache)
     if status is None and ecls == "refused":
         # The host answered with a refusal: reachable, nothing listening. That
         # is evidence, so it is allowed to be definitive -- and there is
         # nothing to gain by retrying it.
         return CheckResult("fail", True, receipt, scrub(err or "connection refused"),
                            "connection refused — nothing is listening there")
-    if status is None:
-        # "Never a fail on the first miss" — a transient miss gets one retry.
-        time.sleep(0.25)
-        status, body, err, ecls = _http_get(url, timeout)
-        if status is None and ecls == "refused":
-            return CheckResult("fail", True, receipt, scrub(err or "connection refused"),
-                               "connection refused — nothing is listening there")
     if status is None:
         # No HTTP response at all: DNS, routing, TLS or silence. This machine
         # could not see the evidence -- never a fail on that basis.
@@ -1258,7 +1331,8 @@ def _git_repo_dir(spec: dict, ctx: ExecContext) -> Optional[Path]:
     return ctx.root_for(spec.get("project"))
 
 
-def _x_git_history(spec: dict, ctx: ExecContext) -> CheckResult:
+def _x_git_history(spec: dict, ctx: ExecContext,
+                    substrate_cache: Optional[dict] = None) -> CheckResult:
     repo = _git_repo_dir(spec, ctx)
     label = spec.get("repo") or f"project:{spec.get('project')}"
     if repo is None:
@@ -1310,7 +1384,8 @@ def _x_git_history(spec: dict, ctx: ExecContext) -> CheckResult:
                        None if ok else ("no match in git history" if want else "unexpected match"))
 
 
-def _x_command_output(spec: dict, ctx: ExecContext) -> CheckResult:
+def _x_command_output(spec: dict, ctx: ExecContext,
+                       substrate_cache: Optional[dict] = None) -> CheckResult:
     argv = list(spec["argv"])
     binary = argv[0]
     receipt = "command_output " + " ".join(argv)
@@ -1366,7 +1441,8 @@ def _x_command_output(spec: dict, ctx: ExecContext) -> CheckResult:
     return CheckResult("pass" if ok else "fail", True, receipt, scrub(out or f"exit {code}"), why)
 
 
-def _x_judged(spec: dict, ctx: ExecContext) -> CheckResult:
+def _x_judged(spec: dict, ctx: ExecContext,
+              substrate_cache: Optional[dict] = None) -> CheckResult:
     return CheckResult("unverifiable_here", None,
                        f"judged: {spec.get('question', '')[:120]}", "",
                        "judged checks require a model key; stored, not executed")
@@ -1388,12 +1464,21 @@ _EXECUTORS = {
 # ---------------------------------------------------------------------------
 
 def run_check(kind: str, spec: dict, ctx: Optional[ExecContext] = None,
-              host_scope: str = "portable", trust: str = "local") -> CheckResult:
+              host_scope: str = "portable", trust: str = "local",
+              substrate_cache: Optional[dict] = None) -> CheckResult:
     """Execute one check. Never raises; every failure path is an outcome.
 
     `host_scope` mismatch and imported-but-unadopted `command_output` both
     yield unverifiable_here: they are reasons this machine declines to decide,
-    which is exactly what unverifiable_here means."""
+    which is exactly what unverifiable_here means.
+
+    `substrate_cache`: an optional dict the CALLER owns across a batch of
+    calls (one sweep tick, one access-triggered batch). file_contains,
+    config_key and http read through it so N assertions sharing one
+    substrate cost one read/fetch, not N (THE-LOOP step 2). Omit it (the
+    default) for a single ad-hoc run — birth-run and the on-demand
+    `/assertions/run` endpoint both do, correctly: there is nothing to share
+    across a batch of one."""
     ctx = ctx or ExecContext()
     t0 = time.perf_counter()
 
@@ -1417,7 +1502,7 @@ def run_check(kind: str, spec: dict, ctx: Optional[ExecContext] = None,
                                   "imported command checks require explicit adoption"))
 
     try:
-        return _stamp(_EXECUTORS[kind](spec, ctx))
+        return _stamp(_EXECUTORS[kind](spec, ctx, substrate_cache))
     except Exception as exc:  # pragma: no cover — executors are defensive
         logger.warning("checks.run_check(%s) raised: %s", kind, exc)
         return _stamp(CheckResult("error", None, f"{kind}", "", "executor fault", error=str(exc)))

@@ -40,9 +40,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import sqlite3
 import sys
+import tomllib
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -355,9 +358,20 @@ def record_run(conn: sqlite3.Connection, assertion_id: int, result: Any) -> dict
     """Persist one execution: append the ledger row, refresh the cached state.
 
     The ledger is append-only. `assertions.last_*` is a cache of the newest
-    row, kept so a read never has to join."""
+    row, kept so a read never has to join.
+
+    `notified_at` resets to NULL (making the row deliverable again) ONLY when
+    `state` or `outcome` actually CHANGED from the previous run. Birth-run and
+    the on-demand endpoint always change from 'unchecked', so this was
+    invisible until THE-LOOP step 2 made runs continuous: a background sweep
+    re-confirming an unchanged 'passing' assertion every few minutes would
+    otherwise reset the mailbox flag every time, turning the mailbox's own
+    documented contract ("delivery is exactly-once ... a second drain returns
+    nothing") into an unchanged verdict repeated forever. A transition is
+    still delivered exactly once, the moment it happens — nothing here
+    delays or drops a real state change."""
     row = conn.execute(
-        "SELECT state FROM assertions WHERE id = ?", (assertion_id,)
+        "SELECT state, last_outcome FROM assertions WHERE id = ?", (assertion_id,)
     ).fetchone()
     if row is None:
         return {"ok": False, "error": f"assertion #{assertion_id} not found"}
@@ -366,6 +380,7 @@ def record_run(conn: sqlite3.Connection, assertion_id: int, result: Any) -> dict
     now = _utcnow_iso()
     new_state = checks.state_for(r["outcome"], row["state"])
     unver = 1 if r["outcome"] in ("unverifiable_here", "error") else 0
+    changed = (new_state != row["state"]) or (r["outcome"] != row["last_outcome"])
 
     conn.execute(
         """INSERT INTO assertion_runs
@@ -381,31 +396,192 @@ def record_run(conn: sqlite3.Connection, assertion_id: int, result: Any) -> dict
                   last_evidence = ?, last_reason = ?, target_present = ?,
                   run_count = run_count + 1,
                   unverifiable_count = unverifiable_count + ?,
-                  notified_at = NULL, updated_at = ?
+                  notified_at = CASE WHEN ? THEN NULL ELSE notified_at END,
+                  updated_at = ?
             WHERE id = ?""",
         (new_state, r["outcome"], now, r["receipt"], r["evidence"], r["reason"],
-         r["target_present"], unver, now, assertion_id),
+         r["target_present"], unver, changed, now, assertion_id),
     )
     conn.commit()
     return {"ok": True, "id": assertion_id, "state": new_state, "outcome": r["outcome"]}
 
 
-def pending_for_insight(conn: sqlite3.Connection, insight_id: int) -> list:
-    """Assertions that should be executed for this insight, newest first."""
-    rows = conn.execute(
-        """SELECT id, kind, spec_json, host_scope, trust
-             FROM assertions WHERE insight_id = ? ORDER BY id ASC""",
-        (insight_id,),
-    ).fetchall()
+# ---------------------------------------------------------------------------
+# [assertions] config — sweep cadence for THE-LOOP step 2's background
+# re-verification. Same load shape as engine_paths.py / grounding_config.py
+# (env var > stack.toml > baked default; missing/malformed stack.toml is not
+# an error) but deliberately NOT routed through grounding_config.py itself —
+# that module owns the retired P1-P5/grounding-v2 generation's config and is
+# explicitly left "open, undecided" whether the assertions layer should
+# adopt it (anchor/docs/legacy-grounding-inventory.md). Assertions gets its
+# own three-line loader instead of half-depending on a module flagged for
+# its own eventual retirement.
+# ---------------------------------------------------------------------------
+_STACK_TOML = Path(os.environ.get("CRAG_ANCHOR_STACK_TOML", str(_THIS_DIR / "stack.toml")))
+
+_SWEEP_DEFAULTS = {
+    "reverify_sweep_interval_sec": 180,
+    "reverify_batch": 25,
+    "reverify_min_age_sec": 900,
+    "access_min_age_sec": 60,
+}
+
+
+def _load_toml_section(section: str) -> dict:
+    if not _STACK_TOML.exists():
+        return {}
+    try:
+        with _STACK_TOML.open("rb") as f:
+            doc = tomllib.load(f)
+    except Exception:
+        return {}
+    node = doc.get(section, {})
+    return node if isinstance(node, dict) else {}
+
+
+def sweep_config() -> dict:
+    """[assertions] merged over defaults, env-overridable:
+      CRAG_ANCHOR_ASSERTIONS_SWEEP_INTERVAL (seconds, float)
+      CRAG_ANCHOR_ASSERTIONS_SWEEP_BATCH (int)
+      CRAG_ANCHOR_ASSERTIONS_SWEEP_MIN_AGE (seconds, int)
+      CRAG_ANCHOR_ASSERTIONS_ACCESS_MIN_AGE (seconds, int)
+    Re-read on every call (no daemon caching here) — this is a cheap read of
+    a small section, called once at daemon startup, not per-tick."""
+    merged = {**_SWEEP_DEFAULTS, **_load_toml_section("assertions")}
+    for env_name, key, caster in (
+        ("CRAG_ANCHOR_ASSERTIONS_SWEEP_INTERVAL", "reverify_sweep_interval_sec", float),
+        ("CRAG_ANCHOR_ASSERTIONS_SWEEP_BATCH", "reverify_batch", int),
+        ("CRAG_ANCHOR_ASSERTIONS_SWEEP_MIN_AGE", "reverify_min_age_sec", int),
+        ("CRAG_ANCHOR_ASSERTIONS_ACCESS_MIN_AGE", "access_min_age_sec", int),
+    ):
+        raw = os.environ.get(env_name)
+        if raw is not None and raw != "":
+            try:
+                merged[key] = caster(raw)
+            except Exception:
+                pass  # keep toml/default value on a malformed env var
+    return merged
+
+
+_RUNNABLE_COLS = ("id, insight_id, kind, spec_json, host_scope, trust, "
+                  "substrate_fp, last_run_at")
+
+
+def _runnable(rows) -> list:
+    """Shape assertion rows for the executor: parse the spec, keep only what
+    a run needs. `substrate_fp` rides along so a caller batching several rows
+    can group them by substrate before executing (THE-LOOP step 2 dedup)."""
     out = []
     for r in rows:
         try:
             spec = json.loads(r["spec_json"])
         except Exception:
             spec = {}
-        out.append({"id": r["id"], "kind": r["kind"], "spec": spec,
-                    "host_scope": r["host_scope"], "trust": r["trust"]})
+        out.append({"id": r["id"], "insight_id": r["insight_id"], "kind": r["kind"],
+                    "spec": spec, "host_scope": r["host_scope"], "trust": r["trust"],
+                    "substrate_fp": r["substrate_fp"], "last_run_at": r["last_run_at"]})
     return out
+
+
+def pending_for_insight(conn: sqlite3.Connection, insight_id: int) -> list:
+    """Assertions that should be executed for this insight, newest first."""
+    return _runnable(conn.execute(
+        f"""SELECT {_RUNNABLE_COLS}
+              FROM assertions WHERE insight_id = ? ORDER BY id ASC""",
+        (insight_id,),
+    ).fetchall())
+
+
+def for_insight_ids(conn: sqlite3.Connection, insight_ids: list,
+                    limit: int = 100, min_age_sec: int = 0,
+                    device_id: Optional[str] = None) -> list:
+    """Assertions belonging to any of these insights — the access-triggered
+    re-verification batch.
+
+    Used when a set of insights is SURFACED (a recall result, a drill-down):
+    what an agent is actually reading is the highest-value thing to have
+    checked, so touching a memory re-proves it. Bounded by `limit` because a
+    wide recall must never turn into an unbounded burst of executions.
+
+    `min_age_sec` collapses BURSTS: recall is the most frequent operation in
+    the system, and without a floor an agent recalling the same insight
+    twenty times in a session would re-fetch its URLs twenty times to
+    re-derive an answer nothing could have changed in between. Same
+    distinction as the sweep's floor — a rate limit on the executor, never a
+    TTL on trust. Defaults to 0 (no floor) so a direct caller asking for a
+    re-run gets one; the daemon's access hooks pass the configured value.
+
+    `device_id` mirrors `due_for_reverify`'s own host_scope filter exactly —
+    an assertion authored `device:<other>` (e.g. synced in from another
+    machine) must never be selected here. Without it, an access trigger
+    would run `run_check` on a foreign-device row, which correctly returns
+    `unverifiable_here` and leaves `state` alone, but ALSO overwrites
+    `last_receipt`/`last_evidence` with "authored for a different host" —
+    clobbering the real proof behind a `passing` row's own drill-down with
+    a receipt that proves nothing. The scan and the executor must agree on
+    who is allowed to run a check, or the executor's own scope guard stops
+    protecting the read it feeds."""
+    ids = [int(i) for i in (insight_ids or []) if i is not None]
+    if not ids:
+        return []
+    placeholders = ",".join("?" for _ in ids)
+    sql = [f"SELECT {_RUNNABLE_COLS}",
+           "  FROM assertions",
+           f" WHERE insight_id IN ({placeholders})",
+           "   AND kind != 'judged'",
+           "   AND NOT (trust = 'imported' AND kind = 'command_output')"]
+    params: list = list(ids)
+    if device_id:
+        sql.append("   AND (host_scope = 'portable' OR host_scope = ?)")
+        params.append(f"device:{device_id}")
+    if min_age_sec and int(min_age_sec) > 0:
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=int(min_age_sec))).isoformat()
+        sql.append("   AND (last_run_at IS NULL OR last_run_at <= ?)")
+        params.append(cutoff)
+    sql.append(" ORDER BY last_run_at ASC, id ASC LIMIT ?")
+    params.append(int(limit))
+    return _runnable(conn.execute("\n".join(sql), tuple(params)).fetchall())
+
+
+def due_for_reverify(conn: sqlite3.Connection, limit: int = 25,
+                     device_id: Optional[str] = None,
+                     min_age_sec: int = 900) -> list:
+    """The next assertions the background sweep should re-run.
+
+    Longest-unchecked first (SQLite sorts NULL first in ASC, so an assertion
+    that has never run — a birth-run the daemon died before finishing, or a
+    freshly re-anchored spec — is picked up ahead of everything else).
+
+    EVERY skip condition lives in the SQL, never in the caller's loop. The
+    legacy grounding queue put them in Python and starved its own tail: nine
+    unrunnable rows at the head meant ~410 of 428 items were never reached
+    (`grounding_resolve.py:353-360`). A row that can never run here must not
+    be able to occupy a batch slot:
+
+      * `judged` — needs a model key; there is no keyless verdict to reach.
+      * imported `command_output` — running someone else's command is the
+        one thing that cannot be undone; it waits for explicit adoption.
+      * host-scoped to a DIFFERENT device — mirrors run_check's own
+        host_scope test exactly, so the scan and the executor cannot drift.
+
+    `min_age_sec` is a RATE LIMIT ON THE EXECUTOR, not a TTL on trust. No
+    amount of elapsed time ever changes an assertion's state (THE-LOOP: "time
+    is not evidence") — this only stops a corpus smaller than one batch from
+    re-fetching the same URLs and re-spawning the same subprocesses every
+    tick. State still moves only when a check actually runs and returns a
+    verdict."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=max(0, int(min_age_sec)))).isoformat()
+    sql = [f"SELECT {_RUNNABLE_COLS} FROM assertions",
+           "WHERE kind != 'judged'",
+           "  AND NOT (trust = 'imported' AND kind = 'command_output')",
+           "  AND (last_run_at IS NULL OR last_run_at <= ?)"]
+    params: list = [cutoff]
+    if device_id:
+        sql.append("  AND (host_scope = 'portable' OR host_scope = ?)")
+        params.append(f"device:{device_id}")
+    sql.append("ORDER BY last_run_at ASC, id ASC LIMIT ?")
+    params.append(int(limit))
+    return _runnable(conn.execute("\n".join(sql), tuple(params)).fetchall())
 
 
 # ---------------------------------------------------------------------------
