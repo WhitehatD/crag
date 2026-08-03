@@ -1270,65 +1270,18 @@ def _enrich_insight(conn, insight_id: int, content: str, project: Optional[str],
     except Exception as e:
         logger.warning("Phase 25-D write-time hooks failed for insight %s: %s", insight_id, e)
 
-    # 5. Grounding v3 (Claim Layer): decompose the narrative into atomic claims,
-    # canonicalize+dedup into the shared pool, classify P1-P5, author predicates.
-    # Runs AFTER entity extraction (step 2) so canonical entity links exist.
-    # Fail-soft: never raises (save already returned 200); uses a BACKGROUND role
-    # client (direct api.anthropic.com for oauth — never the interactive :8788
-    # proxy). llm=None => rule-only classification + template predicates (still
-    # 100%-covered), the daemon degrades cleanly when the LLM is unavailable.
-    #
-    # DISABLED BY DEFAULT 2026-07-31 (operator decision). Two reasons:
-    #   1. MEASURED HARM. This step runs heavy compute (decompose + embed +
-    #      classify + predicate authoring, ~10 claims/insight) INTERLEAVED WITH
-    #      INSERTS on the caller's connection, so it holds the single WAL write
-    #      lock for minutes: insight #4048 took 3m21s (save 16:34:08 ->
-    #      claim_layer 16:37:29), during which every other session's save failed
-    #      with SQLITE_BUSY after the 15s busy_timeout. Concurrent agent
-    #      sessions are the normal deployment; this alone made writes unreliable.
-    #   2. SUPERSEDED BY DESIGN. The claim contract is now "an insight is prose
-    #      plus the checks that actually exist", authored in-band by the calling
-    #      agent at save time -- there is no server-side decomposer, no P1-P5,
-    #      and no classification step. See docs/THE-LOOP.md section 2.
-    # Set CRAG_ANCHOR_LEGACY_CLAIM_LAYER=1 to re-enable the legacy path (kept
-    # only so the historical corpus stays reproducible; not a supported mode).
-    if _CLAIM_LAYER and _LEGACY_CLAIM_LAYER_ENABLED:
-        try:
-            src_row = conn.execute(
-                "SELECT source_file FROM insights WHERE id=?", (insight_id,)
-            ).fetchone()
-            source_file = (src_row["source_file"] if src_row else None) or None
-            role_llm = None
-            try:
-                role_llm = _claim_layer.get_role_client("decompose")
-            except RuntimeError as _iso_err:
-                # Misconfigured routing (background traffic would hit the
-                # interactive proxy) — refuse the LLM path, fall back to rules.
-                logger.error("claim_layer: routing isolation violation, using rule-only: %s", _iso_err)
-            res = _claim_layer.process_insight_claims(
-                conn, insight_id, content, source_file=source_file, llm=role_llm
-            )
-            if res.get("inserted") or res.get("linked"):
-                logger.info(
-                    "claim_layer: insight %s -> %d new + %d linked claim(s)",
-                    insight_id, res.get("inserted", 0), res.get("linked", 0),
-                )
-            # 5b. Claim-level contradiction detector (behind config flag; no-op
-            # scan until claim_contradiction_enabled=True — detect_for_claim
-            # returns [] immediately when the flag is off, so this is cheap
-            # even in the default/off state). Scans every claim_id returned
-            # this call (both newly-inserted and re-linked — a linked claim's
-            # peer set may have grown since it was last scanned, and the
-            # UNIQUE(claim_a_id, claim_b_id) constraint + INSERT OR IGNORE in
-            # claim_contradictions makes re-scanning idempotent).
-            for _cid in res.get("claim_ids", []):
-                try:
-                    import claim_contradiction as _claim_contradiction
-                    _claim_contradiction.detect_for_claim(conn, _cid)
-                except Exception as _cc_err:
-                    logger.debug("claim_contradiction: scan failed for claim %s: %s", _cid, _cc_err)
-        except Exception as e:
-            logger.warning("claim_layer (v3) pipeline failed for insight %s: %s", insight_id, e)
+    # 2026-08-04: the "Grounding v3 (Claim Layer)" narrative-decomposition
+    # pipeline (P1-P5 classification, predicate authoring) and its claim-level
+    # contradiction scan (claim_contradiction.detect_for_claim) are DELETED,
+    # not left behind a flag. This block was already default-off since
+    # 2026-07-31 for two written reasons -- measured harm (held the single WAL
+    # write lock for minutes, insight #4048 took 3m21s and broke every
+    # concurrent session's save with SQLITE_BUSY) and superseded-by-design
+    # (THE-LOOP v2: "an insight is prose plus the checks that actually
+    # exist", authored in-band by the calling agent, no server-side
+    # decomposer). A gated-off generation is deleted entirely, never kept
+    # dormant behind an env var "for historical reproducibility" -- the
+    # historical corpus stays exactly as reproducible via git history.
 
 
 def _do_save_insight_post(row_id: int, content: str, project: Optional[str], emb_bytes: Optional[bytes]):
@@ -6029,98 +5982,15 @@ async def list_claims(
     return result
 
 
-@app.get("/claims/contradictions")
-async def list_claim_contradictions(
-    request: Request,
-    status: str = "open",
-    limit: int = 50,
-    offset: int = 0,
-):
-    """Paged claim-level contradiction pairs for the console Contradictions tab.
-
-    Each row embeds BOTH claims (id, text, predicate_class, derived verdict) plus
-    the shared primary entity and detection metadata. Returns
-    {ok, total, limit, offset, pairs:[...]}.
-    """
-    t0 = time.perf_counter()
-    limit = max(1, min(limit, 500))
-    offset = max(0, offset)
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "claim_contradictions"):
-                return {"ok": False, "error": "claim_contradictions not migrated",
-                        "total": 0, "pairs": []}
-            where = ["1=1"]
-            params: list = []
-            if status:
-                where.append("cc.status = ?")
-                params.append(status)
-            where_sql = " AND ".join(where)
-
-            total = conn.execute(
-                f"SELECT COUNT(*) FROM claim_contradictions cc WHERE {where_sql}",
-                params,
-            ).fetchone()[0]
-
-            rows = conn.execute(
-                f"""SELECT cc.id, cc.claim_a_id, cc.claim_b_id, cc.reason,
-                           cc.score, cc.status, cc.detected_at, cc.resolved_at
-                    FROM claim_contradictions cc
-                    WHERE {where_sql}
-                    ORDER BY cc.detected_at DESC, cc.id DESC
-                    LIMIT ? OFFSET ?""",
-                params + [limit, offset],
-            ).fetchall()
-
-            def _claim_side(cid: int) -> Optional[dict]:
-                cr = conn.execute(
-                    "SELECT id, text, predicate_class, primary_entity, "
-                    "grounded_at, grounding_due, last_verdict "
-                    "FROM claims WHERE id = ?",
-                    (cid,),
-                ).fetchone()
-                if not cr:
-                    return None
-                cd = dict(cr)
-                return {
-                    "id": cd["id"],
-                    "text": cd["text"],
-                    "predicate_class": cd["predicate_class"],
-                    "verdict": _claim_row_verdict(cd),
-                    "primary_entity": cd["primary_entity"],
-                }
-
-            pairs = []
-            for r in rows:
-                d = dict(r)
-                a = _claim_side(d["claim_a_id"])
-                b = _claim_side(d["claim_b_id"])
-                shared = None
-                if a and b and a.get("primary_entity") \
-                        and a["primary_entity"] == b["primary_entity"]:
-                    shared = a["primary_entity"]
-                pairs.append({
-                    "id": d["id"],
-                    "status": d["status"],
-                    "reason": d["reason"],
-                    "score": d["score"],
-                    "detected_at": d["detected_at"],
-                    "resolved_at": d["resolved_at"],
-                    "shared_entity": shared,
-                    "claim_a": a,
-                    "claim_b": b,
-                })
-            return {"ok": True, "total": total, "limit": limit,
-                    "offset": offset, "pairs": pairs}
-        finally:
-            conn.close()
-
-    loop = asyncio.get_event_loop()
-    result = await loop.run_in_executor(None, _do)
-    _log_request(request, "/claims/contradictions", (time.perf_counter() - t0) * 1000)
-    return result
+# 2026-08-04: /claims/contradictions DELETED. It served the retired
+# claim-vs-claim contradiction model (claim_contradictions table, dropped in
+# the same incident -- operator directive: "claim contradiction and such
+# features are part of the past"). Its only caller, the console's
+# Claims.tsx Contradictions tab, belongs to the console generation already
+# flagged for a ground-up rebuild -- not preserved here. The LIVE,
+# insight-level semantic contradiction detector (db/contradiction.py, Phase 9)
+# is unrelated and unaffected: it backs save_insight/distill and the
+# audit(kind="contradictions")/clear_suspect/arena MCP workflow.
 
 
 @app.get("/claims/{claim_id}")

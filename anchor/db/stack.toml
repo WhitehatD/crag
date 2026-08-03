@@ -299,16 +299,6 @@ daemon_task_interval_sec = 120
 # event_token = ""
 
 # ---------------------------------------------------------------------------
-# [claims] — Grounding v3 claim layer (docs/architecture.md; grounding_config
-# get_claims_config). Flipped on 2026-07-17 after the round-2 quality fixes:
-# claims written without this were not cross-checked for contradictions
-# (audit finding A7 — the flag defaulted False as a one-release rollback
-# guard). Env overrides: CRAG_ANCHOR_CLAIMS_ENABLED / CRAG_ANCHOR_CLAIM_CONTRADICTION_ENABLED.
-# ---------------------------------------------------------------------------
-[claims]
-claim_contradiction_enabled = true
-
-# ---------------------------------------------------------------------------
 # [assertions] — THE LOOP v2 step 2 (docs/THE-LOOP.md; db/assertions.py
 # sweep_config). Governs the background loop that keeps re-running assertions
 # nobody is actively recalling, so a check that was true at birth and later

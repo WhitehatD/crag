@@ -437,26 +437,12 @@ def drain_one_job(conn, llm: Any) -> bool:
         job_id, claim_kind, claim_id, job_type, attempts, cfg.max_attempts,
     )
 
-    # --- Grounding v3: claim-kind jobs verify an atomic claim, not an insight
-    # narrative. Dispatch to claim_verify and finish here (no insight content /
-    # falsifier flow applies). Fail-soft; TransientLLMError requeues.
-    if claim_kind == "claim":
-        llm_client.clear_last_usage()
-        try:
-            import claim_verify
-            claim_verify.verify_claim(conn, claim_id, llm)
-            _record_llm_cost(conn, "claim_verify", claim_kind, claim_id)
-        except llm_client.TransientLLMError as exc:
-            transient_status = "failed" if attempts >= cfg.max_attempts else "pending"
-            _finish_job(conn, job_id, transient_status, f"transient_llm_error: {exc}",
-                        t_start, claim_kind, claim_id, job_type, attempts)
-            return True
-        except Exception as exc:
-            _finish_job(conn, job_id, "failed", f"claim_verify error: {exc}",
-                        t_start, claim_kind, claim_id, job_type, attempts)
-            return True
-        _finish_job(conn, job_id, "done", None, t_start, claim_kind, claim_id, job_type, attempts)
-        return True
+    # 2026-08-04: the "Grounding v3" claim_kind='claim' dispatch (verified an
+    # atomic claim via the now-deleted claim_verify.py) is removed along with
+    # that module -- it was the retired claim-vs-claim verification pipeline,
+    # not the current assertions model. Any 'claim'-kind jobs still queued are
+    # historical rows from that retired generation (see the table-drop pass
+    # for their fate); nothing enqueues new 'claim'-kind jobs going forward.
 
     # --- Fetch claim content ---
     try:

@@ -64,19 +64,8 @@ _DEFAULTS: dict = {
         "daily_budget_tokens": 2_000_000,
         "pause_on_budget": True,
     },
-    # Grounding v3 claim-layer feature flags.
-    "claims": {
-        # Master switch for the claim pipeline (decompose/verify). Off by default
-        # until the operator runs the backfill; the daemon is safe either way.
-        "enabled": True,
-        # v3 claim-level contradiction detector. When on, the old insight-level
-        # detector is disabled (kept behind the flag one release for rollback).
-        "claim_contradiction_enabled": False,
-        # Assertion-antipodality thresholds for the claim-level detector.
-        "contradiction_cosine": 0.80,
-        # Worker concurrency for claim verify jobs (defaults to grounding value).
-        "claim_worker_concurrency": 2,
-    },
+    # 2026-08-04: "claims" defaults DELETED with get_claims_config() above --
+    # the Grounding v3 claim-layer pipeline they configured is gone.
 }
 
 # Env var name -> (toml_section, toml_key, caster). Env always wins over
@@ -244,19 +233,9 @@ def reload_config() -> GroundingLLMConfig:
     return _cached
 
 
-def get_claims_config() -> dict:
-    """Grounding v3 [claims] flags merged over _DEFAULTS['claims'], with env
-    overrides for the two switches operators flip most:
-      CRAG_ANCHOR_CLAIMS_ENABLED (1/0)
-      CRAG_ANCHOR_CLAIM_CONTRADICTION_ENABLED (1/0)
-    Returns a plain dict (not a dataclass) — this section is small + advisory."""
-    doc = _load_toml()
-    merged = {**_DEFAULTS["claims"], **_section(doc, "claims")}
-    for env_name, key in (
-        ("CRAG_ANCHOR_CLAIMS_ENABLED", "enabled"),
-        ("CRAG_ANCHOR_CLAIM_CONTRADICTION_ENABLED", "claim_contradiction_enabled"),
-    ):
-        raw = os.environ.get(env_name)
-        if raw is not None and raw != "":
-            merged[key] = raw not in ("0", "false", "False", "no")
-    return merged
+# 2026-08-04: get_claims_config() DELETED -- zero callers anywhere in the repo
+# (confirmed by grep before removal). It configured the Grounding v3
+# claim-layer pipeline (decompose/verify/claim-level-contradiction), which is
+# deleted in the same change (claim_layer.py's process_insight_claims,
+# claim_verify.py, claim_contradiction.py). The `[claims]` stack.toml section
+# + `_DEFAULTS["claims"]` above go with it.

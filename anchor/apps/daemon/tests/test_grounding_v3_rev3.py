@@ -22,9 +22,8 @@ Covers:
                  credential is staged (never enters `insights`, disposition
                  == "staged"); a clean save is disposition == "accepted";
                  a near-duplicate save is disposition == "merged_into:<id>".
-  T_CONTRA     — claim_contradiction.detect_for_claim flags a negation-flip
-                 pair on the same primary_entity and does NOT flag an
-                 unrelated-entity pair; behind claim_contradiction_enabled.
+  T_CONTRA     — DELETED 2026-08-04 (claim_contradiction.py + the retired
+                 claim-vs-claim contradiction model it tested are gone).
   T_ROUTING    — claim_layer.assert_no_interactive_proxy raises on any
                  :8788/:8787 base_url and is a no-op on a direct/empty one;
                  the CURRENT get_role_base_url() config never resolves to
@@ -370,73 +369,13 @@ def run_T_SAVE_GATE():
 
 
 # ---------------------------------------------------------------------------
-# T_CONTRA — claim_contradiction.detect_for_claim
-# ---------------------------------------------------------------------------
-
-def run_T_CONTRA():
-    print("\n[T_CONTRA]")
-    import claim_contradiction
-    import grounding_config
-    from lifecycle import _utcnow_iso
-
-    conn = db()
-    now = _utcnow_iso()
-
-    # Force the flag on for this test regardless of the default (config is
-    # env/file driven; we monkeypatch get_claims_config for isolation).
-    orig_get_claims_config = grounding_config.get_claims_config
-    grounding_config.get_claims_config = lambda: {
-        "claim_contradiction_enabled": True, "contradiction_cosine": 0.80,
-    }
-    try:
-        # Two claims about the SAME primary_entity that disagree via negation.
-        conn.execute(
-            "INSERT INTO claims (id, canonical_key, text, predicate_class, status, "
-            "primary_entity, primary_entity_type, created_at) VALUES "
-            "(9001, 'k1', 'the daemon is running on port 8786', 'P1', 'active', "
-            "'8786', 'port', ?)", (now,),
-        )
-        conn.execute(
-            "INSERT INTO claims (id, canonical_key, text, predicate_class, status, "
-            "primary_entity, primary_entity_type, created_at) VALUES "
-            "(9002, 'k2', 'the daemon is not running on port 8786', 'P1', 'active', "
-            "'8786', 'port', ?)", (now,),
-        )
-        # An unrelated-entity claim — must NOT be flagged against either above.
-        conn.execute(
-            "INSERT INTO claims (id, canonical_key, text, predicate_class, status, "
-            "primary_entity, primary_entity_type, created_at) VALUES "
-            "(9003, 'k3', 'the router listens on port 8788', 'P1', 'active', "
-            "'8788', 'port', ?)", (now,),
-        )
-        conn.commit()
-
-        flagged = claim_contradiction.detect_for_claim(conn, 9002)
-        check("T_CTR_flags_negation_pair",
-              any(f["a"] == 9001 and f["b"] == 9002 for f in flagged), str(flagged))
-
-        row = conn.execute(
-            "SELECT * FROM claim_contradictions WHERE claim_a_id=9001 AND claim_b_id=9002"
-        ).fetchone()
-        check("T_CTR_persisted", row is not None, "no claim_contradictions row written")
-        if row is not None:
-            check("T_CTR_status_open", row["status"] == "open", dict(row).__repr__())
-
-        # Unrelated entity: scanning 9003 must not flag anything against 9001/9002.
-        flagged3 = claim_contradiction.detect_for_claim(conn, 9003)
-        check("T_CTR_unrelated_not_flagged", flagged3 == [], str(flagged3))
-
-        # Flag off (default) -> no-op even with the same disagreeing pair.
-        grounding_config.get_claims_config = lambda: {"claim_contradiction_enabled": False}
-        conn.execute("DELETE FROM claim_contradictions")
-        conn.commit()
-        flagged_off = claim_contradiction.detect_for_claim(conn, 9002)
-        check("T_CTR_disabled_noop", flagged_off == [], str(flagged_off))
-    finally:
-        grounding_config.get_claims_config = orig_get_claims_config
-        conn.close()
-
-
+# 2026-08-04: T_CONTRA DELETED. claim_contradiction.py, its
+# claim_contradiction_enabled config flag, and the claim_contradictions table
+# it wrote to are all removed -- the retired claim-vs-claim contradiction
+# model (operator directive: "claim contradiction and such features are part
+# of the past"). The LIVE, insight-level semantic contradiction detector
+# (db/contradiction.py, Phase 9) is unrelated and has its own test coverage
+# elsewhere; this test file's job was specifically the retired module.
 # ---------------------------------------------------------------------------
 # T_ROUTING — claim_layer routing-isolation guard
 # ---------------------------------------------------------------------------
@@ -478,7 +417,6 @@ def main():
     run_T_LIFECYCLE()
     run_T_STAGING()
     run_T_SAVE_GATE()
-    run_T_CONTRA()
     run_T_ROUTING()
 
     try:

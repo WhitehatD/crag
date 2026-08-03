@@ -10,7 +10,6 @@ surface render:
 
   - a few insights + principles
   - claims across verdicts (pass / fail / unverified) incl. a P5 axiomatic
-  - one OPEN claim_contradiction pair
   - one PENDING t2 insights_staging row
   - one PENDING resolution_proposal
 
@@ -147,12 +146,11 @@ def _seed(conn: sqlite3.Connection) -> None:
         "VALUES (101, ?, 'core', 1.0, ?)", (c_pass, ISO),
     )
 
-    # --- one OPEN contradiction pair ----------------------------------------
-    conn.execute(
-        "INSERT INTO claim_contradictions (claim_a_id, claim_b_id, reason, score, status, detected_at) "
-        "VALUES (?,?,'same entity, opposite value',0.91,'open',?)",
-        (c_pass, c_fail, ISO),
-    )
+    # 2026-08-04: the "one OPEN claim_contradiction pair" fixture row DELETED
+    # along with claim_contradiction.py + the /claims/contradictions endpoint +
+    # its console Contradictions tab -- the retired claim-vs-claim model, not
+    # the live Phase 9 insight-level detector. c_fail is kept seeded above
+    # (still exercises the P1_MECHANICAL fail-verdict rendering path).
 
     # --- one PENDING t2 insights_staging row --------------------------------
     conn.execute(

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Console claim-layer endpoint tests — /claims, /claims/{id},
-/claims/contradictions, and the /console static-mount fail-soft.
+and the /console static-mount fail-soft. (/claims/contradictions was deleted
+2026-08-04 with the retired claim-vs-claim contradiction model.)
 
 Standalone (no pytest — mirrors test_ws3a_endpoints.py / test_disposition_engine.py).
 Builds a THROWAWAY temp DB from schema.sql + every migration (no dependency on
@@ -212,10 +213,6 @@ conn.execute("INSERT INTO claim_entities (claim_id, entity, entity_type) VALUES 
 conn.execute("INSERT INTO grounding_history (claim_kind, claim_id, ts, job_type, verdict, reasoning, evidence, lane, recipe_version) "
              "VALUES ('claim', ?, ?, 'p1_probe', 'pass', 'socket present', 'LISTEN 127.0.0.1', 'p1', 1)",
              (c_fresh, NOW))
-# Open contradiction pair on entity 'daemon'.
-conn.execute("INSERT INTO claim_contradictions (claim_a_id, claim_b_id, reason, score, status, detected_at) "
-             "VALUES (?, ?, 'polarity-flip (neg)', 1.0, 'open', ?)",
-             (min(c_fresh, c_stale), max(c_fresh, c_stale), NOW))
 conn.commit()
 print(f"  claims: fresh={c_fresh} stale={c_stale} axiom={c_axiom} unver={c_unver}")
 
@@ -308,25 +305,16 @@ check("/claims/{id}: 404-shape for missing claim",
       r.json().get("ok") is False, r.text[:120])
 
 # ---------------------------------------------------------------------------
-print("\n== GET /claims/contradictions (pairs) ==")
+# 2026-08-04: /claims/contradictions DELETED along with claim_contradiction.py
+# and the claim_contradictions table (retired claim-vs-claim model; operator
+# directive: "claim contradiction and such features are part of the past").
+# Regression guard: the route must be genuinely gone, not silently swallowed
+# by /claims/{claim_id}'s int path param (which is what a route removal
+# without also removing the caller would look like -- a 422 int-parse error
+# on the literal string "contradictions", not a 404).
 r = client.get("/claims/contradictions")
-d = r.json()
-check("/claims/contradictions: ok", d.get("ok") is True, str(d)[:200])
-check("/claims/contradictions: total == 1", d.get("total") == 1, str(d))
-pair = d["pairs"][0]
-check("/claims/contradictions: both claims embedded",
-      pair["claim_a"] and pair["claim_b"]
-      and {pair["claim_a"]["id"], pair["claim_b"]["id"]} == {c_fresh, c_stale},
-      str(pair))
-check("/claims/contradictions: shared entity computed",
-      pair["shared_entity"] == "daemon", str(pair))
-check("/claims/contradictions: embedded claims carry verdict",
-      pair["claim_a"].get("verdict") in ("fresh", "stale")
-      and pair["claim_b"].get("verdict") in ("fresh", "stale"), str(pair))
-
-r = client.get("/claims/contradictions", params={"status": "resolved"})
-d = r.json()
-check("/claims/contradictions?status=resolved -> empty", d["total"] == 0, str(d))
+check("/claims/contradictions: route removed (not a live pairs endpoint)",
+      r.status_code in (404, 422), f"status={r.status_code} body={r.text[:200]}")
 
 # ---------------------------------------------------------------------------
 print("\n== /console static-mount fail-soft ==")
