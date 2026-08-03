@@ -214,39 +214,17 @@ async function startGate(root) {
   return 'unhealthy';
 }
 
-// ── Onboarding lines ─────────────────────────────────────────────────────
-// Deliberately conservative: only harnesses with a CONFIRMED env-var baseURL
-// override are listed. Guessing at undocumented integration behavior for the
-// other satellite targets would print instructions that might not work.
-const ONBOARDING_ENV = {
-  claude: { var: 'ANTHROPIC_BASE_URL', label: 'Claude Code' },
-};
-
-/** Pure — no fs/network. Testable with a fake target list + platform string. */
-function renderOnboardingLines(targetIds, port, platform) {
-  const lines = [];
-  for (const id of targetIds) {
-    const spec = ONBOARDING_ENV[id];
-    if (!spec) continue;
-    const value = `http://localhost:${port}`;
-    const line = platform === 'win32' ? `set ${spec.var}=${value}` : `export ${spec.var}=${value}`;
-    lines.push(`  ${spec.label}: ${line}`);
-  }
-  return lines;
-}
-
-function printOnboarding(cwd) {
-  let targetIds = [];
-  try {
-    const { resolveTargets } = require('../compile/detect');
-    targetIds = resolveTargets(cwd, { persist: false }).targets;
-  } catch { /* detection is best-effort — never block `crag up` on it */ }
-
-  const lines = renderOnboardingLines(targetIds, gatePort(), process.platform);
-  if (lines.length === 0) return;
+// ── Onboarding line ──────────────────────────────────────────────────────
+// 2026-08-03: replaced the per-harness ANTHROPIC_BASE_URL-redirect-through-
+// Gate instructions. Hooks are the PRIMARY delivery transport now
+// (enforcement-architecture.md: hook adapters > MCP pull > Gate proxy
+// last-resort) — a base-URL redirect was always the wrong onboarding step
+// for Claude Code specifically, and this used to depend on harness
+// auto-detection (src/compile/detect.js), which no longer exists. One
+// static line, no detection, no per-OS env-var branching.
+function printOnboarding() {
   console.log('');
-  console.log('  Point your harness at the loop:');
-  for (const l of lines) console.log(l);
+  console.log("  Wire the loop into your harness: run 'crag hooks install'");
 }
 
 // ── crag up --status ──────────────────────────────────────────────────────
@@ -271,7 +249,7 @@ async function up(args) {
   console.log('  starting the loop...');
   const anchorResult = await startAnchor(root);
   const gateResult = await startGate(root);
-  printOnboarding(process.cwd());
+  printOnboarding();
 
   const ok = new Set(['already', 'started']);
   if (!ok.has(anchorResult) && !ok.has(gateResult)) process.exitCode = EXIT_USER;
@@ -299,7 +277,7 @@ async function down(args) {
 module.exports = {
   up, down,
   // exported for unit tests (pure/near-pure pieces only)
-  isPortOpen, renderOnboardingLines,
+  isPortOpen,
   writePidFile, readPidFile, removePidFile, pidFilePath,
   isAlive, anchorUrl, anchorPort, gateUrl, gatePort, repoRoot,
 };

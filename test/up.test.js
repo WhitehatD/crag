@@ -29,36 +29,17 @@ function tmpdir() {
 }
 
 const {
-  renderOnboardingLines, isPortOpen,
+  isPortOpen,
   writePidFile, readPidFile, removePidFile, pidFilePath,
   isAlive,
 } = require('../src/commands/up');
 
-// ── onboarding lines ─────────────────────────────────────────────────────
-
-test('renderOnboardingLines: claude on win32 emits `set`', () => {
-  const lines = renderOnboardingLines(['claude'], 8790, 'win32');
-  assert.deepStrictEqual(lines, ['  Claude Code: set ANTHROPIC_BASE_URL=http://localhost:8790']);
-});
-
-test('renderOnboardingLines: claude on posix emits `export`', () => {
-  const lines = renderOnboardingLines(['claude'], 8790, 'linux');
-  assert.deepStrictEqual(lines, ['  Claude Code: export ANTHROPIC_BASE_URL=http://localhost:8790']);
-});
-
-test('renderOnboardingLines: unknown/unconfirmed targets are silently skipped (no fabricated instructions)', () => {
-  const lines = renderOnboardingLines(['cursor', 'gemini', 'github'], 8790, 'linux');
-  assert.deepStrictEqual(lines, []);
-});
-
-test('renderOnboardingLines: empty target list -> empty lines', () => {
-  assert.deepStrictEqual(renderOnboardingLines([], 8790, 'linux'), []);
-});
-
-test('renderOnboardingLines: mixed known + unknown only renders the known one', () => {
-  const lines = renderOnboardingLines(['cursor', 'claude'], 9999, 'linux');
-  assert.deepStrictEqual(lines, ['  Claude Code: export ANTHROPIC_BASE_URL=http://localhost:9999']);
-});
+// Onboarding is now a single static line ("run `crag hooks install`") with no
+// harness detection or per-OS branching — see printOnboarding in up.js.
+// Nothing pure left to unit-test there; removed 2026-08-03 alongside
+// src/compile/detect.js (renderOnboardingLines depended on harness
+// auto-detection, which no longer exists — hooks are the primary delivery
+// transport now, not a base-URL redirect through Gate).
 
 // ── pidfile write/read/remove (isolated via fake HOME) ──────────────────
 

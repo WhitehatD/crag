@@ -124,7 +124,8 @@ test('compile: --verbose --dry-run prints byte sizes for every target', () => {
   // Strip ANSI before regex-matching plan lines.
   const clean = stdout.replace(/\x1b\[[0-9;]*m/g, '');
   const planLines = clean.split('\n').filter(l => /^\s*plan\s/.test(l));
-  assert.ok(planLines.length === 23, `expected 23 plan lines, got ${planLines.length}:\n${clean}`);
+  // 15 (was 23 pre-satellite-collapse, 2026-08-03) — see src/compile/targets.js.
+  assert.ok(planLines.length === 15, `expected 15 plan lines, got ${planLines.length}:\n${clean}`);
   for (const line of planLines) {
     assert.ok(
       /\b\d+(?:\.\d+)?\s*(?:B|KB|MB)\s*$/.test(line.trim()),

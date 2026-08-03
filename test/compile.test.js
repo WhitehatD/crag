@@ -355,10 +355,16 @@ test('github-actions: governance-guard.yml runs both audit --diff --ci AND compi
     };
     generateGitHubActions(dir, parsed);
     const yaml = fs.readFileSync(path.join(dir, '.github', 'workflows', 'governance-guard.yml'), 'utf-8');
-    assert.ok(yaml.includes('crag audit --diff --ci'), 'must still run the CI-vs-governance diff check');
-    assert.ok(yaml.includes('crag compile --check'), 'must also run the compiled-targets drift check');
+    // $CRAG_CMD resolves to a local checkout (dogfooding) or the published
+    // CLI (everyone else) — see the "Resolve crag" step — never hardcoded.
+    assert.ok(yaml.includes('$CRAG_CMD audit --diff --ci'), 'must still run the CI-vs-governance diff check');
+    assert.ok(yaml.includes('$CRAG_CMD compile --check'), 'must also run the compiled-targets drift check');
     // Two distinct steps, not one command tacked onto the other.
-    assert.ok(/- name:.*\n\s*run: crag compile --check/.test(yaml), 'compile --check should be its own step');
+    assert.ok(/- name:.*\n\s*run: \$CRAG_CMD compile --check/.test(yaml), 'compile --check should be its own step');
+    // The generator must never silently swallow an install failure, and must
+    // prefer a local checkout over a possibly-stale published version.
+    assert.ok(!yaml.includes('npm install -g @whitehatd/crag > /dev/null'), 'install errors must not be swallowed');
+    assert.ok(yaml.includes('if [ -f bin/crag.js ]'), 'must prefer a local checkout when one exists');
   });
 });
 

@@ -236,9 +236,9 @@ test('coderabbit output includes crag attribution', () => {
 
 console.log('\n  compile.js — new target registration');
 
-test('ALL_TARGETS includes all 4 new targets', () => {
+test('ALL_TARGETS includes the 3 structural targets (aider retired as a satellite, 2026-08-03)', () => {
   const { ALL_TARGETS } = require('../src/commands/compile');
-  assert.ok(ALL_TARGETS.includes('aider'), 'ALL_TARGETS should include aider');
+  assert.ok(!ALL_TARGETS.includes('aider'), 'aider was a satellite target — removed alongside satellite.js');
   assert.ok(ALL_TARGETS.includes('lefthook'), 'ALL_TARGETS should include lefthook');
   assert.ok(ALL_TARGETS.includes('gitlab'), 'ALL_TARGETS should include gitlab');
   assert.ok(ALL_TARGETS.includes('coderabbit'), 'ALL_TARGETS should include coderabbit');
@@ -247,7 +247,6 @@ test('ALL_TARGETS includes all 4 new targets', () => {
 test('planOutputPath returns correct paths for new targets', () => {
   const { planOutputPath } = require('../src/commands/compile');
   const cwd = '/fake/cwd';
-  assert.ok(planOutputPath(cwd, 'aider').endsWith('CONVENTIONS.md'), 'aider → CONVENTIONS.md');
   assert.ok(planOutputPath(cwd, 'lefthook').endsWith('lefthook.yml'), 'lefthook → lefthook.yml');
   assert.ok(planOutputPath(cwd, 'gitlab').endsWith('.gitlab-ci.yml'), 'gitlab → .gitlab-ci.yml');
   assert.ok(planOutputPath(cwd, 'coderabbit').endsWith('.coderabbit.yaml'), 'coderabbit → .coderabbit.yaml');

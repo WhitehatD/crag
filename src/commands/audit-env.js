@@ -27,7 +27,7 @@ const { detectBranchStrategy, countFeatureBranches, detectCommitConvention, clas
 const { detectWorkspace } = require('../workspace/detect');
 const { enumerateMembers } = require('../workspace/enumerate');
 const { validateFlags } = require('../cli-args');
-const { readConfig } = require('../compile/detect');
+const { START_CMD, END_CMD } = require('./hooks');
 
 const G = '\x1b[32m';  // green
 const Y = '\x1b[33m';  // yellow
@@ -150,14 +150,14 @@ function computeExitCode(report, strict) {
  * a developer's machine or after `crag compile`, not in a bare CI runner.
  */
 function runDiagnostics(cwd, options = {}) {
-  const { ciMode = false, env = process.env } = options;
+  const { ciMode = false } = options;
 
   const sections = ciMode ? [
     diagnoseGovernance(cwd),
     diagnoseDrift(cwd),
     diagnoseSecurity(cwd),
     diagnoseEnvironment(cwd),
-    diagnoseGateRouting(cwd, env),
+    diagnoseCragHooks(cwd),
   ] : [
     diagnoseInfrastructure(cwd),
     diagnoseGovernance(cwd),
@@ -165,7 +165,7 @@ function runDiagnostics(cwd, options = {}) {
     diagnoseDrift(cwd),
     diagnoseSecurity(cwd),
     diagnoseEnvironment(cwd),
-    diagnoseGateRouting(cwd, env),
+    diagnoseCragHooks(cwd),
   ];
 
   let pass = 0, warn = 0, fail = 0;
@@ -603,76 +603,47 @@ function diagnoseEnvironment(cwd) {
   return { title: 'Environment', checks };
 }
 
-// Gate routing — "crag = the loop": Gate is the always-on local LLM gateway
-// (default http://localhost:8790). This section checks whether each detected
-// coding-agent harness is actually pointed at it, so memory rules delivered
-// per-request by Gate are actually reachable. WARN-level only — Gate may not
-// be installed yet, so an unrouted harness is never a hard failure.
-const GATE_DEFAULT_URL = 'http://localhost:8790';
-const GATE_DEFAULT_HOST_PORT = 'localhost:8790';
-
-// harness target id -> { envVar, label }. Only harnesses with a well-known,
-// single env-var routing knob are listed. Everything else in .crag/config.json
-// (IDE extensions with no simple base-URL override, or unrecognized ids)
-// reports 'unknown' rather than guessing.
-const HARNESS_ROUTING = {
-  claude: { envVar: 'ANTHROPIC_BASE_URL', label: 'Claude Code' },
-  aider: { envVar: 'OPENAI_BASE_URL', label: 'Aider' },
-  cline: { envVar: 'OPENAI_BASE_URL', label: 'Cline' },
-  continue: { envVar: 'OPENAI_BASE_URL', label: 'Continue' },
-  goose: { envVar: 'OPENAI_BASE_URL', label: 'Goose' },
-};
-
-// Structural / CI targets from src/compile/targets.js that never issue LLM
-// requests themselves — not harnesses, excluded from Gate-routing entirely.
-const NON_HARNESS_TARGETS = new Set([
-  'agents-md', 'github', 'forgejo', 'husky', 'pre-commit', 'lefthook',
-  'gitlab', 'coderabbit', 'circleci', 'azuredevops',
-]);
-
-function diagnoseGateRouting(cwd, env = process.env) {
+// Memory delivery — hooks are the PRIMARY transport (enforcement-architecture.md:
+// hook adapters > MCP pull > Gate proxy last-resort), not a base-URL redirect
+// through Gate. This replaces the old "Gate routing" check (2026-08-03),
+// which verified ANTHROPIC_BASE_URL/OPENAI_BASE_URL pointed at Gate — the
+// wrong mechanism to check now that hooks are primary, and one that could
+// only ever report "no compiled harness targets detected" going forward
+// (bare `crag compile` no longer detects-and-persists a harness list at
+// all — see src/compile/targets.js). Checks the ACTUAL installed surface:
+// `crag hooks install`'s entries in .claude/settings.json.
+function diagnoseCragHooks(cwd) {
   const checks = [];
-  const cfg = readConfig(cwd);
-  const targets = cfg && Array.isArray(cfg.targets) ? cfg.targets : [];
-  const harnesses = targets.filter((id) => !NON_HARNESS_TARGETS.has(id));
-
-  if (harnesses.length === 0) {
-    checks.push({
-      name: 'Gate routing',
-      status: 'warn',
-      detail: 'no compiled harness targets detected in .crag/config.json',
-      fix: "run 'crag compile' to detect targets, then re-run 'crag audit --env'",
-    });
-    return { title: 'Gate routing', checks };
+  let settings = null;
+  try {
+    settings = JSON.parse(fs.readFileSync(path.join(cwd, '.claude', 'settings.json'), 'utf-8'));
+  } catch {
+    settings = null;
   }
 
-  for (const id of harnesses) {
-    const routing = HARNESS_ROUTING[id];
-    if (!routing) {
-      checks.push({
-        name: `${id}: Gate routing`,
-        status: 'warn',
-        detail: 'unknown routing mechanism for this harness — cannot verify Gate wiring',
-        fix: null,
-      });
-      continue;
-    }
-    const { envVar, label } = routing;
-    const value = env[envVar];
-    const routedToGate = !!value && value.includes(GATE_DEFAULT_HOST_PORT);
-    checks.push({
-      name: `${label}: routed through Gate`,
-      status: routedToGate ? 'pass' : 'warn',
-      detail: routedToGate
-        ? `${envVar}=${value}`
-        : value
-          ? `${envVar}=${value} (not pointed at Gate)`
-          : `${envVar} not set`,
-      fix: routedToGate ? null : `set ${envVar}=${GATE_DEFAULT_URL}`,
-    });
-  }
+  const hasHook = (event, command) => {
+    const entries = settings && settings.hooks && Array.isArray(settings.hooks[event])
+      ? settings.hooks[event] : [];
+    return entries.some((group) =>
+      Array.isArray(group.hooks) && group.hooks.some((h) => h.command === command));
+  };
 
-  return { title: 'Gate routing', checks };
+  const sessionStart = hasHook('SessionStart', START_CMD);
+  const sessionEnd = hasHook('SessionEnd', END_CMD);
+  const installed = sessionStart && sessionEnd;
+
+  checks.push({
+    name: 'Claude Code: crag hooks installed',
+    status: installed ? 'pass' : 'warn',
+    detail: installed
+      ? 'SessionStart + SessionEnd wired in .claude/settings.json'
+      : settings
+        ? 'settings.json exists but crag hook entries are missing'
+        : 'no .claude/settings.json found',
+    fix: installed ? null : "run 'crag hooks install'",
+  });
+
+  return { title: 'Memory delivery (hooks)', checks };
 }
 
 // ============================================================================

@@ -7,11 +7,11 @@ const os = require('os');
 const { generateCircleCI } = require('../src/compile/circleci');
 const { generateAzureDevOps } = require('../src/compile/azuredevops');
 
-// junie, kiro, and goose are now satellite targets (their tools read AGENTS.md
-// natively, so a duplicate file is unnecessary). Their bespoke generators were
-// removed; satellite behavior is covered by test/satellite.test.js. This file
-// retains the structural CI targets (circleci, azuredevops) + the compile.js
-// registry-integration checks.
+// 2026-08-03: junie, kiro, and goose were satellite targets and are now
+// removed from the registry entirely (satellite.js deleted) — their tools
+// read AGENTS.md natively with no delta needed, matching cline/amazonq/
+// gemini/zed/aider's fate. This file retains the structural CI targets
+// (circleci, azuredevops) + the compile.js registry-integration checks.
 
 function test(name, fn) {
   try {
@@ -147,24 +147,25 @@ test('azuredevops output includes crag attribution', () => {
 
 console.log('\n  compile.js — registry integration (batch 2)');
 
-test('ALL_TARGETS includes the satellite + CI targets', () => {
+test('ALL_TARGETS includes the surviving satellite + CI targets', () => {
   const { ALL_TARGETS } = require('../src/commands/compile');
-  for (const id of ['junie', 'kiro', 'goose', 'circleci', 'azuredevops']) {
+  for (const id of ['claude', 'circleci', 'azuredevops']) {
     assert.ok(ALL_TARGETS.includes(id), `ALL_TARGETS should include ${id}`);
+  }
+  for (const id of ['junie', 'kiro', 'goose', 'gemini', 'zed', 'cline', 'amazonq', 'aider']) {
+    assert.ok(!ALL_TARGETS.includes(id), `ALL_TARGETS should NOT include retired satellite ${id}`);
   }
 });
 
-test('ALL_TARGETS total is 23 (registry-sourced)', () => {
+test('ALL_TARGETS total is 15 (registry-sourced, post satellite collapse)', () => {
   const { ALL_TARGETS } = require('../src/commands/compile');
-  assert.strictEqual(ALL_TARGETS.length, 23, `expected 23 targets, got ${ALL_TARGETS.length}`);
+  assert.strictEqual(ALL_TARGETS.length, 15, `expected 15 targets, got ${ALL_TARGETS.length}`);
 });
 
 test('planOutputPath returns correct paths (registry-derived)', () => {
   const { planOutputPath } = require('../src/commands/compile');
   const cwd = '/fake/cwd';
-  assert.ok(planOutputPath(cwd, 'junie').endsWith(path.join('.junie', 'guidelines.md')), 'junie → .junie/guidelines.md');
-  assert.ok(planOutputPath(cwd, 'kiro').endsWith(path.join('.kiro', 'steering', 'quality-gates.md')), 'kiro → .kiro/steering/quality-gates.md');
+  assert.ok(planOutputPath(cwd, 'claude').endsWith('CLAUDE.md'), 'claude → CLAUDE.md');
   assert.ok(planOutputPath(cwd, 'circleci').endsWith(path.join('.circleci', 'config.yml')), 'circleci → .circleci/config.yml');
   assert.ok(planOutputPath(cwd, 'azuredevops').endsWith('azure-pipelines.yml'), 'azuredevops → azure-pipelines.yml');
-  assert.ok(planOutputPath(cwd, 'goose').endsWith(path.join('.goose', 'GOOSEHINTS')), 'goose → .goose/GOOSEHINTS');
 });

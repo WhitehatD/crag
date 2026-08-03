@@ -21,26 +21,33 @@ const { generateCoderabbit } = require('../compile/coderabbit');
 const { generateCircleCI } = require('../compile/circleci');
 const { generateAzureDevOps } = require('../compile/azuredevops');
 const { generateScaffold } = require('../compile/scaffold');
-const { renderSatellite } = require('../compile/satellite');
+const { generateClaudeStub } = require('../compile/claude-stub');
 const { getTarget, allTargetIds } = require('../compile/targets');
-const { resolveTargets, readConfig } = require('../compile/detect');
 const { compileGlobal } = require('../compile/global');
 const { assertMigrateSafe } = require('../compile/migrate-guard');
 const { cliError, readFileOrExit, EXIT_USER, EXIT_INTERNAL, requireGovernance } = require('../cli-errors');
-const { validateFlags } = require('../cli-args');
+const { validateFlags, wantsHelp, printFlagUsage } = require('../cli-args');
 
 // All supported compile targets, in dispatch order — sourced from the target
-// REGISTRY (src/compile/targets.js), the single source of truth for what each
-// target is (canonical / satellite / structural), where it writes, and how it
-// relates to AGENTS.md. The old hand-maintained array here WAS the
-// "no hand-maintained compiled-shape files" rot the registry removes.
+// REGISTRY (src/compile/targets.js): the canonical AGENTS.md, the one
+// surviving satellite (claude), and the structural targets (real per-tool
+// format value — CI/hook systems, path-scoped rule formats). 2026-08-03:
+// this no longer includes the 8-tool AI-config duplication set (satellite.js,
+// deleted) — AGENTS.md covers those natively.
 const ALL_TARGETS = allTargetIds();
 
 function compile(args) {
   validateFlags('compile', args, {
-    boolean: ['--dry-run', '--verbose', '--force', '--force-fences', '--global', '--refresh', '--check'],
+    boolean: ['--dry-run', '--verbose', '--force', '--force-fences', '--global', '--check'],
     string: ['--target'],
   });
+  if (wantsHelp(args)) {
+    printFlagUsage('compile', {
+      boolean: ['--dry-run', '--verbose', '--force', '--force-fences', '--global', '--check'],
+      string: ['--target'],
+    });
+    return;
+  }
   const forceFences = args.includes('--force-fences');
   const dryRun = args.includes('--dry-run');
   const verbose = args.includes('--verbose');
@@ -140,22 +147,20 @@ function compile(args) {
     console.log(`  ${gateCount} gate(s) in ${Object.keys(parsed.gates).length} section(s), ${parsed.runtimes.length} runtime(s) detected\n`);
     console.log('  AGENTS.md is the canonical agent file (the Linux-Foundation standard,');
     console.log('  read natively by Codex, Cursor, Copilot, Gemini, Windsurf, Aider, Zed …).');
-    console.log('  Bare `crag compile` DETECTS the harnesses in this repo and writes only');
-    console.log('  AGENTS.md + the deltas each one needs — not all 23 files.\n');
+    console.log('  Bare `crag compile` always writes exactly two files: AGENTS.md, and');
+    console.log('  CLAUDE.md (a thin @AGENTS.md import — Claude Code is the one holdout that');
+    console.log('  doesn\'t read AGENTS.md natively). No detection, no other targets.\n');
     console.log('  Canonical:');
     console.log('    agents-md     AGENTS.md  (the source every native tool reads)');
-    console.log('  Satellites (only the deltas):');
-    console.log('    claude        CLAUDE.md  (@AGENTS.md import — the one holdout)');
-    console.log('    cline/amazonq/goose/kiro   labeled mirrors (tools that read neither)');
-    console.log('    gemini/zed/aider/junie     native — skipped when AGENTS.md is present\n');
-    console.log('  Structural (real per-tool value):');
+    console.log('  Satellite (the one delta):');
+    console.log('    claude        CLAUDE.md  (@AGENTS.md import — the one holdout)\n');
+    console.log('  Structural (real per-tool value, explicit --target only):');
     console.log('    cursor · windsurf · continue · copilot   (path-scoped rule formats)');
     console.log('    github · forgejo · husky · pre-commit · lefthook · gitlab · circleci · azuredevops · coderabbit   (executable gates)\n');
     console.log('  Infrastructure:');
     console.log('    crag compile --target scaffold     Hooks, settings, agents, CI playbook\n');
     console.log('  Escape hatches:');
-    console.log('    crag compile                       Detect + compile this repo\'s harnesses');
-    console.log('    crag compile --refresh             Re-detect (ignore .crag/config.json)');
+    console.log('    crag compile                       AGENTS.md + CLAUDE.md (always)');
     console.log('    crag compile --target <id>         Force one target');
     console.log(`    crag compile --target all          All ${ALL_TARGETS.length} targets`);
     console.log('    crag compile --global              Machine-global user layer → ~/.agents\n');
@@ -187,25 +192,24 @@ function compile(args) {
     return;
   }
 
-  // Target resolution:
+  // Target resolution (2026-08-03 — no more detection):
   //   --target all   → every registry target (explicit escape hatch)
   //   --target <id>  → exactly that one
-  //   (no target)    → DETECT this repo's harnesses and compile only those
-  //                    (AGENTS.md canonical + the deltas each needs). The
-  //                    resolved set persists to .crag/config.json.
+  //   (no target)    → always exactly ['agents-md', 'claude']. No auto-
+  //                    detection, no .crag/config.json persistence, no
+  //                    "detected: cursor, windsurf, zed…" ceremony — bare
+  //                    `crag compile` writes the same two files every time.
   let targets;
   if (target === 'all') {
     targets = ALL_TARGETS;
   } else if (!target) {
-    const res = resolveTargets(cwd, { refresh: args.includes('--refresh'), persist: !noWrite });
-    targets = res.targets;
-    console.log(`\n  \x1b[36mdetected\x1b[0m (${res.source === 'config' ? '.crag/config.json' : (noWrite ? `repo scan, ${check ? '--check' : 'dry-run'} — config not written` : 'repo scan → .crag/config.json')}): ${targets.join(', ')}`);
+    targets = ['agents-md', 'claude'];
   } else {
     targets = [target];
   }
 
-  // Whether the canonical AGENTS.md is part of this run — drives satellite
-  // behavior (import/skip vs self-contained mirror).
+  // Whether the canonical AGENTS.md is part of this run — drives the claude
+  // stub's behavior (import vs self-contained mirror).
   const agentsMdInRun = targets.includes('agents-md');
 
   // Refuse to emit a workflow / hook / CI file when there are 0 gates —
@@ -296,8 +300,9 @@ function compile(args) {
       });
       if (verbose) {
         const outPath = planOutputPath(cwd, t);
-        // A native satellite that read AGENTS.md writes no file — skip the
-        // (misleading) "wrote 0 B" line; renderSatellite already logged it.
+        // A structural target that reads AGENTS.md natively writes no file —
+        // skip the (misleading) "wrote 0 B" line; the generator already
+        // logged its own outcome.
         if (outPath && fs.existsSync(outPath)) {
           const size = fs.statSync(outPath).size;
           const rel = path.relative(cwd, outPath);
@@ -339,7 +344,13 @@ function compile(args) {
  * when inlining is off / unavailable / refused.
  */
 function maybeInlineGlobal(cwd, content, opts = {}) {
-  const cfg = readConfig(cwd);
+  // `.crag/config.json` is no longer the harness-detection persistence file
+  // (src/compile/detect.js, deleted 2026-08-03) — this is its one remaining,
+  // unrelated use: an explicit opt-in flag a user sets by hand.
+  let cfg = null;
+  try {
+    cfg = JSON.parse(fs.readFileSync(path.join(cwd, '.crag', 'config.json'), 'utf-8'));
+  } catch { /* no config file — inlining stays off */ }
   if (!cfg || cfg.inlineGlobal !== true) return null;
 
   const { userCragDir } = require('../governance/layer-paths');
@@ -384,19 +395,14 @@ function maybeInlineGlobal(cwd, content, opts = {}) {
 }
 
 function runGenerator(target, cwd, parsed, opts = {}) {
-  // Satellite-class targets (claude/gemini/cline/zed/amazonq/aider/junie/goose/
-  // kiro) route through the ONE shared renderer, which decides import-stub /
-  // native-skip / labeled-mirror from the registry entry + whether AGENTS.md is
-  // part of this run. `opts.importRef` lets --global pass an absolute import.
-  const entry = getTarget(target);
-  if (entry && entry.class === 'satellite') {
-    renderSatellite(entry, parsed, {
-      cwd,
+  // 'claude' is the one satellite left after the 9-tool collapse
+  // (satellite.js, deleted 2026-08-03) — handled directly, no shared
+  // multi-mode renderer needed for a single tool/single behavior.
+  // `opts.importRef` lets --global pass an absolute import.
+  if (target === 'claude') {
+    generateClaudeStub(cwd, parsed, {
       agentsMdInRun: !!opts.agentsMdInRun,
       importRef: opts.importRef,
-      // AGENTS.md-as-source: mirrors carry the AGENTS.md content VERBATIM
-      // (byte-deterministic; a re-render from parsed fields would drop
-      // human-zone text that only exists in the source).
       sourceAgentsMd: opts.sourceAgentsMd || null,
     });
     return;

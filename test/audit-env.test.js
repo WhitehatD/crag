@@ -374,48 +374,61 @@ test('audit --env: Environment section reports node and git', () => {
   assert.ok(envSection.checks.some(c => c.name === 'node version' && c.status === 'pass'));
 });
 
-// --- Gate routing check ---
-test('audit --env: Gate routing warns unset, passes when ANTHROPIC_BASE_URL points at Gate', () => {
+// --- Memory delivery (crag hooks) check ---
+// Replaces the old "Gate routing" check (2026-08-03): hooks are the PRIMARY
+// delivery transport now (enforcement-architecture.md), not a base-URL
+// redirect through Gate — and `.crag/config.json`'s harness-target list this
+// check used to read no longer gets populated at all (bare `crag compile`
+// no longer detects-and-persists targets). Checks the real installed
+// surface: `crag hooks install`'s entries in .claude/settings.json.
+test('audit --env: crag hooks warns when settings.json is missing', () => {
   const dir = mkProject({ 'README.md': 'x' });
-  fs.mkdirSync(path.join(dir, '.crag'), { recursive: true });
-  fs.writeFileSync(path.join(dir, '.crag', 'config.json'), JSON.stringify({ targets: ['claude'] }));
-
-  const unrouted = runDiagnostics(dir, { env: {} });
-  assert.strictEqual(statusOf(unrouted, 'Gate routing', 'Claude Code: routed through Gate'), 'warn');
-  const unroutedCheck = unrouted.sections.find(s => s.title === 'Gate routing').checks[0];
-  assert.strictEqual(unroutedCheck.fix, 'set ANTHROPIC_BASE_URL=http://localhost:8790');
-
-  const routed = runDiagnostics(dir, { env: { ANTHROPIC_BASE_URL: 'http://localhost:8790' } });
-  assert.strictEqual(statusOf(routed, 'Gate routing', 'Claude Code: routed through Gate'), 'pass');
-
+  const report = runDiagnostics(dir);
+  assert.strictEqual(statusOf(report, 'Memory delivery (hooks)', 'Claude Code: crag hooks installed'), 'warn');
+  const check = report.sections.find(s => s.title === 'Memory delivery (hooks)').checks[0];
+  assert.ok(/no \.claude\/settings\.json found/i.test(check.detail));
+  assert.strictEqual(check.fix, "run 'crag hooks install'");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('audit --env: Gate routing reports unknown (warn, not fail) for undetectable harnesses', () => {
-  const dir = mkProject({ 'README.md': 'x' });
-  fs.mkdirSync(path.join(dir, '.crag'), { recursive: true });
-  fs.writeFileSync(path.join(dir, '.crag', 'config.json'), JSON.stringify({ targets: ['gemini'] }));
-
-  const report = runDiagnostics(dir, { env: {} });
-  const section = report.sections.find(s => s.title === 'Gate routing');
-  const check = section.checks[0];
-  assert.strictEqual(check.status, 'warn');
-  assert.ok(/unknown routing mechanism/i.test(check.detail));
-  assert.ok(section.checks.every(c => c.status !== 'fail'), 'Gate routing must never contribute a fail');
-
+test('audit --env: crag hooks warns when settings.json exists but lacks the crag entries', () => {
+  const dir = mkProject({
+    'README.md': 'x',
+    '.claude/settings.json': JSON.stringify({ hooks: {} }),
+  });
+  const report = runDiagnostics(dir);
+  assert.strictEqual(statusOf(report, 'Memory delivery (hooks)', 'Claude Code: crag hooks installed'), 'warn');
+  const check = report.sections.find(s => s.title === 'Memory delivery (hooks)').checks[0];
+  assert.ok(/crag hook entries are missing/i.test(check.detail));
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('audit --env: Gate routing excludes structural/CI targets entirely', () => {
-  const dir = mkProject({ 'README.md': 'x' });
-  fs.mkdirSync(path.join(dir, '.crag'), { recursive: true });
-  fs.writeFileSync(path.join(dir, '.crag', 'config.json'), JSON.stringify({ targets: ['github', 'husky', 'agents-md'] }));
+test('audit --env: crag hooks passes when SessionStart + SessionEnd are both wired', () => {
+  const dir = mkProject({
+    'README.md': 'x',
+    '.claude/settings.json': JSON.stringify({
+      hooks: {
+        SessionStart: [{ hooks: [{ type: 'command', command: 'crag session-start --hook' }] }],
+        SessionEnd: [{ hooks: [{ type: 'command', command: 'crag session-end --hook' }] }],
+      },
+    }),
+  });
+  const report = runDiagnostics(dir);
+  assert.strictEqual(statusOf(report, 'Memory delivery (hooks)', 'Claude Code: crag hooks installed'), 'pass');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
 
-  const report = runDiagnostics(dir, { env: {} });
-  const section = report.sections.find(s => s.title === 'Gate routing');
-  assert.strictEqual(section.checks.length, 1, 'no harnesses left after excluding structural targets');
-  assert.ok(/no compiled harness targets detected/i.test(section.checks[0].detail));
-
+test('audit --env: crag hooks warns (never fails) when only one of the two events is wired', () => {
+  const dir = mkProject({
+    'README.md': 'x',
+    '.claude/settings.json': JSON.stringify({
+      hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'crag session-start --hook' }] }] },
+    }),
+  });
+  const report = runDiagnostics(dir);
+  const section = report.sections.find(s => s.title === 'Memory delivery (hooks)');
+  assert.strictEqual(section.checks[0].status, 'warn');
+  assert.ok(section.checks.every(c => c.status !== 'fail'), 'must never contribute a fail');
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

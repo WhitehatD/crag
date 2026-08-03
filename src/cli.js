@@ -31,7 +31,7 @@ function printUsage() {
     crag                Run analyze + compile in one shot (auto-detects project)
     crag analyze        Infer gates from the repo → update the AGENTS.md gates fence
                         (scaffolds a minimal AGENTS.md when none exists)
-    crag compile        Detect this repo's AI tools → derive satellites from AGENTS.md
+    crag compile        AGENTS.md → CLAUDE.md import stub (+ any --target you name)
     crag migrate        Fold legacy .claude/governance.md into a fence-model AGENTS.md
     crag audit          Inspect umbrella: drift, gate reality, fences, environment
     crag hook install   Install pre-commit hook (auto-recompile on governance change)
@@ -45,7 +45,7 @@ function printUsage() {
     crag up              Start the loop (anchor + gate) from a monorepo checkout
     crag up --status     Two-line ✓/✗ probe: anchor health + gate port
     crag down            Stop only the processes \`crag up\` started (pidfile-owned)
-    crag status          Cockpit: trust score, corpus counts, needs-you, today (--json)
+    crag status          Cockpit: pass rate, corpus counts, red list, today (--json)
     crag inbox           Review queue: items that need a human decision (--json)
     crag why <id>        Lineage receipt: rule → principle → claims → verification (--json)
     crag session-start   Load session context (invoked by the SessionStart hook; --hook for harness JSON)
@@ -58,16 +58,16 @@ function printUsage() {
     crag version        Show version
 
   Compiling (AGENTS.md is canonical — the Linux-Foundation standard, 60K+ repos):
-      crag compile                     Detect this repo's tools → AGENTS.md + only their deltas
-      crag compile --refresh           Re-detect (ignore .crag/config.json)
+      crag compile                     AGENTS.md + CLAUDE.md import stub (always exactly these two)
       crag compile --global            Machine-global user layer → ~/.agents/AGENTS.md (+ tool globals)
       crag compile --target <id>       Force one target (see: crag compile list)
       crag compile --target all        Every registry target (${ALL_TARGETS.length})
       crag compile list                Show all targets grouped by class
     Most tools (Codex/Cursor/Copilot/Gemini/Windsurf/Aider/Zed/Junie …) read
-    AGENTS.md natively — crag emits deltas only: CLAUDE.md (@AGENTS.md import),
-    Cursor/Copilot path-scoped rules, CI gates, and mirrors for tools that read
-    neither. It never blasts all 23 files.
+    AGENTS.md natively and get no generated file at all. Claude Code is the one
+    holdout, so \`crag compile\` always emits its @AGENTS.md import stub. Every
+    other format (Cursor/Copilot path-scoped rules, CI gates, ...) is opt-in
+    via --target — nothing is ever generated for a tool you didn't ask for.
 
   Audit options (the single inspect surface — folds in the old check/doctor/diff):
     crag audit                        Human-readable drift report

@@ -257,6 +257,9 @@ test('migrate: refuses a hand-authored AGENTS.md; refuses re-migration', () => {
 // ── satellites derive from AGENTS.md ────────────────────────────────────
 
 test('satellites: mirror carries AGENTS.md content verbatim and is byte-deterministic', () => {
+  // 2026-08-03: satellite.js (and the .goose-detection + --refresh it needed)
+  // is gone — 'claude' is the one satellite left, and its standalone
+  // (agents-md NOT in the same run) mode is now the only mirror-mode path.
   const dir = mkTmp('crag-agsrc-sat-');
   try {
     write(dir, 'package.json', JSON.stringify({ name: 'satproj', scripts: { test: 'node t.js' } }));
@@ -266,21 +269,25 @@ test('satellites: mirror carries AGENTS.md content verbatim and is byte-determin
     fs.writeFileSync(agentsPath,
       fs.readFileSync(agentsPath, 'utf-8').replace('## Coding Standards',
         '## Sacred Human Ritual\n\n- Only deploy on a waxing moon\n\n## Coding Standards'));
-    write(dir, '.goose/GOOSEHINTS', ''); // tool-owned signal → goose detected
-    crag('compile --refresh', dir);
 
-    const goose = fs.readFileSync(path.join(dir, '.goose', 'GOOSEHINTS'), 'utf-8');
-    assert.match(goose, /GENERATED MIRROR of AGENTS\.md/);
-    assert.match(goose, /Only deploy on a waxing moon/, 'human zone reached the mirror verbatim');
+    // --target claude alone (no agents-md in this run) → mirror mode.
+    crag('compile --target claude', dir);
+    const claudeMirror = fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf-8');
+    assert.match(claudeMirror, /GENERATED MIRROR of AGENTS\.md/);
+    assert.match(claudeMirror, /Only deploy on a waxing moon/, 'human zone reached the mirror verbatim');
 
-    // CLAUDE.md is a thin @AGENTS.md import stub
-    const claude = fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf-8');
-    assert.match(claude, /@AGENTS\.md/);
+    // byte-determinism: recompile the same standalone target → identical bytes
+    crag('compile --target claude', dir);
+    const claudeMirror2 = fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf-8');
+    assert.strictEqual(claudeMirror2, claudeMirror, 'mirror must be byte-deterministic from AGENTS.md');
 
-    // byte-determinism: recompile → identical bytes
+    // bare `crag compile` (agents-md IS in the run) → CLAUDE.md flips back to
+    // a thin @AGENTS.md import stub instead.
     crag('compile', dir);
-    const goose2 = fs.readFileSync(path.join(dir, '.goose', 'GOOSEHINTS'), 'utf-8');
-    assert.strictEqual(goose2, goose, 'mirror must be byte-deterministic from AGENTS.md');
+    const claudeStub = fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf-8');
+    assert.match(claudeStub, /@AGENTS\.md/);
+    assert.doesNotMatch(claudeStub, /Only deploy on a waxing moon/, 'import stub must not duplicate the gates');
+
     const agentsAfter = fs.readFileSync(agentsPath, 'utf-8');
     assert.match(agentsAfter, /Sacred Human Ritual/, 'compile never touches the human zone');
   } finally { rimraf(dir); }
@@ -342,17 +349,18 @@ test('compile --global: renders ~/.agents/AGENTS.md from ~/.crag/AGENTS.md (temp
 // ── inlineGlobal opt-in ─────────────────────────────────────────────────
 
 test('inlineGlobal: .crag/config.json flag inlines ~/.crag/AGENTS.md human zone into a crag:global fence', () => {
+  // 2026-08-03: .crag/config.json is no longer seeded by `crag compile`
+  // (harness-detection persistence, src/compile/detect.js, is gone) — this
+  // flag is now purely a hand-authored, explicit opt-in. Write it directly.
   const home = mkTmp('crag-agsrc-ghome-');
   const dir = mkTmp('crag-agsrc-gproj-');
   try {
     write(home, '.crag/AGENTS.md', '# AGENTS.md\n\n## Universal Rules\n- Never rm -rf /\n\n<!-- crag:gates:begin -->\n## Quality Gates\n\n### U\n- true\n<!-- crag:gates:end -->\n');
     write(dir, 'package.json', JSON.stringify({ name: 'gproj', scripts: { test: 'node t.js' } }));
     crag('analyze', dir, { HOME: home, USERPROFILE: home });
-    crag('compile', dir, { HOME: home, USERPROFILE: home }); // seeds .crag/config.json
     const cfgPath = path.join(dir, '.crag', 'config.json');
-    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-    cfg.inlineGlobal = true;
-    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    fs.writeFileSync(cfgPath, JSON.stringify({ inlineGlobal: true }, null, 2));
 
     crag('compile', dir, { HOME: home, USERPROFILE: home });
     const agents = fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf-8');

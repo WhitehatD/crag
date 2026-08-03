@@ -10,12 +10,11 @@ const { generateWindsurf } = require('../src/compile/windsurf');
 const { generateAgentsMd } = require('../src/compile/agents-md');
 const { generateCursorRules } = require('../src/compile/cursor-rules');
 const { atomicWrite } = require('../src/compile/atomic-write');
-// Satellite targets (claude/gemini/cline/zed/amazonq/aider/junie/goose/kiro)
-// no longer have bespoke generators — they route through renderSatellite.
-// Their behavior is covered in test/satellite.test.js; the structural targets
-// (copilot/continue/windsurf/cursor) + canonical agents-md are tested here.
-const { renderSatellite } = require('../src/compile/satellite');
-const { getTarget } = require('../src/compile/targets');
+// 2026-08-03: the 9-tool satellite abstraction (satellite.js) is gone —
+// AGENTS.md covers every tool except Claude Code natively, and Claude Code's
+// CLAUDE.md is handled directly by claude-stub.js (test/claude-stub.test.js).
+// The structural targets (copilot/continue/windsurf/cursor) + canonical
+// agents-md are tested here.
 
 function test(name, fn) {
   try {
@@ -239,31 +238,8 @@ test('cursor rules output contains gate commands and per-path files', () => {
   });
 });
 
-console.log('\n  satellite targets via renderSatellite (standalone/mirror)');
-
-// Standalone (no agents-md in the run) → satellites emit a self-contained
-// mirror so an explicit `--target <id>` still yields a usable file.
-test('gemini (native) standalone renders a self-contained GEMINI.md mirror', () => {
-  withTempDir((dir) => {
-    renderSatellite(getTarget('gemini'), sampleParsed(), { cwd: dir, agentsMdInRun: false });
-    const out = path.join(dir, 'GEMINI.md');
-    assert.ok(fs.existsSync(out), 'GEMINI.md should exist standalone');
-    const content = fs.readFileSync(out, 'utf-8');
-    assert.ok(content.includes('test-project'));
-    assert.ok(content.includes('npm test'));
-    assert.ok(content.includes('AGENTS.md'), 'mirror labels AGENTS.md as canonical');
-  });
-});
-
-test('claude (import) standalone renders a self-contained CLAUDE.md mirror', () => {
-  withTempDir((dir) => {
-    renderSatellite(getTarget('claude'), sampleParsed(), { cwd: dir, agentsMdInRun: false });
-    const content = fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf-8');
-    assert.ok(content.includes('A test project'));
-    assert.ok(content.includes('npm test'));
-    assert.ok(content.includes('tsc --noEmit'));
-  });
-});
+// claude-stub.js's own behavior (import mode, importRef override, standalone
+// mirror mode) is covered in test/claude-stub.test.js.
 
 console.log('\n  compile/atomic-write.js');
 

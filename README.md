@@ -97,13 +97,8 @@ crag is an amplifier, not a cop. The point isn't compliance — it's relief. Not
 In 2026, [AGENTS.md](https://agents.md) won: it's the Linux Foundation standard (60K+ repos) read natively by Codex, Cursor, Copilot, Gemini, Windsurf, Aider, Zed, Junie, and more. crag leans all the way in — AGENTS.md is **both** the human-edited source and the canon:
 
 - `crag analyze` reads your CI and codebase and writes the quality-gate rules into a managed fence in **`AGENTS.md`** (scaffolding one if none exists). No LLM, no network, no keys, zero dependencies. Deterministic — byte-identical output on Linux, macOS, and Windows.
-- `crag compile` **detects the AI tools your repo actually uses** and writes only what each one needs:
-  - **`AGENTS.md`** — the canonical file, full rules, read natively by almost everything;
-  - **`CLAUDE.md`** — a 3-line `@AGENTS.md` import (Claude Code is the one holdout);
-  - **path-scoped rules** for Cursor / Copilot / Windsurf — only the parts AGENTS.md can't express;
-  - **executable gates** for GitHub Actions, Forgejo, Husky, pre-commit, and friends.
-- Tools that read AGENTS.md natively get **no duplicate file at all**. (A duplicate isn't just noise — Zed, for example, would *prefer* a `.rules` file and silently ignore your canonical AGENTS.md. crag refuses to shadow its own source of truth.)
-- No other tool in this space auto-detects your agent stack — ruler, rulesync and friends make you maintain a target list by hand.
+- `crag compile` writes exactly two files, always: **`AGENTS.md`** (the canonical file, full rules, read natively by almost everything) and **`CLAUDE.md`** (a 3-line `@AGENTS.md` import — Claude Code is the one holdout that doesn't read AGENTS.md itself).
+- Anything else — **path-scoped rules** for Cursor / Copilot / Windsurf, or **executable gates** for GitHub Actions, Forgejo, Husky, pre-commit, and friends — is opt-in via `crag compile --target <id>` (or `--target all`). Nothing is auto-detected or auto-generated for a tool you didn't ask for; run `crag compile list` to see every available target.
 
 The committed layer — `AGENTS.md` + its managed gates fence + tool satellites + CI workflows — **works for teammates and CI with zero crag runtime.** A collaborator who never installs crag still gets a correct `AGENTS.md`, working CI gates, and their editor's rules. That's the adoption wedge: crag is invisible infrastructure, not a dependency you force on the team.
 
@@ -116,12 +111,12 @@ npm install -g @whitehatd/crag     # or: npx @whitehatd/crag
 
 cd your-repo
 crag analyze      # reads CI + codebase → AGENTS.md gates fence   (~1 second)
-crag compile      # detects your tools → writes only their files
+crag compile      # AGENTS.md + CLAUDE.md import stub, always
 crag audit        # drift report
-crag hook install # keep it in sync on every commit
+crag hook install  # keep it in sync on every commit
 ```
 
-That's it. The detected target set lives in `.crag/config.json` — edit it any time, or `crag compile --refresh` to re-detect.
+That's it. Need a specific tool's format too (Cursor rules, a GitHub workflow, a pre-commit hook)? `crag compile --target <id>` — see `crag compile list` for the full set.
 
 Coming from a legacy `.claude/governance.md`? `crag migrate` folds it into the fence-model `AGENTS.md` (with a banner, never deleting your file). Want a preview first? `crag analyze --dry-run` prints the inferred governance without writing a byte.
 
@@ -143,13 +138,13 @@ agent failure → insight → atomic claims, each with an executable test
 - A lesson becomes law only after its test has been re-run against reality. **Stale claims stop counting by omission** — no rot, no manual cleanup.
 - Recall returns a per-hit **liveness verdict** (`fresh` / `aging` / `unverified` / `revalidating` / `stale`) so the agent knows what to discount. Trust is *how recently a claim was re-grounded against reality*, not a number that only rises.
 - Every rule answers `crag why <id>` with its full evidence chain: session → insight → claim → verification → principle → rule.
-- Trust ramps as claims verify against reality — a new corpus starts low by design, not by bug; it climbs as grounding re-runs tests against your live system.
+- A rule is never trusted on vibes: it carries assertions — executable checks authored at save time — and its pass rate is what re-runs against your live system, not a smoothed score that hides a failing check inside an average.
 
 **Memory rules are never committed to your repo.** They ride requests via Gate, and land machine-locally in `.crag/AGENTS.local.md` (git-ignored automatically). Your teammates never see your personal, machine-verified lessons in a diff — but your agents always do.
 
 ```bash
 crag memory up        # start the Anchor backend, wire .crag/mcp.json
-crag status           # trust score + corpus counts (--json)
+crag status           # pass rate + corpus counts + red list (--json)
 crag inbox            # the few decisions that genuinely need a human
 crag why <id>         # the receipt behind any rule
 crag distill          # verified principles → .crag/AGENTS.local.md
@@ -168,11 +163,10 @@ Regenerated from `crag --help` (v1.0.0-alpha.1):
 |---|---|
 | `crag` | analyze + compile in one shot (auto-detects the project) |
 | `crag analyze` | Infer gates from the repo → update the `AGENTS.md` gates fence (scaffolds one if none) |
-| `crag compile` | Detect this repo's AI tools → derive satellites from `AGENTS.md` |
-| `crag compile --refresh` | Re-detect (ignore `.crag/config.json`) |
+| `crag compile` | Always exactly `AGENTS.md` + `CLAUDE.md`'s `@AGENTS.md` import stub |
 | `crag compile --check` | Report drift without writing — the CI drift gate (exit non-zero on drift) |
 | `crag compile --global` | Machine-global user layer → `~/.agents/AGENTS.md` (+ tool globals) |
-| `crag compile --target <id>` / `all` | Force one target / every registry target (23) |
+| `crag compile --target <id>` / `all` | One specific format (Cursor, GitHub Actions, ...) / every registry target |
 | `crag compile list` | Show all targets grouped by class |
 | `crag migrate` | Fold a legacy `.claude/governance.md` into a fence-model `AGENTS.md` |
 | `crag audit` | Inspect umbrella: drift, gate reality, fences, environment |
@@ -192,18 +186,16 @@ Regenerated from `crag --help` (v1.0.0-alpha.1):
 <details>
 <summary><b>All compile targets (registry)</b></summary>
 
-Every target is classified in [`src/compile/targets.js`](./src/compile/targets.js) — data, not code:
+Every target is classified in [`src/compile/targets.js`](./src/compile/targets.js) — data, not code. As of the 2026-08-03 collapse, `claude` is the ONLY satellite target — every other tool (Gemini, Zed, Aider, Junie, Cline, Amazon Q, Goose, Kiro, ...) reads `AGENTS.md` natively and gets no generated file at all; a bespoke mirror for a tool that already reads the canonical file was pure duplication, not a feature.
 
 | Class | Targets | Behavior |
 |---|---|---|
 | **Canonical** | `agents-md` | Full rules. The file (almost) everything reads. |
-| **Satellite — import** | `claude` | 3-line `@AGENTS.md` import for Claude Code |
-| **Satellite — native** | `gemini`, `zed`, `aider`, `junie` | Their tools read AGENTS.md → **no file emitted** (no shadowing) |
-| **Satellite — mirror** | `cline`, `amazonq`, `goose`, `kiro` | Labeled mirrors of the AGENTS.md body (tools that read neither) |
+| **Satellite** | `claude` | 3-line `@AGENTS.md` import for Claude Code (the one holdout that needs a file at all) |
 | **Structural** | `cursor`, `windsurf`, `continue`, `copilot` | Path-scoped / glob rules AGENTS.md can't express |
 | **Structural — CI** | `github`, `forgejo`, `husky`, `pre-commit`, `lefthook`, `gitlab`, `circleci`, `azuredevops`, `coderabbit` | Executable gates |
 
-Standalone `--target <satellite>` always emits a self-contained file (no dangling imports).
+Standalone `--target claude` always emits a self-contained mirror (no dangling import) for a repo with no `AGENTS.md` in the same run.
 </details>
 
 ---
@@ -264,8 +256,8 @@ Full results: [`benchmarks/leaderboard.md`](./benchmarks/leaderboard.md) · [Liv
 ## Roadmap (honest tense)
 
 **Shipped:**
-- Deterministic compiler + AGENTS.md-canonical detection across 23 targets.
-- crag Anchor — verified memory: claims, executable tests, grounding, liveness, trust scores.
+- Deterministic compiler — `AGENTS.md` canonical, always compiled to `CLAUDE.md`'s import stub, plus 13 opt-in structural targets (Cursor, Copilot, CI/hook formats — `crag compile list`).
+- crag Anchor — verified memory: assertions (executable checks authored at save time), a red list of failing ones with receipts, grounding, memory sync.
 - crag Gate — rule-injecting, spend-capping OpenAI/Anthropic-compatible proxy.
 - **Memory Sync v1** — cross-device principle relay with **local re-verification**: a lesson proven on one machine replicates as a hypothesis and is re-tested per environment before it counts as truth there.
 

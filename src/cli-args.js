@@ -104,4 +104,32 @@ function editDistance(a, b) {
   return dp[la][lb];
 }
 
-module.exports = { validateFlags, UNIVERSAL_FLAGS };
+/**
+ * Did the user ask for help? Commands that perform real work (write files,
+ * call a network API, mutate daemon state) MUST check this and return before
+ * doing that work — validateFlags() deliberately does NOT exit on --help
+ * itself (it only refuses to reject it as unknown), so `crag compile --help`
+ * previously fell straight through into a real compile.
+ */
+function wantsHelp(args) {
+  return args.includes('--help') || args.includes('-h');
+}
+
+/**
+ * Auto-derived usage line for a command's flag spec. Not a substitute for a
+ * hand-written usage block (see printTeamUsage/printHookUsage for commands
+ * with subcommands worth explaining) — a safety net so any command wired
+ * through validateFlags gets a truthful, zero-maintenance --help instead of
+ * silently running.
+ */
+function printFlagUsage(commandName, spec = {}) {
+  const bools = [...(spec.boolean || [])].sort();
+  const strings = [...(spec.string || [])].sort();
+  console.log(`\n  Usage: crag ${commandName} [options]\n`);
+  if (bools.length) console.log(`  Flags:     ${bools.join(', ')}`);
+  if (strings.length) console.log(`  Options:   ${strings.map(s => `${s} <value>`).join(', ')}`);
+  console.log(`  Universal: --help, -h, --no-color, --verbose, -V, --quiet, -q\n`);
+  console.log(`  Run 'crag help' for the full command list.\n`);
+}
+
+module.exports = { validateFlags, wantsHelp, printFlagUsage, UNIVERSAL_FLAGS };
