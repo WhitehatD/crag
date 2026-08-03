@@ -878,6 +878,15 @@ def build_systems(conn) -> dict:
 
     # THE-LOOP v2 assertion sweep — the CURRENT verification engine. Runs
     # executed in the last 24h, their outcome split, and the live red count.
+    #
+    # red_count MUST use the exact same corpus-wide rollup _assertion_health
+    # uses (which joins insights.status='active') — a regression found live
+    # 2026-08-03: this block used to count `assertions WHERE state='failing'`
+    # with NO status filter, so an archived insight's failing assertion was
+    # counted here but correctly excluded from /overview's red_list.size and
+    # /inbox's red-assertion list. Three surfaces reporting a red count and
+    # one of them disagreeing is exactly the bug this module's own docstring
+    # says it structurally prevents — reuse the helper, never re-derive.
     sweep = {"available": False, "runs_24h": 0, "outcome_24h": {}, "red_count": 0}
     if _table_exists(conn, "assertion_runs"):
         sweep["available"] = True
@@ -890,10 +899,7 @@ def build_systems(conn) -> dict:
             "WHERE ran_at >= ? GROUP BY outcome", (cutoff,)
         ).fetchall():
             sweep["outcome_24h"][r["outcome"]] = r["n"]
-    if _table_exists(conn, "assertions"):
-        sweep["red_count"] = conn.execute(
-            "SELECT COUNT(*) FROM assertions WHERE state='failing'"
-        ).fetchone()[0]
+    sweep["red_count"] = _assertion_health(conn)["failing"]
     out["assertion_sweep"] = sweep
 
     # Embedding lag: active rows lacking an embedding (the backfill backlog).

@@ -500,7 +500,16 @@ def test_lineage_agrees_with_rules():
 
 
 def test_systems():
-    """One-page machinery summary. Every block present + fail-soft flags set."""
+    """One-page machinery summary. Every block present + fail-soft flags set.
+
+    Regression (found live 2026-08-03 by the verification subagent):
+    assertion_sweep.red_count re-derived its count with NO insights.status
+    filter, so it disagreed with /overview's red_list.size and /inbox's
+    red-assertion count whenever an ARCHIVED insight had a failing assertion.
+    A fixture with only ONE active-insight failing assertion (no archived
+    one) would have let that bug pass vacuously — this seeds both, exactly
+    like test_red_list_agrees_overview_vs_inbox, so red_count == 1 actually
+    proves the archived one was excluded, not just that counting works."""
     path = _build_temp_db()
     conn = db(path)
     conn.execute(
@@ -508,6 +517,9 @@ def test_systems():
         "VALUES ('gate_failure','x','{}','pending','t2',?)", (ISO,))
     i1 = _seed_insight(conn, "systems test insight")
     _seed_assertion(conn, i1, "failing")
+    i2 = _seed_insight(conn, "archived insight, must not count as red here either")
+    _seed_assertion(conn, i2, "failing")
+    conn.execute("UPDATE insights SET status='archived' WHERE id=?", (i2,))
     conn.commit()
     sy = agg.build_systems(conn)
     check("T_SYSTEMS_shape",
@@ -517,7 +529,13 @@ def test_systems():
     check("T_SYSTEMS_capture_pending",
           sy["capture"]["available"] and sy["capture"]["pending_total"] == 1, str(sy["capture"]))
     check("T_SYSTEMS_embedding_block", "insights_missing" in sy["embedding"], str(sy["embedding"]))
-    check("T_SYSTEMS_red_count", sy["assertion_sweep"]["red_count"] == 1, str(sy["assertion_sweep"]))
+    check("T_SYSTEMS_red_count_excludes_archived",
+          sy["assertion_sweep"]["red_count"] == 1, str(sy["assertion_sweep"]))
+    # Cross-surface agreement, the actual invariant this bug violated.
+    ov = agg.build_overview(conn)
+    check("T_SYSTEMS_agrees_with_overview",
+          sy["assertion_sweep"]["red_count"] == ov["red_list"]["size"],
+          f"systems={sy['assertion_sweep']['red_count']} overview={ov['red_list']['size']}")
     conn.close()
     os.unlink(path)
 
@@ -541,6 +559,7 @@ def test_failsoft():
     check("T_FAILSOFT_no_raise", not raised, str(ov))
     check("T_FAILSOFT_overview_ok", (not raised) and ov["counts"]["assertions"] == 0, str(ov))
     check("T_FAILSOFT_inbox_empty", (not raised) and ib["total"] == 0, str(ib))
+    check("T_FAILSOFT_rules_empty", (not raised) and ru["rules"] == [], str(ru))
     conn.close()
     os.unlink(path)
 

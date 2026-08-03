@@ -87,6 +87,9 @@ packages = ["crag_anchor"]
 # apps/daemon and apps/mcp are single-file; include explicitly.
 include = [
     "apps/daemon/engine_daemon.py",
+    "apps/daemon/aggregates.py",
+    "apps/daemon/session_lifecycle.py",
+    "apps/daemon/tests/**/*.py",
     "apps/mcp/mcp-server.py",
     "apps/collector/engine-collector.py",
     "apps/collector/migrate-token-ledger.py",
