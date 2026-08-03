@@ -84,6 +84,7 @@ Three gates now cover this artifact, each catching a different drift class:
 | `apps/mcp/tests/test_mcp_smoke.py` | server ≠ the intended surface (a tool silently added/dropped) |
 | `db/tests/test_capabilities_manifest_sync.py` | capabilities manifest ≠ server (the `/guide` count lying) |
 
-All three run in `anchor/.github/workflows/ci.yml` and the monorepo
-`.github/workflows/test.yml` anchor job, which execute every
-`apps/mcp/tests/test_*.py` and `db/tests/test_*.py`.
+All three run in the monorepo `.github/workflows/test.yml` anchor job (the
+nested `anchor/.github/workflows/ci.yml` was invisible to GitHub Actions —
+deleted 2026-08-03; its checks were migrated into the root workflow), which
+executes every `apps/mcp/tests/test_*.py` and `db/tests/test_*.py`.

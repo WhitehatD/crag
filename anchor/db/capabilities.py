@@ -80,7 +80,7 @@ TOOLS_MANIFEST: list[dict] = [
     {
         "name": "recall_stats",
         "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
-                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what 
+                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what
                        # makes mcp_tool_count truthful (it was hardcoded len(TOOLS_MANIFEST),
                        # which counts HTTP-only entries mcp-server.py never registers).
         "category": "recall",
@@ -97,7 +97,7 @@ TOOLS_MANIFEST: list[dict] = [
     {
         "name": "recent_insights",
         "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
-                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what 
+                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what
                        # makes mcp_tool_count truthful (it was hardcoded len(TOOLS_MANIFEST),
                        # which counts HTTP-only entries mcp-server.py never registers).
         "category": "recall",
@@ -341,7 +341,7 @@ TOOLS_MANIFEST: list[dict] = [
     {
         "name": "health_check",
         "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
-                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what 
+                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what
                        # makes mcp_tool_count truthful (it was hardcoded len(TOOLS_MANIFEST),
                        # which counts HTTP-only entries mcp-server.py never registers).
         "category": "ops",
@@ -483,7 +483,7 @@ TOOLS_MANIFEST: list[dict] = [
     {
         "name": "engine_guide",
         "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
-                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what 
+                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what
                        # makes mcp_tool_count truthful (it was hardcoded len(TOOLS_MANIFEST),
                        # which counts HTTP-only entries mcp-server.py never registers).
         "category": "meta",
@@ -500,7 +500,7 @@ TOOLS_MANIFEST: list[dict] = [
     {
         "name": "graph",
         "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
-                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what 
+                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what
                        # makes mcp_tool_count truthful (it was hardcoded len(TOOLS_MANIFEST),
                        # which counts HTTP-only entries mcp-server.py never registers).
         "category": "graph",
@@ -523,7 +523,7 @@ TOOLS_MANIFEST: list[dict] = [
     {
         "name": "disposition_list",
         "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
-                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what 
+                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what
                        # makes mcp_tool_count truthful (it was hardcoded len(TOOLS_MANIFEST),
                        # which counts HTTP-only entries mcp-server.py never registers).
         "category": "disposition",
@@ -542,7 +542,7 @@ TOOLS_MANIFEST: list[dict] = [
     {
         "name": "disposition_resolve",
         "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
-                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what 
+                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what
                        # makes mcp_tool_count truthful (it was hardcoded len(TOOLS_MANIFEST),
                        # which counts HTTP-only entries mcp-server.py never registers).
         "category": "disposition",
@@ -577,7 +577,7 @@ TOOLS_MANIFEST: list[dict] = [
     {
         "name": "staging_triage",
         "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
-                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what 
+                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what
                        # makes mcp_tool_count truthful (it was hardcoded len(TOOLS_MANIFEST),
                        # which counts HTTP-only entries mcp-server.py never registers).
         "category": "disposition",

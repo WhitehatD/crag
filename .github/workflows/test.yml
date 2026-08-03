@@ -16,10 +16,12 @@ permissions:
 
 jobs:
   # Detects which plane trees changed so the gate/anchor jobs below only run
-  # when their own subtree is touched (they have their own CI at
-  # anchor/.github/workflows/ci.yml and gate's own test suite; this is a
-  # cheap monorepo-level smoke re-run gated on path, not a full matrix —
-  # see the "gates" job above for the root CLI's full cross-OS/Node matrix).
+  # when their own subtree is touched. anchor/.github/workflows/ci.yml
+  # (nested, invisible to GitHub Actions, wrong branch) was deleted
+  # 2026-08-03 — full coverage (lint, byte-compile, timestamp gate, test
+  # suites, console e2e) now lives entirely in the jobs below, not split
+  # across a phantom second workflow. See the "gates" job above for the
+  # root CLI's full cross-OS/Node matrix.
   changes:
     name: Detect changed plane paths
     runs-on: ubuntu-latest
@@ -75,14 +77,27 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install ruff
+        run: pip install ruff
+      - name: Ruff
+        run: ruff check .
       - name: Install package (all extras)
         run: pip install -e '.[all]'
+      - name: Cache embedding model
+        uses: actions/cache@v4
+        with:
+          path: anchor/model-cache
+          key: model-cache-all-minilm-l6-v2
+      - name: Byte-compile everything
+        run: python -m compileall -q apps db crag_anchor packages scripts
+      - name: Timestamp convention gate
+        run: python scripts/test-timestamp-convention.py
       - name: Bootstrap schema-only fixture DB
         shell: bash
         run: |
-          # Same bootstrap this plane's own CI uses (anchor/.github/workflows/ci.yml)
-          # — several suites use LIVE_DB = REPO_ROOT/db/engine.db as a read-only
-          # schema source for their temp fixtures. db/*.db is gitignored.
+          # Several suites use LIVE_DB = REPO_ROOT/db/engine.db as a
+          # read-only schema source for their temp fixtures. db/*.db is
+          # gitignored.
           python - <<'BOOTSTRAP'
           import sqlite3, pathlib
           db = pathlib.Path("db/engine.db")
@@ -109,6 +124,65 @@ jobs:
             fi
           done
           exit $fail
+
+  anchor-console-e2e:
+    # The browser-verification GATE: a headless Chromium loads EVERY console
+    # route at 375px and 1280px against a REAL daemon booted on a
+    # NON-default port over a TEMP fixture DB, and FAILS on any console
+    # error. Two prior consoles shipped with runtime render crashes because
+    # no browser testing existed anywhere — endpoint curls + tsc cannot
+    # catch a render crash. Migrated 2026-08-03 from the dead nested
+    # anchor/.github/workflows/ci.yml (invisible to GitHub Actions, wrong
+    # branch) — this is the first time this gate has ever actually run.
+    name: anchor console e2e (path-filtered)
+    needs: changes
+    if: needs.changes.outputs.anchor == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: anchor/apps/console
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: anchor/apps/console/package-lock.json
+      # The seeder + daemon are pure-stdlib to bootstrap/seed the fixture DB,
+      # but the daemon imports fastembed at startup; install the package so
+      # the boot matches production. (The console never needs the model to
+      # render — the webServer readiness polls /console/modules, not /health.)
+      - name: Install engine package (all extras)
+        working-directory: anchor
+        run: pip install -e '.[all]'
+      - name: Cache embedding model
+        uses: actions/cache@v4
+        with:
+          path: anchor/model-cache
+          key: model-cache-all-minilm-l6-v2
+      - name: npm ci
+        run: npm ci
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('anchor/apps/console/package-lock.json') }}
+      - name: Install Chromium (+ system deps)
+        run: npx playwright install --with-deps chromium
+      - name: Run console e2e gate
+        run: npx playwright test
+      - name: Upload Playwright report + screenshots
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            anchor/apps/console/playwright-report
+            anchor/apps/console/test-results
+          retention-days: 14
 
   no-cross-imports:
     name: Sovereignty check — no cross-plane imports

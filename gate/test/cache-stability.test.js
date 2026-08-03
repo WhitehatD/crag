@@ -44,11 +44,14 @@ test('same file bytes → identical sha across two independent stores', () => {
   a.close(); b.close();
 });
 
-test('cache_control breakpoint is on the FIRST block only', () => {
+test('cache_control breakpoint is on the LAST (appended) block only', () => {
+  // Fixed 2026-08-03 alongside the append-not-prepend fix (rules.js): the
+  // existing block keeps its position — and no injected cache_control —
+  // at the front; ours is appended last, carrying the one breakpoint.
   const store = new RulesStore(tmpRulesFile(RULES));
   const body = { system: [{ type: 'text', text: 'existing' }] };
   store.applyAnthropic(body);
-  assert.deepStrictEqual(body.system[0].cache_control, { type: 'ephemeral' });
-  assert.strictEqual(body.system[1].cache_control, undefined);
+  assert.strictEqual(body.system[0].cache_control, undefined);
+  assert.deepStrictEqual(body.system[1].cache_control, { type: 'ephemeral' });
   store.close();
 });

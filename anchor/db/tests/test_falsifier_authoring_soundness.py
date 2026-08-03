@@ -45,9 +45,11 @@ PASSES: list[str] = []
 
 def check(name, cond, detail=""):
     if cond:
-        PASSES.append(name); print(f"  [v] {name}")
+        PASSES.append(name)
+        print(f"  [v] {name}")
     else:
-        FAILURES.append(name); print(f"  [X] {name}  {detail}")
+        FAILURES.append(name)
+        print(f"  [X] {name}  {detail}")
 
 
 # --- C2: OS-portability of P1 specs -------------------------------------------

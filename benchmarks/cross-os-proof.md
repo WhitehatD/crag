@@ -135,9 +135,9 @@ satellite cursor: OK
    `[embeddings]`/`[all]` extras were never installed in this environment). All 26 suites
    still passed; the daemon's embedding path is documented as fail-soft (embed model loads
    lazily, `/health` reports 503 until ready). Docker anchor run used the full `[all]` extras
-   (matches `anchor/.github/workflows/ci.yml` and the monorepo's path-filtered "anchor" job
-   exactly) and also passed — so both the fail-soft-without-embeddings path and the
-   full-embeddings path are proven green.
+   (matched the monorepo's path-filtered "anchor" job at the time — see note below) and also
+   passed — so both the fail-soft-without-embeddings path and the full-embeddings path are
+   proven green.
 5. **No line-ending issues observed** — root/gate suites are pure Node (no shell scripts
    sensitive to CRLF); one root test (`CRLF governance.md parses identically to LF version`)
    exists specifically to guard this and passed on every box.
@@ -152,8 +152,10 @@ native-wheel install. Extended the path-filtered `gate` job in
 `matrix: os: [ubuntu-latest, macos-latest, windows-latest]` (single Node version, 20 — the
 root CLI's own `gates` job already covers the full 18/20/22 matrix). `anchor` was left
 ubuntu-only: full `[all]` extras (`fastembed`/`onnxruntime` native wheels) make cross-OS
-install cost non-trivial, and it already has its own dedicated CI at
-`anchor/.github/workflows/ci.yml`.
+install cost non-trivial. (Note, 2026-08-03: `anchor` no longer has a separate dedicated CI
+file — the nested `anchor/.github/workflows/ci.yml` this section originally referenced was
+invisible to GitHub Actions and was deleted; its checks were migrated into the monorepo
+`.github/workflows/test.yml` anchor job, which remains ubuntu-only for the same reason.)
 
 ## macOS coverage
 

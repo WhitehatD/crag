@@ -20,7 +20,6 @@ Run:  python db/tests/test_device_independent_grounding.py
 """
 from __future__ import annotations
 
-import os
 import sqlite3
 import sys
 import tempfile
@@ -45,9 +44,11 @@ PASSES: list[str] = []
 
 def check(name, cond, detail=""):
     if cond:
-        PASSES.append(name); print(f"  [v] {name}")
+        PASSES.append(name)
+        print(f"  [v] {name}")
     else:
-        FAILURES.append(name); print(f"  [X] {name}  {detail}")
+        FAILURES.append(name)
+        print(f"  [X] {name}  {detail}")
 
 
 _SNAPSHOT = Path(__file__).resolve().parent / "_schema_snapshot.sql"
