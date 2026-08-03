@@ -185,15 +185,19 @@ check("T3a grep with windows path resolvable", fr("grep_config", "grep -rn ':878
 check("T3a none/query/absent NOT resolvable", fr("none", None) is False and fr("query", "x") is False and fr(None, None) is False)
 
 # ===========================================================================
-print("\n== T3b: atomic flag+queue on recall Tier-2 ==")
+print("\n== T3b: recall is a pure read path — no Tier-2 auto-enqueue (2026-08-04) ==")
+# 2026-08-04: this used to test the Phase-25 "recall-as-trigger" mechanism —
+# a resolvable-falsifier hit got grounding_due=1 + a grounding_queue row set
+# ATOMICALLY on every /recall call. That mechanism is DELETED along with the
+# rest of the retired liveness/staleness generation it was driven by (see
+# engine_daemon.py's _liveness_stamp removal, same commit). Regression guard:
+# /recall must never mutate grounding_due or grounding_queue for ANY hit,
+# resolvable falsifier or not — it is read-only now, full stop.
 conn = db()
-# resolvable falsifier (endpoint) — should get flag AND queue row together
 t3_res = seed_insight(conn, "zorbaflex resolvable endpoint claim", conf=0.9)
 set_falsifier(conn, t3_res, "endpoint", "curl -sf https://notify.example.com/v1/health", "domain")
-# unresolvable falsifier (unix path) — should get NEITHER
 t3_unres = seed_insight(conn, "zorbaflex unresolvable unix path claim", conf=0.9)
 set_falsifier(conn, t3_unres, "path_exists", "test -e '/etc/cron.d/engine' && echo PRESENT || echo MISSING", "path")
-# no falsifier at all — should get NEITHER
 t3_none = seed_insight(conn, "zorbaflex claim without falsifier", conf=0.9)
 conn.close()
 
@@ -206,16 +210,17 @@ queued = {r["claim_id"] for r in conn.execute(
     (t3_res, t3_unres, t3_none)).fetchall()}
 _hits = {h["id"] for h in (rr.get("insights") or rr.get("result", {}).get("insights") or [])}
 check("T3b recall returned the seeded hits", {t3_res, t3_unres, t3_none} <= _hits, f"hits={_hits} resp keys={list(rr.keys())}")
-check("T3b resolvable hit: flag AND queue row (atomic)", flags[t3_res] == 1 and t3_res in queued,
+check("T3b resolvable-falsifier hit: NO flag, NO queue row (mechanism removed)",
+      flags[t3_res] == 0 and t3_res not in queued,
       f"flag={flags[t3_res]} queued={t3_res in queued}")
-check("T3b unresolvable hit: NO flag, NO queue row", flags[t3_unres] == 0 and t3_unres not in queued,
+check("T3b unresolvable hit: NO flag, NO queue row",
+      flags[t3_unres] == 0 and t3_unres not in queued,
       f"flag={flags[t3_unres]} queued={t3_unres in queued}")
-check("T3b falsifier-less hit: NO flag, NO queue row", flags[t3_none] == 0 and t3_none not in queued,
+check("T3b falsifier-less hit: NO flag, NO queue row",
+      flags[t3_none] == 0 and t3_none not in queued,
       f"flag={flags[t3_none]} queued={t3_none in queued}")
-# invariant across the WHOLE temp DB: flagged insights == open-queued insights
-n_flagged = conn.execute("SELECT COUNT(*) c FROM insights WHERE grounding_due=1").fetchone()["c"]
-n_queued = conn.execute("SELECT COUNT(DISTINCT claim_id) c FROM grounding_queue WHERE claim_kind='insight' AND status='open'").fetchone()["c"]
-check("T3b invariant: flagged == open-queued", n_flagged == n_queued, f"flagged={n_flagged} queued={n_queued}")
+check("T3b invariant: recall never enqueues anything for THIS test's insights",
+      not queued, f"queued={queued}")
 conn.close()
 
 # ===========================================================================
@@ -262,19 +267,19 @@ check("T3c idempotent: second run clears/enqueues nothing",
       rc2.get("cleared") == 0 and rc2.get("enqueued") == 0, f"{rc2}")
 
 # ===========================================================================
-print("\n== T3d: liveness is informational-only, never rescores (2026-08-03) ==")
-# RESCORING REMOVED 2026-08-03: THE-LOOP v2 retired the aging/revalidating
-# verdict set and its TTL basis ("time is not evidence") — the 0.75 stale
-# multiplier was silently reordering every recall result by a design decided
-# against three weeks earlier (docs/THE-LOOP.md). `liveness` stays in the hit
-# (informational; existing clients still read verdict/details) but no longer
-# touches ranking — a stale hit with higher confidence still outranks a
-# lower-confidence one, exactly as if it carried no liveness row at all.
+print("\n== T3d: the retired liveness/staleness vocabulary stays deleted (2026-08-04) ==")
+# 2026-08-04: _liveness_stamp/_attach_stale_banner/liveness_multiplier are
+# DELETED entirely (not just neutered to a no-op 1.0 multiplier, which is what
+# this test used to assert on 2026-08-03 — that was itself still half the
+# retired generation, still computing and surfacing a verdict/banner on every
+# hit). Confirmed live before this cut: an ordinary /recall call returned a
+# "stale_banner" field on a hit whose only real signal (assertion state) was
+# unchecked. Regression guard: a hit with an unresolvable failing falsifier
+# must carry NEITHER "liveness" NOR "stale_banner" anywhere in its shape, and
+# must still rank on confidence/hybrid-score alone, same as before.
 conn = db()
-# S: higher confidence, STALE (falsifier last_result='fail') — must still win.
 s_stale = seed_insight(conn, "quixotron unique liveness ranking probe", conf=1.0)
 set_falsifier(conn, s_stale, "endpoint", "curl -sf https://x/", "domain", last_result="fail")
-# F: lower confidence, unverified.
 f_fresh = seed_insight(conn, "quixotron unique liveness ranking probe", conf=0.9)
 conn.close()
 
@@ -284,16 +289,17 @@ by_id = {h["id"]: h for h in hits}
 hs, hf = by_id.get(s_stale), by_id.get(f_fresh)
 check("T3d both probes returned", hs is not None and hf is not None, f"ids={list(by_id)}")
 if hs and hf:
-    bd = hs.get("breakdown", {})
-    check("T3d stale hit still reports liveness_verdict='stale' (informational)",
-          bd.get("liveness_verdict") == "stale", f"breakdown={bd}")
-    check("T3d stale hit multiplier is 1.0 (no rescoring)",
-          bd.get("liveness_multiplier") == 1.0, f"breakdown={bd}")
-    check("T3d fresh hit multiplier is also 1.0 in breakdown",
-          hf.get("breakdown", {}).get("liveness_multiplier") == 1.0, f"{hf.get('breakdown')}")
-    check("T3d ordering NOT flipped: higher-confidence stale outranks lower-confidence fresh",
+    check("T3d no liveness field anywhere on the hit",
+          "liveness" not in hs and "liveness" not in hs.get("breakdown", {}), f"{hs}")
+    check("T3d no stale_banner field on the hit",
+          "stale_banner" not in hs, f"{hs}")
+    check("T3d no liveness_verdict/liveness_multiplier in breakdown",
+          "liveness_verdict" not in hs.get("breakdown", {})
+          and "liveness_multiplier" not in hs.get("breakdown", {}),
+          f"breakdown={hs.get('breakdown')}")
+    check("T3d ordering follows confidence/hybrid-score alone",
           hs["score"] >= hf["score"],
-          f"stale={hs['score']} fresh={hf['score']} (rescoring must not invert hybrid-score order)")
+          f"stale={hs['score']} fresh={hf['score']}")
 
 # ===========================================================================
 # T7a — REWRITTEN for WS3a: /save_batch was deleted (zero consumers; WS2 already

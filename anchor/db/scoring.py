@@ -77,22 +77,12 @@ DECAY_PRINCIPLE_FLAG_DAYS: int = 90  # unvalidated-heuristic
 DEDUP_COSINE_THRESHOLD: float = 0.85   # unvalidated-heuristic — cosine dup cutoff
 DEDUP_JACCARD_THRESHOLD: float = 0.72  # unvalidated-heuristic — shingle fallback
 
-# ---------------------------------------------------------------------------
-# Liveness multipliers (WS2 T3d): consume the Phase-25 grounding verdict in
-# ranking. Transparent, post-score. fresh/aging/unverified pass through ×1.0.
-# ---------------------------------------------------------------------------
-LIVENESS_MULT_STALE: float = 0.75         # unvalidated-heuristic — actively disproved / drifted
-LIVENESS_MULT_REVALIDATING: float = 0.90  # unvalidated-heuristic — flagged, truth unconfirmed
-LIVENESS_MULT_DEFAULT: float = 1.00       # fresh | aging | unverified | none
-
-
-def liveness_multiplier(verdict: str | None) -> float:
-    """Map a Phase-25 liveness verdict to its ranking multiplier (T3d)."""
-    if verdict == "stale":
-        return LIVENESS_MULT_STALE
-    if verdict == "revalidating":
-        return LIVENESS_MULT_REVALIDATING
-    return LIVENESS_MULT_DEFAULT
+# 2026-08-04: liveness_multiplier (WS2 T3d) DELETED. It was already a no-op
+# on the ranking path (engine_daemon.py hardcoded a literal 1.0, per the
+# migration-037 rebuild's own note) with zero call sites left anywhere in the
+# repo -- the Phase-25 grounding verdict it consumed no longer exists (see
+# engine_daemon.py's _liveness_stamp/_attach_stale_banner removal, same
+# commit). Dead code with dead callers, not a live-looking switch.
 
 
 # ---------------------------------------------------------------------------

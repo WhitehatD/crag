@@ -443,70 +443,22 @@ def _embed_batch_fn(texts: list) -> list:
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# Phase 25 — Grounded Memory: Tier-1 liveness stamp.
-# PURE, O(1), NO I/O — safe to call on the recall hot path (p99 < 500ms SLO).
-# Derives a freshness VERDICT from columns already on the row. The expensive
-# falsifier PROOF (curl/ssh/grep) runs OFF-path in the groundskeeper cron
-# (Tier 2). HARD INVARIANT: never do network/disk/process work here.
+# 2026-08-04: Phase 25's liveness stamp (_liveness_stamp) + its server-side
+# stale banner (_attach_stale_banner) DELETED, not just neutered. THE-LOOP v2
+# retired this vocabulary explicitly (docs/THE-LOOP.md:501-502: "volatility
+# TTLs and the aging/revalidating verdicts... retired") three weeks before
+# this cut -- but the functions kept running and every /recall,
+# /query/insights, /query/principles, and /ground/check response kept
+# surfacing a "liveness"/"stale_banner" field computed from a SECOND,
+# competing freshness signal alongside the assertions model's actual
+# passing/failing/unchecked/no-check states. Confirmed live: an ordinary
+# /recall call this session returned `"stale_banner":"\u26a0 STALE-FLAGGED
+# [revalidating]..."` on a hit whose assertion status was simply unchecked.
+# Operator directive: gated-off/retired generations are deleted entirely,
+# never left running behind a flag. See the assertions model
+# (db/assertions.py, THE-LOOP v2) for the current, single source of "is this
+# still true."
 # ---------------------------------------------------------------------------
-_VOLATILITY_TTL_DAYS = {"invariant": 180, "topology": 30, "observation": 7}
-
-
-def _liveness_stamp(grounded_at, volatility_class, grounding_due,
-                    falsifier_result=None, falsifier_kind=None) -> dict:
-    """Compute a recall-time freshness stamp from pure column reads (no I/O)."""
-    from datetime import datetime as _dt
-    age_days = None
-    if grounded_at:
-        try:
-            _s = str(grounded_at).replace("Z", "").replace("T", " ").strip()[:19]
-            age_days = round((_dt.utcnow() - _dt.fromisoformat(_s)).total_seconds() / 86400.0, 1)
-        except Exception:
-            age_days = None
-    fal = (falsifier_result or "pending") if falsifier_kind else "none"
-    if fal == "fail":
-        verdict = "stale"             # falsifier actively disproved the claim
-    elif grounding_due:
-        verdict = "revalidating"      # flagged/enqueued; truth not yet reconfirmed
-    elif grounded_at is None:
-        verdict = "unverified"        # never re-grounded since save
-    else:
-        ttl = _VOLATILITY_TTL_DAYS.get(volatility_class, 30)
-        verdict = "fresh" if (age_days is not None and age_days <= ttl) else "aging"
-    return {
-        "verdict": verdict,
-        "grounded_at": grounded_at,
-        "age_days": age_days,
-        "volatility_class": volatility_class,
-        "grounding_due": bool(grounding_due),
-        "falsifier": fal,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Rev-5 §5.5 — recall read-gate enforcement (server-side stale banner).
-# Memory is NEVER hidden (doctrine) — we do NOT suppress stale hits. Instead we
-# prepend an impossible-to-miss structured banner so a consumer that ignores
-# the liveness block still sees the warning inline. One shared helper so both
-# recall paths (_do_recall and the principle path) get identical enforcement.
-# ---------------------------------------------------------------------------
-_STALE_VERDICTS = {"stale", "revalidating"}
-
-
-def _attach_stale_banner(item: dict, liveness: dict) -> dict:
-    """If `liveness.verdict` is stale/revalidating, add a `stale_banner` field
-    to `item` in place. No-op for fresh/aging/unverified. Returns `item`."""
-    try:
-        verdict = (liveness or {}).get("verdict")
-        if verdict in _STALE_VERDICTS:
-            since = (liveness or {}).get("grounded_at") or "unknown"
-            item["stale_banner"] = (
-                f"\u26a0 STALE-FLAGGED [{verdict}]: core claim failing since "
-                f"{since}; verify before acting"
-            )
-    except Exception:
-        pass  # banner is advisory — never break a recall over it
-    return item
 
 
 def _do_recall(query: str, project: Optional[str], topk: int, session_id: Optional[str], snippet: bool,
@@ -596,28 +548,12 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
             return {"query": query, "insights": [], "principles": [], "count": 0, "embed_available": embed_available}
 
         placeholders = ",".join("?" * len(candidate_ids))
-        # Phase 25 — grounding columns + falsifier status. Gated on the falsifiers
-        # table so the daemon is safe to restart BEFORE or AFTER migrate 023 runs.
-        _grounding_on = _table_exists(conn, "falsifiers")
-        if _grounding_on:
-            candidates = conn.execute(
-                f"SELECT i.id, i.project, i.type, i.content, i.tags, i.source_file, i.confidence, "
-                f"i.suspect_of, i.suspect_reason, i.suspect_score, i.suspect_detected_at, "
-                f"i.volatility_class, i.grounded_at, i.grounding_due, "
-                f"f.last_result AS falsifier_result, f.kind AS falsifier_kind, "
-                f"f.spec AS falsifier_spec, f.entity_type AS falsifier_entity_type "
-                f"FROM insights i "
-                f"LEFT JOIN falsifiers f ON f.claim_kind='insight' AND f.claim_id=i.id "
-                f"WHERE i.id IN ({placeholders})",
-                candidate_ids,
-            ).fetchall()
-        else:
-            candidates = conn.execute(
-                f"SELECT id, project, type, content, tags, source_file, confidence, "
-                f"suspect_of, suspect_reason, suspect_score, suspect_detected_at "
-                f"FROM insights WHERE id IN ({placeholders})",
-                candidate_ids,
-            ).fetchall()
+        candidates = conn.execute(
+            f"SELECT id, project, type, content, tags, source_file, confidence, "
+            f"suspect_of, suspect_reason, suspect_score, suspect_detected_at "
+            f"FROM insights WHERE id IN ({placeholders})",
+            candidate_ids,
+        ).fetchall()
 
         insight_list = []
         for r in candidates:
@@ -663,60 +599,6 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
                     "score": r["suspect_score"],
                     "detected_at": r["suspect_detected_at"],
                 }
-            # Phase 25: Tier-1 liveness stamp (pure column reads — NO I/O on hot path)
-            if _grounding_on:
-                _liv = _liveness_stamp(
-                    r["grounded_at"], r["volatility_class"], r["grounding_due"],
-                    r["falsifier_result"], r["falsifier_kind"],
-                )
-                item["liveness"] = _liv
-                # Rev-5 §5.5 — server-side stale banner (never suppresses the hit).
-                _attach_stale_banner(item, _liv)
-                # RESCORING REMOVED (2026-08-03): THE-LOOP v2 retires the
-                # aging/revalidating verdict set and its TTL basis ("time is not
-                # evidence") — this multiplier was silently reordering every
-                # recall result by a design decided against three weeks earlier.
-                # The `liveness` field above is left in place (informational,
-                # still read by existing clients); only the RANKING effect is
-                # cut. Ranking now reflects hybrid score alone, same as an
-                # assertion-backed claim with no liveness row at all.
-                _breakdown["liveness_verdict"] = _liv.get("verdict")
-                _breakdown["liveness_multiplier"] = 1.0
-                # Grounding v3: claims_summary per hit (additive; never mutates the
-                # existing liveness/score contract). Fail-soft — a missing claims
-                # table or any error just omits the field. Cheap: one indexed join.
-                if _CLAIM_LAYER and _table_exists(conn, "claims"):
-                    try:
-                        _roll = _claim_layer.claim_rollup(conn, "insight", r["id"])
-                        _cs = _roll.get("claims_summary", {})
-                        if _cs.get("total"):
-                            item["claims_summary"] = {
-                                "total": _cs.get("total", 0),
-                                "fresh": _cs.get("fresh", 0),
-                                "stale": _cs.get("stale", 0),
-                                "axiomatic": _cs.get("axiomatic", 0),
-                                "claim_verdict": _roll.get("verdict"),
-                                "fresh_fraction": _roll.get("fresh_fraction"),
-                            }
-                    except Exception:
-                        pass
-                # Grounding v2: recall-as-trigger — aging/stale/unverified hits get
-                # re-grounded off the hot path (single INSERT OR IGNORE, no LLM call).
-                if _GROUNDING_V2 and _table_exists(conn, "grounding_jobs"):
-                    _liv_v = _liv.get("verdict", "")
-                    if _liv_v in ("aging", "stale", "unverified"):
-                        try:
-                            # r is sqlite3.Row — use bracket access, not .get().
-                            # Explicit parentheses to avoid operator-precedence ambiguity
-                            # between `or` and `not in`.
-                            _has_recipe = bool(
-                                r["falsifier_spec"]
-                                or (r["falsifier_kind"] not in (None, "none"))
-                            )
-                            _jtype = "reground" if _has_recipe else "author"
-                            _gv2_enqueue_job(conn, "insight", r["id"], _jtype)
-                        except Exception:
-                            pass  # never let recall-trigger fail recall itself
             insight_list.append(item)
 
         insight_list.sort(key=lambda x: x["score"], reverse=True)
@@ -732,13 +614,10 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
             try:
                 p_proj_clause = "(p.project = ? OR p.project IS NULL)" if project else "1=1"
                 p_emb_params = [project] if project else []
-                _pg_cols = (", p.volatility_class, p.grounded_at, p.grounding_due, "
-                            "f.last_result AS falsifier_result, f.kind AS falsifier_kind") if _grounding_on else ""
-                _pg_join = (" LEFT JOIN falsifiers f ON f.claim_kind='principle' AND f.claim_id=p.id") if _grounding_on else ""
                 p_emb_rows = conn.execute(
                     f"SELECT p.id, p.project, p.content, p.tags, p.confidence, p.embedding, "
-                    f"p.suspect_of, p.suspect_reason, p.suspect_score, p.suspect_detected_at{_pg_cols} "
-                    f"FROM insights p{_pg_join} "
+                    f"p.suspect_of, p.suspect_reason, p.suspect_score, p.suspect_detected_at "
+                    f"FROM insights p "
                     f"WHERE {_RULE_WHERE} AND p.embedding IS NOT NULL AND {p_proj_clause}",
                     p_emb_params,
                 ).fetchall()
@@ -758,13 +637,11 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
         if not principle_rows:
             # LIKE fallback (catches non-embedded rules + low-similarity semantic misses)
             p_params = [f"%{query}%"]
-            _pg_cols = (", p.volatility_class, p.grounded_at, p.grounding_due, "
-                        "f.last_result AS falsifier_result, f.kind AS falsifier_kind") if _grounding_on else ""
-            _pg_join = (" LEFT JOIN falsifiers f ON f.claim_kind='principle' AND f.claim_id=p.id") if _grounding_on else ""
             p_sql = (
                 "SELECT p.id, p.project, p.content, p.tags, p.confidence, "
-                "p.suspect_of, p.suspect_reason, p.suspect_score, p.suspect_detected_at" + _pg_cols + " "
-                "FROM insights p" + _pg_join + f" WHERE {_RULE_WHERE} AND p.content LIKE ?"
+                "p.suspect_of, p.suspect_reason, p.suspect_score, p.suspect_detected_at "
+                "FROM insights p"
+                f" WHERE {_RULE_WHERE} AND p.content LIKE ?"
             )
             if project:
                 p_sql += " AND (p.project = ? OR p.project IS NULL)"
@@ -788,58 +665,6 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
                         (hit["id"], session_id, query, rank, fp if rank == 0 else None, role, epic_tag),
                     )
                 conn.commit()
-
-        # Phase 25 / WS2 T3b — Tier-2 grounding enqueue: stale/aging/unverified hits
-        # trigger re-grounding. HARD INVARIANT: DB-only, no network/disk/process I/O.
-        # WS2 fixes the 949-vs-9 divergence: the flag and the queue row are now set
-        # ATOMICALLY (both or neither) in ONE debounced branch, and ONLY when the
-        # claim's falsifier is actually locally resolvable (else it can never clear —
-        # so we leave it honestly 'unverified' rather than manufacture a dead flag).
-        if _grounding_on and insight_list:
-            try:
-                # Build id -> (falsifier kind, spec, entity_type) from the candidate rows
-                # (joined in the SELECT above — no extra query).
-                _fal_by_id: dict = {}
-                for _cr in candidates:
-                    _fal_by_id[_cr["id"]] = (
-                        _cr["falsifier_kind"],
-                        _cr["falsifier_spec"] if "falsifier_spec" in _cr.keys() else None,
-                        _cr["falsifier_entity_type"] if "falsifier_entity_type" in _cr.keys() else None,
-                    )
-                _one_hour_ago = (__import__("datetime").datetime.utcnow()
-                                 - __import__("datetime").timedelta(hours=1)
-                                 ).strftime("%Y-%m-%d %H:%M:%S")
-                for _hit in insight_list:
-                    _liv = _hit.get("liveness", {})
-                    if _liv.get("verdict") not in ("stale", "aging", "unverified"):
-                        continue
-                    _iid = _hit["id"]
-                    _fk, _fs, _fet = _fal_by_id.get(_iid, (None, None, None))
-                    # Resolvability gate (shared predicate): if we can't check it from
-                    # the local host, do NOT flag — keeps grounding_due honest.
-                    if not lifecycle.falsifier_resolvable(_fk, _fs, _fet):
-                        continue
-                    # Debounce: skip if already flagged or grounded within 1h
-                    _chk = conn.execute(
-                        "SELECT grounding_due, grounded_at FROM insights WHERE id=?", (_iid,)
-                    ).fetchone()
-                    if _chk and (
-                        _chk["grounding_due"]
-                        or (_chk["grounded_at"] and _chk["grounded_at"] >= _one_hour_ago)
-                    ):
-                        continue
-                    # ATOMIC: flag + queue together (both or neither).
-                    conn.execute(
-                        "INSERT OR IGNORE INTO grounding_queue "
-                        "(claim_kind, claim_id, reason, trigger_src) VALUES ('insight',?,?,?)",
-                        (_iid, "volatile_stale", "recall"),
-                    )
-                    conn.execute(
-                        "UPDATE insights SET grounding_due=1 WHERE id=?", (_iid,)
-                    )
-                conn.commit()
-            except Exception as _gq_exc:
-                logger.debug("Phase 25 Tier-2 enqueue skipped: %s", _gq_exc)
 
         # Phase A: recall filter telemetry — fire-and-forget, never raises.
         # Records pre/post supersede-filter candidate counts for /api/data_quality recall_filter_pct KPI.
@@ -877,14 +702,6 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
                     "score": r["suspect_score"],
                     "detected_at": r["suspect_detected_at"],
                 }
-            # Phase 25: Tier-1 liveness stamp for principles (highest-trust layer)
-            if _grounding_on:
-                pd["liveness"] = _liveness_stamp(
-                    r["grounded_at"], r["volatility_class"], r["grounding_due"],
-                    r["falsifier_result"], r["falsifier_kind"],
-                )
-                # Rev-5 §5.5 — server-side stale banner (never suppresses the hit).
-                _attach_stale_banner(pd, pd["liveness"])
             principles_list.append(pd)
 
         return {
@@ -5134,9 +4951,8 @@ async def ground_check(claim_kind: str = "insight", claim_id: int = 0):
         conn = get_db()
         try:
             grounding_on = _table_exists(conn, "falsifiers")
-            extra = ", volatility_class, grounded_at, grounded_against, grounding_due" if grounding_on else ""
             row = conn.execute(
-                f"SELECT id, project, content, source_file, confidence{extra} FROM {tbl} WHERE id=?",
+                f"SELECT id, project, content, source_file, confidence FROM {tbl} WHERE id=?",
                 (claim_id,),
             ).fetchone()
             if row is None:
@@ -5147,16 +4963,21 @@ async def ground_check(claim_kind: str = "insight", claim_id: int = 0):
                 (claim_kind, claim_id),
             ).fetchone() if grounding_on else None
             fal = dict(fr) if fr else derive_falsifier(row["content"] or "")
-            live = None
-            if grounding_on:
-                live = _liveness_stamp(row["grounded_at"], row["volatility_class"], row["grounding_due"],
-                                       fr["last_result"] if fr else None, fr["kind"] if fr else None)
+            # 2026-08-04: the retired liveness/staleness verdict (aging/
+            # revalidating/stale, THE-LOOP.md's own "retired" vocabulary) is
+            # no longer computed anywhere -- see /recall's identical removal.
+            # This whole /ground/* endpoint family belongs to the same
+            # generation and is scoped for full removal separately (needs its
+            # own live-caller audit: grounding_jobs/grounding_queue back some
+            # genuinely-live session-lifecycle/capture-pipeline paths per
+            # grounding_queue_v2.py, so it cannot be blanket-deleted without
+            # checking each one, same discipline as the migration-037 repair).
             return {
                 "ok": True, "claim_kind": claim_kind, "claim_id": claim_id,
                 "project": row["project"], "content": row["content"],
                 "source_file": row["source_file"], "confidence": row["confidence"],
-                "volatility_class": (row["volatility_class"] if grounding_on else classify_volatility(row["content"] or "")),
-                "falsifier": fal, "liveness": live,
+                "volatility_class": classify_volatility(row["content"] or ""),
+                "falsifier": fal,
                 "hint": "Run the falsifier (read-only) via Bash; then verify_insight(stale) / supersede / "
                         "update_principle to fix, and clear_grounding to close the queue row.",
             }
@@ -6994,37 +6815,22 @@ async def query_insights(
                 "recalled_desc": "COALESCE(i.last_recalled_at,'1970-01-01') DESC",
             }.get(order_by, "i.created_at DESC")
 
-            # Liveness columns ride along (falsifiers LEFT JOIN — same pattern
-            # as the recall hot path) so the console corpus table can render
-            # verdict chips without a per-row round-trip.
             rows = conn.execute(
                 f"""
                 SELECT i.id,
                        substr(i.content, 1, 400) AS content,
                        i.type, i.tags, i.project, i.confidence,
                        i.created_at, i.last_recalled_at, i.suspect_of,
-                       i.grounded_at, i.volatility_class, i.grounding_due,
-                       f.last_result AS falsifier_result, f.kind AS falsifier_kind,
                        (SELECT COUNT(*) FROM recall_events re WHERE re.insight_id = i.id)
                            AS recall_count
                 FROM insights i
-                LEFT JOIN falsifiers f
-                       ON f.claim_kind = 'insight' AND f.claim_id = i.id
                 WHERE {where_sql}
                 ORDER BY {order_sql}
                 LIMIT ? OFFSET ?
                 """,
                 params + [limit, offset],
             ).fetchall()
-            out_rows = []
-            for r in rows:
-                d = dict(r)
-                d["liveness"] = _liveness_stamp(
-                    d.pop("grounded_at", None), d.pop("volatility_class", None),
-                    d.pop("grounding_due", 0), d.pop("falsifier_result", None),
-                    d.pop("falsifier_kind", None),
-                )
-                out_rows.append(d)
+            out_rows = [dict(r) for r in rows]
             return {
                 "rows": out_rows,
                 "total": total,
@@ -9495,27 +9301,15 @@ async def query_principles(
             ).fetchone()[0]
             rows = conn.execute(
                 f"""
-                SELECT p.id, p.content, p.project, p.confidence, p.created_at, p.updated_at,
-                       p.grounded_at, p.volatility_class, p.grounding_due,
-                       f.last_result AS falsifier_result, f.kind AS falsifier_kind
+                SELECT p.id, p.content, p.project, p.confidence, p.created_at, p.updated_at
                 FROM insights p
-                LEFT JOIN falsifiers f
-                       ON f.claim_kind = 'principle' AND f.claim_id = p.id
                 {where_sql}
                 ORDER BY p.confidence DESC, p.updated_at DESC
                 LIMIT ? OFFSET ?
                 """,
                 params + [limit, offset],
             ).fetchall()
-            out_rows = []
-            for r in rows:
-                d = dict(r)
-                d["liveness"] = _liveness_stamp(
-                    d.pop("grounded_at", None), d.pop("volatility_class", None),
-                    d.pop("grounding_due", 0), d.pop("falsifier_result", None),
-                    d.pop("falsifier_kind", None),
-                )
-                out_rows.append(d)
+            out_rows = [dict(r) for r in rows]
             conn.close()
             return {"rows": out_rows, "total": total, "limit": limit, "offset": offset}
         finally:

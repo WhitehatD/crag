@@ -17,8 +17,10 @@ Covers the 5 hardening gaps:
                the loop early-returns when config disables it (no boot needed).
   T_AUTH     — POST /capture/event 401/200 matrix via FastAPI TestClient with a
                monkeypatched token accessor.
-  T_BANNER   — _attach_stale_banner adds stale_banner for stale/revalidating,
-               omits it for fresh/aging/unverified; never suppresses the hit.
+  T_BANNER   — 2026-08-04: _attach_stale_banner/_liveness_stamp are DELETED
+               (THE-LOOP v2's retired liveness/staleness vocabulary, which
+               kept surfacing on every /recall hit for 3 weeks after being
+               declared retired). Regression guard: both stay gone.
   T_MIGR_034 — migration 034 applies + idempotent; embedding_model_version
                column present on claim_embeddings/insights/principles.
   T_STAMP    — claim_layer.persist_claims stamps embedding_model_version on the
@@ -381,25 +383,15 @@ def run_T_BANNER(temp_db: str):
     print("\n[T_BANNER]")
     daemon = _get_daemon(temp_db)
 
-    check("T_BAN_helper_present", hasattr(daemon, "_attach_stale_banner"),
-          "daemon missing _attach_stale_banner")
-
-    # stale -> banner present, includes verdict + timestamp; hit NOT suppressed.
-    item = {"id": 1, "content": "x"}
-    out = daemon._attach_stale_banner(item, {"verdict": "stale", "grounded_at": "2026-07-01T00:00:00+00:00"})
-    check("T_BAN_stale_has_banner", "stale_banner" in out, str(out))
-    check("T_BAN_stale_mentions_verdict", "stale" in out.get("stale_banner", ""), out.get("stale_banner"))
-    check("T_BAN_stale_mentions_ts", "2026-07-01" in out.get("stale_banner", ""), out.get("stale_banner"))
-    check("T_BAN_stale_not_suppressed", out.get("id") == 1 and out.get("content") == "x", str(out))
-
-    # revalidating -> banner present.
-    it2 = daemon._attach_stale_banner({"id": 2}, {"verdict": "revalidating", "grounded_at": None})
-    check("T_BAN_revalidating_has_banner", "stale_banner" in it2, str(it2))
-
-    # fresh / aging / unverified -> NO banner.
-    for verdict in ("fresh", "aging", "unverified"):
-        it = daemon._attach_stale_banner({"id": 9}, {"verdict": verdict, "grounded_at": "2026-07-16T00:00:00+00:00"})
-        check(f"T_BAN_no_banner_{verdict}", "stale_banner" not in it, str(it))
+    # 2026-08-04: _attach_stale_banner + _liveness_stamp DELETED entirely —
+    # THE-LOOP v2's own retired vocabulary (aging/revalidating/stale), which
+    # kept computing and surfacing a "stale_banner" on every /recall hit for
+    # three weeks after being declared retired. Regression guard: the helpers
+    # must be GONE, not just unused, so nothing can silently resurrect them.
+    check("T_BAN_helper_removed", not hasattr(daemon, "_attach_stale_banner"),
+          "daemon still has _attach_stale_banner -- should be fully deleted")
+    check("T_BAN_liveness_stamp_removed", not hasattr(daemon, "_liveness_stamp"),
+          "daemon still has _liveness_stamp -- should be fully deleted")
 
 
 # ---------------------------------------------------------------------------
