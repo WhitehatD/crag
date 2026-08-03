@@ -46,7 +46,10 @@ function parseId(raw) {
 }
 
 const HEALTH_COLOR = {
-  fresh: G, passing: G, stale: R, revalidating: Y, unverified: GRAY,
+  // THE-LOOP v2 vocabulary (2026-08-03): passing/failing/unchecked/no-check.
+  passing: G, failing: R, unchecked: Y, 'no-check': GRAY,
+  // Legacy grounding-v3 vocabulary, still possible on unmigrated data.
+  fresh: G, stale: R, revalidating: Y, unverified: GRAY,
 };
 function fmtHealth(h) {
   const c = HEALTH_COLOR[h] || GRAY;

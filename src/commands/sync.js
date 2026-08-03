@@ -383,8 +383,20 @@ async function syncMemory(args) {
   const creds = readCredentials();
   if (!creds || !creds.token) return memorySoftError('not logged in. Run crag login first.', asJson);
 
+  // THE-LOOP v2 (2026-08-03): /overview dropped trust_score/needs_you in favor
+  // of verification{pass_rate,...}/red_list. crag-cloud's snapshot schema is a
+  // separate service this build doesn't touch — keep the wire-compatible
+  // trust_score shape alive (computed from the new source) so an existing
+  // cloud consumer doesn't silently start receiving `undefined`, while also
+  // sending the new fields so cloud can migrate onto them when ready.
+  const v = overviewResp.verification;
+  const trustScore = v && typeof v.pass_rate === 'number'
+    ? { value: v.pass_rate, verified: v.passing, active_claims: v.passing + v.failing }
+    : null;
   const overview = {
-    trust_score: overviewResp.trust_score,
+    trust_score: trustScore,
+    verification: v,
+    red_list: overviewResp.red_list,
     counts: overviewResp.counts,
     today: overviewResp.today,
     generated_at: overviewResp.generated_at || new Date().toISOString(),

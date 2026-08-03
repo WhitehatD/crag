@@ -295,12 +295,19 @@ check("T3c idempotent: second run clears/enqueues nothing",
       rc2.get("cleared") == 0 and rc2.get("enqueued") == 0, f"{rc2}")
 
 # ===========================================================================
-print("\n== T3d: liveness multiplier visible + ordering flip ==")
+print("\n== T3d: liveness is informational-only, never rescores (2026-08-03) ==")
+# RESCORING REMOVED 2026-08-03: THE-LOOP v2 retired the aging/revalidating
+# verdict set and its TTL basis ("time is not evidence") — the 0.75 stale
+# multiplier was silently reordering every recall result by a design decided
+# against three weeks earlier (docs/THE-LOOP.md). `liveness` stays in the hit
+# (informational; existing clients still read verdict/details) but no longer
+# touches ranking — a stale hit with higher confidence still outranks a
+# lower-confidence one, exactly as if it carried no liveness row at all.
 conn = db()
-# S: higher confidence but STALE (falsifier last_result='fail') — pre-multiplier it wins
+# S: higher confidence, STALE (falsifier last_result='fail') — must still win.
 s_stale = seed_insight(conn, "quixotron unique liveness ranking probe", conf=1.0)
 set_falsifier(conn, s_stale, "endpoint", "curl -sf https://x/", "domain", last_result="fail")
-# F: lower confidence, unverified (multiplier 1.0)
+# F: lower confidence, unverified.
 f_fresh = seed_insight(conn, "quixotron unique liveness ranking probe", conf=0.9)
 conn.close()
 
@@ -311,20 +318,15 @@ hs, hf = by_id.get(s_stale), by_id.get(f_fresh)
 check("T3d both probes returned", hs is not None and hf is not None, f"ids={list(by_id)}")
 if hs and hf:
     bd = hs.get("breakdown", {})
-    check("T3d stale hit breakdown shows multiplier 0.75",
-          bd.get("liveness_multiplier") == scoring.LIVENESS_MULT_STALE and bd.get("liveness_verdict") == "stale",
-          f"breakdown={bd}")
-    check("T3d stale hit breakdown shows pre-liveness score",
-          "score_pre_liveness" in bd and abs(bd["score_pre_liveness"] * 0.75 - hs["score"]) < 0.001,
-          f"breakdown={bd} score={hs['score']}")
-    check("T3d multiplier math correct (score = pre * 0.75)",
-          abs(hs["score"] - round(bd.get("score_pre_liveness", 0) * 0.75, 4)) < 0.001,
-          f"score={hs['score']} pre={bd.get('score_pre_liveness')}")
-    check("T3d ordering flips: fresh(conf .9) outranks stale(conf 1.0)",
-          hf["score"] > hs["score"],
-          f"fresh={hf['score']} stale={hs['score']} (pre-stale={bd.get('score_pre_liveness')})")
-    check("T3d fresh hit multiplier is 1.0 in breakdown",
+    check("T3d stale hit still reports liveness_verdict='stale' (informational)",
+          bd.get("liveness_verdict") == "stale", f"breakdown={bd}")
+    check("T3d stale hit multiplier is 1.0 (no rescoring)",
+          bd.get("liveness_multiplier") == 1.0, f"breakdown={bd}")
+    check("T3d fresh hit multiplier is also 1.0 in breakdown",
           hf.get("breakdown", {}).get("liveness_multiplier") == 1.0, f"{hf.get('breakdown')}")
+    check("T3d ordering NOT flipped: higher-confidence stale outranks lower-confidence fresh",
+          hs["score"] >= hf["score"],
+          f"stale={hs['score']} fresh={hf['score']} (rescoring must not invert hybrid-score order)")
 
 # ===========================================================================
 # T7a — REWRITTEN for WS3a: /save_batch was deleted (zero consumers; WS2 already

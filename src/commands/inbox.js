@@ -4,10 +4,12 @@
  * `crag inbox` — the needs-you review queue.
  *
  * A thin client of the crag-anchor daemon's GET /inbox aggregate endpoint.
- * Lists items awaiting a human decision (t2 dispositions, grounding proposals,
- * contradictions, stale rules) with id / kind / title / why. Read-only: this
- * task ships the cockpit VIEW only — approve/reject mutation is via the console
- * or MCP for now. `--json` prints the raw contract JSON for scripting.
+ * Lists items awaiting a human decision — THE-LOOP v2's red list (failing
+ * assertions) first, then human/agent-tier dispositions, contradictions,
+ * stale rules, and synced candidates — with id / kind / title / why.
+ * Read-only: this command ships the cockpit VIEW only — approve/reject
+ * mutation is via the console or MCP for now. `--json` prints the raw
+ * contract JSON for scripting.
  *
  * NOT part of the deterministic compile path — see cockpit-client.js.
  */
@@ -25,10 +27,12 @@ function projectFlag(args) {
 }
 
 const KIND_LABEL = {
-  t2_disposition: 'disposition',
-  grounding_proposal: 'grounding',
+  red_assertion: 'red assertion',
+  t2_disposition: 'disposition (human)',
+  t1_disposition: 'disposition (agent)',
   contradiction: 'contradiction',
   stale_rule: 'stale rule',
+  synced_candidate: 'synced candidate',
 };
 
 async function inbox(args) {

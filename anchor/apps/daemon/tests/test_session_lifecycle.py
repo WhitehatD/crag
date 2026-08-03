@@ -48,6 +48,7 @@ MIGRATIONS = [
     "031_grounding_v3_claim_layer.sql",
     "032_grounding_v3_rev3.sql",
     "033_disposition_engine.sql",
+    "036_assertions.sql",
 ]
 
 for p in (str(DB_DIR), str(DAEMON_DIR)):
@@ -183,7 +184,7 @@ def test_empty():
           str(st["needs_you_top"]))
     check("T_EMPTY_start_no_last_session", st["last_session"] is None, str(st["last_session"]))
     check("T_EMPTY_start_overview_reused",
-          st["overview"]["trust_score"]["value"] is None, str(st["overview"]["trust_score"]))
+          st["overview"]["verification"]["pass_rate"] is None, str(st["overview"]["verification"]))
     en = sl.build_session_end(conn)
     check("T_EMPTY_end_shape",
           set(en) >= {"recorded", "captured_today", "verified_today",
@@ -204,7 +205,11 @@ def test_start_seeded():
     conn.execute(
         "INSERT INTO sessions (project, date, accomplished, next_steps, created_at) "
         "VALUES ('infra', ?, 'shipped the loop', 'wire hooks', ?)", (TODAY, ISO))
-    # 4 t2 dispositions (so ranking + cap-to-3 is observable) + a proposal.
+    # 4 t2 dispositions (so ranking + cap-to-3 is observable) + a legacy
+    # resolution_proposal — the latter is from the RETIRED grounding-v2
+    # worker (gated off 2026-08-03) and must be EXCLUDED from the inbox, not
+    # just uncounted (mixing 1000+ stale rows into "needs you" would drown
+    # the real signal — see aggregates.build_inbox's docstring).
     for i in range(4):
         conn.execute(
             "INSERT INTO insights_staging (source, project, payload, status, tier, reason, created_at) "
@@ -219,8 +224,9 @@ def test_start_seeded():
     check("T_START_last_session", st["last_session"] is not None
           and st["last_session"]["accomplished"] == "shipped the loop", str(st["last_session"]))
     check("T_START_needs_capped_3", len(st["needs_you_top"]) == 3, str(len(st["needs_you_top"])))
-    check("T_START_needs_total_5", st["needs_you_total"] == 5, str(st["needs_you_total"]))
-    # t2 dispositions rank ahead of the proposal — top item must be a disposition.
+    check("T_START_needs_total_4_proposal_excluded", st["needs_you_total"] == 4, str(st["needs_you_total"]))
+    kinds = [i["kind"] for i in st["needs_you_top"]]
+    check("T_START_proposal_not_present", "grounding_proposal" not in kinds, str(kinds))
     check("T_START_ranked_t2_first",
           st["needs_you_top"][0]["kind"] == "t2_disposition", str(st["needs_you_top"][0]))
     shape_ok = all({"id", "kind", "title", "why"} <= set(i) for i in st["needs_you_top"])
@@ -231,16 +237,17 @@ def test_start_seeded():
 
 
 def test_start_stale_rules():
-    """rules_stale_count counts stale_rule inbox items (drifted compiled rules)."""
+    """rules_stale_count counts stale_rule inbox items (a compiled rule whose
+    assertion coverage went failing)."""
     path = _build_temp_db()
     conn = db(path)
-    # A live principle with no claims → claim_health 'unverified', not stale.
+    # A live principle with no source_insights → claim_health 'no-check', not stale.
     conn.execute("INSERT INTO principles (id, content, confidence, created_at) VALUES (1,'r',0.9,?)", (ISO,))
     conn.commit()
     st = sl.build_session_start(conn)
     check("T_START_stale_count_present", "rules_stale_count" in st and isinstance(st["rules_stale_count"], int),
           str(st.get("rules_stale_count")))
-    # unverified is NOT stale, so count is 0 here.
+    # no-check is NOT stale (only 'failing' is), so count is 0 here.
     check("T_START_stale_count_zero", st["rules_stale_count"] == 0, str(st["rules_stale_count"]))
     conn.close()
     os.unlink(path)
@@ -252,11 +259,17 @@ def test_start_stale_rules():
 def test_end_seeded():
     path = _build_temp_db()
     conn = db(path)
-    # today's captured / promoted (mirror aggregates seeding).
+    # today's captured / promoted. captured now counts straight from
+    # `insights` (capture is sacred — every save lands there directly), NOT
+    # `insights_staging` (that table is a write-rejection quarantine now, see
+    # aggregates._today_activity's docstring).
     conn.execute(
-        "INSERT INTO insights_staging (source, project, payload, status, tier, created_at) "
-        "VALUES ('gate','infra','{}','pending','t0',?)", (ISO,))
-    conn.execute("INSERT INTO principles (content, confidence, created_at) VALUES ('p',0.9,?)", (ISO,))
+        "INSERT INTO insights (content, project, status, created_at) "
+        "VALUES ('captured today','infra','active',?)", (ISO,))
+    # project scoped to 'infra' too — _today_activity's promoted/captured
+    # counts are now project-filtered (2026-08-03 fix: the pre-cutover
+    # version accepted a `project` param but silently ignored it for both).
+    conn.execute("INSERT INTO principles (content, project, confidence, created_at) VALUES ('p','infra',0.9,?)", (ISO,))
     conn.commit()
 
     en = sl.build_session_end(conn, project="infra", session_id="uuid-123", summary="did work")

@@ -24,8 +24,9 @@ Design invariants (mirror aggregates.py EXACTLY):
 - FAIL-SOFT: a missing table or unmigrated DB yields empty/degraded data, never
   a 500. The end-capture path in particular is fail-open — a hook must never
   break the user's session.
-- NO NEW VERDICT LOGIC: everything trust/claim-related is reused from
-  aggregates (which reuses claim_layer). One source of truth.
+- NO NEW VERDICT LOGIC: everything verification-related is reused from
+  aggregates (which reuses THE-LOOP v2's assertions model, 2026-08-03 cutover).
+  One source of truth.
 
 The daemon owns HTTP concerns (executor offload); this module owns the data.
 `router` is mounted by engine_daemon.py right after the aggregates router.
@@ -71,7 +72,9 @@ def _now_iso() -> str:
 
 def build_session_start(conn, project: Optional[str] = None) -> dict:
     """The context payload injected at session start. ONE composed round-trip:
-      - overview: the full cockpit aggregate (trust, counts, today, needs-you)
+      - overview: the full cockpit aggregate (counts, assertion verification,
+        red-list size, today's activity — no trust_score, no needs_you count;
+        THE-LOOP v2, 2026-08-03)
       - needs_you_top: the first 3 true-t2-ish inbox items (human-decision
         surface), each self-describing (title + why) so the harness can render
         them as plain markdown
@@ -82,15 +85,23 @@ def build_session_start(conn, project: Optional[str] = None) -> dict:
     inbox = _aggregates.build_inbox(conn, project, limit=50)
     items = inbox.get("items", [])
 
-    # "true-t2-ish": the items that genuinely await a human — t2 dispositions
-    # and grounding proposals rank first (they block the loop), then the rest.
+    # "true-t2-ish": the items that genuinely await a human. A red (failing)
+    # assertion ranks first — THE-LOOP v2's red list is the thing that blocks
+    # trust in the loop itself — then human-required dispositions, then
+    # contradictions, then everything else. (Rewired 2026-08-03: the old
+    # "grounding_proposal" kind no longer exists — it was the retired
+    # grounding-v2 worker's output.)
     def _rank(i: dict) -> int:
         k = i.get("kind")
-        if k == "t2_disposition":
+        if k == "red_assertion":
             return 0
-        if k == "grounding_proposal":
+        if k == "t2_disposition":
             return 1
-        return 2
+        if k == "contradiction":
+            return 2
+        if k == "t1_disposition":
+            return 3
+        return 4
 
     ranked = sorted(items, key=_rank)
     needs_you_top = [

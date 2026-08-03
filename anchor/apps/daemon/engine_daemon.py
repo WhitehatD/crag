@@ -136,6 +136,22 @@ _LEGACY_CLAIM_LAYER_ENABLED = os.environ.get(
     "CRAG_ANCHOR_LEGACY_CLAIM_LAYER", ""
 ).strip().lower() in ("1", "true", "yes", "on")
 
+# Grounding v2's worker pool + sweep loop (Tier-B author/reground pipeline)
+# implement the volatility-TTL / aging-revalidating verdict design THE-LOOP v2
+# retires ("time is not evidence" — docs/THE-LOOP.md:501-502). Unlike the
+# claim-layer decomposer above, this pipeline was never gated — it started
+# unconditionally at every boot and spent real LLM calls continuously on a
+# design decided against three weeks earlier (found 2026-08-03 full-codebase
+# rot audit). OFF by default; set to re-enable only if something still
+# genuinely needs the legacy Tier-B author/resolve path during a migration
+# window. This does NOT gate grounding_queue_v2.py itself (confirmed live
+# infrastructure reused by capture/session_lifecycle/memory_sync/write_gate)
+# or Memory Sync's own candidate-promotion sweep, which piggybacks on the
+# same loop task but is an unrelated, still-live concern.
+_GROUNDING_V2_WORKERS_ENABLED = os.environ.get(
+    "CRAG_ANCHOR_GROUNDING_V2_WORKERS", ""
+).strip().lower() in ("1", "true", "yes", "on")
+
 # Memory Sync v1: cross-device principle sync with LOCAL re-verification.
 # "Insights and principles sync; truth does not." Fail-soft: absent module ->
 # /sync/export + /sync/import simply don't mount.
@@ -649,19 +665,16 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
                 item["liveness"] = _liv
                 # Rev-5 §5.5 — server-side stale banner (never suppresses the hit).
                 _attach_stale_banner(item, _liv)
-                # WS2 T3d — consume the grounding verdict in ranking. Transparent,
-                # post-score multiplier (stale ×0.75, revalidating ×0.90; else ×1.0).
-                # Recorded in the breakdown so the score change is never a black box.
-                _mult = scoring.liveness_multiplier(_liv.get("verdict"))
-                if _mult != 1.0:
-                    _pre = item["score"]
-                    item["score"] = round(_pre * _mult, 4)
-                    _breakdown["liveness_verdict"] = _liv.get("verdict")
-                    _breakdown["liveness_multiplier"] = _mult
-                    _breakdown["score_pre_liveness"] = _pre
-                else:
-                    _breakdown["liveness_verdict"] = _liv.get("verdict")
-                    _breakdown["liveness_multiplier"] = 1.0
+                # RESCORING REMOVED (2026-08-03): THE-LOOP v2 retires the
+                # aging/revalidating verdict set and its TTL basis ("time is not
+                # evidence") — this multiplier was silently reordering every
+                # recall result by a design decided against three weeks earlier.
+                # The `liveness` field above is left in place (informational,
+                # still read by existing clients); only the RANKING effect is
+                # cut. Ranking now reflects hybrid score alone, same as an
+                # assertion-backed claim with no liveness row at all.
+                _breakdown["liveness_verdict"] = _liv.get("verdict")
+                _breakdown["liveness_multiplier"] = 1.0
                 # Grounding v3: claims_summary per hit (additive; never mutates the
                 # existing liveness/score contract). Fail-soft — a missing claims
                 # table or any error just omits the field. Cheap: one indexed join.
@@ -1969,7 +1982,7 @@ async def _grounding_worker_loop(worker_id: int) -> None:
     loop = asyncio.get_event_loop()
     while True:
         try:
-            if not _GROUNDING_V2:
+            if not (_GROUNDING_V2 and _GROUNDING_V2_WORKERS_ENABLED):
                 await asyncio.sleep(_GROUNDING_WORKER_SLEEP_S * 6)
                 continue
 
@@ -2031,7 +2044,7 @@ async def _grounding_sweep_loop() -> None:
     loop = asyncio.get_event_loop()
     while True:
         try:
-            if _GROUNDING_V2:
+            if _GROUNDING_V2 and _GROUNDING_V2_WORKERS_ENABLED:
                 def _sweep():
                     conn = get_db()
                     try:
@@ -2219,7 +2232,11 @@ async def lifespan(app: FastAPI):
     if _GROUNDING_V2:
         # Startup recovery: a previous process that died mid-job leaves rows
         # stuck in status='running' forever (observed 2026-07-06: 2 jobs from
-        # the prior day). Reset them to pending before workers start.
+        # the prior day). Reset them to pending before workers start. Kept
+        # UNCONDITIONAL (not gated by _GROUNDING_V2_WORKERS_ENABLED below) —
+        # grounding_queue_v2 is shared job-queue infrastructure reused by
+        # capture/session_lifecycle/memory_sync/write_gate, so orphan cleanup
+        # stays useful even with the legacy author/resolve workers disabled.
         def _recover():
             conn = get_db()
             try:
@@ -2233,10 +2250,25 @@ async def lifespan(app: FastAPI):
                 logger.info("startup: recovered %d orphaned grounding job(s)", recovered)
         except Exception as _rexc:
             logger.warning("startup: orphaned-job recovery failed: %s", _rexc)
-        for _wid in range(_GROUNDING_WORKER_CONCURRENCY):
-            asyncio.create_task(_grounding_worker_loop(_wid))
-        asyncio.create_task(_grounding_sweep_loop())  # A5 — autoresolve backlog sweep
-        logger.info("grounding v2 workers started (concurrency=%d)", _GROUNDING_WORKER_CONCURRENCY)
+        # Worker pool + sweep loop implement the Tier-B author/reground
+        # pipeline THE-LOOP v2 retires — OFF by default (see
+        # _GROUNDING_V2_WORKERS_ENABLED above). Confirmed 2026-08-03: these
+        # started unconditionally at every boot and ran continuously,
+        # spending real LLM calls on a design decided against three weeks
+        # earlier.
+        if _GROUNDING_V2_WORKERS_ENABLED:
+            for _wid in range(_GROUNDING_WORKER_CONCURRENCY):
+                asyncio.create_task(_grounding_worker_loop(_wid))
+            asyncio.create_task(_grounding_sweep_loop())  # A5 — autoresolve backlog sweep
+            logger.info("grounding v2 workers started (concurrency=%d)", _GROUNDING_WORKER_CONCURRENCY)
+        else:
+            # Sweep loop still starts even when workers are disabled — it also
+            # drives Memory Sync's independent candidate-promotion pass (see
+            # _grounding_sweep_loop's internal _MEMORY_SYNC branch, unaffected
+            # by this flag).
+            asyncio.create_task(_grounding_sweep_loop())
+            logger.info("grounding v2 workers DISABLED (CRAG_ANCHOR_GROUNDING_V2_WORKERS unset) — "
+                        "sweep loop still runs for Memory Sync candidate promotion only")
     # REV 6/8 — in-process autonomic capture task. Stored (not fire-and-forget)
     # so it can be cancelled cleanly on shutdown. Gated by config inside the loop.
     _capture_task = None
@@ -2273,7 +2305,10 @@ try:
     _aggregates.bind(
         get_db=get_db,
         table_exists=_table_exists,
+        # LEGACY — kept only for Memory Sync v1 candidate-verdict display.
         claim_layer=(_claim_layer if _CLAIM_LAYER else None),
+        # THE-LOOP v2 — the live verdict source for trust/rules/lineage.
+        assertions=(_assertions if _ASSERTIONS else None),
         # Memory Sync v1 — surface this device's stable id in /overview.
         device_id=(_device_identity.get_device_id(DB_PATH) if _MEMORY_SYNC else None),
     )

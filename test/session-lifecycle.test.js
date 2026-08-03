@@ -66,8 +66,9 @@ test('renderContextMarkdown: full payload renders every section, no ANSI', () =>
   const { renderContextMarkdown } = require('../src/commands/session');
   const md = renderContextMarkdown({
     overview: {
-      trust_score: { value: 0.5, verified: 1, active_claims: 2 },
-      counts: { insights: 3, principles: 1, claims: 2 },
+      verification: { pass_rate: 0.5, passing: 1, failing: 1, unchecked: 0 },
+      red_list: { size: 1 },
+      counts: { insights: 3, principles: 1, assertions: 2 },
       today: { captured: 1, verified: 0, promoted: 0 },
     },
     needs_you_top: [{ id: 'x', kind: 't2_disposition', title: 'T', why: 'W' }],
@@ -76,7 +77,8 @@ test('renderContextMarkdown: full payload renders every section, no ANSI', () =>
     last_session: { date: '2026-07-16', accomplished: 'A', next_steps: 'N' },
   });
   assert.ok(md.startsWith('## crag session context'));
-  assert.ok(md.includes('Trust: 50%'));
+  assert.ok(md.includes('Pass rate: 50%'));
+  assert.ok(md.includes('Red list: 1 failing assertion'));
   assert.ok(md.includes('T — W'));
   assert.ok(md.includes('4 total'));
   assert.ok(md.includes('2 compiled rule(s)'));
@@ -88,8 +90,9 @@ test('renderContextMarkdown: full payload renders every section, no ANSI', () =>
 test('renderContextMarkdown: empty payload degrades to dashes/zeros', () => {
   const { renderContextMarkdown } = require('../src/commands/session');
   const md = renderContextMarkdown({ overview: {}, needs_you_top: [] });
-  assert.ok(md.includes('Trust: —'));
+  assert.ok(md.includes('Pass rate: —'));
   assert.ok(md.includes('Needs you: 0 (all clear)'));
+  assert.ok(!md.includes('Red list:'), 'no red_list.size -> no red-list line at all');
   assert.ok(!md.includes('Last session'));
 });
 
@@ -188,8 +191,9 @@ test('session-end plain with dead daemon: friendly hint, exit 1', () => {
 const START_PAYLOAD = {
   ok: true,
   overview: {
-    trust_score: { value: 0.667, verified: 2, active_claims: 3 },
-    counts: { insights: 5, principles: 2, claims: 3 },
+    verification: { pass_rate: 0.667, passing: 2, failing: 0, unchecked: 1 },
+    red_list: { size: 0 },
+    counts: { insights: 5, principles: 2, assertions: 3 },
     today: { captured: 1, verified: 0, promoted: 1 },
   },
   needs_you_top: [{ id: 'disposition:1', kind: 't2_disposition', title: 'Approve me', why: 'T2.' }],
@@ -255,14 +259,14 @@ const lifecycleTestsDone = (async () => {
     const parsed = JSON.parse(r.stdout.trim()); // single JSON line, nothing else
     assert.strictEqual(parsed.hookSpecificOutput.hookEventName, 'SessionStart');
     const ctx = parsed.hookSpecificOutput.additionalContext;
-    assert.ok(ctx.includes('Trust: 67%'), ctx);
+    assert.ok(ctx.includes('Pass rate: 67%'), ctx);
     assert.ok(ctx.includes('Approve me'), ctx);
   });
 
   await testAsync('session-start plain: human block with trust + last session', async () => {
     const r = runCrag(['session-start'], { CRAG_ANCHOR_URL: url });
     assert.strictEqual(r.rc, 0, r.stderr);
-    assert.ok(r.stdout.includes('Trust: 67%'), r.stdout);
+    assert.ok(r.stdout.includes('Pass rate: 67%'), r.stdout);
     assert.ok(r.stdout.includes('Last session (2026-07-16): shipped'), r.stdout);
   });
 

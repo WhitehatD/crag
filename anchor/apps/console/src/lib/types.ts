@@ -198,12 +198,16 @@ export interface Slo {
 
 // --- v3 read-model shapes (aggregates.py) -----------------------------------
 
+// THE-LOOP v2 (2026-08-03): /overview dropped trust_score/needs_you in favor
+// of verification{pass_rate,...}/red_list — a failing assertion is named, not
+// smoothed into a score. See anchor/apps/daemon/aggregates.py.
 export interface Overview {
   ok: boolean;
-  trust_score: { value: number | null; verified: number; active_claims: number };
-  counts: { insights: number; principles: number; claims: number };
-  needs_you: { total: number };
+  verification: { pass_rate: number | null; passing: number; failing: number; unchecked: number };
+  counts: { insights: number; principles: number; assertions: number };
+  red_list: { size: number };
   today: { captured: number; verified: number; promoted: number };
+  last_check_at: string | null;
   health: { daemon: string };
   generated_at: string;
 }
@@ -213,9 +217,10 @@ export interface ProjectRow {
   is_global: boolean;
   insights: number;
   principles: number;
-  claims: number;
-  verified: number;
-  trust: number | null;
+  assertions: number;
+  passing: number;
+  failing: number;
+  pass_rate: number | null;
 }
 
 export interface ProjectsResponse {

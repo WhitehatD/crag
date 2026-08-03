@@ -11,16 +11,17 @@ import { ViewHeader, TeachingEmpty, Skeleton } from "../components/explain";
 import type { Overview, ProjectsResponse, ProjectRow } from "../lib/types";
 
 // Memory — the v3 cockpit. One decision: "is my memory healthy, and where is it
-// not." Everything renders from the shipped read-model: /overview (trust hero,
-// counts, today) + /projects (per-project + machine-global breakdown). Zero fake
-// data; a fresh install shows teaching empties, never blank panels.
+// not." Everything renders from the shipped read-model: /overview (pass-rate
+// hero, counts, today, red list) + /projects (per-project + machine-global
+// breakdown). Zero fake data; a fresh install shows teaching empties, never
+// blank panels. (THE-LOOP v2, 2026-08-03: pass rate replaced trust_score.)
 
 function pct(v: number | null | undefined): string {
   if (v === null || v === undefined) return "—";
   return `${Math.round(v * 100)}%`;
 }
 
-// A slim horizontal trust bar (verified fraction of that scope's claims).
+// A slim horizontal bar for a scope's assertion pass rate.
 function TrustBar({ value }: { value: number | null }) {
   const v = value ?? 0;
   const tone =
@@ -48,15 +49,16 @@ function ProjectCard({ p }: { p: ProjectRow }) {
             universal
           </Chip>
         )}
-        <span className="num ml-auto text-[13px]" style={{ color: trustColor(p.trust) }}>
-          {pct(p.trust)}
+        <span className="num ml-auto text-[13px]" style={{ color: trustColor(p.pass_rate) }}>
+          {pct(p.pass_rate)}
         </span>
       </div>
-      <TrustBar value={p.trust} />
+      <TrustBar value={p.pass_rate} />
       <div className="num flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-[var(--color-muted)]">
         <span>{p.insights.toLocaleString()} insights</span>
         <span>{p.principles.toLocaleString()} principles</span>
-        <span>{p.claims.toLocaleString()} claims</span>
+        <span>{p.assertions.toLocaleString()} assertions</span>
+        {p.failing > 0 && <span className="text-[var(--color-red)]">{p.failing.toLocaleString()} failing</span>}
         <span className="opacity-70">{corpus.toLocaleString()} corpus</span>
       </div>
     </div>
@@ -82,10 +84,11 @@ export default function Memory() {
     refetchInterval: 30000,
   });
 
-  const trust = overview.data?.trust_score;
+  // THE-LOOP v2 (2026-08-03): no trust_score/needs_you — pass rate + red list.
+  const verification = overview.data?.verification;
   const counts = overview.data?.counts;
   const today = overview.data?.today;
-  const needsYou = overview.data?.needs_you.total ?? 0;
+  const redListSize = overview.data?.red_list.size ?? 0;
 
   return (
     <div className="space-y-5">
@@ -105,19 +108,20 @@ export default function Memory() {
         }
         about={
           <>
-            <b>Trust</b> is the single number this product exists to raise: the
-            verified fraction of active claims (a claim counts as verified when its
-            liveness verdict is <b>fresh</b> or <b>axiomatic</b>). Below it, the
-            corpus counts and today's loop activity; then a per-project breakdown so
-            you can see <i>where</i> memory is strong and where it has drifted. The
-            <b> machine-global</b> row is the universal layer — insights and rules
-            not scoped to any single project.
+            <b>Pass rate</b> is the fraction of checked assertions currently
+            passing (an assertion is an executable check authored at save
+            time — see docs/THE-LOOP.md). A failing assertion is named in the
+            red list below, never smoothed into this number. Below it, the
+            corpus counts and today's loop activity; then a per-project
+            breakdown so you can see <i>where</i> memory is strong and where
+            it has drifted. The<b> machine-global</b> row is the universal
+            layer — insights and rules not scoped to any single project.
           </>
         }
       />
 
-      {/* Trust hero — big, calm, the one number. */}
-      <Section title="Trust">
+      {/* Pass-rate hero — big, calm, the one number. */}
+      <Section title="Pass rate">
         {overview.isLoading ? (
           <Skeleton rows={2} />
         ) : (
@@ -125,18 +129,18 @@ export default function Memory() {
             <div>
               <div
                 className="num text-6xl leading-none tracking-tight"
-                style={{ color: trustColor(trust?.value ?? null) }}
+                style={{ color: trustColor(verification?.pass_rate ?? null) }}
               >
-                {pct(trust?.value)}
+                {pct(verification?.pass_rate)}
               </div>
               <div className="mt-2 num text-[12px] text-[var(--color-muted)]">
-                {(trust?.verified ?? 0).toLocaleString()} verified of{" "}
-                {(trust?.active_claims ?? 0).toLocaleString()} active claims
+                {(verification?.passing ?? 0).toLocaleString()} passing /{" "}
+                {(verification?.failing ?? 0).toLocaleString()} failing /{" "}
+                {(verification?.unchecked ?? 0).toLocaleString()} unchecked
               </div>
-              {trust?.value != null && trust.value < 0.4 && (
-                <div className="mt-1 text-[12px] text-[var(--color-muted)]">
-                  Trust ramps as claims verify against reality — new corpora
-                  start low. Run grounding to raise it.
+              {redListSize > 0 && (
+                <div className="mt-1 text-[12px] text-[var(--color-red)]">
+                  {redListSize.toLocaleString()} failing assertion(s) — see the red list.
                 </div>
               )}
             </div>
@@ -149,7 +153,7 @@ export default function Memory() {
                 label="Principles"
                 value={(counts?.principles ?? 0).toLocaleString()}
               />
-              <StatCard label="Claims" value={(counts?.claims ?? 0).toLocaleString()} />
+              <StatCard label="Assertions" value={(counts?.assertions ?? 0).toLocaleString()} />
             </div>
           </div>
         )}
@@ -178,12 +182,12 @@ export default function Memory() {
           <div
             className="flex h-full flex-col rounded-[12px] border px-4 py-3 transition-colors hover:border-[var(--color-focus)]"
             style={{
-              borderColor: needsYou > 0 ? "var(--color-amber)" : "var(--color-border)",
+              borderColor: redListSize > 0 ? "var(--color-amber)" : "var(--color-border)",
             }}
           >
             <div className="flex items-center gap-1.5">
               <span className="text-[11px] uppercase tracking-wide text-[var(--color-muted)]">
-                Needs you
+                Red list
               </span>
               <span className="ml-auto text-[var(--color-muted)] opacity-60" aria-hidden>
                 ↗
@@ -191,12 +195,12 @@ export default function Memory() {
             </div>
             <div
               className="num mt-1 text-2xl leading-none"
-              style={{ color: needsYou > 0 ? "var(--color-amber)" : "var(--color-brand)" }}
+              style={{ color: redListSize > 0 ? "var(--color-amber)" : "var(--color-brand)" }}
             >
-              {needsYou.toLocaleString()}
+              {redListSize.toLocaleString()}
             </div>
             <div className="mt-1 text-[11px] text-[var(--color-muted)]">
-              {needsYou > 0 ? "awaiting your judgment" : "nothing needs you"}
+              {redListSize > 0 ? "failing assertions awaiting review" : "nothing failing"}
             </div>
           </div>
         </Link>
@@ -209,7 +213,7 @@ export default function Memory() {
         ) : (projects.data?.projects.length ?? 0) === 0 && !projects.data?.global ? (
           <TeachingEmpty title="No projects yet">
             Once the engine captures its first insights, each project scope appears
-            here with its own trust score and corpus counts. The machine-global row
+            here with its own pass rate and corpus counts. The machine-global row
             holds anything not scoped to a project.
           </TeachingEmpty>
         ) : (

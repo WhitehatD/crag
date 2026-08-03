@@ -47,15 +47,19 @@ function projectFlag(args) {
  */
 function renderContextMarkdown(data) {
   const ov = data.overview || {};
-  const trust = ov.trust_score || {};
+  // THE-LOOP v2 (2026-08-03): no trust_score — pass rate + red list instead,
+  // so a failing assertion is named, never smoothed into an average.
+  const verification = ov.verification || {};
+  const redList = ov.red_list || {};
   const counts = ov.counts || {};
   const today = ov.today || {};
   const lines = [];
   lines.push('## crag session context');
 
-  const pct = typeof trust.value === 'number' ? `${Math.round(trust.value * 100)}%` : '—';
-  lines.push(`- Trust: ${pct} (${trust.verified || 0} verified / ${trust.active_claims || 0} active claims)`);
-  lines.push(`- Corpus: ${counts.insights || 0} insights · ${counts.principles || 0} principles · ${counts.claims || 0} claims`);
+  const pct = typeof verification.pass_rate === 'number' ? `${Math.round(verification.pass_rate * 100)}%` : '—';
+  lines.push(`- Pass rate: ${pct} (${verification.passing || 0} passing / ${verification.failing || 0} failing / ${verification.unchecked || 0} unchecked)`);
+  lines.push(`- Corpus: ${counts.insights || 0} insights · ${counts.principles || 0} principles · ${counts.assertions || 0} assertions`);
+  if (redList.size) lines.push(`- Red list: ${redList.size} failing assertion(s) — run \`crag inbox\``);
   lines.push(`- Today: captured ${today.captured || 0} · verified ${today.verified || 0} · promoted ${today.promoted || 0}`);
 
   const needs = Array.isArray(data.needs_you_top) ? data.needs_you_top : [];
