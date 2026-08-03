@@ -108,15 +108,19 @@ def _seed(conn: sqlite3.Connection) -> None:
         (ISO, ISO),
     )
 
-    # --- principles ---------------------------------------------------------
+    # --- principles (2026-08-03: rule-marked insights, migration 037) -------
     conn.execute(
-        "INSERT INTO principles (id, project, content, confidence, tags, created_at, updated_at) "
-        "VALUES (1,'infra','Never kill the breathing cord mid-session.',0.9,'safety',?,?)",
+        "INSERT INTO insights (id, project, type, content, status, confidence, is_rule, "
+        "tags, created_at, updated_at) "
+        "VALUES (101,'infra','decision','Never kill the breathing cord mid-session.',"
+        "'active',0.9,1,'safety',?,?)",
         (ISO, ISO),
     )
     conn.execute(
-        "INSERT INTO principles (id, project, content, confidence, tags, created_at, updated_at) "
-        "VALUES (2,'infra','Evidence backs every claimed state change.',0.85,'verification',?,?)",
+        "INSERT INTO insights (id, project, type, content, status, confidence, is_rule, "
+        "tags, created_at, updated_at) "
+        "VALUES (102,'infra','decision','Evidence backs every claimed state change.',"
+        "'active',0.85,1,'verification',?,?)",
         (ISO, ISO),
     )
 
@@ -131,14 +135,16 @@ def _seed(conn: sqlite3.Connection) -> None:
     _seed_claim(conn, "claim-axiom", "trust is re-grounding, not a rising number", "P5_AXIOMATIC",
                 "pass")
 
-    # link a claim to insight 1 (core) so rollup health has something to chew on
+    # link a claim to insight 1 (core) so rollup health has something to chew on.
+    # 2026-08-03 (migration 037): a rule is an insight (is_rule=1) — its claim
+    # links live in insight_claims too, same table, no separate principle_claims.
     conn.execute(
         "INSERT INTO insight_claims (insight_id, claim_id, role, weight, created_at) "
         "VALUES (1, ?, 'core', 1.0, ?)", (c_pass, ISO),
     )
     conn.execute(
-        "INSERT INTO principle_claims (principle_id, claim_id, role, weight, created_at) "
-        "VALUES (1, ?, 'core', 1.0, ?)", (c_pass, ISO),
+        "INSERT INTO insight_claims (insight_id, claim_id, role, weight, created_at) "
+        "VALUES (101, ?, 'core', 1.0, ?)", (c_pass, ISO),
     )
 
     # --- one OPEN contradiction pair ----------------------------------------

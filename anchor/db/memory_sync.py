@@ -1,28 +1,47 @@
 # coding: utf-8
-"""Memory Sync v1 — cross-device principle sync with LOCAL re-verification.
+"""Memory Sync v1 — cross-device INSIGHT sync with LOCAL re-verification.
 
-DOCTRINE: "Insights and principles sync; truth does not." A principle learned
-on device A relays through the user's crag-cloud org and lands on device B as a
-CANDIDATE (status 'candidate', liveness verdict 'unverified-here', full
-provenance). It must pass device B's OWN grounding — its claims' falsifiers
-re-run against B's local reality — before it becomes compile-eligible on B or
-rides B's Gate requests. Device-specific claims naturally fail elsewhere and
-stay device-local. Naive sync replicates lies across environments; crag
-replicates hypotheses and re-verifies per environment.
+DOCTRINE: "Insights sync; truth does not." An insight learned on device A
+relays through the user's crag-cloud org and lands on device B as a CANDIDATE
+(sync_status='candidate', full provenance). It must earn local truth on B —
+its own assertions re-run against B's reality — before it is treated as a
+compiled rule here. Naive sync replicates lies across environments; crag
+replicates HYPOTHESES and re-verifies per environment.
+
+2026-08-03 REWRITE (migration 037): this used to sync `principles` and match
+them through the legacy claim pool (canonical_key/predicate_class). Principles
+collapsed into rule-marked insights, and the matching substrate is now THE-LOOP
+v2 assertions. The doctrine got SHARPER, not weaker, because the assertions
+schema was designed for exactly this and never wired up:
+
+  * What syncs: the STORY (insight content) + the ASSERTION SPECS (kind +
+    spec_json + the claim each one makes).
+  * What NEVER syncs: `state`, `last_outcome`, `last_run_at`, `last_receipt`,
+    `last_evidence`, `run_count`. A verdict is a local fact about a local
+    machine. You cannot ship an answer — only the check that produces one.
+  * Imported assertions land `trust='imported'`, `state='unchecked'`,
+    `origin_device=<sender>`. db/assertions.py's `due_for_reverify` and
+    `for_insight_ids` ALREADY refuse to auto-run imported `command_output`
+    (running someone else's command is the one thing that cannot be undone)
+    and already skip rows host-scoped to another device. The scan and the
+    executor enforce this; it is not a convention this module has to police.
+  * A `device:<id>` host_scope from the sender is REWRITTEN to that literal
+    scope on arrival, so it returns `unverifiable_here` on B rather than a
+    false failure — the schema's own stated contract.
 
 This module is a PURE builder pair (mirroring aggregates.py): every function
 takes an open sqlite3.Connection and returns plain dicts. The daemon owns HTTP
 concerns; this module owns the export/import data logic so it is trivially
 unit-tested without a running daemon.
 
-PAYLOAD CONTRACT (versioned): schema = "memory-sync/v1". See
-docs/memory-sync-v1.md for the full spec. The payload is ORG-AGNOSTIC and
-carries NO local filesystem paths — only principle text, atomic claims (text +
-canonical_key + predicate_class + primary entity), and per-row provenance.
+PAYLOAD CONTRACT (versioned): schema = "memory-sync/v2". ORG-AGNOSTIC and
+carries NO local filesystem paths in the story; a spec MAY carry a path, which
+is exactly why it also carries host_scope — see docs/memory-sync-v1.md.
 """
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 from datetime import datetime, timezone
@@ -30,13 +49,17 @@ from typing import Optional
 
 logger = logging.getLogger("crag-anchor")
 
-SYNC_SCHEMA = "memory-sync/v1"
+SYNC_SCHEMA = "memory-sync/v2"
 
-# Liveness verdict for a principle that arrived via sync and has NOT yet been
-# re-grounded on THIS device. Distinct from the claim-rollup verdicts
-# (fresh/aging/unverified/revalidating/stale/axiomatic) so a synced candidate
-# is never mistaken for a locally-unverified-but-native row.
-UNVERIFIED_HERE = "unverified-here"
+# Accepted on import for one release so a device still running v1 can hand off
+# to a device already on v2 (its principles are this device's rule-insights).
+SYNC_SCHEMA_LEGACY = "memory-sync/v1"
+
+# Status for an insight that arrived via sync and has NOT yet been re-proved
+# here. Distinct from insights.status (active/archived — the soft-delete axis)
+# ON PURPOSE: a synced candidate is still fully recallable (capture is sacred,
+# and read-threshold != inject-threshold), it just is not yet local truth.
+CANDIDATE = "candidate"
 
 
 def _now_iso() -> str:
@@ -45,8 +68,6 @@ def _now_iso() -> str:
 
 # ---------------------------------------------------------------------------
 # Content hashing — the import idempotency + conflict-detection key.
-# Mirrors claim_layer.normalize_claim_text (lowercase, strip punctuation,
-# collapse whitespace) so "the same assertion" hashes the same across devices.
 # ---------------------------------------------------------------------------
 _WS_RE = re.compile(r"\s+")
 _PUNCT_RE = re.compile(r"[^\w\s]")
@@ -67,12 +88,12 @@ def content_hash(text: str) -> str:
 # EXPORT — GET /sync/export?since=<cursor>
 # ===========================================================================
 #
-# Cursor = monotonic "<updated_at>|<id>" over principles. A device pulls
-# everything changed since its last-seen cursor. We export ONLY locally-active
-# principles (status='active'): a device never re-exports candidates it itself
-# imported (they carry origin_device_id != this device and are not 'active'
-# until locally verified — and once verified-and-active, exporting them is
-# correct: they've earned local truth here and can seed a THIRD device).
+# Cursor = monotonic "<updated_at>|<id>" over insights. We export only
+# RULE-marked, locally-true insights: `is_rule=1`, status='active',
+# sync_status IS NULL (never re-export another device's unproven candidate),
+# superseded_by IS NULL. A candidate that later earns local truth here HAS
+# sync_status cleared, and exporting it onward is then correct — it can seed a
+# third device on this device's own evidence.
 # ---------------------------------------------------------------------------
 
 def _parse_cursor(cursor: Optional[str]) -> tuple:
@@ -88,64 +109,60 @@ def _parse_cursor(cursor: Optional[str]) -> tuple:
     return (cursor, 0)
 
 
-def _make_cursor(updated_at: Optional[str], pid: int) -> str:
-    return f"{updated_at or ''}|{pid}"
+def _make_cursor(updated_at: Optional[str], iid: int) -> str:
+    return f"{updated_at or ''}|{iid}"
 
 
-def _principle_claims(conn, principle_id: int) -> list:
-    """The atomic claims backing a principle, in the org-agnostic export shape.
-    NO local paths: claim text + canonical_key + predicate_class + primary
-    entity (the falsifier B re-derives locally is entity-driven)."""
-    if not _table_exists(conn, "principle_claims") or not _table_exists(conn, "claims"):
+def _insight_assertions(conn, insight_id: int) -> list:
+    """The assertion SPECS backing an insight, in the org-agnostic export
+    shape. Ships the CHECK, never its answer: no state, no outcome, no
+    receipt, no evidence, no run_count. `host_scope` rides along so the
+    receiving device knows a device-pinned check is not for it."""
+    if not _table_exists(conn, "assertions"):
         return []
     rows = conn.execute(
-        """SELECT c.id, c.canonical_key, c.text, c.predicate_class,
-                  c.primary_entity, c.primary_entity_type, pc.role
-           FROM principle_claims pc JOIN claims c ON c.id = pc.claim_id
-           WHERE pc.principle_id = ? AND c.status = 'active'
-           ORDER BY c.id""",
-        (principle_id,),
+        """SELECT claim, proposition_fp, kind, spec_json, spec_version,
+                  substrate_fp, host_scope
+             FROM assertions
+            WHERE insight_id = ?
+            ORDER BY id""",
+        (insight_id,),
     ).fetchall()
-    out = []
-    for r in rows:
-        d = dict(r)
-        out.append({
-            "canonical_key": d["canonical_key"],
-            "text": d["text"],
-            "predicate_class": d["predicate_class"],
-            "primary_entity": d["primary_entity"],
-            "primary_entity_type": d["primary_entity_type"],
-            "role": d["role"],
-        })
-    return out
+    return [{
+        "claim": r["claim"],
+        "proposition_fp": r["proposition_fp"],
+        "kind": r["kind"],
+        "spec": r["spec_json"],
+        "spec_version": r["spec_version"],
+        "substrate_fp": r["substrate_fp"],
+        "host_scope": r["host_scope"],
+    } for r in rows]
 
 
 def build_export(conn, device_id: str, hostname: str,
                  since: Optional[str] = None, limit: int = 500) -> dict:
-    """Export principles + their atomic claims changed since `since`.
+    """Export rule-marked insights + their assertion SPECS changed since
+    `since`.
 
     Returns a versioned, org-agnostic payload:
       {schema, origin:{device_id, hostname}, generated_at, cursor,
-       principles:[{remote_id, content_hash, content, project, confidence,
-                    tags, updated_at, claims:[...]}]}
+       insights:[{remote_id, content_hash, content, project, tags, type,
+                  updated_at, assertions:[...]}]}
 
-    `cursor` is the monotonic high-water mark the caller stores and passes back
-    next time. Only status='active' principles are exported — a device shares
-    what it holds as local truth, never its own unverified candidates."""
+    `cursor` is the monotonic high-water mark the caller stores and passes
+    back next time."""
     cur_ts, cur_id = _parse_cursor(since)
 
-    if not _table_exists(conn, "principles"):
+    if not _table_exists(conn, "insights") or not _has_column(conn, "insights", "is_rule"):
         return _empty_export(device_id, hostname, since)
 
-    # Monotonic (updated_at, id) window. COALESCE updated_at→created_at so a row
-    # that never got an updated_at still sorts stably. String comparison on ISO
-    # timestamps is correct (canonical ISO-T, principle #121 — no datetime('now')
-    # mixing here; both sides are the same ISO text).
     rows = conn.execute(
-        """SELECT id, content, project, confidence, tags,
+        """SELECT id, content, project, tags, type,
                   COALESCE(updated_at, created_at) AS uat
-           FROM principles
-           WHERE status = 'active'
+           FROM insights
+           WHERE is_rule = 1
+             AND status = 'active'
+             AND sync_status IS NULL
              AND superseded_by IS NULL
              AND ( COALESCE(updated_at, created_at) > ?
                    OR ( COALESCE(updated_at, created_at) = ? AND id > ? ) )
@@ -154,19 +171,19 @@ def build_export(conn, device_id: str, hostname: str,
         (cur_ts, cur_ts, cur_id, max(1, min(limit, 1000))),
     ).fetchall()
 
-    principles = []
+    insights = []
     high_ts, high_id = cur_ts, cur_id
     for r in rows:
         d = dict(r)
-        principles.append({
+        insights.append({
             "remote_id": d["id"],
             "content_hash": content_hash(d["content"]),
             "content": d["content"],
             "project": d["project"],
-            "confidence": d["confidence"],
             "tags": d["tags"],
+            "type": d["type"],
             "updated_at": d["uat"],
-            "claims": _principle_claims(conn, d["id"]),
+            "assertions": _insight_assertions(conn, d["id"]),
         })
         high_ts, high_id = d["uat"], d["id"]
 
@@ -175,8 +192,8 @@ def build_export(conn, device_id: str, hostname: str,
         "origin": {"device_id": device_id, "hostname": hostname},
         "generated_at": _now_iso(),
         "cursor": _make_cursor(high_ts, high_id),
-        "count": len(principles),
-        "principles": principles,
+        "count": len(insights),
+        "insights": insights,
     }
 
 
@@ -187,7 +204,7 @@ def _empty_export(device_id: str, hostname: str, since: Optional[str]) -> dict:
         "generated_at": _now_iso(),
         "cursor": since or _make_cursor("", 0),
         "count": 0,
-        "principles": [],
+        "insights": [],
     }
 
 
@@ -195,51 +212,60 @@ def _empty_export(device_id: str, hostname: str, since: Optional[str]) -> dict:
 # IMPORT — POST /sync/import
 # ===========================================================================
 #
-# Accepts a build_export() payload from ANOTHER device. Rules (doctrine):
-#   (a) canonical-claim matching -> LINK, don't insert dupes;
-#   (b) new principles land status='candidate', verdict 'unverified-here',
-#       provenance columns set;
+# Rules (doctrine):
+#   (a) an identical local rule -> LINK (no-op), never a duplicate row;
+#   (b) new insights land sync_status='candidate' with provenance set;
 #   (c) NEVER mutate a local row that has local verification history —
-#       conflicts create candidates linked to the local row;
+#       a conflicting arrival becomes a candidate linked to the local row;
 #   (d) idempotent — re-importing the same payload is a no-op (dedup by
-#       origin_device_id + remote_id + content_hash).
+#       origin_device_id + sync_remote_id + sync_content_hash);
+#   (e) assertions arrive as SPECS ONLY, trust='imported', state='unchecked'.
 # ---------------------------------------------------------------------------
 
 def import_payload(conn, payload: dict, local_device_id: str,
-                   enqueue_grounding=None) -> dict:
+                   enqueue_checks=None) -> dict:
     """Import a sync payload from another device. Returns a summary dict:
-    {ok, imported, linked_existing, skipped_own, duplicate_noop, conflicts,
-     grounding_enqueued, candidate_ids}.
+    {ok, imported, skipped_own, duplicate_noop, matched_local, conflicts,
+     assertions_imported, checks_enqueued, candidate_ids}.
 
-    `enqueue_grounding(conn, "principle", pid)` is an optional callback the
-    daemon passes so imported candidates enter the LOCAL grounding queue; when
-    None (pure unit test) the candidate is still created and the summary counts
-    what WOULD be enqueued so the wiring is testable without the worker pool."""
+    `enqueue_checks(conn, insight_id)` is an optional callback the daemon
+    passes so an imported candidate's portable assertions get run locally
+    (that IS the re-verification). When None (pure unit test) the candidate is
+    still created and the summary counts what WOULD be enqueued."""
     summary = {
-        "ok": True, "imported": 0, "linked_existing": 0, "skipped_own": 0,
-        "duplicate_noop": 0, "matched_local": 0, "conflicts": 0,
-        "grounding_enqueued": 0, "candidate_ids": [],
+        "ok": True, "imported": 0, "skipped_own": 0, "duplicate_noop": 0,
+        "matched_local": 0, "conflicts": 0, "assertions_imported": 0,
+        "checks_enqueued": 0, "candidate_ids": [],
     }
-    if not isinstance(payload, dict) or payload.get("schema") != SYNC_SCHEMA:
-        return {"ok": False, "error": f"unsupported schema {payload.get('schema')!r} "
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "payload must be an object"}
+    schema = payload.get("schema")
+    if schema not in (SYNC_SCHEMA, SYNC_SCHEMA_LEGACY):
+        return {"ok": False, "error": f"unsupported schema {schema!r} "
                                       f"(expected {SYNC_SCHEMA})"}
-    if not _table_exists(conn, "principles"):
-        return {"ok": False, "error": "principles table missing (run crag-anchor-cli migrate)"}
-    if not _sync_columns_present(conn):
-        return {"ok": False, "error": "sync columns missing (run migration 035)"}
+    if not _table_exists(conn, "insights") or not _has_column(conn, "insights", "is_rule"):
+        return {"ok": False, "error": "insights rule/sync columns missing (run migration 037)"}
 
     origin = payload.get("origin") or {}
     origin_device = origin.get("device_id")
     origin_host = origin.get("hostname")
     now = _now_iso()
 
-    for p in payload.get("principles", []):
+    # v1 payloads carried `principles`; v2 carries `insights`. Same shape for
+    # everything this loop reads (remote_id/content/content_hash/project/tags),
+    # so a v1 sender is accepted verbatim — its assertions list is simply
+    # absent, and the candidate lands with no checks, which is honest.
+    items = payload.get("insights")
+    if items is None:
+        items = payload.get("principles") or []
+
+    for item in items:
         try:
-            _import_one(conn, p, origin_device, origin_host, local_device_id,
-                        now, enqueue_grounding, summary)
+            _import_one(conn, item, origin_device, origin_host, local_device_id,
+                        now, enqueue_checks, summary)
         except Exception as exc:
-            logger.warning("memory_sync: import of remote principle %s failed (skipped): %s",
-                           p.get("remote_id"), exc)
+            logger.warning("memory_sync: import of remote insight %s failed (skipped): %s",
+                           item.get("remote_id"), exc)
             continue
 
     try:
@@ -249,24 +275,22 @@ def import_payload(conn, payload: dict, local_device_id: str,
     return summary
 
 
-def _import_one(conn, p, origin_device, origin_host, local_device_id,
-                now, enqueue_grounding, summary) -> None:
-    remote_id = p.get("remote_id")
-    content = p.get("content") or ""
-    chash = p.get("content_hash") or content_hash(content)
+def _import_one(conn, item, origin_device, origin_host, local_device_id,
+                now, enqueue_checks, summary) -> None:
+    remote_id = item.get("remote_id")
+    content = item.get("content") or ""
+    chash = item.get("content_hash") or content_hash(content)
 
-    # (skip own) A device never imports a principle it itself exported — the
-    # origin device equals us. Guards against a relay accidentally echoing our
-    # own payload back.
+    # (skip own) Never import what this device exported — guards a relay
+    # echoing our own payload back at us.
     if origin_device and origin_device == local_device_id:
         summary["skipped_own"] += 1
         return
 
-    # (d) Idempotency: same (origin_device, remote_id, content_hash) already
-    # present -> no-op. This is the re-import guard.
+    # (d) Idempotency: same (origin_device, remote_id, content_hash) -> no-op.
     if origin_device is not None and remote_id is not None:
         dup = conn.execute(
-            "SELECT id FROM principles WHERE origin_device_id = ? AND sync_remote_id = ? "
+            "SELECT id FROM insights WHERE origin_device_id = ? AND sync_remote_id = ? "
             "AND sync_content_hash = ? LIMIT 1",
             (origin_device, remote_id, chash),
         ).fetchone()
@@ -274,33 +298,30 @@ def _import_one(conn, p, origin_device, origin_host, local_device_id,
             summary["duplicate_noop"] += 1
             return
 
-    # (a)/(c) Conflict + canonical detection: does a LOCAL principle already
-    # assert this? Two signals, cheapest first:
-    #   1. exact content hash against a locally-active principle -> the SAME
-    #      assertion is already local truth here. LINK, don't duplicate:
-    #      no candidate row is created (matched_local no-op); the local row is
-    #      of course never mutated.
-    #   2. a shared canonical CLAIM (the payload's claims already exist
-    #      locally) but DIFFERENT text -> overlapping/conflicting assertion;
-    #      a candidate IS created, linked via sync_conflict_with.
-    local_match_id = _find_local_active_by_hash(conn, chash, content)
+    # (a) The same assertion is already local truth here -> LINK, don't
+    # duplicate. Local row is never mutated.
+    local_match_id = _find_local_rule_by_hash(conn, chash)
     if local_match_id is not None:
         summary["matched_local"] += 1
         return
-    conflict_id = _find_local_by_shared_claim(conn, p.get("claims") or [])
 
-    # Insert the candidate. NEVER 'active': it must earn local truth via
-    # grounding. Provenance fully recorded.
+    # (c) Overlap signal: a local rule already asserts one of the SAME
+    # PROPOSITIONS (proposition_fp is the assertion's stable identity across
+    # devices — it is a hash of the normalized claim, computed identically
+    # everywhere). Different text, same proposition = a conflict worth a
+    # human's eye, so the candidate carries the link.
+    conflict_id = _find_local_by_shared_proposition(conn, item.get("assertions") or [])
+
     cur = conn.execute(
-        """INSERT INTO principles
-               (project, content, source_insights, confidence, tags,
-                status, origin_device_id, origin_hostname, synced_at,
+        """INSERT INTO insights
+               (project, type, content, tags, status, confidence, is_rule,
+                sync_status, origin_device_id, origin_hostname, synced_at,
                 sync_remote_id, sync_content_hash, sync_conflict_with,
                 created_at, updated_at)
-           VALUES (?, ?, NULL, ?, ?, 'candidate', ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (p.get("project"), content, p.get("confidence"), p.get("tags"),
-         origin_device, origin_host, now, remote_id, chash, conflict_id,
-         now, now),
+           VALUES (?, ?, ?, ?, 'active', 0.5, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (item.get("project"), item.get("type") or "decision", content,
+         item.get("tags"), CANDIDATE, origin_device, origin_host, now,
+         remote_id, chash, conflict_id, now, now),
     )
     candidate_id = cur.lastrowid
     summary["imported"] += 1
@@ -308,87 +329,72 @@ def _import_one(conn, p, origin_device, origin_host, local_device_id,
     if conflict_id is not None:
         summary["conflicts"] += 1
 
-    # (a) Re-materialize the payload's claims through the LOCAL canonical
-    # dedup + link them to the candidate. Claims that already exist locally
-    # LINK (linked_existing++); genuinely new claims INSERT as local claims
-    # that grounding will falsify against THIS device's reality.
-    linked = _import_claims(conn, candidate_id, p.get("claims") or [], now, summary)
+    n = _import_assertions(conn, candidate_id, item.get("assertions") or [],
+                           origin_device, now)
+    summary["assertions_imported"] += n
 
-    # (grounding) The candidate enters the LOCAL grounding queue so B's
-    # falsifiers run its claims. Only after they pass does the resolve sweep
-    # flip status 'candidate' -> 'active'.
-    if enqueue_grounding is not None:
+    # The candidate's PORTABLE checks run locally — that is the whole
+    # re-verification. Imported command_output never auto-runs (assertions.py
+    # enforces that in the scan SQL itself), so a payload cannot make this
+    # device execute a stranger's command.
+    if enqueue_checks is not None:
         try:
-            if enqueue_grounding(conn, "principle", candidate_id):
-                summary["grounding_enqueued"] += 1
+            if enqueue_checks(conn, candidate_id):
+                summary["checks_enqueued"] += 1
         except Exception as exc:
-            logger.debug("memory_sync: grounding enqueue failed for candidate %s: %s",
+            logger.debug("memory_sync: check enqueue failed for candidate %s: %s",
                          candidate_id, exc)
-    else:
-        # Pure unit-test path: count what WOULD be enqueued (a candidate with
-        # at least one claim is grounding-eligible).
-        if linked or (p.get("claims")):
-            summary["grounding_enqueued"] += 1
+    elif n:
+        summary["checks_enqueued"] += 1
 
 
-def _import_claims(conn, candidate_id, claims, now, summary) -> int:
-    """Link a candidate's claims into the local claim pool via canonical dedup.
-    Reuses the SAME canonical-key matching the local save path uses (exact
-    canonical_key + primary_entity), so an assertion already known locally
-    LINKS rather than duplicating. Returns count of claims linked to an
-    already-existing local claim."""
-    if not _table_exists(conn, "claims") or not _table_exists(conn, "principle_claims"):
+def _import_assertions(conn, insight_id: int, assertions: list,
+                       origin_device: Optional[str], now: str) -> int:
+    """Materialize imported assertion SPECS against the new candidate.
+
+    trust='imported' and state='unchecked' are NOT defaults being relied on —
+    they are written explicitly, because they are the whole point: the sender
+    shipped a check, not an answer, and nothing about the sender's verdict
+    survives the wire."""
+    if not _table_exists(conn, "assertions") or not assertions:
         return 0
-    linked_existing = 0
-    for c in claims:
-        ckey = c.get("canonical_key")
-        text = c.get("text") or ""
-        if not ckey:
-            ckey = hashlib.sha1(normalize_text(text).encode("utf-8")).hexdigest()
-        prim = c.get("primary_entity")
-        # Canonical dedup: exact key + same primary entity against an ACTIVE
-        # local claim (the deterministic leg of find_canonical_match; the
-        # embedding leg needs the local model and is exercised on the live
-        # save path — here the exact-key match is the cross-device linker).
-        row = conn.execute(
-            "SELECT id FROM claims WHERE canonical_key = ? "
-            "AND COALESCE(primary_entity,'') = ? AND status='active' LIMIT 1",
-            (ckey, prim or ""),
-        ).fetchone()
-        if row:
-            claim_id = row["id"]
-            linked_existing += 1
-        else:
-            # New-to-this-device claim: insert as an active-but-unverified local
-            # claim (grounding_due=0, last_verdict NULL -> verdict 'unverified')
-            # so B's grounding picks it up and falsifies it locally.
-            cur = conn.execute(
-                """INSERT INTO claims
-                       (canonical_key, text, predicate_class, status,
-                        primary_entity, primary_entity_type, grounding_due,
-                        created_at, updated_at)
-                   VALUES (?, ?, ?, 'active', ?, ?, 0, ?, ?)""",
-                (ckey, text, c.get("predicate_class"), prim,
-                 c.get("primary_entity_type"), now, now),
+    written = 0
+    for a in assertions:
+        claim = (a.get("claim") or "").strip()
+        kind = a.get("kind")
+        spec = a.get("spec")
+        if not claim or not kind:
+            continue
+        if isinstance(spec, (dict, list)):
+            spec = json.dumps(spec)
+        fp = a.get("proposition_fp") or hashlib.sha256(
+            normalize_text(claim).encode("utf-8")).hexdigest()
+        try:
+            conn.execute(
+                """INSERT INTO assertions
+                       (insight_id, claim, proposition_fp, kind, spec_json,
+                        spec_version, substrate_fp, host_scope, state,
+                        authored_by, trust, origin_device, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unchecked',
+                           'imported', 'imported', ?, ?, ?)""",
+                (insight_id, claim, fp, kind, spec or "{}",
+                 a.get("spec_version") or 1, a.get("substrate_fp"),
+                 a.get("host_scope") or "portable", origin_device, now, now),
             )
-            claim_id = cur.lastrowid
-        # Link claim -> candidate principle (idempotent).
-        conn.execute(
-            "INSERT OR IGNORE INTO principle_claims "
-            "(principle_id, claim_id, role, weight, created_at) VALUES (?, ?, ?, 1.0, ?)",
-            (candidate_id, claim_id, c.get("role") or "supporting", now),
-        )
-    summary["linked_existing"] += linked_existing
-    return linked_existing
+            written += 1
+        except Exception as exc:
+            logger.debug("memory_sync: assertion import skipped (%s): %s", claim[:60], exc)
+            continue
+    return written
 
 
-def _find_local_active_by_hash(conn, chash, content) -> Optional[int]:
-    """A locally-active principle whose normalized content hashes identically —
-    i.e. the SAME assertion is already local truth here. We compute the hash of
-    each active local principle's content and compare (small corpus; no stored
-    hash column on native rows). Returns its id or None."""
+def _find_local_rule_by_hash(conn, chash) -> Optional[int]:
+    """A locally-true rule whose normalized content hashes identically — the
+    SAME assertion is already local truth here. Returns its id or None."""
     rows = conn.execute(
-        "SELECT id, content FROM principles WHERE status='active' AND superseded_by IS NULL"
+        "SELECT id, content FROM insights "
+        "WHERE is_rule = 1 AND status = 'active' AND sync_status IS NULL "
+        "AND superseded_by IS NULL"
     ).fetchall()
     for r in rows:
         if content_hash(r["content"]) == chash:
@@ -396,88 +402,102 @@ def _find_local_active_by_hash(conn, chash, content) -> Optional[int]:
     return None
 
 
-def _find_local_by_shared_claim(conn, claims) -> Optional[int]:
-    """A locally-active principle that shares a canonical claim with the
-    incoming payload (overlapping-but-not-identical assertion). Returns the
-    first such local principle id, or None. This is the 'candidate linked to
-    the local row' conflict signal (doctrine rule c)."""
-    if not claims or not _table_exists(conn, "principle_claims") or not _table_exists(conn, "claims"):
+def _find_local_by_shared_proposition(conn, assertions) -> Optional[int]:
+    """A locally-true rule that already asserts one of the incoming
+    propositions. proposition_fp is stable across devices by construction
+    (sha256 of the normalized claim, never recomputed after birth), so this is
+    an exact match, not a similarity guess."""
+    if not assertions or not _table_exists(conn, "assertions"):
         return None
-    keys = [c.get("canonical_key") for c in claims if c.get("canonical_key")]
-    if not keys:
+    fps = [a.get("proposition_fp") for a in assertions if a.get("proposition_fp")]
+    if not fps:
         return None
-    placeholders = ",".join("?" * len(keys))
+    placeholders = ",".join("?" * len(fps))
     row = conn.execute(
-        f"""SELECT p.id FROM principles p
-            JOIN principle_claims pc ON pc.principle_id = p.id
-            JOIN claims c ON c.id = pc.claim_id
-            WHERE p.status='active' AND p.superseded_by IS NULL
-              AND c.status='active' AND c.canonical_key IN ({placeholders})
+        f"""SELECT i.id FROM insights i
+            JOIN assertions a ON a.insight_id = i.id
+            WHERE i.is_rule = 1 AND i.status = 'active'
+              AND i.sync_status IS NULL AND i.superseded_by IS NULL
+              AND a.proposition_fp IN ({placeholders})
             LIMIT 1""",
-        keys,
+        fps,
     ).fetchone()
     return row["id"] if row else None
 
 
 # ===========================================================================
-# PROMOTION — candidate -> active after LOCAL grounding passes
+# PROMOTION — candidate -> local truth, once THIS device's checks pass
 # ===========================================================================
 
-def try_promote_candidate(conn, principle_id: int, claim_rollup=None) -> dict:
-    """After grounding runs a candidate's claims, flip 'candidate' -> 'active'
-    IFF its claim rollup verdict is compile-worthy locally ('fresh'). Otherwise
-    it stays a candidate (device-local-rejected — visible in Needs You). Never
-    raises. Returns {promoted: bool, verdict}.
+def try_promote_candidate(conn, insight_id: int) -> dict:
+    """Clear sync_status once the candidate has earned local truth here.
 
-    This is the operational form of 'truth does not sync': the principle text
-    crossed devices, but it only becomes local truth here once THIS device's
-    falsifiers passed."""
+    The bar is EVIDENCE, not elapsed time and not the sender's say-so: at
+    least one of this insight's assertions is `passing` on this device, and
+    none is `failing`. An insight whose checks are all `unchecked` (nothing
+    has run yet) or `unverifiable_here` (device-pinned to the sender) stays a
+    candidate — correctly, because this device has proved nothing about it.
+
+    An insight that arrives with NO assertions at all can never self-promote.
+    That is the design, not a gap: a story with no check is not something a
+    second machine can verify, so it stays visible-but-unproven until someone
+    authors a check or an operator adopts it explicitly.
+
+    Never raises. Returns {promoted: bool, reason}."""
     row = conn.execute(
-        "SELECT status FROM principles WHERE id = ?", (principle_id,)
+        "SELECT sync_status FROM insights WHERE id = ?", (insight_id,)
     ).fetchone()
-    if not row or row["status"] != "candidate":
-        return {"promoted": False, "verdict": None}
+    if not row or row["sync_status"] != CANDIDATE:
+        return {"promoted": False, "reason": "not a candidate"}
+    if not _table_exists(conn, "assertions"):
+        return {"promoted": False, "reason": "assertions table missing"}
 
-    verdict = "unverified"
-    if claim_rollup is not None:
-        try:
-            verdict = claim_rollup(conn, "principle", principle_id).get("verdict") or "unverified"
-        except Exception:
-            verdict = "unverified"
+    counts = {"passing": 0, "failing": 0, "unchecked": 0}
+    for r in conn.execute(
+        "SELECT state, COUNT(*) AS n FROM assertions WHERE insight_id = ? GROUP BY state",
+        (insight_id,),
+    ).fetchall():
+        if r["state"] in counts:
+            counts[r["state"]] = r["n"]
 
-    if verdict == "fresh":
-        now = _now_iso()
-        conn.execute(
-            "UPDATE principles SET status='active', verified_locally_at=?, updated_at=? WHERE id=?",
-            (now, now, principle_id),
-        )
-        try:
-            conn.commit()
-        except Exception:
-            pass
-        return {"promoted": True, "verdict": verdict}
-    return {"promoted": False, "verdict": verdict}
+    if counts["failing"] > 0:
+        return {"promoted": False, "reason": "failing here", **counts}
+    if counts["passing"] == 0:
+        return {"promoted": False, "reason": "nothing proved here yet", **counts}
 
-
-def candidate_verdict(conn, principle_id: int, claim_rollup=None) -> str:
-    """The liveness verdict a synced candidate reports. A candidate whose claims
-    have not run yet is 'unverified-here'; once its rollup is available we
-    surface that rollup verdict (so a locally-failing candidate reads 'stale',
-    a passing one 'fresh' — right up until promotion flips it to active)."""
-    row = conn.execute("SELECT status FROM principles WHERE id=?", (principle_id,)).fetchone()
-    if not row or row["status"] != "candidate":
-        return "active"
-    if claim_rollup is None:
-        return UNVERIFIED_HERE
+    now = _now_iso()
+    conn.execute(
+        "UPDATE insights SET sync_status = NULL, verified_locally_at = ?, updated_at = ? "
+        "WHERE id = ?",
+        (now, now, insight_id),
+    )
     try:
-        roll = claim_rollup(conn, "principle", principle_id)
+        conn.commit()
     except Exception:
-        return UNVERIFIED_HERE
-    v = roll.get("verdict")
-    # No claims run yet -> unverified rollup -> report the sync-specific verdict.
-    if not v or v == "unverified":
-        return UNVERIFIED_HERE
-    return v
+        pass
+    return {"promoted": True, "reason": "passed locally", **counts}
+
+
+def candidate_state(conn, insight_id: int) -> str:
+    """What a synced candidate reports to a surface: 'unverified-here' until
+    one of its checks passes on this device, 'failing-here' if one has already
+    failed here, 'active' once promoted."""
+    row = conn.execute(
+        "SELECT sync_status FROM insights WHERE id = ?", (insight_id,)
+    ).fetchone()
+    if not row or row["sync_status"] != CANDIDATE:
+        return "active"
+    if not _table_exists(conn, "assertions"):
+        return "unverified-here"
+    r = conn.execute(
+        "SELECT SUM(state='failing') AS f, SUM(state='passing') AS p "
+        "FROM assertions WHERE insight_id = ?", (insight_id,),
+    ).fetchone()
+    if r and (r["f"] or 0) > 0:
+        return "failing-here"
+    if r and (r["p"] or 0) > 0:
+        return "passing-here"
+    return "unverified-here"
 
 
 # ---------------------------------------------------------------------------
@@ -493,12 +513,8 @@ def _table_exists(conn, name: str) -> bool:
         return False
 
 
-_SYNC_COLS = ("status", "origin_device_id", "sync_remote_id", "sync_content_hash")
-
-
-def _sync_columns_present(conn) -> bool:
+def _has_column(conn, table: str, col: str) -> bool:
     try:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(principles)").fetchall()}
-        return all(c in cols for c in _SYNC_COLS)
+        return col in {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
     except Exception:
         return False

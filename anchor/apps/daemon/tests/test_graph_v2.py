@@ -439,12 +439,16 @@ def run_T_CLAIM_REL(conn, path: str):
     )
     winner_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
 
-    # Seed: a principle promoted from an insight (source_insights JSON)
+    # Seed: a principle promoted from an insight (2026-08-03, migration 037:
+    # a rule-marked insight; rule_source_insights is a comma-separated id
+    # string, not JSON -- matching the real production format).
     conn.execute(
-        "INSERT OR IGNORE INTO principles "
-        "(content, project, confidence, source_insights, created_at, updated_at) "
-        "VALUES ('promoted principle', 'test-cr', 0.9, ?, datetime('now'), datetime('now'))",
-        (json.dumps([loser_id]),),
+        "INSERT OR IGNORE INTO insights "
+        "(content, type, project, status, confidence, is_rule, rule_source_insights, "
+        "created_at, updated_at) "
+        "VALUES ('promoted principle', 'decision', 'test-cr', 'active', 0.9, 1, ?, "
+        "datetime('now'), datetime('now'))",
+        (str(loser_id),),
     )
     prin_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
 

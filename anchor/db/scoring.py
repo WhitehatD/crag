@@ -51,8 +51,11 @@ STALE_STATUS_FLOOR: float = 0.30   # unvalidated-heuristic
 # ---------------------------------------------------------------------------
 PROMOTE_SEED_CONFIDENCE: float = 0.90  # unvalidated-heuristic — manual/auto promote + distill seed
 
-# Auto-promote gate (WS2 T1): the DOCUMENTED lifecycle, previously vaporware.
-# A 'verified' bump that crosses ALL THREE thresholds auto-promotes to principle.
+# RETIRED 2026-08-03 (migration 037): the auto-promote-on-repetition trigger
+# these thresholds gated is gone (brain insight #4198: 165/167 promoted rows
+# sat at this SAME confidence band, discriminating nothing — a repetition
+# counter, not evidence). Kept defined, unreferenced, so any external code
+# still importing these names doesn't hard-fail on AttributeError.
 AUTO_PROMOTE_MIN_CONFIDENCE: float = 0.85  # unvalidated-heuristic
 AUTO_PROMOTE_MIN_VERIFY_COUNT: int = 3     # unvalidated-heuristic
 AUTO_PROMOTE_MIN_VERIFY_STREAK: int = 2    # unvalidated-heuristic

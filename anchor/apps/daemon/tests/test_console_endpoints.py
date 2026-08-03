@@ -41,7 +41,7 @@ def check(name: str, cond: bool, detail: str = ""):
         print(f"  [X] {name}  -- {detail}")
 
 
-_TOLERATE = ("duplicate column name", "already exists")
+_TOLERATE = ("duplicate column name", "already exists", "no such table")
 
 
 def _apply_migration(conn: sqlite3.Connection, path: Path) -> None:
@@ -57,6 +57,21 @@ def _apply_migration(conn: sqlite3.Connection, path: Path) -> None:
     # not truncate a CREATE statement mid-body.
     no_comments = "\n".join(
         re.sub(r"--.*$", "", ln) for ln in raw.splitlines()
+    )
+    # 037_collapse_principles.sql wraps itself in "BEGIN;"/"COMMIT;" (+ a
+    # foreign_keys toggle) for its own transactional atomicity — NOT a
+    # trigger's BEGIN..END body. Match ONLY the semicolon-terminated form
+    # here: migration 005's trigger writes a bare "BEGIN" with NO semicolon
+    # on its own line (`CREATE TRIGGER ... BEGIN\n ... \nEND;`), which the
+    # depth-tracker below MUST still see to correctly buffer that trigger's
+    # internal semicolons as one statement. Stripping on the bare form (no
+    # `;`) breaks that — Python's sqlite3 already manages an implicit
+    # transaction per statement here, so only the exact top-level
+    # migration-037 spelling needs removing.
+    no_comments = "\n".join(
+        ln for ln in no_comments.splitlines()
+        if ln.strip().upper() not in ("BEGIN;", "COMMIT;")
+        and not ln.strip().upper().startswith("PRAGMA FOREIGN_KEYS")
     )
     chunks = no_comments.split(";")
     stmts: list[str] = []
@@ -130,9 +145,10 @@ def seed_insight(conn, content, project="consoleproj") -> int:
 
 
 def seed_principle(conn, content, project="consoleproj") -> int:
+    # 2026-08-03 (migration 037): a principle is a rule-marked insight now.
     cur = conn.execute(
-        "INSERT INTO principles (project, content, confidence, created_at, updated_at) "
-        "VALUES (?, ?, 0.9, ?, ?)",
+        "INSERT INTO insights (project, type, content, status, confidence, is_rule, "
+        "created_at, updated_at) VALUES (?, 'decision', ?, 'active', 0.9, 1, ?, ?)",
         (project, content, NOW, NOW),
     )
     return cur.lastrowid
@@ -185,7 +201,9 @@ conn.execute("INSERT INTO insight_claims (insight_id, claim_id, role, weight, cr
              "VALUES (?, ?, 'core', 1.0, ?)", (ins_a, c_fresh, NOW))
 conn.execute("INSERT INTO insight_claims (insight_id, claim_id, role, weight, created_at) "
              "VALUES (?, ?, 'core', 1.0, ?)", (ins_b, c_stale, NOW))
-conn.execute("INSERT INTO principle_claims (principle_id, claim_id, role, weight, created_at) "
+# 2026-08-03 (migration 037): a rule's claim links live in insight_claims
+# too, same table an ordinary insight uses, since a rule IS an insight.
+conn.execute("INSERT INTO insight_claims (insight_id, claim_id, role, weight, created_at) "
              "VALUES (?, ?, 'core', 1.0, ?)", (prin, c_fresh, NOW))
 conn.execute("INSERT INTO claim_entities (claim_id, entity, entity_type) VALUES (?, 'daemon', 'service')",
              (c_fresh,))
@@ -216,7 +234,11 @@ check("/claims: axiomatic verdict derived", vmap.get(c_axiom) == "axiomatic", st
 check("/claims: unverified verdict derived", vmap.get(c_unver) == "unverified", str(vmap))
 fresh_row = next(c for c in d["claims"] if c["id"] == c_fresh)
 check("/claims: parent counts present",
-      fresh_row["insight_parents"] == 1 and fresh_row["principle_parents"] == 1,
+      # 2026-08-03 (migration 037): a rule's claim links live in
+      # insight_claims too (a rule IS an insight) -- both parents now count
+      # as insight_parents; principle_parents is always 0 going forward
+      # (principle_claims dropped, historical counts not recoverable).
+      fresh_row["insight_parents"] == 2 and fresh_row["principle_parents"] == 0,
       str(fresh_row))
 
 r = client.get("/claims", params={"predicate_class": "P5"})
@@ -266,10 +288,15 @@ check("/claims/{id}: predicate_spec parsed to dict",
 check("/claims/{id}: entities listed",
       {e["entity"] for e in d["entities"]} == {"daemon", "loopback"}, str(d["entities"]))
 check("/claims/{id}: parent insight preview",
-      len(d["parents"]["insights"]) == 1 and d["parents"]["insights"][0]["id"] == ins_a
-      and "loopback" in d["parents"]["insights"][0]["preview"], str(d["parents"]))
+      # 2026-08-03 (migration 037): `prin` (the rule) is ALSO an insight
+      # parent now, since its claim link went through insight_claims -- 2
+      # insight parents total, 0 principle parents (dropped, see above).
+      len(d["parents"]["insights"]) == 2
+      and {p["id"] for p in d["parents"]["insights"]} == {ins_a, prin}
+      and any("loopback" in p["preview"] for p in d["parents"]["insights"]),
+      str(d["parents"]))
 check("/claims/{id}: parent principle preview",
-      len(d["parents"]["principles"]) == 1 and d["parents"]["principles"][0]["id"] == prin,
+      d["parents"]["principles"] == [],
       str(d["parents"]))
 check("/claims/{id}: grounding_history last-10",
       len(d["grounding_history"]) == 1 and d["grounding_history"][0]["verdict"] == "pass",

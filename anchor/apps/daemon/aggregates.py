@@ -19,19 +19,20 @@ Design invariants:
   `assertion_runs` tables (schema: db/migrations/036_assertions.sql), read
   directly via `_assertion_rollup`/`_assertion_health` below (plain grouped
   SQL — no need to go through db/assertions.py's helpers, which are shaped
-  for scheduling/authoring, not state-counting). The retiring
-  claim_layer.claim_rollup/_claim_verdict path (predicate_class P1-P5, TTL
-  liveness) is NOT called from here anymore: its write path has been off
-  since 2026-07-31, so a number derived from it gets staler every day with no
-  error anywhere — exactly the failure mode this file's own header warned
-  against before the cutover. `claim_layer` is still accepted by bind() and
-  used ONLY by `_inbox_synced_candidates` (Memory Sync v1 candidate-promotion
-  display, a genuinely separate live concern — see that function's docstring).
-  Do not add new claim_layer callers here; use `_assertion_rollup` /
-  `_assertion_health` instead. `assertions` (the db/assertions.py module) is
-  also accepted by bind() and forward-wired for Phase 3.5 (extending
-  build_lineage with a per-assertion receipt leg via `assertions.for_insight`)
-  — not yet dereferenced anywhere in this file.
+  for scheduling/authoring, not state-counting).
+- ONE RULE STORAGE (2026-08-03, migration 037): `principles` collapsed into
+  rule-marked insights (`insights.is_rule = 1`). Measured before cutting it
+  (brain insight #4198): 92% of promotions were exactly one insight copied
+  verbatim into a second table at a confidence score that was >=0.9 for
+  165/167 rows and discriminated nothing — a bookmark flag wearing a table's
+  clothes, not a distillation layer. A "principle" is now just an insight
+  with `is_rule=1`; genuine multi-source distillation (8% of cases) is the
+  existing supersede mechanism (N source insights superseded by one new
+  merged insight carrying `rule_source_insights`). `claim_layer` is no
+  longer accepted by bind() at all — Memory Sync v1's candidate display
+  (`_inbox_synced_candidates`) moved onto `assertions` directly (see
+  db/memory_sync.py's `candidate_state`), closing the last claim_layer
+  dependency this file had.
 
 The daemon owns HTTP concerns (executor offload, request logging). This module
 owns the data. `router` is included by engine_daemon.py with one line.
@@ -45,27 +46,28 @@ from fastapi import APIRouter
 
 # The daemon injects these at import-mount time (see engine_daemon.py). We take
 # them as module globals rather than importing the 10k-line daemon (circular).
-# Set via `aggregates.bind(get_db=..., table_exists=..., assertions=..., ...)`.
+# Set via `aggregates.bind(get_db=..., table_exists=..., memory_sync=..., ...)`.
 _get_db = None
 _table_exists = None
-_claim_layer = None  # LEGACY — kept only for _inbox_synced_candidates (Memory Sync v1)
-_assertions = None   # THE-LOOP v2 (db/assertions.py) — the live verdict source
-_device_id = None    # Memory Sync v1: stable id of THIS device, if resolvable
+_assertions = None    # THE-LOOP v2 (db/assertions.py) — the live verdict source
+_memory_sync = None   # db/memory_sync.py — candidate_state() for synced-candidate display
+_device_id = None     # Memory Sync v1: stable id of THIS device, if resolvable
 
 
-def bind(*, get_db, table_exists, claim_layer=None, assertions=None,
-         device_id=None) -> None:
+def bind(*, get_db, table_exists, assertions=None, memory_sync=None,
+         claim_layer=None, device_id=None) -> None:
     """Wire the daemon's DB accessors into this module. Called once at startup.
-    `claim_layer` is optional and LEGACY (Memory Sync candidate display only).
-    `assertions` (db/assertions.py) backs every trust/health number in this
-    file from here on. `device_id` (Memory Sync v1) is optional so callers/
-    tests that predate sync keep working; when present it is surfaced in
+    `memory_sync` (db/memory_sync.py) backs `_inbox_synced_candidates`'s
+    display verdict. `claim_layer` is accepted and IGNORED (kept as a no-op
+    kwarg so an older daemon boot script passing it doesn't hard-fail) — this
+    module has had no claim_layer dependency since migration 037. `device_id`
+    (Memory Sync v1) is optional; when present it is surfaced in
     build_overview()."""
-    global _get_db, _table_exists, _claim_layer, _assertions, _device_id
+    global _get_db, _table_exists, _assertions, _memory_sync, _device_id
     _get_db = get_db
     _table_exists = table_exists
-    _claim_layer = claim_layer
     _assertions = assertions
+    _memory_sync = memory_sync
     _device_id = device_id
 
 
@@ -91,9 +93,9 @@ def _iso_hours_ago(hours: int) -> str:
 
 def _assertion_rollup(conn, insight_ids: list) -> dict:
     """Roll up assertion state across a specific set of insight ids (used for
-    one principle's `source_insights`, or one lineage leg). For a corpus-wide
-    or per-project number use `_assertion_health` instead — it does one
-    grouped SQL scan rather than materializing an id list first."""
+    one rule's own id + its `rule_source_insights`, or one lineage leg). For a
+    corpus-wide or per-project number use `_assertion_health` instead — it
+    does one grouped SQL scan rather than materializing an id list first."""
     ids = [int(i) for i in (insight_ids or []) if i is not None]
     empty = {"verdict": "no-check", "total": 0, "passing": 0, "failing": 0,
              "unchecked": 0, "pass_rate": None}
@@ -157,8 +159,8 @@ def _last_check_at(conn) -> Optional[str]:
 
 
 def _principle_insight_ids(source_insights_raw) -> list:
-    """Parse `principles.source_insights` (comma-separated insight ids, the
-    join key from insight -> promoted principle) into an int list."""
+    """Parse a comma-separated insight-id string (`insights.rule_source_
+    insights` for a distilled rule) into an int list."""
     if not source_insights_raw:
         return []
     out = []
@@ -180,8 +182,24 @@ def _has_column(conn, table: str, col: str) -> bool:
         return False
 
 
-def _principles_has_column(conn, col: str) -> bool:
-    return _has_column(conn, "principles", col)
+def _rule_where(conn) -> str:
+    """The WHERE fragment selecting compile-eligible rules: is_rule=1,
+    'active' (not archived), not superseded, and — when the sync-candidacy
+    columns exist (migration 037) — not an unverified synced candidate
+    ('truth does not sync').
+
+    On a pre-037 DB (no `is_rule` column at all — the concept of a rule
+    didn't exist yet) this returns the literal `"0"`, an always-false WHERE
+    fragment: every caller combines it with `AND`/`GROUP BY` and gets a
+    correct empty result instead of `no such column: is_rule` — fail-soft,
+    matching every other builder in this file, rather than a per-caller
+    guard repeated at each of the 5 call sites."""
+    if not _has_column(conn, "insights", "is_rule"):
+        return "0"
+    where = "is_rule = 1 AND status = 'active' AND superseded_by IS NULL"
+    if _has_column(conn, "insights", "sync_status"):
+        where += " AND sync_status IS NULL"
+    return where
 
 
 # ----------------------------------------------------------------------------
@@ -207,22 +225,20 @@ def build_overview(conn, project: Optional[str] = None) -> dict:
             f"SELECT COUNT(*) FROM insights WHERE status='active'{proj_and}",
             proj_params,
         ).fetchone()[0]
-    if _table_exists(conn, "principles"):
         counts["principles"] = conn.execute(
-            "SELECT COUNT(*) FROM principles WHERE superseded_by IS NULL"
-            + (" AND project = ?" if project else ""),
+            f"SELECT COUNT(*) FROM insights WHERE {_rule_where(conn)}{proj_and}",
             proj_params,
         ).fetchone()[0]
 
     health = _assertion_health(conn, project)
     counts["assertions"] = health["total"]
 
-    # Memory Sync v1: how many synced principles await LOCAL re-verification.
+    # Memory Sync v1: how many synced candidates await LOCAL re-verification.
     synced_candidates = 0
-    if _table_exists(conn, "principles"):
+    if _table_exists(conn, "insights") and _has_column(conn, "insights", "sync_status"):
         try:
             synced_candidates = conn.execute(
-                "SELECT COUNT(*) FROM principles WHERE status='candidate'"
+                "SELECT COUNT(*) FROM insights WHERE sync_status='candidate'"
                 + (" AND project = ?" if project else ""),
                 proj_params,
             ).fetchone()[0]
@@ -251,12 +267,20 @@ def _today_activity(conn, project: Optional[str]) -> dict:
     """captured / verified / promoted counts for the local day, project-scoped
     when given. Fail-soft: any table absent contributes 0.
 
-    Rewired 2026-08-03 off the assertions model: `captured` counts straight
-    from `insights` (every save lands there directly — "capture is sacred",
-    THE-LOOP v2), not the write-rejection quarantine `insights_staging`.
-    `verified` counts assertion_runs that actually PASSED today (real
-    re-verification activity), not frozen `claims.last_verdict` rows (that
-    table's write path has been off since 2026-07-31)."""
+    `captured` counts straight from `insights` (every save lands there
+    directly — "capture is sacred", THE-LOOP v2), not the write-rejection
+    quarantine `insights_staging`. `verified` counts assertion_runs that
+    actually PASSED today (real re-verification activity), not frozen
+    `claims.last_verdict` rows (that table's write path has been off since
+    2026-07-31).
+
+    `promoted` counts rule-insights whose `updated_at` is today — this is
+    imprecise for a same-day content edit to an existing rule (which also
+    bumps updated_at without a new promotion happening), a known minor gap
+    accepted at migration 037 rather than adding a dedicated promoted_at
+    column for one observability number. A genuine multi-source distillation
+    (rule_source_insights set) always creates a brand-new row, so THAT case
+    is exact."""
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     out = {"captured": 0, "verified": 0, "promoted": 0}
     if _table_exists(conn, "insights"):
@@ -266,13 +290,14 @@ def _today_activity(conn, project: Optional[str]) -> dict:
             sql += " AND project = ?"
             params.append(project)
         out["captured"] = conn.execute(sql, params).fetchone()[0]
-    if _table_exists(conn, "principles"):
-        sql = "SELECT COUNT(*) FROM principles WHERE substr(created_at,1,10)=?"
-        params = [day]
-        if project:
-            sql += " AND project = ?"
-            params.append(project)
-        out["promoted"] = conn.execute(sql, params).fetchone()[0]
+        if _has_column(conn, "insights", "is_rule"):
+            sql = ("SELECT COUNT(*) FROM insights WHERE is_rule = 1 "
+                   "AND substr(updated_at,1,10)=?")
+            params = [day]
+            if project:
+                sql += " AND project = ?"
+                params.append(project)
+            out["promoted"] = conn.execute(sql, params).fetchone()[0]
     if _table_exists(conn, "assertion_runs") and _table_exists(conn, "assertions"):
         sql = ("SELECT COUNT(*) FROM assertion_runs ar "
                "JOIN assertions a ON a.id = ar.assertion_id "
@@ -346,10 +371,9 @@ def build_projects(conn) -> dict:
         ).fetchall():
             _bucket(_project_key(r["project"]))["insights"] += r["n"]
 
-    if _table_exists(conn, "principles"):
         for r in conn.execute(
-            "SELECT project, COUNT(*) AS n FROM principles "
-            "WHERE superseded_by IS NULL GROUP BY project"
+            f"SELECT project, COUNT(*) AS n FROM insights "
+            f"WHERE {_rule_where(conn)} GROUP BY project"
         ).fetchall():
             _bucket(_project_key(r["project"]))["principles"] += r["n"]
 
@@ -381,15 +405,15 @@ def build_inbox(conn, project: Optional[str] = None, limit: int = 100) -> dict:
     self-describing (title + why + evidence + actions) so the CLI, console, and
     cloud render it without kind-specific branching.
 
-    Rewired 2026-08-03: the retired grounding-v2 worker's `resolution_proposals`
-    (1255 pending rows found frozen in the corpus, 2026-08-03 audit) and the
-    dead-by-nesting `claim_contradictions` table (243 rows; the REAL detector
-    has stored flags on insights.suspect_of/principles.suspect_of since Phase 9
-    — this table was never the live one) are DROPPED from this surface, not
-    migrated: mixing 1200+ stale rows about a retired verdict model into a
-    "needs you" list would drown the one signal that matters (failing
-    assertions) in noise nobody can action. They remain queryable directly in
-    the DB for a one-time operator cleanup pass; see docs/current-state.md."""
+    The retired grounding-v2 worker's `resolution_proposals` (1255 pending rows
+    found frozen in the corpus, 2026-08-03 audit) and the dead-by-nesting
+    `claim_contradictions` table (243 rows; the REAL detector has stored flags
+    on `insights.suspect_of` since Phase 9 — this table was never the live
+    one) are DROPPED from this surface, not migrated: mixing 1200+ stale rows
+    about a retired verdict model into a "needs you" list would drown the one
+    signal that matters (failing assertions) in noise nobody can action. They
+    remain queryable directly in the DB for a one-time operator cleanup pass;
+    see docs/current-state.md."""
     items: list = []
     items += _inbox_red_assertions(conn, project)
     items += _inbox_contradictions(conn, project)
@@ -455,52 +479,31 @@ def _inbox_red_assertions(conn, project: Optional[str]) -> list:
 def _inbox_contradictions(conn, project: Optional[str]) -> list:
     """The REAL contradiction detector's flags (Phase 9, contradiction.py):
     `suspect_of`/`suspect_reason`/`suspect_score`/`suspect_detected_at`
-    columns directly on `insights`/`principles`. Replaces a prior version of
-    this function that queried `claim_contradictions` — a table nothing has
-    written to via this code path (dead-by-nesting; confirmed by tracing the
-    detector's actual write site, engine_daemon.py's audit_contradictions
-    endpoint uses these exact columns)."""
+    columns directly on `insights` — a rule-marked insight (is_rule=1) is
+    just another row here, no separate query needed since migration 037
+    collapsed `principles` into this same table."""
+    if not (_table_exists(conn, "insights") and _has_column(conn, "insights", "suspect_of")):
+        return []
+    sql = ("SELECT id, suspect_of, suspect_reason, suspect_score, suspect_detected_at "
+           "FROM insights WHERE suspect_of IS NOT NULL AND superseded_by IS NULL")
+    params: list = []
+    if project:
+        sql += " AND project = ?"
+        params.append(project)
+    sql += " ORDER BY suspect_detected_at DESC LIMIT 200"
     out = []
-    if _table_exists(conn, "insights") and _has_column(conn, "insights", "suspect_of"):
-        sql = ("SELECT id, suspect_of, suspect_reason, suspect_score, suspect_detected_at "
-               "FROM insights WHERE suspect_of IS NOT NULL AND superseded_by IS NULL")
-        params: list = []
-        if project:
-            sql += " AND project = ?"
-            params.append(project)
-        sql += " ORDER BY suspect_detected_at DESC LIMIT 200"
-        for r in conn.execute(sql, params).fetchall():
-            d = dict(r)
-            out.append({
-                "id": f"contradiction:insight:{d['id']}",
-                "kind": "contradiction",
-                "title": f"Insight #{d['id']} may contradict #{d['suspect_of']}",
-                "why": d.get("suspect_reason") or "Flagged by the contradiction detector.",
-                "evidence": {"a": d["id"], "b": d["suspect_of"], "score": d.get("suspect_score")},
-                "actions": ["adjudicate", "dismiss"],
-                "created_at": d.get("suspect_detected_at"),
-                "deadline": None,
-            })
-    if _table_exists(conn, "principles") and _principles_has_column(conn, "suspect_of"):
-        sql = ("SELECT id, suspect_of, suspect_reason, suspect_score, suspect_detected_at "
-               "FROM principles WHERE suspect_of IS NOT NULL AND superseded_by IS NULL")
-        params = []
-        if project:
-            sql += " AND project = ?"
-            params.append(project)
-        sql += " ORDER BY suspect_detected_at DESC LIMIT 200"
-        for r in conn.execute(sql, params).fetchall():
-            d = dict(r)
-            out.append({
-                "id": f"contradiction:principle:{d['id']}",
-                "kind": "contradiction",
-                "title": f"Principle #{d['id']} may contradict #{d['suspect_of']}",
-                "why": d.get("suspect_reason") or "Flagged by the contradiction detector.",
-                "evidence": {"a": d["id"], "b": d["suspect_of"], "score": d.get("suspect_score")},
-                "actions": ["adjudicate", "dismiss"],
-                "created_at": d.get("suspect_detected_at"),
-                "deadline": None,
-            })
+    for r in conn.execute(sql, params).fetchall():
+        d = dict(r)
+        out.append({
+            "id": f"contradiction:insight:{d['id']}",
+            "kind": "contradiction",
+            "title": f"Insight #{d['id']} may contradict #{d['suspect_of']}",
+            "why": d.get("suspect_reason") or "Flagged by the contradiction detector.",
+            "evidence": {"a": d["id"], "b": d["suspect_of"], "score": d.get("suspect_score")},
+            "actions": ["adjudicate", "dismiss"],
+            "created_at": d.get("suspect_detected_at"),
+            "deadline": None,
+        })
     return out
 
 
@@ -545,30 +548,20 @@ def _inbox_dispositions(conn, project: Optional[str]) -> list:
 
 
 def _inbox_synced_candidates(conn, project: Optional[str]) -> list:
-    """Memory Sync v1 — principles that arrived from ANOTHER device and await
-    LOCAL grounding before they can become active/compile-eligible here.
-    "Insights and principles sync; truth does not": these are hypotheses this
-    device must re-verify, surfaced in Needs You so the operator sees what
-    another device is asserting that hasn't been proven locally yet.
+    """Memory Sync v1 — insights that arrived from ANOTHER device and await
+    LOCAL re-verification before they count as a compiled rule here.
+    "Insights sync; truth does not": these are hypotheses this device must
+    re-prove, surfaced in Needs You so the operator sees what another device
+    is asserting that hasn't been proven locally yet.
 
-    LEGACY NOTE (kept intentionally): this still calls claim_layer.claim_rollup
-    for its display verdict, matching the daemon's own candidate-promotion
-    background task (engine_daemon.py's Memory Sync promote loop), which ALSO
-    still gates on claim_layer. Rewiring both to the assertions model is a
-    distinct, riskier change (redefining "passed local grounding" for a live
-    sync feature) — out of scope for the 2026-08-03 aggregates cutover."""
-    if not _table_exists(conn, "principles"):
-        return []
-    # The status='candidate' column ships with migration 035; degrade quietly
-    # on a pre-035 DB.
-    try:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(principles)").fetchall()}
-        if "status" not in cols or "origin_device_id" not in cols:
-            return []
-    except Exception:
+    2026-08-03 (migration 037): rewired off claim_layer.claim_rollup onto
+    `_memory_sync.candidate_state`, which reads THIS insight's own assertions
+    directly (passing here / failing here / unverified-here) — closing the
+    last claim_layer dependency this file had."""
+    if not (_table_exists(conn, "insights") and _has_column(conn, "insights", "sync_status")):
         return []
     sql = ("SELECT id, content, project, origin_device_id, origin_hostname, "
-           "synced_at, sync_conflict_with FROM principles WHERE status='candidate'")
+           "synced_at, sync_conflict_with FROM insights WHERE sync_status='candidate'")
     params: list = []
     if project:
         sql += " AND project = ?"
@@ -577,19 +570,16 @@ def _inbox_synced_candidates(conn, project: Optional[str]) -> list:
     for r in conn.execute(sql, params).fetchall():
         d = dict(r)
         verdict = "unverified-here"
-        if _claim_layer is not None:
+        if _memory_sync is not None:
             try:
-                roll = _claim_layer.claim_rollup(conn, "principle", d["id"])
-                v = roll.get("verdict")
-                if v and v != "unverified":
-                    verdict = v
+                verdict = _memory_sync.candidate_state(conn, d["id"])
             except Exception:
                 verdict = "unverified-here"
-        title = "Synced principle awaits local verification"
+        title = "Synced insight awaits local verification"
         why = (f"Arrived via sync from {d.get('origin_hostname') or 'another device'} "
-               f"— must pass THIS device's grounding before it becomes active.")
+               f"— must pass THIS device's checks before it counts as a rule here.")
         if d.get("sync_conflict_with"):
-            why += (f" Overlaps local principle #{d['sync_conflict_with']} "
+            why += (f" Overlaps local rule #{d['sync_conflict_with']} "
                     "(candidate linked; local truth NOT overwritten).")
         out.append({
             "id": f"synced_candidate:{d['id']}",
@@ -612,9 +602,9 @@ def _inbox_synced_candidates(conn, project: Optional[str]) -> list:
 
 
 def _inbox_stale_rules(conn, project: Optional[str]) -> list:
-    """Compiled rules (principles) whose assertion coverage has gone failing —
-    the rule is live in governance but its evidence contradicts reality, so it
-    needs a re-distill."""
+    """Compiled rules (rule-marked insights) whose assertion coverage has gone
+    failing — the rule is live in governance but its evidence contradicts
+    reality, so it needs a re-distill."""
     out = []
     for rule in build_rules(conn, project)["rules"]:
         if rule.get("stale"):
@@ -636,43 +626,42 @@ def _inbox_stale_rules(conn, project: Optional[str]) -> list:
 # Rules — the distilled-rule inventory (memory become law). The payoff view.
 # ----------------------------------------------------------------------------
 
-def _principle_active_filter(conn) -> str:
-    """Return " AND status='active'" iff the sync-candidacy column exists
-    (migration 035), else "". Keeps compiled-rule / export views free of synced
-    CANDIDATES ('truth does not sync') while degrading cleanly on a pre-035 DB
-    where every principle is implicitly active."""
-    return " AND status='active'" if _principles_has_column(conn, "status") else ""
-
-
 def build_rules(conn, project: Optional[str] = None) -> dict:
-    """Active principles with their live assertion health — the compiled
-    governance inventory. `stale=True` marks a rule with a failing assertion.
-    Synced CANDIDATES are EXCLUDED — they are hypotheses, not compiled rules,
-    until they pass local grounding ('truth does not sync').
+    """Active rule-marked insights with their live assertion health — the
+    compiled governance inventory. `stale=True` marks a rule with a failing
+    assertion. Synced CANDIDATES are EXCLUDED — they are hypotheses, not
+    compiled rules, until they pass local grounding ('truth does not sync').
 
-    Field names (`claim_health`, `fresh_fraction`, `claims_summary`, `stale`)
-    are unchanged from the pre-2026-08-03 claim_layer version so `crag why`
-    and the console don't need a parallel rewrite; only the MEANING and the
-    verdict vocabulary changed — `claim_health` now takes the values
-    passing | failing | unchecked | no-check (THE-LOOP v2), never
-    fresh/stale/revalidating/axiomatic."""
-    if not _table_exists(conn, "principles"):
+    Field names (`principle_id`, `claim_health`, `fresh_fraction`,
+    `claims_summary`, `stale`) are unchanged from the pre-2026-08-03
+    principles-table version so `crag why`/`crag status`/the console don't
+    need a parallel rewrite; only the MEANING and the verdict vocabulary
+    changed — `claim_health` takes the values passing | failing | unchecked |
+    no-check (THE-LOOP v2), never fresh/stale/revalidating/axiomatic, and
+    `principle_id` is now literally the backing insight's id."""
+    # is_rule is the gate for "any rules exist at all" pre-037; confidence
+    # predates rules by many migrations but a maximally-minimal fail-soft
+    # fixture (a bare insights table, no recent migrations at all) can lack
+    # it too -- guard both so a pre-any-migration DB degrades to [] instead
+    # of "no such column".
+    if not (_table_exists(conn, "insights") and _has_column(conn, "insights", "is_rule")
+            and _has_column(conn, "insights", "confidence")):
         return {"rules": []}
-    where = "WHERE superseded_by IS NULL" + _principle_active_filter(conn)
+    where = "WHERE " + _rule_where(conn)
     params: list = []
     if project:
         where += " AND project = ?"
         params.append(project)
-    has_source_insights = _principles_has_column(conn, "source_insights")
+    has_rsi = _has_column(conn, "insights", "rule_source_insights")
     cols = "id, content, confidence, project, tags" + (
-        ", source_insights" if has_source_insights else "")
+        ", rule_source_insights" if has_rsi else "")
     rows = conn.execute(
-        f"SELECT {cols} FROM principles {where} ORDER BY id", params,
+        f"SELECT {cols} FROM insights {where} ORDER BY id", params,
     ).fetchall()
     rules = []
     for r in rows:
-        insight_ids = _principle_insight_ids(r["source_insights"]) if has_source_insights else []
-        roll = _assertion_rollup(conn, insight_ids)
+        src_ids = _principle_insight_ids(r["rule_source_insights"]) if has_rsi else []
+        roll = _assertion_rollup(conn, [r["id"]] + src_ids)
         rules.append({
             "principle_id": r["id"],
             "text": r["content"],
@@ -695,34 +684,47 @@ def build_rules(conn, project: Optional[str] = None) -> dict:
 # ----------------------------------------------------------------------------
 
 def build_lineage(conn, kind: str, item_id: int) -> dict:
-    """Full lineage for an insight or principle.
+    """Full lineage for an insight or principle (a rule-marked insight,
+    migration 037 — `kind='principle'` still resolves, filtered to is_rule=1
+    rows only, so an id that exists but isn't a rule reports not-found).
 
     Shape: {ok, kind, id, item:{id,text,project,...}, session, claims:[{id,text,
     verdict,role,grounding:[...]}], principle, compiled_rule, gaps:[...]}. `gaps`
     names any leg the schema can't supply (so the UI can label the missing rung
     honestly rather than imply a broken chain).
 
-    The `claims` leg (insight_claims/principle_claims -> claims table) is
-    UNCHANGED legacy history from the pre-assertions grounding-v3 generation —
-    still queryable, not rewired here; Phase 3.5 adds an assertion-run leg
-    alongside it (additive), not a replacement. The `compiled_rule` leg IS
-    rewired (2026-08-03) to the assertions rollup, because it must never
-    disagree with build_rules about the same principle — the file's own
+    The `claims` leg (insight_claims -> claims table) is UNCHANGED legacy
+    history from the pre-assertions grounding-v3 generation — still queryable,
+    not rewired here; Phase 3.5 adds an assertion-run leg alongside it
+    (additive), not a replacement. `principle_claims` (the old principle-side
+    half of that legacy link) was dropped with `principles` — a rule's claim
+    links live in `insight_claims` now, same table an ordinary insight uses,
+    since a rule IS an insight.
+
+    The `principle` leg: for an insight, either the SAME insight (if it is
+    itself is_rule=1 — the majority case, promoted in place) or the insight it
+    was superseded into (if a multi-source distillation merged it away). The
+    `compiled_rule` leg rolls up through the SAME `_assertion_rollup` helper
+    build_rules uses, keyed by the SAME id + rule_source_insights, so the two
+    surfaces can never disagree about one rule's health — the file's own
     stated invariant."""
     gaps: list[str] = []
     if kind not in ("insight", "principle"):
         return {"ok": False, "error": f"unknown kind '{kind}'"}
-    parent_tbl = "insights" if kind == "insight" else "principles"
-    if not _table_exists(conn, parent_tbl):
-        return {"ok": False, "error": f"{parent_tbl} table not migrated"}
+    if not _table_exists(conn, "insights"):
+        return {"ok": False, "error": "insights table not migrated"}
 
+    has_is_rule = _has_column(conn, "insights", "is_rule")
+    has_rsi = _has_column(conn, "insights", "rule_source_insights")
+    extra_cols = "type, session_id, promoted_to, superseded_by" + (
+        ", rule_source_insights" if has_rsi else "")
     row = conn.execute(
         f"SELECT id, content, project, created_at, confidence, "
-        f"{'type, session_id, promoted_to' if kind == 'insight' else 'source_insights'} "
-        f"FROM {parent_tbl} WHERE id = ?",
+        f"{'is_rule' if has_is_rule else '0 AS is_rule'}, {extra_cols} "
+        f"FROM insights WHERE id = ?",
         (item_id,),
     ).fetchone()
-    if row is None:
+    if row is None or (kind == "principle" and not row["is_rule"]):
         return {"ok": False, "error": f"{kind} {item_id} not found"}
     item = dict(row)
 
@@ -742,71 +744,62 @@ def build_lineage(conn, kind: str, item_id: int) -> dict:
     if kind == "insight" and not sid:
         gaps.append("insight has no session_id (captured pre-lineage)")
 
-    # Claim leg + per-claim grounding history (LEGACY — unchanged this pass).
+    # Claim leg + per-claim grounding history (LEGACY — unchanged this pass;
+    # insight_claims covers a rule-insight the same way it covers any insight).
     claims = []
-    link_tbl = "insight_claims" if kind == "insight" else "principle_claims"
-    link_col = "insight_id" if kind == "insight" else "principle_id"
-    if _table_exists(conn, "claims") and _table_exists(conn, link_tbl):
+    if _table_exists(conn, "claims") and _table_exists(conn, "insight_claims"):
         crows = conn.execute(
-            f"""SELECT c.id, c.text, c.predicate_class, c.grounding_due,
+            """SELECT c.id, c.text, c.predicate_class, c.grounding_due,
                        c.grounded_at, c.last_verdict, lk.role, lk.weight
-                FROM {link_tbl} lk JOIN claims c ON c.id = lk.claim_id
-                WHERE lk.{link_col} = ? AND c.status = 'active'
+                FROM insight_claims lk JOIN claims c ON c.id = lk.claim_id
+                WHERE lk.insight_id = ? AND c.status = 'active'
                 ORDER BY lk.role = 'core' DESC, c.id LIMIT 40""",
             (item_id,),
         ).fetchall()
         for cr in crows:
             cd = dict(cr)
-            verdict = (_claim_layer._claim_verdict(cd)
-                       if _claim_layer is not None else cd.get("last_verdict"))
-            grounding = []
-            if _table_exists(conn, "grounding_history"):
-                grounding = [dict(g) for g in conn.execute(
+            claims.append({
+                "id": cd["id"], "text": cd["text"],
+                "predicate_class": cd["predicate_class"],
+                "role": cd["role"], "weight": cd["weight"],
+                "verdict": cd.get("last_verdict"),
+                "grounding": [dict(g) for g in conn.execute(
                     "SELECT ts, job_type, verdict, reasoning, evidence, lane, "
                     "recipe_version FROM grounding_history "
                     "WHERE claim_kind = 'claim' AND claim_id = ? "
                     "ORDER BY ts DESC LIMIT 5",
                     (cd["id"],),
-                ).fetchall()]
-            claims.append({
-                "id": cd["id"], "text": cd["text"],
-                "predicate_class": cd["predicate_class"],
-                "role": cd["role"], "weight": cd["weight"],
-                "verdict": verdict, "grounding": grounding,
+                ).fetchall()] if _table_exists(conn, "grounding_history") else [],
             })
     else:
         gaps.append("claim link table absent — no decomposition rung")
     if not claims:
         gaps.append("no claims linked (not yet decomposed)")
 
-    # Principle leg: for an insight, the principle it was promoted into; for a
-    # principle, itself as the terminal rung.
+    # Principle leg: the rule this item either IS or WAS MERGED INTO.
     principle = None
-    if kind == "insight":
-        pid = item.get("promoted_to")
-        if pid and _table_exists(conn, "principles"):
-            p = conn.execute(
-                "SELECT id, content, confidence, project, source_insights "
-                "FROM principles WHERE id = ?" if _principles_has_column(conn, "source_insights")
-                else "SELECT id, content, confidence, project FROM principles WHERE id = ?",
-                (pid,),
-            ).fetchone()
-            if p:
-                principle = dict(p)
-        if not principle:
-            gaps.append("insight not promoted into a principle")
-    else:
+    if item.get("is_rule"):
         principle = {"id": item["id"], "content": item["content"],
                      "confidence": item.get("confidence"), "project": item.get("project"),
-                     "source_insights": item.get("source_insights")}
+                     "rule_source_insights": item.get("rule_source_insights")}
+    elif kind == "insight" and item.get("superseded_by") and has_is_rule:
+        p = conn.execute(
+            f"SELECT id, content, confidence, project"
+            f"{', rule_source_insights' if has_rsi else ''} "
+            f"FROM insights WHERE id = ? AND is_rule = 1",
+            (item["superseded_by"],),
+        ).fetchone()
+        if p:
+            principle = dict(p)
+    if not principle and kind == "insight":
+        gaps.append("insight not promoted into a principle")
 
-    # Compiled-rule leg: the principle IS the compiled rule (build_rules renders
-    # the same principles as governance). Rolled up from the SAME assertion
-    # source build_rules uses (source_insights), so the two surfaces can never
-    # disagree about one principle's health.
+    # Compiled-rule leg: rolled up from the SAME assertion source build_rules
+    # uses (the rule's own id + its rule_source_insights).
     compiled_rule = None
     if principle:
-        insight_ids = _principle_insight_ids(principle.get("source_insights"))
+        insight_ids = [principle["id"]] + _principle_insight_ids(
+            principle.get("rule_source_insights"))
         roll = _assertion_rollup(conn, insight_ids)
         compiled_rule = {
             "principle_id": principle["id"],
@@ -903,15 +896,16 @@ def build_systems(conn) -> dict:
     out["assertion_sweep"] = sweep
 
     # Embedding lag: active rows lacking an embedding (the backfill backlog).
+    # 2026-08-03: principles_missing is now a SUBSET of insights_missing (a
+    # rule IS an insight), not a disjoint count.
     embedding = {"available": False, "insights_missing": 0, "principles_missing": 0}
     if _table_exists(conn, "insights"):
         embedding["available"] = True
         embedding["insights_missing"] = conn.execute(
             "SELECT COUNT(*) FROM insights WHERE status='active' AND embedding IS NULL"
         ).fetchone()[0]
-    if _table_exists(conn, "principles"):
         embedding["principles_missing"] = conn.execute(
-            "SELECT COUNT(*) FROM principles WHERE superseded_by IS NULL AND embedding IS NULL"
+            f"SELECT COUNT(*) FROM insights WHERE {_rule_where(conn)} AND embedding IS NULL"
         ).fetchone()[0]
     out["embedding"] = embedding
 
@@ -930,9 +924,11 @@ def build_systems(conn) -> dict:
             capture["pending_total"] += r["n"]
     out["capture"] = capture
 
-    # Contradiction detector depth (Phase 9's REAL storage — suspect_of columns
-    # on insights/principles — not the dead-by-nesting `claim_contradictions`
-    # table this block read before 2026-08-03).
+    # Contradiction detector depth (Phase 9's REAL storage — suspect_of
+    # columns on `insights` — not the dead-by-nesting `claim_contradictions`
+    # table this block read before 2026-08-03). A rule-marked insight is
+    # already included, same table, no separate count needed since
+    # migration 037.
     contradictions = {"available": False, "open": 0}
     if _table_exists(conn, "insights") and _has_column(conn, "insights", "suspect_of"):
         contradictions["available"] = True
@@ -940,11 +936,6 @@ def build_systems(conn) -> dict:
             "SELECT COUNT(*) FROM insights WHERE suspect_of IS NOT NULL "
             "AND superseded_by IS NULL"
         ).fetchone()[0]
-        if _principles_has_column(conn, "suspect_of"):
-            contradictions["open"] += conn.execute(
-                "SELECT COUNT(*) FROM principles WHERE suspect_of IS NOT NULL "
-                "AND superseded_by IS NULL"
-            ).fetchone()[0]
     out["contradictions"] = contradictions
 
     return out

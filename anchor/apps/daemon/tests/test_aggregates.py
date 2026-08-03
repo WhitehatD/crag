@@ -61,6 +61,7 @@ MIGRATIONS = [
     "032_grounding_v3_rev3.sql",
     "033_disposition_engine.sql",
     "036_assertions.sql",
+    "037_collapse_principles.sql",
 ]
 
 for p in (str(DB_DIR), str(DAEMON_DIR)):
@@ -85,17 +86,24 @@ def _apply_sql_file(conn: sqlite3.Connection, path: Path) -> None:
     no_comments = "\n".join(
         ln for ln in raw.splitlines() if not ln.strip().startswith("--")
     )
-    for chunk in no_comments.split(";"):
-        stmt = chunk.strip()
-        if not stmt:
-            continue
-        try:
-            conn.execute(stmt)
-        except sqlite3.OperationalError as exc:
-            msg = str(exc).lower()
-            if "duplicate column name" in msg or "already exists" in msg:
-                continue
-            raise
+    # executescript (not a manual `;`-split loop) so a migration wrapped in
+    # its own explicit BEGIN/COMMIT (e.g. 037_collapse_principles.sql) runs
+    # correctly instead of raising "cannot start a transaction within a
+    # transaction" on the naive per-statement path. Tolerance also covers
+    # "no such table": once the live-schema clone is past 037, `principles`
+    # is gone, so redundantly re-applying an OLDER migration that still
+    # ALTERs that table (034/035, pre-dating the collapse) is a no-op, not
+    # an error — the live clone already carries whatever that migration
+    # would have added, one way or the other.
+    try:
+        conn.executescript(no_comments)
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if ("duplicate column name" in msg or "already exists" in msg
+                or "no such table" in msg):
+            conn.rollback()
+            return
+        raise
 
 
 LIVE_DB = DB_DIR / "engine.db"
@@ -267,14 +275,18 @@ def test_overview_seeded():
     _seed_assertion(conn, i1, "passing")
     i2 = _seed_insight(conn, "i2", project=None)
     _seed_assertion(conn, i2, "failing")
-    conn.execute("INSERT INTO principles (content, confidence, created_at) VALUES ('p',0.9,?)", (ISO,))
+    conn.execute(
+        "INSERT INTO insights (content, status, confidence, is_rule, created_at, updated_at) "
+        "VALUES ('p','active',0.9,1,?,?)", (ISO, ISO))
     conn.commit()
     ov = agg.build_overview(conn)
-    check("T_OVERVIEW_insight_count", ov["counts"]["insights"] == 2, str(ov["counts"]))
+    # 3 insights total (i1, i2, and the rule-insight 'p' -- a rule IS an
+    # insight now, migration 037), of which 1 is_rule=1.
+    check("T_OVERVIEW_insight_count", ov["counts"]["insights"] == 3, str(ov["counts"]))
     check("T_OVERVIEW_principle_count", ov["counts"]["principles"] == 1, str(ov["counts"]))
     check("T_OVERVIEW_assertion_count", ov["counts"]["assertions"] == 2, str(ov["counts"]))
     check("T_OVERVIEW_today_promoted", ov["today"]["promoted"] == 1, str(ov["today"]))
-    check("T_OVERVIEW_today_captured", ov["today"]["captured"] == 2, str(ov["today"]))
+    check("T_OVERVIEW_today_captured", ov["today"]["captured"] == 3, str(ov["today"]))
     check("T_OVERVIEW_verification_split",
           ov["verification"]["passing"] == 1 and ov["verification"]["failing"] == 1,
           str(ov["verification"]))
@@ -321,25 +333,30 @@ def test_inbox_kinds():
 
 
 def test_rules():
+    """A rule is an insight with is_rule=1 (migration 037) -- the majority
+    case (92% measured) flips the flag IN PLACE on the backing insight
+    itself, no separate row."""
     path = _build_temp_db()
     conn = db(path)
     i1 = _seed_insight(conn, "backing insight for live rule")
     _seed_assertion(conn, i1, "passing")
+    conn.execute("UPDATE insights SET is_rule=1, confidence=0.9 WHERE id=?", (i1,))
+    i2 = _seed_insight(conn, "dead rule")
     conn.execute(
-        f"INSERT INTO principles (id, content, confidence, created_at, source_insights) "
-        f"VALUES (1,'live rule',0.9,?, '{i1}')", (ISO,))
-    conn.execute("INSERT INTO principles (id, content, confidence, superseded_by, created_at) VALUES (2,'dead rule',0.9,1,?)", (ISO,))
-    conn.execute("INSERT INTO principles (id, content, confidence, created_at) VALUES (3,'no coverage rule',0.9,?)", (ISO,))
+        "UPDATE insights SET is_rule=1, confidence=0.9, superseded_by=? WHERE id=?",
+        (i1, i2))
+    i3 = _seed_insight(conn, "no coverage rule")
+    conn.execute("UPDATE insights SET is_rule=1, confidence=0.9 WHERE id=?", (i3,))
     conn.commit()
     ru = agg.build_rules(conn)
     ids = {r["principle_id"] for r in ru["rules"]}
-    check("T_RULES_live_present", 1 in ids, str(ids))
-    check("T_RULES_superseded_absent", 2 not in ids, str(ids))
-    r1 = next(r for r in ru["rules"] if r["principle_id"] == 1)
+    check("T_RULES_live_present", i1 in ids, str(ids))
+    check("T_RULES_superseded_absent", i2 not in ids, str(ids))
+    r1 = next(r for r in ru["rules"] if r["principle_id"] == i1)
     check("T_RULES_health_present", "claim_health" in r1 and "stale" in r1, str(r1))
     check("T_RULES_passing_health", r1["claim_health"] == "passing", str(r1))
     check("T_RULES_not_stale", r1["stale"] is False, str(r1))
-    r3 = next(r for r in ru["rules"] if r["principle_id"] == 3)
+    r3 = next(r for r in ru["rules"] if r["principle_id"] == i3)
     check("T_RULES_no_check_when_no_source_insights", r3["claim_health"] == "no-check", str(r3))
     conn.close()
     os.unlink(path)
@@ -350,12 +367,10 @@ def test_rules_failing_marks_stale():
     conn = db(path)
     i1 = _seed_insight(conn, "backing insight that regressed")
     _seed_assertion(conn, i1, "failing")
-    conn.execute(
-        f"INSERT INTO principles (id, content, confidence, created_at, source_insights) "
-        f"VALUES (10,'rule with a red assertion',0.9,?, '{i1}')", (ISO,))
+    conn.execute("UPDATE insights SET is_rule=1, confidence=0.9 WHERE id=?", (i1,))
     conn.commit()
     ru = agg.build_rules(conn)
-    r = next(r for r in ru["rules"] if r["principle_id"] == 10)
+    r = next(r for r in ru["rules"] if r["principle_id"] == i1)
     check("T_RULES_failing_is_stale", r["stale"] is True and r["claim_health"] == "failing", str(r))
     conn.close()
     os.unlink(path)
@@ -431,8 +446,11 @@ def test_projects():
     conn.execute("INSERT INTO insights (content, project, status, created_at) VALUES ('b','infra','active',?)", (ISO,))
     conn.execute("INSERT INTO insights (content, project, status, created_at) VALUES ('c',NULL,'active',?)", (ISO,))
     conn.execute("INSERT INTO insights (content, project, status, created_at) VALUES ('d','global','active',?)", (ISO,))
-    conn.execute("INSERT INTO principles (id, content, project, confidence, created_at) VALUES (1,'p','infra',0.9,?)", (ISO,))
     iid = conn.execute("SELECT id FROM insights WHERE project='infra' LIMIT 1").fetchone()[0]
+    # A rule is an insight with is_rule=1 (migration 037) -- flip one of the
+    # existing infra insights in place rather than adding a new row, so the
+    # "infra insights == 2" count below is unaffected by adding a rule.
+    conn.execute("UPDATE insights SET is_rule=1, confidence=0.9 WHERE id=?", (iid,))
     _seed_assertion(conn, iid, "passing")
     conn.commit()
     pj = agg.build_projects(conn)
@@ -450,15 +468,22 @@ def test_projects():
 
 def test_lineage():
     """The Browser drawer chain: insight -> assertion(+verdict) -> promoted
-    principle -> compiled rule (rolled up the SAME way build_rules does)."""
+    principle -> compiled rule (rolled up the SAME way build_rules does).
+
+    2026-08-03 (migration 037): a genuine multi-source distillation creates a
+    NEW rule-insight and supersedes the source onto it (the existing
+    supersede mechanism) -- insight 10 is superseded_by the rule-insight 5,
+    which carries rule_source_insights='10'."""
     path = _build_temp_db()
     conn = db(path)
     conn.execute(
-        "INSERT INTO insights (id, content, project, type, status, session_id, promoted_to, created_at) "
+        "INSERT INTO insights (id, content, project, type, status, session_id, "
+        "superseded_by, created_at) "
         "VALUES (10,'a lesson','infra','decision','active','sess-1',5,?)", (ISO,))
     conn.execute(
-        "INSERT INTO principles (id, content, project, confidence, created_at, source_insights) "
-        "VALUES (5,'the rule','infra',0.9,?,'10')", (ISO,))
+        "INSERT INTO insights (id, content, project, type, status, confidence, "
+        "is_rule, rule_source_insights, created_at) "
+        "VALUES (5,'the rule','infra','decision','active',0.9,1,'10',?)", (ISO,))
     _seed_assertion(conn, 10, "passing")
     conn.commit()
     ln = agg.build_lineage(conn, "insight", 10)
@@ -485,13 +510,11 @@ def test_lineage_agrees_with_rules():
     conn = db(path)
     i1 = _seed_insight(conn, "shared source insight")
     _seed_assertion(conn, i1, "failing")
-    conn.execute(
-        f"INSERT INTO principles (id, content, confidence, created_at, source_insights) "
-        f"VALUES (20,'shared rule',0.9,?, '{i1}')", (ISO,))
+    conn.execute("UPDATE insights SET is_rule=1, confidence=0.9 WHERE id=?", (i1,))
     conn.commit()
     ru = agg.build_rules(conn)
-    r = next(r for r in ru["rules"] if r["principle_id"] == 20)
-    ln = agg.build_lineage(conn, "principle", 20)
+    r = next(r for r in ru["rules"] if r["principle_id"] == i1)
+    ln = agg.build_lineage(conn, "principle", i1)
     check("T_AGREE_same_verdict",
           r["claim_health"] == ln["compiled_rule"]["claim_health"],
           f"rules={r['claim_health']} lineage={ln['compiled_rule']['claim_health']}")

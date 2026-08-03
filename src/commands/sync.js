@@ -457,14 +457,16 @@ function memorySoftError(message, asJson) {
 // ── Memory Sync v1 — `crag sync push` / `crag sync pull` ──────────────────
 //
 // Implements the CLI verb contract from anchor/docs/memory-sync-v1.md §7:
-// the device<->cloud relay that carries VERIFIED insights/principles (never
-// raw truth) between two devices in the same crag-cloud org. Two
-// INDEPENDENT watermarks are involved (memory-sync-v1.md §2) and both are
-// persisted here, in this repo's .crag/sync-state.json:
+// the device<->cloud relay that carries VERIFIED rule-insights (never raw
+// truth) between two devices in the same crag-cloud org. Two INDEPENDENT
+// watermarks are involved (memory-sync-v1.md §2) and both are persisted
+// here, in this repo's .crag/sync-state.json:
 //
-//   exportCursor — the ENGINE's own high-water mark over
-//                  principles(updated_at, id) on THIS device. Passed back
-//                  as `?since=` on the next `GET /sync/export`.
+//   exportCursor — the ENGINE's own high-water mark over rule-marked
+//                  insights(updated_at, id) on THIS device (2026-08-03:
+//                  migration 037 collapsed `principles` into
+//                  `insights.is_rule=1`). Passed back as `?since=` on the
+//                  next `GET /sync/export`.
 //   pullCursor   — the RELAY's plain bigserial row-id watermark over
 //                  memory_sync_payloads, scoped to (org, this device).
 //                  Passed back as `?since=` on the next
@@ -527,7 +529,7 @@ async function syncPushMemory(args) {
   const newCursor = envelope.cursor != null ? envelope.cursor : (state.exportCursor || null);
   writeSyncState(cwd, { exportCursor: newCursor });
 
-  const count = typeof envelope.count === 'number' ? envelope.count : (Array.isArray(envelope.principles) ? envelope.principles.length : 0);
+  const count = typeof envelope.count === 'number' ? envelope.count : (Array.isArray(envelope.insights) ? envelope.insights.length : 0);
 
   if (asJson) {
     console.log(JSON.stringify({ ok: true, pushed: count, cursor: newCursor, pushId: result && result.id }));

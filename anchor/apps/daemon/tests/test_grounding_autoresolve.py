@@ -74,7 +74,11 @@ def _apply_migration(conn: sqlite3.Connection, path: Path) -> None:
             conn.execute(stmt)
         except sqlite3.OperationalError as e:
             m = str(e).lower()
-            if "duplicate column name" in m or "already exists" in m:
+            # "no such table": 2026-08-03 migration 037 collapsed
+            # `principles` into rule-marked insights; redundantly
+            # re-applying an OLDER migration that still ALTERs that table
+            # on top of a live-schema clone already past 037 is a no-op.
+            if "duplicate column name" in m or "already exists" in m or "no such table" in m:
                 continue
             raise
 
@@ -145,10 +149,12 @@ def seed_insight(conn, content, project="infra", conf=0.5, grounding_due=0,
 
 
 def seed_principle(conn, content, project="infra", conf=0.9, grounding_due=0) -> int:
+    # 2026-08-03 (migration 037): a principle is a rule-marked insight now.
     cur = conn.execute(
-        """INSERT INTO principles (project, content, confidence, grounding_due,
-                                   created_at, updated_at)
-           VALUES (?, ?, ?, ?, '2026-06-01T00:00:00+00:00', '2026-06-01T00:00:00+00:00')""",
+        """INSERT INTO insights (project, type, content, status, confidence,
+                                 is_rule, grounding_due, created_at, updated_at)
+           VALUES (?, 'decision', ?, 'active', ?, 1, ?,
+                   '2026-06-01T00:00:00+00:00', '2026-06-01T00:00:00+00:00')""",
         (project, content, conf, grounding_due),
     )
     conn.commit()
@@ -441,7 +447,7 @@ conn.close()
 conn = db()
 drain_one_job(conn, _SequenceLLM([_CORRECTION_TEXT]))
 conn.commit()
-row = conn.execute("SELECT content FROM principles WHERE id=?", (pr_id,)).fetchone()
+row = conn.execute("SELECT content FROM insights WHERE id=?", (pr_id,)).fetchone()
 check("T_ESC_d: principle content NOT auto-mutated", "8 messages" in row["content"], f"content={row['content']!r}")
 prop = conn.execute(
     "SELECT status, stakes FROM resolution_proposals WHERE claim_kind='principle' AND claim_id=?", (pr_id,),
@@ -630,7 +636,7 @@ conn.close()
 conn = db()
 drain_one_job(conn, _SequenceLLM([_STAKES_LOW]))   # principle pass path makes NO llm call; response unused
 conn.commit()
-prow = conn.execute("SELECT confidence, content, grounding_due FROM principles WHERE id=?", (fix1_pr,)).fetchone()
+prow = conn.execute("SELECT confidence, content, grounding_due FROM insights WHERE id=?", (fix1_pr,)).fetchone()
 check("T_FIX1_a: principle PASS -> confidence NOT bumped (stays 0.9)",
       abs(prow["confidence"] - 0.9) < 1e-9, f"conf={prow['confidence']}")
 check("T_FIX1_b: principle PASS -> content untouched",

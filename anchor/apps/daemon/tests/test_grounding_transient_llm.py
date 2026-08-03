@@ -278,7 +278,11 @@ def _apply_migration(conn, path):
             conn.execute(stmt)
         except sqlite3.OperationalError as e:
             m = str(e).lower()
-            if "duplicate column name" in m or "already exists" in m:
+            # "no such table": 2026-08-03 migration 037 collapsed
+            # `principles` into rule-marked insights; redundantly
+            # re-applying an OLDER migration that still ALTERs that table
+            # on top of a live-schema clone already past 037 is a no-op.
+            if "duplicate column name" in m or "already exists" in m or "no such table" in m:
                 continue
             raise
 

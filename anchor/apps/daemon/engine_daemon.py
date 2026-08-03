@@ -326,6 +326,13 @@ def _table_exists(conn, name: str) -> bool:
     ).fetchone() is not None
 
 
+def _has_column(conn, table: str, col: str) -> bool:
+    try:
+        return col in {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    except Exception:
+        return False
+
+
 def _bootstrap_empty_db() -> None:
     """Bring a brand-new DB to the current schema at daemon startup.
 
@@ -715,12 +722,15 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
         insight_list.sort(key=lambda x: x["score"], reverse=True)
         insight_list = insight_list[:topk]
 
-        # Principles — hybrid: cosine over embedded principles + LIKE fallback
+        # Rules (2026-08-03: rule-marked insights, collapsed from the retired
+        # `principles` table — migration 037) — hybrid: cosine over embedded
+        # rule-insights + LIKE fallback. `p.` alias kept so the shape below
+        # (principles_list / the "principles" response key) needed no change.
+        _RULE_WHERE = "p.is_rule = 1 AND p.status = 'active' AND p.superseded_by IS NULL"
         principle_rows = []
         if _model_loaded and cosine_scores:
             try:
-                # Cosine search over principles with embeddings
-                p_proj_clause = "(project = ? OR project IS NULL)" if project else "1=1"
+                p_proj_clause = "(p.project = ? OR p.project IS NULL)" if project else "1=1"
                 p_emb_params = [project] if project else []
                 _pg_cols = (", p.volatility_class, p.grounded_at, p.grounding_due, "
                             "f.last_result AS falsifier_result, f.kind AS falsifier_kind") if _grounding_on else ""
@@ -728,8 +738,8 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
                 p_emb_rows = conn.execute(
                     f"SELECT p.id, p.project, p.content, p.tags, p.confidence, p.embedding, "
                     f"p.suspect_of, p.suspect_reason, p.suspect_score, p.suspect_detected_at{_pg_cols} "
-                    f"FROM principles p{_pg_join} "
-                    f"WHERE p.embedding IS NOT NULL AND {p_proj_clause}",
+                    f"FROM insights p{_pg_join} "
+                    f"WHERE {_RULE_WHERE} AND p.embedding IS NOT NULL AND {p_proj_clause}",
                     p_emb_params,
                 ).fetchall()
                 if p_emb_rows:
@@ -743,10 +753,10 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
                     )[:5]
                     principle_rows = [r for _, sim, r in scored if sim > 0.15]
             except Exception as e:
-                logger.warning("Principle cosine search failed: %s", e)
+                logger.warning("Rule-insight cosine search failed: %s", e)
 
         if not principle_rows:
-            # LIKE fallback (catches non-embedded principles + low-similarity semantic misses)
+            # LIKE fallback (catches non-embedded rules + low-similarity semantic misses)
             p_params = [f"%{query}%"]
             _pg_cols = (", p.volatility_class, p.grounded_at, p.grounding_due, "
                         "f.last_result AS falsifier_result, f.kind AS falsifier_kind") if _grounding_on else ""
@@ -754,7 +764,7 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
             p_sql = (
                 "SELECT p.id, p.project, p.content, p.tags, p.confidence, "
                 "p.suspect_of, p.suspect_reason, p.suspect_score, p.suspect_detected_at" + _pg_cols + " "
-                "FROM principles p" + _pg_join + " WHERE p.content LIKE ?"
+                "FROM insights p" + _pg_join + f" WHERE {_RULE_WHERE} AND p.content LIKE ?"
             )
             if project:
                 p_sql += " AND (p.project = ? OR p.project IS NULL)"
@@ -901,9 +911,11 @@ def _do_recall_principle(topic: str, project: Optional[str]) -> dict:
                 p_proj_clause = "(project = ? OR project IS NULL)" if project else "1=1"
                 p_params = [project] if project else []
                 p_emb_rows = conn.execute(
-                    f"SELECT id, project, content, tags, confidence, source_insights, embedding, "
-                    f"suspect_of, suspect_reason, suspect_score, suspect_detected_at FROM principles "
-                    f"WHERE embedding IS NOT NULL AND superseded_by IS NULL AND {p_proj_clause}",
+                    f"SELECT id, project, content, tags, confidence, "
+                    f"rule_source_insights AS source_insights, embedding, "
+                    f"suspect_of, suspect_reason, suspect_score, suspect_detected_at FROM insights "
+                    f"WHERE is_rule = 1 AND status = 'active' "
+                    f"AND embedding IS NOT NULL AND superseded_by IS NULL AND {p_proj_clause}",
                     p_params,
                 ).fetchall()
                 if p_emb_rows:
@@ -922,9 +934,11 @@ def _do_recall_principle(topic: str, project: Optional[str]) -> dict:
             # LIKE fallback
             params = [f"%{topic}%"]
             sql = (
-                "SELECT id, project, content, tags, confidence, source_insights, "
+                "SELECT id, project, content, tags, confidence, "
+                "rule_source_insights AS source_insights, "
                 "suspect_of, suspect_reason, suspect_score, suspect_detected_at "
-                "FROM principles WHERE content LIKE ?"
+                "FROM insights WHERE is_rule = 1 AND status = 'active' "
+                "AND superseded_by IS NULL AND content LIKE ?"
             )
             if project:
                 sql += " AND (project = ? OR project IS NULL)"
@@ -1518,43 +1532,62 @@ def _do_promote_insight(conn, insight_id: int, actor: str = "operator",
                         content: Optional[str] = None, role: Optional[str] = None,
                         epic_tag: Optional[str] = None,
                         session_id: Optional[str] = None) -> dict:
-    """Promote one insight to a principle on an ALREADY-OPEN conn.
+    """Mark one insight is_rule=1 on an ALREADY-OPEN conn — IN PLACE, no new row.
 
-    Shared by the /promote_insight endpoint (actor='operator') and the WS2 T1
-    auto-promote gate inside _do_verify_insight (actor='auto-promote'). Does NOT
-    open, commit, or close the connection — the caller owns the transaction so
-    verify+promote+audit land atomically. Writes an operator_audit_log row.
+    2026-08-03 (migration 037): promotion used to INSERT a copy into a
+    separate `principles` table. Measured before cutting it (brain insight
+    #4198): 92% of promotions were exactly this — one insight, copied
+    verbatim into a second table, at a confidence score that was >=0.9 for
+    165/167 rows and discriminated nothing. A rule is now the SAME insight
+    with is_rule=1; nothing is duplicated. Real distillation (2+ sources)
+    goes through _do_distill instead, which uses the existing supersede
+    mechanism.
+
+    `principle_id` in the return value is kept as the field name (equal to
+    `insight_id` now) so callers written against the old contract still get
+    a truthy id back — the WIRE SHAPE is unchanged, only the storage is.
+
+    Shared by the /promote_insight endpoint (actor='operator'). The WS2 T1
+    "auto-promote on repetition" gate that used to call this from
+    _do_verify_insight is RETIRED (2026-08-03) — confidence>=0.85 + 3
+    verifies + streak>=2 counts how often someone said "yep", which is
+    exactly the un-evidenced signal assertions replace; promotion is now
+    always an explicit act (agent or operator), never a repetition trigger.
+    Does NOT open, commit, or close the connection — the caller owns the
+    transaction. Writes an operator_audit_log row.
     """
     row = conn.execute("SELECT * FROM insights WHERE id = ?", (insight_id,)).fetchone()
     if not row:
         return {"ok": False, "error": f"insight {insight_id} not found"}
-    if row["promoted_to"]:
-        return {"ok": False, "error": f"already promoted to principle {row['promoted_to']}"}
+    if row["is_rule"]:
+        return {"ok": False, "error": f"insight {insight_id} is already a rule"}
     body_content = content if content else row["content"]
-    conn.execute(
-        """INSERT INTO principles (project, content, source_insights, confidence, tags,
-                                   role, epic_tag, session_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (row["project"], body_content, str(insight_id), scoring.PROMOTE_SEED_CONFIDENCE,
-         row["tags"], role, epic_tag, session_id, _utcnow_iso(), _utcnow_iso()),
-    )
-    principle_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-    conn.execute(
-        "UPDATE insights SET promoted_to = ?, updated_at = ? WHERE id = ?",
-        (principle_id, _utcnow_iso(), insight_id),
-    )
+    now = _utcnow_iso()
+    sets = ["is_rule = 1", "confidence = ?", "updated_at = ?"]
+    params: list = [scoring.PROMOTE_SEED_CONFIDENCE, now]
+    if content:
+        sets.append("content = ?")
+        params.append(body_content)
+    if role is not None:
+        sets.append("role = ?")
+        params.append(role)
+    if epic_tag is not None:
+        sets.append("epic_tag = ?")
+        params.append(epic_tag)
+    params.append(insight_id)
+    conn.execute(f"UPDATE insights SET {', '.join(sets)} WHERE id = ?", params)
     # Every mutation auditable (doctrine).
     try:
         conn.execute(
             "INSERT INTO operator_audit_log (created_at, actor, action, target_class, target_id, payload, result, note, session_id) "
             "VALUES (?, ?, 'promote_insight', 'insight', ?, ?, 'ok', ?, ?)",
-            (_utcnow_iso(), actor, insight_id,
-             json.dumps({"principle_id": principle_id, "seed_confidence": scoring.PROMOTE_SEED_CONFIDENCE}),
-             f"promoted insight {insight_id} -> principle {principle_id}", session_id),
+            (now, actor, insight_id,
+             json.dumps({"seed_confidence": scoring.PROMOTE_SEED_CONFIDENCE}),
+             f"marked insight {insight_id} as a rule (is_rule=1)", session_id),
         )
     except Exception as _aexc:
         logger.debug("promote audit-log write skipped: %s", _aexc)
-    return {"ok": True, "principle_id": principle_id, "source_insight": insight_id}
+    return {"ok": True, "principle_id": insight_id, "source_insight": insight_id}
 
 
 def _do_verify_insight(id_: int, status: str) -> dict:
@@ -1563,7 +1596,7 @@ def _do_verify_insight(id_: int, status: str) -> dict:
     conn = get_db()
     try:
         row = conn.execute(
-            "SELECT id, confidence, verify_count, verify_streak, promoted_to FROM insights WHERE id = ?", (id_,)
+            "SELECT id, confidence, verify_count, verify_streak FROM insights WHERE id = ?", (id_,)
         ).fetchone()
         if not row:
             conn.close()
@@ -1572,7 +1605,6 @@ def _do_verify_insight(id_: int, status: str) -> dict:
         conf = row["confidence"] or 0.5
         vcount = row["verify_count"] or 0
         streak = row["verify_streak"] or 0
-        already_promoted = row["promoted_to"]
 
         if status == "verified":
             new_conf = min(1.0, conf + scoring.VERIFY_INSIGHT_UP)
@@ -1592,17 +1624,15 @@ def _do_verify_insight(id_: int, status: str) -> dict:
             (new_conf, new_vcount, new_streak, new_status, _verify_now, _verify_now, id_),
         )
 
-        # WS2 T1 — auto-promote gate: the DOCUMENTED lifecycle, previously vaporware.
-        # A 'verified' bump that crosses ALL thresholds AND is not already promoted
-        # auto-promotes to a principle in the SAME transaction, audited as 'auto-promote'.
+        # RETIRED 2026-08-03 (migration 037): the WS2 T1 "auto-promote on
+        # repetition" gate lived here (confidence>=0.85 + 3 verifies +
+        # streak>=2 -> auto-promote). Measured before cutting it (brain
+        # insight #4198): 165/167 promoted rows sat at that SAME confidence
+        # band, discriminating nothing -- it was a repetition counter, which
+        # is exactly the un-evidenced signal assertions exist to replace.
+        # Promotion (is_rule=1) is now always an explicit act via
+        # /promote_insight, never a side effect of verify_insight.
         auto_promoted = None
-        if (status == "verified" and already_promoted is None
-                and new_conf >= scoring.AUTO_PROMOTE_MIN_CONFIDENCE
-                and new_vcount >= scoring.AUTO_PROMOTE_MIN_VERIFY_COUNT
-                and new_streak >= scoring.AUTO_PROMOTE_MIN_VERIFY_STREAK):
-            promo = _do_promote_insight(conn, id_, actor="auto-promote")
-            if promo.get("ok"):
-                auto_promoted = promo["principle_id"]
 
         conn.commit()
         conn.close()
@@ -1618,6 +1648,12 @@ def _do_verify_insight(id_: int, status: str) -> dict:
 def _do_distill(insight_ids: list, content: str, project: Optional[str],
                 role: Optional[str] = None, epic_tag: Optional[str] = None,
                 session_id: Optional[str] = None) -> dict:
+    """Real distillation (2+ sources) — 2026-08-03 (migration 037): creates
+    ONE new rule-insight (is_rule=1, rule_source_insights=<the N ids>) and
+    SUPERSEDES the N sources onto it via the existing superseded_by mechanism
+    — "distillation is supersede N insights with 1 merged insight", not a
+    parallel table. `principle_id` stays the field name in the return value
+    (it is now this new insight's own id) so the wire contract is unchanged."""
     if not insight_ids or not content:
         return {"ok": False, "error": "insight_ids and content are required"}
     insight_ids = list(dict.fromkeys(insight_ids))
@@ -1631,57 +1667,60 @@ def _do_distill(insight_ids: list, content: str, project: Optional[str],
 
         detected_project = project or rows[0]["project"]
         source_str = ",".join(str(r["id"]) for r in rows)
+        now = _utcnow_iso()
 
         conn.execute(
-            """INSERT INTO principles (project, content, source_insights, confidence,
-                                       role, epic_tag, session_id, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (detected_project, content, source_str, scoring.PROMOTE_SEED_CONFIDENCE,
-             role, epic_tag, session_id, _utcnow_iso(), _utcnow_iso()),
+            """INSERT INTO insights (project, type, content, status, confidence, is_rule,
+                                     rule_source_insights, role, epic_tag, session_id,
+                                     created_at, updated_at)
+               VALUES (?, 'decision', ?, 'active', ?, 1, ?, ?, ?, ?, ?, ?)""",
+            (detected_project, content, scoring.PROMOTE_SEED_CONFIDENCE, source_str,
+             role, epic_tag, session_id, now, now),
         )
         conn.commit()
         principle_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
         conn.execute(
-            f"UPDATE insights SET promoted_to = ? WHERE id IN ({placeholders})",
-            [principle_id] + insight_ids,
+            f"""UPDATE insights SET superseded_by = ?, superseded_at = ?,
+                supersede_reason = 'distilled into a merged rule' WHERE id IN ({placeholders})""",
+            [principle_id, now] + insight_ids,
         )
         conn.commit()
 
-        # Embed the new principle for semantic recall
+        # Embed the new rule-insight for semantic recall
         if _model_loaded:
             try:
                 emb_bytes = _embed_one(content)
-                conn.execute("UPDATE principles SET embedding = ? WHERE id = ?", (emb_bytes, principle_id))
+                conn.execute("UPDATE insights SET embedding = ? WHERE id = ?", (emb_bytes, principle_id))
                 conn.commit()
             except Exception as e:
-                logger.warning("Failed to embed new principle %s: %s", principle_id, e)
+                logger.warning("Failed to embed new rule-insight %s: %s", principle_id, e)
 
-        # Phase 7: extract entities and link them to the principle
+        # Phase 7: extract entities and link them to the new rule-insight
         try:
             entities = extract_entities(content)
             for ent in entities:
                 conn.execute(
-                    "INSERT OR IGNORE INTO entity_links (principle_id, entity, entity_type, raw_match) VALUES (?, ?, ?, ?)",
+                    "INSERT OR IGNORE INTO entity_links (insight_id, entity, entity_type, raw_match) VALUES (?, ?, ?, ?)",
                     (principle_id, ent["entity"], ent["entity_type"], ent["raw_match"]),
                 )
             conn.commit()
         except Exception as e:
-            logger.warning("Entity extraction failed for principle %s: %s", principle_id, e)
+            logger.warning("Entity extraction failed for rule-insight %s: %s", principle_id, e)
 
-        # Phase 9: contradiction detection for the new principle (graceful -- never blocks distill)
+        # Phase 9: contradiction detection for the new rule-insight (graceful -- never blocks distill)
         try:
-            emb_row = conn.execute("SELECT embedding FROM principles WHERE id = ?", (principle_id,)).fetchone()
+            emb_row = conn.execute("SELECT embedding FROM insights WHERE id = ?", (principle_id,)).fetchone()
             if emb_row and emb_row["embedding"]:
                 flagged = _detect_contradictions(
-                    conn, "principle", principle_id, content, emb_row["embedding"], detected_project
+                    conn, "insight", principle_id, content, emb_row["embedding"], detected_project
                 )
                 if flagged:
                     logger.info(
-                        "Phase 9: distill flagged %d contradiction(s) for principle %d: %s",
+                        "Phase 9: distill flagged %d contradiction(s) for rule-insight %d: %s",
                         len(flagged), principle_id, flagged,
                     )
         except Exception as e:
-            logger.warning("Phase 9 contradiction detection failed for principle %s: %s", principle_id, e)
+            logger.warning("Phase 9 contradiction detection failed for rule-insight %s: %s", principle_id, e)
 
         conn.close()
         return {"ok": True, "principle_id": principle_id, "source_count": len(insight_ids)}
@@ -2057,32 +2096,26 @@ async def _grounding_sweep_loop() -> None:
                 if n:
                     logger.info("grounding sweep: enqueued %d job(s) from flagged backlog", n)
 
-            # Memory Sync v1: promote synced CANDIDATES whose claims have now
-            # passed LOCAL grounding ('truth does not sync' — only local
-            # verification flips 'candidate' -> 'active'). Bounded, idempotent:
-            # try_promote_candidate is a no-op unless the rollup verdict is
-            # 'fresh'. A candidate whose claims fail locally simply stays a
-            # candidate, visible in Needs You.
-            if _MEMORY_SYNC and _CLAIM_LAYER:
+            # Memory Sync v1: promote synced CANDIDATES whose assertions have
+            # now passed on THIS device ('truth does not sync' — only local
+            # verification flips sync_status 'candidate' -> NULL). Bounded,
+            # idempotent: try_promote_candidate is a no-op unless at least one
+            # assertion is passing and none is failing. A candidate whose
+            # checks fail locally simply stays a candidate, visible in the
+            # inbox as a synced_candidate item (2026-08-03, migration 037:
+            # rewired off claim_layer.claim_rollup onto assertions directly).
+            if _MEMORY_SYNC:
                 def _promote():
                     conn = get_db()
                     try:
-                        if not _table_exists(conn, "principles"):
-                            return 0
-                        try:
-                            cols = {c[1] for c in conn.execute(
-                                "PRAGMA table_info(principles)").fetchall()}
-                        except Exception:
-                            return 0
-                        if "status" not in cols:
+                        if not _has_column(conn, "insights", "sync_status"):
                             return 0
                         cand = conn.execute(
-                            "SELECT id FROM principles WHERE status='candidate' LIMIT 50"
+                            "SELECT id FROM insights WHERE sync_status='candidate' LIMIT 50"
                         ).fetchall()
                         promoted = 0
                         for r in cand:
-                            res = _memory_sync.try_promote_candidate(
-                                conn, r["id"], claim_rollup=_claim_layer.claim_rollup)
+                            res = _memory_sync.try_promote_candidate(conn, r["id"])
                             if res.get("promoted"):
                                 promoted += 1
                         return promoted
@@ -2305,10 +2338,11 @@ try:
     _aggregates.bind(
         get_db=get_db,
         table_exists=_table_exists,
-        # LEGACY — kept only for Memory Sync v1 candidate-verdict display.
-        claim_layer=(_claim_layer if _CLAIM_LAYER else None),
         # THE-LOOP v2 — the live verdict source for trust/rules/lineage.
         assertions=(_assertions if _ASSERTIONS else None),
+        # Memory Sync v1 (migration 037) — candidate-verdict display now
+        # reads assertions via memory_sync.candidate_state, not claim_layer.
+        memory_sync=(_memory_sync if _MEMORY_SYNC else None),
         # Memory Sync v1 — surface this device's stable id in /overview.
         device_id=(_device_identity.get_device_id(DB_PATH) if _MEMORY_SYNC else None),
     )
@@ -3010,7 +3044,7 @@ async def stats(request: Request):
         insight_counts = {
             "active": conn.execute("SELECT COUNT(*) FROM insights WHERE status='active'").fetchone()[0],
             "total": conn.execute("SELECT COUNT(*) FROM insights").fetchone()[0],
-            "principles": conn.execute("SELECT COUNT(*) FROM principles").fetchone()[0],
+            "principles": conn.execute("SELECT COUNT(*) FROM insights WHERE is_rule = 1").fetchone()[0],
         }
         conn.close()
 
@@ -3120,10 +3154,16 @@ async def query_get_batch(body: GetBatchBody, request: Request):
                     ids,
                 ).fetchall()
             else:
+                # 2026-08-03 (migration 037): a "principle" is a rule-marked
+                # insight now. Filtering on is_rule keeps kind='principle'
+                # faithful — an id that resolves but isn't a rule reports
+                # not_found, same as before the collapse.
                 rows = conn.execute(
-                    f"""SELECT id, project, content, tags, confidence, source_insights,
+                    f"""SELECT id, project, content, tags, confidence,
+                               rule_source_insights AS source_insights,
                                created_at, updated_at
-                        FROM principles WHERE id IN ({placeholders})""",
+                        FROM insights WHERE is_rule = 1
+                          AND id IN ({placeholders})""",
                     ids,
                 ).fetchall()
             conn.close()
@@ -4181,7 +4221,7 @@ async def recall_by_entity(body: RecallByEntityBody, request: Request):
                 p.content AS principle_content, p.confidence AS principle_conf
             FROM entity_links el
             LEFT JOIN insights i ON el.insight_id = i.id AND i.status = 'active'
-            LEFT JOIN principles p ON el.principle_id = p.id
+            LEFT JOIN insights p ON el.principle_id = p.id AND p.is_rule = 1
             WHERE {' AND '.join(where)}{project_clause}
             LIMIT ?
         """
@@ -4713,7 +4753,15 @@ async def arena_batch(body: ArenaBatchBody, request: Request):
 # ===========================================================================
 
 def _ground_tbl(claim_kind: str) -> Optional[str]:
-    return {"insight": "insights", "principle": "principles"}.get(claim_kind)
+    # 2026-08-03 (migration 037 + 039): `principles` collapsed into rule-marked
+    # insights (is_rule=1) -- both kinds now resolve to the same table. Mirrors
+    # the identical fix already applied in grounding_resolve.py's `_tbl()`.
+    # Callers passing claim_kind='principle' carry an id that migration 039
+    # remapped into insight-id space (grounding_queue/falsifiers/
+    # grounding_history/resolution_proposals) -- do NOT reintroduce a
+    # "principles" branch here even if it looks harmless; that is exactly the
+    # bug 039 fixed (see anchor/db/migrations/039_remap_principle_claim_ids.py).
+    return "insights" if claim_kind in ("insight", "principle") else None
 
 
 def _ground_enqueue_row(conn, claim_kind, claim_id, reason, trigger_src, detail, now):
@@ -4883,14 +4931,11 @@ async def ground_candidates(limit: int = 50, project: Optional[str] = None,
                 if cold_only and _GROUNDING_V2 and _table_exists(conn, "grounding_jobs")
                 else ""
             )
-            cold_p = (
-                " AND NOT EXISTS (SELECT 1 FROM grounding_jobs gj"
-                " WHERE gj.claim_kind='principle' AND gj.claim_id=principles.id"
-                " AND gj.status IN ('pending','running'))"
-                if cold_only and _GROUNDING_V2 and _table_exists(conn, "grounding_jobs")
-                else ""
-            )
-
+            # 2026-08-03 (migration 037): the separate `principle` branch that
+            # used to scan a distinct `principles` table is gone — a rule is
+            # now an insight (is_rule=1), already covered by sql_i below. A
+            # second pass over the same table would just double the
+            # candidates for anything grounding_due there.
             out = []
             sql_i = (
                 "SELECT id, project, content, source_file, volatility_class, grounded_at, grounding_due "
@@ -4902,17 +4947,6 @@ async def ground_candidates(limit: int = 50, project: Optional[str] = None,
             pi = [cutoff] + ([project] if project else []) + [limit]
             for r in conn.execute(sql_i, pi).fetchall():
                 out.append(("insight", r))
-            proj_p = " AND (project = ? OR project IS NULL)" if project else ""
-            sql_p = (
-                "SELECT id, project, content, NULL AS source_file, volatility_class, grounded_at, grounding_due "
-                "FROM principles WHERE superseded_by IS NULL "
-                "AND (grounding_due = 1 OR (volatility_class='topology' AND (grounded_at IS NULL OR grounded_at < ?)))"
-                + proj_p + cold_p +
-                " ORDER BY grounding_due DESC, confidence DESC LIMIT ?"
-            )
-            pp = [cutoff] + ([project] if project else []) + [limit]
-            for r in conn.execute(sql_p, pp).fetchall():
-                out.append(("principle", r))
 
             cands = []
             for kind, r in out[:limit]:
@@ -5197,7 +5231,12 @@ async def reconcile_grounding(project: Optional[str] = None):
             enqueued = 0
             already = 0
 
-            for kind, tbl in (("insight", "insights"), ("principle", "principles")):
+            # 2026-08-03 (migration 037): the separate "principle" pass that
+            # used to scan a distinct `principles` table is gone -- a rule is
+            # now an insight (is_rule=1), already covered by the "insight"
+            # pass below. A second pass over the same table would just
+            # double the reconcile work for anything grounding_due there.
+            for kind, tbl in (("insight", "insights"),):
                 proj = " AND (project = ? OR project IS NULL)" if project else ""
                 params = ([project] if project else [])
                 rows = conn.execute(
@@ -5303,9 +5342,16 @@ async def ground_jobs(
                 params.append(status)
             project_join = ""
             if project:
+                # 2026-08-03 (migration 037): `principles` is gone; a
+                # claim_kind='principle' job's old id no longer resolves to
+                # anything (rule-insights kept their OWN insight id or got a
+                # brand-new one on merge — there is no remap table). This
+                # join degrades those historical rows to project=NULL rather
+                # than erroring, which is honest: we cannot recover their
+                # project scope, but we can still list the job.
                 project_join = (
                     "LEFT JOIN insights ON (j.claim_kind='insight' AND j.claim_id=insights.id) "
-                    "LEFT JOIN principles ON (j.claim_kind='principle' AND j.claim_id=principles.id) "
+                    "LEFT JOIN insights principles ON (j.claim_kind='principle' AND j.claim_id=principles.id AND principles.is_rule=1) "
                 )
                 wheres.append("(insights.project=? OR principles.project=?)")
                 params.extend([project, project])
@@ -5440,8 +5486,10 @@ async def ground_stats():
             flagged_i = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM insights WHERE grounding_due=1"
             ).fetchone()
+            # 2026-08-03 (migration 037): a rule is now an insight (is_rule=1)
+            # -- this is a SUBSET of flagged_i above, not a disjoint count.
             flagged_p = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM principles WHERE grounding_due=1"
+                "SELECT COUNT(*) AS cnt FROM insights WHERE grounding_due=1 AND is_rule=1"
             ).fetchone()
 
             # ---- Grounding v3 claim-layer stats (additive; fail-soft) ----
@@ -5941,10 +5989,15 @@ async def object_claim(claim_id: int):
                 "SELECT insight_id AS id, role, weight FROM insight_claims WHERE claim_id=?",
                 (claim_id,),
             ).fetchall()]
+            # 2026-08-03 (migration 037): principle_claims was dropped with
+            # `principles` -- a rule-insight's claim links live in
+            # insight_claims now (parents_i already covers it going forward).
+            # Guarded so this legacy lineage endpoint degrades instead of
+            # 500ing on a pre-037-authored bookmark.
             parents_p = [dict(r) for r in conn.execute(
                 "SELECT principle_id AS id, role, weight FROM principle_claims WHERE claim_id=?",
                 (claim_id,),
-            ).fetchall()]
+            ).fetchall()] if _table_exists(conn, "principle_claims") else []
             entities = [dict(r) for r in conn.execute(
                 "SELECT entity, entity_type, canonical_entity_id FROM claim_entities WHERE claim_id=?",
                 (claim_id,),
@@ -6094,8 +6147,13 @@ async def list_claims(
                                c.grounded_at, c.grounding_due, c.last_verdict,
                                (SELECT COUNT(*) FROM insight_claims ic WHERE ic.claim_id = c.id)
                                    AS insight_parents,
-                               (SELECT COUNT(*) FROM principle_claims pc WHERE pc.claim_id = c.id)
-                                   AS principle_parents
+                               -- 2026-08-03 (migration 037): principle_claims
+                               -- dropped with `principles`; a rule's claim
+                               -- links now live in insight_claims (a rule IS
+                               -- an insight). Historical principle-parent
+                               -- counts from before the collapse are not
+                               -- recoverable -- always 0 going forward.
+                               0 AS principle_parents
                         FROM claims c
                         WHERE {id_where}
                         ORDER BY c.id DESC""",
@@ -6111,8 +6169,13 @@ async def list_claims(
                                c.grounded_at, c.grounding_due, c.last_verdict,
                                (SELECT COUNT(*) FROM insight_claims ic WHERE ic.claim_id = c.id)
                                    AS insight_parents,
-                               (SELECT COUNT(*) FROM principle_claims pc WHERE pc.claim_id = c.id)
-                                   AS principle_parents
+                               -- 2026-08-03 (migration 037): principle_claims
+                               -- dropped with `principles`; a rule's claim
+                               -- links now live in insight_claims (a rule IS
+                               -- an insight). Historical principle-parent
+                               -- counts from before the collapse are not
+                               -- recoverable -- always 0 going forward.
+                               0 AS principle_parents
                         FROM claims c
                         WHERE {where_sql}
                         ORDER BY c.id DESC
@@ -6280,6 +6343,10 @@ async def get_claim_detail(request: Request, claim_id: int):
                 (claim_id,),
             ).fetchall()]
 
+            # 2026-08-03 (migration 037): principle_claims + principles
+            # dropped -- a rule's claim parents live in insight_parents now
+            # (a rule IS an insight). Guarded so this legacy per-claim lineage
+            # view degrades instead of 500ing on old data.
             principle_parents = [dict(r) for r in conn.execute(
                 """SELECT pc.principle_id AS id, pc.role, pc.weight,
                           substr(p.content, 1, 200) AS preview, p.project
@@ -6287,7 +6354,7 @@ async def get_claim_detail(request: Request, claim_id: int):
                    LEFT JOIN principles p ON p.id = pc.principle_id
                    WHERE pc.claim_id = ?""",
                 (claim_id,),
-            ).fetchall()]
+            ).fetchall()] if _table_exists(conn, "principle_claims") else []
 
             history = []
             if _table_exists(conn, "grounding_history"):
@@ -6701,192 +6768,13 @@ async def ground_economics():
     return await loop.run_in_executor(None, _do)
 
 
-TASK_TYPE_SEEDS = {
-    "audit": "code audit security review governance compliance IDOR validation",
-    "deploy": "deployment CI/CD production staging blue-green workflow promote",
-    "frontend": "React component CSS UI page layout form i18n locale frontend",
-    "backend": "API endpoint database migration entity controller service repository backend",
-    "infra": "infrastructure Docker Kubernetes terraform proxy nginx tunnel VPS server",
-    "memory": "crag Anchor daemon recall insight principle embedding cognitive memory MCP",
-    "watchdog": "watchdog stack health monitor scheduled-task restart hysteresis",
-    "notification": "notification alert push topic webhook permission",
-    "security": "security secret token credential vulnerability authentication authorization OIDC JWT",
-}
+# TASK_TYPE_SEEDS + /inject_for_task + /admin/seed_task_clusters DELETED
+# 2026-08-03 (task_clusters feature, confirmed dead -- zero callers found in
+# the original rot audit). Touched here anyway because seed_task_clusters
+# wrote principle_id into task_clusters, a column pointing at the now-
+# dropped principles table with no remap (migration 037).
 
 
-class InjectForTaskBody(BaseModel):
-    task_type: str
-    project: Optional[str] = None
-    limit: int = 5
-
-
-@app.post("/inject_for_task")
-async def inject_for_task(request: Request, body: InjectForTaskBody):
-    """Return the pre-seeded insight/principle cluster for a given task_type."""
-    t0 = time.perf_counter()
-    loop = asyncio.get_event_loop()
-
-    def _fetch():
-        conn = get_db()
-        # Try project-specific first
-        try:
-            rows = conn.execute(
-                """SELECT tc.rank, tc.insight_id, tc.principle_id
-                   FROM task_clusters tc
-                   WHERE tc.task_type = ? AND tc.project = ?
-                   ORDER BY tc.rank ASC LIMIT ?""",
-                (body.task_type, body.project, body.limit),
-            ).fetchall() if body.project else []
-
-            # Fall back to global if no project-specific rows
-            if not rows:
-                rows = conn.execute(
-                    """SELECT tc.rank, tc.insight_id, tc.principle_id
-                       FROM task_clusters tc
-                       WHERE tc.task_type = ? AND tc.project IS NULL
-                       ORDER BY tc.rank ASC LIMIT ?""",
-                    (body.task_type, body.limit),
-                ).fetchall()
-
-            insights_out = []
-            principles_out = []
-            for r in rows:
-                if r["insight_id"] is not None:
-                    row = conn.execute(
-                        "SELECT id, project, type, content, tags, confidence FROM insights WHERE id = ?",
-                        (r["insight_id"],),
-                    ).fetchone()
-                    if row:
-                        insights_out.append({
-                            "id": row["id"], "project": row["project"], "type": row["type"],
-                            "content": row["content"], "tags": row["tags"], "confidence": row["confidence"],
-                            "rank": r["rank"],
-                        })
-                elif r["principle_id"] is not None:
-                    row = conn.execute(
-                        "SELECT id, project, content, tags, confidence FROM principles WHERE id = ?",
-                        (r["principle_id"],),
-                    ).fetchone()
-                    if row:
-                        principles_out.append({
-                            "id": row["id"], "project": row["project"],
-                            "content": row["content"], "tags": row["tags"], "confidence": row["confidence"],
-                            "rank": r["rank"],
-                        })
-            conn.close()
-            return insights_out, principles_out
-        finally:
-            conn.close()
-
-    insights, principles = await loop.run_in_executor(None, _fetch)
-    _log_request(request, "/inject_for_task", (time.perf_counter() - t0) * 1000,
-                 project=body.project)
-    return {
-        "ok": True,
-        "task_type": body.task_type,
-        "project": body.project,
-        "insights": insights,
-        "principles": principles,
-    }
-
-
-@app.post("/admin/seed_task_clusters")
-async def seed_task_clusters(request: Request):
-    """Seed task_clusters table using cosine similarity against TASK_TYPE_SEEDS prompts."""
-    t0 = time.perf_counter()
-    loop = asyncio.get_event_loop()
-
-    def _do_seed():
-        if not _model_loaded:
-            return {"ok": False, "error": "Embedding model not loaded yet"}
-
-        conn = get_db()
-        try:
-            total_inserted = 0
-            cluster_counts: dict[str, int] = {}
-
-            # Pre-load all active insights with embeddings (skip superseded — Phase 13).
-            all_insights = conn.execute(
-                "SELECT id, project, content, embedding FROM insights "
-                "WHERE status='active' AND embedding IS NOT NULL AND superseded_by IS NULL"
-            ).fetchall()
-            # Pre-load all principles with embeddings (skip superseded — Phase 13).
-            all_principles = conn.execute(
-                "SELECT id, project, content, embedding FROM principles "
-                "WHERE embedding IS NOT NULL AND superseded_by IS NULL"
-            ).fetchall()
-
-            for task_type, seed_prompt in TASK_TYPE_SEEDS.items():
-                cluster_counts[task_type] = 0
-                seed_vec = np.frombuffer(_embed_one(seed_prompt), dtype="float32")
-
-                # Score insights
-                scored_insights = []
-                for r in all_insights:
-                    vec = np.frombuffer(r["embedding"], dtype="float32")
-                    sim = float(seed_vec @ vec)
-                    if sim >= 0.30:
-                        scored_insights.append((sim, r))
-                scored_insights.sort(key=lambda x: x[0], reverse=True)
-                top_insights = scored_insights[:8]
-
-                # Score principles
-                scored_principles = []
-                for r in all_principles:
-                    vec = np.frombuffer(r["embedding"], dtype="float32")
-                    sim = float(seed_vec @ vec)
-                    if sim >= 0.30:
-                        scored_principles.append((sim, r))
-                scored_principles.sort(key=lambda x: x[0], reverse=True)
-                top_principles = scored_principles[:8]
-
-                # Insert: global (NULL project) for all top hits
-                for rank, (sim, r) in enumerate(top_insights):
-                    try:
-                        conn.execute(
-                            "INSERT OR IGNORE INTO task_clusters (task_type, project, insight_id, rank) VALUES (?, NULL, ?, ?)",
-                            (task_type, r["id"], rank),
-                        )
-                        total_inserted += conn.execute("SELECT changes()").fetchone()[0]
-                        # Also insert project-specific row if insight has a project
-                        if r["project"]:
-                            conn.execute(
-                                "INSERT OR IGNORE INTO task_clusters (task_type, project, insight_id, rank) VALUES (?, ?, ?, ?)",
-                                (task_type, r["project"], r["id"], rank),
-                            )
-                            total_inserted += conn.execute("SELECT changes()").fetchone()[0]
-                    except Exception as e:
-                        logger.warning("seed_task_clusters insight insert error: %s", e)
-
-                for rank, (sim, r) in enumerate(top_principles):
-                    try:
-                        conn.execute(
-                            "INSERT OR IGNORE INTO task_clusters (task_type, project, principle_id, rank) VALUES (?, NULL, ?, ?)",
-                            (task_type, r["id"], rank),
-                        )
-                        total_inserted += conn.execute("SELECT changes()").fetchone()[0]
-                        if r["project"]:
-                            conn.execute(
-                                "INSERT OR IGNORE INTO task_clusters (task_type, project, principle_id, rank) VALUES (?, ?, ?, ?)",
-                                (task_type, r["project"], r["id"], rank),
-                            )
-                            total_inserted += conn.execute("SELECT changes()").fetchone()[0]
-                    except Exception as e:
-                        logger.warning("seed_task_clusters principle insert error: %s", e)
-
-                conn.commit()
-                cluster_counts[task_type] = conn.execute(
-                    "SELECT COUNT(*) FROM task_clusters WHERE task_type = ?", (task_type,)
-                ).fetchone()[0]
-
-            conn.close()
-            return {"ok": True, "clusters": cluster_counts, "total_rows_inserted": total_inserted}
-        finally:
-            conn.close()
-
-    result = await loop.run_in_executor(None, _do_seed)
-    _log_request(request, "/admin/seed_task_clusters", (time.perf_counter() - t0) * 1000)
-    return result
 
 
 @app.get("/entities")
@@ -6932,7 +6820,15 @@ async def scan_contradictions(request: Request):
             scanned = 0
             flagged_total = 0
 
-            for kind, table in [("insight", "insights"), ("principle", "principles")]:
+            # 2026-08-04 (migration 037/039/040): `principles` collapsed into
+            # rule-marked insights -- there is no second table left to scan.
+            # A rule-insight is scanned by the "insight" pass below like any
+            # other row. Mirrors the identical fix in db/contradiction.py's
+            # detect_and_flag(), applied to this endpoint's OWN separate loop
+            # (found live-crashing by the migration-037 remediation's broad
+            # sweep -- this one iterates unconditionally, unlike the other
+            # fixed call sites which already guard with _table_exists()).
+            for kind, table in (("insight", "insights"),):
                 status_clause = "AND status='active'" if kind == "insight" else ""
                 rows = conn.execute(
                     f"SELECT id, project, content, embedding FROM {table} "
@@ -7234,13 +7130,16 @@ def _query_entity_detail_sync(entity_type: str, entity: str) -> dict:
                ORDER BY i.created_at DESC LIMIT 50""",
             (entity, entity_type),
         ).fetchall()
-        # Principle backlinks
+        # Rule (principle) backlinks — 2026-08-03 (migration 037): a rule is
+        # a rule-marked insight now; old principle_id values with no is_rule
+        # match (pre-collapse orphans) simply don't join, same honest
+        # degradation as the other entity_links joins above.
         principle_rows = conn.execute(
             """SELECT el.principle_id AS id,
                       substr(p.content, 1, 120) AS snippet,
                       p.project, p.confidence, p.created_at
                FROM entity_links el
-               JOIN principles p ON el.principle_id = p.id
+               JOIN insights p ON el.principle_id = p.id AND p.is_rule = 1
                WHERE el.entity = ? AND el.entity_type = ? AND el.principle_id IS NOT NULL
                ORDER BY p.created_at DESC LIMIT 50""",
             (entity, entity_type),
@@ -7252,7 +7151,7 @@ def _query_entity_detail_sync(entity_type: str, entity: str) -> dict:
                       COUNT(*) AS mention_count
                FROM entity_links el
                LEFT JOIN insights i ON el.insight_id = i.id
-               LEFT JOIN principles p ON el.principle_id = p.id
+               LEFT JOIN insights p ON el.principle_id = p.id AND p.is_rule = 1
                WHERE el.entity = ? AND el.entity_type = ?""",
             (entity, entity_type),
         ).fetchone()
@@ -7684,7 +7583,8 @@ async def search_fanout(request: Request, q: str, limit: int = 8):
                     pass
                 try:
                     pr = conn.execute(
-                        "SELECT id, substr(content,1,80) AS preview, project FROM principles WHERE id=?",
+                        "SELECT id, substr(content,1,80) AS preview, project FROM insights "
+                        "WHERE is_rule = 1 AND id=?",
                         (qid,),
                     ).fetchone()
                     if pr:
@@ -7723,11 +7623,12 @@ async def search_fanout(request: Request, q: str, limit: int = 8):
                     "subtitle": f"{r['type']} · {r['project']}",
                 })
 
-            # Principles
+            # Principles (2026-08-03: rule-marked insights, migration 037)
             try:
                 rows = conn.execute(
                     "SELECT id, substr(content,1,80) AS preview, project "
-                    "FROM principles WHERE content LIKE ? ORDER BY confidence DESC LIMIT ?",
+                    "FROM insights WHERE is_rule = 1 AND content LIKE ? "
+                    "ORDER BY confidence DESC LIMIT ?",
                     (f"%{q}%", limit),
                 ).fetchall()
                 for r in rows:
@@ -7905,15 +7806,15 @@ async def operator_diff_since(request: Request, since: str, project: Optional[st
                 (since, *proj_args),
             ).fetchone()["c"]
 
-            # ── New principles since ─────────────────────────────────────────────
+            # ── New rules (principles) since — migration 037: rule-marked insights ──
             principle_rows = conn.execute(
                 f"SELECT id, created_at, substr(content, 1, 80) AS preview, project "
-                f"FROM principles WHERE created_at >= ? {proj_clause} "
+                f"FROM insights WHERE is_rule = 1 AND created_at >= ? {proj_clause} "
                 f"ORDER BY id DESC LIMIT 10",
                 (since, *proj_args),
             ).fetchall()
             principle_count = conn.execute(
-                f"SELECT COUNT(*) AS c FROM principles WHERE created_at >= ? {proj_clause}",
+                f"SELECT COUNT(*) AS c FROM insights WHERE is_rule = 1 AND created_at >= ? {proj_clause}",
                 (since, *proj_args),
             ).fetchone()["c"]
 
@@ -8216,11 +8117,17 @@ def _emit_node_edges(
             skey = add_node("session", sess_id, f"session {sess_label}")
             add_edge(this_key, skey, "session_member")
 
-        # ── promoted_to principle ─────────────────────────────────────────
+        # ── promoted_to principle (2026-08-03: rule-marked insights) ────────
+        # A rule is now either THIS SAME insight (is_rule=1, no separate edge
+        # needed — the node already carries the flag) or, for a genuine
+        # multi-source distillation, a NEW insight this one was superseded
+        # into (rule_source_insights lists the originals). Only the latter
+        # is a real graph edge.
         if _want("promoted_to"):
             promo_rows = conn.execute(
-                "SELECT id, content, confidence FROM principles "
-                "WHERE ',' || source_insights || ',' LIKE ?",
+                "SELECT id, content, confidence FROM insights "
+                "WHERE is_rule = 1 AND rule_source_insights IS NOT NULL "
+                "AND ',' || rule_source_insights || ',' LIKE ?",
                 (f"%,{iid},%",),
             ).fetchall()
             for pr in promo_rows:
@@ -8235,13 +8142,15 @@ def _emit_node_edges(
         return this_key
 
     elif kls == "principle":
+        # 2026-08-03 (migration 037): a "principle" node is a rule-marked
+        # insight (is_rule=1) now — same id space, same table.
         try:
             pid = int(id_)
         except ValueError:
             return None
         prow = conn.execute(
-            "SELECT id, content, confidence, project, source_insights "
-            "FROM principles WHERE id = ?",
+            "SELECT id, content, confidence, project, rule_source_insights AS source_insights "
+            "FROM insights WHERE is_rule = 1 AND id = ?",
             (pid,),
         ).fetchone()
         if not prow:
@@ -8414,9 +8323,11 @@ async def query_graph(
                 return dict(row) if row else None
 
             def _load_principle(pid: int) -> Optional[dict]:
+                # 2026-08-03 (migration 037): a principle is a rule-marked insight.
                 row = conn.execute(
-                    "SELECT id, content, confidence, project, source_insights "
-                    "FROM principles WHERE id = ?",
+                    "SELECT id, content, confidence, project, "
+                    "rule_source_insights AS source_insights "
+                    "FROM insights WHERE is_rule = 1 AND id = ?",
                     (pid,),
                 ).fetchone()
                 return dict(row) if row else None
@@ -8607,7 +8518,9 @@ async def query_graph_global(
             total_insights = conn.execute(
                 f"SELECT COUNT(*) FROM insights WHERE {where_sql}", args
             ).fetchone()[0]
-            total_principles = conn.execute("SELECT COUNT(*) FROM principles").fetchone()[0]
+            total_principles = conn.execute(
+                "SELECT COUNT(*) FROM insights WHERE is_rule = 1"
+            ).fetchone()[0]
             total_sessions = conn.execute(
                 f"SELECT COUNT(DISTINCT session_id) FROM insights "
                 f"WHERE session_id IS NOT NULL AND {where_sql}", args
@@ -8689,9 +8602,10 @@ async def query_graph_global(
                     _seed_insight(row["id"])
                     _seed_insight(row["suspect_of"])
 
-            # All principles (promoted_to) + their source insights
+            # All principles (rule-marked insights, migration 037) + their
+            # source insights.
             if include_principles:
-                p_where: list[str] = []
+                p_where: list[str] = ["is_rule = 1"]
                 p_args: list = []
                 if project:
                     p_where.append("project = ?")
@@ -8699,11 +8613,11 @@ async def query_graph_global(
                 if min_confidence is not None:
                     p_where.append("confidence >= ?")
                     p_args.append(float(min_confidence))
-                p_sql = ("WHERE " + " AND ".join(p_where)) if p_where else ""
+                p_sql = "WHERE " + " AND ".join(p_where)
                 for pr in conn.execute(
                     f"SELECT id, substr(content,1,90) AS preview, project, "
-                    f"       confidence, source_insights "
-                    f"FROM principles {p_sql} ORDER BY confidence DESC",
+                    f"       confidence, rule_source_insights AS source_insights "
+                    f"FROM insights {p_sql} ORDER BY confidence DESC",
                     p_args,
                 ).fetchall():
                     pr = dict(pr)
@@ -8969,9 +8883,14 @@ async def query_graph_global(
                 f"SELECT COUNT(*) FROM insights "
                 f"WHERE suspect_of IS NOT NULL AND {where_sql}", args
             ).fetchone()[0]
+            # 2026-08-03 (migration 037): only a genuine multi-source
+            # distillation carries rule_source_insights -- a single-insight
+            # promotion (the measured majority, 92%) is is_rule=1 in place,
+            # not a separate edge.
             total_promoted_edges = conn.execute(
                 "SELECT COUNT(*) FROM ("
-                "  SELECT source_insights FROM principles WHERE source_insights IS NOT NULL"
+                "  SELECT rule_source_insights FROM insights "
+                "  WHERE is_rule = 1 AND rule_source_insights IS NOT NULL"
                 ") sub"
             ).fetchone()[0]
             # entity_links count among selected insights for a more accurate total
@@ -9401,7 +9320,7 @@ async def query_session_recalls(request: Request, session_id: str):
                 "       re.role, re.epic_tag, re.hit_rank "
                 "FROM recall_events re "
                 "LEFT JOIN insights i ON i.id = re.insight_id "
-                "LEFT JOIN principles p ON p.id = re.principle_id "
+                "LEFT JOIN insights p ON p.id = re.principle_id AND p.is_rule = 1 "
                 "WHERE re.session_id = ? ORDER BY re.id ASC LIMIT 500",
                 (session_id,),
             ).fetchall()
@@ -9565,19 +9484,21 @@ async def query_principles(
                 where_clauses.append("content LIKE ?")
                 params.append(f"%{q}%")
 
-            # where_clauses reference the principles table; prefix with p. for the join.
+            # where_clauses reference the (2026-08-03: rule-marked insight)
+            # table; prefix with p. for the join.
             pwhere = [c.replace("project", "p.project") for c in where_clauses]
             pwhere = [c.replace("content", "p.content") for c in pwhere]
-            where_sql = ("WHERE " + " AND ".join(pwhere)) if pwhere else ""
+            pwhere = ["p.is_rule = 1"] + pwhere
+            where_sql = "WHERE " + " AND ".join(pwhere)
             total = conn.execute(
-                f"SELECT COUNT(*) FROM principles p {where_sql}", params
+                f"SELECT COUNT(*) FROM insights p {where_sql}", params
             ).fetchone()[0]
             rows = conn.execute(
                 f"""
                 SELECT p.id, p.content, p.project, p.confidence, p.created_at, p.updated_at,
                        p.grounded_at, p.volatility_class, p.grounding_due,
                        f.last_result AS falsifier_result, f.kind AS falsifier_kind
-                FROM principles p
+                FROM insights p
                 LEFT JOIN falsifiers f
                        ON f.claim_kind = 'principle' AND f.claim_id = p.id
                 {where_sql}
@@ -9620,51 +9541,51 @@ async def principles_export(
     Field mapping: engine `content` -> `text` (verbatim — crag only places
     text, never rephrases). `claim_health` is a FLAT STRING; render.js's
     eligibility gate accepts only 'fresh'/'passing' and OMITS everything else
-    (retirement by omission). We report the claim_rollup verdict honestly:
-    a principle with no linked claims exports claim_health='unverified' and
-    therefore does NOT compile — that is the evidence gate working, not a bug.
+    (retirement by omission). We report the assertion rollup verdict honestly:
+    a rule with no assertions exports claim_health='no-check' and therefore
+    does NOT compile — that is the evidence gate working, not a bug.
     No `scope` column exists yet; render.js fail-safes missing scope to the
     project layer, which is the correct conservative default.
 
-    `compile_eligible=true` filters server-side to fresh-only (what distill
+    `compile_eligible=true` filters server-side to passing-only (what distill
     asks for); default false returns all active for observability callers.
+
+    2026-08-03 (migration 037): `principles` collapsed into rule-marked
+    insights (is_rule=1) and claim_health now comes from THE-LOOP v2's
+    assertions via aggregates._assertion_rollup — the SAME helper
+    build_rules/build_lineage use, so this export can never disagree with
+    `crag why`/`crag status` about one rule's health. Vocabulary changed from
+    fresh/stale/revalidating/unverified to passing/failing/unchecked/no-check;
+    render.js's eligibility check is updated in the same commit.
     """
     t0 = time.perf_counter()
 
     def _do():
         conn = get_db()
         try:
-            where = "WHERE superseded_by IS NULL"
-            # Memory Sync v1: synced CANDIDATES are never compile-eligible until
-            # they pass LOCAL grounding ('truth does not sync'). Exclude them
-            # from the distill back-edge. Fail-soft on a pre-035 DB (no status
-            # column -> every row is implicitly active).
-            try:
-                _pcols = {c[1] for c in conn.execute(
-                    "PRAGMA table_info(principles)").fetchall()}
-                if "status" in _pcols:
-                    where += " AND status='active'"
-            except Exception:
-                pass
+            import aggregates as _agg
+            # sync_status IS NULL: a synced CANDIDATE is never compile-
+            # eligible until it passes LOCAL grounding ('truth does not
+            # sync') — exclude it from the distill back-edge.
+            where = ("WHERE is_rule = 1 AND status = 'active' "
+                     "AND superseded_by IS NULL AND sync_status IS NULL")
             params: list = []
             if project:
                 where += " AND project = ?"
                 params.append(project)
+            has_rsi = _has_column(conn, "insights", "rule_source_insights")
+            cols = "id, content, project, confidence, tags" + (
+                ", rule_source_insights" if has_rsi else "")
             rows = conn.execute(
-                f"""SELECT id, content, project, confidence, tags
-                    FROM principles {where} ORDER BY id""",
-                params,
+                f"SELECT {cols} FROM insights {where} ORDER BY id", params,
             ).fetchall()
             out = []
             for r in rows:
-                health = "unverified"
-                if _CLAIM_LAYER:
-                    try:
-                        roll = _claim_layer.claim_rollup(conn, "principle", r["id"])
-                        health = roll.get("verdict") or "unverified"
-                    except Exception:
-                        health = "unverified"
-                if compile_eligible and health not in ("fresh", "passing"):
+                src_ids = _agg._principle_insight_ids(
+                    r["rule_source_insights"] if has_rsi else None)
+                roll = _agg._assertion_rollup(conn, [r["id"]] + src_ids)
+                health = roll["verdict"]
+                if compile_eligible and health != "passing":
                     continue
                 out.append({
                     "id": r["id"],
@@ -9702,14 +9623,17 @@ def _this_device_id() -> str:
 
 
 class SyncImportBody(BaseModel):
-    """A memory-sync/v1 payload from ANOTHER device (the shape build_export
+    """A memory-sync/v2 payload from ANOTHER device (the shape build_export
     returns). Kept permissive — memory_sync.import_payload validates the schema
-    field and each principle defensively (fail-soft per row)."""
-    schema_version: str = Field("memory-sync/v1", alias="schema")
+    field and each insight defensively (fail-soft per row). `principles` alias
+    accepted for one release so a device still exporting memory-sync/v1 can be
+    read by one already on v2 (see memory_sync.py's schema note)."""
+    schema_version: str = Field("memory-sync/v2", alias="schema")
     origin: dict = {}
     generated_at: str = ""
     cursor: str = ""
     count: int = 0
+    insights: list = []
     principles: list = []
 
     class Config:
@@ -9720,9 +9644,11 @@ if _MEMORY_SYNC:
 
     @app.get("/sync/export")
     async def sync_export(request: Request, since: str = "", limit: int = 500):
-        """Export locally-active principles + their atomic claims changed since
-        `since` (a monotonic '<updated_at>|<id>' cursor). Org-agnostic payload,
-        no local paths. The CLI relays this to crag-cloud for other devices."""
+        """Export locally-true rule-insights + their assertion SPECS changed
+        since `since` (a monotonic '<updated_at>|<id>' cursor). Org-agnostic
+        payload, no local paths, no verdicts (2026-08-03, migration 037 — see
+        memory_sync.py's module docstring). The CLI relays this to crag-cloud
+        for other devices."""
         t0 = time.perf_counter()
         device_id = _this_device_id()
         host = _device_identity.hostname()
@@ -9742,10 +9668,14 @@ if _MEMORY_SYNC:
 
     @app.post("/sync/import")
     async def sync_import(request: Request, body: SyncImportBody):
-        """Import a memory-sync/v1 payload from another device. New principles
-        land as candidates ('unverified-here') that enter THIS device's
-        grounding queue; canonical claims LINK rather than duplicate; local
-        verified rows are never overwritten; re-import is a no-op."""
+        """Import a memory-sync payload from another device. New insights land
+        as candidates (sync_status='candidate', "unverified-here") with their
+        assertion SPECS (trust='imported', state='unchecked' — never a
+        verdict); local verified rows are never overwritten; re-import is a
+        no-op. No enqueue callback needed here: the existing assertion sweep
+        (assertions.due_for_reverify) already picks up fresh `unchecked` rows
+        first (last_run_at IS NULL sorts to the front) on its next tick —
+        rebuilding that scheduling here would just be a second copy of it."""
         t0 = time.perf_counter()
         device_id = _this_device_id()
         payload = body.model_dump(by_alias=True)
@@ -9753,14 +9683,7 @@ if _MEMORY_SYNC:
         def _do():
             conn = get_db()
             try:
-                enqueue = None
-                if _GROUNDING_V2 and _table_exists(conn, "grounding_jobs"):
-                    def enqueue(c, kind, pid):
-                        # Author a falsifier recipe for the candidate's claims,
-                        # then the reground/verify path runs them locally.
-                        return _gv2_enqueue_job(c, kind, pid, "author", priority=2)
-                return _memory_sync.import_payload(
-                    conn, payload, device_id, enqueue_grounding=enqueue)
+                return _memory_sync.import_payload(conn, payload, device_id)
             finally:
                 conn.close()
 
@@ -9781,7 +9704,7 @@ async def query_principle_detail(request: Request, principle_id: int):
         try:
             row = conn.execute(
                 "SELECT id, content, project, confidence, created_at, updated_at "
-                "FROM principles WHERE id = ?",
+                "FROM insights WHERE is_rule = 1 AND id = ?",
                 (principle_id,),
             ).fetchone()
             conn.close()
@@ -9869,42 +9792,11 @@ async def query_entities(
     return {"ok": True, **result}
 
 
-@app.get("/query/task_clusters")
-async def query_task_clusters(
-    request: Request,
-    limit: int = 100,
-    offset: int = 0,
-):
-    """P2.2 — Paginated task clusters query."""
-    t0 = time.perf_counter()
-    limit = max(1, min(limit, 500))
-    offset = max(0, offset)
-
-    def _do():
-        conn = get_db()
-        try:
-            total = conn.execute(
-                "SELECT COUNT(DISTINCT task_type || '/' || COALESCE(project,'')) FROM task_clusters"
-            ).fetchone()[0]
-            rows = conn.execute(
-                """
-                SELECT task_type, project, COUNT(*) AS count
-                FROM task_clusters
-                GROUP BY task_type, project
-                ORDER BY count DESC
-                LIMIT ? OFFSET ?
-                """,
-                (limit, offset),
-            ).fetchall()
-            conn.close()
-            return {"rows": [dict(r) for r in rows], "total": total, "limit": limit, "offset": offset}
-        finally:
-            conn.close()
-
-    loop = asyncio.get_event_loop()
-    result = await loop.run_in_executor(None, _do)
-    _log_request(request, "/query/task_clusters", (time.perf_counter() - t0) * 1000)
-    return {"ok": True, **result}
+# /query/task_clusters DELETED 2026-08-03 (task_clusters feature, confirmed
+# dead — zero callers found in the original rot audit; touched here anyway
+# because it referenced `principle_id`, a column pointing at the now-dropped
+# `principles` table with no remap. See /inject_for_task's deletion note
+# below for the full task_clusters removal.
 
 
 @app.get("/query/recall_events")
@@ -10055,7 +9947,7 @@ async def query_epic(request: Request, epic_tag: str):
             principles = conn.execute(
                 """SELECT id, substr(content, 1, 120) AS snippet, project, confidence,
                           role, created_at, session_id
-                   FROM principles WHERE epic_tag = ? AND superseded_by IS NULL
+                   FROM insights WHERE is_rule = 1 AND epic_tag = ? AND superseded_by IS NULL
                    ORDER BY created_at DESC LIMIT 50""",
                 (epic_tag,),
             ).fetchall()
@@ -10120,9 +10012,9 @@ async def query_contradictions(
                        substr(COALESCE(i_old.content, p_old.content, ''), 1, 200) AS old_content
                 FROM contradiction_events ce
                 LEFT JOIN insights  i_new ON ce.new_kind = 'insight'   AND ce.new_id = i_new.id
-                LEFT JOIN principles p_new ON ce.new_kind = 'principle' AND ce.new_id = p_new.id
+                LEFT JOIN insights p_new ON ce.new_kind = 'principle' AND ce.new_id = p_new.id AND p_new.is_rule = 1
                 LEFT JOIN insights  i_old ON ce.old_kind = 'insight'   AND ce.old_id = i_old.id
-                LEFT JOIN principles p_old ON ce.old_kind = 'principle' AND ce.old_id = p_old.id
+                LEFT JOIN insights p_old ON ce.old_kind = 'principle' AND ce.old_id = p_old.id AND p_old.is_rule = 1
                 ORDER BY ce.detected_at DESC
                 LIMIT ? OFFSET ?
                 """,
@@ -10315,7 +10207,9 @@ async def update_principle(body: UpdatePrincipleBody, request: Request):
     def _do():
         conn = get_db()
         try:
-            row = conn.execute("SELECT id, content FROM principles WHERE id = ?", (body.id,)).fetchone()
+            row = conn.execute(
+                "SELECT id, content FROM insights WHERE is_rule = 1 AND id = ?", (body.id,)
+            ).fetchone()
             if not row:
                 conn.close()
                 return {"ok": False, "error": f"principle {body.id} not found"}
@@ -10331,14 +10225,14 @@ async def update_principle(body: UpdatePrincipleBody, request: Request):
             sets.append("updated_at = :updated_at")
             params["updated_at"] = _utcnow_iso()
             params["id"] = body.id
-            conn.execute(f"UPDATE principles SET {', '.join(sets)} WHERE id = :id", params)
+            conn.execute(f"UPDATE insights SET {', '.join(sets)} WHERE id = :id AND is_rule = 1", params)
             conn.commit()
             # Re-embed on content change so recall_principle semantic match stays accurate.
             reembedded = False
             if body.content is not None:
                 try:
                     emb_bytes = _embed_one(body.content)
-                    conn.execute("UPDATE principles SET embedding = ? WHERE id = ?", (emb_bytes, body.id))
+                    conn.execute("UPDATE insights SET embedding = ? WHERE id = ?", (emb_bytes, body.id))
                     conn.commit()
                     reembedded = True
                 except Exception as e:
@@ -10379,14 +10273,16 @@ async def supersede_principle(body: SupersedePrincipleBody, request: Request):
         conn = get_db()
         try:
             for pid, label in [(body.loser_id, "loser"), (body.winner_id, "winner")]:
-                if conn.execute("SELECT 1 FROM principles WHERE id = ?", (pid,)).fetchone() is None:
+                if conn.execute(
+                    "SELECT 1 FROM insights WHERE is_rule = 1 AND id = ?", (pid,)
+                ).fetchone() is None:
                     conn.close()
                     return {"ok": False, "error": f"{label} principle #{pid} not found"}
             now = _utcnow_iso()
             conn.execute(
-                """UPDATE principles SET superseded_by = ?, superseded_at = ?,
-                                         supersede_reason = ?, updated_at = ?
-                   WHERE id = ?""",
+                """UPDATE insights SET superseded_by = ?, superseded_at = ?,
+                                       supersede_reason = ?, updated_at = ?
+                   WHERE id = ? AND is_rule = 1""",
                 (body.winner_id, now, f"manual:{body.reason or 'manual'}", now, body.loser_id),
             )
             conn.commit()
@@ -10421,14 +10317,16 @@ async def verify_principle(body: VerifyPrincipleBody, request: Request):
             return {"ok": False, "error": "status must be 'verified' or 'stale'"}
         conn = get_db()
         try:
-            row = conn.execute("SELECT id, confidence FROM principles WHERE id = ?", (body.id,)).fetchone()
+            row = conn.execute(
+                "SELECT id, confidence FROM insights WHERE is_rule = 1 AND id = ?", (body.id,)
+            ).fetchone()
             if not row:
                 conn.close()
                 return {"ok": False, "error": f"principle {body.id} not found"}
             conf = row["confidence"] if row["confidence"] is not None else scoring.PROMOTE_SEED_CONFIDENCE
             new_conf = (min(1.0, conf + scoring.VERIFY_PRINCIPLE_UP) if body.status == "verified"
                         else max(0.0, conf - scoring.VERIFY_PRINCIPLE_DOWN))
-            conn.execute("UPDATE principles SET confidence = ?, updated_at = ? WHERE id = ?",
+            conn.execute("UPDATE insights SET confidence = ?, updated_at = ? WHERE id = ? AND is_rule = 1",
                          (new_conf, _utcnow_iso(), body.id))
             conn.commit()
             conn.close()
@@ -11481,11 +11379,12 @@ async def coordinator_brief(project: str):
     def _do():
         conn = get_db()
         try:
-            # Principles (top 10 by confidence, no status column in schema)
+            # Principles (2026-08-03: rule-marked insights, migration 037) —
+            # top 10 by confidence, excluding unverified synced candidates.
             principle_rows = conn.execute(
-                """SELECT content FROM principles
-                   WHERE (project = ? OR project IS NULL)
-                   AND (superseded_by IS NULL)
+                """SELECT content FROM insights
+                   WHERE is_rule = 1 AND (project = ? OR project IS NULL)
+                   AND superseded_by IS NULL AND sync_status IS NULL
                    ORDER BY confidence DESC LIMIT 10""",
                 (project,),
             ).fetchall()

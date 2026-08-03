@@ -115,54 +115,21 @@ def set_falsifier(conn, claim_id, kind, spec, entity_type=None, last_result=None
         "VALUES (?,?,?,?,?,?,1,?)",
         (claim_kind, claim_id, kind, spec, "e", entity_type, last_result),
     )
-    conn.execute(f"UPDATE {'insights' if claim_kind=='insight' else 'principles'} "
-                 f"SET falsifier_id=(SELECT last_insert_rowid()) WHERE id=?", (claim_id,))
+    conn.execute("UPDATE insights SET falsifier_id=(SELECT last_insert_rowid()) WHERE id=?",
+                 (claim_id,))
     conn.commit()
 
 
 # ===========================================================================
-print("\n== T1: auto-promote gate ==")
-conn = db()
-# (a) fires at EXACTLY the gate: 0.75 + 0.1 = 0.85, count 2->3, streak 1->2
-i_at_gate = seed_insight(conn, "T1 gate insight", conf=0.75, verify_count=2, verify_streak=1)
-r = client.post("/verify_insight", json={"id": i_at_gate, "status": "verified"}).json()
-row = conn.execute("SELECT promoted_to, confidence FROM insights WHERE id=?", (i_at_gate,)).fetchone()
-check("T1a verify response has auto_promoted", isinstance(r.get("auto_promoted"), int), f"resp={r}")
-check("T1a insights.promoted_to set", row["promoted_to"] == r.get("auto_promoted"), f"row={dict(row)}")
-prow = conn.execute("SELECT * FROM principles WHERE id=?", (r.get("auto_promoted") or -1,)).fetchone()
-check("T1a principle row exists at seed confidence",
-      prow is not None and abs(prow["confidence"] - scoring.PROMOTE_SEED_CONFIDENCE) < 1e-9,
-      f"prow={dict(prow) if prow else None}")
-check("T1a principle source_insights == insight id",
-      prow is not None and prow["source_insights"] == str(i_at_gate), f"{dict(prow) if prow else None}")
-arow = conn.execute("SELECT actor, action FROM operator_audit_log WHERE target_id=? AND actor='auto-promote'",
-                    (i_at_gate,)).fetchone()
-check("T1a audit row actor='auto-promote'", arow is not None and arow["action"] == "promote_insight",
-      f"arow={dict(arow) if arow else None}")
-
-# (b) does NOT fire below the gate — one axis below threshold each
-i_low_conf = seed_insight(conn, "T1 low conf", conf=0.60, verify_count=5, verify_streak=5)   # 0.70 < 0.85
-i_low_count = seed_insight(conn, "T1 low count", conf=0.80, verify_count=1, verify_streak=1)  # count 2 < 3
-i_low_streak = seed_insight(conn, "T1 low streak", conf=0.80, verify_count=4, verify_streak=0)  # streak 1 < 2
-for iid, label in ((i_low_conf, "conf"), (i_low_count, "count"), (i_low_streak, "streak")):
-    r = client.post("/verify_insight", json={"id": iid, "status": "verified"}).json()
-    row = conn.execute("SELECT promoted_to FROM insights WHERE id=?", (iid,)).fetchone()
-    check(f"T1b no auto-promote when {label} below gate",
-          "auto_promoted" not in r and row["promoted_to"] is None, f"resp={r}")
-
-# (c) already promoted → never double-promotes
-i_already = seed_insight(conn, "T1 already promoted", conf=0.9, verify_count=9, verify_streak=9, promoted_to=999)
-n_princ_before = conn.execute("SELECT COUNT(*) c FROM principles").fetchone()["c"]
-r = client.post("/verify_insight", json={"id": i_already, "status": "verified"}).json()
-n_princ_after = conn.execute("SELECT COUNT(*) c FROM principles").fetchone()["c"]
-check("T1c already-promoted not re-promoted", "auto_promoted" not in r and n_princ_after == n_princ_before,
-      f"resp={r} princ {n_princ_before}->{n_princ_after}")
-
-# (d) 'stale' never promotes even if counters are high
-i_stale = seed_insight(conn, "T1 stale path", conf=0.95, verify_count=9, verify_streak=9)
-r = client.post("/verify_insight", json={"id": i_stale, "status": "stale"}).json()
-check("T1d stale verdict never auto-promotes", "auto_promoted" not in r, f"resp={r}")
-conn.close()
+# T1 (auto-promote gate) DELETED 2026-08-03 (migration 037): the WS2 T1
+# "auto-promote on repetition" trigger this section tested (confidence>=0.85
+# + 3 verifies + streak>=2 -> auto-promote to a separate `principles` row)
+# is RETIRED. Measured before cutting it (brain insight #4198): 165/167
+# promoted rows sat at that SAME confidence band, discriminating nothing —
+# a repetition counter, not evidence. Promotion (is_rule=1 on the insight
+# itself, in place) is now always an explicit act via /promote_insight,
+# never a side effect of /verify_insight. See engine_daemon.py's
+# _do_verify_insight and _do_promote_insight docstrings for the full story.
 
 # ===========================================================================
 print("\n== T2: decay function ==")
@@ -371,11 +338,13 @@ conn.close()
 print("\n== T4b: provenance chain traversal (auto-clear-fp) ==")
 autoclear = load_module("autoclear_ws2test", AUTOCLEAR_PY)
 conn = db()
-# synthetic: insights 9001,9002 co-listed in principle source_insights; 9003 unrelated;
-# 9004 promoted directly to a principle whose source includes 9005.
+# synthetic: insights 9001,9002 co-listed in a rule's rule_source_insights;
+# 9003 unrelated; 9004 promoted directly to a rule whose source includes 9005.
+# 2026-08-03 (migration 037): a principle is a rule-marked insight (is_rule=1);
+# source_insights renamed rule_source_insights.
 conn.execute("INSERT INTO insights (id, project, type, content, status) VALUES (9001,'t','gotcha','a','active'),(9002,'t','gotcha','b','active'),(9003,'t','gotcha','c','active'),(9004,'t','gotcha','d','active'),(9005,'t','gotcha','e','active')")
-conn.execute("INSERT INTO principles (id, project, content, source_insights, confidence) VALUES (501,'t','distilled','9001, 9002',0.9)")
-conn.execute("INSERT INTO principles (id, project, content, source_insights, confidence) VALUES (502,'t','promoted','9004,9005',0.9)")
+conn.execute("INSERT INTO insights (id, project, type, content, status, confidence, is_rule, rule_source_insights) VALUES (501,'t','decision','distilled','active',0.9,1,'9001, 9002')")
+conn.execute("INSERT INTO insights (id, project, type, content, status, confidence, is_rule, rule_source_insights) VALUES (502,'t','decision','promoted','active',0.9,1,'9004,9005')")
 conn.execute("UPDATE insights SET promoted_to=502 WHERE id=9004")
 conn.commit()
 conn.close()

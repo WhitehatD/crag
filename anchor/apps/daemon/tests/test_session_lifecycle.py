@@ -49,6 +49,7 @@ MIGRATIONS = [
     "032_grounding_v3_rev3.sql",
     "033_disposition_engine.sql",
     "036_assertions.sql",
+    "037_collapse_principles.sql",
 ]
 
 for p in (str(DB_DIR), str(DAEMON_DIR)):
@@ -73,17 +74,20 @@ def _apply_sql_file(conn: sqlite3.Connection, path: Path) -> None:
     no_comments = "\n".join(
         ln for ln in raw.splitlines() if not ln.strip().startswith("--")
     )
-    for chunk in no_comments.split(";"):
-        stmt = chunk.strip()
-        if not stmt:
-            continue
-        try:
-            conn.execute(stmt)
-        except sqlite3.OperationalError as exc:
-            msg = str(exc).lower()
-            if "duplicate column name" in msg or "already exists" in msg:
-                continue
-            raise
+    # executescript (not a manual `;`-split loop): a migration wrapped in its
+    # own explicit BEGIN/COMMIT (037_collapse_principles.sql) needs it, and
+    # "no such table" tolerance covers redundantly re-applying an OLDER
+    # migration (034/035) that still ALTERs `principles` on top of a
+    # live-schema clone already past the 037 collapse.
+    try:
+        conn.executescript(no_comments)
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if ("duplicate column name" in msg or "already exists" in msg
+                or "no such table" in msg):
+            conn.rollback()
+            return
+        raise
 
 
 LIVE_DB = DB_DIR / "engine.db"
@@ -241,8 +245,12 @@ def test_start_stale_rules():
     assertion coverage went failing)."""
     path = _build_temp_db()
     conn = db(path)
-    # A live principle with no source_insights → claim_health 'no-check', not stale.
-    conn.execute("INSERT INTO principles (id, content, confidence, created_at) VALUES (1,'r',0.9,?)", (ISO,))
+    # A live rule (is_rule=1) with no rule_source_insights -> claim_health
+    # 'no-check', not stale (migration 037: principles collapsed into
+    # rule-marked insights).
+    conn.execute(
+        "INSERT INTO insights (id, content, status, confidence, is_rule, created_at) "
+        "VALUES (1,'r','active',0.9,1,?)", (ISO,))
     conn.commit()
     st = sl.build_session_start(conn)
     check("T_START_stale_count_present", "rules_stale_count" in st and isinstance(st["rules_stale_count"], int),
@@ -269,11 +277,17 @@ def test_end_seeded():
     # project scoped to 'infra' too — _today_activity's promoted/captured
     # counts are now project-filtered (2026-08-03 fix: the pre-cutover
     # version accepted a `project` param but silently ignored it for both).
-    conn.execute("INSERT INTO principles (content, project, confidence, created_at) VALUES ('p','infra',0.9,?)", (ISO,))
+    # A rule (is_rule=1, migration 037) counts as "promoted today" via its
+    # updated_at, not created_at (in-place promotion, no new row created).
+    conn.execute(
+        "INSERT INTO insights (content, project, status, confidence, is_rule, "
+        "created_at, updated_at) VALUES ('p','infra','active',0.9,1,?,?)", (ISO, ISO))
     conn.commit()
 
     en = sl.build_session_end(conn, project="infra", session_id="uuid-123", summary="did work")
-    check("T_END_captured_reused", en["captured_today"] == 1, str(en))
+    # 2 captured: the plain insight AND the rule-insight (a rule IS an
+    # insight, migration 037 — it counts as captured today too).
+    check("T_END_captured_reused", en["captured_today"] == 2, str(en))
     check("T_END_promoted_reused", en["promoted_today"] == 1, str(en))
     check("T_END_recorded_true", en["recorded"] is True, str(en))
     # The marker row exists in `sessions`.

@@ -102,12 +102,14 @@ def resolve_root(conn: sqlite3.Connection, project: Optional[str]) -> Optional[P
 
 
 def project_for_claim(conn: sqlite3.Connection, claim_id: int) -> Optional[str]:
-    """The project slug a claim inherits from its parent insight or principle."""
+    """The project slug a claim inherits from its parent insight (or a
+    rule-marked insight — migration 037 collapsed `principles` into
+    `insights.is_rule=1`, so a rule's claim links live in `insight_claims`
+    same as any insight; the separate `principle_claims` lookup this used to
+    try second is gone with that table)."""
     for sql in (
         "SELECT i.project FROM insight_claims ic JOIN insights i ON i.id = ic.insight_id "
         "WHERE ic.claim_id = ? AND i.project IS NOT NULL AND i.project != '' LIMIT 1",
-        "SELECT p.project FROM principle_claims pc JOIN principles p ON p.id = pc.principle_id "
-        "WHERE pc.claim_id = ? AND p.project IS NOT NULL AND p.project != '' LIMIT 1",
     ):
         try:
             row = conn.execute(sql, (claim_id,)).fetchone()

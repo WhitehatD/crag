@@ -86,9 +86,10 @@ def seed_insight(conn, content: str, project="testproj", suspect_of=None,
 
 
 def seed_principle(conn, content: str, project="testproj", source_insights="1") -> int:
+    # 2026-08-03 (migration 037): a principle is a rule-marked insight now.
     cur = conn.execute(
-        "INSERT INTO principles (project, content, confidence, source_insights) "
-        "VALUES (?, ?, 0.9, ?)",
+        "INSERT INTO insights (project, type, content, status, confidence, is_rule, "
+        "rule_source_insights) VALUES (?, 'decision', ?, 'active', 0.9, 1, ?)",
         (project, content, source_insights),
     )
     return cur.lastrowid

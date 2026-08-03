@@ -62,7 +62,11 @@ from grounding_author import _redact_credential_shapes  # noqa: E402
 
 
 def _tbl(claim_kind: str) -> str:
-    return "insights" if claim_kind == "insight" else "principles"
+    # 2026-08-03 (migration 037): `principles` collapsed into rule-marked
+    # insights (is_rule=1) — both kinds now resolve to the same table. Callers
+    # passing claim_kind='principle' already carry an id that was a rule
+    # before the collapse (same guarantee the separate table used to give).
+    return "insights"
 
 
 # ---------------------------------------------------------------------------
@@ -349,7 +353,13 @@ def sweep_flagged_claims(conn, limit: int = 10) -> int:
         datetime.now(timezone.utc) - timedelta(hours=24)
     ).isoformat()
 
-    for claim_kind, tbl in (("insight", "insights"), ("principle", "principles")):
+    # 2026-08-03 (migration 037): `principles` collapsed into rule-marked
+    # insights -- both kinds now scan the SAME table; the principle pass adds
+    # `is_rule = 1` so it doesn't re-scan every ordinary insight a second time.
+    for claim_kind, tbl, extra_where in (
+        ("insight", "insights", ""),
+        ("principle", "insights", " AND t.is_rule = 1"),
+    ):
         # HEAD-OF-LINE STARVATION FIX (2026-07-06): the skip conditions MUST
         # live in the SQL, not the Python loop. Previously `ORDER BY id LIMIT n`
         # selected the same lowest-id head every tick and the loop then skipped
@@ -376,6 +386,7 @@ def sweep_flagged_claims(conn, limit: int = 10) -> int:
                     WHERE gf.claim_kind = ? AND gf.claim_id = t.id
                       AND gf.status = 'failed'
                       AND COALESCE(gf.finished_at, gf.enqueued_at) >= ?)
+              {extra_where}
             ORDER BY t.id
             LIMIT ?
             """,
@@ -500,9 +511,12 @@ def _apply_verify(conn, claim_kind: str, claim_id: int, now: str) -> Optional[fl
             (new_conf, now, now, claim_id),
         )
     else:
+        # 2026-08-03 (migration 037): `principles` collapsed into rule-marked
+        # insights — this legacy worker only runs when
+        # CRAG_ANCHOR_GROUNDING_V2_WORKERS is explicitly re-enabled.
         new_conf = min(1.0, conf + scoring.VERIFY_PRINCIPLE_UP)
         conn.execute(
-            "UPDATE principles SET confidence=?, updated_at=? WHERE id=?",
+            "UPDATE insights SET confidence=?, updated_at=? WHERE id=? AND is_rule=1",
             (new_conf, now, claim_id),
         )
     return conf

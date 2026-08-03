@@ -61,6 +61,8 @@ MIGRATIONS = [
     "031_grounding_v3_claim_layer.sql",
     "032_grounding_v3_rev3.sql",
     "033_disposition_engine.sql",
+    "036_assertions.sql",
+    "037_collapse_principles.sql",
 ]
 MIGRATION_033 = DB_DIR / "migrations" / "033_disposition_engine.sql"
 
@@ -94,14 +96,27 @@ def _apply_sql_file(conn: sqlite3.Connection, path: Path) -> list[str]:
         stmt = chunk.strip()
         if not stmt:
             continue
+        # 037_collapse_principles.sql wraps itself in an explicit
+        # BEGIN/COMMIT (+ a foreign_keys toggle) so a mid-script failure
+        # can't leave a half-migrated DB. This per-statement loop preserves
+        # per-statement tolerance counting for T_M33_idempotent_tolerated
+        # (which re-applies 033 specifically) — Python's sqlite3 already
+        # manages its own implicit transaction, so BEGIN/COMMIT here would
+        # only conflict with it; skip them and let each DDL statement run
+        # (and eventually commit) individually, same as every migration
+        # before 037 already did in this same loop.
+        if stmt.upper() in ("BEGIN", "COMMIT") or stmt.upper().startswith("PRAGMA FOREIGN_KEYS"):
+            continue
         try:
             conn.execute(stmt)
         except sqlite3.OperationalError as exc:
             msg = str(exc).lower()
-            if "duplicate column name" in msg or "already exists" in msg:
+            if ("duplicate column name" in msg or "already exists" in msg
+                    or "no such table" in msg):
                 tolerated.append(str(exc))
                 continue
             raise
+    conn.commit()
     return tolerated
 
 

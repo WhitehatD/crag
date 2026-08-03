@@ -96,7 +96,13 @@ def _apply_sql_file(conn: sqlite3.Connection, path: Path) -> list[str]:
             conn.execute(stmt)
         except sqlite3.OperationalError as exc:
             msg = str(exc).lower()
-            if "duplicate column name" in msg or "already exists" in msg:
+            # "no such table": 2026-08-03 migration 037 collapsed
+            # `principles` into rule-marked insights, so redundantly
+            # re-applying an OLDER migration (034/035) that still ALTERs
+            # that table on top of a live-schema clone already past 037 is a
+            # no-op, not an error.
+            if ("duplicate column name" in msg or "already exists" in msg
+                    or "no such table" in msg):
                 tolerated.append(str(exc))
                 continue
             raise
@@ -404,22 +410,27 @@ def run_T_MIGR_034(temp_db: str):
     print("\n[T_MIGR_034]")
     conn = sqlite3.connect(temp_db)
     conn.row_factory = sqlite3.Row
-    for tbl in ("claim_embeddings", "insights", "principles"):
+    # `principles` dropped 2026-08-03 (migration 037, collapsed into
+    # rule-marked insights) — "insights" already covers the same guarantee,
+    # since a rule IS an insight now.
+    for tbl in ("claim_embeddings", "insights"):
         cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})")}
         check(f"T_M34_col_{tbl}", "embedding_model_version" in cols, f"{tbl} cols: {cols}")
     version = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
     check("T_M34_version", version >= 34, f"schema_version={version}")
     conn.close()
 
-    # Double-run -> only tolerated duplicate-column errors.
+    # Double-run -> only tolerated duplicate-column / (post-037) no-such-
+    # table errors.
     conn2 = sqlite3.connect(temp_db)
     tolerated = _apply_sql_file(conn2, MIGR / "034_embedding_model_version.sql")
     conn2.commit()
     check("T_M34_idempotent_tolerated", len(tolerated) >= 3,
           f"expected >=3 tolerated ADD COLUMN errors, got {len(tolerated)}: {tolerated}")
     check("T_M34_idempotent_all_dup",
-          all("duplicate column name" in t.lower() for t in tolerated),
-          f"unexpected non-dup error: {tolerated}")
+          all("duplicate column name" in t.lower() or "no such table" in t.lower()
+              for t in tolerated),
+          f"unexpected non-dup, non-missing-table error: {tolerated}")
     conn2.close()
 
 

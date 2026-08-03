@@ -734,8 +734,11 @@ def find_canonical_match(conn, draft: ClaimDraft, key: str,
 
 def _link_parent(conn, parent_kind: str, parent_id: int, claim_id: int,
                  role: str, now: str) -> None:
-    tbl = "insight_claims" if parent_kind == "insight" else "principle_claims"
-    col = "insight_id" if parent_kind == "insight" else "principle_id"
+    # 2026-08-03 (migration 037): `principles` collapsed into rule-marked
+    # insights -- a "principle" parent links through insight_claims too, same
+    # table an ordinary insight uses, since a rule IS an insight.
+    tbl = "insight_claims"
+    col = "insight_id"
     conn.execute(
         f"INSERT OR IGNORE INTO {tbl} ({col}, claim_id, role, weight, created_at) "
         f"VALUES (?, ?, ?, 1.0, ?)",
@@ -927,8 +930,15 @@ def claim_rollup(conn, parent_kind: str, parent_id: int) -> dict:
     from worst-of (they are terminal, never stale). If a parent has no claims
     yet, verdict='unverified'.
     """
-    tbl = "insight_claims" if parent_kind == "insight" else "principle_claims"
-    col = "insight_id" if parent_kind == "insight" else "principle_id"
+    # 2026-08-03 (migration 037): `principles` collapsed into rule-marked
+    # insights -- a "principle" parent's claim links live in insight_claims
+    # too, same table an ordinary insight uses. No real caller passes
+    # parent_kind='principle' anymore (both remaining call sites in
+    # engine_daemon.py already use 'insight'), kept consistent with
+    # _link_parent's write side rather than left to silently 500 if ever
+    # invoked that way again.
+    tbl = "insight_claims"
+    col = "insight_id"
     rows = conn.execute(
         f"""SELECT c.predicate_class, c.grounding_due, c.grounded_at, c.last_verdict,
                    pc.role

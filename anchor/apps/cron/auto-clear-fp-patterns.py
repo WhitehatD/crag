@@ -118,14 +118,14 @@ def _parse_iso(ts: Optional[str]) -> Optional[float]:
 
 
 def _load_principle_source_map() -> dict[int, set[int]]:
-    """WS2 T4b — read-only map: principle_id -> {source insight ids}.
+    """WS2 T4b — read-only map: rule-insight id -> {source insight ids}.
 
-    principles.source_insights is a comma-separated list of insight ids (e.g.
-    '2079,2083'). Two insights that BOTH seed the same principle (or that share a
-    promotion lineage) are provenance-linked and their contradiction flag is a
-    FALSE POSITIVE. Pre-WS2 this map was never consulted, so provenance FPs
-    involving source_insights never cleared (auto-clear reported 0). Read-only
-    (mode=ro) — never mutates the live DB.
+    2026-08-03 (migration 037): `principles` collapsed into rule-marked
+    insights (is_rule=1); `source_insights` renamed `rule_source_insights`.
+    It is still a comma-separated list of insight ids (e.g. '2079,2083').
+    Two insights that BOTH seed the same rule (or that share a promotion
+    lineage) are provenance-linked and their contradiction flag is a FALSE
+    POSITIVE. Read-only (mode=ro) — never mutates the live DB.
     """
     out: dict[int, set[int]] = {}
     if not ENGINE_DB.exists():
@@ -134,7 +134,8 @@ def _load_principle_source_map() -> dict[int, set[int]]:
         conn = sqlite3.connect(f"file:{ENGINE_DB}?mode=ro", uri=True)
         try:
             for pid, src in conn.execute(
-                "SELECT id, source_insights FROM principles WHERE source_insights IS NOT NULL"
+                "SELECT id, rule_source_insights FROM insights "
+                "WHERE is_rule = 1 AND rule_source_insights IS NOT NULL"
             ):
                 ids = {int(x) for x in str(src).replace(" ", "").split(",") if x.strip().isdigit()}
                 if ids:

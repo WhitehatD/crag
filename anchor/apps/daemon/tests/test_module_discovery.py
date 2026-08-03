@@ -63,7 +63,7 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"  [X] {name}  -- {detail}")
 
 
-_TOLERATE = ("duplicate column name", "already exists")
+_TOLERATE = ("duplicate column name", "already exists", "no such table")
 
 
 def _apply_migration(conn: sqlite3.Connection, path: Path) -> None:
@@ -71,6 +71,16 @@ def _apply_migration(conn: sqlite3.Connection, path: Path) -> None:
     BEGIN..END bodies whole (mirrors test_console_endpoints.py)."""
     raw = path.read_text(encoding="utf-8")
     no_comments = "\n".join(re.sub(r"--.*$", "", ln) for ln in raw.splitlines())
+    # 037_collapse_principles.sql wraps itself in "BEGIN;"/"COMMIT;" (+ a
+    # foreign_keys toggle) for its own transactional atomicity — NOT a
+    # trigger's BEGIN..END body. Match ONLY the semicolon-terminated form:
+    # migration 005's trigger writes a bare "BEGIN" with NO semicolon on its
+    # own line, which the depth-tracker below must still see intact.
+    no_comments = "\n".join(
+        ln for ln in no_comments.splitlines()
+        if ln.strip().upper() not in ("BEGIN;", "COMMIT;")
+        and not ln.strip().upper().startswith("PRAGMA FOREIGN_KEYS")
+    )
     chunks = no_comments.split(";")
     stmts: list[str] = []
     buf = ""

@@ -703,33 +703,18 @@ def cmd_verify_insight_v2(args):
 
     conn.commit()
 
-    # Auto-promote: confidence >= 0.85 AND verified 3+ times AND streak >= 2
-    promoted = False
-    if (confidence >= scoring.AUTO_PROMOTE_MIN_CONFIDENCE
-            and verify_count >= scoring.AUTO_PROMOTE_MIN_VERIFY_COUNT
-            and verify_streak >= scoring.AUTO_PROMOTE_MIN_VERIFY_STREAK):
-        insight = conn.execute("SELECT * FROM insights WHERE id = ? AND promoted_to IS NULL", (data["id"],)).fetchone()
-        if insight:
-            conn.execute(
-                """INSERT INTO principles (project, content, source_insights, confidence, tags,
-                                           created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (insight["project"], insight["content"], str(data["id"]), round(confidence, 2), insight["tags"],
-                 _utcnow_iso(), _utcnow_iso()),
-            )
-            principle_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-            conn.execute("UPDATE insights SET promoted_to = ? WHERE id = ?", (principle_id, data["id"]))
-            conn.commit()
-            promoted = True
-
+    # RETIRED 2026-08-03 (migration 037): auto-promote-on-repetition
+    # (confidence>=0.85 + 3 verifies + streak>=2) lived here too. Measured
+    # before cutting it (brain insight #4198): 165/167 promoted rows sat at
+    # that SAME confidence band, discriminating nothing — a repetition
+    # counter, not evidence. Promotion (is_rule=1 on the insight itself) is
+    # now always an explicit act via the daemon's /promote_insight, never a
+    # side effect of verify.
     conn.close()
     result = {
         "ok": True, "id": data["id"], "confidence": round(confidence, 2),
         "verify_count": verify_count, "verify_streak": verify_streak,
     }
-    if promoted:
-        result["promoted"] = True
-        result["principle_id"] = principle_id
     print(json.dumps(result))
 
 
@@ -762,10 +747,11 @@ def cmd_auto_prune(args):
 
 
 def cmd_get_principles(args):
-    """Get principles for a project."""
+    """Get principles (rule-marked insights, migration 037) for a project."""
     conn = get_db()
     rows = conn.execute(
-        "SELECT * FROM principles WHERE project = ? OR project IS NULL ORDER BY confidence DESC",
+        "SELECT * FROM insights WHERE is_rule = 1 AND (project = ? OR project IS NULL) "
+        "ORDER BY confidence DESC",
         (args.project,),
     ).fetchall()
     conn.close()
@@ -773,12 +759,12 @@ def cmd_get_principles(args):
 
 
 def cmd_stale_principles(args):
-    """Return principles not updated in the last N days."""
+    """Return rule-marked insights not updated in the last N days."""
     days = args.days or 30
     conn = get_db()
     rows = conn.execute(
-        """SELECT id, project, content, confidence, updated_at FROM principles
-           WHERE (project = ? OR project IS NULL)
+        """SELECT id, project, content, confidence, updated_at FROM insights
+           WHERE is_rule = 1 AND (project = ? OR project IS NULL)
            AND julianday('now') - julianday(updated_at) > ?
            ORDER BY updated_at ASC""",
         (args.project, days),
@@ -788,7 +774,9 @@ def cmd_stale_principles(args):
 
 
 def cmd_promote_insight(args):
-    """Manually promote an insight to a principle."""
+    """Manually mark an insight as a rule (is_rule=1), IN PLACE — no new row.
+    2026-08-03 (migration 037): see brain insight #4198 for why promotion no
+    longer inserts into a separate `principles` table."""
     data = parse_json_arg(args.json)
     require_fields(data, "id")
     conn = get_db()
@@ -797,30 +785,25 @@ def cmd_promote_insight(args):
         print(json.dumps({"ok": False, "error": f"Insight not found: {data['id']}"}))
         conn.close()
         return
-    if insight["promoted_to"]:
-        print(json.dumps({"ok": False, "error": f"Already promoted to principle {insight['promoted_to']}"}))
+    if insight["is_rule"]:
+        print(json.dumps({"ok": False, "error": f"Insight {data['id']} is already a rule"}))
         conn.close()
         return
     content = data.get("content", insight["content"])
+    now = _utcnow_iso()
     conn.execute(
-        """INSERT INTO principles (project, content, source_insights, confidence, tags,
-                                   created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (insight["project"], content, str(data["id"]), scoring.PROMOTE_SEED_CONFIDENCE, insight["tags"],
-         _utcnow_iso(), _utcnow_iso()),
-    )
-    principle_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-    conn.execute(
-        "UPDATE insights SET promoted_to = ?, updated_at = ? WHERE id = ?",
-        (principle_id, _utcnow_iso(), data["id"]),
+        "UPDATE insights SET is_rule = 1, content = ?, confidence = ?, updated_at = ? WHERE id = ?",
+        (content, scoring.PROMOTE_SEED_CONFIDENCE, now, data["id"]),
     )
     conn.commit()
     conn.close()
-    print(json.dumps({"ok": True, "principle_id": principle_id, "source_insight": data["id"]}))
+    print(json.dumps({"ok": True, "principle_id": data["id"], "source_insight": data["id"]}))
 
 
 def cmd_distill(args):
-    """Distill multiple related insights into a single principle."""
+    """Distill multiple related insights into ONE new rule-insight, superseding
+    the sources onto it (2026-08-03, migration 037 — "distillation is supersede
+    N insights with 1 merged insight", not a parallel table)."""
     data = parse_json_arg(args.json)
     require_fields(data, "insight_ids", "content")
     conn = get_db()
@@ -839,17 +822,21 @@ def cmd_distill(args):
     for r in rows:
         if r["tags"]:
             all_tags.update(t.strip() for t in r["tags"].split(","))
+    now = _utcnow_iso()
     conn.execute(
-        """INSERT INTO principles (project, content, source_insights, confidence, tags,
-                                   created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (project, data["content"], ",".join(str(i) for i in ids),
-         scoring.PROMOTE_SEED_CONFIDENCE, ",".join(sorted(all_tags)),
-         _utcnow_iso(), _utcnow_iso()),
+        """INSERT INTO insights (project, type, content, status, confidence, is_rule,
+                                 rule_source_insights, tags, created_at, updated_at)
+           VALUES (?, 'decision', ?, 'active', ?, 1, ?, ?, ?, ?)""",
+        (project, data["content"], scoring.PROMOTE_SEED_CONFIDENCE,
+         ",".join(str(i) for i in ids), ",".join(sorted(all_tags)), now, now),
     )
     principle_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
     for i in ids:
-        conn.execute("UPDATE insights SET promoted_to = ?, updated_at = ? WHERE id = ?", (principle_id, _utcnow_iso(), i))
+        conn.execute(
+            "UPDATE insights SET superseded_by = ?, superseded_at = ?, "
+            "supersede_reason = 'distilled into a merged rule' WHERE id = ?",
+            (principle_id, now, i),
+        )
     conn.commit()
     conn.close()
     print(json.dumps({"ok": True, "principle_id": principle_id, "distilled_from": ids}))
@@ -1117,9 +1104,10 @@ def cmd_brief(args):
         conn = get_db()
         project = args.project
 
-        # All principles, truncated at 120 chars each
+        # All principles (rule-marked insights), truncated at 120 chars each
         principles_rows = conn.execute(
-            "SELECT content FROM principles WHERE project = ? OR project IS NULL ORDER BY confidence DESC",
+            "SELECT content FROM insights WHERE is_rule = 1 "
+            "AND (project = ? OR project IS NULL) ORDER BY confidence DESC",
             (project,),
         ).fetchall()
         principles = [r["content"][:120] for r in principles_rows]
@@ -1179,7 +1167,7 @@ def cmd_stats(_args):
     sessions = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
     insights = conn.execute("SELECT COUNT(*) FROM insights").fetchone()[0]
     active_insights = conn.execute("SELECT COUNT(*) FROM insights WHERE status = 'active'").fetchone()[0]
-    principles = conn.execute("SELECT COUNT(*) FROM principles").fetchone()[0]
+    principles = conn.execute("SELECT COUNT(*) FROM insights WHERE is_rule = 1").fetchone()[0]
     projects = conn.execute("SELECT COUNT(*) FROM project_context").fetchone()[0]
     pending_events = conn.execute("SELECT COUNT(*) FROM pending_events WHERE status = 'pending'").fetchone()[0]
     token_records = conn.execute("SELECT COUNT(*) FROM token_ledger").fetchone()[0]
@@ -1369,9 +1357,10 @@ def cmd_recall(args):
     insight_list.sort(key=lambda x: x["score"], reverse=True)
     insight_list = insight_list[:topk]
 
-    # --- Principle search (simple LIKE, principles are small) ---
+    # --- Principle search (simple LIKE, rule-marked insights are few) ---
     p_params = [f"%{query}%"]
-    p_sql = "SELECT id, project, content, tags, confidence FROM principles WHERE content LIKE ?"
+    p_sql = ("SELECT id, project, content, tags, confidence FROM insights "
+             "WHERE is_rule = 1 AND content LIKE ?")
     if project:
         p_sql += " AND (project = ? OR project IS NULL)"
         p_params.append(project)
@@ -1619,21 +1608,19 @@ def cmd_backfill_grounding_v2(args):
     proj_clause = " AND project = ?" if project else ""
     proj_args = [project] if project else []
 
+    # 2026-08-03 (migration 037): the separate `principle` pass that used to
+    # scan a distinct `principles` table is gone — a rule is now an insight
+    # (is_rule=1), already covered by ins_sql below. A second pass over the
+    # same table would just double-classify anything rule-marked.
     ins_sql = (
         "SELECT id, project, content FROM insights "
         "WHERE superseded_by IS NULL AND (status IS NULL OR status='active')"
-        + proj_clause
-    )
-    pri_sql = (
-        "SELECT id, project, content FROM principles WHERE superseded_by IS NULL"
         + proj_clause
     )
 
     claims = []
     for r in conn.execute(ins_sql, proj_args).fetchall():
         claims.append(("insight", r["id"], r["project"], r["content"]))
-    for r in conn.execute(pri_sql, proj_args).fetchall():
-        claims.append(("principle", r["id"], r["project"], r["content"]))
 
     if limit:
         claims = claims[:limit]
@@ -1852,14 +1839,19 @@ def cmd_backfill_graph_v2(args):
             except Exception:
                 pass
 
-        # 2. source_insights provenance → REFINES (insight promoted to principle)
+        # 2. rule_source_insights provenance → REFINES (insight promoted to a
+        # rule — migration 037: `principles` collapsed into rule-marked
+        # insights, `source_insights` renamed `rule_source_insights`, and it
+        # is a COMMA-SEPARATED id string, not JSON — the old json.loads() here
+        # predates that and would have silently no-op'd on every real row).
         prom_rows = conn.execute(
-            "SELECT id, source_insights FROM principles WHERE source_insights IS NOT NULL"
+            "SELECT id, rule_source_insights FROM insights "
+            "WHERE is_rule = 1 AND rule_source_insights IS NOT NULL"
         ).fetchall()
         for r in prom_rows:
             try:
-                src_ids = json.loads(r["source_insights"])
-                for src_id in (src_ids if isinstance(src_ids, list) else [src_ids]):
+                src_ids = [s.strip() for s in str(r["rule_source_insights"]).split(",") if s.strip()]
+                for src_id in src_ids:
                     conn.execute(
                         """INSERT OR IGNORE INTO claim_relations
                            (claim_a_kind, claim_a_id, relation_type, claim_b_kind, claim_b_id)
@@ -2039,21 +2031,22 @@ def cmd_decay(args):
     decayed_count = decay_res["decayed_insights"]
     dry_run_details = decay_res.get("preview", [])
 
-    # Flag stale principles (no recall in principle_days)
+    # Flag stale principles (rule-marked insights, migration 037; no recall
+    # in principle_days)
     principles_flagged = 0
     if project:
         p_rows = conn.execute(
             """SELECT p.id, p.content, p.updated_at
-               FROM principles p
-               WHERE p.project = ?
+               FROM insights p
+               WHERE p.is_rule = 1 AND p.project = ?
                  AND p.updated_at < datetime('now', ? )""",
             (project, f"-{principle_days} days"),
         ).fetchall()
     else:
         p_rows = conn.execute(
             """SELECT p.id, p.content, p.updated_at
-               FROM principles p
-               WHERE p.updated_at < ?""",
+               FROM insights p
+               WHERE p.is_rule = 1 AND p.updated_at < ?""",
             ((datetime.now(timezone.utc) - timedelta(days=principle_days)).isoformat(),),
         ).fetchall()
 
@@ -2648,10 +2641,10 @@ def cmd_audit_drift(args):
 
 
 def cmd_bulk_promote(args):
-    """Promote N insights to principles in one call.
+    """Mark N insights is_rule=1 IN PLACE, in one call (2026-08-03, migration
+    037 — promotion no longer inserts into a separate `principles` table).
 
     JSON shape: {"insight_ids":[2170, 2178, 2185], "reason":"..."}
-    Mirrors the existing promote-insight behavior; just looped + transactional.
     """
     data = parse_json_arg(args.json)
     require_fields(data, "insight_ids")
@@ -2662,27 +2655,19 @@ def cmd_bulk_promote(args):
     now = datetime.now(timezone.utc).isoformat()
     for iid in ids:
         row = conn.execute(
-            "SELECT id, project, content, tags, promoted_to FROM insights WHERE id = ?", (iid,)
+            "SELECT id, project, content, tags, is_rule FROM insights WHERE id = ?", (iid,)
         ).fetchone()
         if row is None:
             skipped.append({"id": iid, "reason": "not found"})
             continue
-        if row["promoted_to"]:
-            skipped.append({"id": iid, "reason": f"already promoted to principle #{row['promoted_to']}"})
+        if row["is_rule"]:
+            skipped.append({"id": iid, "reason": "already a rule"})
             continue
         conn.execute(
-            """INSERT INTO principles (project, content, source_insights, confidence, tags,
-                                       created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (row["project"], row["content"], str(iid), scoring.PROMOTE_SEED_CONFIDENCE,
-             row["tags"] or "", _utcnow_iso(), _utcnow_iso()),
+            "UPDATE insights SET is_rule = 1, confidence = ?, updated_at = ? WHERE id = ?",
+            (scoring.PROMOTE_SEED_CONFIDENCE, now, iid),
         )
-        pid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-        conn.execute(
-            "UPDATE insights SET promoted_to = ?, updated_at = ? WHERE id = ?",
-            (pid, now, iid),
-        )
-        promoted.append({"insight_id": iid, "principle_id": pid})
+        promoted.append({"insight_id": iid, "principle_id": iid})
     conn.commit()
     conn.close()
     print(json.dumps({"ok": True, "promoted": promoted, "skipped": skipped}))

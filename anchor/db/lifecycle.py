@@ -118,13 +118,18 @@ def _select_decay_candidates(conn: sqlite3.Connection, project: Optional[str],
     """Active, non-promoted insights not recalled within window_days, conf > floor.
 
     'not recalled' = last_recalled_at older than the window (or NULL and created
-    older than the window). Promoted insights (promoted_to NOT NULL) are exempt —
-    their trust lives in the principle now. Principles are NEVER decayed here.
+    older than the window). Promoted insights are exempt — a rule (is_rule=1,
+    migration 037) is never decayed, same guarantee `principles` used to carry
+    for its own separate rows before the collapse. `promoted_to NOT NULL` is
+    ALSO still checked for backward compat with rows dating from before the
+    037 cutover (promotion used to point at a separate principle id instead of
+    flipping is_rule in place) — is_rule alone would miss nothing new, but
+    checking both costs nothing and protects any row that predates the change.
     """
     win = f"-{int(window_days)} days"
     base = (
         "SELECT id, confidence, last_recalled_at, created_at FROM insights "
-        "WHERE status='active' AND promoted_to IS NULL AND confidence > ? "
+        "WHERE status='active' AND is_rule = 0 AND promoted_to IS NULL AND confidence > ? "
         "AND ( (last_recalled_at IS NULL AND created_at < datetime('now', ?)) "
         "   OR (last_recalled_at IS NOT NULL AND last_recalled_at < datetime('now', ?)) )"
     )

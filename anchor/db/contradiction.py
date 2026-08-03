@@ -148,23 +148,27 @@ def _in_provenance_chain(
     Also checks promoted_to chains (insight promoted to principle).
     """
     try:
-        # Principle-side: source_insights is a comma-separated list of insight IDs.
+        # Principle-side: rule_source_insights is a comma-separated list of
+        # insight IDs (migration 037: `principles` collapsed into rule-marked
+        # insights, `source_insights` renamed `rule_source_insights`).
         # Check if either side cites the other via promotion/distillation chain.
         if old_kind == "principle":
             row = conn.execute(
-                "SELECT source_insights FROM principles WHERE id = ?", (old_id,)
+                "SELECT rule_source_insights FROM insights WHERE is_rule = 1 AND id = ?",
+                (old_id,),
             ).fetchone()
-            if row and row["source_insights"]:
-                ids = {s.strip() for s in str(row["source_insights"]).split(",")}
+            if row and row["rule_source_insights"]:
+                ids = {s.strip() for s in str(row["rule_source_insights"]).split(",")}
                 if new_kind == "insight" and str(new_id) in ids:
                     return True
 
         if new_kind == "principle":
             row = conn.execute(
-                "SELECT source_insights FROM principles WHERE id = ?", (new_id,)
+                "SELECT rule_source_insights FROM insights WHERE is_rule = 1 AND id = ?",
+                (new_id,),
             ).fetchone()
-            if row and row["source_insights"]:
-                ids = {s.strip() for s in str(row["source_insights"]).split(",")}
+            if row and row["rule_source_insights"]:
+                ids = {s.strip() for s in str(row["rule_source_insights"]).split(",")}
                 if old_kind == "insight" and str(old_id) in ids:
                     return True
 
@@ -339,7 +343,17 @@ def detect_and_flag(
 
     flagged: list[dict] = []
 
-    for kind, table in [("insight", "insights"), ("principle", "principles")]:
+    # 2026-08-03 (migration 037): `principles` collapsed into rule-marked
+    # insights -- there is no separate table left to scan, and every caller
+    # of this function already passes new_kind="insight" (a rule-insight IS
+    # an insight, is_rule=1, in the same table). Scanning a second
+    # ("principle", "principles") entry here was pure log noise (a caught-
+    # and-continued "no such table: principles" on every single save) with
+    # zero coverage gained, since a rule-insight's neighbours are already
+    # found by the "insight" pass below. Single-entry list kept (not inlined)
+    # so this reads the same as the identical fix already applied to the
+    # /ground/reconcile loop in engine_daemon.py.
+    for kind, table in (("insight", "insights"),):
         try:
             params: list = []
             if project:

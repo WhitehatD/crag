@@ -8,10 +8,11 @@ Standalone (no pytest — house style, mirrors test_grounding_v3_rev3.py).
                        contract: {ok, principles:[{id,text,confidence,
                        claim_health,...}], as_of}. `text` carries the verbatim
                        principle content (engine `content` -> `text` mapping).
-  T_EXPORT_HEALTH    — a principle with fresh core claims exports
-                       claim_health='fresh'; one with a stale core claim does
-                       NOT export 'fresh'; one with no claims exports
-                       'unverified'.
+  T_EXPORT_HEALTH    — a principle (rule-marked insight, migration 037) with
+                       a passing assertion exports claim_health='passing';
+                       one with a failing assertion does NOT export
+                       'fresh'/'passing'; one with no assertions exports
+                       'no-check'.
   T_EXPORT_FILTER    — compile_eligible=true returns ONLY fresh/passing;
                        false returns all with honest health.
   T_EXPORT_CRAG_GATE — the exported objects pass crag render.js's eligibility
@@ -75,6 +76,18 @@ def _apply_sql(conn, path: Path):
     raw = path.read_text(encoding="utf-8")
     no_comments = "\n".join(
         ln for ln in raw.splitlines() if not ln.strip().startswith("--"))
+    # 037_collapse_principles.sql wraps itself in "BEGIN;"/"COMMIT;" (+ a
+    # foreign_keys toggle) for its own transactional atomicity. Python's
+    # sqlite3 already manages an implicit transaction per statement in this
+    # loop, so an explicit BEGIN here raises "cannot start a transaction
+    # within a transaction" — strip only the semicolon-terminated top-level
+    # form (a trigger's bare "BEGIN" with no semicolon, e.g. migration 005,
+    # is untouched and still completes correctly via complete_statement()).
+    no_comments = "\n".join(
+        ln for ln in no_comments.splitlines()
+        if ln.strip().upper() not in ("BEGIN;", "COMMIT;")
+        and not ln.strip().upper().startswith("PRAGMA FOREIGN_KEYS")
+    )
     buf = ""
     for chunk in no_comments.split(";"):
         buf += chunk + ";"
@@ -88,7 +101,7 @@ def _apply_sql(conn, path: Path):
             conn.execute(stmt)
         except sqlite3.OperationalError as exc:
             msg = str(exc).lower()
-            if "duplicate column name" in msg or "already exists" in msg:
+            if "duplicate column name" in msg or "already exists" in msg or "no such table" in msg:
                 continue
             raise
 
@@ -128,30 +141,32 @@ client = TestClient(daemon.app)
 
 
 def _seed(conn):
+    """2026-08-03 (migration 037): a principle is a rule-marked insight
+    (is_rule=1) now, and claim_health comes from THE-LOOP v2's assertions
+    (via aggregates._assertion_rollup), not the legacy claims/
+    principle_claims link. 9101 gets a PASSING assertion, 9102 a FAILING
+    one, 9103 none at all (no-check)."""
     now = _utcnow()
-    # Principle 9101: fresh core claim.  9102: stale core claim.  9103: no claims.
     for pid, content in ((9101, "Fresh-claims principle body."),
                          (9102, "Stale-claims principle body."),
                          (9103, "Claimless principle body.")):
         conn.execute(
-            "INSERT INTO principles (id, project, content, confidence, created_at, updated_at)"
-            " VALUES (?, 'testproj', ?, 0.9, ?, ?)", (pid, content, now, now))
+            "INSERT INTO insights (id, project, type, content, status, confidence,"
+            " is_rule, created_at, updated_at)"
+            " VALUES (?, 'testproj', 'decision', ?, 'active', 0.9, 1, ?, ?)",
+            (pid, content, now, now))
     conn.execute(
-        "INSERT INTO claims (id, canonical_key, text, predicate_class, status,"
-        " grounded_at, last_verdict, created_at) VALUES"
-        " (9201, 'k-fresh', 'the fresh fact', 'P1', 'active', ?, 'pass', ?)",
-        (now, now))
+        "INSERT INTO assertions (insight_id, claim, proposition_fp, kind, spec_json,"
+        " state, last_outcome, last_run_at, run_count, authored_by, trust,"
+        " created_at, updated_at) VALUES"
+        " (9101, 'the fresh fact', 'fp-9101', 'command_output', '{}',"
+        " 'passing', 'pass', ?, 1, 'agent', 'local', ?, ?)", (now, now, now))
     conn.execute(
-        "INSERT INTO claims (id, canonical_key, text, predicate_class, status,"
-        " grounded_at, last_verdict, created_at) VALUES"
-        " (9202, 'k-stale', 'the drifted fact', 'P1', 'active', ?, 'fail', ?)",
-        (now, now))
-    conn.execute(
-        "INSERT INTO principle_claims (principle_id, claim_id, role, created_at)"
-        " VALUES (9101, 9201, 'core', ?)", (now,))
-    conn.execute(
-        "INSERT INTO principle_claims (principle_id, claim_id, role, created_at)"
-        " VALUES (9102, 9202, 'core', ?)", (now,))
+        "INSERT INTO assertions (insight_id, claim, proposition_fp, kind, spec_json,"
+        " state, last_outcome, last_run_at, run_count, authored_by, trust,"
+        " created_at, updated_at) VALUES"
+        " (9102, 'the drifted fact', 'fp-9102', 'command_output', '{}',"
+        " 'failing', 'fail', ?, 1, 'agent', 'local', ?, ?)", (now, now, now))
     conn.commit()
 
 
@@ -191,11 +206,11 @@ def run_T_EXPORT_HEALTH():
     print("\n[T_EXPORT_HEALTH]")
     body = client.get("/principles/export", params={"project": "testproj"}).json()
     by_id = {p["id"]: p for p in body["principles"]}
-    check("T_EH_fresh", by_id[9101]["claim_health"] == "fresh",
+    check("T_EH_fresh", by_id[9101]["claim_health"] == "passing",
           f"9101 health={by_id[9101]['claim_health']!r}")
     check("T_EH_stale_not_fresh", by_id[9102]["claim_health"] not in ("fresh", "passing"),
-          f"9102 health={by_id[9102]['claim_health']!r} — stale core claim must not export eligible")
-    check("T_EH_claimless_unverified", by_id[9103]["claim_health"] == "unverified",
+          f"9102 health={by_id[9102]['claim_health']!r} — a failing assertion must not export eligible")
+    check("T_EH_claimless_unverified", by_id[9103]["claim_health"] == "no-check",
           f"9103 health={by_id[9103]['claim_health']!r}")
 
 

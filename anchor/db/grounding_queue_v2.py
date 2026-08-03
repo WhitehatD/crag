@@ -460,7 +460,9 @@ def drain_one_job(conn, llm: Any) -> bool:
 
     # --- Fetch claim content ---
     try:
-        tbl = "insights" if claim_kind == "insight" else "principles"
+        # 2026-08-03 (migration 037): `principles` collapsed into rule-marked
+        # insights -- both kinds resolve to the same table now.
+        tbl = "insights"
         claim_row = conn.execute(
             f"SELECT content FROM {tbl} WHERE id=?", (claim_id,)
         ).fetchone()
@@ -696,7 +698,9 @@ def _handle_reground(
     # here is 'insight'/'principle' and claim_id is that row's id, so resolve the
     # project directly off the row. Unresolvable -> cwd=None (daemon dir); the
     # authoritative, fully-guarded path is claim-level claim_verify.verify_claim.
-    _tbl = "insights" if claim_kind == "insight" else "principles"
+    # 2026-08-03 (migration 037): `principles` collapsed into rule-marked
+    # insights -- both kinds resolve to the same table now.
+    _tbl = "insights"
     try:
         _prow = conn.execute(f"SELECT project FROM {_tbl} WHERE id=?", (claim_id,)).fetchone()
         _proj = _prow["project"] if _prow else None
@@ -742,7 +746,9 @@ def _handle_reground(
         logger.debug("grounding_queue_v2: last_verdict update failed: %s", exc)
 
     # Update claim grounding columns based on verdict
-    tbl = "insights" if claim_kind == "insight" else "principles"
+    # 2026-08-03 (migration 037): `principles` collapsed into rule-marked
+    # insights -- both kinds resolve to the same table now.
+    tbl = "insights"
     try:
         if verdict == "pass":
             conn.execute(

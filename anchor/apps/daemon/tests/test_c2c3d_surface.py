@@ -410,11 +410,12 @@ def run_T_DAEMON():
     # ── T_BRIEF ─────────────────────────────────────────────────────────────
     print("\n[T_BRIEF]")
 
-    # Seed a principle so brief returns it
+    # Seed a principle (rule-marked insight, migration 037) so brief returns it
     conn = db()
     conn.execute(
-        """INSERT INTO principles (project, content, confidence, created_at, updated_at)
-           VALUES (?, ?, ?, datetime('now'), datetime('now'))""",
+        """INSERT INTO insights (project, type, content, status, confidence, is_rule,
+                                 created_at, updated_at)
+           VALUES (?, 'decision', ?, 'active', ?, 1, datetime('now'), datetime('now'))""",
         ("test-c2c3d", "Always write tests before merging. This is rule #1.", 0.95),
     )
     conn.commit()
