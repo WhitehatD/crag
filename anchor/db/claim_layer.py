@@ -12,10 +12,15 @@ them (see the deletion commit for the full inventory).
 
 What remains is the ONE half of the module still called from production: the
 ROLLUP. `claims` rows keep being written by other paths (backfills, manual
-authoring); grounding_queue_v2's verify executors keep re-grounding them; this
-module answers "given a parent's linked claims, what is its liveness verdict
-right now" — the two functions engine_daemon.py calls to back the console's
-Claims view and an insight's detail drawer.
+authoring); this module answers "given a parent's linked claims, what is its
+liveness verdict right now" — the two functions engine_daemon.py calls to
+back the console's Claims view and an insight's detail drawer.
+
+2026-08-04: grounding_queue_v2.py (the "verify executors" this docstring used
+to credit with re-grounding claims) is deleted -- a caller audit found zero
+real callers of its enqueue/drain functions outside the grounding-v2 pipeline
+itself, which is also gone. Nothing currently re-grounds claims; `claims`
+rows persist from whatever last wrote them.
 
 The five get_role_* functions that used to live here (generic "pick a model +
 build a client for a named background role" primitives) relocated to

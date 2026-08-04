@@ -64,10 +64,11 @@ _INVALIDATION_RE = re.compile(r"\b(?:supersedes|replaces)\s+#(\d+)\b", re.IGNORE
 
 # ---------------------------------------------------------------------------
 # Content secret-pattern scan — live CREDENTIAL VALUES, not command shapes.
-# (Distinct from grounding_queue_v2._SECRET_PATTERNS, which guards the SHAPE
-# of a read-only shell command about to run. This guards insight TEXT about
-# to be PERSISTED — the failure mode is a live credential value landing
-# in the memory corpus.)
+# (grounding_queue_v2._SECRET_PATTERNS, formerly the analogous guard for the
+# SHAPE of a read-only shell command about to run, was deleted 2026-08-04
+# with the rest of grounding-v2. This guard is unrelated and survives: it
+# guards insight TEXT about to be PERSISTED — the failure mode is a live
+# credential value landing in the memory corpus.)
 # ---------------------------------------------------------------------------
 _CONTENT_SECRET_PATTERNS: tuple = (
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),

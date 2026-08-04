@@ -9,9 +9,12 @@ Every parameter lives in `db/stack.toml` under `[grounding]` /
 overridden by an environment variable at process start (env always wins).
 Deleting stack.toml entirely must not break the daemon — every key falls
 back to the default baked into `_DEFAULTS` below, which mirrors the values
-that were hardcoded across llm_client.py / grounding_author.py /
-grounding_resolve.py / grounding_queue_v2.py / engine_daemon.py before this
-module existed.
+that were hardcoded across llm_client.py / engine_daemon.py before this
+module existed. (grounding_author.py / grounding_resolve.py /
+grounding_queue_v2.py, also on that original list, were deleted outright
+2026-08-04 with the rest of grounding-v2 -- this module survives them
+because llm_client.py's role-client routing, unrelated to grounding, still
+reads it.)
 
 House style: pure module, no I/O beyond reading stack.toml once. The config
 is loaded lazily and cached (`get_config()`); call `reload_config()` to force

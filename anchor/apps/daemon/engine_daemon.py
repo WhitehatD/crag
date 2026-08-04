@@ -83,12 +83,7 @@ _DEBUG_MODE = os.environ.get("CRAG_ANCHOR_DAEMON_DEBUG", "0").strip() == "1"
 VERSION = "25.0.0"  # keep in sync with highest applied migration phase
 PORT = _BP.daemon_port
 HOST = _BP.daemon_host
-from entity_extract import (
-    extract_entities,
-    derive_falsifier,
-    falsifier_for,
-    classify_volatility,
-)
+from entity_extract import extract_entities
 # Graph v2 (migration 027): normalization + canonical entity gating
 try:
     from entity_normalize import normalize as _normalize_entity

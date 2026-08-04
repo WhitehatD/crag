@@ -23,7 +23,6 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[3]
 LIVE_DB = REPO_ROOT / "db" / "engine.db"
 DAEMON_PY = REPO_ROOT / "apps" / "daemon" / "engine_daemon.py"
-AUTOCLEAR_PY = REPO_ROOT / "apps" / "cron" / "auto-clear-fp-patterns.py"
 
 FAILURES: list[str] = []
 PASSES: list[str] = []
@@ -173,16 +172,10 @@ check("T2 daemon second run idempotent-ish (nothing left to decay this window)",
 conn2.close()
 conn.close()
 
-# ===========================================================================
-print("\n== T3a: resolvability predicate ==")
-fr = lifecycle.falsifier_resolvable
-check("T3a endpoint resolvable", fr("endpoint", "curl -sf https://x/") is True)
-check("T3a unix path NOT resolvable", fr("path_exists", "test -e '/etc/cron.d/x' && echo PRESENT || echo MISSING") is False)
-check("T3a windows path resolvable", fr("path_exists", "test -e 'D:/workspace/engine/db/engine.db' && echo PRESENT || echo MISSING") is True)
-check("T3a find-style file spec NOT resolvable", fr("path_exists", "find . -name 'x.py' | head") is False)
-check("T3a grep CWD-relative NOT resolvable", fr("grep_symbol", "grep -rn 'Foo' . 2>/dev/null | head") is False)
-check("T3a grep with windows path resolvable", fr("grep_config", "grep -rn ':8786' D:/workspace/engine/config 2>/dev/null") is True)
-check("T3a none/query/absent NOT resolvable", fr("none", None) is False and fr("query", "x") is False and fr(None, None) is False)
+# 2026-08-04: T3a (falsifier_resolvable resolvability predicate) deleted --
+# lifecycle.falsifier_resolvable no longer exists, retired with the rest of
+# grounding-v2 + Phase 25. THE-LOOP's assertions model is the authority on
+# claim liveness now.
 
 # ===========================================================================
 print("\n== T3b: recall is a pure read path — no Tier-2 auto-enqueue (2026-08-04) ==")
@@ -223,48 +216,10 @@ check("T3b invariant: recall never enqueues anything for THIS test's insights",
       not queued, f"queued={queued}")
 conn.close()
 
-# ===========================================================================
-print("\n== T3c: reconcile endpoint on synthetic mixed population ==")
-conn = db()
-# NOTE (WS5): reconcile now RE-DERIVES falsifiers from claim CONTENT before
-# deciding, so each fixture's content must derive consistently with its intent.
-# X1: content derives a unix-absolute path -> predicate says unresolvable -> cleared
-x1 = seed_insight(conn, "X1 token lives at /root/.git-ci-api-token on the VPS", grounding_due=1)
-set_falsifier(conn, x1, "path_exists", "test -e '/root/.git-ci-api-token' && echo PRESENT || echo MISSING", "path")
-# X2: content derives an own-domain endpoint (resolvable), NOT queued -> enqueued
-x2 = seed_insight(conn, "X2 git-ci serves the API at https://git.example.com/ for CI", grounding_due=1)
-set_falsifier(conn, x2, "endpoint", "curl -sf https://git.example.com/", "domain")
-# X3: content derives an own-domain endpoint + open queue row -> already_consistent
-x3 = seed_insight(conn, "X3 notify push service is at https://notify.example.com/ for alerts", grounding_due=1)
-set_falsifier(conn, x3, "endpoint", "curl -sf https://notify.example.com/v1/health", "domain")
-conn.execute("INSERT INTO grounding_queue (claim_kind, claim_id, reason, trigger_src, status) VALUES ('insight',?,?,?, 'open')",
-             (x3, "volatile_stale", "recall"))
-# X4: flagged + NO falsifiers row, content derives to kind none -> cleared
-x4 = seed_insight(conn, "X4 flagged plain prose nothing checkable here", grounding_due=1)
-conn.commit()
-pre_counts = {r["id"]: r["grounding_due"] for r in conn.execute(
-    "SELECT id, grounding_due FROM insights WHERE id IN (?,?,?,?)", (x1, x2, x3, x4)).fetchall()}
-conn.close()
-
-rc1 = client.post("/admin/reconcile_grounding").json()
-conn = db()
-post = {r["id"]: r["grounding_due"] for r in conn.execute(
-    "SELECT id, grounding_due FROM insights WHERE id IN (?,?,?,?)", (x1, x2, x3, x4)).fetchall()}
-x2_queued = conn.execute("SELECT COUNT(*) c FROM grounding_queue WHERE claim_id=? AND status='open'", (x2,)).fetchone()["c"]
-check("T3c run1 ok", rc1.get("ok") is True, f"{rc1}")
-check("T3c X1 (unresolvable) cleared", post[x1] == 0, f"post={post}")
-check("T3c X2 (resolvable unqueued) still flagged + now queued", post[x2] == 1 and x2_queued == 1,
-      f"flag={post[x2]} queued={x2_queued}")
-check("T3c X3 (consistent) untouched", post[x3] == 1, f"post={post}")
-check("T3c X4 (no falsifier, underivable) cleared", post[x4] == 0, f"post={post}")
-check("T3c run1 counts: cleared>=2, enqueued>=1, consistent>=1",
-      rc1.get("cleared", 0) >= 2 and rc1.get("enqueued", 0) >= 1 and rc1.get("already_consistent", 0) >= 1,
-      f"{rc1}")
-conn.close()
-
-rc2 = client.post("/admin/reconcile_grounding").json()
-check("T3c idempotent: second run clears/enqueues nothing",
-      rc2.get("cleared") == 0 and rc2.get("enqueued") == 0, f"{rc2}")
+# 2026-08-04: T3c (POST /admin/reconcile_grounding on a synthetic mixed
+# population) deleted -- that endpoint no longer exists, retired with the
+# rest of grounding-v2 + Phase 25. THE-LOOP's assertions model is the
+# authority on claim liveness now.
 
 # ===========================================================================
 print("\n== T3d: the retired liveness/staleness vocabulary stays deleted (2026-08-04) ==")
@@ -318,59 +273,27 @@ conn = db()
 iid = rb.get("id")
 check("T7a save_insight inserted", rb.get("ok") is True and iid, f"{rb}")
 if iid:
-    # Grounding v2 tier routing: Tier-A content gets a derived falsifier row;
-    # Tier-B (predicate-bearing) content gets a pending 'author' job in
-    # grounding_jobs instead. Either proves _enrich_insight ran its
-    # falsifier hook — assert the disjunction, not one fixed branch.
-    nfals = conn.execute(
-        f"SELECT COUNT(*) c FROM falsifiers WHERE claim_kind='insight' AND claim_id = {iid}"
-    ).fetchone()["c"]
-    njobs = conn.execute(
-        f"SELECT COUNT(*) c FROM grounding_jobs WHERE claim_kind='insight' AND claim_id = {iid}"
-    ).fetchone()["c"]
-    check("T7a falsifier derived OR author job enqueued via _enrich_insight",
-          nfals == 1 or njobs >= 1, f"falsifiers={nfals} jobs={njobs}")
-    nvol = conn.execute(
-        f"SELECT COUNT(*) c FROM insights WHERE id = {iid} AND volatility_class IS NOT NULL"
-    ).fetchone()["c"]
-    check("T7a volatility_class stamped", nvol == 1, f"stamped={nvol}")
+    # 2026-08-04: the falsifier-derivation and volatility-classification
+    # assertions are deleted with the hooks they tested. _enrich_insight no
+    # longer writes falsifiers, grounding_jobs, or volatility_class -- all
+    # three were grounding-v2 / Phase 25 and went with it. Entity extraction
+    # is the enrichment that survives, so it is what this now proves ran.
     nents = conn.execute(
         f"SELECT COUNT(*) c FROM entity_links WHERE insight_id = {iid}"
     ).fetchone()["c"]
-    check("T7a entity_links written", nents >= 1, f"entity_links={nents}")
+    check("T7a entity_links written via _enrich_insight", nents >= 1, f"entity_links={nents}")
 conn.close()
 
-# ===========================================================================
-print("\n== T4b: provenance chain traversal (auto-clear-fp) ==")
-autoclear = load_module("autoclear_ws2test", AUTOCLEAR_PY)
-conn = db()
-# synthetic: insights 9001,9002 co-listed in a rule's rule_source_insights;
-# 9003 unrelated; 9004 promoted directly to a rule whose source includes 9005.
-# 2026-08-03 (migration 037): a principle is a rule-marked insight (is_rule=1);
-# source_insights renamed rule_source_insights.
-conn.execute("INSERT INTO insights (id, project, type, content, status) VALUES (9001,'t','gotcha','a','active'),(9002,'t','gotcha','b','active'),(9003,'t','gotcha','c','active'),(9004,'t','gotcha','d','active'),(9005,'t','gotcha','e','active')")
-conn.execute("INSERT INTO insights (id, project, type, content, status, confidence, is_rule, rule_source_insights) VALUES (501,'t','decision','distilled','active',0.9,1,'9001, 9002')")
-conn.execute("INSERT INTO insights (id, project, type, content, status, confidence, is_rule, rule_source_insights) VALUES (502,'t','decision','promoted','active',0.9,1,'9004,9005')")
-conn.execute("UPDATE insights SET promoted_to=502 WHERE id=9004")
-conn.commit()
-conn.close()
-
-autoclear.ENGINE_DB = Path(TEMP_DB)
-autoclear._PRINCIPLE_SOURCE_MAP = autoclear._load_principle_source_map()
-check("T4b source map loaded", 501 in autoclear._PRINCIPLE_SOURCE_MAP and autoclear._PRINCIPLE_SOURCE_MAP[501] == {9001, 9002},
-      f"map={autoclear._PRINCIPLE_SOURCE_MAP}")
-chain = autoclear._in_provenance_chain
-check("T4b co-distilled pair (source_insights) IS provenance",
-      chain({"id": 9001, "promoted_to": None}, {"id": 9002, "promoted_to": None}) is True)
-check("T4b unrelated pair is NOT provenance",
-      chain({"id": 9001, "promoted_to": None}, {"id": 9003, "promoted_to": None}) is False)
-check("T4b promoted_to -> principle.source_insights sibling IS provenance",
-      chain({"id": 9004, "promoted_to": 502}, {"id": 9005, "promoted_to": None}) is True)
-check("T4b direct promoted_to == other.id IS provenance (both directions)",
-      chain({"id": 10, "promoted_to": 20}, {"id": 20, "promoted_to": None}) is True
-      and chain({"id": 20, "promoted_to": None}, {"id": 10, "promoted_to": 20}) is True)
-check("T4b same promoted_to principle IS provenance",
-      chain({"id": 30, "promoted_to": 77}, {"id": 31, "promoted_to": 77}) is True)
+# 2026-08-04: T4b (provenance-chain traversal for apps/cron/auto-clear-fp-
+# patterns.py) deleted -- that cron was the Phase 9 contradiction detector's
+# FP-triage janitor, deleted outright in the same session (~75% measured
+# false-positive rate; insights #2194, #4245). This test file was not
+# updated at the time, and every standalone run since has raised
+# FileNotFoundError trying to load a file that no longer exists -- caught
+# only now, while touching this file for an unrelated reason. Same failure
+# shape as the pre-commit gate not covering anchor/db/tests/*.py (task #13):
+# a script-level crash still prints a traceback, which is loud, but nothing
+# was running this file routinely enough to notice.
 
 # ===========================================================================
 print(f"\n{'='*60}\nRESULT: {len(PASSES)} passed, {len(FAILURES)} failed")

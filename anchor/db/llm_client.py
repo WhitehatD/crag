@@ -1,8 +1,16 @@
 # coding: utf-8
-"""Provider-agnostic LLM client factory for in-daemon calls (Grounding v2 +
-Contradiction). Phase 1b (insight #3339): the daemon can now source grounding
-LLM calls from any of 4 providers, selected entirely by `db/stack.toml`
-(or the matching env var) — zero code changes to swap providers.
+"""Provider-agnostic LLM client factory for in-daemon background-role calls.
+Phase 1b (insight #3339): the daemon can source calls from any of 4
+providers, selected entirely by `db/stack.toml` (or the matching env var) —
+zero code changes to swap providers.
+
+2026-08-04: originally written for Grounding v2 + the Phase 9 contradiction
+detector, both since deleted outright. The live callers now are the MODEL
+ROLES section below (get_role_model / get_role_client / etc., relocated here
+from claim_layer.py in the same wave) and db/capture/extractor.py's
+'extract' role, which calls get_client()/call_with_retry()/record_usage()
+directly. This module's job — provider selection + a uniform client
+interface — never depended on grounding; grounding was just its first buyer.
 
 Authentication architecture (default provider: anthropic-oauth)
 -----------------------------------------------------------------
@@ -11,9 +19,10 @@ Code authenticates via OAuth against Claude.ai consumer accounts
 (token cached at `~/.claude/.credentials.json` under
 `.claudeAiOauth.accessToken`). Anthropic accepts that bearer via the
 `anthropic-beta: oauth-2025-04-20` header (handled by the Anthropic SDK when
-`auth_token=` is passed instead of `api_key=`). This means grounding calls
-bill against the CLAUDE SUBSCRIPTION WEEKLY LIMIT, not a metered API key —
-see `db/grounding_cost.py` for the budget guard this motivated.
+`auth_token=` is passed instead of `api_key=`). This means background-role
+calls bill against the CLAUDE SUBSCRIPTION WEEKLY LIMIT, not a metered API
+key — routing isolation (assert_no_interactive_proxy below) exists so a
+background burst never steals a live session's rate-limit bucket.
 
 Provider factory
 ----------------
@@ -23,8 +32,7 @@ messages=) -> resp` where `resp.content[0].text` is the completion text and
 `resp.usage.{input,output}_tokens` is the token count — the Anthropic SDK's
 native shape. Non-Anthropic providers (openai, ollama-local) are wrapped in
 `_OpenAICompatClient`, a thin adapter presenting that same interface, so
-every call site in grounding_author.py / grounding_resolve.py is provider-
-agnostic and never branches on provider type.
+every call site is provider-agnostic and never branches on provider type.
 
   anthropic-oauth  -> Anthropic SDK, auth_token from ~/.claude/.credentials.json,
                       base_url = config base_url (api.anthropic.com by default).
@@ -37,9 +45,7 @@ agnostic and never branches on provider type.
 
 Fail-open: returns None on any error (missing package, missing/expired
 token, unknown provider, proxy unreachable). Callers must handle None
-gracefully — this has been true since the module's introduction and every
-grounding call site already does (see grounding_author.author_recipe /
-adjudicate, grounding_resolve.draft_correction).
+gracefully — this has been true since the module's introduction.
 
 House style: pure functions take sqlite3.Connection / client as args, never
 open/close connections themselves (see db/lifecycle.py docstring).

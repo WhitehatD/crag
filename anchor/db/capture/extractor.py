@@ -222,16 +222,16 @@ def extract_candidates(span: CaptureSpan, llm: Any = None, model: Optional[str] 
 
     try:
         import grounding_config
-        import grounding_queue_v2
+        import llm_client
         cfg = grounding_config.get_config()
         prompt = _build_prompt(span_text)
-        resp = grounding_queue_v2.llm_client.call_with_retry(
+        resp = llm_client.call_with_retry(
             llm,
             model=model or cfg.model,
             max_tokens=cfg.author_max_tokens,
             messages=[{"role": "user", "content": prompt}],
         )
-        grounding_queue_v2.llm_client.record_usage(resp, model=model or cfg.model, provider=cfg.provider)
+        llm_client.record_usage(resp, model=model or cfg.model, provider=cfg.provider)
         text = resp.content[0].text if getattr(resp, "content", None) else ""
     except Exception as exc:
         # Includes TransientLLMError — a lost extraction is acceptable
