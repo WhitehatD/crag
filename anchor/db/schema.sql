@@ -1,9 +1,13 @@
 -- crag-anchor -- SQLite memory backend
 -- BASELINE schema ONLY (11 tables: sessions, insights, principles, event queue,
 -- token ledger, ...). The LIVE schema = this baseline + every migration in
--- db/migrations/*.sql applied via `engine-cli.py migrate` (24 tables at v24:
--- entity_links, contradiction_events, arena_events, insights_staged,
--- operator_audit_log, falsifiers, grounding_queue, recall_timings, ...).
+-- db/migrations/*.sql applied via `engine-cli.py migrate` (table/version
+-- counts drift with every migration -- don't trust a hardcoded number here,
+-- read schema_version from the live DB instead:
+-- entity_links, arena_events, insights_staged,
+-- operator_audit_log, falsifiers, grounding_queue, recall_timings, ...
+-- contradiction_events + insights.suspect_* were dropped in migration 041
+-- (Phase 9 contradiction detector retired, ~75% measured FP rate).
 -- Need the current full schema (e.g. for a test fixture)? Dump it read-only:
 --   python -c "import sqlite3; c=sqlite3.connect('file:db/engine.db?mode=ro',uri=True); print('\n'.join(r[0] for r in c.execute(\"SELECT sql FROM sqlite_master WHERE sql IS NOT NULL\")))"
 

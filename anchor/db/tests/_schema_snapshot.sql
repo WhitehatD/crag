@@ -25,7 +25,7 @@ CREATE TABLE insights (
     context     TEXT,                            -- what prompted this insight
     tags        TEXT,                            -- comma-separated
     created_at  TEXT    DEFAULT (datetime('now'))
-, status TEXT DEFAULT 'active', verified_at TEXT, source_file TEXT, supersedes INTEGER, updated_at TEXT, confidence     REAL    DEFAULT 0.5, verify_count   INTEGER DEFAULT 0, verify_streak  INTEGER DEFAULT 0, promoted_to    INTEGER, embedding BLOB, last_recalled_at TEXT, suspect_of INTEGER REFERENCES insights(id), suspect_reason TEXT, suspect_score REAL, suspect_detected_at TEXT, superseded_by INTEGER, superseded_at TEXT, supersede_reason TEXT, role       TEXT, epic_tag   TEXT, session_id TEXT, volatility_class TEXT, grounded_at      TEXT, grounded_against TEXT, grounding_due    INTEGER DEFAULT 0, falsifier_id     INTEGER, grounding_mode TEXT, embedding_model_version TEXT);
+, status TEXT DEFAULT 'active', verified_at TEXT, source_file TEXT, supersedes INTEGER, updated_at TEXT, confidence     REAL    DEFAULT 0.5, verify_count   INTEGER DEFAULT 0, verify_streak  INTEGER DEFAULT 0, promoted_to    INTEGER, embedding BLOB, last_recalled_at TEXT, superseded_by INTEGER, superseded_at TEXT, supersede_reason TEXT, role       TEXT, epic_tag   TEXT, session_id TEXT, volatility_class TEXT, grounded_at      TEXT, grounded_against TEXT, grounding_due    INTEGER DEFAULT 0, falsifier_id     INTEGER, grounding_mode TEXT, embedding_model_version TEXT);
 
 CREATE TABLE insight_claims (
     insight_id INTEGER NOT NULL,
