@@ -576,3 +576,124 @@ def get_client(provider: Optional[str] = None) -> Optional[Any]:
         )
         return None
     return factory(cfg)
+
+
+# ===========================================================================
+# MODEL ROLES — per-role model within the single configured provider.
+#    Routing isolation is enforced in code (assert_no_interactive_proxy).
+#
+# Relocated 2026-08-04 from claim_layer.py (rot-removal wave 3, insight
+# #4251/#4252 decomposition rule): these five functions have nothing to do
+# with claims -- they are the generic "pick a model + build a client for a
+# named background role" primitives, used by db/capture/run_capture.py's
+# extract role. They lived in claim_layer.py only because the claim-authoring
+# pipeline (decompose/classify/author, deleted this same wave) was the first
+# and for a long time the only caller. This is their natural home: the
+# provider-agnostic client factory.
+# ===========================================================================
+
+# Loopback ports an interactive agent session's local proxy commonly binds.
+# Background roles must NEVER route via them: a background burst behind the
+# same bucket as a live session steals that session's rate limit.
+_INTERACTIVE_PROXY_PORTS = (":8788", ":8787")
+
+_ROLE_KEYS = ("decompose", "classify", "author", "verdict", "adjudicate", "extract")
+
+
+def get_role_model(role: str) -> str:
+    """Return the model name for a named role from stack.toml [models], falling
+    back to the grounding primary model. Reads via grounding_config's raw TOML
+    accessor so a missing [models] section degrades gracefully."""
+    cfg = grounding_config.get_config()
+    doc = grounding_config._load_toml()
+    models = grounding_config._section(doc, "models")
+    val = models.get(role) if isinstance(models, dict) else None
+    if val:
+        return str(val)
+    # adjudicate/verdict default to escalation model; others to the primary.
+    if role in ("adjudicate", "verdict"):
+        return cfg.escalation_model or cfg.model
+    return cfg.model
+
+
+def get_role_provider() -> str:
+    """The single active provider for all roles (model doctrine: provider-uniform)."""
+    return grounding_config.get_config().provider
+
+
+def assert_no_interactive_proxy(base_url: str, role: str = "") -> None:
+    """Routing-isolation guard: background roles must never route through the
+    interactive session's local proxy path (:8788 / :8787).
+    Raises RuntimeError if the configured base_url points at either. Callers
+    that build a role client MUST call this first.
+
+    EXCEPTION: an anthropic-oauth deployment historically routed grounding
+    through such a proxy (it has no metered key). The doctrine says
+    background roles use a direct api.anthropic.com base_url for oauth. This
+    guard is enforced for role clients specifically; it is not retroactively
+    applied to the legacy author/adjudicate path (kept one release).
+    """
+    if not base_url:
+        return
+    for port in _INTERACTIVE_PROXY_PORTS:
+        if port in base_url:
+            raise RuntimeError(
+                f"llm_client: background role {role!r} base_url {base_url!r} routes "
+                f"through the interactive proxy {port} — background roles must use a "
+                f"direct lane (model doctrine: isolation is routing). "
+                f"Set stack.toml [models].base_url to api.anthropic.com (oauth) or a "
+                f"dedicated gateway."
+            )
+
+
+def get_role_base_url() -> str:
+    """The base_url for background role clients. Prefers stack.toml
+    [models].base_url; for anthropic-oauth defaults to the DIRECT Anthropic API
+    (never the :8788 proxy), per the model doctrine. Validated by
+    assert_no_interactive_proxy before use."""
+    cfg = grounding_config.get_config()
+    doc = grounding_config._load_toml()
+    models = grounding_config._section(doc, "models")
+    explicit = models.get("base_url") if isinstance(models, dict) else None
+    if explicit:
+        return str(explicit)
+    if cfg.provider == "anthropic-oauth":
+        # Direct API — SDK default base_url. Return empty string sentinel so the
+        # client factory omits base_url and the SDK uses api.anthropic.com.
+        return ""
+    return cfg.base_url
+
+
+def get_role_client(role: str) -> Any:
+    """Return an LLM client for a background role, with routing isolation
+    enforced. For anthropic-oauth this builds a DIRECT client (api.anthropic.com
+    + oauth token), never the :8788 interactive proxy.
+
+    Returns None (fail-open) if credentials/SDK are unavailable, same contract
+    as get_client(). Raises RuntimeError only if a misconfigured base_url would
+    leak background traffic onto the interactive lane — that is a config bug
+    the operator must fix, not a fail-open case.
+    """
+    base_url = get_role_base_url()
+    assert_no_interactive_proxy(base_url, role)
+
+    cfg = grounding_config.get_config()
+
+    if cfg.provider == "anthropic-oauth":
+        # Build a direct-API oauth client (no proxy base_url).
+        if not _HAVE_ANTHROPIC:
+            return None
+        token = _read_oauth_token()
+        if not token:
+            return None
+        try:
+            if base_url:
+                return _anthropic_mod.Anthropic(auth_token=token, base_url=base_url)
+            return _anthropic_mod.Anthropic(auth_token=token)
+        except Exception as exc:
+            logger.warning("llm_client: role client init failed: %s", exc)
+            return None
+
+    # Other providers: reuse the shared factory (metered key / local endpoint —
+    # not the interactive proxy by construction).
+    return get_client()

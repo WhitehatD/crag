@@ -48,7 +48,7 @@ class CaptureConfig:
     max_spans_per_poll: int       # anti-storm: cap spans returned per adapter.poll()
     max_candidates_per_session_run: int  # anti-storm: cap emitted candidates/session/run
     dedup_similarity: float       # embedding cosine >= this against corpus => noop
-    extract_model_fallback: str   # used if [models].extract is absent (mirrors claim_layer)
+    extract_model_fallback: str   # used if [models].extract is absent (mirrors llm_client)
     daemon_task_enabled: bool     # REV 6/8: run the tailer loop as a daemon lifespan task
     daemon_task_interval_sec: float  # seconds between in-process capture scans
     event_token: str              # rev-9 §9.2 shared secret for POST /capture/event ("" = fail-open)

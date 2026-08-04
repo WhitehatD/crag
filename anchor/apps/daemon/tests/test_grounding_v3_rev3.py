@@ -24,7 +24,7 @@ Covers:
                  a near-duplicate save is disposition == "merged_into:<id>".
   T_CONTRA     — DELETED 2026-08-04 (claim_contradiction.py + the retired
                  claim-vs-claim contradiction model it tested are gone).
-  T_ROUTING    — claim_layer.assert_no_interactive_proxy raises on any
+  T_ROUTING    — llm_client.assert_no_interactive_proxy raises on any
                  :8788/:8787 base_url and is a no-op on a direct/empty one;
                  the CURRENT get_role_base_url() config never resolves to
                  either interactive-proxy port (routing-isolation doctrine).
@@ -379,30 +379,37 @@ def run_T_SAVE_GATE():
 # coverage (test_grounding_v2.py's T_LLMCLIENT block) was removed alongside
 # it. This test file's job was specifically the retired claim-vs-claim module.
 # ---------------------------------------------------------------------------
-# T_ROUTING — claim_layer routing-isolation guard
+# T_ROUTING — llm_client routing-isolation guard
+#
+# 2026-08-04: this test moved with the code it exercises. assert_no_interactive_
+# proxy / get_role_base_url relocated from claim_layer.py to llm_client.py in
+# the same rot-removal wave that deleted claim_layer's decompose/classify/
+# author/persist pipeline (rot wave 3) -- they were generic "background role"
+# primitives that only lived in claim_layer.py because its authoring pipeline
+# was the first caller.
 # ---------------------------------------------------------------------------
 
 def run_T_ROUTING():
     print("\n[T_ROUTING]")
-    import claim_layer
+    import llm_client
 
     for port in (":8788", ":8787"):
         try:
-            claim_layer.assert_no_interactive_proxy(f"http://localhost{port}", role="decompose")
+            llm_client.assert_no_interactive_proxy(f"http://localhost{port}", role="decompose")
             check(f"T_ROUTE_raises_{port.strip(':')}", False, "expected RuntimeError, none raised")
         except RuntimeError as exc:
             check(f"T_ROUTE_raises_{port.strip(':')}", True, str(exc))
 
     # Direct api.anthropic.com base_url and empty-string sentinel are both fine.
     try:
-        claim_layer.assert_no_interactive_proxy("https://api.anthropic.com", role="decompose")
-        claim_layer.assert_no_interactive_proxy("", role="decompose")
+        llm_client.assert_no_interactive_proxy("https://api.anthropic.com", role="decompose")
+        llm_client.assert_no_interactive_proxy("", role="decompose")
         check("T_ROUTE_direct_ok", True)
     except RuntimeError as exc:
         check("T_ROUTE_direct_ok", False, str(exc))
 
     # Live config resolution never lands on an interactive-proxy port.
-    resolved = claim_layer.get_role_base_url()
+    resolved = llm_client.get_role_base_url()
     check("T_ROUTE_live_config_isolated",
           not any(p in (resolved or "") for p in (":8788", ":8787")),
           f"get_role_base_url() resolved to {resolved!r} — routes through interactive proxy")

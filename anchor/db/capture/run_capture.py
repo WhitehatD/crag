@@ -81,7 +81,7 @@ def _get_extract_llm():
     enforced (doctrine: background roles NEVER route through the proxy an
     interactive session is using — see _INTERACTIVE_PROXY_PORTS).
 
-    claim_layer.get_role_client already refuses such a base_url and, for
+    llm_client.get_role_client already refuses such a base_url and, for
     anthropic-oauth, builds a DIRECT (api.anthropic.com) client with no
     explicit base_url. BUT the Anthropic SDK silently honors ANTHROPIC_BASE_URL
     from the environment — which a harness may well have set to its own local
@@ -89,11 +89,11 @@ def _get_extract_llm():
     onto the interactive lane. We neutralize any interactive-proxy env base_url
     ONLY for the duration of client construction (the SDK pins base_url at
     __init__), so the extract role gets a genuinely direct lane. This lives
-    here, in the capture worker, precisely so claim_layer core is imported,
+    here, in the capture worker, precisely so llm_client core is imported,
     never edited. Returns (llm_client_or_None, model_name)."""
     try:
-        import claim_layer
-        model = claim_layer.get_role_model("extract")
+        import llm_client
+        model = llm_client.get_role_model("extract")
 
         saved: dict = {}
         for var in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
@@ -102,7 +102,7 @@ def _get_extract_llm():
                 saved[var] = val
                 del os.environ[var]
         try:
-            llm = claim_layer.get_role_client("extract")
+            llm = llm_client.get_role_client("extract")
         finally:
             os.environ.update(saved)
         return llm, model

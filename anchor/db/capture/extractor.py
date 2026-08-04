@@ -208,10 +208,9 @@ def extract_candidates(span: CaptureSpan, llm: Any = None, model: Optional[str] 
     ExtractedCandidate, possibly empty. NEVER raises — every failure mode
     (no llm, transient error, malformed JSON, empty transcript) degrades to
     an empty list. `llm`/`model` are injected by the caller (run_capture.py)
-    via claim_layer.get_role_client('extract') / get_role_model('extract') —
+    via llm_client.get_role_client('extract') / get_role_model('extract') —
     this module does not construct clients itself, keeping it provider- and
-    routing-isolation-agnostic (same separation of concerns as claim_layer's
-    author_predicate)."""
+    routing-isolation-agnostic."""
     if not span.events:
         return []
     span_text = render_span(span)
