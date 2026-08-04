@@ -116,23 +116,19 @@ except ImportError as _gv2_err:
     import builtins
     builtins.print(f"[daemon] grounding v2 modules not found ({_gv2_err}) — running without Tier-B")
 
-# Grounding v3 (Claim Layer): decompose/classify/canonicalize/rollup. Fail-soft
-# — if the module or its migration is absent the daemon runs without claims.
+# Claim rollup (2026-08-04: decompose/classify/author/persist deleted outright
+# -- dead write path, no live caller since 2026-07-31; see the deletion commit
+# for the inventory). What remains is claim liveness derivation only:
+# _claim_verdict + claim_rollup, backing the console's Claims view and an
+# insight's detail drawer. Fail-soft -- if the module or its migration is
+# absent the daemon runs without claim rollup.
 try:
     import claim_layer as _claim_layer
     _CLAIM_LAYER = True
 except ImportError as _cl_err:
     _CLAIM_LAYER = False
     import builtins
-    builtins.print(f"[daemon] claim_layer (grounding v3) not found ({_cl_err}) — running without claims")
-
-# The legacy server-side decomposer is OFF unless explicitly re-enabled. It is
-# superseded by save-time, agent-authored checks and it serialized the write
-# path (see the long note at its call site in _enrich_insight). Read paths that
-# only QUERY existing claims stay gated on _CLAIM_LAYER alone and are unaffected.
-_LEGACY_CLAIM_LAYER_ENABLED = os.environ.get(
-    "CRAG_ANCHOR_LEGACY_CLAIM_LAYER", ""
-).strip().lower() in ("1", "true", "yes", "on")
+    builtins.print(f"[daemon] claim_layer (rollup) not found ({_cl_err}) — running without claim rollup")
 
 # Grounding v2's worker pool + sweep loop (Tier-B author/reground pipeline)
 # implement the volatility-TTL / aging-revalidating verdict design THE-LOOP v2

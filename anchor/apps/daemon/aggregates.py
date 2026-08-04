@@ -55,14 +55,14 @@ _device_id = None     # Memory Sync v1: stable id of THIS device, if resolvable
 
 
 def bind(*, get_db, table_exists, assertions=None, memory_sync=None,
-         claim_layer=None, device_id=None) -> None:
+         device_id=None) -> None:
     """Wire the daemon's DB accessors into this module. Called once at startup.
     `memory_sync` (db/memory_sync.py) backs `_inbox_synced_candidates`'s
-    display verdict. `claim_layer` is accepted and IGNORED (kept as a no-op
-    kwarg so an older daemon boot script passing it doesn't hard-fail) — this
-    module has had no claim_layer dependency since migration 037. `device_id`
-    (Memory Sync v1) is optional; when present it is surfaced in
-    build_overview()."""
+    display verdict. `device_id` (Memory Sync v1) is optional; when present
+    it is surfaced in build_overview(). No `claim_layer` kwarg — this module
+    has had no claim_layer dependency since migration 037; the no-op
+    compat kwarg that used to sit here (accepted and silently ignored) was
+    removed 2026-08-04 rather than kept for an already-updated caller."""
     global _get_db, _table_exists, _assertions, _memory_sync, _device_id
     _get_db = get_db
     _table_exists = table_exists

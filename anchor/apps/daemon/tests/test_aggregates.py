@@ -9,10 +9,11 @@ read, and these assertions are what keeps the shapes from drifting apart.
 
 Rewired 2026-08-03 (Phase 1.5 cutover): every trust/health number here now
 comes from THE-LOOP v2's assertions model (db/assertions.py: passing/failing/
-unchecked, "no-check" derived for zero coverage) instead of the retiring
-claim_layer (predicate_class P1-P5, TTL liveness — write path off since
-2026-07-31). `claim_layer` is still bound, but ONLY backs
-`_inbox_synced_candidates` (Memory Sync v1 display) now.
+unchecked, "no-check" derived for zero coverage). 2026-08-04 (rot wave 3):
+claim_layer's decompose/classify/author/persist pipeline was deleted outright
+(write path had been off since 2026-07-31 with no live caller); bind() no
+longer takes a `claim_layer` kwarg at all — `_inbox_synced_candidates` reads
+`memory_sync.candidate_state()` directly and never depended on claim_layer.
 
 Standalone (no pytest — mirrors test_disposition_engine.py).
 
@@ -168,7 +169,6 @@ def _load(name: str, path: Path):
 
 
 TEMP_DB = _build_temp_db()
-claim_layer = _load("claim_layer", DB_DIR / "claim_layer.py")
 agg = _load("aggregates", DAEMON_DIR / "aggregates.py")
 
 
@@ -184,7 +184,7 @@ def db(path: str = None) -> sqlite3.Connection:
     return conn
 
 
-agg.bind(get_db=db, table_exists=_table_exists, claim_layer=claim_layer, assertions=None)
+agg.bind(get_db=db, table_exists=_table_exists, assertions=None)
 
 NOW = datetime.now(timezone.utc)
 TODAY = NOW.strftime("%Y-%m-%d")

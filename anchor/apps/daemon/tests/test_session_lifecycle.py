@@ -148,7 +148,6 @@ def _load(name: str, path: Path):
 
 
 TEMP_DB = _build_temp_db()
-claim_layer = _load("claim_layer", DB_DIR / "claim_layer.py")
 agg = _load("aggregates", DAEMON_DIR / "aggregates.py")
 sl = _load("session_lifecycle", DAEMON_DIR / "session_lifecycle.py")
 
@@ -166,7 +165,7 @@ def db(path: str = None) -> sqlite3.Connection:
 
 
 # aggregates binds against the same accessors; session_lifecycle reuses aggregates.
-agg.bind(get_db=db, table_exists=_table_exists, claim_layer=claim_layer)
+agg.bind(get_db=db, table_exists=_table_exists)
 sl.bind(get_db=db, table_exists=_table_exists, aggregates=agg)
 
 NOW = datetime.now(timezone.utc)
