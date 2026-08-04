@@ -108,7 +108,6 @@ export default function Systems() {
   const emb = s?.embedding;
   const embLag = (emb?.insights_missing ?? 0) + (emb?.principles_missing ?? 0);
   const cap = s?.capture;
-  const contra = s?.contradictions;
 
   return (
     <div className="space-y-4">
@@ -132,8 +131,7 @@ export default function Systems() {
             with a plain-language summary and a status dot. Green means healthy;
             expand any block to see the raw counts for debugging. This is where the
             engine is honest about its own internals: grounding throughput, queue
-            depth, embedding backlog, capture pipeline, and the contradiction
-            detector.
+            depth, embedding backlog, and capture pipeline.
           </>
         }
       />
@@ -263,16 +261,6 @@ export default function Systems() {
                   <KV key={k} k={`tier ${k}`} v={v.toLocaleString()} />
                 ))}
             </Accordion>
-
-            {/* Contradiction detector */}
-            <Accordion
-              title="Contradiction detector"
-              what="Claim pairs flagged as possibly contradicting. Open pairs await adjudication in Needs You; the detector has a known false-positive rate, so human triage is expected."
-              tone={(contra?.open ?? 0) > 0 ? "warn" : "ok"}
-              summary={
-                contra?.available ? `${(contra.open ?? 0).toLocaleString()} open pairs` : "not migrated"
-              }
-            />
           </div>
         </Section>
       )}

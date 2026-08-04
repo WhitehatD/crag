@@ -59,33 +59,6 @@ export interface ClaimDetail {
   error?: string;
 }
 
-export interface ClaimSide {
-  id: number;
-  text: string;
-  predicate_class: string | null;
-  verdict: string;
-  primary_entity: string | null;
-}
-
-export interface ContradictionPair {
-  id: number;
-  status: string;
-  reason: string | null;
-  score: number | null;
-  detected_at: string;
-  resolved_at: string | null;
-  shared_entity: string | null;
-  claim_a: ClaimSide | null;
-  claim_b: ClaimSide | null;
-}
-
-export interface ContradictionsResponse {
-  ok: boolean;
-  total: number;
-  pairs: ContradictionPair[];
-  error?: string;
-}
-
 export interface Stats {
   requests_served: number;
   db_size_bytes: number;
@@ -155,7 +128,6 @@ export interface InsightRow {
   confidence: number;
   created_at: string;
   recall_count: number;
-  suspect_of: number | null;
   liveness: Liveness;
 }
 
@@ -323,7 +295,6 @@ export interface SystemsResponse {
   };
   embedding: { available: boolean; insights_missing: number; principles_missing: number };
   capture: { available: boolean; pending_by_tier: Record<string, number>; pending_total: number };
-  contradictions: { available: boolean; open: number };
 }
 
 // Journal events from /events/since: {type, ts, ...payload} where payload

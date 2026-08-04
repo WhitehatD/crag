@@ -7,7 +7,7 @@ import type { InboxResponse, InboxItem } from "../lib/types";
 
 // Needs You — the v3 inbox. One decision: "what needs my judgment." TRUE-T2 only
 // (the /inbox aggregate already unifies pending dispositions, grounding proposals,
-// contradiction pairs, and stale rules into ONE shape). Quiet-by-default: the
+// and stale rules into ONE shape). Quiet-by-default: the
 // empty state is a positive, not a blank panel. Keyboard-driven (j/k to move).
 //
 // This surface is read-first: the action buttons DEEP-LINK into the existing
@@ -17,14 +17,12 @@ import type { InboxResponse, InboxItem } from "../lib/types";
 const KIND_LABEL: Record<string, string> = {
   t2_disposition: "triage",
   grounding_proposal: "proposal",
-  contradiction: "contradiction",
   stale_rule: "stale rule",
 };
 
 const KIND_TONE: Record<string, string> = {
   t2_disposition: "#22d3ee",
   grounding_proposal: "#a78bfa",
-  contradiction: "#f59e0b",
   stale_rule: "#ef4444",
 };
 
@@ -111,7 +109,7 @@ export default function NeedsYou() {
           <>
             This is the ONE place that lists everything awaiting a human decision:
             tier-2 captures pending approval, grounding resolution proposals,
-            claim-level contradiction pairs, and compiled rules whose evidence went
+            and compiled rules whose evidence went
             stale. Humans govern policy, not paperwork — so the loop only surfaces
             TRUE-T2 here. Use <b>j</b>/<b>k</b> to move through the list; each item
             says why you're seeing it. When it's empty, the loop is running itself.

@@ -13,7 +13,7 @@ export default defineConfig({
     proxy: {
       // Every daemon route the console consumes. Same-origin in prod; proxied
       // in dev. Keep this list aligned with lib/api.ts endpoints.
-      "^/(claims|stats|health|fail_mode_check|ground|principles|events|disposition|query|recall_stats|recall_slow_log|lifecycle|graph|audit_contradictions|subscribe)":
+      "^/(claims|stats|health|fail_mode_check|ground|principles|events|disposition|query|recall_stats|recall_slow_log|lifecycle|graph|subscribe)":
         {
           target: "http://127.0.0.1:8786",
           changeOrigin: true,

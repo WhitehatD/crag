@@ -125,8 +125,8 @@ test("Browser lineage drawer opens and shows the chain", async ({ page }) => {
 });
 
 // ---------------------------------------------------------------------------
-// Needs You is quiet-by-default: on the seeded DB it has items (a contradiction
-// + a proposal), so assert the list renders. (Empty-state positive is covered by
+// Needs You is quiet-by-default: on the seeded DB it has items (a proposal),
+// so assert the list renders. (Empty-state positive is covered by
 // the empty-DB project.)
 // ---------------------------------------------------------------------------
 test("Needs You renders inbox items on seeded data", async ({ page }) => {

@@ -39,7 +39,6 @@ interface InsightDetail {
     stale: number;
     claim_verdict?: string;
   } | null;
-  contradictions?: unknown[];
 }
 
 interface Neighbors {
@@ -328,42 +327,6 @@ function PrinciplesTab() {
   );
 }
 
-interface AuditContra {
-  ok: boolean;
-  count: number;
-  contradictions: {
-    id: number;
-    project: string;
-    snippet: string;
-    suspect_of: number;
-    suspect_score: number;
-  }[];
-}
-
-function InsightContraBadge() {
-  const { data } = useQuery({
-    queryKey: ["audit_contradictions"],
-    queryFn: () => api.get<AuditContra>("/audit_contradictions?limit=20"),
-    refetchInterval: 30000,
-  });
-  if (!data || data.count === 0) return null;
-  return (
-    <Section title={`Insight-level contradiction queue (${data.count})`}>
-      <Table head={["id", "project", "suspect of", "score", "snippet"]}>
-        {data.contradictions.map((c) => (
-          <Row key={c.id}>
-            <Cell mono>{c.id}</Cell>
-            <Cell>{c.project}</Cell>
-            <Cell mono>#{c.suspect_of}</Cell>
-            <Cell mono>{c.suspect_score?.toFixed(2)}</Cell>
-            <Cell>{truncate(c.snippet, 80)}</Cell>
-          </Row>
-        ))}
-      </Table>
-    </Section>
-  );
-}
-
 export default function Corpus() {
   const [tab, setTab] = useUrlState("tab", "insights");
   return (
@@ -396,7 +359,6 @@ export default function Corpus() {
         </Btn>
       </div>
       {tab === "insights" ? <InsightsTab /> : <PrinciplesTab />}
-      <InsightContraBadge />
     </div>
   );
 }

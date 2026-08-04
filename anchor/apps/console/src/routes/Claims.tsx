@@ -15,7 +15,6 @@ import {
   Select,
   Pager,
   Empty,
-  Btn,
   RefreshBar,
   truncate,
   ageOf,
@@ -28,7 +27,6 @@ import {
 import type {
   ClaimsResponse,
   ClaimDetail,
-  ContradictionsResponse,
 } from "../lib/types";
 
 const CLASS_OPTS = [
@@ -300,92 +298,7 @@ function ClaimsTab() {
   );
 }
 
-function ContradictionsTab() {
-  const [offset, setOffset] = useUrlNumber("coffset");
-  const query = useQuery({
-    queryKey: ["claim_contradictions", offset],
-    queryFn: () =>
-      api.get<ContradictionsResponse>(
-        `/claims/contradictions${api.qs({ status: "open", limit: 25, offset })}`,
-      ),
-    refetchInterval: 20000,
-  });
-  const { data, isLoading } = query;
-  return (
-    <Section
-      title="Open claim contradictions"
-      right={
-        <div className="flex items-center gap-3">
-          <RefreshBar
-            updatedAt={query.dataUpdatedAt}
-            isFetching={query.isFetching}
-            onRefresh={() => query.refetch()}
-          />
-          {data && (
-            <Pager offset={offset} limit={25} total={data.total} onPage={setOffset} />
-          )}
-        </div>
-      }
-    >
-      {isLoading && <Skeleton rows={3} />}
-      {data && data.pairs.length === 0 && !isLoading && (
-        <TeachingEmpty title="No open contradictions">
-          When two grounded claims share an entity but assert opposite things, the
-          detector flags them here as a pair for side-by-side review. An empty
-          queue means the claim graph is internally consistent right now.
-        </TeachingEmpty>
-      )}
-      <div className="space-y-3">
-        {data?.pairs.map((p) => (
-          <div
-            key={p.id}
-            className="rounded-[12px] border border-[var(--color-border)] p-3"
-          >
-            <div className="mb-2 flex flex-wrap items-center gap-2 text-[12px]">
-              <Chip fg="#ef4444">pair #{p.id}</Chip>
-              {p.shared_entity && <Chip>shared entity: {p.shared_entity}</Chip>}
-              <span className="num text-[var(--color-muted)]">
-                {ageOf(p.detected_at)}
-              </span>
-              {p.reason && (
-                <span className="text-[var(--color-muted)]">
-                  {truncate(p.reason, 60)}
-                </span>
-              )}
-            </div>
-            {/* Side-by-side comparison — the two conflicting claims aligned. */}
-            <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-              {[p.claim_a, p.claim_b].map((c, i) =>
-                c ? (
-                  <div
-                    key={i}
-                    className="rounded-[7px] border border-[var(--color-border)] bg-[var(--color-bg)] p-2"
-                  >
-                    <div className="mb-1 flex items-center gap-1.5">
-                      <span className="num text-[11px] text-[var(--color-muted)]">
-                        #{c.id}
-                      </span>
-                      <ClassChip pclass={c.predicate_class} />
-                      <VerdictChip verdict={c.verdict} />
-                    </div>
-                    <div className="text-[12px]">{c.text}</div>
-                  </div>
-                ) : (
-                  <div key={i} className="text-[12px] text-[var(--color-muted)]">
-                    claim missing
-                  </div>
-                ),
-              )}
-            </div>
-          </div>
-        ))}
-      </div>
-    </Section>
-  );
-}
-
 export default function Claims() {
-  const [tab, setTab] = useUrlState("tab", "claims");
   return (
     <div className="space-y-4">
       <ViewHeader
@@ -400,23 +313,11 @@ export default function Claims() {
             temporal, <b>P4</b> semantic (LLM judgement), <b>P5</b> axiomatic
             (never probed). A claim's <b>verdict</b> is its liveness after
             grounding. Click any row for its predicate, entities, parent memory,
-            and full grounding history. The Contradictions tab pairs claims that
-            share an entity but disagree.
+            and full grounding history.
           </>
         }
       />
-      <div className="flex items-center gap-2">
-        <Btn tone={tab === "claims" ? "brand" : "default"} onClick={() => setTab("claims")}>
-          Claims
-        </Btn>
-        <Btn
-          tone={tab === "contradictions" ? "brand" : "default"}
-          onClick={() => setTab("contradictions")}
-        >
-          Contradictions
-        </Btn>
-      </div>
-      {tab === "contradictions" ? <ContradictionsTab /> : <ClaimsTab />}
+      <ClaimsTab />
     </div>
   );
 }
