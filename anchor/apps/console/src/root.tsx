@@ -9,7 +9,6 @@ import {
   IconLoop,
   IconClaims,
   IconReview,
-  IconGrounding,
   IconCorpus,
   IconSessions,
   IconInfra,
@@ -34,7 +33,6 @@ const FALLBACK_NAV: NavItem[] = [
   { to: "/", label: "Loop", Icon: IconLoop },
   { to: "/claims", label: "Claims", Icon: IconClaims },
   { to: "/review", label: "Review", Icon: IconReview },
-  { to: "/grounding", label: "Grounding", Icon: IconGrounding },
   { to: "/corpus", label: "Corpus", Icon: IconCorpus },
   { to: "/sessions", label: "Sessions", Icon: IconSessions },
 ];
@@ -46,7 +44,6 @@ const ICON_MAP: Record<string, IconCmp> = {
   loop: IconLoop,
   claims: IconClaims,
   review: IconReview,
-  grounding: IconGrounding,
   corpus: IconCorpus,
   sessions: IconSessions,
   infra: IconInfra,

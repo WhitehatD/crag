@@ -902,7 +902,6 @@ CORE_MODULES = [
     {"id": "loop", "title": "Loop", "icon": "loop", "route": "/", "panels": ["overview"]},
     {"id": "claims", "title": "Claims", "icon": "claims", "route": "/claims", "panels": ["claims"]},
     {"id": "review", "title": "Review", "icon": "review", "route": "/review", "panels": ["disposition"]},
-    {"id": "grounding", "title": "Grounding", "icon": "grounding", "route": "/grounding", "panels": ["grounding"]},
     {"id": "corpus", "title": "Corpus", "icon": "corpus", "route": "/corpus", "panels": ["corpus"]},
     {"id": "sessions", "title": "Sessions", "icon": "sessions", "route": "/sessions", "panels": ["sessions"]},
 ]

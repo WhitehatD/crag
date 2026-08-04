@@ -44,12 +44,6 @@ const reviewRoute = createRoute({
   component: lazyRouteComponent(() => import("./routes/Review")),
 });
 
-const groundingRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: "/grounding",
-  component: lazyRouteComponent(() => import("./routes/Grounding")),
-});
-
 const corpusRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/corpus",
@@ -111,7 +105,6 @@ const routeTree = rootRoute.addChildren([
   loopRoute,
   claimsRoute,
   reviewRoute,
-  groundingRoute,
   corpusRoute,
   sessionsRoute,
   infraRoute,

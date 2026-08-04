@@ -397,19 +397,20 @@ def test_red_list_agrees_overview_vs_inbox():
 def test_modules():
     m = agg.build_modules()
     ids = [x["id"] for x in m["modules"]]
-    check("T_MODULES_six_core",
-          ids == ["loop", "claims", "review", "grounding", "corpus", "sessions"], str(ids))
+    check("T_MODULES_five_core",
+          ids == ["loop", "claims", "review", "corpus", "sessions"], str(ids))
     check("T_MODULES_routes", all("route" in x and "panels" in x for x in m["modules"]), str(m))
 
 
 def test_modules_v3_gate():
     """The staged flip: CRAG_CONSOLE_V3=1 returns the five v3 surfaces; unset
-    returns the shipped v2 six. Default MUST stay v2 (do-not-flip contract)."""
+    returns the shipped v2 five (was six -- grounding removed 2026-08-04).
+    Default MUST stay v2 (do-not-flip contract)."""
     prev = os.environ.get("CRAG_CONSOLE_V3")
     try:
         os.environ.pop("CRAG_CONSOLE_V3", None)
         d = agg.build_modules()
-        check("T_MODULES_default_v2", d.get("variant") == "v2" and len(d["modules"]) == 6,
+        check("T_MODULES_default_v2", d.get("variant") == "v2" and len(d["modules"]) == 5,
               str(d.get("variant")))
         os.environ["CRAG_CONSOLE_V3"] = "1"
         v3 = agg.build_modules()

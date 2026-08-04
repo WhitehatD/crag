@@ -11,7 +11,6 @@ import {
 import { ViewHeader, TeachingEmpty, Defined } from "../components/explain";
 import type {
   Stats,
-  GroundStats,
   DispositionListResponse,
   HealthCheck,
   EngineEvent,
@@ -25,15 +24,18 @@ function useStats() {
   });
 }
 
-// The flywheel, live: capture staged -> dispositions pending -> claims by verdict
-// -> compile-eligible principles -> distilled rules adopted. Each stage links to
-// its view with a filter preset so a click lands on exactly what the card counts.
+// The flywheel, live: capture staged -> dispositions pending -> distilled rules
+// adopted. Each stage links to its view with a filter preset so a click lands
+// on exactly what the card counts.
+//
+// 2026-08-04: dropped the three cards sourced from /ground/stats (Claims
+// classified, Grounded 24h, Flagged claims) along with grounding-v2 itself
+// (rot-removal wave 4, ~75% of the queue was jobs a permanently-paused worker
+// pool would never process). Removed rather than rebuilt against a new
+// endpoint -- same precedent as the Phase 9 contradiction queue removal:
+// delete the dead surface, don't half-replace it with new functionality
+// during a deletion pass.
 function Pipeline() {
-  const ground = useQuery({
-    queryKey: ["ground_stats"],
-    queryFn: () => api.get<GroundStats>("/ground/stats"),
-    refetchInterval: 10000,
-  });
   const dispo = useQuery({
     queryKey: ["dispo_all"],
     queryFn: () =>
@@ -49,14 +51,11 @@ function Pipeline() {
     refetchInterval: 30000,
   });
 
-  const cov = ground.data?.coverage_by_class ?? {};
-  const verdicts = ground.data?.verdict_dist_last_24h ?? {};
   const pendingByTier = dispo.data?.by_tier ?? {};
   const pendingTotal = dispo.data?.count ?? 0;
-  const claimTotal = cov._total ?? 0;
 
   return (
-    <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
+    <div className="grid grid-cols-2 gap-3">
       <StatCard
         label="Dispositions pending"
         value={pendingTotal.toLocaleString()}
@@ -70,41 +69,6 @@ function Pipeline() {
         }
         to="/review"
         hint="Captured items awaiting triage. Click to open the proposal ledger."
-      />
-      <StatCard
-        label="Claims (classified)"
-        value={claimTotal.toLocaleString()}
-        sub={
-          <span className="num">
-            P1 {cov.P1 ?? 0} · P4 {cov.P4 ?? 0} · P5 {cov.P5 ?? 0}
-          </span>
-        }
-        to="/claims"
-        hint="Atomic claims decomposed from insights. Click to browse them."
-      />
-      <StatCard
-        label="Grounded 24h"
-        value={(ground.data?.jobs_done_last_24h ?? 0).toLocaleString()}
-        sub={
-          <span className="num">
-            pass {verdicts.pass ?? 0} · fail {verdicts.fail ?? 0}
-          </span>
-        }
-        to="/grounding"
-        tone="brand"
-        hint="Grounding runs completed in the last 24h. Click for the grounding dashboard."
-      />
-      <StatCard
-        label="Flagged claims"
-        value={
-          (ground.data?.flagged_claims?.insights ?? 0) +
-          (ground.data?.flagged_claims?.principles ?? 0)
-        }
-        sub="drifted, awaiting resolution"
-        to="/grounding"
-        search={{ tab: "audit" }}
-        tone="warn"
-        hint="Claims whose falsifier failed or that aged out. Click to open the audit queue."
       />
       <StatCard
         label="Compile-eligible principles"
