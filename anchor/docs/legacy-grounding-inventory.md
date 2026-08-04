@@ -44,7 +44,7 @@ citations behind each are in the per-module sections.
 | `grounding_cost.py` | 165 | **keep — needed again** | model-agnostic cost ledger + budget cap; step 4 (judged lane) needs it |
 | `grounding_config.py` | 262 | **live, needs a home decision** | single config source for both generations |
 | `disposition.py` | 529 | **live and unrelated** | governs capture triage, not grounding — not superseded by anything |
-| `contradiction.py` | 477 | **live, explicitly not retired** | insight-level detector; assertions do not replace it |
+| `contradiction.py` | 477 | **retired 2026-08-04** | insight-level detector; deleted outright by explicit operator directive (see below) — this document's "do not retire" judgment (line ~385, written 2026-08-01) did not survive contact with the corpus's measured ~75% false-positive rate |
 
 ---
 
@@ -295,7 +295,7 @@ state transition needing a decision." Governs `insights_staging`, explicitly
   importing the daemon — same pattern as `write_gate.py`.
 - `suggest_tier_from_history` is a documented no-op stub (`:522-529`).
 
-### `contradiction.py` — insight-level detection (live, not retired)
+### `contradiction.py` — insight-level detection (retired 2026-08-04, see note below)
 
 **Purpose** (`:1-48`): Phase 9. On save/distill, find top-3 cosine-similar
 active rows in the same project, ask the LLM "does NEW contradict OLD?", flag
@@ -382,9 +382,18 @@ superseded by the agent authoring its own checks in-band, which removes the
 entirely by removing the LLM from the authoring path. P1-P5 (`claim_layer.py`
 classification). Volatility TTLs (time is not evidence, per D6).
 
-**Do not retire:** `contradiction.py` and `disposition.py`. Neither is replaced
-by assertions; both solve problems the new model does not address. Note that
-`disposition.py`'s T0/T1/T2 tiering is the natural home for any future
+**Do not retire (VOIDED 2026-08-04):** this section originally recommended
+keeping `contradiction.py` and `disposition.py`, on the grounds that neither
+is replaced by assertions. The operator overrode that judgment for
+`contradiction.py` specifically — insight #2194 measured a ~75% false-positive
+rate across the whole contradiction-flagged queue, and insight #4245 records
+the direct correction: "those i use every session because im forced to. they
+need to be GONE" / "FP TRIAGE LOOP IS AN OLD PIECE OF SHIT THAT HAS NEVER
+WORKED PROPERLY." `contradiction.py`, its `suspect_*` columns, and
+`contradiction_events` were deleted outright (migration 041) — no flag, no
+soft-disable. `disposition.py` is unaffected and remains live: it governs
+capture triage, not grounding, and was never part of this judgment's
+rationale. Its T0/T1/T2 tiering is still the natural home for any future
 "what do I do about this red assertion" triage — it already encodes the
 answer to "who is allowed to act on this without a human."
 

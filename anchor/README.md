@@ -37,7 +37,7 @@ broken memory.**
 - **Recall** — hybrid semantic + full-text search (embeddings + BM25 +
   confidence), with a per-hit **liveness verdict** (`fresh` / `aging` /
   `unverified` / `revalidating` / `stale`) so the agent knows what to discount.
-- **Govern** — contradiction detection, arena adjudication, supersede chains,
+- **Govern** — arena adjudication, supersede chains,
   confidence lifecycle (verify/decay/promote), and a tiered disposition engine
   (T0 auto / T1 agent / T2 human) for anything an agent proposes to persist.
 
@@ -47,7 +47,7 @@ broken memory.**
 Claude Code / Cursor session
         │  (stdio)
         ▼
-crag-anchor-mcp ──── 23 MCP tools, thin HTTP client, no local state
+crag-anchor-mcp ──── 22 MCP tools, thin HTTP client, no local state
         │  (HTTP, localhost)
         ▼
 crag-anchor daemon ── FastAPI on 127.0.0.1:8786
@@ -155,10 +155,10 @@ that are derived from verified reality, not vibes.
 
 ## MCP surface
 
-**23 tools** — recall (`recall`, `recall_principle`, `recall_by_entity`,
+**22 tools** — recall (`recall`, `recall_principle`, `recall_by_entity`,
 `list_principles`), knowledge capture (`save_insight` — tags are suggested
 server-side when omitted), lifecycle (`get`, `verify`, `update`, `supersede`,
-`promote_insight`), governance queues (`audit`, `arena`, `clear_suspect`,
+`promote_insight`), governance queues (`audit`, `arena`,
 `grounding`), session state (`session_diary`, `project_context`, `events`,
 `brief`, `session_start`, `session_end`), telemetry (`cost_report`,
 `add_token_record`), and governance export (`principles_export`).

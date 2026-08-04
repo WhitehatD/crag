@@ -8,7 +8,7 @@ _daemon_request to capture (method, path, body), and asserts:
   - promote_insight with 3 ids and no content returns an error (no HTTP)
   - grounding(action='clear') without claim_id returns an error (no HTTP)
   - arena single-pair call forwards provenance to /arena_batch
-  - get / audit / supersede / clear_suspect dispatch to the right endpoints
+  - get / audit / supersede dispatch to the right endpoints
 
 Exit codes: 0 = all pass, 1 = any failure.
 
@@ -170,7 +170,7 @@ check("arena empty pairs -> error, no HTTP",
       r.get("ok") is False and not CALLS, f"{r} calls={CALLS}")
 
 # ---------------------------------------------------------------------------
-print("\n== get / audit / supersede / clear_suspect dispatch ==")
+print("\n== get / audit / supersede dispatch ==")
 CALLS.clear()
 r = run(mcp.do_get("principle", [3, 4]))
 check("get(kind=principle) -> /query/get_batch",
@@ -190,10 +190,10 @@ check("audit(drift) -> POST /audit_drift",
       CALLS and CALLS[0][0] == "POST" and CALLS[0][1] == "/audit_drift"
       and CALLS[0][2]["pattern"] == "198.51.100.", str(CALLS))
 CALLS.clear()
-r = run(mcp.do_audit("contradictions", project="infra"))
-check("audit(contradictions) -> GET /audit_contradictions?project=",
-      CALLS and CALLS[0][0] == "GET" and CALLS[0][1] == "/audit_contradictions?project=infra",
-      str(CALLS))
+r = run(mcp.do_audit("grounding", project="infra"))
+check("audit(grounding) -> GET /ground/audit (alias to do_grounding('audit'))",
+      CALLS and CALLS[0][0] == "GET" and CALLS[0][1].startswith("/ground/audit")
+      and "project=infra" in CALLS[0][1], str(CALLS))
 
 CALLS.clear()
 r = run(mcp.do_supersede("principle", 1, 2, reason="drifted"))
@@ -204,12 +204,6 @@ CALLS.clear()
 r = run(mcp.do_supersede("insight", 1, 2))
 check("supersede(kind=insight) -> /supersede",
       CALLS and CALLS[0][1] == "/supersede", str(CALLS))
-
-CALLS.clear()
-r = run(mcp.do_clear_suspect([{"a_id": 1, "b_id": 2}], reason="fp"))
-check("clear_suspect -> /clear_suspect_batch",
-      CALLS and CALLS[0][1] == "/clear_suspect_batch"
-      and CALLS[0][2] == {"pairs": [{"a_id": 1, "b_id": 2}], "reason": "fp"}, str(CALLS))
 
 # ---------------------------------------------------------------------------
 print(f"\n{len(PASSES)} passed, {len(FAILURES)} failed")

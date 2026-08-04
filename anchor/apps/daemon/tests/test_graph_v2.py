@@ -8,7 +8,7 @@ Test groups:
   T_NORM       — entity_normalize table-driven cases (incl. audit junk exemplars).
   T_STORE      — store-time rejection: junk entities → entity_links with NULL canonical_entity_id.
   T_BACKFILL   — CLI backfill-graph-v2: dry-run stats, live run, idempotency, canonical dedup.
-  T_CLAIM_REL  — claim_relations seeding: superseded_by, source_insights, contradictions.
+  T_CLAIM_REL  — claim_relations seeding: superseded_by, source_insights.
   T_ENTITY_REL — entity_relations heuristic seeding: ip+port, service+port, domain+ip.
   T_TRAVERSE   — traversal endpoint shapes: /graph/siblings, /graph/neighbors, /graph/impact.
   T_SMOKE      — delegates to the MCP smoke test (exact tool surface +
@@ -418,7 +418,7 @@ def run_T_BACKFILL(conn, path: str):
 # ---------------------------------------------------------------------------
 
 def run_T_CLAIM_REL(conn, path: str):
-    """claim_relations seeded from superseded_by, source_insights, contradictions."""
+    """claim_relations seeded from superseded_by, source_insights."""
     print("\n[T_CLAIM_REL]")
 
     import types as _types
@@ -451,16 +451,6 @@ def run_T_CLAIM_REL(conn, path: str):
         (str(loser_id),),
     )
     prin_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-
-    # Seed: contradiction pair
-    try:
-        conn.execute(
-            "INSERT OR IGNORE INTO contradictions (insight_a_id, insight_b_id, "
-            "detected_at, flagged_at) VALUES (?, ?, datetime('now'), datetime('now'))",
-            (winner_id, loser_id),
-        )
-    except sqlite3.OperationalError:
-        pass  # contradictions table may have different schema; skip
     conn.commit()
 
     # Run backfill live

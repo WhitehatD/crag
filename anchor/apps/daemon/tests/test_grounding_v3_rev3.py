@@ -373,9 +373,11 @@ def run_T_SAVE_GATE():
 # claim_contradiction_enabled config flag, and the claim_contradictions table
 # it wrote to are all removed -- the retired claim-vs-claim contradiction
 # model (operator directive: "claim contradiction and such features are part
-# of the past"). The LIVE, insight-level semantic contradiction detector
-# (db/contradiction.py, Phase 9) is unrelated and has its own test coverage
-# elsewhere; this test file's job was specifically the retired module.
+# of the past"). The insight-level semantic contradiction detector
+# (db/contradiction.py, Phase 9) was ALSO deleted in the same pass (~75%
+# measured false-positive rate; insights #2194, #4245) -- its own test
+# coverage (test_grounding_v2.py's T_LLMCLIENT block) was removed alongside
+# it. This test file's job was specifically the retired claim-vs-claim module.
 # ---------------------------------------------------------------------------
 # T_ROUTING — claim_layer routing-isolation guard
 # ---------------------------------------------------------------------------

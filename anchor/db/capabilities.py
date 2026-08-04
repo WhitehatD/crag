@@ -271,29 +271,15 @@ TOOLS_MANIFEST: list[dict] = [
         },
     },
     {
-        "name": "clear_suspect",
-        "category": "batch",
-        "description": (
-            "Mark flagged contradiction pairs as FALSE POSITIVES and clear them from the audit queue. "
-            "Entries are {id} or {a_id, b_id}; use after reading both sides of each pair."
-        ),
-        "required": ["pairs"],
-        "params": {
-            "pairs": "Entries of shape {id} or {a_id, b_id}; per-entry reason optional",
-            "reason": "Default reason for entries that omit one",
-        },
-    },
-    {
         "name": "audit",
         "category": "batch",
         "description": (
-            "List open review queues. kind='contradictions': flagged pairs awaiting triage. "
-            "kind='grounding': drifted-claim queue. "
+            "List open review queues. kind='grounding': drifted-claim queue. "
             "kind='drift': insights matching a stale pattern (pattern required)."
         ),
         "required": ["kind"],
         "params": {
-            "kind": "contradictions = suspect pairs; grounding = drifted claims; drift = stale-pattern scan",
+            "kind": "grounding = drifted claims; drift = stale-pattern scan",
             "project": "Project scope (optional)",
             "pattern": "drift only (required): SQL LIKE substring, e.g. an old IP",
             "limit": "audit only: max rows (default 100)",
@@ -644,10 +630,8 @@ ENDPOINTS_MANIFEST: list[dict] = [
     {"method": "GET", "path": "/ground/resolutions", "summary": "Recent autonomous resolutions (reversible)"},
     {"method": "POST", "path": "/ground/resolutions/{resolution_id}/revert", "summary": "Revert an autonomous resolution"},
     {"method": "GET", "path": "/ground/economics", "summary": "Grounding LLM config, budget status, 7-day spend breakdown"},
-    # ── Arena / contradictions ───────────────────────────────────────────────
+    # ── Arena ────────────────────────────────────────────────────────────────
     {"method": "POST", "path": "/arena", "summary": "Adjudicate contradicting pairs"},
-    {"method": "POST", "path": "/clear_suspect", "summary": "Clear contradiction FPs"},
-    {"method": "GET", "path": "/audit_contradictions", "summary": "List suspect pairs"},
     # ── Lifecycle (C2) ───────────────────────────────────────────────────────
     {"method": "POST", "path": "/lifecycle/session/add", "summary": "Add a session diary entry"},
     {"method": "GET", "path": "/lifecycle/session/get", "summary": "Get recent sessions for a project"},

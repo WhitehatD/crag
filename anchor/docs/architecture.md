@@ -18,7 +18,7 @@ Three processes, one datastore:
 agent session (Claude Code / Cursor)
    │ stdio (MCP protocol)
    ▼
-apps/mcp/mcp-server.py        ← 23 MCP tools; a THIN HTTP client. No SQLite
+apps/mcp/mcp-server.py        ← 22 MCP tools; a THIN HTTP client. No SQLite
    │ HTTP, localhost             fallback: if the daemon is down it returns a
    ▼                             loud structured error, never stale data.
 apps/daemon/engine_daemon.py  ← FastAPI daemon, default bind 127.0.0.1:8786.
@@ -147,12 +147,11 @@ provider directly (§7).
     accept. An agent alone gets `requires_human`.
   A drain-SLA sweep ages every entry toward a terminal-or-safe outcome
   (T1/T2 default to `defer`, never blind auto-accept).
-- **Contradiction handling** (`db/contradiction.py`, `db/claim_contradiction.py`):
-  new claims/insights are cross-checked against neighbors (cosine + entailment
-  heuristics); suspects land in an audit queue. False positives are cleared
-  (`clear_suspect`), true conflicts adjudicated (`arena`) with supersede
-  provenance. The detector is deliberately high-recall / low-precision;
-  triage is explicit.
+- **Conflict resolution**: the automatic insight-level contradiction detector
+  (`db/contradiction.py`, Phase 9) was deleted 2026-08-04 — ~75% measured
+  false-positive rate and no reliable adjudication path. Conflicting claims
+  are now resolved only when a caller explicitly supplies a pair: `arena`
+  adjudicates it with supersede provenance. There is no automatic flagging.
 
 ## 7. LLM provider seam (`db/llm_client.py`, `db/grounding_config.py`)
 

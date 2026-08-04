@@ -26,7 +26,7 @@ Covers:
   T_OVERVIEW   — counts + today strip + verification + red_list reflect seeded
                  rows; NO trust_score, NO needs_you key (THE-LOOP v2 shape).
   T_INBOX_*    — each inbox kind (red assertion / t1+t2 disposition /
-                 contradiction / stale rule) appears with the unified shape
+                 stale rule) appears with the unified shape
                  (id kind title why evidence actions), and total is accurate.
                  A pending t0 disposition must NOT appear (auto-drain territory).
   T_RULES      — active principle appears; superseded one does not; claim_health
@@ -309,20 +309,13 @@ def test_inbox_kinds():
     conn.execute(
         "INSERT INTO insights_staging (source, project, payload, status, tier, created_at) "
         "VALUES ('transcript_extract','x','{}','pending','t0',?)", (ISO,))
-    # contradiction via the REAL suspect_of columns
-    i2 = _seed_insight(conn, "insight A")
-    i3 = _seed_insight(conn, "insight B")
-    conn.execute(
-        "UPDATE insights SET suspect_of=?, suspect_reason='opposite claims', "
-        "suspect_score=0.9, suspect_detected_at=? WHERE id=?", (i3, ISO, i2))
     conn.commit()
     ib = agg.build_inbox(conn)
     kinds = [i["kind"] for i in ib["items"]]
     check("T_INBOX_has_red_assertion", "red_assertion" in kinds, str(kinds))
     check("T_INBOX_has_t2_disposition", "t2_disposition" in kinds, str(kinds))
-    check("T_INBOX_has_contradiction", "contradiction" in kinds, str(kinds))
     check("T_INBOX_t0_excluded", "t1_disposition" not in kinds, str(kinds))
-    check("T_INBOX_total_three", ib["total"] == 3, str(ib["total"]))
+    check("T_INBOX_total_two", ib["total"] == 2, str(ib["total"]))
     shape_ok = all(
         {"id", "kind", "title", "why", "evidence", "actions"} <= set(i) for i in ib["items"])
     check("T_INBOX_unified_shape", shape_ok, str(ib["items"][0]) if ib["items"] else "empty")
@@ -547,7 +540,7 @@ def test_systems():
     sy = agg.build_systems(conn)
     check("T_SYSTEMS_shape",
           set(sy) >= {"grounding_queue_legacy", "grounding_throughput_legacy", "assertion_sweep",
-                      "embedding", "capture", "contradictions", "generated_at"},
+                      "embedding", "capture", "generated_at"},
           str(list(sy)))
     check("T_SYSTEMS_capture_pending",
           sy["capture"]["available"] and sy["capture"]["pending_total"] == 1, str(sy["capture"]))

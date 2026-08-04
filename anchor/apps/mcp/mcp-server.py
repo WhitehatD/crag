@@ -2,15 +2,16 @@
 """
 crag-anchor MCP Server -- verified cross-session memory for Claude Code / Cursor
 
-Exposes tools via stdio MCP protocol (consolidated surface, 23 tools after the
+Exposes tools via stdio MCP protocol (consolidated surface, 22 tools after the
 2026-07-18 tool-surface trim — 8 ops/telemetry/disposition tools demoted to
-HTTP/CLI/console — plus the 2026-07-27 suggest_tags fold-in — their daemon
+HTTP/CLI/console — the 2026-07-27 suggest_tags fold-in — and the 2026-08-04
+Phase 9 contradiction-detector deletion (clear_suspect removed; audit's
+"contradictions" kind dropped, leaving grounding|drift) — their daemon
 endpoints remain):
   unchanged: recall, recall_principle, recall_by_entity,
              list_principles, save_insight, add_token_record
   merged:    get (insight/principle x N ids), verify, update, supersede,
-             arena (N pairs), clear_suspect (N pairs), audit
-             (contradictions|drift), grounding (audit|check|clear)
+             arena (N pairs), audit (grounding|drift)
   absorbed:  promote_insight (1 id = promote, N ids + content = distill),
              save_insight (auto-suggests tags server-side when caller leaves
              tags empty — suggest_tags is no longer a standalone MCP tool,
@@ -318,30 +319,18 @@ async def do_arena(pairs: list, strategy: str, dry_run: bool = False,
     return await _daemon_request("POST", "/arena_batch", body)
 
 
-async def do_clear_suspect(pairs: list, reason: str = "false-positive") -> dict:
-    """Server-side batch FP clearing via /clear_suspect_batch."""
-    if not pairs:
-        return {"ok": False, "error": "pairs required: list of {id} or {a_id, b_id}"}
-    return await _daemon_request("POST", "/clear_suspect_batch",
-                                 {"pairs": pairs, "reason": reason})
-
-
 async def do_audit(kind: str, project: str = None, pattern: str = None) -> dict:
-    """kind='contradictions' -> flagged-pair queue; kind='drift' -> stale-pattern scan."""
-    kind = {"contradiction": "contradictions", "grounding": "grounding"}.get(kind, kind)
+    """kind='grounding' -> drifted-claim queue; kind='drift' -> stale-pattern scan."""
     if kind == "grounding":
         # convenience alias: the grounding queue lives under grounding(action="audit")
         return await do_grounding("audit", project=project)
-    if kind == "contradictions":
-        path = f"/audit_{kind}" + (f"?project={project}" if project else "")
-        return await _daemon_request("GET", path)
     if kind == "drift":
         if not pattern:
             return {"ok": False, "error": "pattern required for kind='drift' "
                                           "(SQL LIKE substring, e.g. an old IP)"}
         return await _daemon_request("POST", f"/audit_{kind}",
                                      {"pattern": pattern, "project": project})
-    return {"ok": False, "error": f"kind must be contradictions|grounding|drift, got {kind!r}"}
+    return {"ok": False, "error": f"kind must be grounding|drift, got {kind!r}"}
 
 
 async def do_grounding(action: str, project: str = None, claim_kind: str = None,
@@ -939,34 +928,16 @@ async def list_tools() -> list:
             },
         ),
         Tool(
-            name="clear_suspect",
-            description=(
-                "Mark flagged contradiction pairs as FALSE POSITIVES and clear them from the audit queue. "
-                "Entries are {id} or {a_id, b_id}; use after reading both sides of each pair."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "pairs": {"type": "array", "minItems": 1,
-                              "items": {"type": "object"},
-                              "description": "Entries of shape {id} or {a_id, b_id}; per-entry reason optional"},
-                    "reason": {"type": "string", "description": "Default reason for entries that omit one"},
-                },
-                "required": ["pairs"],
-            },
-        ),
-        Tool(
             name="audit",
             description=(
-                "List open review queues. kind='contradictions': flagged pairs awaiting triage. "
-                "kind='grounding': drifted-claim queue. "
+                "List open review queues. kind='grounding': drifted-claim queue. "
                 "kind='drift': insights matching a stale pattern (pattern required)."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["contradictions", "grounding", "drift"],
-                             "description": "contradictions = suspect pairs; grounding = drifted claims; drift = stale-pattern scan"},
+                    "kind": {"type": "string", "enum": ["grounding", "drift"],
+                             "description": "grounding = drifted claims; drift = stale-pattern scan"},
                     "project": {"type": "string", "description": "Project scope (optional)"},
                     "pattern": {"type": "string", "description": "drift only (required): SQL LIKE substring, e.g. an old IP"},
                 },
@@ -1261,14 +1232,9 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
                 arguments.get("epic_tag"),
                 arguments.get("session_id"),
             )
-        elif name == "clear_suspect":
-            result = await do_clear_suspect(
-                arguments.get("pairs"),
-                arguments.get("reason", "false-positive"),
-            )
         elif name == "audit":
             result = await do_audit(
-                arguments.get("kind", "contradictions"),
+                arguments.get("kind", "grounding"),
                 arguments.get("project"),
                 arguments.get("pattern"),
             )

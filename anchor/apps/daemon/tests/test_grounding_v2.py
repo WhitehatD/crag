@@ -5,7 +5,6 @@
 Standalone (no pytest — mirrors test_ws2_loops.py style).
 Tests:
   - Migration 026 applies cleanly to a COPY of the live DB and is idempotent.
-  - llm_client extract: contradiction.py still imports _get_client correctly.
   - classify_tier: 5 regression cases route to Tier-B (predicate-bearing);
     pure-existence cases route to Tier-A.
   - author_recipe: stubbed LLM returns valid recipe; write-token guard rejects
@@ -36,7 +35,7 @@ LIVE_DB = REPO_ROOT / "db" / "engine.db"
 MIGRATIONS_DIR = REPO_ROOT / "db" / "migrations"
 MIGRATION_026 = MIGRATIONS_DIR / "026_grounding_v2.sql"
 
-# Put db/ on sys.path so we can import grounding_author, contradiction, llm_client
+# Put db/ on sys.path so we can import grounding_author
 DB_DIR = REPO_ROOT / "db"
 if str(DB_DIR) not in sys.path:
     sys.path.insert(0, str(DB_DIR))
@@ -184,40 +183,12 @@ conn_mig.close()
 os.unlink(tmp_path)
 
 # ---------------------------------------------------------------------------
-# T_LLMCLIENT: contradiction.py still imports and calls _get_client via llm_client
+# T_LLMCLIENT: DELETED 2026-08-04. It existed solely to prove contradiction.py
+# (Phase 9's insight-level detector) correctly delegated to llm_client.py for
+# its Haiku entailment call. contradiction.py was deleted outright in the
+# same pass (~75% measured false-positive rate; insights #2194, #4245) --
+# there is nothing left to import.
 # ---------------------------------------------------------------------------
-
-print("\n== T_LLMCLIENT: contradiction.py import + _get_client delegation ==")
-
-try:
-    lc_imported = True
-    lc_err = ""
-except Exception as exc:
-    lc_imported = False
-    lc_err = str(exc)
-check("T_LLC_a: llm_client.py imports cleanly", lc_imported, lc_err)
-
-try:
-    import contradiction as contra_mod
-    contra_imported = True
-    contra_err = ""
-except Exception as exc:
-    contra_imported = False
-    contra_err = str(exc)
-check("T_LLC_b: contradiction.py imports cleanly after extraction", contra_imported, contra_err)
-
-if contra_imported:
-    # _get_client should be the llm_client.get_client function (re-exported as alias)
-    from contradiction import _get_client as _cget
-    from llm_client import get_client as _lget
-    check("T_LLC_c: contradiction._get_client is llm_client.get_client",
-          _cget is _lget, f"_cget={_cget} _lget={_lget}")
-
-    # HAIKU_MODEL re-export present
-    haiku_model = getattr(contra_mod, "HAIKU_MODEL", None)
-    check("T_LLC_d: contradiction.HAIKU_MODEL is non-empty string",
-          isinstance(haiku_model, str) and len(haiku_model) > 0,
-          f"HAIKU_MODEL={haiku_model!r}")
 
 # ---------------------------------------------------------------------------
 # T_CLASSIFY: classify_tier routing

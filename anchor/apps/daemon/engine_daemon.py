@@ -18,7 +18,6 @@ Endpoints (core; see route decorators for the full surface):
   POST /suggest_tags    -- semantic tag autosuggest
   POST /query/get_batch -- bulk fetch insights/principles by id (WS3a)
   POST /arena_batch     -- bulk arena adjudication (WS3a)
-  POST /clear_suspect_batch -- bulk FP-flag clearing (WS3a)
 
 Bind: 127.0.0.1:8786 by default (CRAG_ANCHOR_DAEMON_HOST/PORT to override).
 Logs: <log_dir>/daemon.log (JSON, daily rotation, 7-day retention). log_dir
@@ -66,7 +65,7 @@ DAEMON_DIR = Path(__file__).parent
 CRAG_ANCHOR_ROOT = DAEMON_DIR.parent.parent
 DB_DIR = CRAG_ANCHOR_ROOT / "db"
 
-# Make embed.py, entity_extract.py, contradiction.py, transcript_tokens.py,
+# Make embed.py, entity_extract.py, transcript_tokens.py,
 # and engine_paths.py importable BEFORE we resolve data paths from engine_paths.
 sys.path.insert(0, str(DAEMON_DIR))  # transcript_tokens.py lives here
 sys.path.insert(0, str(DB_DIR))
@@ -90,7 +89,6 @@ from entity_extract import (
     falsifier_for,
     classify_volatility,
 )
-from contradiction import detect_and_flag as _detect_contradictions  # Phase 9
 # Graph v2 (migration 027): normalization + canonical entity gating
 try:
     from entity_normalize import normalize as _normalize_entity
@@ -549,8 +547,7 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
 
         placeholders = ",".join("?" * len(candidate_ids))
         candidates = conn.execute(
-            f"SELECT id, project, type, content, tags, source_file, confidence, "
-            f"suspect_of, suspect_reason, suspect_score, suspect_detected_at "
+            f"SELECT id, project, type, content, tags, source_file, confidence "
             f"FROM insights WHERE id IN ({placeholders})",
             candidate_ids,
         ).fetchall()
@@ -591,14 +588,6 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
             if not snippet:
                 item["tags"] = r["tags"]
                 item["source_file"] = r["source_file"]
-            # Phase 9: contradiction annotation (read-only; does not affect rank)
-            if r["suspect_of"]:
-                item["_conflict"] = {
-                    "suspect_of": r["suspect_of"],
-                    "reason": r["suspect_reason"],
-                    "score": r["suspect_score"],
-                    "detected_at": r["suspect_detected_at"],
-                }
             insight_list.append(item)
 
         insight_list.sort(key=lambda x: x["score"], reverse=True)
@@ -615,8 +604,7 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
                 p_proj_clause = "(p.project = ? OR p.project IS NULL)" if project else "1=1"
                 p_emb_params = [project] if project else []
                 p_emb_rows = conn.execute(
-                    f"SELECT p.id, p.project, p.content, p.tags, p.confidence, p.embedding, "
-                    f"p.suspect_of, p.suspect_reason, p.suspect_score, p.suspect_detected_at "
+                    f"SELECT p.id, p.project, p.content, p.tags, p.confidence, p.embedding "
                     f"FROM insights p "
                     f"WHERE {_RULE_WHERE} AND p.embedding IS NOT NULL AND {p_proj_clause}",
                     p_emb_params,
@@ -638,8 +626,7 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
             # LIKE fallback (catches non-embedded rules + low-similarity semantic misses)
             p_params = [f"%{query}%"]
             p_sql = (
-                "SELECT p.id, p.project, p.content, p.tags, p.confidence, "
-                "p.suspect_of, p.suspect_reason, p.suspect_score, p.suspect_detected_at "
+                "SELECT p.id, p.project, p.content, p.tags, p.confidence "
                 "FROM insights p"
                 f" WHERE {_RULE_WHERE} AND p.content LIKE ?"
             )
@@ -691,17 +678,10 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
         if len(_stats["recall_times_ms"]) > 1000:
             _stats["recall_times_ms"] = _stats["recall_times_ms"][-500:]
 
-        # Build principle dicts with Phase 9 conflict annotation
+        # Build principle dicts
         principles_list = []
         for r in principle_rows:
             pd: dict = {"id": r["id"], "content": r["content"], "confidence": r["confidence"]}
-            if r["suspect_of"]:
-                pd["_conflict"] = {
-                    "suspect_of": r["suspect_of"],
-                    "reason": r["suspect_reason"],
-                    "score": r["suspect_score"],
-                    "detected_at": r["suspect_detected_at"],
-                }
             principles_list.append(pd)
 
         return {
@@ -729,8 +709,8 @@ def _do_recall_principle(topic: str, project: Optional[str]) -> dict:
                 p_params = [project] if project else []
                 p_emb_rows = conn.execute(
                     f"SELECT id, project, content, tags, confidence, "
-                    f"rule_source_insights AS source_insights, embedding, "
-                    f"suspect_of, suspect_reason, suspect_score, suspect_detected_at FROM insights "
+                    f"rule_source_insights AS source_insights, embedding "
+                    f"FROM insights "
                     f"WHERE is_rule = 1 AND status = 'active' "
                     f"AND embedding IS NOT NULL AND superseded_by IS NULL AND {p_proj_clause}",
                     p_params,
@@ -752,8 +732,7 @@ def _do_recall_principle(topic: str, project: Optional[str]) -> dict:
             params = [f"%{topic}%"]
             sql = (
                 "SELECT id, project, content, tags, confidence, "
-                "rule_source_insights AS source_insights, "
-                "suspect_of, suspect_reason, suspect_score, suspect_detected_at "
+                "rule_source_insights AS source_insights "
                 "FROM insights WHERE is_rule = 1 AND status = 'active' "
                 "AND superseded_by IS NULL AND content LIKE ?"
             )
@@ -765,18 +744,11 @@ def _do_recall_principle(topic: str, project: Optional[str]) -> dict:
 
         conn.close()
 
-        # Build result dicts including Phase 9 conflict annotation
+        # Build result dicts
         _PRINCIPLE_KEYS = ("id", "project", "content", "tags", "confidence", "source_insights")
         principles_out = []
         for r in rows:
             d = {k: r[k] for k in _PRINCIPLE_KEYS if k in r.keys()}
-            if r["suspect_of"]:
-                d["_conflict"] = {
-                    "suspect_of": r["suspect_of"],
-                    "reason": r["suspect_reason"],
-                    "score": r["suspect_score"],
-                    "detected_at": r["suspect_detected_at"],
-                }
             principles_out.append(d)
 
         return {
@@ -831,10 +803,9 @@ def _do_save_insight_fast(content: str, type_: str, tags: str, source_file: str,
                           assertions: Optional[list] = None):
     """Fast path: dup check + INSERT + commit + embed. Returns (result_dict, emb_bytes).
 
-    Slow work (entity extraction, contradiction detection, broadcast) moves to
-    _do_save_insight_post which runs as a background task AFTER the response is
-    returned to the client. This dropped p50 save_insight latency from
-    ~600-1200ms (dominated by Haiku contradiction call) to ~80-150ms.
+    Slow work (entity extraction, broadcast) moves to _do_save_insight_post
+    which runs as a background task AFTER the response is returned to the
+    client. This dropped p50 save_insight latency significantly.
     """
     if not content or not content.strip():
         return {"ok": False, "error": "content is required"}, None
@@ -1171,8 +1142,7 @@ def _enrich_insight(conn, insight_id: int, content: str, project: Optional[str],
          is supplied (fast-path save already computed it) it is reused; otherwise
          the embedding is computed here from `content`.
       2. Entity extraction (Phase 7) → entity_links.
-      3. Contradiction detection (Phase 9) — flags suspect_of edges.
-      4. Write-time grounding hooks (Phase 25-D) — volatility class + falsifier
+      3. Write-time grounding hooks (Phase 25-D) — volatility class + falsifier
          derivation + invalidation-verb prose-supersede.
 
     NEVER raises: each stage is independently guarded and logged. Callers that
@@ -1253,17 +1223,7 @@ def _enrich_insight(conn, insight_id: int, content: str, project: Optional[str],
     except Exception as e:
         logger.warning("Entity extraction failed for insight %s: %s", insight_id, e)
 
-    # 3. Phase 9: contradiction detection (an LLM entailment call -- the slow part)
-    try:
-        if emb_bytes:
-            flagged = _detect_contradictions(conn, "insight", insight_id, content, emb_bytes, project)
-            if flagged:
-                logger.info("Phase 9: flagged %d contradiction(s) for insight %d: %s",
-                            len(flagged), insight_id, flagged)
-    except Exception as e:
-        logger.warning("Phase 9 contradiction detection failed for #%s: %s", insight_id, e)
-
-    # 4. Phase 25-D: write-time grounding hooks. Runs AFTER entity_links are
+    # 3. Phase 25-D: write-time grounding hooks. Runs AFTER entity_links are
     # populated so falsifier derivation can use them.
     try:
         _write_time_grounding_hooks(conn, insight_id, content)
@@ -1285,7 +1245,7 @@ def _enrich_insight(conn, insight_id: int, content: str, project: Optional[str],
 
 
 def _do_save_insight_post(row_id: int, content: str, project: Optional[str], emb_bytes: Optional[bytes]):
-    """Slow path: entity extraction + contradiction detection + grounding. Runs
+    """Slow path: entity extraction + grounding. Runs
     in executor from the background task scheduled by the handler. NEVER raises --
     the save already returned 200 to the client, so any failure here is logged
     only. Delegates to the shared `_enrich_insight` write path (embedding already
@@ -1476,21 +1436,6 @@ def _do_distill(insight_ids: list, content: str, project: Optional[str],
             conn.commit()
         except Exception as e:
             logger.warning("Entity extraction failed for rule-insight %s: %s", principle_id, e)
-
-        # Phase 9: contradiction detection for the new rule-insight (graceful -- never blocks distill)
-        try:
-            emb_row = conn.execute("SELECT embedding FROM insights WHERE id = ?", (principle_id,)).fetchone()
-            if emb_row and emb_row["embedding"]:
-                flagged = _detect_contradictions(
-                    conn, "insight", principle_id, content, emb_row["embedding"], detected_project
-                )
-                if flagged:
-                    logger.info(
-                        "Phase 9: distill flagged %d contradiction(s) for rule-insight %d: %s",
-                        len(flagged), principle_id, flagged,
-                    )
-        except Exception as e:
-            logger.warning("Phase 9 contradiction detection failed for rule-insight %s: %s", principle_id, e)
 
         conn.close()
         return {"ok": True, "principle_id": principle_id, "source_count": len(insight_ids)}
@@ -1699,8 +1644,7 @@ def _seconds_since_last_decay() -> float | None:
         return None
     # created_at is TEXT in one of two historical formats: legacy SQLite
     # 'YYYY-MM-DD HH:MM:SS' (space, naive-UTC) or ISO-T (offset/microseconds
-    # optional) — live corpora contain both (migration 025 note). Same
-    # normalize-then-fromisoformat pattern as db/contradiction.py; the old
+    # optional) — live corpora contain both (migration 025 note). The old
     # strptime raised on ISO-T values and the loop logged a parse warning on
     # every pass against a real corpus (2026-07-18 boot-test finding #4).
     ts = datetime.fromisoformat(str(row[0]).replace(" ", "T").replace("Z", "+00:00"))
@@ -2271,7 +2215,7 @@ _load_overlay_modules()
 #   consumed by the MCP server's broadcast subscriber.
 #
 # Supported event_types (kept narrow — only meaningful state changes):
-#   contradiction_added | arena_verdict | insight_saved | supersede_created
+#   arena_verdict | insight_saved | supersede_created
 #   session_end | decay_candidate_added | operator_action
 # ---------------------------------------------------------------------------
 _event_journal: deque = collections.deque(maxlen=1000)
@@ -2407,26 +2351,6 @@ class SupersedeBody(BaseModel):
 class AuditDriftBody(BaseModel):
     pattern: str
     project: Optional[str] = None
-
-
-class ClearSuspectBody(BaseModel):
-    """Clear the Phase 9 contradiction-detector flag on one OR a pair of insights.
-
-    Two usage shapes:
-      - {"id": <int>}                   — clear on a single insight (CLI parity).
-      - {"a_id": <int>, "b_id": <int>}  — clear on both members of a flagged pair
-                                          (dashboard AdjudicationQueuePage shape).
-    """
-    id: Optional[int] = None
-    a_id: Optional[int] = None
-    b_id: Optional[int] = None
-    reason: Optional[str] = None
-
-
-class ClearSuspectBatchBody(BaseModel):
-    """Bulk clear (WS3a). `pairs` items are {id} OR {a_id, b_id} dicts."""
-    pairs: list[dict] = []
-    reason: Optional[str] = None
 
 
 class ArenaBatchBody(BaseModel):
@@ -3272,10 +3196,10 @@ async def _reverify_insights_bg(insight_ids: list):
 
 async def _save_insight_bg(row_id: int, content: str, project: Optional[str],
                            type_: str, tags: str, emb_bytes: Optional[bytes]):
-    """Fire-and-forget: runs the slow Phase 7/9/10 work AFTER the client has
+    """Fire-and-forget: runs the slow Phase 7/10 work AFTER the client has
     already received its 200. Never raises -- all failures logged only."""
     loop = asyncio.get_event_loop()
-    # Phase 7 (entity links) + Phase 9 (contradiction detection via Haiku)
+    # Phase 7 (entity links)
     try:
         await loop.run_in_executor(None, _do_save_insight_post, row_id, content, project, emb_bytes)
     except Exception as e:
@@ -3305,7 +3229,7 @@ async def save_insight(body: SaveInsightBody, request: Request):
     # Legacy `insights_staged` provenance-poor tier REMOVED (2026-07-04): 233
     # lifetime staged, 4% graduation, 79 stuck pending forever including
     # high-value coordinator saves. Quality control = grounding v2 +
-    # verify/decay/contradiction loops. The dedup guard (in
+    # verify/decay loops. The dedup guard (in
     # _do_save_insight_fast) stays exactly as is.
     #
     # REV 3 (2026-07-17) adds a DIFFERENT, narrower staging tier: HARD
@@ -3322,8 +3246,8 @@ async def save_insight(body: SaveInsightBody, request: Request):
         body.role, body.epic_tag, body.session_id, body.assertions
     )
     _log_request(request, "/save_insight", (time.perf_counter() - t0) * 1000, project=body.project)
-    # Schedule slow work (entity links + contradiction + broadcast) as background
-    # task. The response returns IMMEDIATELY -- client doesn't wait for Haiku.
+    # Schedule slow work (entity links + broadcast) as background
+    # task. The response returns IMMEDIATELY.
     if isinstance(result, dict) and result.get("ok") and result.get("id"):
         asyncio.create_task(
             _save_insight_bg(result["id"], body.content, body.project, body.type, body.tags, emb_bytes)
@@ -4299,34 +4223,6 @@ async def supersede(body: SupersedeBody, request: Request):
     return result
 
 
-@app.get("/audit_contradictions")
-async def audit_contradictions(request: Request, project: Optional[str] = None):
-    """List insights with suspect_of edges that aren't yet superseded."""
-    loop = asyncio.get_event_loop()
-    def _do():
-        conn = get_db()
-        try:
-            sql = (
-                "SELECT id, project, type, confidence, "
-                "       substr(content, 1, 200) AS snippet, "
-                "       suspect_of, suspect_score, suspect_detected_at, "
-                "       created_at, updated_at "
-                "FROM insights "
-                "WHERE suspect_of IS NOT NULL AND superseded_by IS NULL"
-            )
-            params = []
-            if project:
-                sql += " AND project = ?"
-                params.append(project)
-            sql += " ORDER BY suspect_detected_at DESC LIMIT 200"
-            rows = conn.execute(sql, params).fetchall()
-            return {"ok": True, "count": len(rows),
-                    "contradictions": [dict(r) for r in rows]}
-        finally:
-            conn.close()
-    return await loop.run_in_executor(None, _do)
-
-
 @app.post("/audit_drift")
 async def audit_drift(body: AuditDriftBody, request: Request):
     """Find non-superseded insights whose content matches a stale pattern."""
@@ -4352,125 +4248,6 @@ async def audit_drift(body: AuditDriftBody, request: Request):
         finally:
             conn.close()
     return await loop.run_in_executor(None, _do)
-
-
-def _clear_suspect_ids(conn, ids: list[int]) -> tuple[list[int], list[int], list[int]]:
-    """SINGLE WRITE PATH for clearing Phase 9 suspect flags on insight ids.
-
-    Used by /clear_suspect, /clear_suspect_batch, and the operator-panel
-    `mark_fp` action. Uniformly NULLs ALL FOUR suspect columns (including
-    suspect_detected_at — the panel's old inline copy left it dangling, so a
-    "cleared" row still looked freshly detected) and stamps updated_at with the
-    canonical ISO timestamp. Returns (cleared, noop, not_found). Caller owns
-    commit/close.
-    """
-    now = _utcnow_iso()
-    cleared: list[int] = []
-    noop: list[int] = []
-    not_found: list[int] = []
-    for iid in ids:
-        row = conn.execute(
-            "SELECT suspect_of FROM insights WHERE id = ?", (iid,)
-        ).fetchone()
-        if row is None:
-            not_found.append(iid)
-            continue
-        if row["suspect_of"] is None:
-            noop.append(iid)
-            continue
-        conn.execute(
-            """UPDATE insights
-               SET suspect_of = NULL, suspect_reason = NULL,
-                   suspect_score = NULL, suspect_detected_at = NULL,
-                   updated_at = ?
-               WHERE id = ?""",
-            (now, iid),
-        )
-        cleared.append(iid)
-    return cleared, noop, not_found
-
-
-@app.post("/clear_suspect")
-async def clear_suspect(body: ClearSuspectBody, request: Request):
-    """Clear Phase 9 contradiction-detector flag on insight(s) — false-positive triage.
-
-    Mirrors engine-cli.py cmd_clear_suspect. The Phase 9 detector flags
-    topically-adjacent insights as contradiction candidates; operator manual
-    triage decides TRUE contradiction (arena) vs FALSE positive (this endpoint).
-    See insight #2194 for the workflow doctrine.
-    """
-    targets: list[int] = []
-    if body.id is not None:
-        targets.append(int(body.id))
-    if body.a_id is not None:
-        targets.append(int(body.a_id))
-    if body.b_id is not None:
-        targets.append(int(body.b_id))
-    if not targets:
-        return JSONResponse(
-            status_code=422,
-            content={"ok": False, "error": "Provide either {id} or {a_id, b_id}"},
-        )
-
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            cleared, noop, not_found = _clear_suspect_ids(conn, targets)
-            conn.commit()
-            return {"ok": True, "cleared": cleared, "noop": noop,
-                    "not_found": not_found, "reason": body.reason}
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
-@app.post("/clear_suspect_batch")
-async def clear_suspect_batch(body: ClearSuspectBatchBody, request: Request):
-    """Clear Phase 9 suspect flags across many pairs/ids in ONE server-side loop
-    (WS3a: replaces the MCP-side Python loop over /clear_suspect). Each entry is
-    {id} OR {a_id, b_id}. Returns {cleared, noop, not_found, errors, total_processed}."""
-    entries = body.pairs or []
-    default_reason = body.reason or "false-positive-batch"
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            cleared: list[int] = []
-            noop: list[int] = []
-            not_found: list[int] = []
-            errors: list[dict] = []
-            try:
-                for entry in entries:
-                    targets: list[int] = []
-                    if entry.get("id") is not None:
-                        targets.append(int(entry["id"]))
-                    if entry.get("a_id") is not None:
-                        targets.append(int(entry["a_id"]))
-                    if entry.get("b_id") is not None:
-                        targets.append(int(entry["b_id"]))
-                    if not targets:
-                        errors.append({"entry": entry, "error": "provide {id} or {a_id, b_id}"})
-                        continue
-                    c, n, nf = _clear_suspect_ids(conn, targets)
-                    cleared.extend(c)
-                    noop.extend(n)
-                    not_found.extend(nf)
-                conn.commit()
-            finally:
-                conn.close()
-            return {"ok": True, "cleared": cleared, "noop": noop,
-                    "not_found": not_found, "errors": errors,
-                    "total_processed": len(entries), "reason": default_reason}
-        finally:
-            conn.close()
-
-    result = await loop.run_in_executor(None, _do)
-    _log_request(request, "/clear_suspect_batch", 0.0)
-    return result
 
 
 @app.post("/arena_batch")
@@ -4842,7 +4619,7 @@ async def ground_record(body: GroundRecordBody):
 
 @app.get("/ground/audit")
 async def ground_audit(project: Optional[str] = None, limit: int = 50):
-    """The agent's review queue (mirrors audit_contradictions). Open grounding_queue
+    """The agent's review queue. Open grounding_queue
     rows joined to claim snippets. Resolve with verify_insight/supersede + /ground/clear."""
     loop = asyncio.get_event_loop()
 
@@ -5594,8 +5371,7 @@ async def disposition_list(project: Optional[str] = None, tier: Optional[str] = 
 async def disposition_triage(staging_id: int):
     """staging_triage convenience surface: the staging row + its tier/deadline
     + the matched policy rule, so an agent (or the dashboard) can read both
-    sides before deciding — mirrors the proven contradiction-FP-triage
-    pattern of 'read both sides before resolving'."""
+    sides before deciding — 'read both sides before resolving'."""
     if not _DISPOSITION:
         return _disposition_unavailable()
     loop = asyncio.get_event_loop()
@@ -5987,10 +5763,11 @@ async def list_claims(
 # the same incident -- operator directive: "claim contradiction and such
 # features are part of the past"). Its only caller, the console's
 # Claims.tsx Contradictions tab, belongs to the console generation already
-# flagged for a ground-up rebuild -- not preserved here. The LIVE,
-# insight-level semantic contradiction detector (db/contradiction.py, Phase 9)
-# is unrelated and unaffected: it backs save_insight/distill and the
-# audit(kind="contradictions")/clear_suspect/arena MCP workflow.
+# flagged for a ground-up rebuild -- not preserved here. The insight-level
+# semantic contradiction detector (db/contradiction.py, Phase 9) that backed
+# save_insight/distill and the audit(kind="contradictions")/clear_suspect/
+# arena MCP workflow was deleted in the same pass (~75% FP rate, operator
+# directive) -- see migration 041.
 
 
 @app.get("/claims/{claim_id}")
@@ -6492,72 +6269,6 @@ async def list_entities(request: Request, prefix: str = "", entity_type: Optiona
 
 
 # ---------------------------------------------------------------------------
-# Phase 9: Contradiction scan backfill
-# ---------------------------------------------------------------------------
-
-@app.post("/admin/scan_contradictions")
-async def scan_contradictions(request: Request):
-    """Backfill: run contradiction detection on every insight/principle that has
-    not been scanned yet (suspect_detected_at IS NULL).  Idempotent -- rows with
-    a scan timestamp are skipped even if not flagged.  Use after Phase 9 install
-    to process the existing ~1100 insights + ~94 principles.
-    """
-    t0 = time.perf_counter()
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            scanned = 0
-            flagged_total = 0
-
-            # 2026-08-04 (migration 037/039/040): `principles` collapsed into
-            # rule-marked insights -- there is no second table left to scan.
-            # A rule-insight is scanned by the "insight" pass below like any
-            # other row. Mirrors the identical fix in db/contradiction.py's
-            # detect_and_flag(), applied to this endpoint's OWN separate loop
-            # (found live-crashing by the migration-037 remediation's broad
-            # sweep -- this one iterates unconditionally, unlike the other
-            # fixed call sites which already guard with _table_exists()).
-            for kind, table in (("insight", "insights"),):
-                status_clause = "AND status='active'" if kind == "insight" else ""
-                rows = conn.execute(
-                    f"SELECT id, project, content, embedding FROM {table} "
-                    f"WHERE embedding IS NOT NULL AND suspect_detected_at IS NULL {status_clause}"
-                ).fetchall()
-
-                for row in rows:
-                    try:
-                        flagged = _detect_contradictions(
-                            conn, kind, row["id"], row["content"], row["embedding"], row["project"]
-                        )
-                        flagged_total += len(flagged)
-                    except Exception as exc:
-                        logger.warning("scan_contradictions: detection failed for %s %d: %s", kind, row["id"], exc)
-
-                    # Mark scanned even if no contradiction found, so we never re-scan unless forced
-                    try:
-                        conn.execute(
-                            f"UPDATE {table} SET suspect_detected_at = ? "
-                            f"WHERE id = ? AND suspect_detected_at IS NULL",
-                            (_utcnow_iso(), row["id"]),
-                        )
-                        conn.commit()
-                        scanned += 1
-                    except Exception as exc:
-                        logger.warning("scan_contradictions: timestamp update failed for %s %d: %s", kind, row["id"], exc)
-
-            conn.close()
-            return {"scanned": scanned, "flagged": flagged_total}
-        finally:
-            conn.close()
-
-    result = await loop.run_in_executor(None, _do)
-    _log_request(request, "/admin/scan_contradictions", (time.perf_counter() - t0) * 1000)
-    return {"ok": True, **result}
-
-
-# ---------------------------------------------------------------------------
 # Phase 10: SSE broadcast helpers + endpoints
 # ---------------------------------------------------------------------------
 
@@ -6690,7 +6401,7 @@ async def query_insights(
                 SELECT i.id,
                        substr(i.content, 1, 400) AS content,
                        i.type, i.tags, i.project, i.confidence,
-                       i.created_at, i.last_recalled_at, i.suspect_of,
+                       i.created_at, i.last_recalled_at,
                        (SELECT COUNT(*) FROM recall_events re WHERE re.insight_id = i.id)
                            AS recall_count
                 FROM insights i
@@ -6727,7 +6438,7 @@ async def query_insight_detail(request: Request, insight_id: int):
             row = conn.execute(
                 """
                 SELECT i.id, i.content, i.type, i.tags, i.project, i.confidence,
-                       i.created_at, i.last_recalled_at, i.suspect_of, i.status,
+                       i.created_at, i.last_recalled_at, i.status,
                        (SELECT COUNT(*) FROM recall_events re WHERE re.insight_id = i.id)
                            AS recall_count
                 FROM insights i WHERE i.id = ?
@@ -6737,20 +6448,6 @@ async def query_insight_detail(request: Request, insight_id: int):
             if row is None:
                 conn.close()
                 return None
-
-            contradictions = conn.execute(
-                """
-                SELECT ce.id AS new_id, ce.old_id AS suspect_of_id,
-                       ce.new_kind, ce.old_kind, ce.cosine_sim AS score,
-                       ce.detected_at AS decided_at,
-                       substr(COALESCE(i2.content,''), 1, 200) AS old_content
-                FROM contradiction_events ce
-                LEFT JOIN insights i2 ON ce.old_kind = 'insight' AND ce.old_id = i2.id
-                WHERE ce.new_id = ? OR ce.old_id = ?
-                ORDER BY ce.detected_at DESC LIMIT 5
-                """,
-                (insight_id, insight_id),
-            ).fetchall()
 
             # Linked entities (console drawer mini-graph anchor) + claims rollup.
             entities: list = []
@@ -6774,8 +6471,7 @@ async def query_insight_detail(request: Request, insight_id: int):
                     pass
             conn.close()
             return {"insight": dict(row), "entities": entities,
-                    "claims_summary": claims_summary,
-                    "contradictions": [dict(c) for c in contradictions]}
+                    "claims_summary": claims_summary}
         finally:
             conn.close()
 
@@ -6930,7 +6626,6 @@ class OperatorActionBody(BaseModel):
     """Phase 7 — generic operator action wrapper.
 
     The dashboard calls this for any audit-logged mutation:
-      mark_fp        — clear_suspect on a pair
       supersede      — manual supersede(loser_id, winner_id, reason)
       promote        — promote_insight(id) → principle
       arena_verdict  — run arena strategy on a pair
@@ -6989,25 +6684,7 @@ async def operator_action(body: OperatorActionBody, request: Request):
         payload = body.payload or {}
 
         try:
-            if action == "mark_fp":
-                # clear suspect flag between a pair (a_id, b_id)
-                a_id = int(payload.get("a_id", 0))
-                b_id = int(payload.get("b_id", 0))
-                if not a_id or not b_id:
-                    return {"ok": False, "error": "mark_fp requires a_id + b_id"}
-                # WS3a single-write-path: same helper as /clear_suspect (also
-                # NULLs suspect_detected_at + stamps updated_at — the old inline
-                # copy left the detection timestamp dangling).
-                conn = get_db()
-                try:
-                    cleared, noop, not_found = _clear_suspect_ids(conn, [a_id, b_id])
-                    conn.commit()
-                    return {"ok": True, "cleared": cleared, "noop": noop,
-                            "not_found": not_found}
-                finally:
-                    conn.close()
-
-            elif action == "supersede":
+            if action == "supersede":
                 loser_id = int(payload.get("loser_id", 0))
                 winner_id = int(payload.get("winner_id", 0))
                 reason = payload.get("reason") or body.note or "operator decision"
@@ -7218,7 +6895,7 @@ async def search_fanout(request: Request, q: str, limit: int = 8):
     one unified picker.
 
     Numeric input is treated as a direct ID lookup across {insight, principle,
-    session, recall, arena, supersede, contradiction, epic} — the palette gets
+    session, recall, arena, supersede, epic} — the palette gets
     a "go to insight #N" shortcut row as the top result if `q` is numeric.
 
     Query params:
@@ -7389,7 +7066,7 @@ async def operator_diff_since(request: Request, since: str, project: Optional[st
 
     Given an ISO timestamp `since`, returns deltas across the operator-visible
     surfaces.  Powers the home-page DiffSinceCard that surfaces new
-    contradictions, decay candidates, arena verdicts, principles, session ends,
+    decay candidates, arena verdicts, principles, session ends,
     and operator actions since the operator's last visit.
 
     Query params:
@@ -7398,7 +7075,6 @@ async def operator_diff_since(request: Request, since: str, project: Optional[st
 
     Returns:
       {ok, since, deltas: {
-        contradictions: {count, samples: [...]},
         decay:          {count, samples: [...]},
         arena_verdicts: {count, samples: [...]},
         principles:     {count, samples: [...]},
@@ -7427,25 +7103,6 @@ async def operator_diff_since(request: Request, since: str, project: Optional[st
         try:
             proj_clause = "AND project = ?" if project else ""
             proj_args: tuple = (project,) if project else ()
-
-            # ── New contradictions (insights flagged suspect_of since `since`) ──
-            contrad_rows = conn.execute(
-                f"SELECT id AS suspect_id, suspect_of AS contradicts_id, "
-                f"       substr(content, 1, 80) AS preview, suspect_reason, project "
-                f"FROM insights "
-                f"WHERE suspect_of IS NOT NULL "
-                f"  AND suspect_detected_at IS NOT NULL "
-                f"  AND suspect_detected_at >= ? {proj_clause} "
-                f"ORDER BY suspect_detected_at DESC LIMIT 10",
-                (since, *proj_args),
-            ).fetchall()
-            contrad_count = conn.execute(
-                f"SELECT COUNT(*) AS c FROM insights "
-                f"WHERE suspect_of IS NOT NULL "
-                f"  AND suspect_detected_at IS NOT NULL "
-                f"  AND suspect_detected_at >= ? {proj_clause}",
-                (since, *proj_args),
-            ).fetchone()["c"]
 
             # ── New decay candidates (insights that crossed into decay window) ──
             # An insight becomes a decay candidate once it satisfies: superseded_by
@@ -7528,7 +7185,6 @@ async def operator_diff_since(request: Request, since: str, project: Optional[st
                 "since": since,
                 "project": project,
                 "deltas": {
-                    "contradictions":   {"count": contrad_count,   "samples": [dict(r) for r in contrad_rows]},
                     "decay":            {"count": decay_count,     "samples": [dict(r) for r in decay_rows]},
                     "arena_verdicts":   {"count": arena_count,     "samples": [dict(r) for r in arena_rows]},
                     "principles":       {"count": principle_count, "samples": [dict(r) for r in principle_rows]},
@@ -7549,7 +7205,6 @@ async def operator_queues(request: Request, project: Optional[str] = None):
     """Phase 7 — aggregate operator work queues at a glance.
 
     Returns counts + small samples for:
-      contradictions  — audit_contradictions queue
       decay           — high-age + zero-recall + low-confidence
       drift           — placeholder for now (needs pattern-match)
       recent_actions  — last 5 operator_audit_log entries
@@ -7558,24 +7213,9 @@ async def operator_queues(request: Request, project: Optional[str] = None):
     """
     def _do():
         conn = get_db()
-        # Contradictions
         try:
             proj_clause = "AND i.project = ?" if project else ""
             proj_args: tuple = (project,) if project else ()
-            contradiction_rows = conn.execute(
-                f"SELECT i.id AS suspect_id, i.suspect_of AS contradicts_id, "
-                f"       substr(i.content, 1, 80) AS suspect_preview, "
-                f"       i.suspect_reason, i.project "
-                f"FROM insights i WHERE i.suspect_of IS NOT NULL "
-                f"AND i.superseded_by IS NULL {proj_clause} "
-                f"ORDER BY i.id DESC LIMIT 10",
-                proj_args,
-            ).fetchall()
-            contradiction_count = conn.execute(
-                f"SELECT COUNT(*) AS c FROM insights i "
-                f"WHERE i.suspect_of IS NOT NULL AND i.superseded_by IS NULL {proj_clause}",
-                proj_args,
-            ).fetchone()["c"]
 
             # Decay candidates (same query as /query/roi)
             decay_rows = conn.execute(
@@ -7615,10 +7255,6 @@ async def operator_queues(request: Request, project: Optional[str] = None):
             return {
                 "ok": True,
                 "project": project,
-                "contradictions": {
-                    "count": contradiction_count,
-                    "samples": [dict(r) for r in contradiction_rows],
-                },
                 "decay": {
                     "count": decay_count,
                     "samples": decay_out,
@@ -7681,7 +7317,7 @@ def _emit_node_edges(
             return None
         row = conn.execute(
             "SELECT id, type, content, project, confidence, "
-            "       superseded_by, suspect_of, epic_tag, session_id "
+            "       superseded_by, epic_tag, session_id "
             "FROM insights WHERE id = ?",
             (iid,),
         ).fetchone()
@@ -7732,24 +7368,6 @@ def _emit_node_edges(
                 )
                 add_edge(lkey, this_key, "supersede", "superseded_by")
                 _push("insight", str(lid), hop + 1)
-
-        # ── contradiction (suspect_of) ────────────────────────────────────
-        if _want("contradiction") and row.get("suspect_of"):
-            sid = int(row["suspect_of"])
-            srow = conn.execute(
-                "SELECT id, content, project, confidence FROM insights WHERE id = ?",
-                (sid,),
-            ).fetchone()
-            if srow:
-                srow = dict(srow)
-                skey = add_node(
-                    "insight", str(sid),
-                    (srow.get("content") or f"insight #{sid}")[:80],
-                    project=srow.get("project"),
-                    confidence=srow.get("confidence"),
-                )
-                add_edge(this_key, skey, "contradiction", "suspect_of")
-                _push("insight", str(sid), hop + 1)
 
         # ── epic membership ───────────────────────────────────────────────
         if _want("epic_member") and row.get("epic_tag"):
@@ -7943,7 +7561,6 @@ async def query_graph(
 
     BFS expand from focal node up to `depth` hops via these edges:
       - insights.superseded_by   → supersede edge
-      - insights.suspect_of      → contradiction edge
       - insights.epic_tag        → epic membership edge
       - entity_links             → insight↔entity, principle↔entity
 
@@ -7992,7 +7609,7 @@ async def query_graph(
             def _load_insight(iid: int) -> Optional[dict]:
                 row = conn.execute(
                     "SELECT id, type, content, project, confidence, "
-                    "       superseded_by, suspect_of, epic_tag, session_id "
+                    "       superseded_by, epic_tag, session_id "
                     "FROM insights WHERE id = ?",
                     (iid,),
                 ).fetchone()
@@ -8056,7 +7673,6 @@ async def query_graph_global(
     epic_tag: Optional[str] = None,
     role: Optional[str] = None,
     include_supersedes: bool = True,
-    include_contradictions: bool = True,
     include_entities: bool = True,
     include_principles: bool = True,
     include_epics: bool = True,
@@ -8067,7 +7683,7 @@ async def query_graph_global(
 
     Unlike /query/graph (which BFS-expands from a focal node), this endpoint
     returns the FULL graph snapshot subject to filter constraints.  The
-    structural skeleton (all supersede/contradiction/promoted_to/session/epic
+    structural skeleton (all supersede/promoted_to/session/epic
     edges) is NEVER truncated regardless of max_nodes — those nodes are seeded
     first.  max_nodes controls only the top-up of additional degree-ranked
     insights and hub entities beyond the structural floor.  Default 800 keeps
@@ -8076,7 +7692,7 @@ async def query_graph_global(
 
     view (Phase: graph-display-overhaul):
       overview (default) — the knowledge-evolution BACKBONE only:
-          * principles + supersede / contradiction / promoted_to chains and
+          * principles + supersede / promoted_to chains and
             their insight endpoints (complete structural skeleton);
           * sessions & epics rendered as COLLAPSED cluster nodes — ONE node per
             session/epic carrying `collapsed: true` + `member_count`, with the
@@ -8163,7 +7779,7 @@ async def query_graph_global(
             where_sql = " AND ".join(where)
 
             # Structural-scope clause: same filters as where_sql but WITHOUT the
-            # status predicate.  Supersede/contradiction chains are structural
+            # status predicate.  Supersede chains are structural
             # history — a stale/superseded endpoint (e.g. a loser insight) must
             # still be seeded so its edge appears.  Excluding stale rows here was
             # the root cause of supersede 29/30 (the all-stale pair loser=70 →
@@ -8219,8 +7835,6 @@ async def query_graph_global(
                 want.add("epic_member")
             if include_supersedes:
                 want.add("supersede")
-            if include_contradictions:
-                want.add("contradiction")
 
             # Cluster bookkeeping (overview only): count member edges hidden behind
             # each collapsed cluster node so the UI can disclose the elision.
@@ -8231,9 +7845,9 @@ async def query_graph_global(
             # ── Step 1: Seed ALL structural endpoints FIRST (never truncate) ──
             # Plan principle #4: "structural skeleton is NEVER truncated."
             # We pull every insight that participates in ANY structural edge —
-            # supersede (winner + loser), contradiction (suspect + target),
+            # supersede (winner + loser),
             # session members, epic members — plus all principles (promoted_to).
-            # This guarantees the full supersede/contradiction/promoted_to/
+            # This guarantees the full supersede/promoted_to/
             # session_member/epic_member edge sets appear in global.
 
             def _seed_insight(iid: int) -> None:
@@ -8267,16 +7881,6 @@ async def query_graph_global(
                 ).fetchall():
                     _seed_insight(row["id"])
                     _seed_insight(row["superseded_by"])
-
-            # Contradiction: both suspect and target.  NO status filter.
-            if include_contradictions:
-                for row in conn.execute(
-                    f"SELECT id, suspect_of FROM insights "
-                    f"WHERE suspect_of IS NOT NULL AND {struct_where_sql}",
-                    struct_args,
-                ).fetchall():
-                    _seed_insight(row["id"])
-                    _seed_insight(row["suspect_of"])
 
             # All principles (rule-marked insights, migration 037) + their
             # source insights.
@@ -8445,7 +8049,6 @@ async def query_graph_global(
                            i.project, i.type, i.confidence, i.session_id,
                            COALESCE(el.link_count, 0)
                              + CASE WHEN i.superseded_by IS NOT NULL THEN 1 ELSE 0 END
-                             + CASE WHEN i.suspect_of    IS NOT NULL THEN 1 ELSE 0 END
                              + CASE WHEN i.session_id    IS NOT NULL THEN 1 ELSE 0 END
                              + CASE WHEN i.epic_tag      IS NOT NULL THEN 1 ELSE 0 END
                              AS degree
@@ -8555,10 +8158,6 @@ async def query_graph_global(
                 f"SELECT COUNT(*) FROM insights "
                 f"WHERE superseded_by IS NOT NULL AND {where_sql}", args
             ).fetchone()[0]
-            total_contradiction_edges = conn.execute(
-                f"SELECT COUNT(*) FROM insights "
-                f"WHERE suspect_of IS NOT NULL AND {where_sql}", args
-            ).fetchone()[0]
             # 2026-08-03 (migration 037): only a genuine multi-source
             # distillation carries rule_source_insights -- a single-insight
             # promotion (the measured majority, 92%) is is_rule=1 in place,
@@ -8588,7 +8187,6 @@ async def query_graph_global(
             total_edges_est = max(
                 len(edges),
                 total_supersede_edges
-                + total_contradiction_edges
                 + total_promoted_edges
                 + total_entity_edges,
             )
@@ -8629,7 +8227,6 @@ async def query_graph_global(
                         "tag": tag, "entity_type": entity_type,
                         "epic_tag": epic_tag, "role": role,
                         "include_supersedes": include_supersedes,
-                        "include_contradictions": include_contradictions,
                         "include_entities": include_entities,
                         "include_principles": include_principles,
                         "include_epics": include_epics,
@@ -9556,42 +9153,6 @@ async def query_arena(request: Request, arena_id: int):
     return JSONResponse(content=result, status_code=200 if result.get("ok") else 404)
 
 
-@app.get("/query/contradiction/{insight_id}")
-async def query_contradiction(request: Request, insight_id: int):
-    """Phase 1.7 — single suspect_of pair: the suspect insight + the one it contradicts."""
-    t0 = time.perf_counter()
-
-    def _do():
-        conn = get_db()
-        try:
-            suspect = conn.execute(
-                """SELECT id, content, type, project, confidence, suspect_of,
-                          suspect_reason, suspect_score, suspect_detected_at,
-                          role, epic_tag, session_id, created_at
-                   FROM insights WHERE id = ? AND suspect_of IS NOT NULL""",
-                (insight_id,),
-            ).fetchone()
-            if not suspect:
-                return {"ok": False, "error": f"insight {insight_id} has no active suspect_of edge"}
-            contradicts_id = suspect["suspect_of"]
-            contradicts = conn.execute(
-                """SELECT id, content, type, project, confidence, role, epic_tag, session_id, created_at
-                   FROM insights WHERE id = ?""",
-                (contradicts_id,),
-            ).fetchone()
-            return {
-                "ok": True,
-                "suspect": dict(suspect),
-                "contradicts": dict(contradicts) if contradicts else None,
-            }
-        finally:
-            conn.close()
-
-    result = await asyncio.get_event_loop().run_in_executor(None, _do)
-    _log_request(request, f"/query/contradiction/{insight_id}", (time.perf_counter() - t0) * 1000)
-    return JSONResponse(content=result, status_code=200 if result.get("ok") else 404)
-
-
 @app.get("/query/epic/{epic_tag}")
 async def query_epic(request: Request, epic_tag: str):
     """Phase 1.7 — epic_tag rollup: all insights + principles + arena verdicts
@@ -9650,49 +9211,6 @@ async def query_epic(request: Request, epic_tag: str):
     result = await asyncio.get_event_loop().run_in_executor(None, _do)
     _log_request(request, f"/query/epic/{epic_tag}", (time.perf_counter() - t0) * 1000)
     return JSONResponse(content=result, status_code=200 if result.get("ok") else 404)
-
-
-@app.get("/query/contradictions")
-async def query_contradictions(
-    request: Request,
-    limit: int = 100,
-    offset: int = 0,
-):
-    """P2.2 — Recent contradiction events, paginated."""
-    t0 = time.perf_counter()
-    limit = max(1, min(limit, 500))
-    offset = max(0, offset)
-
-    def _do():
-        conn = get_db()
-        try:
-            total = conn.execute("SELECT COUNT(*) FROM contradiction_events").fetchone()[0]
-            rows = conn.execute(
-                """
-                SELECT ce.id AS new_id, ce.old_id AS suspect_of_id,
-                       ce.new_kind, ce.old_kind, ce.cosine_sim AS score,
-                       ce.haiku_response AS model, ce.detected_at AS decided_at,
-                       substr(COALESCE(i_new.content, p_new.content, ''), 1, 200) AS new_content,
-                       substr(COALESCE(i_old.content, p_old.content, ''), 1, 200) AS old_content
-                FROM contradiction_events ce
-                LEFT JOIN insights  i_new ON ce.new_kind = 'insight'   AND ce.new_id = i_new.id
-                LEFT JOIN insights p_new ON ce.new_kind = 'principle' AND ce.new_id = p_new.id AND p_new.is_rule = 1
-                LEFT JOIN insights  i_old ON ce.old_kind = 'insight'   AND ce.old_id = i_old.id
-                LEFT JOIN insights p_old ON ce.old_kind = 'principle' AND ce.old_id = p_old.id AND p_old.is_rule = 1
-                ORDER BY ce.detected_at DESC
-                LIMIT ? OFFSET ?
-                """,
-                (limit, offset),
-            ).fetchall()
-            conn.close()
-            return {"rows": [dict(r) for r in rows], "total": total, "limit": limit, "offset": offset}
-        finally:
-            conn.close()
-
-    loop = asyncio.get_event_loop()
-    result = await loop.run_in_executor(None, _do)
-    _log_request(request, "/query/contradictions", (time.perf_counter() - t0) * 1000)
-    return {"ok": True, **result}
 
 
 @app.get("/query/broadcasts")

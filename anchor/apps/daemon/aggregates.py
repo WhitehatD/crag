@@ -407,16 +407,13 @@ def build_inbox(conn, project: Optional[str] = None, limit: int = 100) -> dict:
 
     The retired grounding-v2 worker's `resolution_proposals` (1255 pending rows
     found frozen in the corpus, 2026-08-03 audit) and the dead-by-nesting
-    `claim_contradictions` table (243 rows; the REAL detector has stored flags
-    on `insights.suspect_of` since Phase 9 — this table was never the live
-    one) are DROPPED from this surface, not migrated: mixing 1200+ stale rows
-    about a retired verdict model into a "needs you" list would drown the one
-    signal that matters (failing assertions) in noise nobody can action. They
-    remain queryable directly in the DB for a one-time operator cleanup pass;
-    see docs/current-state.md."""
+    `claim_contradictions` table (243 rows) are DROPPED from this surface,
+    not migrated: mixing 1200+ stale rows about a retired verdict model into
+    a "needs you" list would drown the one signal that matters (failing
+    assertions) in noise nobody can action. They remain queryable directly
+    in the DB for a one-time operator cleanup pass; see docs/current-state.md."""
     items: list = []
     items += _inbox_red_assertions(conn, project)
-    items += _inbox_contradictions(conn, project)
     items += _inbox_dispositions(conn, project)
     items += _inbox_stale_rules(conn, project)
     items += _inbox_synced_candidates(conn, project)
@@ -471,37 +468,6 @@ def _inbox_red_assertions(conn, project: Optional[str]) -> list:
             },
             "actions": ["reanchor", "supersede", "defer"],
             "created_at": d.get("last_run_at"),
-            "deadline": None,
-        })
-    return out
-
-
-def _inbox_contradictions(conn, project: Optional[str]) -> list:
-    """The REAL contradiction detector's flags (Phase 9, contradiction.py):
-    `suspect_of`/`suspect_reason`/`suspect_score`/`suspect_detected_at`
-    columns directly on `insights` — a rule-marked insight (is_rule=1) is
-    just another row here, no separate query needed since migration 037
-    collapsed `principles` into this same table."""
-    if not (_table_exists(conn, "insights") and _has_column(conn, "insights", "suspect_of")):
-        return []
-    sql = ("SELECT id, suspect_of, suspect_reason, suspect_score, suspect_detected_at "
-           "FROM insights WHERE suspect_of IS NOT NULL AND superseded_by IS NULL")
-    params: list = []
-    if project:
-        sql += " AND project = ?"
-        params.append(project)
-    sql += " ORDER BY suspect_detected_at DESC LIMIT 200"
-    out = []
-    for r in conn.execute(sql, params).fetchall():
-        d = dict(r)
-        out.append({
-            "id": f"contradiction:insight:{d['id']}",
-            "kind": "contradiction",
-            "title": f"Insight #{d['id']} may contradict #{d['suspect_of']}",
-            "why": d.get("suspect_reason") or "Flagged by the contradiction detector.",
-            "evidence": {"a": d["id"], "b": d["suspect_of"], "score": d.get("suspect_score")},
-            "actions": ["adjudicate", "dismiss"],
-            "created_at": d.get("suspect_detected_at"),
             "deadline": None,
         })
     return out
@@ -923,20 +889,6 @@ def build_systems(conn) -> dict:
             capture["pending_by_tier"][r["tier"] or "?"] = r["n"]
             capture["pending_total"] += r["n"]
     out["capture"] = capture
-
-    # Contradiction detector depth (Phase 9's REAL storage — suspect_of
-    # columns on `insights` — not the dead-by-nesting `claim_contradictions`
-    # table this block read before 2026-08-03). A rule-marked insight is
-    # already included, same table, no separate count needed since
-    # migration 037.
-    contradictions = {"available": False, "open": 0}
-    if _table_exists(conn, "insights") and _has_column(conn, "insights", "suspect_of"):
-        contradictions["available"] = True
-        contradictions["open"] = conn.execute(
-            "SELECT COUNT(*) FROM insights WHERE suspect_of IS NOT NULL "
-            "AND superseded_by IS NULL"
-        ).fetchone()[0]
-    out["contradictions"] = contradictions
 
     return out
 

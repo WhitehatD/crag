@@ -3,11 +3,13 @@
 MCP smoke test — WS3a consolidated surface + C2+C3+D extensions.
 
 Spawns mcp-server.py as a subprocess, sends JSON-RPC messages over stdin,
-and asserts that the tools/list response contains EXACTLY the 23 registered
+and asserts that the tools/list response contains EXACTLY the 22 registered
 tools after the 2026-07-18 tool-surface trim (8 ops/telemetry/disposition
-tools demoted to HTTP/CLI/console; their daemon endpoints remain) plus the
+tools demoted to HTTP/CLI/console; their daemon endpoints remain), the
 2026-07-27 suggest_tags fold-in (absorbed into save_insight as automatic
-server-side behavior; its /suggest_tags HTTP endpoint remains).
+server-side behavior; its /suggest_tags HTTP endpoint remains), and the
+2026-08-04 deletion of the Phase 9 contradiction detector (clear_suspect
+removed outright).
 
 Also verifies one-directional parity: every MCP tool must be described in
 db/capabilities.py TOOLS_MANIFEST. The manifest is the daemon's FULL
@@ -48,13 +50,12 @@ EXPECTED_TOOLS = {
     "list_principles",
     "save_insight",
     "add_token_record",
-    # Merged (8)
+    # Merged (7)
     "get",
     "verify",
     "update",
     "supersede",
     "arena",
-    "clear_suspect",
     "audit",
     "grounding",
     # Absorbed (promote + distill; suggest_tags folded into save_insight 2026-07-27)
@@ -70,7 +71,7 @@ EXPECTED_TOOLS = {
     "session_end",
     # Governance back-edge (1)
     "principles_export",
-}  # 23 tools
+}  # 22 tools
 
 # ── JSON-RPC helpers ──────────────────────────────────────────────────────────
 def rpc_bytes(method: str, params: dict | None = None, req_id: int = 1) -> bytes:

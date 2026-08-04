@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WS3a daemon endpoint tests — /query/get_batch, /arena_batch, /clear_suspect_batch.
+"""WS3a daemon endpoint tests — /query/get_batch, /arena_batch.
 
 Standalone (no pytest — mirrors test_ws2_loops.py). Runs the daemon FastAPI app
 via TestClient against a THROWAWAY temp DB whose schema is dumped read-only from
@@ -74,13 +74,13 @@ from fastapi.testclient import TestClient  # noqa: E402
 client = TestClient(daemon.app)  # no lifespan => no model/loops
 
 
-def seed_insight(conn, content: str, project="testproj", suspect_of=None,
+def seed_insight(conn, content: str, project="testproj",
                  confidence=0.5, updated_at="2026-01-01T00:00:00+00:00") -> int:
     cur = conn.execute(
         """INSERT INTO insights (project, type, content, tags, source_file, confidence,
-                                 status, created_at, updated_at, suspect_of)
-           VALUES (?, 'gotcha', ?, '', '', ?, 'active', ?, ?, ?)""",
-        (project, content, confidence, updated_at, updated_at, suspect_of),
+                                 status, created_at, updated_at)
+           VALUES (?, 'gotcha', ?, '', '', ?, 'active', ?, ?)""",
+        (project, content, confidence, updated_at, updated_at),
     )
     return cur.lastrowid
 
@@ -171,32 +171,8 @@ check("arena_batch live: one arena_events row per adjudication (provenance kept)
       ev["n"] == 2, str(dict(ev)))
 
 # ---------------------------------------------------------------------------
-print("\n== /clear_suspect_batch ==")
-s1 = seed_insight(conn, "suspect one", suspect_of=1)
-s2 = seed_insight(conn, "suspect two", suspect_of=1)
-s3 = seed_insight(conn, "not suspect", suspect_of=None)
-conn.commit()
-
-r = client.post("/clear_suspect_batch", json={
-    "pairs": [{"a_id": s1, "b_id": s2}, {"id": s3}, {"id": 777777}, {}],
-    "reason": "ws3a-test-fp",
-})
-d = r.json()
-check("clear_suspect_batch: cleared both pair members",
-      sorted(d.get("cleared", [])) == sorted([s1, s2]), str(d))
-check("clear_suspect_batch: noop for unflagged", d.get("noop") == [s3], str(d))
-check("clear_suspect_batch: not_found", d.get("not_found") == [777777], str(d))
-check("clear_suspect_batch: errors for empty entry", len(d.get("errors", [])) == 1, str(d))
-check("clear_suspect_batch: total_processed", d.get("total_processed") == 4, str(d))
-conn3 = sqlite3.connect(TEMP_DB)
-conn3.row_factory = sqlite3.Row
-row = conn3.execute("SELECT suspect_of FROM insights WHERE id=?", (s1,)).fetchone()
-check("clear_suspect_batch: flag actually cleared in DB", row["suspect_of"] is None, str(dict(row)))
-
-# ---------------------------------------------------------------------------
 conn.close()
 conn2.close()
-conn3.close()
 print(f"\n{len(PASSES)} passed, {len(FAILURES)} failed")
 if FAILURES:
     for f in FAILURES:

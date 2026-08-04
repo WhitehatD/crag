@@ -1703,8 +1703,6 @@ def cmd_backfill_graph_v2(args):
     Also seeds claim_relations from existing structural relationships:
       - superseded_by → REPLACES
       - promoted_to provenance (source_insights) → REFINES
-      - arena losers (arena_events) → CONTRADICTS
-      - contradiction pairs (contradictions) → CONTRADICTS
 
     Reports before/after orphan + distinct-entity stats.
     --dry-run: compute but do NOT write. --project: filter entity_links by joined insight project.
@@ -1820,7 +1818,7 @@ def cmd_backfill_graph_v2(args):
                     stats["errors"] += 1
 
     # --- Seed claim_relations (mechanical only, no LLM) ---
-    cr_stats = {"replaces": 0, "refines": 0, "contradicts": 0}
+    cr_stats = {"replaces": 0, "refines": 0}
 
     if not dry and tbl_ok:
         # 1. superseded_by → REPLACES (insight superseded by another insight)
@@ -1859,27 +1857,6 @@ def cmd_backfill_graph_v2(args):
                         (r["id"], int(src_id)),
                     )
                     cr_stats["refines"] += 1
-            except Exception:
-                pass
-
-        # 3. Contradiction pairs → CONTRADICTS (table may not exist in all deployments)
-        cont_tbl = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='contradictions'"
-        ).fetchone()
-        cont_rows = conn.execute(
-            "SELECT insight_a_id, insight_b_id FROM contradictions "
-            "WHERE status IS NULL OR status != 'resolved'"
-        ).fetchall() if cont_tbl else []
-        for r in cont_rows:
-            try:
-                conn.execute(
-                    """INSERT OR IGNORE INTO claim_relations
-                       (claim_a_kind, claim_a_id, relation_type, claim_b_kind, claim_b_id,
-                        confidence)
-                       VALUES ('insight', ?, 'CONTRADICTS', 'insight', ?, 0.9)""",
-                    (r["insight_a_id"], r["insight_b_id"]),
-                )
-                cr_stats["contradicts"] += 1
             except Exception:
                 pass
 
@@ -2573,40 +2550,6 @@ def cmd_unsupersede(args):
     print(json.dumps({"ok": True, "restored": iid}))
 
 
-def cmd_audit_contradictions(args):
-    """List insights flagged by the contradiction detector (suspect_of edges).
-
-    The engine stores contradiction edges as the suspect_of /
-    suspect_reason / suspect_score / suspect_detected_at columns on the
-    `insights` table (set by contradiction.py when a new save triggers a
-    high-similarity-low-entailment match against an existing insight).
-
-    Returns only non-superseded rows so the operator's work queue is finite.
-    """
-    project = args.project if hasattr(args, "project") and args.project else None
-    conn = get_db()
-    sql = (
-        "SELECT id, project, type, confidence, "
-        "       substr(content, 1, 200) AS snippet, "
-        "       suspect_of, suspect_score, suspect_detected_at, "
-        "       created_at, updated_at "
-        "FROM insights "
-        "WHERE suspect_of IS NOT NULL AND superseded_by IS NULL"
-    )
-    params = []
-    if project:
-        sql += " AND project = ?"
-        params.append(project)
-    sql += " ORDER BY suspect_detected_at DESC LIMIT 200"
-    rows = conn.execute(sql, params).fetchall()
-    conn.close()
-    print(json.dumps({
-        "ok": True,
-        "count": len(rows),
-        "contradictions": [dict(r) for r in rows],
-    }))
-
-
 def cmd_audit_drift(args):
     """Find non-superseded insights whose content contains a stale claim.
 
@@ -2671,43 +2614,6 @@ def cmd_bulk_promote(args):
     conn.commit()
     conn.close()
     print(json.dumps({"ok": True, "promoted": promoted, "skipped": skipped}))
-
-
-def cmd_clear_suspect(args):
-    """Clear the contradiction-detector flag (suspect_of/reason/score) from an insight.
-
-    Use after `audit-contradictions` when the flagged pair is a FALSE POSITIVE
-    (different topics that the detector mistook for contradictions). This keeps
-    both insights live without forcing an arena adjudication that would
-    incorrectly supersede a valid one.
-
-    Phase 13 finding (2026-05-20): the Phase 9 contradiction detector has a
-    high false-positive rate. Manual triage is required; this command is the
-    "no, these don't actually contradict" path.
-    """
-    iid = int(args.id)
-    conn = get_db()
-    row = conn.execute("SELECT suspect_of FROM insights WHERE id = ?", (iid,)).fetchone()
-    if row is None:
-        print(json.dumps({"ok": False, "error": f"#{iid} not found"}))
-        conn.close()
-        return
-    if row["suspect_of"] is None:
-        print(json.dumps({"ok": True, "noop": True, "id": iid}))
-        conn.close()
-        return
-    now = datetime.now(timezone.utc).isoformat()
-    conn.execute(
-        """UPDATE insights
-           SET suspect_of = NULL, suspect_reason = NULL,
-               suspect_score = NULL, suspect_detected_at = NULL,
-               updated_at = ?
-           WHERE id = ?""",
-        (now, iid),
-    )
-    conn.commit()
-    conn.close()
-    print(json.dumps({"ok": True, "cleared": iid}))
 
 
 def cmd_supersede_chain(args):
@@ -2987,9 +2893,6 @@ def main():
     p = sub.add_parser("unsupersede", help="Reverse a supersede edge — restore insight to active")
     p.add_argument("id", type=int, help="Insight ID")
 
-    p = sub.add_parser("audit-contradictions", help="List unresolved contradiction-flagged insights")
-    p.add_argument("--project", help="Filter by project")
-
     p = sub.add_parser("audit-drift", help="Find non-superseded insights matching a stale pattern")
     p.add_argument("json", help='JSON: {"pattern":"198.51.100.7", "project":"myproject"}')
 
@@ -2997,9 +2900,6 @@ def main():
     p.add_argument("json", help='JSON: {"insight_ids":[...], "reason":"..."}')
 
     p = sub.add_parser("supersede-chain", help="Walk supersede chain; return canonical (live) ID")
-    p.add_argument("id", type=int, help="Insight ID")
-
-    p = sub.add_parser("clear-suspect", help="Clear contradiction-detector flag (false-positive)")
     p.add_argument("id", type=int, help="Insight ID")
 
     # Phase 4 Lifecycle & Hygiene
@@ -3065,11 +2965,9 @@ def main():
         "arena": cmd_arena,
         "supersede": cmd_supersede,
         "unsupersede": cmd_unsupersede,
-        "audit-contradictions": cmd_audit_contradictions,
         "audit-drift": cmd_audit_drift,
         "bulk-promote": cmd_bulk_promote,
         "supersede-chain": cmd_supersede_chain,
-        "clear-suspect": cmd_clear_suspect,
         # Phase 2 Embeddings
         "backfill-embeddings": cmd_backfill_embeddings,
         "backfill-falsifiers": cmd_backfill_falsifiers,

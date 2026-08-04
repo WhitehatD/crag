@@ -8,13 +8,13 @@ compatibility reference this descriptor.
 
 > **The descriptor is a generated artifact, and that is enforced.** The live
 > `apps/mcp/mcp-server.py` `tools/list` handler is the authoritative surface
-> (**23 tools**). `generate.py` spawns the server, reads its real `tools/list`
+> (**22 tools**). `generate.py` spawns the server, reads its real `tools/list`
 > response, and renders this file; `apps/mcp/tests/test_openmcp_spec_sync.py`
 > re-runs that render in CI and fails if the committed bytes differ. A tool
 > added, removed, renamed, re-described, or re-schema'd without a regeneration
 > cannot merge.
 
-## Tools (23 on the live MCP server)
+## Tools (22 on the live MCP server)
 
 | Tool | When to use |
 |---|---|
@@ -30,8 +30,7 @@ compatibility reference this descriptor.
 | `update` | Patch an insight **or** principle in place (confidence = principle-only) |
 | `supersede` | Retire an insight **or** principle in favour of a winner (same kind) |
 | `arena` | Adjudicate contradicting ID groups (1..N pairs; dry_run first) |
-| `clear_suspect` | Clear FALSE-POSITIVE contradiction flags (1..N pairs) |
-| `audit` | Review queues: `contradictions`, `grounding`, or `drift` (pattern required for drift) |
+| `audit` | Review queues: `grounding` or `drift` (pattern required for drift) |
 | `grounding` | Grounded-memory triage: `audit` -> `check` -> `clear`, plus `jobs` / `history` / `stats` |
 | `promote_insight` | 1 ID = promote to principle; 2+ IDs + content = distill |
 | `session_diary` | Append/read cross-session diary entries per project |

@@ -5,7 +5,7 @@
  *
  * A thin client of the crag-anchor daemon's GET /inbox aggregate endpoint.
  * Lists items awaiting a human decision — THE-LOOP v2's red list (failing
- * assertions) first, then human/agent-tier dispositions, contradictions,
+ * assertions) first, then human/agent-tier dispositions,
  * stale rules, and synced candidates — with id / kind / title / why.
  * Read-only: this command ships the cockpit VIEW only — approve/reject
  * mutation is via the console or MCP for now. `--json` prints the raw
@@ -30,7 +30,6 @@ const KIND_LABEL = {
   red_assertion: 'red assertion',
   t2_disposition: 'disposition (human)',
   t1_disposition: 'disposition (agent)',
-  contradiction: 'contradiction',
   stale_rule: 'stale rule',
   synced_candidate: 'synced candidate',
 };

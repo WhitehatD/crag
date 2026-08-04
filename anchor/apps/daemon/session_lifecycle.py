@@ -88,20 +88,19 @@ def build_session_start(conn, project: Optional[str] = None) -> dict:
     # "true-t2-ish": the items that genuinely await a human. A red (failing)
     # assertion ranks first — THE-LOOP v2's red list is the thing that blocks
     # trust in the loop itself — then human-required dispositions, then
-    # contradictions, then everything else. (Rewired 2026-08-03: the old
-    # "grounding_proposal" kind no longer exists — it was the retired
-    # grounding-v2 worker's output.)
+    # everything else. (Rewired 2026-08-03: the old "grounding_proposal" kind
+    # no longer exists — it was the retired grounding-v2 worker's output.
+    # The Phase 9 "contradiction" kind was deleted 2026-08-04 along with the
+    # detector that produced it.)
     def _rank(i: dict) -> int:
         k = i.get("kind")
         if k == "red_assertion":
             return 0
         if k == "t2_disposition":
             return 1
-        if k == "contradiction":
-            return 2
         if k == "t1_disposition":
-            return 3
-        return 4
+            return 2
+        return 3
 
     ranked = sorted(items, key=_rank)
     needs_you_top = [

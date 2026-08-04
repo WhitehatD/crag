@@ -211,8 +211,8 @@ def evaluate_hard_gates(content: str, type_: str, tags: Optional[str],
     """Run the HARD gates (schema + secret scan) in order. Returns a
     machine-readable reason string on FIRST failure, or None if both pass.
     Never raises — any internal error is treated as a pass (fail-open, same
-    doctrine as the mechanical falsifier/contradiction detectors elsewhere
-    in this codebase: a write_gate bug must never block a legitimate save)."""
+    doctrine as the mechanical falsifier detectors elsewhere in this
+    codebase: a write_gate bug must never block a legitimate save)."""
     try:
         verdict = check_schema(content, type_, tags, source_file, session_id, role)
         if not verdict.ok:

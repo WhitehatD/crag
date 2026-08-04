@@ -2,7 +2,7 @@
   "$schema": "https://openmcp.ai/schema/v1/descriptor.json",
   "name": "crag-anchor",
   "version": "0.4.0",
-  "description": "crag Anchor cross-session memory — 23 MCP tools (generated from the live mcp-server.py tools/list response; regenerate with packages/mcp-spec/generate.py).",
+  "description": "crag Anchor cross-session memory — 22 MCP tools (generated from the live mcp-server.py tools/list response; regenerate with packages/mcp-spec/generate.py).",
   "transport": "stdio",
   "tools": [
     {
@@ -496,43 +496,18 @@
       }
     },
     {
-      "name": "clear_suspect",
-      "description": "Mark flagged contradiction pairs as FALSE POSITIVES and clear them from the audit queue. Entries are {id} or {a_id, b_id}; use after reading both sides of each pair.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "pairs": {
-            "type": "array",
-            "minItems": 1,
-            "items": {
-              "type": "object"
-            },
-            "description": "Entries of shape {id} or {a_id, b_id}; per-entry reason optional"
-          },
-          "reason": {
-            "type": "string",
-            "description": "Default reason for entries that omit one"
-          }
-        },
-        "required": [
-          "pairs"
-        ]
-      }
-    },
-    {
       "name": "audit",
-      "description": "List open review queues. kind='contradictions': flagged pairs awaiting triage. kind='grounding': drifted-claim queue. kind='drift': insights matching a stale pattern (pattern required).",
+      "description": "List open review queues. kind='grounding': drifted-claim queue. kind='drift': insights matching a stale pattern (pattern required).",
       "inputSchema": {
         "type": "object",
         "properties": {
           "kind": {
             "type": "string",
             "enum": [
-              "contradictions",
               "grounding",
               "drift"
             ],
-            "description": "contradictions = suspect pairs; grounding = drifted claims; drift = stale-pattern scan"
+            "description": "grounding = drifted claims; drift = stale-pattern scan"
           },
           "project": {
             "type": "string",

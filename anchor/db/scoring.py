@@ -2,10 +2,9 @@
 
 Every tunable that governs how the engine ranks, verifies, promotes, decays,
 dedups, and grounds knowledge lived scattered across engine_daemon.py (3×
-duplicated hybrid weights + inline formula strings), engine-cli.py (decay
-factor/window), and contradiction.py (cosine/entail thresholds). This module
-collects them so a change lands in exactly one place and the daemon, the
-operator CLI, and the cron jobs all agree.
+duplicated hybrid weights + inline formula strings) and engine-cli.py (decay
+factor/window). This module collects them so a change lands in exactly one
+place and the daemon, the operator CLI, and the cron jobs all agree.
 
 Honesty tags on every constant:
   measured              — value backed by logged/measured evidence in the engine.
@@ -14,7 +13,6 @@ Honesty tags on every constant:
 Do NOT add behaviour here. This is data only. Importers:
   - apps/daemon/engine_daemon.py  (path-inserts db/ — see its sys.path.insert)
   - db/engine-cli.py              (same dir)
-  - db/contradiction.py          (re-exports its thresholds for reference)
   - db/lifecycle.py              (decay + resolvability share these)
 """
 from __future__ import annotations
@@ -84,11 +82,3 @@ DEDUP_JACCARD_THRESHOLD: float = 0.72  # unvalidated-heuristic — shingle fallb
 # engine_daemon.py's _liveness_stamp/_attach_stale_banner removal, same
 # commit). Dead code with dead callers, not a live-looking switch.
 
-
-# ---------------------------------------------------------------------------
-# Contradiction thresholds — re-exported from contradiction.py for reference /
-# single-place discovery. contradiction.py remains the authority (env-overridable
-# there); these mirror its NEW WS2 defaults so a reader finds all knobs here too.
-# ---------------------------------------------------------------------------
-CONTRA_COSINE_THRESHOLD: float = float(os.environ.get("CRAG_ANCHOR_CONTRA_COSINE", "0.70"))  # unvalidated-heuristic (WS2: 0.55→0.70)
-CONTRA_ENTAIL_THRESHOLD: float = float(os.environ.get("CRAG_ANCHOR_CONTRA_ENTAIL", "0.90"))  # unvalidated-heuristic (WS2: 0.70→0.90)
