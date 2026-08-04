@@ -109,10 +109,10 @@ provider = "openai"
 
 # Primary (cheap-tier) model for routine authoring/adjudication.
 # Env: CRAG_ANCHOR_GROUNDING_MODEL
-# DeepSeek via OpenRouter — the Stage B wiring that
-# db/tests/manual_smoke_deepseek_e2e.py was written against but which was
-# never actually applied. Slugs verified against OpenRouter's live
-# /api/v1/models catalogue on 2026-07-27:
+# DeepSeek via OpenRouter — the Stage B wiring that was written against a
+# manual smoke test (deleted 2026-08-04 with claim_layer's authoring
+# pipeline) but which was never actually applied. Slugs verified against
+# OpenRouter's live /api/v1/models catalogue on 2026-07-27:
 #   deepseek-v4-flash  $0.140/M in, $0.280/M out, 1M ctx   <- primary
 #   deepseek-v4-pro    $0.435/M in, $0.870/M out, 1M ctx   <- escalation
 # v4-flash beats v3.2 ($0.269/$0.400, 164K ctx) on BOTH price and context,
