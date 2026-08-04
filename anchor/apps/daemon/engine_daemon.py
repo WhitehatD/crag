@@ -100,22 +100,6 @@ except ImportError:
 import scoring  # WS2 T6 — single source of scoring/lifecycle constants
 import lifecycle  # WS2 T2/T3a — shared decay + falsifier-resolvability
 
-# Grounding v2 (A3): tier classification, recipe authoring, worker queue
-try:
-    import grounding_author as _grounding_author
-    from grounding_author import classify_tier as _classify_tier
-    from grounding_queue_v2 import enqueue_job as _gv2_enqueue_job
-    from grounding_queue_v2 import drain_one_job as _gv2_drain_one_job
-    import llm_client as _llm_client
-    import grounding_config as _grounding_config
-    import grounding_cost as _grounding_cost
-    _GROUNDING_V2 = True
-except ImportError as _gv2_err:
-    _GROUNDING_V2 = False
-    logger = None  # set up below; use print for this early warning
-    import builtins
-    builtins.print(f"[daemon] grounding v2 modules not found ({_gv2_err}) — running without Tier-B")
-
 # Claim rollup (2026-08-04: decompose/classify/author/persist deleted outright
 # -- dead write path, no live caller since 2026-07-31; see the deletion commit
 # for the inventory). What remains is claim liveness derivation only:
@@ -129,22 +113,6 @@ except ImportError as _cl_err:
     _CLAIM_LAYER = False
     import builtins
     builtins.print(f"[daemon] claim_layer (rollup) not found ({_cl_err}) — running without claim rollup")
-
-# Grounding v2's worker pool + sweep loop (Tier-B author/reground pipeline)
-# implement the volatility-TTL / aging-revalidating verdict design THE-LOOP v2
-# retires ("time is not evidence" — docs/THE-LOOP.md:501-502). Unlike the
-# claim-layer decomposer above, this pipeline was never gated — it started
-# unconditionally at every boot and spent real LLM calls continuously on a
-# design decided against three weeks earlier (found 2026-08-03 full-codebase
-# rot audit). OFF by default; set to re-enable only if something still
-# genuinely needs the legacy Tier-B author/resolve path during a migration
-# window. This does NOT gate grounding_queue_v2.py itself (confirmed live
-# infrastructure reused by capture/session_lifecycle/memory_sync/write_gate)
-# or Memory Sync's own candidate-promotion sweep, which piggybacks on the
-# same loop task but is an unrelated, still-live concern.
-_GROUNDING_V2_WORKERS_ENABLED = os.environ.get(
-    "CRAG_ANCHOR_GROUNDING_V2_WORKERS", ""
-).strip().lower() in ("1", "true", "yes", "on")
 
 # Memory Sync v1: cross-device principle sync with LOCAL re-verification.
 # "Insights and principles sync; truth does not." Fail-soft: absent module ->
@@ -1019,78 +987,23 @@ _INVALIDATION_RE = __import__("re").compile(
 )
 
 
-def _write_time_grounding_hooks(conn, insight_id: int, content: str) -> None:
-    """Apply Phase 25-D write-time effects after a new insight is saved.
+def _write_time_invalidation_hook(conn, insight_id: int, content: str) -> None:
+    """Apply write-time effects after a new insight is saved.
 
-    1. Volatility classify: set insights.volatility_class from content.
-    2. Falsifier derive: store the (auto-derived) falsifier from the strongest
-       entity_link so the groundskeeper can re-check this claim later.
-    3. Invalidation-verb parse: 'supersedes #N' / 'replaces #N' → execute
-       the supersede edge (set superseded_by=insight_id on the target insight).
-       Conservative: only explicit 'supersedes/replaces #N' numeric form.
-       Does NOT auto-supersede if target already has a superseded_by set.
+    Invalidation-verb parse: 'supersedes #N' / 'replaces #N' → execute the
+    supersede edge (set superseded_by=insight_id on the target insight).
+    Conservative: only explicit 'supersedes/replaces #N' numeric form. Does
+    NOT auto-supersede if target already has a superseded_by set.
+
+    2026-08-04: this function used to also do volatility classification and
+    falsifier derivation (Phase 25-D / Grounding v2) -- both deleted outright
+    in the same wave as the /ground/* endpoints (THE-LOOP's assertions model
+    replaced clock-derived liveness; the falsifier system itself measured
+    76% of its own stored falsifiers as no-ops, per docs/THE-LOOP.md).
     """
     if not content:
         return
 
-    # Compute grounding availability LOCALLY (gated on the falsifiers table so this
-    # is safe before/after migrate 023). Do NOT reference _do_recall's local flag.
-    grounding_on = _table_exists(conn, "falsifiers")
-
-    # --- 1. Volatility classification + 2. falsifier derivation ---
-    if grounding_on:
-        try:
-            vc = classify_volatility(content)
-            if vc:
-                conn.execute(
-                    "UPDATE insights SET volatility_class=? WHERE id=?", (vc, insight_id)
-                )
-        except Exception as _vc_err:
-            logger.debug("Phase 25-D: volatility classify failed for insight %s: %s",
-                         insight_id, _vc_err)
-        try:
-            # Grounding v2: classify Tier-A (mechanical existence) vs Tier-B (predicate).
-            # Tier-A: derive_falsifier as before; Tier-B: enqueue an 'author' job
-            # (zero added latency — the caller returns instantly).
-            if _GROUNDING_V2 and _table_exists(conn, "grounding_jobs"):
-                _ents = extract_entities(content)
-                _tier = _classify_tier(content, _ents)
-                if _tier == "A":
-                    fal = derive_falsifier(content)
-                    if fal.get("kind") and fal["kind"] != "none":
-                        now = datetime.now(timezone.utc).isoformat()
-                        _ground_upsert_falsifier(
-                            conn, "insight", insight_id, fal["kind"], fal.get("spec"),
-                            fal.get("entity"), fal.get("entity_type"),
-                            None, None, now, derived=1,
-                        )
-                        conn.execute(
-                            "UPDATE insights SET falsifier_id=(SELECT id FROM falsifiers "
-                            "WHERE claim_kind='insight' AND claim_id=?) WHERE id=?",
-                            (insight_id, insight_id),
-                        )
-                else:  # Tier-B: enqueue authoring
-                    _gv2_enqueue_job(conn, "insight", insight_id, "author", priority=5)
-            else:
-                # Legacy Tier-A path (grounding_jobs table not yet migrated)
-                fal = derive_falsifier(content)
-                if fal.get("kind") and fal["kind"] != "none":
-                    now = datetime.now(timezone.utc).isoformat()
-                    _ground_upsert_falsifier(
-                        conn, "insight", insight_id, fal["kind"], fal.get("spec"),
-                        fal.get("entity"), fal.get("entity_type"),
-                        None, None, now, derived=1,
-                    )
-                    conn.execute(
-                        "UPDATE insights SET falsifier_id=(SELECT id FROM falsifiers "
-                        "WHERE claim_kind='insight' AND claim_id=?) WHERE id=?",
-                        (insight_id, insight_id),
-                    )
-        except Exception as _fd_err:
-            logger.debug("Phase 25-D: falsifier derive failed for insight %s: %s",
-                         insight_id, _fd_err)
-
-    # --- 3. Invalidation-verb parse ---
     matched_any = False
     for m in _INVALIDATION_RE.finditer(content):
         target_id = int(m.group(1))
@@ -1219,12 +1132,11 @@ def _enrich_insight(conn, insight_id: int, content: str, project: Optional[str],
     except Exception as e:
         logger.warning("Entity extraction failed for insight %s: %s", insight_id, e)
 
-    # 3. Phase 25-D: write-time grounding hooks. Runs AFTER entity_links are
-    # populated so falsifier derivation can use them.
+    # 3. Write-time invalidation-verb parse ('supersedes #N' / 'replaces #N').
     try:
-        _write_time_grounding_hooks(conn, insight_id, content)
+        _write_time_invalidation_hook(conn, insight_id, content)
     except Exception as e:
-        logger.warning("Phase 25-D write-time hooks failed for insight %s: %s", insight_id, e)
+        logger.warning("write-time invalidation hook failed for insight %s: %s", insight_id, e)
 
     # 2026-08-04: the "Grounding v3 (Claim Layer)" narrative-decomposition
     # pipeline (P1-P5 classification, predicate authoring) and its claim-level
@@ -1699,113 +1611,28 @@ async def _retry_model_load_async(max_attempts: int = 10, interval_s: int = 60):
     )
 
 
-if _GROUNDING_V2:
-    # grounding_config.get_config() already merges stack.toml [grounding] +
-    # the same CRAG_ANCHOR_GROUNDING_WORKER_SLEEP/_CONCURRENCY env var names (env
-    # always wins there too) — Phase 1b single-source-of-truth seam.
-    _grounding_cfg_boot = _grounding_config.get_config()
-    _GROUNDING_WORKER_SLEEP_S: float = _grounding_cfg_boot.poll_interval_sec
-    _GROUNDING_WORKER_CONCURRENCY: int = _grounding_cfg_boot.worker_concurrency
-    _GROUNDING_MIN_CALL_INTERVAL_S: float = _grounding_cfg_boot.min_call_interval_sec
-else:
-    _GROUNDING_WORKER_SLEEP_S: float = float(
-        os.environ.get("CRAG_ANCHOR_GROUNDING_WORKER_SLEEP", "5")
-    )
-    _GROUNDING_WORKER_CONCURRENCY: int = int(
-        os.environ.get("CRAG_ANCHOR_GROUNDING_WORKER_CONCURRENCY", "2")
-    )
-    _GROUNDING_MIN_CALL_INTERVAL_S: float = float(
-        os.environ.get("CRAG_ANCHOR_GROUNDING_MIN_CALL_INTERVAL", "8")
-    )
+# Memory Sync promotion cadence. Was the grounding sweep's interval; the
+# grounding half of that loop is gone (2026-08-04) and only Memory Sync's
+# candidate promotion still rides this tick, so the env var name is kept
+# purely so an existing deployment's override keeps working.
+_MEMORY_SYNC_SWEEP_INTERVAL_S: float = float(
+    os.environ.get("CRAG_ANCHOR_GROUNDING_SWEEP_INTERVAL", "60")
+)
 
 
-async def _grounding_worker_loop(worker_id: int) -> None:
-    """Async grounding worker — drains the grounding_jobs queue.
+async def _memory_sync_promotion_loop() -> None:
+    """Promote synced Memory Sync CANDIDATES whose assertions now pass locally.
 
-    Mirrors the _decay_loop pattern: runs in asyncio background via
-    asyncio.create_task, executes blocking DB + subprocess work in the
-    thread pool executor, sleeps _GROUNDING_WORKER_SLEEP_S between drains
-    (shorter sleep after a job was processed, full sleep when idle).
-    Fail-open: any exception is logged and the loop continues.
+    2026-08-04: this was `_grounding_sweep_loop`, whose first half funnelled the
+    grounding_due=1 backlog into grounding_jobs via
+    grounding_resolve.sweep_flagged_claims. That half is deleted with the rest
+    of grounding (THE-LOOP's assertions replaced clock-derived liveness). The
+    Memory Sync promotion below always ran as an independent concern that merely
+    shared this loop's tick — it is now the loop's only job, hence the rename.
     """
     loop = asyncio.get_event_loop()
     while True:
         try:
-            if not (_GROUNDING_V2 and _GROUNDING_V2_WORKERS_ENABLED):
-                await asyncio.sleep(_GROUNDING_WORKER_SLEEP_S * 6)
-                continue
-
-            llm = _llm_client.get_client()
-
-            def _drain():
-                conn = get_db()
-                try:
-                    return _gv2_drain_one_job(conn, llm)
-                finally:
-                    conn.close()
-
-            did_work = await loop.run_in_executor(None, _drain)
-            # Pace LLM-calling drains: after a job was processed, wait
-            # _GROUNDING_MIN_CALL_INTERVAL_S before the next one so this
-            # background loop can't burst a rate-limit bucket it shares with
-            # an interactive session (or exhaust a shared plan quota).
-            # With worker_concurrency=1 this is the global call rate limit:
-            # ~1 job per interval. Idle -> normal poll sleep. Interval 0 falls
-            # back to a small sleep to avoid a busy loop.
-            if did_work:
-                await asyncio.sleep(
-                    _GROUNDING_MIN_CALL_INTERVAL_S if _GROUNDING_MIN_CALL_INTERVAL_S > 0 else 0.5
-                )
-            else:
-                await asyncio.sleep(_GROUNDING_WORKER_SLEEP_S)
-        except Exception as _we:
-            logger.warning("grounding_worker[%d]: unhandled error: %s", worker_id, _we)
-            await asyncio.sleep(_GROUNDING_WORKER_SLEEP_S)
-
-
-if _GROUNDING_V2:
-    _GROUNDING_SWEEP_INTERVAL_S: float = _grounding_cfg_boot.sweep_interval_sec
-    _GROUNDING_SWEEP_BATCH: int = _grounding_cfg_boot.sweep_batch
-else:
-    _GROUNDING_SWEEP_INTERVAL_S: float = float(
-        os.environ.get("CRAG_ANCHOR_GROUNDING_SWEEP_INTERVAL", "60")
-    )
-    _GROUNDING_SWEEP_BATCH: int = int(
-        os.environ.get("CRAG_ANCHOR_GROUNDING_SWEEP_BATCH", "10")
-    )
-
-
-async def _grounding_sweep_loop() -> None:
-    """Proactively funnel the EXISTING grounding_due=1 backlog into the job
-    queue (author/reground), one bounded batch per claim_kind per tick.
-
-    Before this loop, the only thing that ever enqueued author/reground work
-    for a flagged claim was that claim happening to surface in a live /recall
-    call with an aging/stale/unverified liveness verdict — most of the 449
-    flagged claims (2026-07-05) never get recalled, so they never got
-    enqueued at all ("reground barely runs": 5 real verdicts/24h vs 3948
-    author-nulls). This loop drains that backlog directly via
-    grounding_resolve.sweep_flagged_claims, bounded by _GROUNDING_SWEEP_BATCH
-    per tick per claim_kind so a large backlog doesn't thundering-herd the
-    LLM. Idempotent — the grounding_jobs pending-dedup index means re-sweeping
-    an already-queued claim is a no-op.
-    """
-    loop = asyncio.get_event_loop()
-    while True:
-        try:
-            if _GROUNDING_V2 and _GROUNDING_V2_WORKERS_ENABLED:
-                def _sweep():
-                    conn = get_db()
-                    try:
-                        import grounding_resolve
-                        return grounding_resolve.sweep_flagged_claims(conn, limit=_GROUNDING_SWEEP_BATCH)
-                    finally:
-                        conn.close()
-
-                n = await loop.run_in_executor(None, _sweep)
-                if n:
-                    logger.info("grounding sweep: enqueued %d job(s) from flagged backlog", n)
-
             # Memory Sync v1: promote synced CANDIDATES whose assertions have
             # now passed on THIS device ('truth does not sync' — only local
             # verification flips sync_status 'candidate' -> NULL). Bounded,
@@ -1839,10 +1666,10 @@ async def _grounding_sweep_loop() -> None:
                 except Exception as _pe:
                     logger.debug("memory sync: candidate promotion sweep failed: %s", _pe)
 
-            await asyncio.sleep(_GROUNDING_SWEEP_INTERVAL_S)
+            await asyncio.sleep(_MEMORY_SYNC_SWEEP_INTERVAL_S)
         except Exception as _se:
-            logger.warning("grounding_sweep_loop: unhandled error: %s", _se)
-            await asyncio.sleep(_GROUNDING_SWEEP_INTERVAL_S)
+            logger.warning("memory_sync_promotion_loop: unhandled error: %s", _se)
+            await asyncio.sleep(_MEMORY_SYNC_SWEEP_INTERVAL_S)
 
 
 async def _capture_task_loop():
@@ -1972,46 +1799,14 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_assertion_sweep_loop())  # THE-LOOP v2 step 2 — background reverify
         logger.info("assertion sweep loop started (interval=%ss batch=%d)",
                    _ASSERTIONS_SWEEP_INTERVAL_S, _ASSERTIONS_SWEEP_BATCH)
-    if _GROUNDING_V2:
-        # Startup recovery: a previous process that died mid-job leaves rows
-        # stuck in status='running' forever (observed 2026-07-06: 2 jobs from
-        # the prior day). Reset them to pending before workers start. Kept
-        # UNCONDITIONAL (not gated by _GROUNDING_V2_WORKERS_ENABLED below) —
-        # grounding_queue_v2 is shared job-queue infrastructure reused by
-        # capture/session_lifecycle/memory_sync/write_gate, so orphan cleanup
-        # stays useful even with the legacy author/resolve workers disabled.
-        def _recover():
-            conn = get_db()
-            try:
-                import grounding_queue_v2
-                return grounding_queue_v2.recover_orphaned_jobs(conn)
-            finally:
-                conn.close()
-        try:
-            recovered = await loop.run_in_executor(None, _recover)
-            if recovered:
-                logger.info("startup: recovered %d orphaned grounding job(s)", recovered)
-        except Exception as _rexc:
-            logger.warning("startup: orphaned-job recovery failed: %s", _rexc)
-        # Worker pool + sweep loop implement the Tier-B author/reground
-        # pipeline THE-LOOP v2 retires — OFF by default (see
-        # _GROUNDING_V2_WORKERS_ENABLED above). Confirmed 2026-08-03: these
-        # started unconditionally at every boot and ran continuously,
-        # spending real LLM calls on a design decided against three weeks
-        # earlier.
-        if _GROUNDING_V2_WORKERS_ENABLED:
-            for _wid in range(_GROUNDING_WORKER_CONCURRENCY):
-                asyncio.create_task(_grounding_worker_loop(_wid))
-            asyncio.create_task(_grounding_sweep_loop())  # A5 — autoresolve backlog sweep
-            logger.info("grounding v2 workers started (concurrency=%d)", _GROUNDING_WORKER_CONCURRENCY)
-        else:
-            # Sweep loop still starts even when workers are disabled — it also
-            # drives Memory Sync's independent candidate-promotion pass (see
-            # _grounding_sweep_loop's internal _MEMORY_SYNC branch, unaffected
-            # by this flag).
-            asyncio.create_task(_grounding_sweep_loop())
-            logger.info("grounding v2 workers DISABLED (CRAG_ANCHOR_GROUNDING_V2_WORKERS unset) — "
-                        "sweep loop still runs for Memory Sync candidate promotion only")
+    # 2026-08-04: grounding-v2 (Tier-A/B author/reground worker pool, its
+    # startup orphaned-job recovery, and the grounding half of the sweep loop)
+    # deleted outright with the /ground/* endpoints -- THE-LOOP v2's
+    # assertions model replaced clock-derived liveness. Memory Sync's
+    # candidate-promotion pass never depended on any of that; it only shared
+    # the sweep loop's tick, so it keeps its own unconditional task.
+    if _MEMORY_SYNC:
+        asyncio.create_task(_memory_sync_promotion_loop())
     # REV 6/8 — in-process autonomic capture task. Stored (not fire-and-forget)
     # so it can be cancelled cleanly on shutdown. Gated by config inside the loop.
     _capture_task = None
@@ -2414,66 +2209,6 @@ class VerifyPrincipleBody(BaseModel):
 
 
 # --- Phase 25: Grounded Memory ---
-class GroundEnqueueBody(BaseModel):
-    """Flag a claim for re-grounding. Used by every trigger (recall Tier-2, git
-    hooks, file-watch, periodic). Cheap upsert — sets grounding_due + a queue row."""
-    claim_kind: str = "insight"          # insight | principle
-    claim_id: int
-    reason: str = "trigger"              # falsifier_fail | source_changed | volatile_stale | trigger:<class>
-    trigger_src: Optional[str] = None    # recall | git | file-watch | periodic | cron | write
-    detail: Optional[str] = None
-
-
-class GroundEnqueueBySourceBody(BaseModel):
-    """In-repo git trigger (Phase 25-C): a post-merge hook posts the paths changed
-    by a merge/pull; the daemon maps each path -> claims (via source_file +
-    file/path entity_links) and flags them. Server-side mapping so the hook stays
-    a dumb fail-soft one-liner."""
-    paths: list[str]
-    trigger_src: Optional[str] = "git"
-    reason: Optional[str] = "source_changed"
-    detail: Optional[str] = None
-    cap: Optional[int] = 100             # bound blast radius on broad/common paths
-
-
-class GroundRecordBody(BaseModel):
-    """The groundskeeper cron posts a falsifier RESULT here (it runs the probe in
-    its own process; the daemon never does network/disk I/O). pass → re-ground;
-    fail → flag (never auto-demote — that's the agent's call).
-
-    Grounding v2 (A3): additionally accepts verdict/reasoning/evidence from the
-    in-daemon LLM adjudication worker.  When these are provided, a
-    grounding_history row is appended (append-only chain-of-thought trail).
-    """
-    claim_kind: str = "insight"
-    claim_id: int
-    kind: str                            # endpoint|grep_config|path_exists|grep_symbol|query|none
-    spec: Optional[str] = None
-    entity: Optional[str] = None
-    entity_type: Optional[str] = None
-    result: str                          # pass | fail | error | skip
-    detail: Optional[str] = None
-    grounded_against: Optional[str] = None  # sha / probe-hash on pass
-    trigger_src: Optional[str] = "cron"
-    # v2 fields (optional — backwards-compatible)
-    verdict: Optional[str] = None        # pass | fail | uncertain  (LLM adjudication)
-    reasoning: Optional[str] = None      # LLM chain-of-thought (persisted, never discarded)
-    evidence: Optional[str] = None       # verbatim step output that drove the verdict
-    recipe_version: Optional[int] = None
-
-
-class GroundClearBody(BaseModel):
-    """Agent resolves a grounding_queue row. resolution: 'verified' (claim re-grounded,
-    closes row + stamps grounded_at) | 'dismissed' (false-positive falsifier) | 'noted'
-    (acted via supersede/verify_insight elsewhere). NEVER mutates confidence here —
-    demotion uses verify_insight/supersede (detection != resolution, #2194)."""
-    claim_kind: str = "insight"
-    claim_id: int
-    resolution: str = "verified"         # verified | dismissed | noted
-    grounded_against: Optional[str] = None
-    reason: Optional[str] = None
-
-
 class TokenRecordBody(BaseModel):
     """Record token usage for a session (post-start cost ledger entry)."""
     project: str
@@ -4295,790 +4030,9 @@ async def arena_batch(body: ArenaBatchBody, request: Request):
 # never mutates confidence — detection != resolution (#2194).
 # ===========================================================================
 
-def _ground_tbl(claim_kind: str) -> Optional[str]:
-    # 2026-08-03 (migration 037 + 039): `principles` collapsed into rule-marked
-    # insights (is_rule=1) -- both kinds now resolve to the same table. Mirrors
-    # the identical fix already applied in grounding_resolve.py's `_tbl()`.
-    # Callers passing claim_kind='principle' carry an id that migration 039
-    # remapped into insight-id space (grounding_queue/falsifiers/
-    # grounding_history/resolution_proposals) -- do NOT reintroduce a
-    # "principles" branch here even if it looks harmless; that is exactly the
-    # bug 039 fixed (see anchor/db/migrations/039_remap_principle_claim_ids.py).
-    return "insights" if claim_kind in ("insight", "principle") else None
-
-
-def _ground_enqueue_row(conn, claim_kind, claim_id, reason, trigger_src, detail, now):
-    """Upsert an OPEN grounding_queue row (dedup) + set the claim's grounding_due flag."""
-    tbl = _ground_tbl(claim_kind)
-    if not tbl:
-        return False
-    existing = conn.execute(
-        "SELECT id FROM grounding_queue WHERE claim_kind=? AND claim_id=? AND status='open'",
-        (claim_kind, claim_id),
-    ).fetchone()
-    if existing:
-        conn.execute(
-            "UPDATE grounding_queue SET reason=?, trigger_src=?, detail=?, enqueued_at=? WHERE id=?",
-            (reason, trigger_src, detail, now, existing["id"]),
-        )
-    else:
-        conn.execute(
-            "INSERT INTO grounding_queue (claim_kind, claim_id, reason, trigger_src, detail, status, enqueued_at) "
-            "VALUES (?,?,?,?,?, 'open', ?)",
-            (claim_kind, claim_id, reason, trigger_src, detail, now),
-        )
-    conn.execute(f"UPDATE {tbl} SET grounding_due = 1 WHERE id = ?", (claim_id,))
-    return True
-
-
-def _ground_upsert_falsifier(conn, claim_kind, claim_id, fkind, spec, entity, entity_type,
-                             result, detail, now, derived=1):
-    """Upsert the (one) falsifier row for a claim with the latest run result."""
-    existing = conn.execute(
-        "SELECT id FROM falsifiers WHERE claim_kind=? AND claim_id=?",
-        (claim_kind, claim_id),
-    ).fetchone()
-    if existing:
-        conn.execute(
-            "UPDATE falsifiers SET kind=?, spec=?, entity=?, entity_type=?, derived=?, "
-            "last_run_at=?, last_result=?, last_detail=?, updated_at=? WHERE id=?",
-            (fkind, spec, entity, entity_type, derived, now, result, detail, now, existing["id"]),
-        )
-        return existing["id"]
-    cur = conn.execute(
-        "INSERT INTO falsifiers (claim_kind, claim_id, kind, spec, entity, entity_type, derived, "
-        "last_run_at, last_result, last_detail, created_at, updated_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-        (claim_kind, claim_id, fkind, spec, entity, entity_type, derived, now, result, detail, now, now),
-    )
-    return cur.lastrowid
-
-
-def _ground_audit_inline(conn, action, claim_kind, claim_id, payload, result, note):
-    """Best-effort operator_audit_log write (Phase 25 actions)."""
-    try:
-        conn.execute(
-            "INSERT INTO operator_audit_log (created_at, actor, action, target_class, target_id, payload, result, note) "
-            "VALUES (?, 'groundskeeper', ?, ?, ?, ?, ?, ?)",
-            (_utcnow_iso(), action, claim_kind, str(claim_id), json.dumps(payload), json.dumps(result), note),
-        )
-    except Exception:
-        pass
-
-
-@app.post("/ground/enqueue")
-async def ground_enqueue(body: GroundEnqueueBody):
-    """Flag a claim for re-grounding (used by every trigger class). Idempotent."""
-    if not _ground_tbl(body.claim_kind):
-        return JSONResponse(status_code=422, content={"ok": False, "error": "claim_kind must be insight|principle"})
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "grounding_queue"):
-                return {"ok": False, "error": "grounding not migrated (run crag-anchor-cli migrate)"}
-            now = datetime.now(timezone.utc).isoformat()
-            ok = _ground_enqueue_row(conn, body.claim_kind, body.claim_id, body.reason,
-                                     body.trigger_src, body.detail, now)
-            conn.commit()
-            return {"ok": ok, "claim_kind": body.claim_kind, "claim_id": body.claim_id, "enqueued": ok}
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
-@app.post("/ground/enqueue_by_source")
-async def ground_enqueue_by_source(body: GroundEnqueueBySourceBody):
-    """In-repo git trigger: map changed file paths -> affected claims, flag them.
-    Fail-soft from the caller's side; bounded by `cap` to avoid broad-path blast."""
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "grounding_queue"):
-                return {"ok": False, "error": "grounding not migrated (run crag-anchor-cli migrate)"}
-            now = datetime.now(timezone.utc).isoformat()
-            ins: set[int] = set()
-            prin: set[int] = set()
-            for raw in (body.paths or []):
-                p = (raw or "").replace("\\", "/").strip()
-                if not p:
-                    continue
-                suffix = "%" + p              # repo-relative suffix match (precise for git paths)
-                base = "%" + p.rsplit("/", 1)[-1]
-                # source_file on insights (suffix match)
-                for (iid,) in conn.execute(
-                    "SELECT id FROM insights WHERE status='active' AND source_file IS NOT NULL "
-                    "AND source_file LIKE ?", (suffix,)).fetchall():
-                    ins.add(iid)
-                # file/path entity_links (suffix or basename)
-                for r in conn.execute(
-                    "SELECT insight_id, principle_id FROM entity_links "
-                    "WHERE entity_type IN ('file','path') AND (entity LIKE ? OR entity LIKE ?)",
-                    (suffix, base)).fetchall():
-                    if r["insight_id"]:
-                        ins.add(r["insight_id"])
-                    if r["principle_id"]:
-                        prin.add(r["principle_id"])
-            cap = max(1, int(body.cap or 100))
-            enq = 0
-            for cid in list(ins)[:cap]:
-                if _ground_enqueue_row(conn, "insight", cid, body.reason, body.trigger_src, body.detail, now):
-                    enq += 1
-            for cid in list(prin)[:cap]:
-                if _ground_enqueue_row(conn, "principle", cid, body.reason, body.trigger_src, body.detail, now):
-                    enq += 1
-            conn.commit()
-            return {"ok": True, "matched_insights": len(ins), "matched_principles": len(prin), "enqueued": enq}
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
-@app.get("/ground/candidates")
-async def ground_candidates(limit: int = 50, project: Optional[str] = None,
-                            topology_stale_days: int = 30,
-                            cold_only: bool = False):
-    """The cron fetches its work list: claims flagged grounding_due=1 PLUS a sweep
-    of topology claims that are unverified or stale. Returns each with a derived
-    falsifier (the cron runs the probe). No-VCS repos are covered by this sweep.
-
-    cold_only=True (Grounding v2): exclude claims that already have a pending or
-    running job in grounding_jobs — the recall-trigger owns those (hot claims). The
-    groundskeeper becomes the COLD-CLAIM BACKSTOP: it only processes claims that
-    the recall-path has not already dispatched. Each candidate also carries a 'tier'
-    field ('A'|'B') derived from the stored falsifier, so the groundskeeper can route
-    Tier-A for local mechanical probing and Tier-B to the agentic queue.
-    """
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "grounding_queue"):
-                return {"ok": False, "error": "grounding not migrated"}
-            cutoff = (datetime.now(timezone.utc) - timedelta(days=topology_stale_days)).isoformat()
-            proj_i = " AND (project = ? OR project IS NULL)" if project else ""
-
-            # cold_only filter: exclude (claim_kind, claim_id) pairs that already have
-            # a pending or running job in grounding_jobs. Implemented as a NOT EXISTS
-            # subquery so we never need to load the full jobs table client-side.
-            cold_i = (
-                " AND NOT EXISTS (SELECT 1 FROM grounding_jobs gj"
-                " WHERE gj.claim_kind='insight' AND gj.claim_id=insights.id"
-                " AND gj.status IN ('pending','running'))"
-                if cold_only and _GROUNDING_V2 and _table_exists(conn, "grounding_jobs")
-                else ""
-            )
-            # 2026-08-03 (migration 037): the separate `principle` branch that
-            # used to scan a distinct `principles` table is gone — a rule is
-            # now an insight (is_rule=1), already covered by sql_i below. A
-            # second pass over the same table would just double the
-            # candidates for anything grounding_due there.
-            out = []
-            sql_i = (
-                "SELECT id, project, content, source_file, volatility_class, grounded_at, grounding_due "
-                "FROM insights WHERE superseded_by IS NULL AND (status IS NULL OR status='active') "
-                "AND (grounding_due = 1 OR (volatility_class='topology' AND (grounded_at IS NULL OR grounded_at < ?)))"
-                + proj_i + cold_i +
-                " ORDER BY grounding_due DESC, COALESCE(last_recalled_at,'') DESC LIMIT ?"
-            )
-            pi = [cutoff] + ([project] if project else []) + [limit]
-            for r in conn.execute(sql_i, pi).fetchall():
-                out.append(("insight", r))
-
-            cands = []
-            for kind, r in out[:limit]:
-                fr = conn.execute(
-                    "SELECT kind, spec, entity, entity_type, tier FROM falsifiers WHERE claim_kind=? AND claim_id=?",
-                    (kind, r["id"]),
-                ).fetchone()
-                if fr:
-                    fal = {"kind": fr["kind"], "spec": fr["spec"], "entity": fr["entity"],
-                           "entity_type": fr["entity_type"]}
-                    tier = fr["tier"] or "A"  # pre-v26 rows have tier=NULL, treat as Tier-A
-                else:
-                    fal = derive_falsifier(r["content"] or "")
-                    tier = "A"  # un-authored claims are Tier-A until worker runs
-                cands.append({
-                    "claim_kind": kind, "claim_id": r["id"], "project": r["project"],
-                    "volatility_class": r["volatility_class"], "grounded_at": r["grounded_at"],
-                    "grounding_due": bool(r["grounding_due"]), "source_file": r["source_file"],
-                    "falsifier": fal,
-                    "tier": tier,
-                })
-            return {"ok": True, "count": len(cands), "candidates": cands,
-                    "cold_only": cold_only}
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
-class GroundJobsEnqueueBody(BaseModel):
-    """Enqueue a Tier-B claim into grounding_jobs (v2 worker pool). Used by the
-    groundskeeper as a dispatcher when it encounters a Tier-B candidate — it does
-    NOT probe locally; the daemon's worker pool + adjudicator owns Tier-B verdicts."""
-    claim_kind: str = "insight"   # insight | principle
-    claim_id: int
-    job_type: str = "reground"    # reground | author
-    priority: int = 3             # groundskeeper backstop is lower priority than recall-trigger (5)
-
-
-@app.post("/ground/jobs/enqueue")
-async def ground_jobs_enqueue(body: GroundJobsEnqueueBody):
-    """Groundskeeper dispatch: enqueue a Tier-B claim into the v2 worker pool.
-    Idempotent (INSERT OR IGNORE — dedup partial index prevents double-enqueue).
-    Returns {ok, inserted, claim_kind, claim_id, job_type}."""
-    if not _ground_tbl(body.claim_kind):
-        return JSONResponse(status_code=422, content={"ok": False, "error": "claim_kind must be insight|principle"})
-    if body.job_type not in ("reground", "author"):
-        return JSONResponse(status_code=422, content={"ok": False, "error": "job_type must be reground|author"})
-    if not _GROUNDING_V2:
-        return {"ok": False, "error": "grounding_v2 not enabled"}
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "grounding_jobs"):
-                return {"ok": False, "error": "grounding_jobs table missing (run crag-anchor-cli migrate)"}
-            inserted = _gv2_enqueue_job(conn, body.claim_kind, body.claim_id,
-                                        body.job_type, priority=body.priority)
-            conn.commit()
-            return {"ok": True, "inserted": inserted,
-                    "claim_kind": body.claim_kind, "claim_id": body.claim_id,
-                    "job_type": body.job_type}
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
-@app.post("/ground/record")
-async def ground_record(body: GroundRecordBody):
-    """The cron posts a falsifier RESULT. pass → re-ground (grounded_at=now, clear
-    flag, resolve queue). fail → flag (grounding_due=1 + open queue row). error/skip
-    → record only. NEVER mutates confidence (the agent decides demotion)."""
-    if not _ground_tbl(body.claim_kind):
-        return JSONResponse(status_code=422, content={"ok": False, "error": "claim_kind must be insight|principle"})
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "falsifiers"):
-                return {"ok": False, "error": "grounding not migrated"}
-            tbl = _ground_tbl(body.claim_kind)
-            now = datetime.now(timezone.utc).isoformat()
-            _ground_upsert_falsifier(conn, body.claim_kind, body.claim_id, body.kind, body.spec,
-                                     body.entity, body.entity_type, body.result, body.detail, now)
-            if body.result == "pass":
-                ga = body.grounded_against or f"probe:{body.kind}@{now[:19]}"
-                conn.execute(f"UPDATE {tbl} SET grounded_at=?, grounded_against=?, grounding_due=0 WHERE id=?",
-                             (now, ga, body.claim_id))
-                conn.execute(
-                    "UPDATE grounding_queue SET status='resolved', resolved_at=?, resolved_by='cron', "
-                    "resolution='falsifier_pass' WHERE claim_kind=? AND claim_id=? AND status='open'",
-                    (now, body.claim_kind, body.claim_id),
-                )
-            elif body.result == "fail":
-                _ground_enqueue_row(conn, body.claim_kind, body.claim_id, "falsifier_fail",
-                                    body.trigger_src or "cron", (body.detail or "")[:500], now)
-            conn.commit()
-            _ground_audit_inline(conn, "ground_record", body.claim_kind, body.claim_id,
-                                 {"kind": body.kind, "result": body.result},
-                                 {"result": body.result}, (body.detail or "")[:200])
-            conn.commit()
-            # Grounding v2 (A3): if verdict/reasoning/evidence provided, append history row.
-            if _GROUNDING_V2 and body.verdict and _table_exists(conn, "grounding_history"):
-                try:
-                    from grounding_queue_v2 import append_history as _append_history
-                    _append_history(
-                        conn, body.claim_kind, body.claim_id,
-                        "reground", body.verdict, body.reasoning,
-                        body.evidence, body.recipe_version,
-                    )
-                    conn.commit()
-                except Exception as _he:
-                    logger.debug("ground_record: grounding_history append failed: %s", _he)
-            return {"ok": True, "claim_kind": body.claim_kind, "claim_id": body.claim_id, "result": body.result}
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
-@app.get("/ground/audit")
-async def ground_audit(project: Optional[str] = None, limit: int = 50):
-    """The agent's review queue. Open grounding_queue
-    rows joined to claim snippets. Resolve with verify_insight/supersede + /ground/clear."""
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "grounding_queue"):
-                return {"ok": True, "count": 0, "queue": []}
-            rows = conn.execute(
-                "SELECT id, claim_kind, claim_id, reason, trigger_src, detail, enqueued_at "
-                "FROM grounding_queue WHERE status='open' ORDER BY enqueued_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-            queue = []
-            for q in rows:
-                tbl = _ground_tbl(q["claim_kind"])
-                claim = conn.execute(
-                    f"SELECT id, project, content, confidence, volatility_class, grounded_at FROM {tbl} WHERE id=?",
-                    (q["claim_id"],),
-                ).fetchone() if tbl else None
-                if claim is None:
-                    continue
-                if project and claim["project"] is not None and claim["project"] != project:
-                    continue
-                fr = conn.execute(
-                    "SELECT kind, spec, last_result, last_detail FROM falsifiers WHERE claim_kind=? AND claim_id=?",
-                    (q["claim_kind"], q["claim_id"]),
-                ).fetchone()
-                queue.append({
-                    "queue_id": q["id"], "claim_kind": q["claim_kind"], "claim_id": q["claim_id"],
-                    "reason": q["reason"], "trigger_src": q["trigger_src"], "enqueued_at": q["enqueued_at"],
-                    "project": claim["project"], "confidence": claim["confidence"],
-                    "volatility_class": claim["volatility_class"], "grounded_at": claim["grounded_at"],
-                    "snippet": (claim["content"] or "")[:240],
-                    "falsifier": ({"kind": fr["kind"], "spec": fr["spec"],
-                                   "last_result": fr["last_result"],
-                                   # truncate: probe output can be arbitrarily long and this
-                                   # queue is loaded into agent context (WS5 residual fix)
-                                   "last_detail": (fr["last_detail"] or "")[:160]} if fr
-                                  else derive_falsifier(claim["content"] or "")),
-                })
-            return {"ok": True, "count": len(queue), "queue": queue}
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
-@app.get("/ground/check")
-async def ground_check(claim_kind: str = "insight", claim_id: int = 0):
-    """Return a claim + its derived falsifier + liveness so the agent can RUN the
-    falsifier (via Bash) and resolve. The daemon never runs the probe itself."""
-    tbl = _ground_tbl(claim_kind)
-    if not tbl:
-        return JSONResponse(status_code=422, content={"ok": False, "error": "claim_kind must be insight|principle"})
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            grounding_on = _table_exists(conn, "falsifiers")
-            row = conn.execute(
-                f"SELECT id, project, content, source_file, confidence FROM {tbl} WHERE id=?",
-                (claim_id,),
-            ).fetchone()
-            if row is None:
-                return {"ok": False, "error": f"{claim_kind} {claim_id} not found"}
-            fr = conn.execute(
-                "SELECT kind, spec, entity, entity_type, last_result, last_detail, last_run_at "
-                "FROM falsifiers WHERE claim_kind=? AND claim_id=?",
-                (claim_kind, claim_id),
-            ).fetchone() if grounding_on else None
-            fal = dict(fr) if fr else derive_falsifier(row["content"] or "")
-            # 2026-08-04: the retired liveness/staleness verdict (aging/
-            # revalidating/stale, THE-LOOP.md's own "retired" vocabulary) is
-            # no longer computed anywhere -- see /recall's identical removal.
-            # This whole /ground/* endpoint family belongs to the same
-            # generation and is scoped for full removal separately (needs its
-            # own live-caller audit: grounding_jobs/grounding_queue back some
-            # genuinely-live session-lifecycle/capture-pipeline paths per
-            # grounding_queue_v2.py, so it cannot be blanket-deleted without
-            # checking each one, same discipline as the migration-037 repair).
-            return {
-                "ok": True, "claim_kind": claim_kind, "claim_id": claim_id,
-                "project": row["project"], "content": row["content"],
-                "source_file": row["source_file"], "confidence": row["confidence"],
-                "volatility_class": classify_volatility(row["content"] or ""),
-                "falsifier": fal,
-                "hint": "Run the falsifier (read-only) via Bash; then verify_insight(stale) / supersede / "
-                        "update_principle to fix, and clear_grounding to close the queue row.",
-            }
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
-@app.post("/ground/clear")
-async def ground_clear(body: GroundClearBody):
-    """Agent closes a grounding_queue row. 'verified' re-stamps grounded_at;
-    'dismissed' = false-positive falsifier; 'noted' = handled via supersede/verify
-    elsewhere. NEVER changes confidence here (#2194 detection != resolution)."""
-    tbl = _ground_tbl(body.claim_kind)
-    if not tbl:
-        return JSONResponse(status_code=422, content={"ok": False, "error": "claim_kind must be insight|principle"})
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "grounding_queue"):
-                return {"ok": False, "error": "grounding not migrated"}
-            now = datetime.now(timezone.utc).isoformat()
-            status = "dismissed" if body.resolution == "dismissed" else "resolved"
-            n = conn.execute(
-                "UPDATE grounding_queue SET status=?, resolved_at=?, resolved_by='agent', resolution=? "
-                "WHERE claim_kind=? AND claim_id=? AND status='open'",
-                (status, now, body.resolution, body.claim_kind, body.claim_id),
-            ).rowcount
-            if body.resolution == "verified":
-                ga = body.grounded_against or f"agent-verified@{now[:19]}"
-                conn.execute(f"UPDATE {tbl} SET grounded_at=?, grounded_against=?, grounding_due=0 WHERE id=?",
-                             (now, ga, body.claim_id))
-            elif body.resolution == "dismissed":
-                conn.execute(f"UPDATE {tbl} SET grounding_due=0 WHERE id=?", (body.claim_id,))
-            conn.commit()
-            _ground_audit_inline(conn, "ground_clear", body.claim_kind, body.claim_id,
-                                 {"resolution": body.resolution}, {"closed": n}, body.reason)
-            conn.commit()
-            return {"ok": True, "claim_kind": body.claim_kind, "claim_id": body.claim_id,
-                    "resolution": body.resolution, "closed": n}
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
-@app.post("/admin/reconcile_grounding")
-async def reconcile_grounding(project: Optional[str] = None):
-    """WS2 T3c — drain the flag/queue divergence (949 flags vs 9 queue rows).
-
-    Idempotent. For every claim with grounding_due=1:
-      1) if its falsifier FAILS the resolvability predicate (or is absent) →
-         clear grounding_due (return it to an honest 'unverified'), and resolve
-         any dangling open queue row for it.
-      2) else (resolvable) → ensure exactly one OPEN grounding_queue row exists.
-      3) already-consistent (resolvable + queued) → counted, untouched.
-
-    Returns {ok, cleared, enqueued, already_consistent}. Every mutation audited.
-    """
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "grounding_queue"):
-                return {"ok": False, "error": "grounding not migrated"}
-            now = datetime.now(timezone.utc).isoformat()
-            cleared = 0
-            enqueued = 0
-            already = 0
-
-            # 2026-08-03 (migration 037): the separate "principle" pass that
-            # used to scan a distinct `principles` table is gone -- a rule is
-            # now an insight (is_rule=1), already covered by the "insight"
-            # pass below. A second pass over the same table would just
-            # double the reconcile work for anything grounding_due there.
-            for kind, tbl in (("insight", "insights"),):
-                proj = " AND (project = ? OR project IS NULL)" if project else ""
-                params = ([project] if project else [])
-                rows = conn.execute(
-                    f"SELECT id, content FROM {tbl} WHERE grounding_due = 1"
-                    f" AND superseded_by IS NULL{proj}",
-                    params,
-                ).fetchall()
-                for r in rows:
-                    cid = r["id"]
-                    # RE-DERIVE from current rules (WS5 quality fix): the stored
-                    # falsifier may predate the entity quality gates (k8s vocab
-                    # domains, Java packages, negated/hallucinated endpoints).
-                    # If the re-derivation differs, update the stored row so the
-                    # groundskeeper probes the corrected spec.
-                    d = derive_falsifier(r["content"] or "")
-                    fkind, fspec, fet = d.get("kind"), d.get("spec"), d.get("entity_type")
-                    fr = conn.execute(
-                        "SELECT id, kind, spec, entity_type FROM falsifiers WHERE claim_kind=? AND claim_id=?",
-                        (kind, cid),
-                    ).fetchone()
-                    if fr and (fr["kind"], fr["spec"]) != (fkind, fspec):
-                        if fkind == "none":
-                            conn.execute(
-                                "DELETE FROM falsifiers WHERE id=?", (fr["id"],))
-                        else:
-                            conn.execute(
-                                "UPDATE falsifiers SET kind=?, spec=?, entity=?, entity_type=?, "
-                                "last_run_at=NULL, last_result=NULL, last_detail=NULL WHERE id=?",
-                                (fkind, fspec, d.get("entity"), fet, fr["id"]))
-
-                    if lifecycle.falsifier_resolvable(fkind, fspec, fet):
-                        # Ensure an open queue row exists; count consistency.
-                        open_row = conn.execute(
-                            "SELECT id FROM grounding_queue WHERE claim_kind=? AND claim_id=? AND status='open'",
-                            (kind, cid),
-                        ).fetchone()
-                        if open_row:
-                            already += 1
-                        else:
-                            _ground_enqueue_row(conn, kind, cid, "reconcile_enqueue",
-                                                "reconcile", "flagged but unqueued", now)
-                            enqueued += 1
-                    else:
-                        # Not locally resolvable → the flag can never clear via cron.
-                        # Return it to honest 'unverified' and close any dangling row.
-                        conn.execute(f"UPDATE {tbl} SET grounding_due = 0 WHERE id = ?", (cid,))
-                        conn.execute(
-                            "UPDATE grounding_queue SET status='resolved', resolved_at=?, "
-                            "resolved_by='reconcile', resolution='unresolvable_falsifier' "
-                            "WHERE claim_kind=? AND claim_id=? AND status='open'",
-                            (now, kind, cid),
-                        )
-                        cleared += 1
-
-            try:
-                conn.execute(
-                    "INSERT INTO operator_audit_log (created_at, actor, action, target_class, target_id, payload, result, note) "
-                    "VALUES (?, 'reconcile', 'reconcile_grounding', 'grounding_queue', NULL, ?, 'ok', ?)",
-                    (_utcnow_iso(), json.dumps({"cleared": cleared, "enqueued": enqueued,
-                                 "already_consistent": already, "project": project}),
-                     f"reconcile: cleared={cleared} enqueued={enqueued} consistent={already}"),
-                )
-            except Exception as _aexc:
-                logger.debug("reconcile audit-log write skipped: %s", _aexc)
-            conn.commit()
-            return {"ok": True, "cleared": cleared, "enqueued": enqueued,
-                    "already_consistent": already}
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
 # ---------------------------------------------------------------------------
 # Grounding v2 (A3+C1) — Observability endpoints
 # ---------------------------------------------------------------------------
-
-@app.get("/ground/jobs")
-async def ground_jobs(
-    status: Optional[str] = None,
-    project: Optional[str] = None,
-    limit: int = 50,
-):
-    """Return grounding_jobs queue state, optionally filtered by status/project.
-
-    Supports: status=pending|running|done|failed, project=infra (filters via
-    insights.project for insight jobs). limit max 200.
-    """
-    if not _GROUNDING_V2:
-        return {"ok": False, "error": "grounding v2 not available"}
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "grounding_jobs"):
-                return {"ok": False, "error": "grounding_jobs table not migrated"}
-            limit_capped = min(int(limit), 200)
-            wheres = []
-            params: list = []
-            if status:
-                wheres.append("j.status=?")
-                params.append(status)
-            project_join = ""
-            if project:
-                # 2026-08-03 (migration 037): `principles` is gone; a
-                # claim_kind='principle' job's old id no longer resolves to
-                # anything (rule-insights kept their OWN insight id or got a
-                # brand-new one on merge — there is no remap table). This
-                # join degrades those historical rows to project=NULL rather
-                # than erroring, which is honest: we cannot recover their
-                # project scope, but we can still list the job.
-                project_join = (
-                    "LEFT JOIN insights ON (j.claim_kind='insight' AND j.claim_id=insights.id) "
-                    "LEFT JOIN insights principles ON (j.claim_kind='principle' AND j.claim_id=principles.id AND principles.is_rule=1) "
-                )
-                wheres.append("(insights.project=? OR principles.project=?)")
-                params.extend([project, project])
-            where_clause = ("WHERE " + " AND ".join(wheres)) if wheres else ""
-            rows = conn.execute(
-                f"""
-                SELECT j.id, j.claim_kind, j.claim_id, j.job_type, j.status,
-                       j.attempts, j.priority, j.enqueued_at, j.started_at,
-                       j.finished_at, j.last_error
-                FROM grounding_jobs j {project_join}
-                {where_clause}
-                ORDER BY j.priority DESC, j.enqueued_at ASC
-                LIMIT ?
-                """,
-                params + [limit_capped],
-            ).fetchall()
-            return {
-                "ok": True,
-                "count": len(rows),
-                "jobs": [dict(r) for r in rows],
-            }
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
-@app.get("/ground/history/{claim_kind}/{claim_id}")
-async def ground_history(claim_kind: str, claim_id: int, limit: int = 20):
-    """Return the grounding reasoning trail for a specific claim, newest first."""
-    if not _GROUNDING_V2:
-        return {"ok": False, "error": "grounding v2 not available"}
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "grounding_history"):
-                return {"ok": False, "error": "grounding_history table not migrated"}
-            limit_capped = min(int(limit), 100)
-            rows = conn.execute(
-                """
-                SELECT id, claim_kind, claim_id, ts, job_type, verdict,
-                       reasoning, evidence, recipe_version
-                FROM grounding_history
-                WHERE claim_kind=? AND claim_id=?
-                ORDER BY ts DESC
-                LIMIT ?
-                """,
-                (claim_kind, claim_id, limit_capped),
-            ).fetchall()
-            return {
-                "ok": True,
-                "claim_kind": claim_kind,
-                "claim_id": claim_id,
-                "count": len(rows),
-                "history": [dict(r) for r in rows],
-            }
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
-@app.get("/ground/stats")
-async def ground_stats():
-    """Grounding pipeline stats: queue depth by status, verdict split, throughput."""
-    if not _GROUNDING_V2:
-        return {"ok": False, "error": "grounding v2 not available"}
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "grounding_jobs"):
-                return {"ok": False, "error": "grounding_jobs table not migrated"}
-            # Queue depth by status
-            status_rows = conn.execute(
-                "SELECT status, COUNT(*) AS cnt FROM grounding_jobs GROUP BY status"
-            ).fetchall()
-            by_status = {r["status"]: r["cnt"] for r in status_rows}
-            # Honesty split (derived at READ time — no schema change): the
-            # worker records LLM-declined claims as status='failed' with
-            # last_error 'mechanically_unverifiable:...'. Those are safely
-            # unverifiable, NOT pipeline failures, so split the failed bucket
-            # into 'declined' vs true 'failed' for the operator surface.
-            declined_cnt = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM grounding_jobs "
-                "WHERE status='failed' AND last_error LIKE 'mechanically_unverifiable%'"
-            ).fetchone()
-            declined = declined_cnt["cnt"] if declined_cnt else 0
-            failed_total = by_status.get("failed", 0)
-            failed_split = {
-                "declined": declined,
-                "failed": max(0, failed_total - declined),
-            }
-            # Oldest pending age (seconds)
-            oldest = conn.execute(
-                "SELECT enqueued_at FROM grounding_jobs WHERE status='pending' "
-                "ORDER BY enqueued_at ASC LIMIT 1"
-            ).fetchone()
-            oldest_pending_age_sec = None
-            if oldest and oldest["enqueued_at"]:
-                try:
-                    ea = datetime.fromisoformat(oldest["enqueued_at"])
-                    oldest_pending_age_sec = round(
-                        (datetime.now(timezone.utc) - ea).total_seconds()
-                    )
-                except Exception:
-                    pass
-            # Jobs done in last 24h
-            try:
-                cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
-            except Exception:
-                cutoff = ""
-            done_24h = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM grounding_jobs "
-                "WHERE status='done' AND finished_at >= ?",
-                (cutoff,),
-            ).fetchone()
-            jobs_24h = done_24h["cnt"] if done_24h else 0
-            # Verdict distribution from history (last 24h)
-            verdict_dist: dict = {}
-            if _table_exists(conn, "grounding_history"):
-                verdict_rows = conn.execute(
-                    "SELECT verdict, COUNT(*) AS cnt FROM grounding_history "
-                    "WHERE ts >= ? GROUP BY verdict",
-                    (cutoff,),
-                ).fetchall()
-                verdict_dist = {r["verdict"]: r["cnt"] for r in verdict_rows}
-            # Flagged claim counts
-            flagged_i = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM insights WHERE grounding_due=1"
-            ).fetchone()
-            # 2026-08-03 (migration 037): a rule is now an insight (is_rule=1)
-            # -- this is a SUBSET of flagged_i above, not a disjoint count.
-            flagged_p = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM insights WHERE grounding_due=1 AND is_rule=1"
-            ).fetchone()
-
-            # ---- Grounding v3 claim-layer stats (additive; fail-soft) ----
-            v3: dict = {}
-            if _table_exists(conn, "claims"):
-                try:
-                    v3 = _ground_stats_v3(conn, cutoff)
-                except Exception as _v3e:
-                    v3 = {"error": str(_v3e)}
-
-            return {
-                "ok": True,
-                "queue_by_status": by_status,
-                # queue_by_status.failed is left intact for schema honesty; this
-                # derived split lets the operator surface show "Declined (safely
-                # unverifiable)" separately from true failures.
-                "queue_failed_split": failed_split,
-                "oldest_pending_age_sec": oldest_pending_age_sec,
-                "jobs_done_last_24h": jobs_24h,
-                "verdict_dist_last_24h": verdict_dist,
-                "flagged_claims": {
-                    "insights": flagged_i["cnt"] if flagged_i else 0,
-                    "principles": flagged_p["cnt"] if flagged_p else 0,
-                },
-                "worker_concurrency": _GROUNDING_WORKER_CONCURRENCY,
-                "grounding_v2_enabled": _GROUNDING_V2,
-                # v3 fields (empty {} on an un-backfilled DB). Old fields above
-                # are kept one release for existing dashboard consumers.
-                "coverage_by_class": v3.get("coverage_by_class", {}),
-                "pass_rate_by_class": v3.get("pass_rate_by_class", {}),
-                "p4_decisiveness": v3.get("p4_decisiveness"),
-                "review_due_count": v3.get("review_due_count", 0),
-                "dedup_ratio": v3.get("dedup_ratio"),
-                "blast_radius_top": v3.get("blast_radius_top", []),
-                "claim_layer_enabled": _CLAIM_LAYER,
-                "write_gate_enabled": _WRITE_GATE,
-            }
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
 
 def _ground_stats_v3(conn, cutoff: str) -> dict:
     """Grounding v3 claim-layer stat block. Pure reads on the claims tables.
@@ -5847,390 +4801,9 @@ async def get_claim_detail(request: Request, claim_id: int):
     return result
 
 
-@app.get("/ground/claim_candidates")
-async def ground_claim_candidates(limit: int = 50, project: Optional[str] = None):
-    """Grounding v3 groundskeeper feed. Returns claims DUE for (re)verification:
-    P1/P2/P3 that are grounding_due OR never grounded, plus P5 past review_after
-    (surfaced, never queued). P4 is scheduled by the caller via enqueue. Excludes
-    claims with a pending grounding job (the daemon worker owns hot claims)."""
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "claims"):
-                return {"ok": False, "error": "claims table not migrated"}
-            now = datetime.now(timezone.utc).isoformat()
-            limit_capped = max(1, min(int(limit), 200))
-            # Due verifiable claims (not P5), excluding those with a pending job.
-            due = conn.execute(
-                "SELECT id, predicate_class, primary_entity FROM claims c "
-                "WHERE c.status='active' AND c.predicate_class IN ('P1','P2','P3','P4') "
-                "AND (c.grounding_due=1 OR c.last_verdict IS NULL) "
-                "AND NOT EXISTS (SELECT 1 FROM grounding_jobs gj "
-                "  WHERE gj.claim_kind='claim' AND gj.claim_id=c.id AND gj.status='pending') "
-                "ORDER BY c.grounding_due DESC, c.created_at ASC LIMIT ?",
-                (limit_capped,),
-            ).fetchall()
-            review = conn.execute(
-                "SELECT id, text, review_after FROM claims "
-                "WHERE status='active' AND predicate_class='P5' AND review_after IS NOT NULL "
-                "AND review_after <= ? ORDER BY review_after ASC LIMIT ?",
-                (now, limit_capped),
-            ).fetchall()
-            return {
-                "ok": True,
-                "due": [dict(r) for r in due],
-                "review_due": [dict(r) for r in review],
-            }
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
 # ---------------------------------------------------------------------------
 # Autonomous resolution (migration 028) — proposals + reversible resolutions
 # ---------------------------------------------------------------------------
-
-@app.get("/ground/proposals")
-async def ground_proposals(status: str = "pending", limit: int = 50):
-    """Pending resolution proposals (or any status) awaiting human review.
-    These are the verdicts the worker deliberately did NOT auto-apply —
-    uncertain verdicts, principles, high-stakes insights, or a fail verdict
-    with no confident LLM correction. Returns newest first."""
-    if not _GROUNDING_V2:
-        return {"ok": False, "error": "grounding v2 not available"}
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "resolution_proposals"):
-                return {"ok": False, "error": "resolution_proposals table not migrated (run migration 028)"}
-            if status and status != "all":
-                rows = conn.execute(
-                    "SELECT * FROM resolution_proposals WHERE status=? "
-                    "ORDER BY created_at DESC LIMIT ?",
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM resolution_proposals ORDER BY created_at DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
-            return {"ok": True, "proposals": [dict(r) for r in rows], "count": len(rows)}
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
-class GroundProposalDecideBody(BaseModel):
-    decision: str          # approve | reject
-    decided_by: str = "operator"
-
-
-@app.post("/ground/proposals/{proposal_id}/decide")
-async def ground_proposal_decide(proposal_id: int, body: GroundProposalDecideBody):
-    """Approve or reject a pending resolution proposal.
-
-    approve: applies proposed_action (verify | update | supersede | dismiss)
-      to the claim, exactly like the worker would have if it had been
-      confident enough to auto-apply — same code paths, just human-gated.
-    reject:  discards the proposal, no claim mutation. The flag (if still
-      open) stays open for the next sweep/resolve cycle to reconsider.
-    Both are terminal — proposal.status becomes approved|rejected and the
-    row stays (audit trail; nothing is ever deleted, per doctrine)."""
-    if body.decision not in ("approve", "reject"):
-        return JSONResponse(status_code=422, content={"ok": False, "error": "decision must be approve|reject"})
-    if not _GROUNDING_V2:
-        return {"ok": False, "error": "grounding v2 not available"}
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "resolution_proposals"):
-                return {"ok": False, "error": "resolution_proposals table not migrated (run migration 028)"}
-            prop = conn.execute(
-                "SELECT * FROM resolution_proposals WHERE id=?", (proposal_id,)
-            ).fetchone()
-            if prop is None:
-                return JSONResponse(status_code=404, content={"ok": False, "error": f"proposal {proposal_id} not found"})
-            if prop["status"] != "pending":
-                return JSONResponse(status_code=409, content={
-                    "ok": False, "error": f"proposal {proposal_id} already decided (status={prop['status']})",
-                })
-
-            now = _utcnow_iso()
-            claim_kind = prop["claim_kind"]
-            claim_id = prop["claim_id"]
-            tbl = _ground_tbl(claim_kind)
-
-            if body.decision == "reject":
-                conn.execute(
-                    "UPDATE resolution_proposals SET status='rejected', decided_at=?, decided_by=? WHERE id=?",
-                    (now, body.decided_by, proposal_id),
-                )
-                conn.commit()
-                return {"ok": True, "proposal_id": proposal_id, "status": "rejected"}
-
-            # approve — apply proposed_action
-            action = prop["proposed_action"]
-            if action == "verify" and tbl:
-                conn.execute(
-                    f"UPDATE {tbl} SET grounded_at=?, grounding_due=0 WHERE id=?",
-                    (now, claim_id),
-                )
-            elif action == "update" and tbl and prop["proposed_content"]:
-                conn.execute(
-                    f"UPDATE {tbl} SET content=?, grounded_at=?, grounding_due=0, updated_at=? WHERE id=?",
-                    (prop["proposed_content"], now, now, claim_id),
-                )
-            elif action == "dismiss":
-                if tbl:
-                    conn.execute(
-                        f"UPDATE {tbl} SET grounding_due=0 WHERE id=?", (claim_id,),
-                    )
-            # action == 'supersede' is not auto-implementable generically here
-            # (needs a NEW claim id to supersede TO) — approving a 'supersede'
-            # proposal is a signal for the operator to run the existing
-            # /supersede or /supersede_principle endpoint manually; we still
-            # record the approval + clear the flag so it isn't re-flagged.
-            if tbl:
-                conn.execute(
-                    "UPDATE grounding_queue SET status='resolved', resolved_at=?, resolved_by=?, "
-                    "resolution=? WHERE claim_kind=? AND claim_id=? AND status='open'",
-                    (now, body.decided_by, f"proposal-approved:{action}", claim_kind, claim_id),
-                )
-            conn.execute(
-                "UPDATE resolution_proposals SET status='approved', decided_at=?, decided_by=? WHERE id=?",
-                (now, body.decided_by, proposal_id),
-            )
-            conn.commit()
-            return {"ok": True, "proposal_id": proposal_id, "status": "approved", "action_applied": action}
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
-@app.get("/ground/resolutions")
-async def ground_resolutions(limit: int = 50):
-    """Recent autonomous resolutions (auto_applied=1 rows) — the audit trail
-    for mutations the worker made WITHOUT waiting for a human: verify-on-pass
-    and low-stakes-insight auto-correction. Each row is a reversible handle
-    (prior_content is the revert target) for POST /ground/resolutions/{id}/revert."""
-    if not _GROUNDING_V2:
-        return {"ok": False, "error": "grounding v2 not available"}
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "resolution_proposals"):
-                return {"ok": False, "error": "resolution_proposals table not migrated (run migration 028)"}
-            rows = conn.execute(
-                "SELECT * FROM resolution_proposals WHERE auto_applied=1 "
-                "ORDER BY created_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-            return {"ok": True, "resolutions": [dict(r) for r in rows], "count": len(rows)}
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
-@app.post("/ground/resolutions/{resolution_id}/revert")
-async def ground_resolution_revert(resolution_id: int):
-    """Revert an autonomous resolution (auto_applied=1 row).
-
-    update  action: restores prior_content verbatim (undoes an auto-correction).
-    verify  action: restores prior_confidence verbatim (undoes the confidence
-      bump _apply_verify made) when the row carries a prior_confidence value
-      (migration 028+ auto-verify rows always do; safety-verifier FIX4 — the
-      pre-fix behaviour could not literally un-verify a confidence bump and
-      only re-flagged the claim). Rows written before this column existed
-      (prior_confidence IS NULL) fall back to that original re-flag-only
-      behaviour — documented, not silent.
-    Both actions ALSO re-flag the claim (grounding_due=1 + a fresh open
-    grounding_queue row) so the next sweep re-examines it regardless of
-    whether content/confidence could be restored.
-    Marks the resolution_proposals row status='reverted' — the row itself is
-    NEVER deleted (doctrine: nothing destroyed), only its status changes.
-    Note: verify-action revert restores confidence only, not verify_count/
-    verify_streak/verified_at — those are historical audit metadata, not the
-    trust score itself, and are intentionally left as-is (same freshness-vs-
-    trust distinction grounding_resolve.py's pass-branch fix documents)."""
-    if not _GROUNDING_V2:
-        return {"ok": False, "error": "grounding v2 not available"}
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "resolution_proposals"):
-                return {"ok": False, "error": "resolution_proposals table not migrated (run migration 028)"}
-            row = conn.execute(
-                "SELECT * FROM resolution_proposals WHERE id=? AND auto_applied=1",
-                (resolution_id,),
-            ).fetchone()
-            if row is None:
-                return JSONResponse(status_code=404, content={
-                    "ok": False, "error": f"auto-applied resolution {resolution_id} not found",
-                })
-            if row["status"] == "reverted":
-                return JSONResponse(status_code=409, content={
-                    "ok": False, "error": f"resolution {resolution_id} already reverted",
-                })
-
-            now = _utcnow_iso()
-            claim_kind = row["claim_kind"]
-            claim_id = row["claim_id"]
-            tbl = _ground_tbl(claim_kind)
-
-            if row["proposed_action"] == "update" and tbl and row["prior_content"] is not None:
-                conn.execute(
-                    f"UPDATE {tbl} SET content=? WHERE id=?",
-                    (row["prior_content"], claim_id),
-                )
-            elif row["proposed_action"] == "verify" and tbl:
-                # FIX4: restore the exact pre-bump confidence captured by
-                # _apply_verify at auto-verify time. NULL means the row
-                # predates the prior_confidence column (migration 028 shipped
-                # atomically with this fix, so in practice this is legacy-only)
-                # — fall back silently to the old re-flag-only behaviour rather
-                # than raising, since there is nothing to restore.
-                try:
-                    prior_conf = row["prior_confidence"]
-                except (IndexError, KeyError):
-                    prior_conf = None
-                if prior_conf is not None:
-                    conn.execute(
-                        f"UPDATE {tbl} SET confidence=? WHERE id=?",
-                        (prior_conf, claim_id),
-                    )
-            # Re-flag + re-open a grounding_queue row (sets grounding_due=1 too)
-            # so the next sweep re-examines the reverted claim.
-            if tbl:
-                _ground_enqueue_row(
-                    conn, claim_kind, claim_id,
-                    reason="auto_resolution_reverted", trigger_src="worker",
-                    detail=f"reverted resolution #{resolution_id}", now=now,
-                )
-            conn.execute(
-                "UPDATE resolution_proposals SET status='reverted', decided_at=?, decided_by='operator-revert' WHERE id=?",
-                (now, resolution_id),
-            )
-            conn.commit()
-            return {"ok": True, "resolution_id": resolution_id, "status": "reverted"}
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
-
-@app.get("/ground/economics")
-async def ground_economics():
-    """Grounding LLM economics (Phase 1b, migration 030 / insight #3339):
-    active provider-agnostic config, today's budget status against the hard
-    daily cap, and a 7-day spend breakdown by model and by pipeline stage.
-
-    Read-only reflection of grounding_config.get_config() (stack.toml +
-    env overrides, never hardcoded) and llm_cost_ledger. Absence of the
-    ledger table (pre-030 DB) is reported honestly, not synthesized."""
-    if not _GROUNDING_V2:
-        return {"ok": False, "error": "grounding v2 not available"}
-    loop = asyncio.get_event_loop()
-
-    def _do():
-        conn = get_db()
-        try:
-            if not _table_exists(conn, "llm_cost_ledger"):
-                return {"ok": False, "error": "llm_cost_ledger table not migrated (run migration 030)"}
-            cfg = _grounding_config.get_config()
-            budget = _grounding_cost.budget_status(conn, cfg)
-            try:
-                cutoff_7d = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-            except Exception:
-                cutoff_7d = ""
-            spend_7d = conn.execute(
-                "SELECT COALESCE(SUM(est_cost_usd), 0) AS usd, COUNT(*) AS calls, "
-                "COALESCE(SUM(tokens_in), 0) AS tokens_in, COALESCE(SUM(tokens_out), 0) AS tokens_out "
-                "FROM llm_cost_ledger WHERE ts >= ?",
-                (cutoff_7d,),
-            ).fetchone()
-            per_model = conn.execute(
-                "SELECT model, provider, quota_type, COUNT(*) AS calls, "
-                "SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out, "
-                "COALESCE(SUM(est_cost_usd), 0) AS est_cost_usd "
-                "FROM llm_cost_ledger WHERE ts >= ? GROUP BY model, provider, quota_type "
-                "ORDER BY calls DESC",
-                (cutoff_7d,),
-            ).fetchall()
-            per_stage = conn.execute(
-                "SELECT stage, COUNT(*) AS calls, "
-                "SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out, "
-                "COALESCE(SUM(est_cost_usd), 0) AS est_cost_usd "
-                "FROM llm_cost_ledger WHERE ts >= ? GROUP BY stage ORDER BY calls DESC",
-                (cutoff_7d,),
-            ).fetchall()
-            # today's rollup — powers the dashboard "Calls today / Cost today"
-            # stats. Same UTC-date derivation as grounding_cost._today_usage
-            # (substr(ts,1,10)) so the numbers agree with budget_status.
-            today_iso = datetime.now(timezone.utc).isoformat()[:10]
-            today_row = conn.execute(
-                "SELECT COUNT(*) AS calls, COALESCE(SUM(tokens_in), 0) AS tokens_in, "
-                "COALESCE(SUM(tokens_out), 0) AS tokens_out, "
-                "COALESCE(SUM(est_cost_usd), 0) AS est_cost_usd "
-                "FROM llm_cost_ledger WHERE substr(ts, 1, 10) = ?",
-                (today_iso,),
-            ).fetchone()
-            today_quota = conn.execute(
-                "SELECT quota_type FROM llm_cost_ledger WHERE substr(ts, 1, 10) = ? "
-                "ORDER BY id DESC LIMIT 1",
-                (today_iso,),
-            ).fetchone()
-            return {
-                "ok": True,
-                "config": {
-                    "provider": cfg.provider,
-                    "model": cfg.model,
-                    "escalation_model": cfg.escalation_model,
-                    "escalation_enabled": cfg.escalation_enabled,
-                    "auth_source": cfg.auth_source,
-                    "base_url": cfg.base_url,
-                    "author_max_tokens": cfg.author_max_tokens,
-                    "adjudicate_max_tokens": cfg.adjudicate_max_tokens,
-                    "correction_max_tokens": cfg.correction_max_tokens,
-                    "temperature": cfg.temperature,
-                    "timeout_sec": cfg.timeout_sec,
-                    "worker_concurrency": cfg.worker_concurrency,
-                },
-                "budget": budget,
-                "today": {
-                    "calls": today_row["calls"],
-                    "tokens_in": today_row["tokens_in"],
-                    "tokens_out": today_row["tokens_out"],
-                    "est_cost_usd": round(today_row["est_cost_usd"] or 0, 4),
-                    "quota_type": today_quota["quota_type"] if today_quota else _grounding_cost._quota_type(cfg.provider),
-                },
-                "spend_7d": {
-                    "usd": round(spend_7d["usd"] or 0, 4),
-                    "calls": spend_7d["calls"],
-                    "tokens_in": spend_7d["tokens_in"],
-                    "tokens_out": spend_7d["tokens_out"],
-                },
-                "per_model_7d": [dict(r) for r in per_model],
-                "per_stage_7d": [dict(r) for r in per_stage],
-            }
-        finally:
-            conn.close()
-
-    return await loop.run_in_executor(None, _do)
-
 
 # TASK_TYPE_SEEDS + /inject_for_task + /admin/seed_task_clusters DELETED
 # 2026-08-03 (task_clusters feature, confirmed dead -- zero callers found in
@@ -9287,14 +7860,6 @@ async def promote_insight(body: PromoteInsightBody, request: Request):
             )
             if res.get("ok"):
                 conn.commit()
-                # Grounding v2: importance rose — re-author the principle's recipe.
-                principle_id = res.get("auto_promoted") or res.get("principle_id")
-                if _GROUNDING_V2 and principle_id and _table_exists(conn, "grounding_jobs"):
-                    try:
-                        _gv2_enqueue_job(conn, "principle", principle_id, "author", priority=3)
-                        conn.commit()
-                    except Exception:
-                        pass
             return res
         finally:
             conn.close()
@@ -10547,10 +9112,13 @@ async def coordinator_brief(project: str):
     Returns:
       principles      — up to 10 principles for the project (≤ 120 chars each)
       pending_events  — CRITICAL + HIGH pending events (≤ 5)
-      grounding_flags — count of claims in the drift queue for this project
       last_session    — most recent session accomplished field (≤ 120 chars)
       token_nudge     — last 7-day token total for the project
-      grounding_jobs  — pending/running grounding v2 job count (0 if v2 disabled)
+
+    2026-08-04: dropped grounding_flags (grounding_queue count) and
+    grounding_jobs (grounding_jobs count) -- both retired queues, deleted with
+    the rest of grounding-v2 / Phase 25 (THE-LOOP's assertions model is the
+    authority on claim liveness now).
 
     Target < 200 ms (single DB connection, no LLM calls).
     """
@@ -10584,19 +9152,6 @@ async def coordinator_brief(project: str):
             ).fetchall()
             pending_events = [dict(r) for r in event_rows]
 
-            # Grounding drift flags — open entries in grounding_queue for this project
-            grounding_flags = 0
-            if _table_exists(conn, "grounding_queue"):
-                row = conn.execute(
-                    """SELECT COUNT(*) FROM grounding_queue gq
-                       LEFT JOIN insights i
-                         ON gq.claim_kind='insight' AND i.id=gq.claim_id
-                       WHERE gq.status='open'
-                       AND (i.project IS NULL OR i.project = ?)""",
-                    (project,),
-                ).fetchone()
-                grounding_flags = row[0] if row else 0
-
             # Last session
             session_row = conn.execute(
                 "SELECT date, accomplished FROM sessions WHERE project=? ORDER BY date DESC LIMIT 1",
@@ -10614,23 +9169,13 @@ async def coordinator_brief(project: str):
             ).fetchone()
             token_nudge = token_row["total"] if token_row and token_row["total"] else 0
 
-            # Grounding v2 job queue depth
-            grounding_jobs = 0
-            if _GROUNDING_V2 and _table_exists(conn, "grounding_jobs"):
-                job_row = conn.execute(
-                    "SELECT COUNT(*) FROM grounding_jobs WHERE status IN ('pending','running')"
-                ).fetchone()
-                grounding_jobs = job_row[0] if job_row else 0
-
             conn.commit()  # persist the expires we wrote above
             return {
                 "project": project,
                 "principles": principles,
                 "pending_events": pending_events,
-                "grounding_flags": grounding_flags,
                 "last_session": last_session,
                 "token_nudge": token_nudge,
-                "grounding_jobs": grounding_jobs,
             }
         finally:
             conn.close()

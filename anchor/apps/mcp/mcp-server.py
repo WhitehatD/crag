@@ -2,16 +2,18 @@
 """
 crag-anchor MCP Server -- verified cross-session memory for Claude Code / Cursor
 
-Exposes tools via stdio MCP protocol (consolidated surface, 22 tools after the
+Exposes tools via stdio MCP protocol (consolidated surface, 21 tools after the
 2026-07-18 tool-surface trim — 8 ops/telemetry/disposition tools demoted to
-HTTP/CLI/console — the 2026-07-27 suggest_tags fold-in — and the 2026-08-04
+HTTP/CLI/console — the 2026-07-27 suggest_tags fold-in — the 2026-08-04
 Phase 9 contradiction-detector deletion (clear_suspect removed; audit's
-"contradictions" kind dropped, leaving grounding|drift) — their daemon
-endpoints remain):
+"contradictions" kind dropped) — and the 2026-08-04 grounding-v2 + Phase 25
+deletion (the `grounding` tool removed outright; audit's "grounding" kind
+dropped, leaving only drift) — their daemon endpoints remain, except
+grounding's, deleted with it):
   unchanged: recall, recall_principle, recall_by_entity,
              list_principles, save_insight, add_token_record
   merged:    get (insight/principle x N ids), verify, update, supersede,
-             arena (N pairs), audit (grounding|drift)
+             arena (N pairs), audit (drift)
   absorbed:  promote_insight (1 id = promote, N ids + content = distill),
              save_insight (auto-suggests tags server-side when caller leaves
              tags empty — suggest_tags is no longer a standalone MCP tool,
@@ -320,50 +322,19 @@ async def do_arena(pairs: list, strategy: str, dry_run: bool = False,
 
 
 async def do_audit(kind: str, project: str = None, pattern: str = None) -> dict:
-    """kind='grounding' -> drifted-claim queue; kind='drift' -> stale-pattern scan."""
-    if kind == "grounding":
-        # convenience alias: the grounding queue lives under grounding(action="audit")
-        return await do_grounding("audit", project=project)
+    """kind='drift' -> stale-pattern scan.
+
+    2026-08-04: kind='grounding' (the Phase 25 falsifier-based drift queue,
+    grounding_queue + falsifiers tables) removed along with the rest of
+    grounding-v2 and the `grounding` tool -- THE-LOOP's assertions model is
+    the authority on claim liveness now, not this triage ritual."""
     if kind == "drift":
         if not pattern:
             return {"ok": False, "error": "pattern required for kind='drift' "
                                           "(SQL LIKE substring, e.g. an old IP)"}
         return await _daemon_request("POST", f"/audit_{kind}",
                                      {"pattern": pattern, "project": project})
-    return {"ok": False, "error": f"kind must be grounding|drift, got {kind!r}"}
-
-
-async def do_grounding(action: str, project: str = None, claim_kind: str = None,
-                       claim_id: int = None, resolution: str = "verified",
-                       grounded_against: str = None, reason: str = None,
-                       limit: int = 25) -> dict:
-    """Grounded-memory triad over the /ground/* endpoints."""
-    if action == "audit":
-        # ALWAYS forward limit — the old `if limit != default` skip meant the
-        # default was never sent and the daemon's larger default won, blowing
-        # 180K+ chars of queue into agent context (WS5 residual fix).
-        params: list[str] = [f"limit={int(limit)}"]
-        if project:
-            params.append(f"project={project}")
-        return await _daemon_request("GET", "/ground/audit?" + "&".join(params))
-    if action in ("check", "clear"):
-        if not claim_kind or claim_id is None:
-            return {"ok": False,
-                    "error": f"action='{action}' requires claim_kind + claim_id"}
-        if claim_kind not in _KINDS:
-            return {"ok": False,
-                    "error": f"claim_kind must be insight|principle, got {claim_kind!r}"}
-        if action == "check":
-            return await _daemon_request(
-                "GET", f"/ground/check?claim_kind={claim_kind}&claim_id={claim_id}")
-        body: dict = {"claim_kind": claim_kind, "claim_id": claim_id,
-                      "resolution": resolution}
-        if grounded_against:
-            body["grounded_against"] = grounded_against
-        if reason:
-            body["reason"] = reason
-        return await _daemon_request("POST", "/ground/clear", body)
-    return {"ok": False, "error": f"action must be audit|check|clear, got {action!r}"}
+    return {"ok": False, "error": f"kind must be drift, got {kind!r}"}
 
 
 async def do_promote_insight(insight_ids: list, content: str = None, project: str = None,
@@ -386,56 +357,6 @@ async def do_promote_insight(insight_ids: list, content: str = None, project: st
     return await _daemon_request("POST", "/dis" "till", {
         "insight_ids": insight_ids, "content": content, "project": project, **prov,
     })
-
-
-# ── Extended grounding: jobs | history | stats actions ─────────────────────
-
-async def do_grounding_extended(action: str, project: str = None, claim_kind: str = None,
-                                claim_id: int = None, resolution: str = "verified",
-                                grounded_against: str = None, reason: str = None,
-                                limit: int = 25, status: str = None,
-                                proposal_id: int = None, resolution_id: int = None,
-                                decision: str = None) -> dict:
-    """Full grounding surface including v2 job queue + autoresolve actions."""
-    if action in ("audit", "check", "clear"):
-        # Delegate to existing do_grounding
-        return await do_grounding(action, project, claim_kind, claim_id,
-                                  resolution, grounded_against, reason, limit)
-    if action == "jobs":
-        params = [f"limit={int(limit)}"]
-        if status:
-            params.append(f"status={status}")
-        return await _daemon_request("GET", "/ground/jobs?" + "&".join(params))
-    if action == "history":
-        if not claim_kind or claim_id is None:
-            return {"ok": False, "error": "action='history' requires claim_kind + claim_id"}
-        if claim_kind not in _KINDS:
-            return {"ok": False, "error": f"claim_kind must be insight|principle, got {claim_kind!r}"}
-        return await _daemon_request("GET", f"/ground/history/{claim_kind}/{claim_id}")
-    if action == "stats":
-        return await _daemon_request("GET", "/ground/stats")
-    # ── Autonomous-resolution surface (Phase v3) ────────────────────────────
-    if action == "proposals":
-        return await _daemon_request(
-            "GET", f"/ground/proposals?status={status or 'pending'}&limit={int(limit)}")
-    if action == "resolutions":
-        return await _daemon_request("GET", f"/ground/resolutions?limit={int(limit)}")
-    if action == "economics":
-        return await _daemon_request("GET", "/ground/economics")
-    if action == "decide":
-        if proposal_id is None or decision not in ("approve", "reject"):
-            return {"ok": False,
-                    "error": "action='decide' requires proposal_id + decision (approve|reject)"}
-        return await _daemon_request(
-            "POST", f"/ground/proposals/{int(proposal_id)}/decide", {"decision": decision})
-    if action == "revert":
-        if resolution_id is None:
-            return {"ok": False, "error": "action='revert' requires resolution_id"}
-        return await _daemon_request(
-            "POST", f"/ground/resolutions/{int(resolution_id)}/revert", {})
-    return {"ok": False,
-            "error": ("action must be audit|check|clear|jobs|history|stats|"
-                      f"proposals|resolutions|economics|decide|revert, got {action!r}")}
 
 
 # ── C2 operator-lifecycle tool wrappers ─────────────────────────────────────
@@ -936,42 +857,12 @@ async def list_tools() -> list:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["grounding", "drift"],
-                             "description": "grounding = drifted claims; drift = stale-pattern scan"},
+                    "kind": {"type": "string", "enum": ["drift"],
+                             "description": "drift = stale-pattern scan"},
                     "project": {"type": "string", "description": "Project scope (optional)"},
                     "pattern": {"type": "string", "description": "drift only (required): SQL LIKE substring, e.g. an old IP"},
                 },
                 "required": ["kind"],
-            },
-        ),
-        Tool(
-            name="grounding",
-            description=(
-                "Grounded-memory triage. action='audit' lists drift-flagged claims; 'check' returns a "
-                "claim's falsifier + liveness stamp; 'clear' resolves the queue row after you re-verify. "
-                "action='jobs' lists grounding work queue; 'history' returns chain-of-thought for one claim; "
-                "'stats' returns queue depth + throughput counters."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string",
-                               "enum": ["audit", "check", "clear", "jobs", "history", "stats"],
-                               "description": "audit=list queue; check=get falsifier; clear=resolve row; "
-                                              "jobs=list v2 work queue; history=chain-of-thought; stats=queue depth"},
-                    "project": {"type": "string", "description": "audit only: scope to a project (optional)"},
-                    "limit": {"type": "integer", "default": 100, "description": "audit/jobs only: max rows"},
-                    "claim_kind": {"type": "string", "enum": ["insight", "principle"],
-                                   "description": "check/clear/history: kind of the claim"},
-                    "claim_id": {"type": "integer", "description": "check/clear/history: ID of the claim"},
-                    "resolution": {"type": "string", "enum": ["verified", "dismissed", "noted"],
-                                   "default": "verified",
-                                   "description": "clear only: why the row closes"},
-                    "grounded_against": {"type": "string", "description": "clear only: what was checked and passed"},
-                    "reason": {"type": "string", "description": "clear only: optional explanation"},
-                    "status": {"type": "string", "description": "jobs only: filter by status (pending|running|done|failed)"},
-                },
-                "required": ["action"],
             },
         ),
         Tool(
@@ -1237,21 +1128,6 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
                 arguments.get("kind", "grounding"),
                 arguments.get("project"),
                 arguments.get("pattern"),
-            )
-        elif name == "grounding":
-            result = await do_grounding_extended(
-                arguments.get("action", "audit"),
-                arguments.get("project"),
-                arguments.get("claim_kind"),
-                arguments.get("claim_id"),
-                arguments.get("resolution", "verified"),
-                arguments.get("grounded_against"),
-                arguments.get("reason"),
-                arguments.get("limit", 100),
-                arguments.get("status"),
-                arguments.get("proposal_id"),
-                arguments.get("resolution_id"),
-                arguments.get("decision"),
             )
         elif name == "promote_insight":
             result = await do_promote_insight(

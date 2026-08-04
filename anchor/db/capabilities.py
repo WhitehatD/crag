@@ -274,40 +274,17 @@ TOOLS_MANIFEST: list[dict] = [
         "name": "audit",
         "category": "batch",
         "description": (
-            "List open review queues. kind='grounding': drifted-claim queue. "
-            "kind='drift': insights matching a stale pattern (pattern required)."
+            "List insights matching a stale pattern. "
+            "2026-08-04: kind='grounding' (the Phase 25 drift queue) removed with "
+            "the rest of grounding-v2 -- THE-LOOP's assertions model is the "
+            "authority on claim liveness now."
         ),
         "required": ["kind"],
         "params": {
-            "kind": "grounding = drifted claims; drift = stale-pattern scan",
+            "kind": "drift = stale-pattern scan",
             "project": "Project scope (optional)",
             "pattern": "drift only (required): SQL LIKE substring, e.g. an old IP",
             "limit": "audit only: max rows (default 100)",
-        },
-    },
-    {
-        "name": "grounding",
-        "category": "batch",
-        "description": (
-            "Grounded-memory triage + autonomous resolution. audit=drift queue; check=falsifier+"
-            "liveness; clear=resolve row; jobs=work queue; history=chain-of-thought; stats=throughput; "
-            "proposals=pending escalations; decide=approve|reject; resolutions=recent; revert=undo; "
-            "economics=LLM cost."
-        ),
-        "required": ["action"],
-        "params": {
-            "action": "audit|check|clear|jobs|history|stats|proposals|resolutions|economics|decide|revert",
-            "project": "audit only: scope to a project (optional)",
-            "limit": "audit/jobs/proposals/resolutions: max rows (default 100)",
-            "claim_kind": "check/clear/history: kind of the claim (insight|principle)",
-            "claim_id": "check/clear/history: ID of the claim",
-            "resolution": "clear only: verified|dismissed|noted",
-            "grounded_against": "clear only: what was checked and passed",
-            "reason": "clear only: optional explanation",
-            "status": "jobs/proposals: filter by status (pending|running|done|failed|approved|rejected)",
-            "proposal_id": "decide only: ID of the resolution_proposal to act on",
-            "decision": "decide only: approve|reject",
-            "resolution_id": "revert only: ID of the autonomous resolution to undo",
         },
     },
     {
@@ -428,7 +405,7 @@ TOOLS_MANIFEST: list[dict] = [
         "category": "lifecycle",
         "description": (
             "ONE call returning a coordinator pre-flight brief: top principles, pending events, "
-            "grounding flags, last session summary, token-ledger nudge. Target <200 ms. "
+            "last session summary, token-ledger nudge. Target <200 ms. "
             "Call at session start instead of four separate warm-up queries."
         ),
         "required": ["project"],
@@ -615,21 +592,9 @@ ENDPOINTS_MANIFEST: list[dict] = [
     {"method": "GET", "path": "/query/session/{session_id}", "summary": "Get session metadata"},
     {"method": "GET", "path": "/query/entities", "summary": "List all entity types"},
     {"method": "GET", "path": "/query/entity/{entity_type}", "summary": "Entities by type"},
-    # ── Grounding v2 ────────────────────────────────────────────────────────
-    {"method": "POST", "path": "/ground/enqueue", "summary": "Enqueue a claim for grounding"},
-    {"method": "GET", "path": "/ground/candidates", "summary": "Groundable claims (cold_only param)"},
-    {"method": "GET", "path": "/ground/audit", "summary": "Drift-flagged claims queue"},
-    {"method": "GET", "path": "/ground/check", "summary": "Falsifier for one claim"},
-    {"method": "POST", "path": "/ground/clear", "summary": "Resolve a grounding row"},
-    {"method": "POST", "path": "/ground/jobs/enqueue", "summary": "Enqueue grounding v2 job"},
-    {"method": "GET", "path": "/ground/jobs", "summary": "List grounding jobs"},
-    {"method": "GET", "path": "/ground/history/{claim_kind}/{claim_id}", "summary": "Chain-of-thought history"},
-    {"method": "GET", "path": "/ground/stats", "summary": "Grounding queue statistics"},
-    {"method": "GET", "path": "/ground/proposals", "summary": "Pending resolution proposals (escalations)"},
-    {"method": "POST", "path": "/ground/proposals/{proposal_id}/decide", "summary": "Approve/reject a resolution proposal"},
-    {"method": "GET", "path": "/ground/resolutions", "summary": "Recent autonomous resolutions (reversible)"},
-    {"method": "POST", "path": "/ground/resolutions/{resolution_id}/revert", "summary": "Revert an autonomous resolution"},
-    {"method": "GET", "path": "/ground/economics", "summary": "Grounding LLM config, budget status, 7-day spend breakdown"},
+    # Grounding v2 + Phase 25 (all 18 /ground/* + /admin/reconcile_grounding
+    # endpoints) deleted outright 2026-08-04 -- THE-LOOP's assertions model is
+    # the authority on claim liveness now.
     # ── Arena ────────────────────────────────────────────────────────────────
     {"method": "POST", "path": "/arena", "summary": "Adjudicate contradicting pairs"},
     # ── Lifecycle (C2) ───────────────────────────────────────────────────────
@@ -694,7 +659,6 @@ def render_llms_txt() -> str:
         "  Pre-session:    GET /brief?project=X",
         "  Recall:         POST /recall  {query, project, topk}",
         "  Save memory:    POST /save_insight  {content, type, tags, project}",
-        "  Ground check:   GET /ground/check?claim_kind=insight&claim_id=N",
         "  Cost report:    GET /lifecycle/cost_report?project=X&days=7",
         "  Events:         GET /lifecycle/events/list?project=X",
         "",
@@ -725,7 +689,6 @@ def render_guide() -> dict:
             "pre_session": "GET /brief?project=X (or MCP brief(project='X'))",
             "recall": "POST /recall {query, project, topk}",
             "save_memory": "POST /save_insight {content, type, tags, project}",
-            "ground_check": "GET /ground/check?claim_kind=insight&claim_id=N",
             "cost_report": "GET /lifecycle/cost_report?project=X&days=7",
             "events": "GET /lifecycle/events/list?project=X",
         },
