@@ -10,8 +10,13 @@
 const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 
-const REPOS_DIR = path.join(__dirname, 'repos3');
+// Clones are large fixtures, not source — default to the OS temp dir so they
+// never bloat a contributor's working tree. Override with
+// CRAG_BENCHMARK_REPOS_DIR to reuse a stable cache location.
+const REPOS_DIR = process.env.CRAG_BENCHMARK_REPOS_DIR
+  || path.join(os.tmpdir(), 'crag-benchmarks', 'repos3');
 const CRAG = path.join(__dirname, '..', 'bin', 'crag.js');
 const RESULTS_FILE = path.join(__dirname, 'raw3', 'results.json');
 
@@ -40,6 +45,10 @@ function runCrag(args, cwd) {
 }
 
 // Get list of repos
+if (!fs.existsSync(REPOS_DIR)) {
+  console.error(`No cloned repos found at ${REPOS_DIR}.\nClone the repos listed in benchmarks/repos3.txt into that directory first (or set CRAG_BENCHMARK_REPOS_DIR to an existing clone set).`);
+  process.exit(1);
+}
 const repos = fs.readdirSync(REPOS_DIR)
   .filter(d => fs.statSync(path.join(REPOS_DIR, d)).isDirectory())
   .sort();

@@ -123,10 +123,14 @@ desktop.ini
 coverage/
 .nyc_output/
 
-# Benchmark harness — cloned OSS repos + raw outputs (not source)
+# Benchmark harness — raw outputs (not source). Cloned OSS repos default to
+# the OS temp dir (see benchmarks/run-*.js, CRAG_BENCHMARK_REPOS_DIR) so they
+# never land in the working tree; these patterns are a safety net for the
+# override case or older in-tree runs.
 benchmarks/repos/
 benchmarks/repos2/
 benchmarks/repos3/
+benchmarks/leaderboard-repos/
 benchmarks/raw/
 benchmarks/raw2/
 benchmarks/raw3/

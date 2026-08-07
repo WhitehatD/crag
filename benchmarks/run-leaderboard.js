@@ -19,7 +19,11 @@ const os = require('os');
 
 const REPOS_FILE = path.join(__dirname, 'repos-100.txt');
 const CRAG = path.join(__dirname, '..', 'bin', 'crag.js');
-const REPOS_DIR = path.join(__dirname, 'leaderboard-repos');
+// Clones are large (multi-GB across 100 repos) and are fixtures, not source —
+// default to the OS temp dir so they never bloat a contributor's working tree.
+// Override with CRAG_BENCHMARK_REPOS_DIR to reuse a stable cache location.
+const REPOS_DIR = process.env.CRAG_BENCHMARK_REPOS_DIR
+  || path.join(os.tmpdir(), 'crag-benchmarks', 'leaderboard-repos');
 const RESULTS_FILE = path.join(__dirname, 'leaderboard.json');
 const PARTIAL_FILE = path.join(__dirname, 'leaderboard.jsonl');
 const REPORT_FILE = path.join(__dirname, 'leaderboard.md');
