@@ -44,7 +44,6 @@ if hasattr(sys.stdout, "reconfigure"):
 REPO_ROOT = Path(__file__).resolve().parents[3]
 LIVE_DB = REPO_ROOT / "db" / "engine.db"
 DAEMON_PY = REPO_ROOT / "apps" / "daemon" / "engine_daemon.py"
-MIGRATION_026 = REPO_ROOT / "db" / "migrations" / "026_grounding_v2.sql"
 CAPABILITIES_PY = REPO_ROOT / "db" / "capabilities.py"
 DB_DIR = REPO_ROOT / "db"
 
@@ -65,28 +64,21 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 # ---------------------------------------------------------------------------
-# Schema helpers — mirrors test_a3c1_grounding_pipeline.py pattern
+# Schema helpers
 # ---------------------------------------------------------------------------
-
-def _apply_026(conn: sqlite3.Connection) -> None:
-    sql = MIGRATION_026.read_text(encoding="utf-8")
-    for chunk in sql.split(";"):
-        sql_lines = [ln for ln in chunk.splitlines()
-                     if ln.strip() and not ln.strip().startswith("--")]
-        stmt = "\n".join(sql_lines).strip()
-        if not stmt:
-            continue
-        try:
-            conn.execute(stmt)
-        except sqlite3.OperationalError as exc:
-            msg = str(exc).lower()
-            if "duplicate column name" in msg or "already exists" in msg:
-                continue
-            raise
-
+#
+# This file used to layer migration 026 (grounding_jobs/falsifiers Tier-B
+# columns/grounding_history) onto the schema-copy, because at the time the
+# live DB predated 026. The live DB has been at schema_version 42 for a
+# while now, and migration 042 (2026-08-08) DROPPED grounding_jobs/
+# grounding_queue/falsifiers/grounding_history entirely — replaying 026's
+# `ALTER TABLE falsifiers ADD COLUMN ...` against a schema-copy that no
+# longer has that table fails outright. The layering was already dead
+# weight (the schema-copy carries whatever the live DB has), just latent
+# until the tables it referenced stopped existing. Removed.
 
 def _build_temp_db() -> str:
-    """Schema-copy of live DB + migration 026. Returns file path."""
+    """Schema-copy of the live DB. Returns file path."""
     src = sqlite3.connect(f"file:{LIVE_DB}?mode=ro", uri=True)
     stmts = [r[0] for r in src.execute(
         "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'"
@@ -100,8 +92,6 @@ def _build_temp_db() -> str:
             conn.execute(s)
         except sqlite3.OperationalError:
             pass  # FTS5 shadow tables
-    conn.commit()
-    _apply_026(conn)
     conn.commit()
     conn.close()
     print(f"temp DB: {path}")

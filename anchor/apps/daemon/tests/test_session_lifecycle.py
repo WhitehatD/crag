@@ -208,19 +208,18 @@ def test_start_seeded():
     conn.execute(
         "INSERT INTO sessions (project, date, accomplished, next_steps, created_at) "
         "VALUES ('infra', ?, 'shipped the loop', 'wire hooks', ?)", (TODAY, ISO))
-    # 4 t2 dispositions (so ranking + cap-to-3 is observable) + a legacy
-    # resolution_proposal — the latter is from the RETIRED grounding-v2
-    # worker (gated off 2026-08-03) and must be EXCLUDED from the inbox, not
-    # just uncounted (mixing 1000+ stale rows into "needs you" would drown
-    # the real signal — see aggregates.build_inbox's docstring).
+    # 4 t2 dispositions (so ranking + cap-to-3 is observable). This test used
+    # to also seed a legacy `resolution_proposals` row (RETIRED grounding-v2
+    # worker output, gated off 2026-08-03) to prove it stayed EXCLUDED from
+    # the inbox rather than drowning the real signal — see
+    # aggregates.build_inbox's docstring. Migration 042 (2026-08-08) dropped
+    # `resolution_proposals` entirely, so the exclusion is now structural
+    # (there is nothing left to exclude); T_START_proposal_not_present below
+    # stays as a permanent regression guard on the "grounding_proposal" kind.
     for i in range(4):
         conn.execute(
             "INSERT INTO insights_staging (source, project, payload, status, tier, reason, created_at) "
             "VALUES ('gate_failure','infra','{}','pending','t2',?,?)", (f"needs approval {i}", ISO))
-    conn.execute(
-        "INSERT INTO resolution_proposals (claim_kind, claim_id, proposed_action, reasoning, "
-        "stakes, status, created_at) VALUES ('insight',5,'supersede','drifted','high','pending',?)",
-        (ISO,))
     conn.commit()
 
     st = sl.build_session_start(conn, project="infra")

@@ -36,7 +36,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 LIVE_DB = REPO_ROOT / "db" / "engine.db"
 DAEMON_PY = REPO_ROOT / "apps" / "daemon" / "engine_daemon.py"
 CLI_PY = REPO_ROOT / "db" / "engine-cli.py"
-MIGRATION_026 = REPO_ROOT / "db" / "migrations" / "026_grounding_v2.sql"
 DB_DIR = REPO_ROOT / "db"
 
 if str(DB_DIR) not in sys.path:
@@ -59,22 +58,13 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 # DB helpers
 # ---------------------------------------------------------------------------
 
-def _apply_026(conn: sqlite3.Connection) -> None:
-    sql = MIGRATION_026.read_text(encoding="utf-8")
-    for chunk in sql.split(";"):
-        sql_lines = [ln for ln in chunk.splitlines()
-                     if ln.strip() and not ln.strip().startswith("--")]
-        stmt = "\n".join(sql_lines).strip()
-        if not stmt:
-            continue
-        try:
-            conn.execute(stmt)
-        except sqlite3.OperationalError as exc:
-            msg = str(exc).lower()
-            if "duplicate column name" in msg or "already exists" in msg:
-                continue
-            raise
-
+# Used to layer migration 026 onto the schema-copy here; the live DB has
+# long since been at schema_version 42, and migration 042 (2026-08-08)
+# dropped 026's own tables (grounding_jobs/grounding_queue/falsifiers/
+# grounding_history), so replaying 026 against a schema-copy of the live DB
+# would try to ALTER a table that no longer exists. The layering was
+# already redundant (the schema-copy carries whatever the live DB has);
+# removed rather than patched.
 
 def _build_temp_db() -> str:
     src = sqlite3.connect(f"file:{LIVE_DB}?mode=ro", uri=True)
@@ -90,8 +80,6 @@ def _build_temp_db() -> str:
             conn.execute(s)
         except sqlite3.OperationalError:
             pass
-    conn.commit()
-    _apply_026(conn)
     conn.commit()
     conn.close()
     print(f"temp DB: {path}")

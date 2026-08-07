@@ -162,13 +162,11 @@ def _seed(conn: sqlite3.Connection) -> None:
         (ISO,),
     )
 
-    # --- one PENDING resolution_proposal ------------------------------------
-    conn.execute(
-        "INSERT INTO resolution_proposals (claim_kind, claim_id, verdict, proposed_action, "
-        "reasoning, stakes, status, created_at) "
-        "VALUES ('insight',1,'fail','supersede','claim drifted from reality','high','pending',?)",
-        (ISO,),
-    )
+    # 2026-08-08 (migration 042): the "one PENDING resolution_proposal"
+    # fixture row DELETED along with the `resolution_proposals` table itself
+    # -- the retired grounding-v2 worker's queue. aggregates.build_inbox
+    # already excluded it from every surface before the drop; no consumer
+    # in this e2e suite referenced it.
 
     conn.commit()
 

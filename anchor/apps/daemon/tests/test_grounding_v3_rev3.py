@@ -50,7 +50,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 LIVE_DB = REPO_ROOT / "db" / "engine.db"
 DAEMON_PY = REPO_ROOT / "apps" / "daemon" / "engine_daemon.py"
 DB_DIR = REPO_ROOT / "db"
-MIGRATION_031 = DB_DIR / "migrations" / "031_grounding_v3_claim_layer.sql"
 MIGRATION_032 = DB_DIR / "migrations" / "032_grounding_v3_rev3.sql"
 
 if str(DB_DIR) not in sys.path:
@@ -106,13 +105,27 @@ def _apply_sql_file(conn: sqlite3.Connection, path: Path) -> list[str]:
 
 
 def _build_temp_db() -> str:
-    """Snapshot the LIVE schema (currently at version 30 — 031/032 are not
-    yet applied to db/engine.db, an operator-run step) then layer 031+032 on
-    top, exactly like test_staging_removal.py layers 026."""
+    """Snapshot the LIVE schema. Used to layer 031+032 on top (mirroring
+    test_staging_removal.py's 026 layering) back when the live DB predated
+    them; the live DB has been at schema_version 42 for a while, so the
+    schema-copy already carries everything 031/032 create. Migration 042
+    (2026-08-08) additionally DROPPED grounding_jobs, one of 031's own ALTER
+    targets — replaying 031 here would fail outright, on top of already
+    being redundant. T_MIGR_032 below still exercises 032's idempotency
+    directly, against this (already-032'd) schema-copy.
+
+    NOTE: the sqlite_master copy below is schema-only (CREATE TABLE
+    statements), not data — `schema_version`'s rows were previously
+    populated as a side effect of replaying 031/032's own trailing
+    `INSERT OR IGNORE INTO schema_version` statements, not by the copy
+    itself. Now that that replay is gone, schema_version's actual row data
+    is copied explicitly so T_M32_version reads the real current version
+    instead of an empty table."""
     src = sqlite3.connect(f"file:{LIVE_DB}?mode=ro", uri=True)
     stmts = [r[0] for r in src.execute(
         "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'"
     ).fetchall()]
+    versions = [r[0] for r in src.execute("SELECT version FROM schema_version").fetchall()]
     src.close()
     fd, path = tempfile.mkstemp(suffix=".db", prefix="v3rev3test-")
     os.close(fd)
@@ -122,10 +135,8 @@ def _build_temp_db() -> str:
             conn.execute(s)
         except sqlite3.OperationalError:
             pass
-    conn.commit()
-    _apply_sql_file(conn, MIGRATION_031)
-    conn.commit()
-    _apply_sql_file(conn, MIGRATION_032)
+    conn.executemany("INSERT OR IGNORE INTO schema_version (version) VALUES (?)",
+                      [(v,) for v in versions])
     conn.commit()
     conn.close()
     print(f"temp DB: {path}")
