@@ -56,7 +56,7 @@ function analyze(args) {
     const earlyGovPath = path.join(cwd, '.claude', 'governance.md');
     if (fs.existsSync(earlyGovPath)) {
       console.log(`  ℹ governance.md already exists. Pass --force to overwrite, or run:`);
-      console.log(`    crag compile --target all   (recompile existing governance)`);
+      console.log(`    crag compile   (recompile existing governance)`);
       process.exit(EXIT_USER);
     }
   }
@@ -189,7 +189,7 @@ function analyze(args) {
   }
 
   if (writeGovernance) {
-    console.log(`  ${G}✓${X} Wrote ${path.relative(cwd, govPath)} — review and run: crag compile --target all`);
+    console.log(`  ${G}✓${X} Wrote ${path.relative(cwd, govPath)} — review and run: crag compile`);
   } else {
     console.log(`  ${G}✓${X} Generated ${path.relative(cwd, govPath)}`);
     console.log(`\n  Review the file — sections marked "# Inferred" should be verified.`);

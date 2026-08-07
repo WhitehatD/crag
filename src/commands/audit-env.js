@@ -3,11 +3,17 @@
 /**
  * crag audit --env — environment + infrastructure health.
  *
- * The deep-diagnostic axis of `crag audit`. Validates file presence,
- * governance integrity, hook validity, drift, security, and environment —
- * a second opinion when something feels off about your crag setup. This
- * folds in the former standalone `crag doctor` (deep diagnostic) and
+ * The deep-diagnostic axis of `crag audit`. Validates governance source
+ * presence + integrity, drift, security, environment, and the crag session
+ * hooks — a second opinion when something feels off about your crag setup.
+ * This folds in the former standalone `crag doctor` (deep diagnostic) and
  * `crag check` (file presence) into a single inspect surface.
+ *
+ * (2026-08-07: the `Hooks` section — sandbox-guard/circuit-breaker validity
+ * and `.claude/settings.local.json` wiring — was deleted along with
+ * `crag compile scaffold`. crag no longer generates those files, so it has
+ * no business auditing them. The `Memory delivery (hooks)` section, which
+ * checks crag's OWN session hooks in `.claude/settings.json`, stays.)
  *
  * Each check returns one of three statuses:
  *   pass  (green ✓)  — everything is correct
@@ -145,9 +151,9 @@ function computeExitCode(report, strict) {
  * Run all diagnostics and return a structured report.
  * Exported for testing.
  *
- * When `ciMode` is true, skips sections that rely on runtime infrastructure
- * (Infrastructure, Hooks) — those checks require files that only exist on
- * a developer's machine or after `crag compile`, not in a bare CI runner.
+ * When `ciMode` is true, the Infrastructure section is skipped — its checks
+ * require files that only exist on a developer's machine or after
+ * `crag analyze`/`crag compile`, not in a bare CI runner.
  */
 function runDiagnostics(cwd, options = {}) {
   const { ciMode = false } = options;
@@ -161,7 +167,6 @@ function runDiagnostics(cwd, options = {}) {
   ] : [
     diagnoseInfrastructure(cwd),
     diagnoseGovernance(cwd),
-    diagnoseHooks(cwd),
     diagnoseDrift(cwd),
     diagnoseSecurity(cwd),
     diagnoseEnvironment(cwd),
@@ -197,38 +202,11 @@ function diagnoseInfrastructure(cwd) {
     fix: src.exists ? null : `run 'crag analyze' to scaffold AGENTS.md`,
   });
 
-  const CORE = [
-    ['.claude/hooks/sandbox-guard.sh', 'Sandbox guard hook'],
-    ['.claude/settings.local.json', 'Settings with hooks'],
-  ];
-  const OPTIONAL = [
-    ['.claude/hooks/drift-detector.sh', 'Drift detector (optional)'],
-    ['.claude/hooks/circuit-breaker.sh', 'Circuit breaker (optional)'],
-    ['.claude/agents/test-runner.md', 'Test runner agent (optional)'],
-    ['.claude/agents/security-reviewer.md', 'Security reviewer agent (optional)'],
-    ['.claude/ci-playbook.md', 'CI playbook (optional)'],
-  ];
-
-  for (const [file, name] of CORE) {
-    const present = fs.existsSync(path.join(cwd, file));
-    checks.push({
-      name,
-      status: present ? 'pass' : 'fail',
-      detail: present ? null : `missing: ${file}`,
-      fix: present ? null : `run 'crag compile --target scaffold'`,
-    });
-  }
-
-  for (const [file, name] of OPTIONAL) {
-    const present = fs.existsSync(path.join(cwd, file));
-    checks.push({
-      name,
-      status: present ? 'pass' : 'warn',
-      detail: present ? null : `missing: ${file}`,
-      fix: null,
-    });
-  }
-
+  // 2026-08-07: the per-file presence checks for `.claude/hooks/*.sh`,
+  // `.claude/settings.local.json`, `.claude/agents/*.md` and
+  // `.claude/ci-playbook.md` were removed with `crag compile scaffold` —
+  // crag no longer generates any of those files, so asserting they exist
+  // was auditing an artifact set the product had already abandoned.
   return { title: 'Infrastructure', checks };
 }
 
@@ -313,112 +291,6 @@ function diagnoseGovernance(cwd) {
   });
 
   return { title: 'Governance', checks };
-}
-
-// ============================================================================
-// Section: Hooks
-// ============================================================================
-
-function diagnoseHooks(cwd) {
-  const checks = [];
-  const hooksDir = path.join(cwd, '.claude', 'hooks');
-
-  if (!fs.existsSync(hooksDir)) {
-    checks.push({
-      name: 'hooks directory',
-      status: 'warn',
-      detail: '.claude/hooks/ does not exist',
-      fix: `run 'crag compile --target scaffold' to generate`,
-    });
-    return { title: 'Hooks', checks };
-  }
-
-  // Sandbox guard is the most important hook
-  const sandboxPath = path.join(hooksDir, 'sandbox-guard.sh');
-  if (fs.existsSync(sandboxPath)) {
-    const content = fs.readFileSync(sandboxPath, 'utf-8');
-    const hasShebang = content.startsWith('#!');
-    // The rtk-hook-version marker must live near the top for rtk to see it.
-    // rtk scans the first 20 lines — widened from 5 to match rtk's actual
-    // behavior and to accommodate hooks that have a license header block.
-    const RTK_MARKER_WINDOW = 20;
-    const hasRtkMarker = /#\s*rtk-hook-version:/m.test(content.split('\n').slice(0, RTK_MARKER_WINDOW).join('\n'));
-
-    checks.push({
-      name: 'sandbox-guard.sh installed',
-      status: hasShebang ? 'pass' : 'fail',
-      detail: hasShebang ? null : 'missing shebang line (#!/usr/bin/env bash)',
-      fix: hasShebang ? null : `run 'crag compile --target scaffold --force' to regenerate`,
-    });
-
-    checks.push({
-      name: 'sandbox-guard has rtk-hook-version marker',
-      status: hasRtkMarker ? 'pass' : 'warn',
-      detail: hasRtkMarker ? null : `# rtk-hook-version marker not in first ${RTK_MARKER_WINDOW} lines (causes "Hook outdated" warnings)`,
-      fix: hasRtkMarker ? null : `add '# rtk-hook-version: 3' near the top of the hook file`,
-    });
-
-    // On Unix, check executable bit
-    if (process.platform !== 'win32') {
-      try {
-        const stat = fs.statSync(sandboxPath);
-        const executable = (stat.mode & 0o111) !== 0;
-        checks.push({
-          name: 'sandbox-guard executable',
-          status: executable ? 'pass' : 'fail',
-          detail: executable ? null : `mode ${(stat.mode & 0o777).toString(8)} (not executable)`,
-          fix: executable ? null : `run 'chmod +x .claude/hooks/sandbox-guard.sh'`,
-        });
-      } catch { /* skip */ }
-    }
-  } else {
-    checks.push({
-      name: 'sandbox-guard.sh installed',
-      status: 'fail',
-      detail: 'no sandbox-guard.sh (hard-block of destructive commands is disabled)',
-      fix: `run 'crag compile --target scaffold' to generate the hook`,
-    });
-  }
-
-  // Settings references hooks
-  const settingsPath = path.join(cwd, '.claude', 'settings.local.json');
-  if (fs.existsSync(settingsPath)) {
-    try {
-      const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
-      const hasHooks = settings.hooks && typeof settings.hooks === 'object' && Object.keys(settings.hooks).length > 0;
-      checks.push({
-        name: 'settings.local.json wires hooks',
-        status: hasHooks ? 'pass' : 'warn',
-        detail: hasHooks ? `${Object.keys(settings.hooks).length} hook event(s) configured` : 'no hooks section — hooks will not fire',
-        fix: hasHooks ? null : `run 'crag compile --target scaffold' to wire hooks into settings`,
-      });
-
-      // Check for hardcoded paths in the `hooks` section only. User-local
-      // permissions allowlist (`permissions.allow`) can legitimately contain
-      // machine-specific paths like /c/Users/... and should not be flagged.
-      if (hasHooks) {
-        const hookJson = JSON.stringify(settings.hooks);
-        const hookHardcoded = /[A-Z]:[\\/]|\/home\/|\/Users\//.test(hookJson);
-        if (hookHardcoded) {
-          checks.push({
-            name: 'hook commands use $CLAUDE_PROJECT_DIR',
-            status: 'warn',
-            detail: 'hardcoded absolute paths in hooks section — prefer $CLAUDE_PROJECT_DIR',
-            fix: `replace hardcoded paths in settings.local.json hooks with $CLAUDE_PROJECT_DIR/...`,
-          });
-        }
-      }
-    } catch (err) {
-      checks.push({
-        name: 'settings.local.json valid JSON',
-        status: 'fail',
-        detail: `parse error: ${err.message}`,
-        fix: `check syntax of .claude/settings.local.json`,
-      });
-    }
-  }
-
-  return { title: 'Hooks', checks };
 }
 
 // ============================================================================

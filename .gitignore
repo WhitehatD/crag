@@ -62,36 +62,21 @@ pnpm-debug.log*
 # thin @AGENTS.md import for Claude Code. Both are tracked; every other
 # compiled output stays ephemeral (regenerate with `crag compile`).
 AGENTS.md.bak
-GEMINI.md
-GEMINI.md.bak
 .cursor/
-.clinerules
-.clinerules.bak
 .continuerules
 .continuerules.bak
 .windsurfrules
 .windsurfrules.bak
 .windsurf/
-.rules
-.rules.bak
-.amazonq/
-.zed/
-.sourcegraph/
 .husky/
 .pre-commit-config.yaml
 .github/copilot-instructions.md
 .github/workflows/gates.yml
-# New compile targets (aider, lefthook, gitlab, coderabbit, junie, kiro, circleci, azuredevops, goose)
-CONVENTIONS.md
-CONVENTIONS.md.bak
 lefthook.yml
 lefthook.yml.bak
 .gitlab-ci.yml
 .coderabbit.yaml
 .coderabbit.yaml.bak
-.junie/
-.kiro/
-.goose/
 .circleci/
 azure-pipelines.yml
 azure-pipelines.yml.bak

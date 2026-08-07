@@ -5,7 +5,6 @@ const path = require('path');
 const { parseGovernance, flattenGates, flattenGatesRich } = require('../governance/parse');
 const { cliError, readFileOrExit, EXIT_USER, safeMtime, requireGovernance } = require('../cli-errors');
 const { validateFlags } = require('../cli-args');
-const { planOutputPath, ALL_TARGETS } = require('./compile');
 const { checkGateReality, extractCIGateCommands, extractUnmanagedCIFiles, normalizeCmd } = require('./diff');
 
 /**
@@ -103,10 +102,9 @@ function hasAnyAIConfig(cwd) {
  */
 async function audit(args) {
   validateFlags('audit', args, {
-    boolean: ['--json', '--fix', '--memory', '--diff', '--env', '--ci', '--strict', '--workspace'],
+    boolean: ['--json', '--memory', '--diff', '--env', '--ci', '--strict', '--workspace'],
   });
   const json = args.includes('--json');
-  const fix = args.includes('--fix');
   const liveMemory = args.includes('--memory');
   const ci = args.includes('--ci');
 
@@ -154,9 +152,6 @@ async function audit(args) {
   const fenceFindings = auditFenceIntegrity(content);
 
   const report = {
-    stale: [],
-    current: [],
-    missing: [],
     drift: [],
     extra: [],
     unmanagedCI: [],
@@ -171,31 +166,6 @@ async function audit(args) {
     // findings — they COUNT toward issues (a malformed source must be fixed).
     fenceErrors: fenceFindings,
   };
-
-  // --- Axis 1: Compiled file staleness ---
-  const govMtime = safeMtime(govPath);
-  for (const target of ALL_TARGETS) {
-    const outPath = planOutputPath(cwd, target);
-    if (!outPath) continue;
-    if (!fs.existsSync(outPath)) {
-      // Not compiled yet — check if the tool is in use (Axis 3 handles)
-      continue;
-    }
-    const outMtime = safeMtime(outPath);
-    if (govMtime > outMtime) {
-      report.stale.push({
-        target,
-        path: path.relative(cwd, outPath),
-        govAge: govMtime,
-        fileAge: outMtime,
-      });
-    } else {
-      report.current.push({
-        target,
-        path: path.relative(cwd, outPath),
-      });
-    }
-  }
 
   // --- Axis 2: Governance vs reality ---
   // Use flattenGatesRich to preserve path-scoping. When a gate section has
@@ -249,42 +219,6 @@ async function audit(args) {
   // Unmanaged CI: companion workflows without # crag:auto-start (informational only)
   report.unmanagedCI = extractUnmanagedCIFiles(cwd);
 
-  // --- Axis 3: Missing compile targets ---
-  const toolIndicators = [
-    { dir: '.cursor', target: 'cursor', label: 'Cursor' },
-    { file: '.github/copilot-instructions.md', target: 'copilot', label: 'GitHub Copilot', checkFile: true },
-    { dir: '.windsurf', target: 'windsurf', label: 'Windsurf' },
-    { dir: '.amazonq', target: 'amazonq', label: 'Amazon Q' },
-    { file: '.clinerules', target: 'cline', label: 'Cline', checkFile: true },
-    { file: '.continuerules', target: 'continue', label: 'Continue', checkFile: true },
-    { file: '.rules', target: 'zed', label: 'Zed', checkFile: true },
-    { file: 'GEMINI.md', target: 'gemini', label: 'Gemini', checkFile: true },
-    { file: 'AGENTS.md', target: 'agents-md', label: 'AGENTS.md', checkFile: true },
-    { dir: '.github/workflows', target: 'github', label: 'GitHub Actions' },
-    { dir: '.forgejo/workflows', target: 'forgejo', label: 'Forgejo Actions' },
-    { dir: '.husky', target: 'husky', label: 'Husky' },
-  ];
-
-  for (const indicator of toolIndicators) {
-    const indicatorPath = indicator.dir
-      ? path.join(cwd, indicator.dir)
-      : path.join(cwd, indicator.file);
-    const indicatorExists = indicator.dir
-      ? fs.existsSync(indicatorPath) && fs.statSync(indicatorPath).isDirectory()
-      : indicator.checkFile && fs.existsSync(indicatorPath);
-
-    if (!indicatorExists) continue;
-
-    const outPath = planOutputPath(cwd, indicator.target);
-    if (outPath && !fs.existsSync(outPath)) {
-      report.missing.push({
-        tool: indicator.label,
-        target: indicator.target,
-        indicator: indicator.dir || indicator.file,
-      });
-    }
-  }
-
   // --- Axis 4: Memory claim-health (advisory, never drives exit) ---
   // Offline half: parse the .gen managed-rule annotations off disk.
   const { auditGenLayers, diffAgainstEligible } = require('../distill/audit-gen');
@@ -314,11 +248,8 @@ async function audit(args) {
   // --- JSON output ---
   if (json) {
     const summary = {
-      stale: report.stale.length,
-      current: report.current.length,
       drift: report.drift.length,
       extra: report.extra.length,
-      missing: report.missing.length,
       unmanagedCI: report.unmanagedCI.length,
       advisory: report.advisory.length,
       placeholderOnly: report.placeholderOnly,
@@ -330,7 +261,7 @@ async function audit(args) {
       // ADVISORY gate failures and ALL memory-axis findings are deliberately
       // excluded from `total` — informational, never a non-zero exit. A
       // malformed managed fence IS counted — the source is unusable until fixed.
-      total: report.stale.length + report.drift.length + report.extra.length + report.missing.length + report.fenceErrors.length,
+      total: report.drift.length + report.extra.length + report.fenceErrors.length,
     };
     console.log(JSON.stringify({ summary, ...report }, null, 2));
     if (summary.total > 0) process.exit(EXIT_USER);
@@ -352,26 +283,6 @@ async function audit(args) {
     for (const fe of report.fenceErrors) {
       console.log(`  ${R}\u2717${X} ${fe.kind} fence: ${fe.message.split('\n')[0]}`);
       issues++;
-    }
-    console.log('');
-  }
-
-  // --- Compiled configs ---
-  const hasCompiled = report.stale.length + report.current.length > 0;
-  if (hasCompiled) {
-    console.log(`  ${D}Compiled configs${X}`);
-    // Compute max path width for alignment
-    const allPaths = [...report.stale.map(s => s.path), ...report.current.map(c => c.path)];
-    const maxLen = Math.min(Math.max(...allPaths.map(p => p.length), 10), 48);
-
-    for (const s of report.stale) {
-      const padded = s.path.padEnd(maxLen);
-      console.log(`  ${R}\u2717${X} ${padded}  ${R}stale${X} ${D}\u2014 governance.md is newer${X}`);
-      issues++;
-    }
-    for (const c of report.current) {
-      const padded = c.path.padEnd(maxLen);
-      console.log(`  ${G}\u2713${X} ${padded}  ${D}in sync${X}`);
     }
     console.log('');
   }
@@ -452,48 +363,19 @@ async function audit(args) {
     console.log('');
   }
 
-  // --- Missing targets ---
-  if (report.missing.length > 0) {
-    console.log(`  ${D}Missing targets${X}`);
-    for (const m of report.missing) {
-      console.log(`  ${Y}?${X} ${m.tool} detected  ${D}crag compile --target ${m.target}${X}`);
-      issues++;
-    }
-    console.log('');
-  }
-
   // --- Summary bar ---
   const parts = [];
-  if (report.stale.length > 0) parts.push(`${report.stale.length} stale`);
   if (report.drift.length > 0) parts.push(`${report.drift.length} drift`);
   if (report.extra.length > 0) parts.push(`${report.extra.length} extra`);
-  if (report.missing.length > 0) parts.push(`${report.missing.length} missing`);
 
   if (issues === 0) {
-    console.log(`  ${G}${B}\u2713 All clear${X} ${D}\u2014 governance and compiled configs are in sync.${X}\n`);
+    console.log(`  ${G}${B}\u2713 All clear${X} ${D}\u2014 governance matches reality.${X}\n`);
   } else {
     console.log(`  ${R}${B}${issues} issue${issues !== 1 ? 's' : ''}${X} ${D}\u2014 ${parts.join(' \u00b7 ')}${X}`);
-    if (!fix) {
-      console.log(`  ${D}Fix:${X} crag compile --target all ${D}\u2014 or \u2014${X} crag audit --fix\n`);
-    }
+    console.log(`  ${D}Fix:${X} edit AGENTS.md's gates fence to match reality, or run \`crag analyze\` again.\n`);
   }
 
-  // --fix: recompile stale targets
-  if (fix && report.stale.length > 0) {
-    console.log(`  ${D}Recompiling stale targets...${X}`);
-    const { runGenerator } = require('./compile');
-    for (const s of report.stale) {
-      try {
-        runGenerator(s.target, cwd, parsed);
-        console.log(`  ${G}\u2713${X} ${s.path}`);
-      } catch (err) {
-        console.error(`  ${R}\u2717${X} ${s.target}: ${err.message}`);
-      }
-    }
-    console.log('');
-  }
-
-  if (issues > 0 && !fix) process.exit(EXIT_USER);
+  if (issues > 0) process.exit(EXIT_USER);
 }
 
 module.exports = { audit };

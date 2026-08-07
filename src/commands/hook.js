@@ -154,21 +154,15 @@ ${HOOK_MARKER} — installed by crag hook install
 # Remove:     crag hook uninstall
 
 # Auto-recompile when the governance source changes (AGENTS.md is the
-# canonical source; .claude/governance.md is the legacy fallback)
+# canonical source; .claude/governance.md is the legacy fallback). AGENTS.md
+# is the only compile target — nothing else to re-stage.
 STAGED=$(git diff --cached --name-only 2>/dev/null)
 if echo "$STAGED" | grep -qE "^AGENTS\\.md$|\\.claude/governance\\.md"; then
   echo "  crag: governance source changed, recompiling..."
-  npx @whitehatd/crag compile --target all 2>/dev/null
-  if [ $? -eq 0 ]; then
-    # Re-stage compiled files (only those that exist)
-    for f in CLAUDE.md AGENTS.md GEMINI.md .clinerules .continuerules .rules \\
-             .cursor/rules/governance.mdc .github/copilot-instructions.md \\
-             .windsurf/rules/governance.md .amazonq/rules/governance.md \\
-             .github/workflows/gates.yml .husky/pre-commit \\
-             .pre-commit-config.yaml; do
-      [ -f "$f" ] && git add "$f" 2>/dev/null
-    done
-    echo "  crag: compile targets updated and staged"
+  npx @whitehatd/crag compile 2>/dev/null
+  if [ $? -eq 0 ] && [ -f AGENTS.md ]; then
+    git add AGENTS.md 2>/dev/null
+    echo "  crag: AGENTS.md updated and staged"
   fi
 fi
 ${driftBlock}`;

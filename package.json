@@ -1,7 +1,7 @@
 {
   "name": "@whitehatd/crag",
   "version": "1.0.0-alpha.1",
-  "description": "Make every AI agent obey your codebase. One canonical AGENTS.md → compiled to CI, hooks, and every agent. No drift.",
+  "description": "Continuous integration for what your AI agent knows — every remembered fact carries a check, gets re-proved automatically, and only what's currently true reaches the model.",
   "bin": {
     "crag": "bin/crag.js",
     "crag-mcp": "bin/crag-mcp.js"
@@ -14,18 +14,16 @@
     "release:prerelease": "node scripts/bump-version.js prerelease"
   },
   "keywords": [
-    "claude-code",
     "ai-agents",
+    "agent-memory",
+    "memory-verification",
+    "mcp",
+    "claude-code",
     "ai-coding",
-    "agent-governance",
     "developer-tools",
-    "workflow-automation",
-    "meta-framework",
-    "monorepo",
-    "cursor",
-    "codex",
-    "aider",
-    "gemini-cli",
+    "context-engineering",
+    "hallucination-prevention",
+    "rag",
     "forgejo",
     "gitea"
   ],

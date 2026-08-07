@@ -95,33 +95,18 @@ test('no ~/.crag source → clean no-op (nothing written)', () => {
   });
 });
 
-test('writes ~/.agents/AGENTS.md + ~/.claude/CLAUDE.md import when absent', () => {
+test('writes ~/.agents/AGENTS.md when absent', () => {
+  // 2026-08-07: the ~/.claude/CLAUDE.md global import half of this test is
+  // gone — CLAUDE.md/claude-stub.js was cut entirely (see
+  // src/compile/targets.js's header). ~/.agents/AGENTS.md is the only
+  // machine-global file --global writes now.
   withFixtureHome((home) => {
     write(path.join(home, '.crag', 'governance.src.md'), SAMPLE_SRC);
     const res = compileGlobal({});
     assert.strictEqual(res.empty, false);
     const agents = path.join(home, '.agents', 'AGENTS.md');
-    const claude = path.join(home, '.claude', 'CLAUDE.md');
     assert.ok(fs.existsSync(agents), '~/.agents/AGENTS.md written');
     assert.ok(fs.readFileSync(agents, 'utf-8').includes('npm test'), 'canonical carries gates');
-    assert.ok(fs.existsSync(claude), '~/.claude/CLAUDE.md written');
-    const claudeText = fs.readFileSync(claude, 'utf-8');
-    assert.ok(claudeText.includes('@' + agents), 'CLAUDE.md imports the absolute ~/.agents/AGENTS.md');
-  });
-});
-
-test('SKIPS an unmarked hand-authored ~/.claude/CLAUDE.md (never overwrites)', () => {
-  withFixtureHome((home) => {
-    write(path.join(home, '.crag', 'governance.src.md'), SAMPLE_SRC);
-    const claude = path.join(home, '.claude', 'CLAUDE.md');
-    write(claude, '# my precious hand-written global rules\nRTK etc.\n');
-    const res = compileGlobal({});
-    assert.ok(res.skipped.includes(claude), 'reports the skip');
-    assert.strictEqual(
-      fs.readFileSync(claude, 'utf-8'),
-      '# my precious hand-written global rules\nRTK etc.\n',
-      'hand file untouched'
-    );
   });
 });
 

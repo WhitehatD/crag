@@ -54,20 +54,6 @@ test('audit --env: empty project reports missing core files as fail', () => {
 // --- Well-formed minimal project ---
 test('audit --env: minimal valid project passes core checks', () => {
   const dir = mkProject({
-    '.claude/skills/pre-start-context/SKILL.md': `---
-name: pre-start-context
-version: 0.2.0
----
-# pre-start
-discovers any project at runtime.
-`,
-    '.claude/skills/post-start-validation/SKILL.md': `---
-name: post-start-validation
-version: 0.2.0
----
-# post-start
-validates governance gates.
-`,
     '.claude/governance.md': `# Governance — test-app
 
 ## Identity
@@ -88,20 +74,9 @@ validates governance gates.
 ## Security
 - No hardcoded secrets
 `,
-    '.claude/hooks/sandbox-guard.sh': `#!/bin/bash
-# rtk-hook-version: 3
-# sandbox guard
-echo "guard"
-`,
-    '.claude/settings.local.json': JSON.stringify({
-      hooks: {
-        PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'bash $CLAUDE_PROJECT_DIR/.claude/hooks/sandbox-guard.sh' }] }],
-      },
-    }),
   });
   const report = runDiagnostics(dir);
   assert.strictEqual(statusOf(report, 'Infrastructure', 'Governance source'), 'pass');
-  assert.strictEqual(statusOf(report, 'Infrastructure', 'Sandbox guard hook'), 'pass');
   assert.strictEqual(statusOf(report, 'Governance', 'has Identity section'), 'pass');
   assert.strictEqual(statusOf(report, 'Governance', 'has Gates section'), 'pass');
   assert.strictEqual(statusOf(report, 'Governance', 'project identity set'), 'pass');
@@ -133,27 +108,9 @@ version: 0.2.0
 ---
 # placeholder
 `,
-    '.claude/hooks/sandbox-guard.sh': `#!/bin/bash\n# rtk-hook-version: 3\n`,
-    '.claude/settings.local.json': '{"hooks":{}}',
   });
   const report = runDiagnostics(dir);
   assert.strictEqual(statusOf(report, 'Governance', 'has Gates section'), 'fail');
-});
-
-// --- Hook without rtk marker ---
-test('audit --env: sandbox-guard without rtk-hook-version marker warns', () => {
-  const dir = mkProject({
-    '.claude/hooks/sandbox-guard.sh': `#!/bin/bash
-# no rtk marker
-echo "guard"
-`,
-    '.claude/settings.local.json': '{"hooks":{}}',
-    '.claude/governance.md': '# Governance\n## Identity\n- Project: x\n## Gates\n- test\n## Branch Strategy\n- Trunk\n## Security\n- none\n',
-    '.claude/skills/pre-start-context/SKILL.md': `---\nname: pre-start-context\nversion: 0.2.0\n---\nbody\n`,
-    '.claude/skills/post-start-validation/SKILL.md': `---\nname: post-start-validation\nversion: 0.2.0\n---\nbody\n`,
-  });
-  const report = runDiagnostics(dir);
-  assert.strictEqual(statusOf(report, 'Hooks', 'sandbox-guard has rtk-hook-version marker'), 'warn');
 });
 
 // --- Security smoke: leaked secret ---
@@ -190,43 +147,6 @@ test('audit --env: governance.md with GitHub PAT fails security check', () => {
   });
   const report = runDiagnostics(dir);
   assert.strictEqual(statusOf(report, 'Security', 'governance.md secret-free'), 'fail');
-});
-
-// --- Hooks with hardcoded path ---
-test('audit --env: hooks section with hardcoded Windows path warns', () => {
-  const dir = mkProject({
-    '.claude/governance.md': '# Governance\n## Identity\n- Project: x\n## Gates\n- test\n## Branch Strategy\n- Trunk\n## Security\n- none\n',
-    '.claude/hooks/sandbox-guard.sh': `#!/bin/bash\n# rtk-hook-version: 3\n`,
-    '.claude/settings.local.json': JSON.stringify({
-      hooks: {
-        PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'C:/Users/someuser/tools/run.sh' }] }],
-      },
-    }),
-    '.claude/skills/pre-start-context/SKILL.md': `---\nname: pre-start-context\nversion: 0.2.0\n---\nbody\n`,
-    '.claude/skills/post-start-validation/SKILL.md': `---\nname: post-start-validation\nversion: 0.2.0\n---\nbody\n`,
-  });
-  const report = runDiagnostics(dir);
-  assert.strictEqual(statusOf(report, 'Hooks', 'hook commands use $CLAUDE_PROJECT_DIR'), 'warn');
-});
-
-// --- Hooks permissions.allow with hardcoded path should NOT warn ---
-test('audit --env: permissions.allow with local paths is fine (not flagged)', () => {
-  const dir = mkProject({
-    '.claude/governance.md': '# Governance\n## Identity\n- Project: x\n## Gates\n- test\n## Branch Strategy\n- Trunk\n## Security\n- none\n',
-    '.claude/hooks/sandbox-guard.sh': `#!/bin/bash\n# rtk-hook-version: 3\n`,
-    '.claude/settings.local.json': JSON.stringify({
-      permissions: { allow: ['Bash(/c/Users/someuser/mytool:*)'] },
-      hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'bash $CLAUDE_PROJECT_DIR/.claude/hooks/sandbox-guard.sh' }] }] },
-    }),
-    '.claude/skills/pre-start-context/SKILL.md': `---\nname: pre-start-context\nversion: 0.2.0\n---\nbody\n`,
-    '.claude/skills/post-start-validation/SKILL.md': `---\nname: post-start-validation\nversion: 0.2.0\n---\nbody\n`,
-  });
-  const report = runDiagnostics(dir);
-  // The `hook commands use $CLAUDE_PROJECT_DIR` check should NOT appear or should pass
-  const hooksSection = report.sections.find(s => s.title === 'Hooks');
-  const hardcodedCheck = hooksSection.checks.find(c => c.name === 'hook commands use $CLAUDE_PROJECT_DIR');
-  // Either check is absent (no warn condition) or it passes
-  assert.ok(!hardcodedCheck || hardcodedCheck.status === 'pass', 'should not warn on permissions.allow user-local paths');
 });
 
 // --- detectBranchStrategy ---
@@ -514,7 +434,7 @@ test('audit --env: runDiagnostics returns serializable structure', () => {
 });
 
 // --- --ci mode ---
-test('audit --env: --ci mode skips Infrastructure/Hooks', () => {
+test('audit --env: --ci mode skips Infrastructure', () => {
   const dir = mkProject({
     '.claude/governance.md': `# Governance — ci-test
 ## Identity
@@ -529,9 +449,11 @@ test('audit --env: --ci mode skips Infrastructure/Hooks', () => {
 - No hardcoded secrets
 `,
   });
-  // No skills, no hooks, no settings.local.json — simulates bare CI runner
+  // Governance source only — simulates a bare CI runner
   const report = runDiagnostics(dir, { ciMode: true });
-  // Should not include infrastructure/skills/hooks sections
+  // Should not include the Infrastructure section. Skills and Hooks are
+  // asserted absent everywhere now — the skills subsystem and the
+  // scaffold-artifact Hooks section were both removed.
   const sectionTitles = report.sections.map(s => s.title);
   assert.ok(!sectionTitles.includes('Infrastructure'));
   assert.ok(!sectionTitles.includes('Skills'));

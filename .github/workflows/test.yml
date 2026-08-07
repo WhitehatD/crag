@@ -311,22 +311,29 @@ jobs:
       - name: crag version
         run: node bin/crag.js version
 
-      # Note: full `crag audit` (drift vs compiled targets) is deliberately
-      # NOT run in CI. It verifies a consumer's installed environment
-      # (.claude/hooks, compiled AI configs) — state that only exists on a
-      # developer's machine, not in a bare CI runner. CI validates source
-      # code; that command validates the consumer's installed environment.
+      # 2026-08-07: added `crag audit` as its own step (below) — dogfooding
+      # gate-command-vs-reality drift and fence-integrity checks against
+      # crag's own committed AGENTS.md. This closes a real coverage gap:
+      # `--check`'s old file-drift job did NOT cover this axis (it compared
+      # a compiled target against its source; there's no derived target
+      # left, see src/commands/audit.js's removal note), so removing it
+      # left gate-reality/fence checks running nowhere in CI.
       #
-      # `crag audit --env --ci` IS run below: it skips the Infrastructure/
-      # Hooks sections that need runtime infrastructure and only runs the
-      # checks that are meaningful in a bare CI (governance parses, no
-      # secrets, drift vs git, environment).
+      # `crag audit --env --ci` (below) is separate: it skips the
+      # Infrastructure/Hooks sections that need runtime infrastructure and
+      # only runs the checks that are meaningful in a bare CI (governance
+      # parses, no secrets, drift vs git, environment).
 
       - name: crag analyze --dry-run
         run: node bin/crag.js analyze --dry-run
 
       - name: crag workspace --json
         run: node bin/crag.js workspace --json
+
+      - name: crag audit (gate reality + fence integrity)
+        env:
+          CRAG_NO_UPDATE_CHECK: '1'
+        run: node bin/crag.js audit --json
 
       - name: crag audit --env --ci
         shell: bash
@@ -357,55 +364,14 @@ jobs:
       - name: Run test suite
         run: node test/all.js
 
-      - name: crag compile --check (governance drift gate)
-        env:
-          CRAG_NO_UPDATE_CHECK: '1'
-        run: node bin/crag.js compile --check
-        # AGENTS.md is crag's own canonical governance source (tracked in
-        # git); compile --check recomputes every compiled target in-memory
-        # and diffs against what's checked in — no `analyze` needed first,
-        # unlike the smoke test below which regenerates .claude/ from
-        # scratch. If this step fails, a compiled target (CLAUDE.md, the
-        # CI workflow satellites, .husky/pre-commit, etc.) has drifted from
-        # AGENTS.md and must be regenerated via `crag compile --target all`
-        # before merging.
-
-      - name: Compile all targets (smoke test)
+      - name: Compile smoke test
         shell: bash
         env:
           CRAG_NO_UPDATE_CHECK: '1'
         run: |
-          # compile needs .claude/governance.md — regenerate it via analyze
-          # (the crag repo does not track .claude/; it's generated)
-          node bin/crag.js analyze > /dev/null
-          node bin/crag.js compile --target all
-          # ── AGENTS.md-canonical shape ─────────────────────────────────
-          # Canonical + the Claude Code import satellite
+          node bin/crag.js compile
+          # AGENTS.md is the only target — it exists and was left untouched
+          # (it's the source, not a derived artifact). There is no --target
+          # flag anymore (see src/commands/compile.js's header).
           test -f AGENTS.md
-          grep -q "@AGENTS.md" CLAUDE.md
-          # Native AGENTS.md readers must NOT get duplicate files — a bespoke
-          # file would shadow the canon (e.g. Zed prefers .rules > AGENTS.md)
-          test ! -f GEMINI.md
-          test ! -f .rules
-          test ! -f CONVENTIONS.md
-          test ! -f .junie/guidelines.md
-          # Labeled mirrors for tools that read neither AGENTS.md nor imports
-          grep -q "MIRROR of AGENTS.md" .clinerules
-          test -f .amazonq/rules/governance.md
-          test -f .goose/GOOSEHINTS
-          test -f .kiro/steering/quality-gates.md
-          # Structural targets (real per-tool formats)
-          test -f .cursor/rules/governance.mdc
-          test -f .windsurf/rules/governance.md
-          test -f .continuerules
-          test -f .github/copilot-instructions.md
-          test -f .github/workflows/gates.yml
-          test -f .husky/pre-commit
-          test -f .pre-commit-config.yaml
           echo "AGENTS.md-canonical compile shape verified."
-          # Clean up — generated artifacts are gitignored; the two TRACKED
-          # agent files (AGENTS.md, CLAUDE.md) are restored from git.
-          rm -f GEMINI.md .clinerules .continuerules .rules .pre-commit-config.yaml
-          rm -rf .cursor .husky .windsurf .amazonq .goose .kiro .claude
-          rm -f .github/copilot-instructions.md .github/workflows/gates.yml
-          git checkout -- AGENTS.md CLAUDE.md

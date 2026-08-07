@@ -1,6 +1,6 @@
 # crag-audit-action
 
-Detect AI config drift on every pull request. Posts a comment showing stale configs, phantom gates, and missing targets.
+Detect governance drift on every pull request. Posts a comment showing phantom gates and CI extras.
 
 [![GitHub Marketplace](https://img.shields.io/badge/Marketplace-crag--audit-blue?logo=github)](https://github.com/marketplace/actions/crag-audit)
 ![crag audit](https://img.shields.io/badge/crag-audit-22d3ee)
@@ -29,7 +29,7 @@ jobs:
 ## How it works
 
 1. Checks for `governance.md`. If missing, runs `crag analyze` to auto-generate it from CI workflows, package.json, and stack signals.
-2. Runs `crag audit --json`. Detects drift across three axes: stale configs, phantom gates, and missing targets.
+2. Runs `crag audit --json`. Detects drift across two axes: phantom gates and CI extras (plus fence-integrity errors).
 3. Posts a PR comment with a formatted drift report. Comments are updated in-place on subsequent pushes (no duplicates).
 4. Writes a job summary visible in the Actions tab.
 5. Optionally fails the check if drift is found (`fail-on-drift: 'true'`).
@@ -121,12 +121,11 @@ When drift is detected:
 >
 > | Axis | Issues |
 > |---|---|
-> | Stale configs | 2 files behind governance.md |
 > | Gate reality | 1 phantom gate |
 > | CI extras | 0 gates in CI but not governance |
-> | Missing targets | 1 AI tool detected without config |
+> | Fence errors | 0 malformed managed fences |
 >
-> **4 issues found** -- fix: `npx @whitehatd/crag compile --target all`
+> **1 issue found** -- fix: edit AGENTS.md's gates fence to match reality, or run `crag analyze` again
 
 When everything is in sync:
 

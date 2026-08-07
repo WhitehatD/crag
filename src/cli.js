@@ -1,6 +1,6 @@
 'use strict';
 
-const { compile, ALL_TARGETS } = require('./commands/compile');
+const { compile } = require('./commands/compile');
 const { analyze } = require('./commands/analyze');
 const { workspace } = require('./commands/workspace');
 const { audit } = require('./commands/audit');
@@ -23,15 +23,15 @@ const { EXIT_USER } = require('./cli-errors');
 
 function printUsage() {
   console.log(`
-  crag — make every AI agent obey your codebase
-  One AGENTS.md (human-owned, with managed crag fences) → compiled to CI,
-  hooks, and every agent. No drift.
+  crag — continuous integration for what your AI agent knows
+  Every remembered fact carries a check, gets re-proved against reality, and
+  only what's currently true reaches the model.
 
   Usage:
     crag                Run analyze + compile in one shot (auto-detects project)
     crag analyze        Infer gates from the repo → update the AGENTS.md gates fence
                         (scaffolds a minimal AGENTS.md when none exists)
-    crag compile        AGENTS.md → CLAUDE.md import stub (+ any --target you name)
+    crag compile        Write AGENTS.md — the only compile output
     crag migrate        Fold legacy .claude/governance.md into a fence-model AGENTS.md
     crag audit          Inspect umbrella: drift, gate reality, fences, environment
     crag hook install   Install pre-commit hook (auto-recompile on governance change)
@@ -58,21 +58,16 @@ function printUsage() {
     crag version        Show version
 
   Compiling (AGENTS.md is canonical — the Linux-Foundation standard, 60K+ repos):
-      crag compile                     AGENTS.md + CLAUDE.md import stub (always exactly these two)
-      crag compile --global            Machine-global user layer → ~/.agents/AGENTS.md (+ tool globals)
-      crag compile --target <id>       Force one target (see: crag compile list)
-      crag compile --target all        Every registry target (${ALL_TARGETS.length})
-      crag compile list                Show all targets grouped by class
-    Most tools (Codex/Cursor/Copilot/Gemini/Windsurf/Aider/Zed/Junie …) read
-    AGENTS.md natively and get no generated file at all. Claude Code is the one
-    holdout, so \`crag compile\` always emits its @AGENTS.md import stub. Every
-    other format (Cursor/Copilot path-scoped rules, CI gates, ...) is opt-in
-    via --target — nothing is ever generated for a tool you didn't ask for.
+      crag compile                     Always exactly AGENTS.md — no other target exists
+      crag compile --global            Machine-global user layer → ~/.agents/AGENTS.md
+    Every tool (Codex/Cursor/Copilot/Gemini/Windsurf/Aider/Zed/Junie …) reads
+    AGENTS.md natively. Claude Code is a known exception (needs a CLAUDE.md
+    pointer) — crag no longer generates one; hand-author \`CLAUDE.md\` with
+    \`@AGENTS.md\` if you use it.
 
   Audit options (the single inspect surface — folds in the old check/doctor/diff):
     crag audit                        Human-readable drift report
     crag audit --json                 Machine-readable JSON output
-    crag audit --fix                  Auto-recompile stale targets
     crag audit --diff                 Detailed gate-vs-reality view (was: crag diff)
     crag audit --env                  Environment + infrastructure + hook health (was: crag doctor/check)
     crag audit --ci                   Exit non-zero on drift (for CI pipelines)
@@ -99,7 +94,7 @@ function printUsage() {
     crag migrate --dry-run            Preview the migrated AGENTS.md without writing
 
   Compile options:
-    crag compile --target <t> --dry-run  Preview output paths without writing
+    crag compile --dry-run            Preview without writing
     crag compile --force-fences       Overwrite a hand-edited managed fence (explicit discard)
 
   Cloud:

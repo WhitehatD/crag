@@ -133,31 +133,27 @@ function formatAllClear() {
 }
 
 function formatDriftReport(report) {
-  const { summary, stale, drift, extra, missing } = report;
+  // 2026-08-07: `stale`/`missing` axes are gone from `crag audit --json`
+  // entirely (the compile-target registry that made them meaningful was
+  // removed — see src/commands/audit.js's removal note). The summary shape
+  // is now { drift, extra, unmanagedCI, advisory, placeholderOnly,
+  // fenceErrors, total, ...memory fields }.
+  const { summary, drift, extra, fenceErrors } = report;
   const lines = [];
 
   lines.push('## crag audit \u2014 drift report');
   lines.push('');
   lines.push('| Axis | Issues |');
   lines.push('|---|---|');
-  lines.push(`| Stale configs | ${summary.stale} file${summary.stale !== 1 ? 's' : ''} behind governance.md |`);
   lines.push(`| Gate reality | ${summary.drift} phantom gate${summary.drift !== 1 ? 's' : ''} |`);
   lines.push(`| CI extras | ${summary.extra} gate${summary.extra !== 1 ? 's' : ''} in CI but not governance |`);
-  lines.push(`| Missing targets | ${summary.missing} AI tool${summary.missing !== 1 ? 's' : ''} detected without config |`);
+  lines.push(`| Fence errors | ${summary.fenceErrors} malformed managed fence${summary.fenceErrors !== 1 ? 's' : ''} |`);
   lines.push('');
-  lines.push(`**${summary.total} issue${summary.total !== 1 ? 's' : ''} found** \u2014 fix: \`npx @whitehatd/crag compile --target all\``);
+  lines.push(`**${summary.total} issue${summary.total !== 1 ? 's' : ''} found** \u2014 fix: edit AGENTS.md's gates fence to match reality, or run \`crag analyze\` again`);
   lines.push('');
 
   // Details
   const details = [];
-
-  if (stale && stale.length > 0) {
-    details.push('### Stale configs');
-    for (const s of stale) {
-      details.push(`- \`${s.path}\` \u2014 governance.md is newer`);
-    }
-    details.push('');
-  }
 
   if (drift && drift.length > 0) {
     details.push('### Gate reality');
@@ -176,10 +172,11 @@ function formatDriftReport(report) {
     details.push('');
   }
 
-  if (missing && missing.length > 0) {
-    details.push('### Missing targets');
-    for (const m of missing) {
-      details.push(`- ${m.tool} detected \u2014 \`crag compile --target ${m.target}\``);
+  if (fenceErrors && fenceErrors.length > 0) {
+    details.push('### Fence errors');
+    for (const f of fenceErrors) {
+      const detail = f.detail || f.message || JSON.stringify(f);
+      details.push(`- ${detail}`);
     }
     details.push('');
   }

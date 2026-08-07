@@ -32,13 +32,13 @@ function looksLikeProject(cwd) {
 }
 
 /**
- * crag (no args) — auto-detect, analyze if needed, compile all targets.
+ * crag (no args) — auto-detect, analyze if needed, compile AGENTS.md.
  *
  * The zero-friction onboarding experience:
  *   $ npx @whitehatd/crag
  *   Detected: Node 25 · TypeScript · Vitest · pnpm · GitHub Actions
  *   Generated: .claude/governance.md (34 lines)
- *   Compiled: 23 targets in 487ms
+ *   Compiled: AGENTS.md in 487ms
  */
 function auto(args) {
   validateFlags('auto', args, {
@@ -89,22 +89,17 @@ function auto(args) {
   const govLines = content.split('\n').length;
   const sourceRel = path.relative(cwd, source.path);
 
-  // Step 2: Compile all targets
-  const { ALL_TARGETS, runGenerator, planOutputPath } = require('./compile');
+  // Step 2: Compile AGENTS.md (the only target — see src/compile/targets.js)
+  const { generateAgentsMd } = require('../compile/agents-md');
   const written = [];
-  const sourceAgentsMd = source.kind === 'agents-md' ? content : null;
 
   if (!dryRun) {
-    for (const target of ALL_TARGETS) {
-      try {
-        runGenerator(target, cwd, parsed, { sourceAgentsMd });
-        const outPath = planOutputPath(cwd, target);
-        if (outPath && fs.existsSync(outPath)) {
-          written.push(path.relative(cwd, outPath));
-        }
-      } catch {
-        // Non-fatal: some targets may fail (e.g. 0 gates for executable targets)
-      }
+    try {
+      generateAgentsMd(cwd, parsed);
+      const outPath = path.join(cwd, 'AGENTS.md');
+      if (fs.existsSync(outPath)) written.push(path.relative(cwd, outPath));
+    } catch {
+      // Non-fatal: an ambiguous fence is reported by generateAgentsMd itself.
     }
   }
 
@@ -140,11 +135,11 @@ function auto(args) {
     console.log(`  ${G}\u2713${X} Loaded     ${sourceRel} ${D}(${govLines} lines)${X}`);
   }
 
-  // Compiled targets
+  // Compiled AGENTS.md
   if (dryRun) {
-    console.log(`  ${C}\u2713${X} Dry run    ${ALL_TARGETS.length} targets ${D}(no files written)${X}`);
+    console.log(`  ${C}\u2713${X} Dry run    AGENTS.md ${D}(no files written)${X}`);
   } else {
-    console.log(`  ${G}\u2713${X} Compiled   ${written.length} targets ${D}in ${elapsed}ms${X}`);
+    console.log(`  ${G}\u2713${X} Compiled   AGENTS.md ${D}in ${elapsed}ms${X}`);
   }
 
   console.log('');

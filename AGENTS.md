@@ -88,7 +88,7 @@ Do not:
 - Do not leave `console.log` in production code — use a proper logger
 - Do not use synchronous filesystem APIs in request handlers
 
-<!-- crag:gates:begin sha256:16d63b6586e7 -->
+<!-- crag:gates:begin sha256:5c95722a1512 -->
 ## Quality Gates
 
 <!-- Managed by `crag analyze` — edits here are overwritten. Move rules you want to keep into the human zone above. -->
@@ -105,4 +105,7 @@ Do not:
 - node bin/crag.js version
 - node bin/crag.js analyze --dry-run > /dev/null
 - node bin/crag.js workspace --json > /dev/null
+- node bin/crag.js compile
+- npm test
+- ruff check .
 <!-- crag:gates:end -->

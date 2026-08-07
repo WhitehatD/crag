@@ -1,11 +1,23 @@
 'use strict';
 
 /**
- * End-to-end tests for `crag compile` argument validation and empty-gates
- * refusal. These are regression tests for the stress-test findings:
+ * End-to-end tests for `crag compile` argument validation. Regression test
+ * for the stress-test finding:
  *   S-5: unknown --flag silently accepted
- *   S-6: --target value validated AFTER partial work (bad UX)
- *   S-13: 0-gate compile produces a broken workflow file
+ *
+ * S-6 (--target value validated AFTER partial work) is gone along with
+ * `--target` itself: 2026-08-07's third collapse pass ("no point in having
+ * separate targets, literally its only one target" — direct operator
+ * instruction) removed src/compile/targets.js and the --target flag
+ * entirely. `crag compile --target anything` is now just an unrecognized
+ * flag, covered by the generic "rejects unknown --flag" test below.
+ *
+ * S-13 (0-gate compile produces a broken workflow file) and its regression
+ * tests are gone too: every executable target (github/forgejo, then
+ * CLAUDE.md/claude-stub.js) was cut earlier the same day. agents-md is
+ * reference material, not executable, and always succeeded with 0 gates
+ * even before the cut; there is no "broken workflow" class of bug left for
+ * this file to guard against.
  */
 
 const assert = require('assert');
@@ -51,99 +63,72 @@ function mkProject(gateSection) {
 
 console.log('\n  commands/compile (validation + refusal)');
 
-test('compile: rejects unknown --target value before any work', () => {
+test('compile: rejects unknown positional argument', () => {
+  // `compile` accepts NO positional argument at all — there is no target to
+  // select, and `scaffold` (the last positional mode) went away with
+  // src/compile/scaffold.js on 2026-08-07.
   const dir = mkProject('### Test\n- echo ok');
-  const { rc, stdout, stderr } = runCrag(dir, ['compile', '--target', 'zzzunknown']);
+  const { rc, stdout, stderr } = runCrag(dir, ['compile', 'zzzunknown']);
   assert.strictEqual(rc, 1);
   const combined = stdout + stderr;
-  assert.ok(/Unknown target/.test(combined));
-  // Must NOT print "Compiling" — the previous behavior was to print
-  // "Compiling governance.md → zzzunknown" BEFORE rejecting.
-  assert.ok(!/Compiling governance\.md → zzzunknown/.test(combined),
+  assert.ok(/Unknown argument/.test(combined));
+  assert.ok(!/Compiling/.test(combined),
     `expected validation BEFORE compile step, got: ${combined}`);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('compile: refuses to emit github workflow with 0 gates', () => {
-  // No gates → empty Gates section
-  const dir = mkProject('');
-  const { rc, stderr } = runCrag(dir, ['compile', '--target', 'github']);
+test('compile: `scaffold` is no longer a mode — rejected like any other positional', () => {
+  const dir = mkProject('### Test\n- echo ok');
+  const { rc, stdout, stderr } = runCrag(dir, ['compile', 'scaffold']);
   assert.strictEqual(rc, 1);
-  assert.ok(/0 gates/i.test(stderr) || /Refusing/i.test(stderr),
-    `expected refusal message, got: ${stderr}`);
+  const combined = stdout + stderr;
+  assert.ok(/Unknown argument: scaffold/.test(combined), `got: ${combined}`);
+  assert.ok(!fs.existsSync(path.join(dir, '.claude', 'hooks')),
+    'must not write any scaffold infrastructure');
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('compile: refuses husky with 0 gates', () => {
+test('compile: succeeds with 0 gates (AGENTS.md is reference material, not executable)', () => {
   const dir = mkProject('');
-  const { rc, stderr } = runCrag(dir, ['compile', '--target', 'husky']);
-  assert.strictEqual(rc, 1);
-  assert.ok(/Refusing|0 gates/i.test(stderr));
-  fs.rmSync(dir, { recursive: true, force: true });
-});
-
-test('compile: doc-only targets (cursor, agents-md) succeed with 0 gates', () => {
-  // These are reference material, not executable — they should still work
-  // even if gates are empty so users can get the AI rules set up first.
-  const dir = mkProject('');
-  const { rc } = runCrag(dir, ['compile', '--target', 'cursor', '--dry-run']);
-  assert.strictEqual(rc, 0, 'cursor should work with 0 gates (doc target)');
-  const { rc: rc2 } = runCrag(dir, ['compile', '--target', 'agents-md', '--dry-run']);
-  assert.strictEqual(rc2, 0, 'agents-md should work with 0 gates (doc target)');
-  fs.rmSync(dir, { recursive: true, force: true });
-});
-
-test('compile: --target all with 0 gates refuses because of github/husky/pre-commit', () => {
-  const dir = mkProject('');
-  const { rc, stderr } = runCrag(dir, ['compile', '--target', 'all', '--dry-run']);
-  assert.strictEqual(rc, 1);
-  assert.ok(/Refusing|0 gates/i.test(stderr));
+  const { rc } = runCrag(dir, ['compile', '--dry-run']);
+  assert.strictEqual(rc, 0, 'compile should work with 0 gates');
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('compile: rejects unknown --flag', () => {
   const dir = mkProject('### Test\n- echo ok');
-  const { rc, stderr } = runCrag(dir, ['compile', '--target', 'cursor', '--nonsense']);
+  const { rc, stderr } = runCrag(dir, ['compile', '--nonsense']);
   assert.strictEqual(rc, 1);
   assert.ok(/unknown option/.test(stderr));
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('compile: --target github with real gates succeeds (dry run)', () => {
+test('compile: --verbose --dry-run prints a byte size', () => {
   const dir = mkProject('### Test\n- npm test\n### Lint\n- npx eslint .');
-  const { rc, stdout } = runCrag(dir, ['compile', '--target', 'github', '--dry-run']);
+  const { rc, stdout } = runCrag(dir, ['compile', '--dry-run', '--verbose']);
   assert.strictEqual(rc, 0);
-  assert.ok(/gates\.yml/.test(stdout));
-  fs.rmSync(dir, { recursive: true, force: true });
-});
-
-test('compile: --verbose --dry-run prints byte sizes for every target', () => {
-  const dir = mkProject('### Test\n- npm test\n### Lint\n- npx eslint .');
-  const { rc, stdout } = runCrag(dir, ['compile', '--target', 'all', '--dry-run', '--verbose']);
-  assert.strictEqual(rc, 0);
-  // Strip ANSI before regex-matching plan lines.
+  // Strip ANSI before regex-matching the plan line.
   const clean = stdout.replace(/\x1b\[[0-9;]*m/g, '');
   const planLines = clean.split('\n').filter(l => /^\s*plan\s/.test(l));
-  // 15 (was 23 pre-satellite-collapse, 2026-08-03) — see src/compile/targets.js.
-  assert.ok(planLines.length === 15, `expected 15 plan lines, got ${planLines.length}:\n${clean}`);
+  // 1 — AGENTS.md is the only target left (see the removal note atop this
+  // file: was 4 pre-CLAUDE.md-collapse, 15 pre-CI-collapse, 23 pre-satellite
+  // collapse, all earlier the same day).
+  assert.ok(planLines.length === 1, `expected 1 plan line, got ${planLines.length}:\n${clean}`);
   for (const line of planLines) {
     assert.ok(
       /\b\d+(?:\.\d+)?\s*(?:B|KB|MB)\s*$/.test(line.trim()),
       `expected byte size at end of plan line, got: ${line}`
     );
   }
-  // Total line should be present
-  assert.ok(/Total:\s+[\d.]+\s*(?:B|KB|MB)/.test(clean),
-    `expected total line, got:\n${clean}`);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('compile: --verbose write mode prints sizes after each file', () => {
+test('compile: --verbose write mode prints a size after writing', () => {
   const dir = mkProject('### Test\n- npm test');
-  const { rc, stdout } = runCrag(dir, ['compile', '--target', 'cursor', '--verbose']);
+  const { rc, stdout } = runCrag(dir, ['compile', '--verbose']);
   assert.strictEqual(rc, 0);
   // "wrote <path> <size>" instead of "plan"
-  assert.ok(/wrote\s+.*governance\.mdc.*\b\d/.test(stdout.replace(/\x1b\[[0-9;]*m/g, '')),
+  assert.ok(/wrote\s+.*AGENTS\.md.*\b\d/.test(stdout.replace(/\x1b\[[0-9;]*m/g, '')),
     `expected wrote line with size, got: ${stdout}`);
   fs.rmSync(dir, { recursive: true, force: true });
 });

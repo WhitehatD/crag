@@ -69,11 +69,7 @@ test('audit: --json produces valid JSON', () => {
   const dir = mkProject({
     '.claude/governance.md': SAMPLE_GOV,
     'package.json': '{"scripts":{"test":"echo ok"}}',
-    'AGENTS.md': '# stale',
   });
-  // Make AGENTS.md older than governance.md
-  const past = new Date(Date.now() - 60000);
-  fs.utimesSync(path.join(dir, 'AGENTS.md'), past, past);
 
   let out;
   try {
@@ -83,7 +79,6 @@ test('audit: --json produces valid JSON', () => {
   }
   const parsed = JSON.parse(out.trim());
   assert.ok('summary' in parsed);
-  assert.ok(typeof parsed.summary.stale === 'number');
   assert.ok(typeof parsed.summary.drift === 'number');
 });
 
@@ -141,53 +136,13 @@ test('audit: real gate present ⇒ placeholderOnly is false', () => {
     'a real gate alongside the placeholder must clear placeholderOnly');
 });
 
-test('audit: detects stale compiled file', () => {
-  // AGENTS.md-as-source model: AGENTS.md IS the source. Legacy governance.md is
-  // only a source when no AGENTS.md exists. Here governance.md is the (legacy)
-  // source and a compiled CLAUDE.md satellite has gone stale relative to it.
-  const dir = mkProject({
-    '.claude/governance.md': SAMPLE_GOV,
-    'package.json': '{"scripts":{"test":"echo ok"}}',
-    'CLAUDE.md': '# old content',
-  });
-  // Make CLAUDE.md older than governance.md.
-  const past = new Date(Date.now() - 60000);
-  fs.utimesSync(path.join(dir, 'CLAUDE.md'), past, past);
-
-  let out;
-  try {
-    out = run(['audit', '--json'], { cwd: dir });
-  } catch (err) {
-    out = err.stdout || '';
-  }
-  const parsed = JSON.parse(out.trim());
-  assert.ok(parsed.stale.length > 0, 'should detect stale CLAUDE.md');
-  assert.ok(parsed.stale.some(s => s.target === 'claude'));
-});
-
-test('audit: current file reports in sync', () => {
-  const dir = mkProject({
-    'package.json': '{"scripts":{"test":"echo ok"}}',
-  });
-  // Write governance first, then AGENTS.md after
-  const govPath = path.join(dir, '.claude', 'governance.md');
-  fs.mkdirSync(path.dirname(govPath), { recursive: true });
-  fs.writeFileSync(govPath, SAMPLE_GOV);
-  // Give governance an older mtime
-  const past = new Date(Date.now() - 60000);
-  fs.utimesSync(govPath, past, past);
-  // Write AGENTS.md now (newer)
-  fs.writeFileSync(path.join(dir, 'AGENTS.md'), '# current');
-
-  let out;
-  try {
-    out = run(['audit', '--json'], { cwd: dir });
-  } catch (err) {
-    out = err.stdout || '';
-  }
-  const parsed = JSON.parse(out.trim());
-  assert.ok(parsed.current.some(c => c.target === 'agents-md'), 'AGENTS.md should be current');
-});
+// "audit: detects stale compiled file" and "audit: current file reports in
+// sync" — deleted 2026-08-07 (third collapse pass). Axis 1 (compiled-file
+// staleness) is gone from audit.js entirely: with only AGENTS.md left as a
+// target, and generateAgentsMd (src/compile/agents-md.js) never rewriting
+// an existing source file, "stale"/"current" against a compiled target is
+// not a state that can occur anymore — "no point in diff commands" (direct
+// operator instruction) applies here exactly as it did to `compile --check`.
 
 test('audit: detects reality drift (missing npm script)', () => {
   const dir = mkProject({
@@ -306,9 +261,6 @@ test('audit: ADVISORY gate failure does not count as an issue (exit 0, total 0, 
     'package.json': '{}',
     'CLAUDE.md': '# governance',
   });
-
-  // Compile so CLAUDE.md is in sync (no stale drift muddying the total).
-  try { run(['compile', '--target', 'claude'], { cwd: dir }); } catch { /* best effort */ }
 
   let out, status = 0;
   try {

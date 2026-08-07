@@ -53,11 +53,14 @@ function runCragCli(args, cwd) {
 
 /**
  * crag.compile — runs the existing deterministic compiler.
- * input: { target?: string, dryRun?: boolean, cwd?: string }
+ * input: { dryRun?: boolean, cwd?: string }
+ * 2026-08-07: `--target` is gone from `crag compile` (there is only one
+ * target, AGENTS.md, always — see src/compile/targets.js's removal note in
+ * src/commands/compile.js) — the param is gone too rather than silently
+ * erroring on "unknown option: --target".
  */
 async function toolCompile(input) {
   const args = ['compile'];
-  if (input && input.target) args.push('--target', String(input.target));
   if (input && input.dryRun) args.push('--dry-run');
   const cwd = input && input.cwd;
   const result = await runCragCli(args, cwd);
@@ -69,17 +72,20 @@ async function toolCompile(input) {
 
 /**
  * crag.audit — drift detection, delegates to the existing audit command.
- * input: { fix?: boolean, cwd?: string }
+ * input: { cwd?: string }
  * Always requests --json from the underlying CLI so the tool result is
  * structured; the raw text is also included for humans reading transcripts.
+ * 2026-08-07: `--fix` is gone from `crag audit` (it only ever recompiled
+ * stale compile targets — Axis 1, removed along with the target registry;
+ * see src/commands/audit.js's removal note) — this tool has nothing left
+ * to auto-fix, so the param is gone too rather than silently erroring.
  */
 async function toolAudit(input) {
   const args = ['audit', '--json'];
-  if (input && input.fix) args.push('--fix');
   const cwd = input && input.cwd;
   const result = await runCragCli(args, cwd);
   let parsed = null;
-  try { parsed = JSON.parse(result.stdout); } catch { /* non-JSON, e.g. --fix combined output */ }
+  try { parsed = JSON.parse(result.stdout); } catch { /* non-JSON output */ }
   const text = parsed ? JSON.stringify(parsed, null, 2) : (result.stdout + result.stderr).trim();
   // audit --json exits non-zero when drift is found — that is a valid,
   // successful tool CALL (the tool ran fine; it found issues). Only a
@@ -165,12 +171,11 @@ async function toolDistill(input) {
 const GOVERNANCE_TOOLS = [
   {
     name: 'crag.compile',
-    description: 'Compile .claude/governance.md into a target config (or "all" targets). Pure, deterministic, no network — runs the same code path as `crag compile`.',
+    description: 'Compile governance into AGENTS.md — the only target. Pure, deterministic, no network — runs the same code path as `crag compile`.',
     inputSchema: {
       type: 'object',
       properties: {
-        target: { type: 'string', description: 'Compile target name (e.g. "claude", "agents-md", "all"). Omit to list available targets.' },
-        dryRun: { type: 'boolean', description: 'Preview output paths without writing files.' },
+        dryRun: { type: 'boolean', description: 'Preview output without writing files.' },
         cwd: { type: 'string', description: 'Project directory (defaults to the MCP server process cwd).' },
       },
     },
@@ -178,11 +183,10 @@ const GOVERNANCE_TOOLS = [
   },
   {
     name: 'crag.audit',
-    description: 'Drift report: stale compiled configs, governance-vs-reality gate failures, missing targets. Runs the same code path as `crag audit --json`.',
+    description: 'Drift report: governance-vs-reality gate failures, ambiguous managed fences. Runs the same code path as `crag audit --json`.',
     inputSchema: {
       type: 'object',
       properties: {
-        fix: { type: 'boolean', description: 'Auto-recompile stale targets.' },
         cwd: { type: 'string', description: 'Project directory (defaults to the MCP server process cwd).' },
       },
     },

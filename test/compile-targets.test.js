@@ -4,17 +4,18 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { generateCopilot } = require('../src/compile/copilot');
-const { generateContinue } = require('../src/compile/continue');
-const { generateWindsurf } = require('../src/compile/windsurf');
 const { generateAgentsMd } = require('../src/compile/agents-md');
-const { generateCursorRules } = require('../src/compile/cursor-rules');
 const { atomicWrite } = require('../src/compile/atomic-write');
-// 2026-08-03: the 9-tool satellite abstraction (satellite.js) is gone —
-// AGENTS.md covers every tool except Claude Code natively, and Claude Code's
-// CLAUDE.md is handled directly by claude-stub.js (test/claude-stub.test.js).
-// The structural targets (copilot/continue/windsurf/cursor) + canonical
-// agents-md are tested here.
+// 2026-08-07: the compile-target registry is GONE — AGENTS.md is the only
+// output, and src/compile/targets.js itself is deleted (see
+// src/commands/compile.js's header for the 5-pass collapse history, and the
+// 2026-06-26 pivot away from a multi-format governance compiler). Every
+// other generator (claude-stub, github-actions, forgejo, copilot, continue,
+// windsurf, cursor-rules, husky, pre-commit, lefthook, gitlab-ci,
+// coderabbit, circleci, azuredevops) is deleted — as is scaffold.js, the
+// `.claude/` policing-infrastructure generator (5th pass). What remains
+// testable here: agents-md (the sole generator) and atomic-write (shared
+// write primitive, still used by agents-md.js/global.js).
 
 function test(name, fn) {
   try {
@@ -77,114 +78,6 @@ function sampleParsed() {
   };
 }
 
-console.log('\n  compile/copilot.js');
-
-test('generates .github/copilot-instructions.md', () => {
-  withTempDir((dir) => {
-    generateCopilot(dir, sampleParsed());
-    const out = path.join(dir, '.github', 'copilot-instructions.md');
-    assert.ok(fs.existsSync(out));
-    const content = fs.readFileSync(out, 'utf-8');
-    assert.ok(content.includes('Copilot Instructions'));
-    assert.ok(content.includes('test-project'));
-    assert.ok(content.includes('npm test'));
-    assert.ok(content.includes('OPTIONAL'));
-    assert.ok(content.includes('ADVISORY'));
-    // frontend/ gates are now in a per-path scoped file
-    const scopedPath = path.join(dir, '.github', 'instructions', 'frontend.instructions.md');
-    assert.ok(fs.existsSync(scopedPath), 'per-path copilot instructions file exists');
-    const scopedContent = fs.readFileSync(scopedPath, 'utf-8');
-    assert.ok(scopedContent.includes('applyTo'));
-    assert.ok(scopedContent.includes('biome'));
-  });
-});
-
-test('copilot output mentions governance.md as source of truth', () => {
-  withTempDir((dir) => {
-    generateCopilot(dir, sampleParsed());
-    const content = fs.readFileSync(path.join(dir, '.github', 'copilot-instructions.md'), 'utf-8');
-    assert.ok(content.toLowerCase().includes('governance.md'));
-    assert.ok(content.includes('crag'));
-  });
-});
-
-console.log('\n  compile/continue.js');
-
-test('generates .continuerules at repo root', () => {
-  withTempDir((dir) => {
-    generateContinue(dir, sampleParsed());
-    const out = path.join(dir, '.continuerules');
-    assert.ok(fs.existsSync(out));
-    const content = fs.readFileSync(out, 'utf-8');
-    assert.ok(content.includes('Continue Rules'));
-  });
-});
-
-test('continue output mentions MANDATORY, OPTIONAL, ADVISORY classifications', () => {
-  withTempDir((dir) => {
-    generateContinue(dir, sampleParsed());
-    const content = fs.readFileSync(path.join(dir, '.continuerules'), 'utf-8');
-    assert.ok(content.includes('MANDATORY'));
-    assert.ok(content.includes('OPTIONAL'));
-    assert.ok(content.includes('ADVISORY'));
-  });
-});
-
-console.log('\n  compile/windsurf.js');
-
-test('generates .windsurf/rules/governance.md', () => {
-  withTempDir((dir) => {
-    generateWindsurf(dir, sampleParsed());
-    const out = path.join(dir, '.windsurf', 'rules', 'governance.md');
-    assert.ok(fs.existsSync(out));
-    const content = fs.readFileSync(out, 'utf-8');
-    assert.ok(content.includes('Windsurf Rules'));
-    assert.ok(content.includes('Cascade'));
-  });
-});
-
-test('windsurf output has YAML frontmatter with trigger: always_on', () => {
-  withTempDir((dir) => {
-    generateWindsurf(dir, sampleParsed());
-    const content = fs.readFileSync(path.join(dir, '.windsurf', 'rules', 'governance.md'), 'utf-8');
-    assert.ok(content.startsWith('---'));
-    assert.ok(content.includes('trigger: always_on'));
-    // frontend/ gates are now in a per-path glob-scoped file
-    const scopedPath = path.join(dir, '.windsurf', 'rules', 'frontend.md');
-    assert.ok(fs.existsSync(scopedPath), 'per-path windsurf rule exists');
-    const scopedContent = fs.readFileSync(scopedPath, 'utf-8');
-    assert.ok(scopedContent.includes('trigger: glob'));
-    assert.ok(scopedContent.includes('biome'));
-  });
-});
-
-console.log('\n  compile target classifications (structural targets)');
-
-test('every structural target honors gate classifications in output', () => {
-  withTempDir((dir) => {
-    const parsed = sampleParsed();
-    generateCopilot(dir, parsed);
-    generateContinue(dir, parsed);
-    generateWindsurf(dir, parsed);
-    // Each structural target should reference OPTIONAL or ADVISORY or MANDATORY
-    const outputs = [
-      fs.readFileSync(path.join(dir, '.github', 'copilot-instructions.md'), 'utf-8'),
-      fs.readFileSync(path.join(dir, '.continuerules'), 'utf-8'),
-      fs.readFileSync(path.join(dir, '.windsurf', 'rules', 'governance.md'), 'utf-8'),
-    ];
-    for (const out of outputs) {
-      const hasClassification =
-        out.includes('MANDATORY') ||
-        out.includes('OPTIONAL') ||
-        out.includes('ADVISORY') ||
-        out.toLowerCase().includes('classification');
-      assert.ok(hasClassification, 'expected classification reference in output');
-    }
-  });
-});
-
-// --- Previously untested compile targets ---
-
 console.log('\n  compile/agents-md.js');
 
 test('generates AGENTS.md at repo root', () => {
@@ -207,34 +100,6 @@ test('AGENTS.md includes project description and gates', () => {
     assert.ok(content.includes('## Quality Gates'));
     assert.ok(content.includes('npm test'));
     assert.ok(content.includes('tsc --noEmit'));
-  });
-});
-
-console.log('\n  compile/cursor-rules.js');
-
-test('generates .cursor/rules/governance.mdc with MDC frontmatter', () => {
-  withTempDir((dir) => {
-    generateCursorRules(dir, sampleParsed());
-    const out = path.join(dir, '.cursor', 'rules', 'governance.mdc');
-    assert.ok(fs.existsSync(out));
-    const content = fs.readFileSync(out, 'utf-8');
-    // Cursor MDC files start with YAML frontmatter containing `description:`.
-    assert.ok(content.startsWith('---'));
-    assert.ok(content.includes('description:'));
-  });
-});
-
-test('cursor rules output contains gate commands and per-path files', () => {
-  withTempDir((dir) => {
-    generateCursorRules(dir, sampleParsed());
-    const content = fs.readFileSync(path.join(dir, '.cursor', 'rules', 'governance.mdc'), 'utf-8');
-    assert.ok(content.includes('npm test'));
-    // frontend/ gates are in a per-path scoped .mdc
-    const scopedPath = path.join(dir, '.cursor', 'rules', 'frontend.mdc');
-    assert.ok(fs.existsSync(scopedPath), 'per-path cursor rule exists');
-    const scopedContent = fs.readFileSync(scopedPath, 'utf-8');
-    assert.ok(scopedContent.includes('biome'));
-    assert.ok(scopedContent.includes('alwaysApply: false'));
   });
 });
 

@@ -7,17 +7,15 @@
  * main", safety baselines) lives ONCE in the machine-global human source
  * ~/.crag/AGENTS.md (same fence model as a project AGENTS.md; the legacy
  * ~/.crag/governance.{src,gen}.md compose pair still works as a fallback).
- * This command materializes it as machine-global agent config that governs
- * the long tail of folders you never set crag up in:
+ * This command materializes it as one machine-global file that governs the
+ * long tail of folders you never set crag up in:
  *
  *   ~/.agents/AGENTS.md         canonical machine-global (the AGENTS.md standard)
- *   ~/.claude/CLAUDE.md         @-import satellite (Claude Code, the one holdout)
  *
- * SAFETY: a per-tool global file is written ONLY if it does not exist yet or is
- * already crag-managed. An unmarked hand-authored file (e.g. your existing
- * ~/.claude/CLAUDE.md) is SKIPPED, never overwritten — a machine-global file
- * governs every project on the machine, so the bar to touch it is higher than
- * a project-local satellite.
+ * SAFETY: the global file is written ONLY if it does not exist yet or is
+ * already crag-managed. An unmarked hand-authored file is SKIPPED, never
+ * overwritten — a machine-global file governs every project on the machine,
+ * so the bar to touch it is higher than a project-local file.
  */
 
 const os = require('os');
@@ -26,9 +24,12 @@ const fs = require('fs');
 const { parseGovernance } = require('../governance/parse');
 const { composeGovernance } = require('./compose');
 const { resolveHome, userCragDir } = require('../governance/layer-paths');
-const { generateClaudeStub } = require('./claude-stub');
-const { getTarget, GLOBAL_CANONICAL } = require('./targets');
 const { atomicWrite } = require('./atomic-write');
+
+// The canonical machine-global AGENTS.md location. Was sourced from the now-
+// deleted src/compile/targets.js registry (2026-08-07, third collapse pass —
+// "no point in having separate targets, literally its only one target").
+const GLOBAL_CANONICAL = '~/.agents/AGENTS.md';
 
 function expandHome(p) {
   return p.startsWith('~/') ? path.join(resolveHome(), p.slice(2)) : p;
@@ -102,7 +103,6 @@ function compileGlobal(opts = {}) {
   if (!parsed.name) parsed.name = os.hostname() || 'machine-global';
 
   const agentsAbs = expandHome(GLOBAL_CANONICAL);      // ~/.agents/AGENTS.md
-  const importRef = '@' + agentsAbs;
 
   const written = [];
   const skipped = [];
@@ -126,20 +126,6 @@ function compileGlobal(opts = {}) {
     written.push(agentsAbs);
   }
 
-  // Global CLAUDE.md — the one satellite left after the 9-tool duplication
-  // collapse (2026-08-03). Same safe-only, never-overwrite-unmarked rule.
-  const claudeEntry = getTarget('claude');
-  const claudeAbs = expandHome(claudeEntry.globalPath);
-  if (fs.existsSync(claudeAbs) && !isCragGenerated(claudeAbs)) {
-    console.log(`  \x1b[90m○\x1b[0m ${claudeEntry.globalPath} \x1b[2m(Claude Code: hand-authored, not crag-managed — skipped)\x1b[0m`);
-    skipped.push(claudeAbs);
-  } else if (dryRun) {
-    console.log(`  \x1b[2mwould write\x1b[0m ${claudeAbs} (@AGENTS.md import)`);
-    written.push(claudeAbs);
-  } else {
-    generateClaudeStub(path.dirname(claudeAbs), parsed, { agentsMdInRun: true, importRef });
-    written.push(claudeAbs);
-  }
   console.log();
   return { written, skipped, empty: false };
 }
