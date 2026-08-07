@@ -14,7 +14,6 @@ import {
   Btn,
   RefreshBar,
   truncate,
-  ageOf,
 } from "../components/primitives";
 import { ViewHeader, TeachingEmpty, Skeleton } from "../components/explain";
 import type {
@@ -79,19 +78,10 @@ function ClaimRung({ c }: { c: LineageClaim }) {
         <span className="num ml-auto text-[11px] text-[var(--color-muted)]">#{c.id}</span>
       </div>
       <div className="mt-1 text-[12px] leading-snug">{c.text}</div>
-      {c.grounding.length > 0 && (
-        <ul className="mt-2 space-y-1 border-t border-[var(--color-border)] pt-2">
-          {c.grounding.map((g, i) => (
-            <li key={i} className="text-[11px] leading-snug">
-              <span className="num text-[var(--color-muted)]">{ageOf(g.ts)}</span>{" "}
-              <VerdictChip verdict={g.verdict ?? "unverified"} />{" "}
-              {g.reasoning && (
-                <span className="text-[var(--color-muted)]">{truncate(g.reasoning, 90)}</span>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
+      {/* 2026-08-07: the per-claim grounding-history sub-list was removed —
+          build_lineage no longer emits `claim.grounding` (grounding_history
+          dropped with the retired grounding-v2 storage). The VerdictChip above
+          is the surviving liveness signal. */}
     </div>
   );
 }

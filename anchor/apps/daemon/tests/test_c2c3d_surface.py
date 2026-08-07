@@ -12,14 +12,15 @@ Tests:
   T_CONTEXT   — GET /lifecycle/context/get (no context) + POST /lifecycle/context/set + re-get.
   T_EVENTS    — POST /lifecycle/events/add + GET list + POST claim + POST complete + bulk_expire.
   T_COST      — GET /lifecycle/cost_report: token_ledger aggregation for a test project.
-  T_BRIEF     — GET /brief: returns all 7 keys; principles list; events critical+high only;
-                grounding_flags int; last_session str-or-None; token_nudge int; grounding_jobs int.
+  T_BRIEF     — GET /brief: returns all 5 keys; principles list; events critical+high only;
+                last_session str-or-None; token_nudge int. Also asserts the two
+                retired grounding_* keys stay absent.
   T_LLMS      — GET /llms.txt: plain text, contains "## MCP Tools" and "## HTTP Endpoints".
   T_GUIDE     — GET /guide: JSON, version field, tools_by_category, endpoints list, key_workflows.
   T_COMPLETE  — No-CLI lifecycle: session add + context set + event add/claim/complete
                 round-trips fully through daemon endpoints (no engine-cli.py subprocess).
   T_GROUND_EXT — grounding action='jobs' / 'history' / 'stats' endpoints exist and respond.
-  T_JTYPE     — POST /ground/jobs/enqueue rejects job_type not in (reground|author).
+  T_GROUND_EXT— the /ground/* observability + enqueue routes STAY deleted (404).
   T_COLDAGENT — Cold-agent simulation: GET /brief provides enough context to orient a new agent
                 (has 'project', 'principles', 'pending_events', 'last_session').
 
@@ -425,10 +426,17 @@ def run_T_DAEMON():
     check("T_BRF_ok", r.status_code == 200, f"status={r.status_code}")
     brief = r.json()
 
-    # All 7 required keys
-    for key in ("project", "principles", "pending_events", "grounding_flags",
-                "last_session", "token_nudge", "grounding_jobs"):
+    # All 5 required keys. 2026-08-04 dropped `grounding_flags` (a
+    # grounding_queue count) and `grounding_jobs` (a grounding_jobs count) from
+    # /brief with the rest of grounding-v2; both tables were dropped 2026-08-07.
+    # This loop had gone stale asserting their PRESENCE — it now asserts their
+    # ABSENCE so the removal cannot silently regress back in.
+    for key in ("project", "principles", "pending_events",
+                "last_session", "token_nudge"):
         check(f"T_BRF_key_{key}", key in brief, f"missing key '{key}' in {list(brief.keys())}")
+    for gone in ("grounding_flags", "grounding_jobs"):
+        check(f"T_BRF_key_{gone}_removed", gone not in brief,
+              f"retired key '{gone}' resurfaced in {list(brief.keys())}")
 
     check("T_BRF_project", brief.get("project") == "test-c2c3d", str(brief.get("project")))
     check("T_BRF_principles_list", isinstance(brief.get("principles"), list), str(type(brief.get("principles"))))
@@ -436,9 +444,7 @@ def run_T_DAEMON():
           any("tests" in p.lower() for p in brief.get("principles", [])),
           f"seeded principle not found: {brief.get('principles')}")
     check("T_BRF_events_list", isinstance(brief.get("pending_events"), list))
-    check("T_BRF_flags_int", isinstance(brief.get("grounding_flags"), int))
     check("T_BRF_token_nudge_int", isinstance(brief.get("token_nudge"), int))
-    check("T_BRF_jobs_int", isinstance(brief.get("grounding_jobs"), int))
     # last_session should contain today's session
     check("T_BRF_last_session", brief.get("last_session") is not None,
           "no session was found — expected 'last_session' to have a value")
@@ -487,55 +493,23 @@ def run_T_DAEMON():
           "meta" in guide.get("tools_by_category", {}),
           f"categories: {list(guide.get('tools_by_category', {}).keys())}")
 
-    # ── T_GROUND_EXT ────────────────────────────────────────────────────────
-    print("\n[T_GROUND_EXT]")
-
-    r = client.get("/ground/jobs?limit=5")
-    check("T_GRD_jobs_ok", r.status_code == 200, f"status={r.status_code}")
-    check("T_GRD_jobs_shape", "jobs" in r.json() or "ok" in r.json(), str(r.json()))
-
-    r = client.get("/ground/stats")
-    check("T_GRD_stats_ok", r.status_code == 200, f"status={r.status_code}")
-    stats = r.json()
-    check("T_GRD_stats_keys",
-          any(k in stats for k in ("pending", "running", "done", "total", "ok")),
-          str(list(stats.keys())))
-
-    # History for non-existent claim returns 404 or ok:False gracefully
-    r = client.get("/ground/history/insight/99999999")
-    check("T_GRD_hist_missing_graceful", r.status_code in (200, 404), f"status={r.status_code}")
-
-    # ── T_JTYPE ─────────────────────────────────────────────────────────────
-    print("\n[T_JTYPE]")
-
-    # Seed a real insight first
-    conn = db()
-    conn.execute(
-        """INSERT INTO insights (project, type, content, status, confidence, created_at, updated_at)
-           VALUES ('test-c2c3d', 'gotcha', 'Test insight for jtype check', 'active', 0.5,
-           datetime('now'), datetime('now'))"""
-    )
-    conn.commit()
-    ins_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-    conn.close()
-
-    # Valid job_type accepted (may fail because no falsifier, but 422 must not be from jtype)
+    # ── T_GROUND_EXT / T_JTYPE — rewritten 2026-08-07 ──────────────────────
+    # The /ground/* observability + enqueue routes these sections exercised
+    # were deleted 2026-08-04 with the rest of grounding-v2 (this file was
+    # never updated then, so all six checks had been failing on 404s since).
+    # Their storage tables (grounding_jobs/grounding_queue/falsifiers/
+    # grounding_history) were dropped 2026-08-07. Assert the routes STAY gone,
+    # same pattern as the suite's other removed-route guards.
+    print("\n[T_GROUND_EXT removed]")
+    for path in ("/ground/jobs?limit=5", "/ground/stats",
+                 "/ground/history/insight/99999999"):
+        r = client.get(path)
+        check(f"T_GRD_removed_{path.split('?')[0]}", r.status_code == 404,
+              f"status={r.status_code}")
     r = client.post("/ground/jobs/enqueue", json={
-        "claim_kind": "insight",
-        "claim_id": ins_id,
-        "job_type": "author",
+        "claim_kind": "insight", "claim_id": 1, "job_type": "author",
     })
-    check("T_JT_valid_not_422", r.status_code != 422 or "job_type" not in r.json().get("error", ""),
-          f"valid job_type rejected: {r.json()}")
-
-    # Invalid job_type rejected with 422
-    r = client.post("/ground/jobs/enqueue", json={
-        "claim_kind": "insight",
-        "claim_id": ins_id,
-        "job_type": "magic",
-    })
-    check("T_JT_invalid_422", r.status_code == 422, f"status={r.status_code}, body={r.json()}")
-    check("T_JT_invalid_msg", "job_type" in r.json().get("error", ""), str(r.json()))
+    check("T_GRD_removed_enqueue", r.status_code == 404, f"status={r.status_code}")
 
     # ── T_COMPLETE (no-CLI lifecycle round-trip) ─────────────────────────────
     print("\n[T_COMPLETE]")

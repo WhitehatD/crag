@@ -11,13 +11,8 @@ import type { SystemsResponse, HealthCheck } from "../lib/types";
 // this is" header and a collapsed summary that expands for debugging (progressive
 // disclosure). Everything v2 sprawled across six panels, contained + explained.
 
-function fmtAge(sec: number | null): string {
-  if (sec === null || sec === undefined) return "—";
-  if (sec < 60) return `${sec}s`;
-  if (sec < 3600) return `${Math.round(sec / 60)}m`;
-  if (sec < 86400) return `${Math.round(sec / 3600)}h`;
-  return `${Math.round(sec / 86400)}d`;
-}
+// 2026-08-07: `fmtAge()` removed — its only caller was the deleted "Grounding
+// queue" block's oldest-pending-age readout.
 
 // An accordion block: a plain-language summary line always visible; details on
 // expand. `tone` colours the status dot.
@@ -102,9 +97,7 @@ export default function Systems() {
     health.data?.checks.filter((c) => c.status !== "ok" && c.status !== "not_applicable") ?? [];
   const critCheck = badChecks.some((c) => c.severity === "critical");
 
-  const queue = s?.grounding_queue;
-  const pendingJobs = queue?.by_status?.pending ?? 0;
-  const through = s?.grounding_throughput;
+  const sweep = s?.assertion_sweep;
   const emb = s?.embedding;
   const embLag = (emb?.insights_missing ?? 0) + (emb?.principles_missing ?? 0);
   const cap = s?.capture;
@@ -130,8 +123,8 @@ export default function Systems() {
             Every queue, worker, and background job lives here and only here — each
             with a plain-language summary and a status dot. Green means healthy;
             expand any block to see the raw counts for debugging. This is where the
-            engine is honest about its own internals: grounding throughput, queue
-            depth, embedding backlog, and capture pipeline.
+            engine is honest about its own internals: assertion-sweep
+            throughput, embedding backlog, and capture pipeline.
           </>
         }
       />
@@ -172,54 +165,36 @@ export default function Systems() {
               </div>
             </Accordion>
 
-            {/* Grounding queue */}
+            {/* Assertion sweep — THE-LOOP v2's verification engine. Replaced
+                the "Grounding queue" + "Grounding throughput" blocks on
+                2026-08-07 when grounding_jobs / grounding_history were dropped
+                (their producers had already been deleted 2026-08-04). */}
             <Accordion
-              title="Grounding queue"
-              what="Claims waiting to be (re)verified against reality. Pending jobs drain as workers run; failed jobs retry on a backoff."
-              tone={pendingJobs > 100 ? "warn" : "ok"}
+              title="Assertion sweep (24h)"
+              what="How much verification actually ran in the last day, how it split by outcome, and how many assertions are currently failing (red)."
+              tone={(sweep?.red_count ?? 0) > 0 ? "warn" : sweep?.available ? "ok" : "idle"}
               summary={
-                queue?.available
-                  ? `${pendingJobs.toLocaleString()} pending · oldest ${fmtAge(queue.oldest_pending_age_sec)}`
+                sweep?.available
+                  ? `${sweep.runs_24h.toLocaleString()} runs · ${sweep.red_count.toLocaleString()} red`
                   : "not migrated"
               }
             >
-              {queue?.available && (
+              {sweep?.available && (
                 <div>
-                  {Object.entries(queue.by_status).map(([k, v]) => (
+                  <KV k="runs (24h)" v={sweep.runs_24h.toLocaleString()} />
+                  {Object.entries(sweep.outcome_24h).map(([k, v]) => (
                     <KV
                       key={k}
-                      k={k}
-                      v={v.toLocaleString()}
-                      tone={k === "failed" && v > 0 ? "var(--color-red)" : undefined}
-                    />
-                  ))}
-                  <KV k="oldest pending" v={fmtAge(queue.oldest_pending_age_sec)} />
-                </div>
-              )}
-            </Accordion>
-
-            {/* Grounding throughput */}
-            <Accordion
-              title="Grounding throughput (24h)"
-              what="How much verification actually ran in the last day, and how it split between pass and fail verdicts."
-              tone={through?.available ? "ok" : "idle"}
-              summary={
-                through?.available
-                  ? `${through.jobs_24h.toLocaleString()} checks · ${through.verdict_24h.pass ?? 0} pass / ${through.verdict_24h.fail ?? 0} fail`
-                  : "no history yet"
-              }
-            >
-              {through?.available && (
-                <div>
-                  <KV k="checks (24h)" v={through.jobs_24h.toLocaleString()} />
-                  {Object.entries(through.verdict_24h).map(([k, v]) => (
-                    <KV
-                      key={k}
-                      k={`verdict: ${k}`}
+                      k={`outcome: ${k}`}
                       v={v.toLocaleString()}
                       tone={k === "fail" ? "var(--color-red)" : "var(--color-brand)"}
                     />
                   ))}
+                  <KV
+                    k="red (failing now)"
+                    v={sweep.red_count.toLocaleString()}
+                    tone={sweep.red_count > 0 ? "var(--color-red)" : undefined}
+                  />
                 </div>
               )}
             </Accordion>

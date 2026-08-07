@@ -48,43 +48,25 @@
 # correct for the absolute-path specs the resolvability gate guarantees.
 # myproject = "/home/me/src/myproject"
 
-[grounding]
-# How many times a failed job is retried before landing in 'failed' status
-# (mechanically_unverifiable jobs bypass this and go terminal after 1 try).
-# Env: CRAG_ANCHOR_GROUNDING_MAX_ATTEMPTS
-max_attempts = 3
-
-# How many async worker threads drain the job queue concurrently. 2 is a
-# deliberately gentle default: combined with min_call_interval_sec below the
-# drain rate stays low and predictable. If your LLM backend shares a
-# rate-limit bucket or plan quota with an interactive session, keep this at 1
-# so there is never more than one in-flight grounding call; set it to 0 to
-# pause draining entirely (the sweep loop still queues grounding_due claims —
-# cheap, no LLM calls — and reads (/recall, claim rollups) are unaffected).
-# Env: CRAG_ANCHOR_GROUNDING_WORKER_CONCURRENCY
-worker_concurrency = 2
-
-# Seconds the worker loop sleeps between drain attempts when idle.
-# Env: CRAG_ANCHOR_GROUNDING_WORKER_SLEEP
-poll_interval_sec = 5
-
-# Minimum seconds between successive LLM-calling drains — the REAL rate limit.
-# 8s => at most ~7 grounding jobs/min, comfortably under a typical shared
-# 60rpm bucket, so the loop drains the backlog steadily without starving an
-# interactive session on the same backend. This paces the CALLS; it does not
-# pause the loop. Tune this (not the daily budget) to trade drain speed vs.
-# quota headroom.
-# Env: CRAG_ANCHOR_GROUNDING_MIN_CALL_INTERVAL
-min_call_interval_sec = 8
-
-# Seconds between proactive sweeps that top up the job queue (cheap — no LLM
-# call). Keep the queue fed so the paced drain always has work.
-# Env: CRAG_ANCHOR_GROUNDING_SWEEP_INTERVAL
-sweep_interval_sec = 60
-
-# Max claims funneled into the job queue per sweep tick (per claim_kind).
-# Env: CRAG_ANCHOR_GROUNDING_SWEEP_BATCH
-sweep_batch = 5
+# ---------------------------------------------------------------------------
+# 2026-08-07: the `[grounding]` section (max_attempts, worker_concurrency,
+# poll_interval_sec, min_call_interval_sec, sweep_interval_sec, sweep_batch)
+# was REMOVED. Every key configured the grounding-v2 job-queue worker
+# (grounding_queue_v2.drain_one_job + sweep_flagged_claims), deleted 2026-08-04;
+# its storage tables (grounding_jobs / grounding_queue / falsifiers /
+# grounding_history) were dropped 2026-08-07. Zero live consumers remain
+# (verified by grep). THE-LOOP v2's equivalent pacing knobs live in
+# `[assertions]` at the bottom of this file.
+#
+# `[grounding.llm]` below SURVIVES and is fully live: db/llm_client.py routes
+# every background LLM role through it, and db/capture/extractor.py reads
+# `author_max_tokens` for the autonomic-capture 'extract' role. It is the
+# provider/model seam, not grounding-pipeline config — do not delete it with
+# the pipeline. In particular the `provider = "openai"` line below is a
+# deliberate ToS-driven move OFF anthropic-oauth; grounding_config.py's
+# _DEFAULTS still fall back to "anthropic-oauth", so dropping this section
+# would SILENTLY re-enable the prohibited path.
+# ---------------------------------------------------------------------------
 
 [grounding.llm]
 # Which backend authors/adjudicates grounding recipes.
@@ -176,23 +158,15 @@ send_temperature = false
 # Env: CRAG_ANCHOR_GROUNDING_TIMEOUT_SEC
 timeout_sec = 30
 
-[grounding.budget]
-# Hard daily caps. When exceeded and pause_on_budget=true, drain_one_job()
-# refuses to start a new LLM-calling job (author/reground/resolve-with-
-# correction) until the next UTC day rolls over — fail-SAFE: the worker
-# pauses itself rather than risk exhausting a shared Claude weekly quota.
-# Daily SAFETY NET only (not the rate limiter — that's min_call_interval_sec).
-# Left at 500: the per-call pacing already keeps the loop gentle; this cap just
-# bounds the worst case if pacing is ever disabled. pause_on_budget hard-stops
-# for the UTC day if hit.
-# Env: CRAG_ANCHOR_GROUNDING_DAILY_BUDGET_CALLS / _DAILY_BUDGET_TOKENS
-daily_budget_calls = 500
-daily_budget_tokens = 2000000
-
-# Master switch for the pause-on-exceed behavior above. false = log a
-# warning but keep processing (useful for local-model / zero-cost setups).
-# Env: CRAG_ANCHOR_GROUNDING_PAUSE_ON_BUDGET (1/0)
-pause_on_budget = true
+# ---------------------------------------------------------------------------
+# 2026-08-07: the `[grounding.budget]` section (daily_budget_calls,
+# daily_budget_tokens, pause_on_budget) was REMOVED alongside `[grounding]`.
+# Its only enforcement point was grounding_queue_v2.drain_one_job()'s
+# pause-on-exceed gate, deleted 2026-08-04 — the keys have had zero readers
+# since, so leaving them here would have advertised a spend cap that nothing
+# enforces. grounding_config.py still exposes the three fields from its
+# _DEFAULTS for dataclass compatibility; they are inert.
+# ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
 # [models] — Grounding v3 Claim Layer model roles (model doctrine, 2026-07-17).

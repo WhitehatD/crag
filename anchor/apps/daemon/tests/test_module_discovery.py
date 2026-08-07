@@ -202,8 +202,12 @@ def test_none():
     with _client(daemon) as client:
         r = client.get("/console/modules")
         ids = [m["id"] for m in r.json().get("modules", [])]
+        # 2026-08-07: the "grounding" console module left CORE_MODULES when the
+        # /ground/* routes it linked to were deleted (2026-08-04, grounding-v2
+        # retirement); this expectation was never updated and had been red
+        # since. Now 5 core modules.
         check("T_NONE_manifest_core_only",
-              ids == ["loop", "claims", "review", "grounding", "corpus", "sessions"],
+              ids == ["loop", "claims", "review", "corpus", "sessions"],
               str(ids))
 
 
@@ -225,7 +229,7 @@ def test_good():
         ids = [m["id"] for m in r.json().get("modules", [])]
         check("T_GOOD_manifest_has_fixture", "fixture" in ids, str(ids))
         check("T_GOOD_manifest_keeps_core",
-              ids[:6] == ["loop", "claims", "review", "grounding", "corpus", "sessions"],
+              ids[:5] == ["loop", "claims", "review", "corpus", "sessions"],
               str(ids))
 
 

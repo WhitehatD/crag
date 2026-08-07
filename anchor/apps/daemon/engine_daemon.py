@@ -4017,88 +4017,14 @@ async def arena_batch(body: ArenaBatchBody, request: Request):
 
 
 # ===========================================================================
-# Phase 25 — Grounded Memory endpoints.
-# Division of labour: the DAEMON does DB ops only (no network/disk probes); the
-# GROUNDSKEEPER CRON runs read-only probes in its own process and POSTs results
-# to /ground/record; the AGENT resolves the review queue via /ground/audit +
-# /ground/check + /ground/clear (+ existing verify_insight/supersede). The cron
-# never mutates confidence — detection != resolution (#2194).
+# 2026-08-07: `_ground_stats_v3()` DELETED — the last remnant of the Phase 25 /
+# Grounding-v2 "Grounded Memory" observability block. Its /ground/* endpoints
+# went 2026-08-04 with the rest of grounding-v2, leaving the helper with ZERO
+# callers repo-wide (verified by grep before removal), and two of its six stat
+# blocks (pass_rate_by_class, p4_decisiveness) read `grounding_history`, dropped
+# 2026-08-07. Claim liveness now comes from THE-LOOP v2 assertions
+# (db/assertions.py, GET /assertions, aggregates.build_systems.assertion_sweep).
 # ===========================================================================
-
-# ---------------------------------------------------------------------------
-# Grounding v2 (A3+C1) — Observability endpoints
-# ---------------------------------------------------------------------------
-
-def _ground_stats_v3(conn, cutoff: str) -> dict:
-    """Grounding v3 claim-layer stat block. Pure reads on the claims tables.
-    coverage_by_class must be 100% by construction (every claim is classified);
-    a non-100 total signals a classification bug."""
-    total = conn.execute("SELECT COUNT(*) c FROM claims WHERE status='active'").fetchone()["c"]
-    by_class = {r["predicate_class"]: r["c"] for r in conn.execute(
-        "SELECT predicate_class, COUNT(*) c FROM claims WHERE status='active' GROUP BY predicate_class"
-    ).fetchall()}
-    classified = sum(v for k, v in by_class.items() if k)
-    coverage_by_class = dict(by_class)
-    coverage_by_class["_total"] = total
-    coverage_by_class["_classified_pct"] = round(100.0 * classified / total, 1) if total else 100.0
-
-    # pass rate per class over recent history.
-    pass_rate: dict = {}
-    if _table_exists(conn, "grounding_history"):
-        rows = conn.execute(
-            "SELECT c.predicate_class pc, gh.verdict v, COUNT(*) n "
-            "FROM grounding_history gh JOIN claims c ON c.id=gh.claim_id "
-            "WHERE gh.claim_kind='claim' AND gh.ts >= ? GROUP BY pc, v",
-            (cutoff,),
-        ).fetchall()
-        agg: dict = {}
-        for r in rows:
-            d = agg.setdefault(r["pc"], {"pass": 0, "total": 0})
-            d["total"] += r["n"]
-            if r["v"] == "pass":
-                d["pass"] += r["n"]
-        pass_rate = {k: round(v["pass"] / v["total"], 3) for k, v in agg.items() if v["total"]}
-
-    # P4 decisiveness: fraction of P4 verdicts that were pass|fail (not uncertain).
-    p4_decisiveness = None
-    if _table_exists(conn, "grounding_history"):
-        p4 = conn.execute(
-            "SELECT gh.verdict v, COUNT(*) n FROM grounding_history gh "
-            "JOIN claims c ON c.id=gh.claim_id "
-            "WHERE gh.claim_kind='claim' AND c.predicate_class='P4' AND gh.ts >= ? GROUP BY v",
-            (cutoff,),
-        ).fetchall()
-        tot = sum(r["n"] for r in p4)
-        decisive = sum(r["n"] for r in p4 if r["v"] in ("pass", "fail"))
-        if tot:
-            p4_decisiveness = round(decisive / tot, 3)
-
-    review_due = conn.execute(
-        "SELECT COUNT(*) c FROM claims WHERE status='active' AND predicate_class='P5' "
-        "AND review_after IS NOT NULL AND review_after <= ?",
-        (datetime.now(timezone.utc).isoformat(),),
-    ).fetchone()["c"]
-
-    # dedup ratio = links / (links + distinct claims). Approximated from parent-link
-    # cardinality vs distinct claim count.
-    links = conn.execute("SELECT COUNT(*) c FROM insight_claims").fetchone()["c"]
-    dedup_ratio = round(1.0 - (total / links), 3) if links else None
-
-    # blast-radius top: claims shared by the most parents.
-    blast = conn.execute(
-        "SELECT claim_id, COUNT(*) parents FROM insight_claims GROUP BY claim_id "
-        "ORDER BY parents DESC LIMIT 5"
-    ).fetchall()
-    blast_radius_top = [{"claim_id": r["claim_id"], "parents": r["parents"]} for r in blast]
-
-    return {
-        "coverage_by_class": coverage_by_class,
-        "pass_rate_by_class": pass_rate,
-        "p4_decisiveness": p4_decisiveness,
-        "review_due_count": review_due,
-        "dedup_ratio": dedup_ratio,
-        "blast_radius_top": blast_radius_top,
-    }
 
 
 class CaptureEventBody(BaseModel):
@@ -4464,7 +4390,7 @@ async def disposition_policy_set(body: DispositionPolicyBody):
 @app.get("/api/objects/claim/{claim_id}")
 async def object_claim(claim_id: int):
     """Dashboard object spine (class 10): a claim's full detail — text, predicate,
-    parents (insights+principles), entities, verdict timeline, supersede lineage."""
+    parents (insights+principles), entities, supersede lineage."""
     loop = asyncio.get_event_loop()
 
     def _do():
@@ -4497,20 +4423,17 @@ async def object_claim(claim_id: int):
                 "SELECT entity, entity_type, canonical_entity_id FROM claim_entities WHERE claim_id=?",
                 (claim_id,),
             ).fetchall()]
-            timeline = []
-            if _table_exists(conn, "grounding_history"):
-                timeline = [dict(r) for r in conn.execute(
-                    "SELECT ts, job_type, verdict, reasoning, evidence, lane, recipe_version "
-                    "FROM grounding_history WHERE claim_kind='claim' AND claim_id=? ORDER BY ts DESC LIMIT 50",
-                    (claim_id,),
-                ).fetchall()]
+            # 2026-08-07: the `verdict_timeline` key is GONE. It read
+            # `grounding_history` (dropped with the retired grounding-v2
+            # storage) and had zero consumers repo-wide. The claim's own
+            # `last_verdict` / `last_checked_at` columns, already inside
+            # `claim` above, are the surviving liveness signal.
             return {
                 "ok": True,
                 "url": f"/o/claim/{claim_id}",
                 "claim": claim,
                 "parents": {"insights": parents_i, "principles": parents_p},
                 "entities": entities,
-                "verdict_timeline": timeline,
                 "superseded_by": claim.get("superseded_by"),
             }
         finally:
@@ -4718,8 +4641,8 @@ async def list_claims(
 @app.get("/claims/{claim_id}")
 async def get_claim_detail(request: Request, claim_id: int):
     """Full claim detail for the console drawer: the claim row + parsed
-    predicate_spec, linked entities, parent insights/principles (id + text
-    preview), and the last 10 grounding_history rows. Returns {ok, claim, ...}.
+    predicate_spec, linked entities, and parent insights/principles (id + text
+    preview). Returns {ok, claim, ...}.
     """
     t0 = time.perf_counter()
 
@@ -4769,23 +4692,16 @@ async def get_claim_detail(request: Request, claim_id: int):
                 (claim_id,),
             ).fetchall()] if _table_exists(conn, "principle_claims") else []
 
-            history = []
-            if _table_exists(conn, "grounding_history"):
-                history = [dict(r) for r in conn.execute(
-                    "SELECT ts, job_type, verdict, reasoning, evidence, lane, "
-                    "recipe_version FROM grounding_history "
-                    "WHERE claim_kind = 'claim' AND claim_id = ? "
-                    "ORDER BY ts DESC LIMIT 10",
-                    (claim_id,),
-                ).fetchall()]
-
+            # 2026-08-07: the `grounding_history` key is GONE (table dropped
+            # with the retired grounding-v2 storage). The console's Claims
+            # drawer rendered it and has been updated in the same change;
+            # `claim["verdict"]` above is the surviving per-claim liveness.
             return {
                 "ok": True,
                 "claim": claim,
                 "predicate_spec": spec,
                 "entities": entities,
                 "parents": {"insights": insight_parents, "principles": principle_parents},
-                "grounding_history": history,
             }
         finally:
             conn.close()

@@ -90,9 +90,12 @@ test("v3 aggregates (/projects /systems /lineage) serve JSON", async ({ request 
 
   const systems = await request.get("/systems");
   expect(systems.ok()).toBeTruthy();
-  const sy = (await systems.json()) as { ok: boolean; grounding_queue: unknown };
+  // 2026-08-07: was `grounding_queue` (already stale — the daemon had renamed
+  // it *_legacy) and is now gone entirely with the grounding_jobs table.
+  // `assertion_sweep` is THE-LOOP v2's verification-throughput block.
+  const sy = (await systems.json()) as { ok: boolean; assertion_sweep: unknown };
   expect(sy.ok).toBe(true);
-  expect(sy.grounding_queue).toBeTruthy();
+  expect(sy.assertion_sweep).toBeTruthy();
 
   // Seeded insight id 1 has a linked claim -> lineage chain present.
   const lineage = await request.get("/lineage/insight/1");

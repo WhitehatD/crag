@@ -47,15 +47,9 @@ export interface ClaimDetail {
     insights: { id: number; role: string; preview: string; project: string | null }[];
     principles: { id: number; role: string; preview: string; project: string | null }[];
   };
-  grounding_history: {
-    ts: string;
-    job_type: string;
-    verdict: string | null;
-    reasoning: string | null;
-    evidence: string | null;
-    lane: string | null;
-    recipe_version: number | null;
-  }[];
+  // 2026-08-07: `grounding_history` removed — GET /claims/{id} no longer
+  // returns it (the grounding_history table was dropped with the retired
+  // grounding-v2 storage). `claim.verdict` is the surviving liveness field.
   error?: string;
 }
 
@@ -243,16 +237,9 @@ export interface RulesResponse {
   rules: RuleRow[];
 }
 
-export interface LineageGrounding {
-  ts: string;
-  job_type: string;
-  verdict: string | null;
-  reasoning: string | null;
-  evidence: string | null;
-  lane: string | null;
-  recipe_version: number | null;
-}
-
+// 2026-08-07: `LineageGrounding` + `LineageClaim.grounding` removed —
+// build_lineage no longer emits a per-claim history sub-leg (grounding_history
+// dropped with the retired grounding-v2 storage).
 export interface LineageClaim {
   id: number;
   text: string;
@@ -260,7 +247,6 @@ export interface LineageClaim {
   role: string | null;
   weight: number | null;
   verdict: string;
-  grounding: LineageGrounding[];
 }
 
 export interface LineageResponse {
@@ -283,15 +269,16 @@ export interface LineageResponse {
 export interface SystemsResponse {
   ok: boolean;
   generated_at: string;
-  grounding_queue: {
+  // 2026-08-07: `grounding_queue` + `grounding_throughput` removed. They were
+  // already stale here (the daemon renamed them *_legacy) and their backing
+  // tables — grounding_jobs / grounding_history — were dropped with the
+  // retired grounding-v2 storage. `assertion_sweep` is THE-LOOP v2's
+  // verification-throughput surface and the replacement.
+  assertion_sweep: {
     available: boolean;
-    by_status: Record<string, number>;
-    oldest_pending_age_sec: number | null;
-  };
-  grounding_throughput: {
-    available: boolean;
-    jobs_24h: number;
-    verdict_24h: Record<string, number>;
+    runs_24h: number;
+    outcome_24h: Record<string, number>;
+    red_count: number;
   };
   embedding: { available: boolean; insights_missing: number; principles_missing: number };
   capture: { available: boolean; pending_by_tier: Record<string, number>; pending_total: number };

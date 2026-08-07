@@ -540,8 +540,13 @@ def test_systems():
     conn.commit()
     sy = agg.build_systems(conn)
     check("T_SYSTEMS_shape",
-          set(sy) >= {"grounding_queue_legacy", "grounding_throughput_legacy", "assertion_sweep",
-                      "embedding", "capture", "generated_at"},
+          # 2026-08-07: grounding_queue_legacy + grounding_throughput_legacy
+          # dropped from build_systems along with the grounding_jobs /
+          # grounding_history tables they read. assertion_sweep is the
+          # surviving verification-throughput block; their ABSENCE is asserted
+          # too so the removal cannot silently regress back in.
+          set(sy) >= {"assertion_sweep", "embedding", "capture", "generated_at"}
+          and not ({"grounding_queue_legacy", "grounding_throughput_legacy"} & set(sy)),
           str(list(sy)))
     check("T_SYSTEMS_capture_pending",
           sy["capture"]["available"] and sy["capture"]["pending_total"] == 1, str(sy["capture"]))

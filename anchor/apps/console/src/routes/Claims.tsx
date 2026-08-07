@@ -143,48 +143,11 @@ function ClaimDrawer({ id, onClose }: { id: number; onClose: () => void }) {
             )}
           </div>
 
-          <div>
-            <div className="mb-1 text-[11px] uppercase tracking-wide text-[var(--color-muted)]">
-              grounding history — every time this claim was checked against reality
-            </div>
-            {(data.grounding_history?.length ?? 0) === 0 ? (
-              <div className="text-[12px] text-[var(--color-muted)]">
-                no grounding runs yet — this claim is unverified
-              </div>
-            ) : (
-              <ul className="space-y-2">
-                {(data.grounding_history ?? []).map((h, i) => (
-                  <li
-                    key={i}
-                    className="rounded-[7px] border border-[var(--color-border)] p-2 text-[12px]"
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="num text-[var(--color-muted)]">
-                        {ageOf(h.ts)}
-                      </span>
-                      <Chip>{h.job_type}</Chip>
-                      {h.verdict && (
-                        <VerdictChip
-                          verdict={
-                            h.verdict === "pass"
-                              ? "fresh"
-                              : h.verdict === "fail"
-                                ? "stale"
-                                : "unverified"
-                          }
-                        />
-                      )}
-                    </div>
-                    {h.reasoning && (
-                      <div className="mt-1 text-[var(--color-muted)]">
-                        {truncate(h.reasoning, 200)}
-                      </div>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
+          {/* 2026-08-07: the "grounding history" section was removed.
+              GET /claims/{id} no longer returns `grounding_history` — the table
+              was dropped with the retired grounding-v2 storage and its
+              producers were deleted 2026-08-04. The claim's own verdict chip
+              above is the surviving liveness signal. */}
         </div>
       )}
       {data && !data.ok && (
@@ -312,8 +275,8 @@ export default function Claims() {
             (shell probe), <b>P2</b> documentary (source anchor), <b>P3</b>{" "}
             temporal, <b>P4</b> semantic (LLM judgement), <b>P5</b> axiomatic
             (never probed). A claim's <b>verdict</b> is its liveness after
-            grounding. Click any row for its predicate, entities, parent memory,
-            and full grounding history.
+            grounding. Click any row for its predicate, entities, and parent
+            memory.
           </>
         }
       />

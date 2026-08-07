@@ -107,16 +107,14 @@ def seed_insight(conn, content="x", project="infra", conf=0.5, verify_count=0,
     return cur.lastrowid
 
 
-def set_falsifier(conn, claim_id, kind, spec, entity_type=None, last_result=None,
-                  claim_kind="insight"):
-    conn.execute(
-        "INSERT INTO falsifiers (claim_kind, claim_id, kind, spec, entity, entity_type, derived, last_result) "
-        "VALUES (?,?,?,?,?,?,1,?)",
-        (claim_kind, claim_id, kind, spec, "e", entity_type, last_result),
-    )
-    conn.execute("UPDATE insights SET falsifier_id=(SELECT last_insert_rowid()) WHERE id=?",
-                 (claim_id,))
-    conn.commit()
+# 2026-08-07: `set_falsifier()` DELETED. It wrote the `falsifiers` table — the
+# last storage leftover of grounding-v2 (producers deleted 2026-08-04, table
+# dropped 2026-08-07). Its three callers below were all REGRESSION GUARDS
+# proving a falsifier-bearing hit gets no special treatment on the read path.
+# With the table gone the premise cannot be constructed at all, so the guards
+# now assert the same invariants on plain insights — the only shape that
+# exists. The invariants themselves (recall never mutates grounding_due, never
+# attaches liveness/stale_banner, ranks on score alone) are UNCHANGED.
 
 
 # ===========================================================================
@@ -183,37 +181,26 @@ print("\n== T3b: recall is a pure read path — no Tier-2 auto-enqueue (2026-08-
 # a resolvable-falsifier hit got grounding_due=1 + a grounding_queue row set
 # ATOMICALLY on every /recall call. That mechanism is DELETED along with the
 # rest of the retired liveness/staleness generation it was driven by (see
-# engine_daemon.py's _liveness_stamp removal, same commit). Regression guard:
-# /recall must never mutate grounding_due or grounding_queue for ANY hit,
-# resolvable falsifier or not — it is read-only now, full stop.
+# engine_daemon.py's _liveness_stamp removal, same commit).
+# 2026-08-07: the `grounding_queue` half of the assertion is gone too — the
+# table was dropped, so "no queue row" is now structurally guaranteed rather
+# than checked. What REMAINS falsifiable, and is what this guard now proves:
+# /recall must never set grounding_due=1 on ANY hit. That column still exists
+# on `insights`, so a regression is still detectable here.
 conn = db()
-t3_res = seed_insight(conn, "zorbaflex resolvable endpoint claim", conf=0.9)
-set_falsifier(conn, t3_res, "endpoint", "curl -sf https://notify.example.com/v1/health", "domain")
-t3_unres = seed_insight(conn, "zorbaflex unresolvable unix path claim", conf=0.9)
-set_falsifier(conn, t3_unres, "path_exists", "test -e '/etc/cron.d/engine' && echo PRESENT || echo MISSING", "path")
-t3_none = seed_insight(conn, "zorbaflex claim without falsifier", conf=0.9)
+t3_a = seed_insight(conn, "zorbaflex endpoint claim", conf=0.9)
+t3_b = seed_insight(conn, "zorbaflex unix path claim", conf=0.9)
+t3_c = seed_insight(conn, "zorbaflex plain claim", conf=0.9)
 conn.close()
 
 rr = client.post("/recall", json={"query": "zorbaflex", "project": "infra", "topk": 10}).json()
 conn = db()
 flags = {r["id"]: r["grounding_due"] for r in conn.execute(
-    "SELECT id, grounding_due FROM insights WHERE id IN (?,?,?)", (t3_res, t3_unres, t3_none)).fetchall()}
-queued = {r["claim_id"] for r in conn.execute(
-    "SELECT claim_id FROM grounding_queue WHERE status='open' AND claim_id IN (?,?,?)",
-    (t3_res, t3_unres, t3_none)).fetchall()}
+    "SELECT id, grounding_due FROM insights WHERE id IN (?,?,?)", (t3_a, t3_b, t3_c)).fetchall()}
 _hits = {h["id"] for h in (rr.get("insights") or rr.get("result", {}).get("insights") or [])}
-check("T3b recall returned the seeded hits", {t3_res, t3_unres, t3_none} <= _hits, f"hits={_hits} resp keys={list(rr.keys())}")
-check("T3b resolvable-falsifier hit: NO flag, NO queue row (mechanism removed)",
-      flags[t3_res] == 0 and t3_res not in queued,
-      f"flag={flags[t3_res]} queued={t3_res in queued}")
-check("T3b unresolvable hit: NO flag, NO queue row",
-      flags[t3_unres] == 0 and t3_unres not in queued,
-      f"flag={flags[t3_unres]} queued={t3_unres in queued}")
-check("T3b falsifier-less hit: NO flag, NO queue row",
-      flags[t3_none] == 0 and t3_none not in queued,
-      f"flag={flags[t3_none]} queued={t3_none in queued}")
-check("T3b invariant: recall never enqueues anything for THIS test's insights",
-      not queued, f"queued={queued}")
+check("T3b recall returned the seeded hits", {t3_a, t3_b, t3_c} <= _hits, f"hits={_hits} resp keys={list(rr.keys())}")
+check("T3b invariant: recall never sets grounding_due on ANY hit",
+      all(v == 0 for v in flags.values()), f"flags={flags}")
 conn.close()
 
 # 2026-08-04: T3c (POST /admin/reconcile_grounding on a synthetic mixed
@@ -229,12 +216,15 @@ print("\n== T3d: the retired liveness/staleness vocabulary stays deleted (2026-0
 # retired generation, still computing and surfacing a verdict/banner on every
 # hit). Confirmed live before this cut: an ordinary /recall call returned a
 # "stale_banner" field on a hit whose only real signal (assertion state) was
-# unchecked. Regression guard: a hit with an unresolvable failing falsifier
-# must carry NEITHER "liveness" NOR "stale_banner" anywhere in its shape, and
-# must still rank on confidence/hybrid-score alone, same as before.
+# unchecked. Regression guard: a hit must carry NEITHER "liveness" NOR
+# "stale_banner" anywhere in its shape, and must still rank on
+# confidence/hybrid-score alone, same as before.
+# 2026-08-07: the probe used to be seeded with a FAILING falsifier row to make
+# the old code path maximally likely to fire. `falsifiers` is dropped, so the
+# probe is now a plain high-confidence insight — the shape assertions below
+# are unchanged and remain the real content of this guard.
 conn = db()
 s_stale = seed_insight(conn, "quixotron unique liveness ranking probe", conf=1.0)
-set_falsifier(conn, s_stale, "endpoint", "curl -sf https://x/", "domain", last_result="fail")
 f_fresh = seed_insight(conn, "quixotron unique liveness ranking probe", conf=0.9)
 conn.close()
 

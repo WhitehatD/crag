@@ -210,9 +210,10 @@ conn.execute("INSERT INTO claim_entities (claim_id, entity, entity_type) VALUES 
              (c_fresh,))
 conn.execute("INSERT INTO claim_entities (claim_id, entity, entity_type) VALUES (?, 'loopback', 'service')",
              (c_fresh,))
-conn.execute("INSERT INTO grounding_history (claim_kind, claim_id, ts, job_type, verdict, reasoning, evidence, lane, recipe_version) "
-             "VALUES ('claim', ?, ?, 'p1_probe', 'pass', 'socket present', 'LISTEN 127.0.0.1', 'p1', 1)",
-             (c_fresh, NOW))
+# 2026-08-07: the grounding_history seed row is GONE — the table was dropped
+# with the retired grounding-v2 storage, and GET /claims/{id} no longer returns
+# a `grounding_history` key. `claims.last_verdict` (already set on c_fresh
+# above) is what the endpoint's derived-verdict assertion reads.
 conn.commit()
 print(f"  claims: fresh={c_fresh} stale={c_stale} axiom={c_axiom} unver={c_unver}")
 
@@ -295,9 +296,8 @@ check("/claims/{id}: parent insight preview",
 check("/claims/{id}: parent principle preview",
       d["parents"]["principles"] == [],
       str(d["parents"]))
-check("/claims/{id}: grounding_history last-10",
-      len(d["grounding_history"]) == 1 and d["grounding_history"][0]["verdict"] == "pass",
-      str(d["grounding_history"]))
+check("/claims/{id}: grounding_history key removed (table dropped 2026-08-07)",
+      "grounding_history" not in d, str(list(d)))
 check("/claims/{id}: derived verdict on claim", d["claim"]["verdict"] == "fresh", str(d["claim"].get("verdict")))
 
 r = client.get("/claims/99999999")

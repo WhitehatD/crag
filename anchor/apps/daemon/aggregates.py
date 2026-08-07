@@ -655,7 +655,7 @@ def build_lineage(conn, kind: str, item_id: int) -> dict:
     rows only, so an id that exists but isn't a rule reports not-found).
 
     Shape: {ok, kind, id, item:{id,text,project,...}, session, claims:[{id,text,
-    verdict,role,grounding:[...]}], principle, compiled_rule, gaps:[...]}. `gaps`
+    verdict,role,weight}], principle, compiled_rule, gaps:[...]}. `gaps`
     names any leg the schema can't supply (so the UI can label the missing rung
     honestly rather than imply a broken chain).
 
@@ -665,7 +665,9 @@ def build_lineage(conn, kind: str, item_id: int) -> dict:
     (additive), not a replacement. `principle_claims` (the old principle-side
     half of that legacy link) was dropped with `principles` — a rule's claim
     links live in `insight_claims` now, same table an ordinary insight uses,
-    since a rule IS an insight.
+    since a rule IS an insight. 2026-08-07: the per-claim `grounding` sub-leg
+    was dropped with the `grounding_history` table (retired grounding-v2
+    storage) — a claim's liveness now comes from `last_verdict` alone.
 
     The `principle` leg: for an insight, either the SAME insight (if it is
     itself is_rule=1 — the majority case, promoted in place) or the insight it
@@ -710,8 +712,9 @@ def build_lineage(conn, kind: str, item_id: int) -> dict:
     if kind == "insight" and not sid:
         gaps.append("insight has no session_id (captured pre-lineage)")
 
-    # Claim leg + per-claim grounding history (LEGACY — unchanged this pass;
-    # insight_claims covers a rule-insight the same way it covers any insight).
+    # Claim leg (LEGACY — insight_claims covers a rule-insight the same way it
+    # covers any insight). The per-claim history sub-leg died with
+    # grounding_history (2026-08-07); `verdict` is the surviving liveness field.
     claims = []
     if _table_exists(conn, "claims") and _table_exists(conn, "insight_claims"):
         crows = conn.execute(
@@ -729,13 +732,6 @@ def build_lineage(conn, kind: str, item_id: int) -> dict:
                 "predicate_class": cd["predicate_class"],
                 "role": cd["role"], "weight": cd["weight"],
                 "verdict": cd.get("last_verdict"),
-                "grounding": [dict(g) for g in conn.execute(
-                    "SELECT ts, job_type, verdict, reasoning, evidence, lane, "
-                    "recipe_version FROM grounding_history "
-                    "WHERE claim_kind = 'claim' AND claim_id = ? "
-                    "ORDER BY ts DESC LIMIT 5",
-                    (cd["id"],),
-                ).fetchall()] if _table_exists(conn, "grounding_history") else [],
             })
     else:
         gaps.append("claim link table absent — no decomposition rung")
@@ -785,8 +781,7 @@ def build_lineage(conn, kind: str, item_id: int) -> dict:
 # ----------------------------------------------------------------------------
 # Systems — the machinery on one page: daemon liveness, queue depths, sweep
 # throughput, embedding lag. Summary-first (design law: progressive disclosure);
-# deep per-job drill-down stays on the existing /ground/* and /assertions/*
-# endpoints.
+# deep per-assertion drill-down stays on the /assertions/* endpoints.
 # ----------------------------------------------------------------------------
 
 def build_systems(conn) -> dict:
@@ -794,46 +789,14 @@ def build_systems(conn) -> dict:
     zeros with an explicit `available:false`, never a raise."""
     out: dict = {"generated_at": _now_iso()}
 
-    # LEGACY grounding-v3 queue depth by status + oldest pending age. The
-    # grounding-v2 workers that drove this queue were gated off 2026-08-03
-    # (CRAG_ANCHOR_GROUNDING_V2_WORKERS, default off) — this block now reads a
-    # frozen-going-forward historical queue, kept read-only for visibility
-    # during the transition (docs/current-state.md tracks the cutover).
-    queue = {"available": False, "by_status": {}, "oldest_pending_age_sec": None}
-    if _table_exists(conn, "grounding_jobs"):
-        queue["available"] = True
-        for r in conn.execute(
-            "SELECT status, COUNT(*) AS n FROM grounding_jobs GROUP BY status"
-        ).fetchall():
-            queue["by_status"][r["status"]] = r["n"]
-        oldest = conn.execute(
-            "SELECT MIN(enqueued_at) FROM grounding_jobs WHERE status = 'pending'"
-        ).fetchone()[0]
-        if oldest:
-            try:
-                dt = datetime.fromisoformat(str(oldest).replace(" ", "T"))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                queue["oldest_pending_age_sec"] = int(
-                    (datetime.now(timezone.utc) - dt).total_seconds())
-            except Exception:
-                pass
-    out["grounding_queue_legacy"] = queue
-
-    # LEGACY grounding throughput (last 24h) + verdict split — same note as above.
-    throughput = {"available": False, "jobs_24h": 0, "verdict_24h": {}}
-    if _table_exists(conn, "grounding_history"):
-        throughput["available"] = True
-        cutoff = _iso_hours_ago(24)
-        throughput["jobs_24h"] = conn.execute(
-            "SELECT COUNT(*) FROM grounding_history WHERE ts >= ?", (cutoff,)
-        ).fetchone()[0]
-        for r in conn.execute(
-            "SELECT verdict, COUNT(*) AS n FROM grounding_history "
-            "WHERE ts >= ? AND verdict IS NOT NULL GROUP BY verdict", (cutoff,)
-        ).fetchall():
-            throughput["verdict_24h"][r["verdict"]] = r["n"]
-    out["grounding_throughput_legacy"] = throughput
+    # 2026-08-07: `grounding_queue_legacy` + `grounding_throughput_legacy`
+    # REMOVED. They read `grounding_jobs` / `grounding_history`, the last
+    # storage leftovers of the retired grounding-v2 pipeline (producers deleted
+    # 2026-08-04, tables dropped 2026-08-07). Both blocks were already behind a
+    # permanently-false `_table_exists` guard once the tables went, so keeping
+    # them would have reported a healthy-looking `available:false` forever
+    # instead of admitting the machinery is gone. `assertion_sweep` below is the
+    # CURRENT verification throughput surface and the only one now.
 
     # THE-LOOP v2 assertion sweep — the CURRENT verification engine. Runs
     # executed in the last 24h, their outcome split, and the live red count.
