@@ -164,9 +164,9 @@ def cmd_add_session(args):
     conn = get_db()
     conn.execute(
         """INSERT INTO sessions (project, date, accomplished, files_changed, commits,
-           decisions, problems, next_steps, duration, raw_markdown)
+           decisions, problems, next_steps, duration, raw_markdown, created_at)
            VALUES (:project, :date, :accomplished, :files_changed, :commits,
-           :decisions, :problems, :next_steps, :duration, :raw_markdown)""",
+           :decisions, :problems, :next_steps, :duration, :raw_markdown, :created_at)""",
         {
             "project": data["project"],
             "date": data.get("date", ""),
@@ -178,6 +178,7 @@ def cmd_add_session(args):
             "next_steps": data.get("next_steps", ""),
             "duration": data.get("duration", ""),
             "raw_markdown": data.get("raw_markdown", ""),
+            "created_at": _utcnow_iso(),
         },
     )
     conn.commit()
@@ -851,10 +852,10 @@ def cmd_add_token_record(args):
     conn.execute(
         """INSERT INTO token_ledger (session_id, project, task_summary, tokens_in, tokens_out,
            cache_hits, cache_misses, rtk_savings_pct, headroom_savings_pct, wall_time_sec, model,
-           cache_read_tokens, cache_write_tokens, fresh_input_tokens)
+           cache_read_tokens, cache_write_tokens, fresh_input_tokens, created_at)
            VALUES (:session_id, :project, :task_summary, :tokens_in, :tokens_out,
            :cache_hits, :cache_misses, :rtk_savings_pct, :headroom_savings_pct, :wall_time_sec, :model,
-           :cache_read_tokens, :cache_write_tokens, :fresh_input_tokens)""",
+           :cache_read_tokens, :cache_write_tokens, :fresh_input_tokens, :created_at)""",
         {
             "session_id": data.get("session_id"),
             "project": data["project"],
@@ -867,10 +868,10 @@ def cmd_add_token_record(args):
             "headroom_savings_pct": data.get("headroom_savings_pct", 0),
             "wall_time_sec": data.get("wall_time_sec", 0),
             "model": data.get("model"),
-            # Phase 11: cache split — 0 when not provided (backward-compatible)
             "cache_read_tokens": data.get("cache_read_tokens", 0),
             "cache_write_tokens": data.get("cache_write_tokens", 0),
             "fresh_input_tokens": data.get("fresh_input_tokens", 0),
+            "created_at": _utcnow_iso(),
         },
     )
     conn.commit()

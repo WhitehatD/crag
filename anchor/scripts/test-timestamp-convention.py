@@ -22,12 +22,25 @@ Rules:
   R2  Migration files with version >= 26 may not use datetime('now') /
       CURRENT_TIMESTAMP at all (no new space-format defaults; existing
       migrations are immutable history and exempt).
+  R3  No TEXT column ANYWHERE in the canonical schema (schema.sql + every
+      migration replayed in order) may carry a SQL-side timestamp DEFAULT —
+      zero exceptions. R1/R2 catch the token appearing in source text; R3
+      catches the failure mode that actually corrupted 10k+ rows across five
+      tables (migrations 043/044): an INSERT that simply OMITS a timestamp
+      column, silently falling through to a bad schema-level default with no
+      forbidden token anywhere in the INSERT statement itself. R1/R2 cannot
+      see an absence; R3 checks the schema ground truth instead. Builds a
+      throwaway in-memory DB from schema.sql + db/migrations/*.sql (the same
+      replay CI's own fixture-bootstrap step performs) and inspects
+      sqlite_master directly — no exemption list, because every column this
+      gate has ever found now has one canonical, isoformat-only DEFAULT.
 
 Exit 0 = compliant, exit 1 = violations (printed file:line).
 """
 from __future__ import annotations
 
 import re
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -93,8 +106,40 @@ def scan_migrations() -> list[str]:
     return violations
 
 
+def scan_schema() -> list[str]:
+    """Replay schema.sql + every db/migrations/*.sql file (same order + same
+    idempotency tolerance as CI's fixture bootstrap and the closed-loop
+    hardening test's _apply_sql_file), then check the RESULTING schema —
+    ground truth, not source text — for any TEXT column DEFAULT that is
+    still SQL-side. .py migrations are skipped, matching the bootstrap glob;
+    they are one-off data repairs, not schema changes."""
+    violations: list[str] = []
+    conn = sqlite3.connect(":memory:")
+    schema_sql = (ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
+    conn.executescript(schema_sql)
+    for path in sorted(MIGRATION_DIR.glob("*.sql")):
+        try:
+            conn.executescript(path.read_text(encoding="utf-8", errors="replace"))
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            tolerated = ("duplicate column name", "already exists", "no such table")
+            if not any(s in msg for s in tolerated):
+                violations.append(f"{path.relative_to(ROOT)}: replay failed: {exc}")
+    for name, sql in conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL"
+    ).fetchall():
+        if FORBIDDEN.search(sql):
+            violations.append(
+                f"schema (table {name!r}): SQL-side timestamp DEFAULT survives the "
+                f"full migration replay — an INSERT that omits this column will "
+                f"silently corrupt it: {sql[:200]}"
+            )
+    conn.close()
+    return violations
+
+
 def main() -> int:
-    violations = scan_python() + scan_migrations()
+    violations = scan_python() + scan_migrations() + scan_schema()
     if violations:
         print(f"FAIL: {len(violations)} timestamp-convention violation(s):")
         for v in violations:

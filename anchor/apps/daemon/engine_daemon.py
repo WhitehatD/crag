@@ -4653,8 +4653,8 @@ def _persist_broadcast(kind: str, payload_json: str, subscriber_count: int) -> N
         conn = get_db()
         try:
             conn.execute(
-                "INSERT INTO broadcast_events (kind, payload, subscriber_count) VALUES (?, ?, ?)",
-                (kind, payload_json, subscriber_count),
+                "INSERT INTO broadcast_events (kind, payload, subscriber_count, emitted_at) VALUES (?, ?, ?, ?)",
+                (kind, payload_json, subscriber_count, _utcnow_iso()),
             )
             conn.commit()
         finally:
@@ -5024,14 +5024,15 @@ def _audit_log(actor: str, action: str, target_class: Optional[str],
     try:
         cur = conn.execute(
             "INSERT INTO operator_audit_log "
-            "(actor, action, target_class, target_id, payload, result, note, session_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "(actor, action, target_class, target_id, payload, result, note, session_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 actor, action, target_class, target_id,
                 json.dumps(payload)[:4000],
                 json.dumps(result)[:4000],
                 (note or "")[:500],
                 session_id,
+                _utcnow_iso(),
             ),
         )
         conn.commit()
@@ -7897,12 +7898,12 @@ async def token_record(body: TokenRecordBody, request: Request):
                    (session_id, project, task_summary, tokens_in, tokens_out,
                     cache_hits, cache_misses, rtk_savings_pct, headroom_savings_pct,
                     wall_time_sec, model, cache_read_tokens, cache_write_tokens, fresh_input_tokens,
-                    recall_hits, recall_misses, repeated_errors, novel_saves, role)
+                    recall_hits, recall_misses, repeated_errors, novel_saves, role, created_at)
                    VALUES
                    (:session_id, :project, :task_summary, :tokens_in, :tokens_out,
                     :cache_hits, :cache_misses, :rtk_savings_pct, :headroom_savings_pct,
                     :wall_time_sec, :model, :cache_read_tokens, :cache_write_tokens, :fresh_input_tokens,
-                    :recall_hits, :recall_misses, :repeated_errors, :novel_saves, :role)
+                    :recall_hits, :recall_misses, :repeated_errors, :novel_saves, :role, :created_at)
                    ON CONFLICT(session_id) DO UPDATE SET
                      project               = COALESCE(excluded.project, token_ledger.project),
                      task_summary          = COALESCE(excluded.task_summary, token_ledger.task_summary),
@@ -7943,6 +7944,7 @@ async def token_record(body: TokenRecordBody, request: Request):
                     "repeated_errors": body.repeated_errors,
                     "novel_saves": body.novel_saves,
                     "role": body.role,  # from TokenRecordBody.role (COALESCE keeps existing if None)
+                    "created_at": _utcnow_iso(),
                 },
             )
             conn.commit()
@@ -8059,14 +8061,16 @@ async def ingest_session_tokens(body: SessionTokensBody, request: Request):
                     fresh_input_tokens, cache_read_tokens, cache_write_tokens,
                     model, role,
                     recall_hits, recall_misses, repeated_errors, novel_saves,
-                    cache_hits, cache_misses, rtk_savings_pct, headroom_savings_pct, wall_time_sec)
+                    cache_hits, cache_misses, rtk_savings_pct, headroom_savings_pct, wall_time_sec,
+                    created_at)
                    VALUES
                    (:session_id, :project, :task_summary,
                     :tokens_in, :tokens_out,
                     :fresh_input_tokens, :cache_read_tokens, :cache_write_tokens,
                     :model, :role,
                     :recall_hits, :recall_misses, :repeated_errors, :novel_saves,
-                    0, 0, 0, 0, 0)
+                    0, 0, 0, 0, 0,
+                    :created_at)
                    ON CONFLICT(session_id) DO UPDATE SET
                      tokens_in             = excluded.tokens_in,
                      tokens_out            = excluded.tokens_out,
@@ -8105,6 +8109,7 @@ async def ingest_session_tokens(body: SessionTokensBody, request: Request):
                     "recall_misses": body.recall_misses or 0,
                     "repeated_errors": body.repeated_errors or 0,
                     "novel_saves": body.novel_saves or 0,
+                    "created_at": _utcnow_iso(),
                 },
             )
             conn.commit()
@@ -8172,10 +8177,10 @@ async def ingest_session_state(body: SessionStateBody, request: Request):
             conn.execute(
                 """INSERT INTO sessions
                    (project, date, session_uuid, git_branch, commits_count,
-                    files_changed_count, wall_time_sec, auto_captured_at)
+                    files_changed_count, wall_time_sec, auto_captured_at, created_at)
                    VALUES
                    (:project, :date, :session_uuid, :git_branch, :commits_count,
-                    :files_changed_count, :wall_time_sec, :auto_captured_at)
+                    :files_changed_count, :wall_time_sec, :auto_captured_at, :created_at)
                    ON CONFLICT(session_uuid) WHERE session_uuid IS NOT NULL DO UPDATE SET
                      project              = COALESCE(excluded.project, sessions.project),
                      git_branch           = COALESCE(excluded.git_branch, sessions.git_branch),
@@ -8193,6 +8198,7 @@ async def ingest_session_state(body: SessionStateBody, request: Request):
                     "files_changed_count": body.files_changed_count,
                     "wall_time_sec": body.wall_time_sec,
                     "auto_captured_at": _utcnow_iso(),
+                    "created_at": _utcnow_iso(),
                 },
             )
             conn.commit()
@@ -8262,13 +8268,15 @@ async def backfill_token_ledger(request: Request, project: Optional[str] = None)
                             model, role,
                             task_summary, cache_hits, cache_misses,
                             rtk_savings_pct, headroom_savings_pct, wall_time_sec,
-                            recall_hits, recall_misses, repeated_errors, novel_saves)
+                            recall_hits, recall_misses, repeated_errors, novel_saves,
+                            created_at)
                            VALUES
                            (:session_id, :project,
                             :tokens_in, :tokens_out,
                             :fresh_input_tokens, :cache_read_tokens, :cache_write_tokens,
                             :model, :role,
-                            'backfill', 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                            'backfill', 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                            :created_at)
                            ON CONFLICT(session_id) DO UPDATE SET
                              tokens_in          = excluded.tokens_in,
                              tokens_out         = excluded.tokens_out,
@@ -8289,6 +8297,7 @@ async def backfill_token_ledger(request: Request, project: Optional[str] = None)
                             "cache_write_tokens": tok["cache_write_tokens"],
                             "model": tok.get("model"),
                             "role": role,
+                            "created_at": _utcnow_iso(),
                         },
                     )
                     processed += 1
@@ -8537,11 +8546,11 @@ async def lifecycle_session_add(body: SessionAddBody):
                     """INSERT INTO sessions
                        (project, date, session_uuid, accomplished, files_changed, commits,
                         decisions, problems, next_steps, duration, raw_markdown,
-                        narrative_updated_at)
+                        narrative_updated_at, created_at)
                        VALUES
                        (:project, :date, :session_uuid, :accomplished, :files_changed, :commits,
                         :decisions, :problems, :next_steps, :duration, :raw_markdown,
-                        :narrative_updated_at)
+                        :narrative_updated_at, :created_at)
                        ON CONFLICT(session_uuid) WHERE session_uuid IS NOT NULL DO UPDATE SET
                          project      = CASE WHEN excluded.project != '' THEN excluded.project ELSE sessions.project END,
                          date         = CASE WHEN excluded.date != '' THEN excluded.date ELSE sessions.date END,
@@ -8568,6 +8577,7 @@ async def lifecycle_session_add(body: SessionAddBody):
                         "duration": body.duration,
                         "raw_markdown": body.raw_markdown,
                         "narrative_updated_at": _utcnow_iso(),
+                        "created_at": _utcnow_iso(),
                     },
                 )
                 conn.commit()
@@ -8579,9 +8589,9 @@ async def lifecycle_session_add(body: SessionAddBody):
             # Legacy path (no session_uuid): unchanged bare-INSERT behavior.
             conn.execute(
                 """INSERT INTO sessions (project, date, accomplished, files_changed, commits,
-                   decisions, problems, next_steps, duration, raw_markdown)
+                   decisions, problems, next_steps, duration, raw_markdown, created_at)
                    VALUES (:project, :date, :accomplished, :files_changed, :commits,
-                   :decisions, :problems, :next_steps, :duration, :raw_markdown)""",
+                   :decisions, :problems, :next_steps, :duration, :raw_markdown, :created_at)""",
                 {
                     "project": body.project,
                     "date": body.date or _utcnow_iso()[:10],
@@ -8593,6 +8603,7 @@ async def lifecycle_session_add(body: SessionAddBody):
                     "next_steps": body.next_steps,
                     "duration": body.duration,
                     "raw_markdown": body.raw_markdown,
+                    "created_at": _utcnow_iso(),
                 },
             )
             conn.commit()
