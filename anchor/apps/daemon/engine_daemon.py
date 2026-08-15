@@ -8,7 +8,6 @@ Endpoints (core; see route decorators for the full surface):
   GET  /health          -- liveness + model_loaded flag (503 until model ready)
   GET  /stats           -- request counts, embed/recall timing, db info
   GET  /metrics         -- Prometheus-style text
-  GET  /insight/{id}    -- full insight row
   GET  /recall_stats    -- usage telemetry
   POST /recall          -- hybrid semantic+FTS5+confidence search
   POST /recall_principle -- search principles only
@@ -2471,31 +2470,11 @@ async def metrics(request: Request):
         conn.close()
 
 
-@app.get("/insight/{id}")
-async def get_insight(id: int, request: Request):
-    t0 = time.perf_counter()
-    conn = get_db()
-    try:
-        row = conn.execute(
-            """SELECT id, project, type, content, tags, source_file, confidence,
-                      verify_count, verify_streak, status, created_at, updated_at, promoted_to
-               FROM insights WHERE id = ?""",
-            (id,),
-        ).fetchone()
-        conn.close()
-        _log_request(request, f"/insight/{id}", (time.perf_counter() - t0) * 1000)
-        if not row:
-            return JSONResponse({"ok": False, "error": f"insight {id} not found"}, status_code=404)
-        return {"ok": True, "insight": dict(row)}
-    finally:
-        conn.close()
-
-
 @app.post("/query/get_batch")
 async def query_get_batch(body: GetBatchBody, request: Request):
     """Bulk-fetch insights OR principles by id via a single WHERE id IN (...) query
     (WS3a: backs the merged MCP `get` tool, replacing the per-id Python loop).
-    Insight columns mirror /insight/{id}; principle columns mirror
+    Insight columns mirror the retired /insight/{id}; principle columns mirror
     /query/principles/{id} plus source_insights. Returns {ok, found, not_found}."""
     t0 = time.perf_counter()
     ids = [int(i) for i in (body.ids or [])]
