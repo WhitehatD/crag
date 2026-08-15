@@ -73,13 +73,12 @@ class RulesStore {
   }
 
   // Anthropic /v1/messages: APPEND as the LAST system block, own
-  // cache_control breakpoint. Fixed 2026-08-03 (enforcement-architecture.md
-  // hard constraint 2: "append, never prepend" — a varying block at the
-  // HEAD of the prompt invalidates every downstream cache hit; Claude
-  // Code's own varying attribution header caused exactly this against
-  // llama.cpp). The original system content keeps its position at the
-  // front — and its own cache prefix stable — our block becomes the new
-  // tail breakpoint. Handles string, array, and missing `system`.
+  // cache_control breakpoint (enforcement-architecture.md hard constraint
+  // 2: "append, never prepend" — a varying block at the HEAD of the prompt
+  // invalidates every downstream cache hit). The original system content
+  // keeps its position at the front — and its own cache prefix stable —
+  // our block becomes the new tail breakpoint. Handles string, array, and
+  // missing `system`.
   applyAnthropic(body) {
     if (!this.hasRules()) return body;
     const block = {
