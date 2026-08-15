@@ -9,61 +9,60 @@ export interface Term {
   long?: string; // optional extra context — used in the Glossary drawer
 }
 
-// Predicate classes — how a claim is machine-checked.
+// Check kinds — how an assertion is verified. Six mechanical kinds the
+// executor decides on its own, for free, forever, plus one LLM-judged kind
+// for claims with no mechanical probe.
 export const PREDICATE_CLASSES: Record<string, Term> = {
-  P1: {
-    term: "P1 — mechanical",
-    short: "Verified by running a shell probe against live reality.",
-    long: "A P1 claim carries an executable command. Grounding runs it and reads the exit code / output to decide fresh vs stale — the cheapest, most objective check.",
+  file_contains: {
+    term: "file_contains",
+    short: "A pattern must (or must not) appear in a file.",
+    long: "The cheapest, most literal check: read a file, search for a substring or regex, compare against the expected presence/absence.",
   },
-  P2: {
-    term: "P2 — documentary",
-    short: "Verified against a source anchor (a file, line, or doc it cites).",
-    long: "A P2 claim points at a specific artifact. Grounding confirms the anchor still exists and still says what the claim says.",
+  config_key: {
+    term: "config_key",
+    short: "A key in a config file must exist, be absent, equal, or match a value.",
   },
-  P3: {
-    term: "P3 — temporal",
-    short: "Verified by a time or freshness condition.",
-    long: "A P3 claim is true only within a window (e.g. 'released in the last 30 days'). Grounding re-checks the clock.",
+  port: {
+    term: "port",
+    short: "A TCP port on a host must be open or closed.",
   },
-  P4: {
-    term: "P4 — semantic",
+  http: {
+    term: "http",
+    short: "A GET request must return an expected status code / body match.",
+  },
+  git_history: {
+    term: "git_history",
+    short: "A commit log or a file's content at a given revision must match.",
+  },
+  command_output: {
+    term: "command_output",
+    short: "A read-only command's stdout must match an expected pattern.",
+    long: "No shell, argv only, read-only binaries — an output criterion is required because a bare exit-0 proves nothing.",
+  },
+  judged: {
+    term: "judged",
     short: "Verified by an LLM judging meaning — no mechanical probe exists.",
-    long: "A P4 claim is a judgement call. An LLM reads the claim and current evidence and returns pass / fail / uncertain. The most expensive lane.",
-  },
-  P5: {
-    term: "P5 — axiomatic",
-    short: "A policy axiom — held true by decree, never probed.",
-    long: "A P5 claim is a governance axiom. It has no falsifier and is terminal: its verdict is 'axiomatic' and grounding never touches it.",
+    long: "A judged claim is a judgement call: an LLM reads the claim and the supplied evidence and returns a verdict. Only run with a model key; stored either way.",
   },
 };
 
-// Verdicts — the liveness state of a claim after grounding.
+// Assertion states — whether a claim's checks currently pass.
 export const VERDICTS: Record<string, Term> = {
-  fresh: {
-    term: "fresh",
-    short: "Re-verified against reality recently — trustworthy right now.",
-    long: "The claim passed its most recent grounding run within its volatility window.",
+  passing: {
+    term: "passing",
+    short: "Every check on this claim passed the last time it ran.",
   },
-  aging: {
-    term: "aging",
-    short: "Last verified a while ago — still passing but drifting toward re-check.",
+  failing: {
+    term: "failing",
+    short: "At least one check on this claim failed the last time it ran — do not trust without re-verifying.",
   },
-  unverified: {
-    term: "unverified",
-    short: "Never grounded yet — no evidence for or against.",
+  unchecked: {
+    term: "unchecked",
+    short: "Has checks, but none has run yet — no evidence for or against.",
   },
-  revalidating: {
-    term: "revalidating",
-    short: "Queued for a fresh grounding run — discount until it resolves.",
-  },
-  stale: {
-    term: "stale",
-    short: "Failed its last check or aged out — do not trust without re-verifying.",
-  },
-  axiomatic: {
-    term: "axiomatic",
-    short: "A P5 policy axiom — terminal, held true by decree.",
+  "no-check": {
+    term: "no-check",
+    short: "Carries no assertions at all — a claim asserted but never given a way to prove itself.",
   },
 };
 
@@ -89,9 +88,6 @@ export const STATUSES: Record<string, Term> = {
   accepted: { term: "accepted", short: "Promoted from staging into the corpus as an insight." },
   rejected: { term: "rejected", short: "Dropped — kept only as a memory-only record." },
   deferred: { term: "deferred", short: "Left pending on purpose, to revisit later." },
-  done: { term: "done", short: "A grounding job that finished." },
-  running: { term: "running", short: "A grounding job currently executing." },
-  failed: { term: "failed", short: "A grounding job that errored and may retry." },
 };
 
 // The loop stages, in order — used by the Glossary drawer diagram and each
@@ -109,49 +105,49 @@ export const LOOP_STAGES: LoopStage[] = [
     title: "Capture",
     blurb:
       "Agent failures and lessons are captured into a staging area the moment they happen.",
-    view: "/review",
+    view: "/needs-you",
   },
   {
     key: "disposition",
     title: "Disposition",
     blurb:
       "The triage engine sorts each captured item into a tier — T0 auto, T1 agent, T2 human — and routes it accordingly.",
-    view: "/review",
+    view: "/needs-you",
   },
   {
     key: "insight",
     title: "Insight",
     blurb:
       "Accepted items become insights: raw, confidence-scored memory the engine can recall.",
-    view: "/corpus",
+    view: "/browser",
   },
   {
     key: "claim",
     title: "Claim",
     blurb:
-      "Each insight is decomposed into atomic claims, each with an executable predicate (P1–P5).",
-    view: "/claims",
+      "Each insight carries assertions — the checks that actually exist, authored in-band by the agent that saved it.",
+    view: "/browser",
   },
   {
-    key: "grounding",
-    title: "Grounding",
+    key: "verification",
+    title: "Verification",
     blurb:
-      "Claims are machine-verified against live reality. Verdicts: fresh, aging, unverified, revalidating, stale.",
-    view: "/grounding",
+      "Assertions are re-run against live reality, on save, on recall, and continuously in the background. State: passing, failing, unchecked, no-check.",
+    view: "/browser",
   },
   {
     key: "principle",
     title: "Principle",
     blurb:
       "Verified recurring patterns are promoted to principles — the highest-trust layer, with their own confidence lifecycle.",
-    view: "/corpus",
+    view: "/rules",
   },
   {
     key: "distill",
     title: "Distill",
     blurb:
-      "Compile-eligible principles (all core claims fresh) are distilled by crag into enforced governance rules.",
-    view: "/",
+      "Compile-eligible principles (all core claims passing) are distilled by crag into enforced governance rules.",
+    view: "/rules",
   },
 ];
 

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Console claim-layer endpoint tests — /claims, /claims/{id},
-and the /console static-mount fail-soft. (/claims/contradictions was deleted
-2026-08-04 with the retired claim-vs-claim contradiction model.)
+"""Console static-mount fail-soft test, plus a regression guard that the
+claim-layer browser endpoints (/claims, /claims/{id}, /claims/contradictions,
+/api/objects/claim/{id}) stay deleted. The console's dedicated Claims list
+page is gone — Browser.tsx renders claim lineage inline via
+/query/insights/{id} (db/claim_layer.py), which is unrelated to these routes.
 
 Standalone (no pytest — mirrors test_ws3a_endpoints.py / test_disposition_engine.py).
 Builds a THROWAWAY temp DB from schema.sql + every migration (no dependency on
-any live DB / live daemon), seeds a small claim graph, swaps daemon.DB_PATH, and
-drives the FastAPI app via TestClient (no lifespan => no model/loops).
+any live DB / live daemon), swaps daemon.DB_PATH, and drives the FastAPI app
+via TestClient (no lifespan => no model/loops).
 
 Exit codes: 0 = all pass, 1 = any failure.
 
@@ -59,16 +61,16 @@ def _apply_migration(conn: sqlite3.Connection, path: Path) -> None:
     no_comments = "\n".join(
         re.sub(r"--.*$", "", ln) for ln in raw.splitlines()
     )
-    # 037_collapse_principles.sql wraps itself in "BEGIN;"/"COMMIT;" (+ a
-    # foreign_keys toggle) for its own transactional atomicity — NOT a
-    # trigger's BEGIN..END body. Match ONLY the semicolon-terminated form
-    # here: migration 005's trigger writes a bare "BEGIN" with NO semicolon
-    # on its own line (`CREATE TRIGGER ... BEGIN\n ... \nEND;`), which the
-    # depth-tracker below MUST still see to correctly buffer that trigger's
-    # internal semicolons as one statement. Stripping on the bare form (no
-    # `;`) breaks that — Python's sqlite3 already manages an implicit
-    # transaction per statement here, so only the exact top-level
-    # migration-037 spelling needs removing.
+    # Some migrations wrap themselves in "BEGIN;"/"COMMIT;" (+ a foreign_keys
+    # toggle) for their own transactional atomicity — NOT a trigger's
+    # BEGIN..END body. Match ONLY the semicolon-terminated form here: a
+    # trigger's bare "BEGIN" carries NO semicolon on its own line
+    # (`CREATE TRIGGER ... BEGIN\n ... \nEND;`), which the depth-tracker below
+    # MUST still see to correctly buffer that trigger's internal semicolons as
+    # one statement. Stripping on the bare form (no `;`) breaks that —
+    # Python's sqlite3 already manages an implicit transaction per statement
+    # here, so only the exact top-level self-transaction spelling needs
+    # removing.
     no_comments = "\n".join(
         ln for ln in no_comments.splitlines()
         if ln.strip().upper() not in ("BEGIN;", "COMMIT;")
@@ -133,188 +135,14 @@ daemon.DB_PATH = Path(TEMP_DB)
 from fastapi.testclient import TestClient  # noqa: E402
 client = TestClient(daemon.app)  # no lifespan => no model/loops
 
-NOW = "2026-07-17T12:00:00.000000+00:00"
-
-
-def seed_insight(conn, content, project="consoleproj") -> int:
-    cur = conn.execute(
-        "INSERT INTO insights (project, type, content, status, created_at, updated_at) "
-        "VALUES (?, 'gotcha', ?, 'active', ?, ?)",
-        (project, content, NOW, NOW),
-    )
-    return cur.lastrowid
-
-
-def seed_principle(conn, content, project="consoleproj") -> int:
-    # 2026-08-03 (migration 037): a principle is a rule-marked insight now.
-    cur = conn.execute(
-        "INSERT INTO insights (project, type, content, status, confidence, is_rule, "
-        "created_at, updated_at) VALUES (?, 'decision', ?, 'active', 0.9, 1, ?, ?)",
-        (project, content, NOW, NOW),
-    )
-    return cur.lastrowid
-
-
-def seed_claim(conn, text, predicate_class="P1", primary_entity=None,
-               primary_entity_type=None, last_verdict=None, grounded_at=None,
-               grounding_due=0, spec=None) -> int:
-    import hashlib
-    key = hashlib.sha1(text.lower().encode()).hexdigest()
-    cur = conn.execute(
-        """INSERT INTO claims
-               (canonical_key, text, predicate_class, predicate_spec, status,
-                primary_entity, primary_entity_type, last_verdict, grounded_at,
-                grounding_due, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)""",
-        (key, text, predicate_class, spec, primary_entity, primary_entity_type,
-         last_verdict, grounded_at, grounding_due, NOW, NOW),
-    )
-    return cur.lastrowid
-
-
-conn = sqlite3.connect(TEMP_DB)
-conn.row_factory = sqlite3.Row
-
 # ---------------------------------------------------------------------------
-print("\n== seed claim graph ==")
-ins_a = seed_insight(conn, "the daemon binds a loopback port", project="alpha")
-ins_b = seed_insight(conn, "background roles route direct", project="beta")
-prin = seed_principle(conn, "isolation is routing", project="alpha")
-
-# Fresh P1 claim, entity 'daemon', with a parent insight + principle.
-c_fresh = seed_claim(conn, "the daemon listens on a loopback socket",
-                     predicate_class="P1", primary_entity="daemon",
-                     primary_entity_type="service", last_verdict="pass",
-                     grounded_at=NOW, spec='{"cmd": "ss -tlnp", "expect": "daemon"}')
-# Stale P1 claim, same entity 'daemon' (contradiction candidate).
-c_stale = seed_claim(conn, "the daemon does not bind any socket",
-                     predicate_class="P1", primary_entity="daemon",
-                     primary_entity_type="service", last_verdict="fail")
-# Axiomatic P5 claim, entity 'router'.
-c_axiom = seed_claim(conn, "we prefer direct routing for background roles",
-                     predicate_class="P5", primary_entity="router",
-                     primary_entity_type="service")
-# Unverified P4 claim, no entity.
-c_unver = seed_claim(conn, "the evidence bundle covers the recall path",
-                     predicate_class="P4")
-
-conn.execute("INSERT INTO insight_claims (insight_id, claim_id, role, weight, created_at) "
-             "VALUES (?, ?, 'core', 1.0, ?)", (ins_a, c_fresh, NOW))
-conn.execute("INSERT INTO insight_claims (insight_id, claim_id, role, weight, created_at) "
-             "VALUES (?, ?, 'core', 1.0, ?)", (ins_b, c_stale, NOW))
-# 2026-08-03 (migration 037): a rule's claim links live in insight_claims
-# too, same table an ordinary insight uses, since a rule IS an insight.
-conn.execute("INSERT INTO insight_claims (insight_id, claim_id, role, weight, created_at) "
-             "VALUES (?, ?, 'core', 1.0, ?)", (prin, c_fresh, NOW))
-conn.execute("INSERT INTO claim_entities (claim_id, entity, entity_type) VALUES (?, 'daemon', 'service')",
-             (c_fresh,))
-conn.execute("INSERT INTO claim_entities (claim_id, entity, entity_type) VALUES (?, 'loopback', 'service')",
-             (c_fresh,))
-# 2026-08-07: the grounding_history seed row is GONE — the table was dropped
-# with the retired grounding-v2 storage, and GET /claims/{id} no longer returns
-# a `grounding_history` key. `claims.last_verdict` (already set on c_fresh
-# above) is what the endpoint's derived-verdict assertion reads.
-conn.commit()
-print(f"  claims: fresh={c_fresh} stale={c_stale} axiom={c_axiom} unver={c_unver}")
-
-# ---------------------------------------------------------------------------
-print("\n== GET /claims (paged + filters) ==")
-r = client.get("/claims")
-d = r.json()
-check("/claims: ok envelope", d.get("ok") is True and "total" in d, str(d)[:200])
-check("/claims: total == 4", d.get("total") == 4, str(d.get("total")))
-check("/claims: rows carry derived verdict",
-      all("verdict" in c for c in d["claims"]), str(d["claims"][:1]))
-vmap = {c["id"]: c["verdict"] for c in d["claims"]}
-check("/claims: fresh verdict derived", vmap.get(c_fresh) == "fresh", str(vmap))
-check("/claims: stale verdict derived", vmap.get(c_stale) == "stale", str(vmap))
-check("/claims: axiomatic verdict derived", vmap.get(c_axiom) == "axiomatic", str(vmap))
-check("/claims: unverified verdict derived", vmap.get(c_unver) == "unverified", str(vmap))
-fresh_row = next(c for c in d["claims"] if c["id"] == c_fresh)
-check("/claims: parent counts present",
-      # 2026-08-03 (migration 037): a rule's claim links live in
-      # insight_claims too (a rule IS an insight) -- both parents now count
-      # as insight_parents; principle_parents is always 0 going forward
-      # (principle_claims dropped, historical counts not recoverable).
-      fresh_row["insight_parents"] == 2 and fresh_row["principle_parents"] == 0,
-      str(fresh_row))
-
-r = client.get("/claims", params={"predicate_class": "P5"})
-d = r.json()
-check("/claims?predicate_class=P5 filter", d["total"] == 1 and d["claims"][0]["id"] == c_axiom, str(d))
-
-r = client.get("/claims", params={"class": "P4"})
-d = r.json()
-check("/claims?class= alias works", d["total"] == 1 and d["claims"][0]["id"] == c_unver, str(d))
-
-r = client.get("/claims", params={"entity": "daemon"})
-d = r.json()
-check("/claims?entity= (primary or linked)",
-      {c["id"] for c in d["claims"]} == {c_fresh, c_stale}, str(d))
-
-r = client.get("/claims", params={"entity": "loopback"})
-d = r.json()
-check("/claims?entity= matches claim_entities link",
-      {c["id"] for c in d["claims"]} == {c_fresh}, str(d))
-
-r = client.get("/claims", params={"project": "alpha"})
-d = r.json()
-check("/claims?project= via parent insight",
-      {c["id"] for c in d["claims"]} == {c_fresh}, str(d))
-
-r = client.get("/claims", params={"q": "does not bind"})
-d = r.json()
-check("/claims?q= substring", {c["id"] for c in d["claims"]} == {c_stale}, str(d))
-
-r = client.get("/claims", params={"verdict": "fresh"})
-d = r.json()
-check("/claims?verdict= post-derivation filter",
-      {c["id"] for c in d["claims"]} == {c_fresh}, str(d))
-
-r = client.get("/claims", params={"limit": 2, "offset": 0})
-d = r.json()
-check("/claims pagination: limit honored", len(d["claims"]) == 2 and d["total"] == 4, str(d))
-
-# ---------------------------------------------------------------------------
-print("\n== GET /claims/{id} (detail) ==")
-r = client.get(f"/claims/{c_fresh}")
-d = r.json()
-check("/claims/{id}: ok", d.get("ok") is True, str(d)[:200])
-check("/claims/{id}: predicate_spec parsed to dict",
-      isinstance(d.get("predicate_spec"), dict) and d["predicate_spec"].get("cmd") == "ss -tlnp",
-      str(d.get("predicate_spec")))
-check("/claims/{id}: entities listed",
-      {e["entity"] for e in d["entities"]} == {"daemon", "loopback"}, str(d["entities"]))
-check("/claims/{id}: parent insight preview",
-      # 2026-08-03 (migration 037): `prin` (the rule) is ALSO an insight
-      # parent now, since its claim link went through insight_claims -- 2
-      # insight parents total, 0 principle parents (dropped, see above).
-      len(d["parents"]["insights"]) == 2
-      and {p["id"] for p in d["parents"]["insights"]} == {ins_a, prin}
-      and any("loopback" in p["preview"] for p in d["parents"]["insights"]),
-      str(d["parents"]))
-check("/claims/{id}: parent principle preview",
-      d["parents"]["principles"] == [],
-      str(d["parents"]))
-check("/claims/{id}: grounding_history key removed (table dropped 2026-08-07)",
-      "grounding_history" not in d, str(list(d)))
-check("/claims/{id}: derived verdict on claim", d["claim"]["verdict"] == "fresh", str(d["claim"].get("verdict")))
-
-r = client.get("/claims/99999999")
-check("/claims/{id}: 404-shape for missing claim",
-      r.json().get("ok") is False, r.text[:120])
-
-# ---------------------------------------------------------------------------
-# 2026-08-04: /claims/contradictions DELETED along with claim_contradiction.py
-# and the claim_contradictions table (retired claim-vs-claim model; operator
-# directive: "claim contradiction and such features are part of the past").
-# Regression guard: the route must be genuinely gone, not silently swallowed
-# by /claims/{claim_id}'s int path param (which is what a route removal
-# without also removing the caller would look like -- a 422 int-parse error
-# on the literal string "contradictions", not a 404).
-r = client.get("/claims/contradictions")
-check("/claims/contradictions: route removed (not a live pairs endpoint)",
-      r.status_code in (404, 422), f"status={r.status_code} body={r.text[:200]}")
+print("\n== claim-layer browser endpoints stay deleted ==")
+# Route removed, not silently swallowed by a still-live dynamic segment —
+# a leftover dynamic route matching these paths would 422 on int-parse
+# (e.g. "contradictions" as {claim_id}), not 404.
+for path in ("/claims", "/claims/1", "/claims/contradictions", "/api/objects/claim/1"):
+    r = client.get(path)
+    check(f"{path}: route removed", r.status_code == 404, f"status={r.status_code} body={r.text[:160]}")
 
 # ---------------------------------------------------------------------------
 print("\n== /console static-mount fail-soft ==")
@@ -332,7 +160,6 @@ else:
           and "npm run build" in d.get("hint", ""), f"{r.status_code} {r.text[:160]}")
 
 # ---------------------------------------------------------------------------
-conn.close()
 print(f"\n{len(PASSES)} passed, {len(FAILURES)} failed")
 if FAILURES:
     for f in FAILURES:

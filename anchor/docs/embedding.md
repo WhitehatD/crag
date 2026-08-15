@@ -1,7 +1,7 @@
 # Embedding the console
 
 The operator console is built to drop into any page as an iframe widget. Every
-route works standalone — embed the whole console or a single view (`/console/claims`,
+route works standalone — embed the whole console or a single view (`/console/browser`,
 `/console/rules`, …).
 
 ## Quick start
@@ -17,8 +17,8 @@ route works standalone — embed the whole console or a single view (`/console/c
 
 `?embed=1` switches the console to chrome-less mode: the header and navigation
 are hidden, a minimal "powered by crag" footer badge is shown, and the flag
-persists through client-side navigation (open `/console/claims?embed=1` to embed
-just the Claims view).
+persists through client-side navigation (open `/console/browser?embed=1` to embed
+just the Browser view).
 
 ## Height autosize
 
@@ -33,7 +33,7 @@ the iframe never needs an inner scrollbar:
       document.getElementById("crag-console").style.height = msg.height + "px";
     }
     if (msg && msg.type === "crag-console:ready") {
-      // msg.view is the route the console loaded ("/", "/claims", ...)
+      // msg.view is the route the console loaded ("/memory", "/browser", ...)
       console.log("crag console ready:", msg.view);
     }
   });
@@ -81,7 +81,7 @@ claim drawer, and the glossary (`?glossary=1`) are all shareable/bookmarkable
 and all work inside an embed, e.g.:
 
 ```
-/console/claims?embed=1&predicate_class=P1&verdict=stale
+/console/browser?embed=1&q=timeout
 /console/rules?embed=1
-/console/?embed=1&glossary=1
+/console/memory?embed=1&glossary=1
 ```

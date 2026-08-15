@@ -66,8 +66,8 @@ export default function Glossary({ onClose }: { onClose: () => void }) {
           <LoopDiagram />
         </section>
 
-        <TermList heading="Predicate classes (how a claim is checked)" terms={PREDICATE_CLASSES} />
-        <TermList heading="Verdicts (a claim's liveness)" terms={VERDICTS} />
+        <TermList heading="Check kinds (how a claim is verified)" terms={PREDICATE_CLASSES} />
+        <TermList heading="Verdicts (whether a claim's checks currently pass)" terms={VERDICTS} />
         <TermList heading="Disposition tiers (who may accept)" terms={TIERS} />
         <TermList heading="Statuses" terms={STATUSES} />
 
