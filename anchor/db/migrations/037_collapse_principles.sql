@@ -148,7 +148,7 @@ CREATE TABLE entity_links_new (
     entity          TEXT NOT NULL,
     entity_type     TEXT NOT NULL,
     raw_match       TEXT,
-    extracted_at    TEXT DEFAULT (datetime('now')),
+    extracted_at    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     canonical_entity_id INTEGER REFERENCES entity_canonical(id),
     CHECK ((insight_id IS NOT NULL) OR (principle_id IS NOT NULL)),
     UNIQUE(insight_id, principle_id, entity, entity_type)

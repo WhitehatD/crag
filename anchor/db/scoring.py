@@ -17,8 +17,6 @@ Do NOT add behaviour here. This is data only. Importers:
 """
 from __future__ import annotations
 
-import os
-
 # ---------------------------------------------------------------------------
 # Hybrid recall ranking weights (with embeddings available)
 #   hybrid = W_COSINE*cosine + W_FTS*fts + W_CONF*confidence

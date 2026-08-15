@@ -596,9 +596,10 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
                 for rank, hit in enumerate(insight_list):
                     conn.execute(
                         """INSERT INTO recall_events (insight_id, session_id, query, hit_rank, fingerprint,
-                                                      role, epic_tag)
-                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                        (hit["id"], session_id, query, rank, fp if rank == 0 else None, role, epic_tag),
+                                                      role, epic_tag, recalled_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (hit["id"], session_id, query, rank, fp if rank == 0 else None, role, epic_tag,
+                         _utcnow_iso()),
                     )
                 conn.commit()
 
@@ -1016,7 +1017,7 @@ def _write_time_invalidation_hook(conn, insight_id: int, content: str) -> None:
             logger.debug("Phase 25-D: prose-supersede failed for target #%s: %s",
                          target_id, _sv_err)
 
-    if matched_any or grounding_on:
+    if matched_any:
         try:
             conn.commit()
         except Exception:
@@ -1068,8 +1069,8 @@ def _enrich_insight(conn, insight_id: int, content: str, project: Optional[str],
                 # Insert raw row (append-only doctrine); canonical_entity_id stays NULL.
                 conn.execute(
                     "INSERT OR IGNORE INTO entity_links "
-                    "(insight_id, entity, entity_type, raw_match) VALUES (?, ?, ?, ?)",
-                    (insight_id, ent["entity"], ent["entity_type"], ent["raw_match"]),
+                    "(insight_id, entity, entity_type, raw_match, extracted_at) VALUES (?, ?, ?, ?, ?)",
+                    (insight_id, ent["entity"], ent["entity_type"], ent["raw_match"], _utcnow_iso()),
                 )
             else:
                 # Upsert into entity_canonical then link.
@@ -1105,9 +1106,9 @@ def _enrich_insight(conn, insight_id: int, content: str, project: Optional[str],
                     ec_id = None
                 conn.execute(
                     """INSERT OR IGNORE INTO entity_links
-                       (insight_id, entity, entity_type, raw_match, canonical_entity_id)
-                       VALUES (?, ?, ?, ?, ?)""",
-                    (insight_id, ent["entity"], ent["entity_type"], ent["raw_match"], ec_id),
+                       (insight_id, entity, entity_type, raw_match, canonical_entity_id, extracted_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (insight_id, ent["entity"], ent["entity_type"], ent["raw_match"], ec_id, _utcnow_iso()),
                 )
         conn.commit()
     except Exception as e:
@@ -1297,8 +1298,9 @@ def _do_distill(insight_ids: list, content: str, project: Optional[str],
             entities = extract_entities(content)
             for ent in entities:
                 conn.execute(
-                    "INSERT OR IGNORE INTO entity_links (insight_id, entity, entity_type, raw_match) VALUES (?, ?, ?, ?)",
-                    (principle_id, ent["entity"], ent["entity_type"], ent["raw_match"]),
+                    "INSERT OR IGNORE INTO entity_links (insight_id, entity, entity_type, raw_match, extracted_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (principle_id, ent["entity"], ent["entity_type"], ent["raw_match"], _utcnow_iso()),
                 )
             conn.commit()
         except Exception as e:
@@ -5586,7 +5588,6 @@ async def operator_queues(request: Request, project: Optional[str] = None):
     def _do():
         conn = get_db()
         try:
-            proj_clause = "AND i.project = ?" if project else ""
             proj_args: tuple = (project,) if project else ()
 
             # Decay candidates (same query as /query/roi)

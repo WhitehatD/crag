@@ -79,7 +79,6 @@ from fastapi.testclient import TestClient  # noqa: E402
 client = TestClient(daemon.app)  # no context manager => no lifespan/model/loops
 
 import lifecycle  # noqa: E402  (daemon put db/ on sys.path)
-import scoring  # noqa: E402
 
 
 def db() -> sqlite3.Connection:

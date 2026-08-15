@@ -437,7 +437,6 @@ def run_T_CLAIM_REL(conn, path: str):
         "datetime('now'), datetime('now'))",
         (loser_id,),
     )
-    winner_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
 
     # Seed: a principle promoted from an insight (2026-08-03, migration 037:
     # a rule-marked insight; rule_source_insights is a comma-separated id

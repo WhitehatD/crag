@@ -251,8 +251,8 @@ def test_export():
     path = _build_temp_db()
     conn = db(path)
     pid = _seed_insight(conn, "The daemon binds 127.0.0.1 on its documented port.")
-    fp = _seed_assertion(conn, pid, "The daemon binds a documented port.",
-                         proposition_fp="fp-daemon-bind")
+    _seed_assertion(conn, pid, "The daemon binds a documented port.",
+                     proposition_fp="fp-daemon-bind")
 
     exp = ms.build_export(conn, "devA", "hostA")
     check("T_EXPORT_schema", exp["schema"] == "memory-sync/v2", str(exp.get("schema")))
@@ -468,8 +468,8 @@ def test_promote_after_local_grounding():
     cb = db(b)
     pid = _seed_insight(cb, "A synced hypothesis becomes truth only after local re-verification.",
                         sync_status="candidate")
-    fp = _seed_assertion(cb, pid, "Local re-verification gates promotion.",
-                         proposition_fp="fp-promote", state="unchecked")
+    _seed_assertion(cb, pid, "Local re-verification gates promotion.",
+                     proposition_fp="fp-promote", state="unchecked")
 
     # Assertion still unchecked -> no promotion.
     r0 = ms.try_promote_candidate(cb, pid)

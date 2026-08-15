@@ -43,7 +43,7 @@ CREATE TABLE recall_events_new (
     session_id   TEXT,
     query        TEXT,
     hit_rank     INTEGER,
-    recalled_at  TEXT DEFAULT (datetime('now')),
+    recalled_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     fingerprint  TEXT,
     role         TEXT,
     epic_tag     TEXT

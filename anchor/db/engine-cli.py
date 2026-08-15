@@ -1367,8 +1367,9 @@ def cmd_recall(args):
     if session_id and insight_list and _table_exists(conn, "recall_events"):
         for rank, hit in enumerate(insight_list):
             conn.execute(
-                "INSERT INTO recall_events (insight_id, session_id, query, hit_rank) VALUES (?, ?, ?, ?)",
-                (hit["id"], session_id, query, rank),
+                "INSERT INTO recall_events (insight_id, session_id, query, hit_rank, recalled_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (hit["id"], session_id, query, rank, _utcnow_iso()),
             )
         conn.commit()
 
