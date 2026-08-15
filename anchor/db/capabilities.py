@@ -580,8 +580,9 @@ ENDPOINTS_MANIFEST: list[dict] = [
     {"method": "GET", "path": "/query/session/{session_id}", "summary": "Get session metadata"},
     {"method": "GET", "path": "/query/entities", "summary": "List all entity types"},
     {"method": "GET", "path": "/query/entity/{entity_type}", "summary": "Entities by type"},
-    # ── Arena ────────────────────────────────────────────────────────────────
-    {"method": "POST", "path": "/arena", "summary": "Adjudicate contradicting pairs"},
+    # (No Arena row: POST /arena was deleted 2026-08-15 — /arena_batch is a
+    # superset (one pair = [[a, b]]) and is the only path the MCP arena tool
+    # ever called. /arena_batch stays unadvertised here, as it always was.)
     # ── Lifecycle (C2) ───────────────────────────────────────────────────────
     {"method": "POST", "path": "/lifecycle/session/add", "summary": "Add a session diary entry"},
     {"method": "GET", "path": "/lifecycle/session/get", "summary": "Get recent sessions for a project"},

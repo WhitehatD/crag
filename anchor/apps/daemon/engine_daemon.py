@@ -2057,20 +2057,6 @@ class PromoteGlobalBody(BaseModel):
     insight_id: int
 
 
-# Phase 13 — Memory arena bodies
-class ArenaBody(BaseModel):
-    insight_ids: list
-    strategy: str
-    project: Optional[str] = None
-    merged_content: Optional[str] = None
-    dry_run: bool = False
-    allow_resupersede: bool = False
-    # Phase 1 (unified roadmap) — provenance for arena_events
-    role: Optional[str] = None
-    epic_tag: Optional[str] = None
-    session_id: Optional[str] = None
-
-
 class SupersedeBody(BaseModel):
     loser_id: int
     winner_id: int
@@ -2086,6 +2072,9 @@ class AuditDriftBody(BaseModel):
     project: Optional[str] = None
 
 
+# Phase 13 — Memory arena body. The single-pair ArenaBody died with POST /arena
+# on 2026-08-15: /arena_batch is a superset (one pair = [[a, b]]) and the MCP
+# arena tool never called anything else.
 class ArenaBatchBody(BaseModel):
     """Bulk arena (WS3a). `pairs` is a list of id-lists (each >= 2 ids)."""
     pairs: list[list[int]] = []
@@ -3347,15 +3336,15 @@ async def recall_by_entity(body: RecallByEntityBody, request: Request):
 # These endpoints delegate the heavy lifting to the crag-anchor-cli command functions
 # imported from the db module.  Doing it this way keeps a single source of
 # truth for the adjudication logic — crag-anchor-cli's cmd_arena() and the daemon
-# /arena endpoint always agree because they ARE the same code path.
+# /arena_batch endpoint always agree because they ARE the same code path.
 
 def _do_arena(conn, insight_ids: list, strategy: str, project: Optional[str],
               merged_content: Optional[str] = None, dry_run: bool = False,
               allow_resupersede: bool = False, role: Optional[str] = None,
               epic_tag: Optional[str] = None, session_id: Optional[str] = None) -> dict:
     """Adjudicate one pair/group on an ALREADY-OPEN conn. Does NOT commit/close —
-    the caller owns the transaction. Shared by /arena (single) and /arena_batch
-    (server-side loop). Writes one arena_events row per adjudication."""
+    the caller owns the transaction. Driven by /arena_batch's server-side loop
+    (one call per group). Writes one arena_events row per adjudication."""
     if not insight_ids or len(insight_ids) < 2:
         return {"ok": False, "error": "insight_ids requires at least 2 ids"}
     placeholders = ",".join("?" * len(insight_ids))
@@ -3517,40 +3506,6 @@ def _do_arena(conn, insight_ids: list, strategy: str, project: Optional[str],
     return out
 
 
-@app.post("/arena")
-async def arena(body: ArenaBody, request: Request):
-    """Adjudicate between insights; mark losers superseded by the winner."""
-    t0 = time.perf_counter()
-    loop = asyncio.get_event_loop()
-    def _do():
-        conn = get_db()
-        try:
-            result = _do_arena(
-                conn, body.insight_ids, body.strategy, body.project,
-                merged_content=body.merged_content, dry_run=body.dry_run,
-                allow_resupersede=body.allow_resupersede,
-                role=body.role, epic_tag=body.epic_tag, session_id=body.session_id,
-            )
-            if result.get("ok") and not body.dry_run:
-                conn.commit()
-            conn.close()
-            return result
-        finally:
-            conn.close()
-    result = await loop.run_in_executor(None, _do)
-    _log_request(request, "/arena", (time.perf_counter() - t0) * 1000, project=body.project)
-    # v2.6 SSE — broadcast arena_verdict to live subscribers
-    if isinstance(result, dict) and result.get("ok") and not result.get("dry_run"):
-        await _sse_publish("arena_verdict", {
-            "verdict": result.get("verdict"),
-            "winner": result.get("winner"),
-            "losers": result.get("losers", []),
-            "strategy": body.strategy,
-            "project": body.project or "",
-        })
-    return result
-
-
 def _do_supersede(conn, loser_id: int, winner_id: int, reason: str,
                   provenance: str = "manual", role: Optional[str] = None,
                   epic_tag: Optional[str] = None,
@@ -3647,9 +3602,9 @@ async def audit_drift(body: AuditDriftBody, request: Request):
 
 @app.post("/arena_batch")
 async def arena_batch(body: ArenaBatchBody, request: Request):
-    """Run _do_arena over N groups in ONE server-side loop (WS3a: replaces the
-    MCP-side loop over /arena). One arena_events row per adjudication, as the
-    singular endpoint. Each entry in `pairs` is a list of >= 2 insight ids.
+    """Run _do_arena over N groups in ONE server-side loop (WS3a: replaced the
+    MCP-side loop over the now-deleted singular POST /arena). One arena_events
+    row per adjudication. Each entry in `pairs` is a list of >= 2 insight ids.
     Returns {ok, results:[...], errors:[...], total_processed, dry_run}."""
     groups = body.pairs or []
     loop = asyncio.get_event_loop()
