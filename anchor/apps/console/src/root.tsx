@@ -6,10 +6,6 @@ import type { HealthCheck } from "./lib/types";
 import { IS_EMBED, postReady, installHeightReporter } from "./lib/embed";
 import { Tooltip } from "./components/explain";
 import {
-  IconLoop,
-  IconClaims,
-  IconReview,
-  IconCorpus,
   IconSessions,
   IconInfra,
   IconHelp,
@@ -30,24 +26,20 @@ type NavItem = { to: string; label: string; Icon: IconCmp };
 // resolved yet. The console MUST always render a nav, even against an old
 // daemon that predates the manifest endpoint (fail-soft is mandatory).
 const FALLBACK_NAV: NavItem[] = [
-  { to: "/", label: "Loop", Icon: IconLoop },
-  { to: "/claims", label: "Claims", Icon: IconClaims },
-  { to: "/review", label: "Review", Icon: IconReview },
-  { to: "/corpus", label: "Corpus", Icon: IconCorpus },
+  { to: "/memory", label: "Memory", Icon: IconMemory },
+  { to: "/needs-you", label: "Needs You", Icon: IconInbox },
+  { to: "/browser", label: "Browser", Icon: IconBrowser },
+  { to: "/rules", label: "Rules", Icon: IconRules },
+  { to: "/systems", label: "Systems", Icon: IconSystems },
   { to: "/sessions", label: "Sessions", Icon: IconSessions },
 ];
 
-// Manifest icon key -> component. Unknown keys fall back to IconLoop so a
+// Manifest icon key -> component. Unknown keys fall back to IconMemory so a
 // forward-compatible daemon (new module, old console build) never renders a
 // blank nav item.
 const ICON_MAP: Record<string, IconCmp> = {
-  loop: IconLoop,
-  claims: IconClaims,
-  review: IconReview,
-  corpus: IconCorpus,
   sessions: IconSessions,
   infra: IconInfra,
-  // v3 surface icons (console-frontier-plan.md §4)
   memory: IconMemory,
   inbox: IconInbox,
   browser: IconBrowser,
@@ -78,7 +70,7 @@ function toNav(modules: ConsoleModule[] | undefined): NavItem[] {
   return modules.map((m) => ({
     to: m.route,
     label: m.title,
-    Icon: ICON_MAP[m.icon] ?? IconLoop,
+    Icon: ICON_MAP[m.icon] ?? IconMemory,
   }));
 }
 

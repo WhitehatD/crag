@@ -4,27 +4,21 @@ import { type Page, type ConsoleMessage, expect } from "@playwright/test";
 // ViewHeader/AboutPanel (the route-identifying element the gate asserts).
 // /infra is the ops-overlay page shell — harmless + present on the public
 // engine, so it is part of the render gate even though the PUBLIC manifest
-// (/console/modules) lists only the 6 core modules.
+// (/console/modules) doesn't list it (only the ops daemon does).
 export const ROUTES: { path: string; title: string }[] = [
-  { path: "/console/", title: "Loop" },
-  { path: "/console/claims", title: "Claims" },
-  { path: "/console/review", title: "Review" },
-  { path: "/console/grounding", title: "Grounding" },
-  { path: "/console/corpus", title: "Corpus" },
-  { path: "/console/sessions", title: "Sessions" },
-  { path: "/console/infra", title: "Infra" },
-  // Console v3 surfaces (console-frontier-plan.md §4). Dedicated compile-time
-  // pages that coexist with v2; the manifest flip (CRAG_CONSOLE_V3) only swaps
-  // which set the nav renders — every one of these must render on its own route.
   { path: "/console/memory", title: "Memory" },
   { path: "/console/needs-you", title: "Needs You" },
   { path: "/console/browser", title: "Browser" },
   { path: "/console/rules", title: "Rules" },
   { path: "/console/systems", title: "Systems" },
+  { path: "/console/sessions", title: "Sessions" },
+  { path: "/console/infra", title: "Infra" },
 ];
 
-// Just the v3 five — used by the v3-specific gate that also opens the lineage
-// drawer and asserts the manifest returns JSON.
+// The five nav-manifest surfaces — used by the gate that also opens the
+// lineage drawer and asserts the manifest returns JSON. Sessions and Infra
+// are real pages too (see ROUTES) but aren't part of that deeper per-surface
+// pass.
 export const V3_ROUTES: { path: string; title: string }[] = [
   { path: "/console/memory", title: "Memory" },
   { path: "/console/needs-you", title: "Needs You" },

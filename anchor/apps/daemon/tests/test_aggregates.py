@@ -395,38 +395,18 @@ def test_red_list_agrees_overview_vs_inbox():
 
 
 def test_modules():
+    """One manifest, unconditional -- no env-gated variant. Every route here
+    must be a real compile-time page (router.tsx), or the SPA 404s."""
     m = agg.build_modules()
     ids = [x["id"] for x in m["modules"]]
-    check("T_MODULES_five_core",
-          ids == ["loop", "claims", "review", "corpus", "sessions"], str(ids))
+    check("T_MODULES_six_core",
+          ids == ["memory", "needs-you", "browser", "rules", "systems", "sessions"], str(ids))
     check("T_MODULES_routes", all("route" in x and "panels" in x for x in m["modules"]), str(m))
-
-
-def test_modules_v3_gate():
-    """The staged flip: CRAG_CONSOLE_V3=1 returns the five v3 surfaces; unset
-    returns the shipped v2 five (was six -- grounding removed 2026-08-04).
-    Default MUST stay v2 (do-not-flip contract)."""
-    prev = os.environ.get("CRAG_CONSOLE_V3")
-    try:
-        os.environ.pop("CRAG_CONSOLE_V3", None)
-        d = agg.build_modules()
-        check("T_MODULES_default_v2", d.get("variant") == "v2" and len(d["modules"]) == 5,
-              str(d.get("variant")))
-        os.environ["CRAG_CONSOLE_V3"] = "1"
-        v3 = agg.build_modules()
-        ids = [x["id"] for x in v3["modules"]]
-        check("T_MODULES_v3_five",
-              ids == ["memory", "needs-you", "browser", "rules", "systems"], str(ids))
-        check("T_MODULES_v3_variant", v3.get("variant") == "v3", str(v3.get("variant")))
-        # Every v3 route must be a real page (compile-time route contract).
-        routes = {x["route"] for x in v3["modules"]}
-        check("T_MODULES_v3_routes",
-              routes == {"/memory", "/needs-you", "/browser", "/rules", "/systems"}, str(routes))
-    finally:
-        if prev is None:
-            os.environ.pop("CRAG_CONSOLE_V3", None)
-        else:
-            os.environ["CRAG_CONSOLE_V3"] = prev
+    check("T_MODULES_variant", m.get("variant") == "v3", str(m.get("variant")))
+    routes = {x["route"] for x in m["modules"]}
+    check("T_MODULES_route_set",
+          routes == {"/memory", "/needs-you", "/browser", "/rules", "/systems", "/sessions"},
+          str(routes))
 
 
 def test_projects():
@@ -611,7 +591,7 @@ def main() -> int:
     print("=== surface aggregates suite ===")
     for fn in (test_empty, test_assertion_rollup, test_overview_seeded, test_inbox_kinds,
                test_red_list_agrees_overview_vs_inbox,
-               test_rules, test_rules_failing_marks_stale, test_modules, test_modules_v3_gate,
+               test_rules, test_rules_failing_marks_stale, test_modules,
                test_projects, test_lineage, test_lineage_agrees_with_rules, test_systems,
                test_failsoft, test_http_routes):
         print(f"\n{fn.__name__}:")

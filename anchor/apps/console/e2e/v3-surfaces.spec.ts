@@ -75,8 +75,7 @@ test("/console/modules returns JSON not HTML", async ({ request }) => {
   const body = (await res.json()) as { ok: boolean; modules: unknown[]; variant?: string };
   expect(body.ok).toBe(true);
   expect(Array.isArray(body.modules)).toBe(true);
-  // Default (no CRAG_CONSOLE_V3) serves v2 — the staged-flip contract.
-  expect(body.variant).toBe("v2");
+  expect(body.variant).toBe("v3");
 });
 
 // ---------------------------------------------------------------------------

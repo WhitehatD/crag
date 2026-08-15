@@ -821,47 +821,26 @@ def build_systems(conn) -> dict:
 
 # ----------------------------------------------------------------------------
 # Console modules — nav is DATA. Core returns the OSS surfaces; the ops overlay
-# appends its Infra module by overriding CORE_MODULES (see docs §3).
+# appends its Infra module (see docs §3). Memory (cockpit) · Needs You (inbox)
+# · Browser (corpus + lineage) · Rules · Systems · Sessions (cost/SLO/diary,
+# no home in the other five). Each route here MUST have a compile-time page
+# in router.tsx or the SPA 404s. Truthful-nav rule: real pages only.
 # ----------------------------------------------------------------------------
 
 CORE_MODULES = [
-    {"id": "loop", "title": "Loop", "icon": "loop", "route": "/", "panels": ["overview"]},
-    {"id": "claims", "title": "Claims", "icon": "claims", "route": "/claims", "panels": ["claims"]},
-    {"id": "review", "title": "Review", "icon": "review", "route": "/review", "panels": ["disposition"]},
-    {"id": "corpus", "title": "Corpus", "icon": "corpus", "route": "/corpus", "panels": ["corpus"]},
-    {"id": "sessions", "title": "Sessions", "icon": "sessions", "route": "/sessions", "panels": ["sessions"]},
-]
-
-# The v3 five-surface manifest. STAGED — not the default. `console-frontier-plan.md`
-# §4: Memory (cockpit) · Needs You (inbox) · Browser (lineage) · Rules · Systems.
-# The flip is a ONE-LINE change (return V3_MODULES from build_modules) once every
-# v3 surface passes the Playwright gate — the nav is data, so swapping the list
-# swaps the console. Gated by CRAG_CONSOLE_V3=1 so it can be exercised in the
-# gate + by an operator WITHOUT changing what a stock daemon serves. Each route
-# here MUST have a compile-time page in router.tsx or the SPA 404s (insight #3621).
-# Each route here has a dedicated compile-time page in router.tsx (Memory lives
-# at /memory, NOT /, so the v2 default landing — Loop at / — is untouched until
-# the operator sets CRAG_CONSOLE_V3=1). Truthful-nav rule: real pages only.
-V3_MODULES = [
     {"id": "memory", "title": "Memory", "icon": "memory", "route": "/memory", "panels": ["overview", "projects"]},
     {"id": "needs-you", "title": "Needs You", "icon": "inbox", "route": "/needs-you", "panels": ["inbox"]},
     {"id": "browser", "title": "Browser", "icon": "browser", "route": "/browser", "panels": ["corpus", "lineage"]},
     {"id": "rules", "title": "Rules", "icon": "rules", "route": "/rules", "panels": ["rules"]},
     {"id": "systems", "title": "Systems", "icon": "systems", "route": "/systems", "panels": ["systems"]},
+    {"id": "sessions", "title": "Sessions", "icon": "sessions", "route": "/sessions", "panels": ["sessions"]},
 ]
 
 
 def build_modules() -> dict:
     """The nav manifest the console renders itself from. Extended, not forked,
-    by the private ops overlay.
-
-    Default = the shipped v2 six-panel manifest. The v3 five-surface manifest is
-    served ONLY when CRAG_CONSOLE_V3=1 — the staged flip. Making v3 the default
-    is a one-line change here after the gate is green (design §4)."""
-    import os
-    if os.environ.get("CRAG_CONSOLE_V3", "") == "1":
-        return {"modules": list(V3_MODULES), "variant": "v3"}
-    return {"modules": list(CORE_MODULES), "variant": "v2"}
+    by the private ops overlay (ops_infra.register() appends Infra)."""
+    return {"modules": list(CORE_MODULES), "variant": "v3"}
 
 
 # ----------------------------------------------------------------------------

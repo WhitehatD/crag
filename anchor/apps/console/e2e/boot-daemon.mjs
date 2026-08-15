@@ -154,9 +154,6 @@ const env = {
   CRAG_ANCHOR_DAEMON_HOST: "127.0.0.1",
   CRAG_ANCHOR_LOG_DIR: LOG_DIR,
 };
-// The staged console-v3 manifest flip (aggregates.build_modules). Only the
-// v3-flip Playwright project sets this; the default daemons stay on v2.
-if (process.env.E2E_CONSOLE_V3 === "1") env.CRAG_CONSOLE_V3 = "1";
 
 console.log(
   `boot-daemon: starting engine on 127.0.0.1:${PORT} db=${DB_PATH} ` +

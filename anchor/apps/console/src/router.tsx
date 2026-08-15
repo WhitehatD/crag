@@ -3,6 +3,7 @@ import {
   createRoute,
   createRouter,
   lazyRouteComponent,
+  redirect,
 } from "@tanstack/react-router";
 import { RootLayout } from "./root";
 
@@ -26,51 +27,42 @@ const rootRoute = createRootRoute({
 
 // Each view is lazy-loaded so the initial payload only carries the shell + the
 // landing route. Keeps the gzip budget honest.
-const loopRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: "/",
-  component: lazyRouteComponent(() => import("./routes/Loop")),
-});
-
-const claimsRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: "/claims",
-  component: lazyRouteComponent(() => import("./routes/Claims")),
-});
-
-const reviewRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: "/review",
-  component: lazyRouteComponent(() => import("./routes/Review")),
-});
-
-const corpusRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: "/corpus",
-  component: lazyRouteComponent(() => import("./routes/Corpus")),
-});
-
+//
+// v2's Loop (/), Claims (/claims), Review (/review), and Corpus (/corpus)
+// routes are gone: v3 supersedes each — Memory's overview panel covers Loop,
+// Needs You unifies Review's disposition queue, Browser is the corpus
+// browser AND renders claim lineage inline (session -> insight -> claim ->
+// verdict), so a dedicated Claims list is redundant. Sessions has no v3
+// equivalent (cost/SLO/session-diary browsing, not insight/claim/rule
+// health) — kept and wired into the v3 nav below instead of dropped.
 const sessionsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/sessions",
   component: lazyRouteComponent(() => import("./routes/Sessions")),
 });
 
+// / has no page of its own — Memory is the v3 landing surface. A bare
+// redirect (not a component) keeps old bookmarks/deep-links to / working.
+const indexRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/",
+  beforeLoad: () => {
+    throw redirect({ to: "/memory" });
+  },
+});
+
 // Infra — the ops overlay's page shell. The route lives in the public console
 // (harmless, empty on the public engine); the private ops daemon's /infra/*
 // endpoints populate it only where they exist. See aggregates.py CORE_MODULES
-// + brain/apps/daemon/ops_infra.py.
+// + V3_MODULES, and ops/anchor/ops_infra.py.
 const infraRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/infra",
   component: lazyRouteComponent(() => import("./routes/Infra")),
 });
 
-// --- Console v3 surfaces (console-frontier-plan.md §4) ----------------------
-// The five decision surfaces, each a dedicated compile-time page. They coexist
-// with the v2 routes above; the manifest (aggregates.CORE_MODULES vs V3_MODULES,
-// CRAG_CONSOLE_V3-gated) decides which set the nav renders. Memory lives at
-// /memory (not /) so the v2 default landing (Loop at /) is untouched until flip.
+// --- Console v3 surfaces ------------------------------------------------
+// The default nav: Memory, Needs You, Browser, Rules, Systems.
 const memoryRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/memory",
@@ -102,13 +94,9 @@ const systemsRoute = createRoute({
 });
 
 const routeTree = rootRoute.addChildren([
-  loopRoute,
-  claimsRoute,
-  reviewRoute,
-  corpusRoute,
+  indexRoute,
   sessionsRoute,
   infraRoute,
-  // v3
   memoryRoute,
   needsYouRoute,
   browserRoute,

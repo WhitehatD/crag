@@ -23,52 +23,6 @@ function svg(size: number, className: string | undefined, children: React.ReactN
   );
 }
 
-// Loop — a cycle arrow.
-export const IconLoop = ({ size = 16, className }: P) =>
-  svg(size, className, (
-    <>
-      <path d="M13 8a5 5 0 1 1-1.5-3.5" />
-      <path d="M13 2v3h-3" />
-    </>
-  ));
-
-// Claims — a document with a check.
-export const IconClaims = ({ size = 16, className }: P) =>
-  svg(size, className, (
-    <>
-      <path d="M4 2h5l3 3v9H4z" />
-      <path d="M6.5 9.5 8 11l2.5-3" />
-    </>
-  ));
-
-// Review — an inbox tray.
-export const IconReview = ({ size = 16, className }: P) =>
-  svg(size, className, (
-    <>
-      <path d="M2 9v4h12V9l-2-6H4z" />
-      <path d="M2 9h3l1 2h4l1-2h3" />
-    </>
-  ));
-
-// Grounding — a target.
-export const IconGrounding = ({ size = 16, className }: P) =>
-  svg(size, className, (
-    <>
-      <circle cx="8" cy="8" r="6" />
-      <circle cx="8" cy="8" r="2.5" />
-    </>
-  ));
-
-// Corpus — stacked layers.
-export const IconCorpus = ({ size = 16, className }: P) =>
-  svg(size, className, (
-    <>
-      <path d="M8 2 2 5l6 3 6-3z" />
-      <path d="M2 8l6 3 6-3" />
-      <path d="M2 11l6 3 6-3" />
-    </>
-  ));
-
 // Sessions — a clock.
 export const IconSessions = ({ size = 16, className }: P) =>
   svg(size, className, (

@@ -86,12 +86,14 @@ test("?embed=1 hides the header chrome", async ({ page }) => {
 });
 
 // ---------------------------------------------------------------------------
-// Nav is DATA: the rendered nav items must match GET /console/modules exactly.
-// This is the manifest-driven-nav contract (root.tsx useNav). The public engine
-// returns the 6 core modules; we assert the rendered nav equals the manifest,
+// Nav is DATA: the rendered nav items must match GET /console/modules exactly,
+// AND clicking each one must actually land on that surface — this is the
+// manifest-driven-nav contract (root.tsx useNav) proven end-to-end, not just
+// asserted against the JSON. We assert the rendered nav equals the manifest,
 // not a hard-coded count — so an ops overlay that appends Infra still passes.
 // ---------------------------------------------------------------------------
-test("nav renders from the /console/modules manifest", async ({ page, request }) => {
+test("nav renders from the /console/modules manifest and every link navigates", async ({ page, request }) => {
+  const errors = collectConsoleErrors(page);
   await page.setViewportSize(VIEWPORTS.desktop);
 
   const res = await request.get("/console/modules");
@@ -102,17 +104,21 @@ test("nav renders from the /console/modules manifest", async ({ page, request })
   };
   expect(body.ok).toBe(true);
   const manifestTitles = body.modules.map((m) => m.title);
-  // Contract sanity: the 6 core modules, stable order.
+  // Contract sanity: the six core modules, stable order.
   expect(body.modules.map((m) => m.id)).toEqual([
-    "loop",
-    "claims",
-    "review",
-    "grounding",
-    "corpus",
+    "memory",
+    "needs-you",
+    "browser",
+    "rules",
+    "systems",
     "sessions",
   ]);
 
+  // The manifest owns no "/" route — the shell redirects to the first
+  // module (Memory).
   await page.goto("/console/", { waitUntil: "networkidle" });
+  await expect(page.getByRole("heading", { level: 1, name: "Memory" })).toBeVisible();
+  await expect(page).toHaveURL(/\/console\/memory/);
 
   // The desktop nav <nav> holds one <a> per manifest module.
   const navLinks = page.locator("header nav a");
@@ -121,4 +127,12 @@ test("nav renders from the /console/modules manifest", async ({ page, request })
   for (const title of manifestTitles) {
     expect(rendered.some((r) => r.includes(title))).toBeTruthy();
   }
+
+  // Clicking each nav link must actually render that surface.
+  for (const m of body.modules) {
+    await page.locator("header nav a", { hasText: m.title }).first().click();
+    await expect(page.getByRole("heading", { level: 1, name: m.title })).toBeVisible();
+  }
+
+  expect(errors, errors.join("\n")).toEqual([]);
 });
