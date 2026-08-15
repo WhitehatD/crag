@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Optional
 
 # Default location of Claude Code project transcript dirs (platform-independent
 # string; callers on Windows should pass a native Path explicitly).
@@ -166,42 +166,3 @@ def resolve_transcript(
             return p
 
     return None
-
-
-def iter_all_transcripts(
-    projects_dir: "Optional[Path | str]" = None,
-) -> Iterator[tuple[str, Path]]:
-    """Yield (session_uuid, path) for every transcript under projects_dir.
-
-    Skips files whose stem does not look like a UUID (e.g. non-JSONL or
-    metadata files).  Does NOT read or parse the files — caller does that.
-
-    Args:
-        projects_dir: Override the default ``~/.claude/projects`` root.
-
-    Yields:
-        (session_uuid, path) tuples — one per ``.jsonl`` file found.
-    """
-    if projects_dir is None:
-        base = _get_default_projects_dir()
-    else:
-        base = Path(projects_dir)
-
-    if not base.exists():
-        return
-
-    for project_dir in sorted(base.iterdir()):
-        if not project_dir.is_dir():
-            continue
-        for jsonl_file in sorted(project_dir.glob("*.jsonl")):
-            stem = jsonl_file.stem
-            # Minimal UUID-ish check: 36 chars with hyphens at right positions
-            # Format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
-            if (
-                len(stem) == 36
-                and stem[8] == "-"
-                and stem[13] == "-"
-                and stem[18] == "-"
-                and stem[23] == "-"
-            ):
-                yield stem, jsonl_file
