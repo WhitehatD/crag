@@ -88,9 +88,13 @@ def collect_routes(routes, prefix: str = "") -> dict[str, set[str]]:
       * fastapi.routing._IncludedRouter (FastAPI >= 0.140) — the wrapper
                               include_router() leaves behind; the real routes
                               hang off .original_router, so the mounted routers
-                              (aggregates.py, session_lifecycle.py) are only
-                              visible after unwrapping it. Iterating app.routes
-                              naively MISSES every /lifecycle/* path.
+                              (aggregates.py's /overview, /inbox, /rules,
+                              /projects, /systems, /lineage/*, /console/modules;
+                              session_lifecycle.py's /session/start|end) are
+                              only visible after unwrapping it. /lifecycle/*
+                              routes are direct @app registrations and are
+                              visible either way — this unwrap doesn't affect
+                              them.
     """
     out: dict[str, set[str]] = {}
 
