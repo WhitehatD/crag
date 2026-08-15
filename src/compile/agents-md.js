@@ -14,7 +14,7 @@ const { atomicWrite } = require('./atomic-write');
  * gates/memory fences in place, leaving every human byte untouched. A tampered
  * fence is refused unless `opts.forceFences` is set (the caller surfaces the
  * refusal). A repo with no AGENTS.md, or a legacy whole-file-generated one, is
- * (re)scaffolded from parsed governance so `--target agents-md` still yields a
+ * (re)scaffolded from parsed governance so `crag compile` still yields a
  * working file.
  *
  * @param opts.forceFences  overwrite a hand-edited (drifted) managed fence

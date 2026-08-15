@@ -47,9 +47,8 @@ export interface ClaimDetail {
     insights: { id: number; role: string; preview: string; project: string | null }[];
     principles: { id: number; role: string; preview: string; project: string | null }[];
   };
-  // 2026-08-07: `grounding_history` removed — GET /claims/{id} no longer
-  // returns it (the grounding_history table was dropped with the retired
-  // grounding-v2 storage). `claim.verdict` is the surviving liveness field.
+  // GET /claims/{id} carries no per-claim history; `claim.verdict` is the
+  // liveness field.
   error?: string;
 }
 
@@ -164,9 +163,9 @@ export interface Slo {
 
 // --- v3 read-model shapes (aggregates.py) -----------------------------------
 
-// THE-LOOP v2 (2026-08-03): /overview dropped trust_score/needs_you in favor
-// of verification{pass_rate,...}/red_list — a failing assertion is named, not
-// smoothed into a score. See anchor/apps/daemon/aggregates.py.
+// /overview reports verification{pass_rate,...} and red_list rather than a
+// single smoothed trust score — a failing assertion is named, never averaged
+// away. See anchor/apps/daemon/aggregates.py.
 export interface Overview {
   ok: boolean;
   verification: { pass_rate: number | null; passing: number; failing: number; unchecked: number };
@@ -237,9 +236,8 @@ export interface RulesResponse {
   rules: RuleRow[];
 }
 
-// 2026-08-07: `LineageGrounding` + `LineageClaim.grounding` removed —
-// build_lineage no longer emits a per-claim history sub-leg (grounding_history
-// dropped with the retired grounding-v2 storage).
+// build_lineage emits flat claims with no per-claim history sub-leg; `verdict`
+// carries liveness.
 export interface LineageClaim {
   id: number;
   text: string;
@@ -269,11 +267,8 @@ export interface LineageResponse {
 export interface SystemsResponse {
   ok: boolean;
   generated_at: string;
-  // 2026-08-07: `grounding_queue` + `grounding_throughput` removed. They were
-  // already stale here (the daemon renamed them *_legacy) and their backing
-  // tables — grounding_jobs / grounding_history — were dropped with the
-  // retired grounding-v2 storage. `assertion_sweep` is THE-LOOP v2's
-  // verification-throughput surface and the replacement.
+  // `assertion_sweep` is the verification-throughput surface: how many sweeps
+  // ran, what they returned, and how many claims sit on the red list.
   assertion_sweep: {
     available: boolean;
     runs_24h: number;

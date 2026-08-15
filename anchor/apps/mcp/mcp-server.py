@@ -2,22 +2,16 @@
 """
 crag-anchor MCP Server -- verified cross-session memory for Claude Code / Cursor
 
-Exposes tools via stdio MCP protocol (consolidated surface, 21 tools after the
-2026-07-18 tool-surface trim — 8 ops/telemetry/disposition tools demoted to
-HTTP/CLI/console — the 2026-07-27 suggest_tags fold-in — the 2026-08-04
-Phase 9 contradiction-detector deletion (clear_suspect removed; audit's
-"contradictions" kind dropped) — and the 2026-08-04 grounding-v2 + Phase 25
-deletion (the `grounding` tool removed outright; audit's "grounding" kind
-dropped, leaving only drift) — their daemon endpoints remain, except
-grounding's, deleted with it):
+Exposes tools via stdio MCP protocol — a consolidated 21-tool surface.
+Ops/telemetry/disposition concerns live on HTTP/CLI/console, not here.
   unchanged: recall, recall_principle, recall_by_entity,
              list_principles, save_insight, add_token_record
   merged:    get (insight/principle x N ids), verify, update, supersede,
              arena (N pairs), audit (drift)
   absorbed:  promote_insight (1 id = promote, N ids + content = distill),
              save_insight (auto-suggests tags server-side when caller leaves
-             tags empty — suggest_tags is no longer a standalone MCP tool,
-             its /suggest_tags HTTP endpoint still exists for the CLI/console)
+             tags empty; /suggest_tags HTTP endpoint still exists for the
+             CLI/console)
 
 Architecture:
   - Thin HTTP client of the crag Anchor daemon at 127.0.0.1:8786. Every tool is a
@@ -57,11 +51,11 @@ def _validate_topk(topk) -> int:
 # Daemon HTTP client
 # ============================================================
 
-# WS-P (2026-07-17): the daemon URL resolves through the shared accessor
-# db/engine_paths.py so the MCP client and daemon agree on the
-# bind. Order: env (CRAG_ANCHOR_DAEMON_URL, or CRAG_ANCHOR_DAEMON_HOST/PORT) → stack.toml →
-# 127.0.0.1:8786. With zero config this is exactly the historical value.
-# engine_paths lives in db/ (sibling of apps/); add it to sys.path.
+# The daemon URL resolves through the shared accessor db/engine_paths.py so
+# the MCP client and daemon agree on the bind. Order: env
+# (CRAG_ANCHOR_DAEMON_URL, or CRAG_ANCHOR_DAEMON_HOST/PORT) → stack.toml →
+# 127.0.0.1:8786. engine_paths lives in db/ (sibling of apps/); add it to
+# sys.path.
 _MCP_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(_MCP_REPO_ROOT, "db"))
 _DAEMON_URL_DEFAULT = "http://127.0.0.1:8786"
@@ -75,12 +69,11 @@ else:
         DAEMON_URL = _DAEMON_URL_DEFAULT
 DAEMON_TIMEOUT = 5.0  # seconds — reads (fail fast when the daemon is down)
 # Writes get a much longer read-timeout: content-bearing writes (save_insight,
-# update) embed synchronously on the daemon's shared executor; under load
-# (grounding workers, claim decomposition, concurrent saves) the embed queue
-# can exceed 5s, and aborting the request loses the write while misreporting
-# 'daemon unreachable' (gotcha #3593, root-caused 2026-07-17: two long saves
-# genuinely never landed). connect stays 5s so a truly-dead daemon still
-# fails fast — only the response wait is extended.
+# update) embed synchronously on the daemon's shared executor; under
+# concurrent-save load the embed queue can exceed 5s, and aborting the
+# request loses the write while misreporting 'daemon unreachable'. connect
+# stays 5s so a truly-dead daemon still fails fast — only the response wait
+# is extended.
 DAEMON_WRITE_TIMEOUT_READ = 60.0  # seconds
 
 # Loud, structured error returned whenever the daemon is unreachable. There is
@@ -322,12 +315,8 @@ async def do_arena(pairs: list, strategy: str, dry_run: bool = False,
 
 
 async def do_audit(kind: str, project: str = None, pattern: str = None) -> dict:
-    """kind='drift' -> stale-pattern scan.
-
-    2026-08-04: kind='grounding' (the Phase 25 falsifier-based drift queue,
-    grounding_queue + falsifiers tables) removed along with the rest of
-    grounding-v2 and the `grounding` tool -- THE-LOOP's assertions model is
-    the authority on claim liveness now, not this triage ritual."""
+    """kind='drift' -> stale-pattern scan. THE-LOOP's assertions model is the
+    authority on claim liveness; audit has no other kind."""
     if kind == "drift":
         if not pattern:
             return {"ok": False, "error": "pattern required for kind='drift' "
@@ -851,8 +840,8 @@ async def list_tools() -> list:
         Tool(
             name="audit",
             description=(
-                "List open review queues. kind='grounding': drifted-claim queue. "
-                "kind='drift': insights matching a stale pattern (pattern required)."
+                "List insights matching a stale pattern (kind='drift' only). "
+                "THE-LOOP's assertions model is the authority on claim liveness."
             ),
             inputSchema={
                 "type": "object",
@@ -989,7 +978,7 @@ async def list_tools() -> list:
             name="brief",
             description=(
                 "ONE call returning a coordinator pre-flight brief: top principles, pending events, "
-                "grounding flags, last session summary, token-ledger nudge. Target <200 ms. "
+                "last session summary, token-ledger nudge. Target <200 ms. "
                 "Call at session start instead of four separate warm-up queries."
             ),
             inputSchema={
@@ -1125,7 +1114,7 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
             )
         elif name == "audit":
             result = await do_audit(
-                arguments.get("kind", "grounding"),
+                arguments.get("kind", "drift"),
                 arguments.get("project"),
                 arguments.get("pattern"),
             )

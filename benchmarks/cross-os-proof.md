@@ -152,10 +152,11 @@ native-wheel install. Extended the path-filtered `gate` job in
 `matrix: os: [ubuntu-latest, macos-latest, windows-latest]` (single Node version, 20 — the
 root CLI's own `gates` job already covers the full 18/20/22 matrix). `anchor` was left
 ubuntu-only: full `[all]` extras (`fastembed`/`onnxruntime` native wheels) make cross-OS
-install cost non-trivial. (Note, 2026-08-03: `anchor` no longer has a separate dedicated CI
-file — the nested `anchor/.github/workflows/ci.yml` this section originally referenced was
-invisible to GitHub Actions and was deleted; its checks were migrated into the monorepo
-`.github/workflows/test.yml` anchor job, which remains ubuntu-only for the same reason.)
+install cost non-trivial. `anchor` has no separate dedicated CI file — GitHub Actions only
+discovers workflow files at the repo root, so a nested `anchor/.github/workflows/ci.yml`
+would be invisible to it. All `anchor` CI runs through the monorepo
+`.github/workflows/test.yml` anchor job, which stays ubuntu-only for the same install-cost
+reason.
 
 ## macOS coverage
 

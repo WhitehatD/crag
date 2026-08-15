@@ -215,13 +215,9 @@ async function startGate(root) {
 }
 
 // ── Onboarding line ──────────────────────────────────────────────────────
-// 2026-08-03: replaced the per-harness ANTHROPIC_BASE_URL-redirect-through-
-// Gate instructions. Hooks are the PRIMARY delivery transport now
-// (enforcement-architecture.md: hook adapters > MCP pull > Gate proxy
-// last-resort) — a base-URL redirect was always the wrong onboarding step
-// for Claude Code specifically, and this used to depend on harness
-// auto-detection (src/compile/detect.js), which no longer exists. One
-// static line, no detection, no per-OS env-var branching.
+// Hooks are the PRIMARY delivery transport (enforcement-architecture.md:
+// hook adapters > MCP pull > Gate proxy last-resort). One static line, no
+// harness detection, no per-OS env-var branching.
 function printOnboarding() {
   console.log('');
   console.log("  Wire the loop into your harness: run 'crag hooks install'");

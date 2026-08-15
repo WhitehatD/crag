@@ -408,14 +408,12 @@ def record_run(conn: sqlite3.Connection, assertion_id: int, result: Any) -> dict
 
 # ---------------------------------------------------------------------------
 # [assertions] config — sweep cadence for THE-LOOP step 2's background
-# re-verification. Same load shape as engine_paths.py / grounding_config.py
-# (env var > stack.toml > baked default; missing/malformed stack.toml is not
-# an error) but deliberately NOT routed through grounding_config.py itself —
-# that module owns the retired P1-P5/grounding-v2 generation's config and is
-# explicitly left "open, undecided" whether the assertions layer should
-# adopt it (anchor/docs/legacy-grounding-inventory.md). Assertions gets its
-# own three-line loader instead of half-depending on a module flagged for
-# its own eventual retirement.
+# re-verification. Same load shape as engine_paths.py / llm_config.py (env
+# var > stack.toml > baked default; missing/malformed stack.toml is not an
+# error) but deliberately NOT routed through llm_config.py itself — that
+# module owns background-LLM provider/model config, an unrelated concern
+# from a mechanical check-rerun cadence. Assertions gets its own three-line
+# loader instead of coupling to a module about a different axis of config.
 # ---------------------------------------------------------------------------
 _STACK_TOML = Path(os.environ.get("CRAG_ANCHOR_STACK_TOML", str(_THIS_DIR / "stack.toml")))
 

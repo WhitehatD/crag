@@ -1,16 +1,14 @@
 # coding: utf-8
 """Provider-agnostic LLM client factory for in-daemon background-role calls.
-Phase 1b (insight #3339): the daemon can source calls from any of 4
-providers, selected entirely by `db/stack.toml` (or the matching env var) —
-zero code changes to swap providers.
+The daemon can source calls from any of 4 providers, selected entirely by
+`db/stack.toml` (or the matching env var) — zero code changes to swap
+providers.
 
-2026-08-04: originally written for Grounding v2 + the Phase 9 contradiction
-detector, both since deleted outright. The live callers now are the MODEL
-ROLES section below (get_role_model / get_role_client / etc., relocated here
-from claim_layer.py in the same wave) and db/capture/extractor.py's
-'extract' role, which calls get_client()/call_with_retry()/record_usage()
-directly. This module's job — provider selection + a uniform client
-interface — never depended on grounding; grounding was just its first buyer.
+This module's job is provider selection plus a uniform client interface; it
+carries no dependency on any specific caller. The live callers are the
+MODEL ROLES section below (get_role_model / get_role_client / etc.) and
+db/capture/extractor.py's 'extract' role, which calls
+get_client()/call_with_retry()/record_usage() directly.
 
 Authentication architecture (default provider: anthropic-oauth)
 -----------------------------------------------------------------
@@ -26,7 +24,7 @@ background burst never steals a live session's rate-limit bucket.
 
 Provider factory
 ----------------
-`get_client()` reads `grounding_config.get_config().provider` and returns a
+`get_client()` reads `llm_config.get_config().provider` and returns a
 client shaped like `client.messages.create(model=, max_tokens=, system=,
 messages=) -> resp` where `resp.content[0].text` is the completion text and
 `resp.usage.{input,output}_tokens` is the token count — the Anthropic SDK's
@@ -60,7 +58,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-import grounding_config
+import llm_config
 
 logger = logging.getLogger("crag-anchor")
 
@@ -72,32 +70,24 @@ except ImportError:
 
 
 # ---------------------------------------------------------------------------
-# Transient-failure signalling (2026-07-16 resilience fix)
+# Transient-failure signalling
 # ---------------------------------------------------------------------------
-# The grounding loop re-verifies memory claims by calling an LLM (Haiku via
-# anthropic-oauth by default). Two
-# transient transport failures churn that loop forever if they leak into a
-# call site as a normal exception:
+# Background LLM roles hit two transport failures that must never be mistaken
+# for a real answer:
 #
 #   401 authentication_error  — the Claude Code OAuth token (read fresh per
 #     call from ~/.claude/.credentials.json) is mid-refresh / momentarily
 #     invalid.
 #   429 rate_limit_error      — an upstream (provider or gateway) rate limiter
-#     throttles the background grounding burst, often against a bucket shared
-#     with an interactive session.
-#
-# Pre-fix, the grounding call sites caught these as generic exceptions and
-# RECORDED THEM AS A VERDICT ({"verdict":"uncertain","reasoning":"LLM call
-# failed: <exc>"}). That terminal verdict re-flagged the claim, so the queue
-# could never drain. A transient 401/429 must NOT become a verdict.
+#     throttles the background call, often against a bucket shared with an
+#     interactive session.
 #
 # `call_with_retry` wraps `client.messages.create(...)` with bounded
 # retry/backoff and, on EXHAUSTION, raises the DISTINCT `TransientLLMError`
-# (not a generic Exception) so call sites can tell "transient failure,
-# requeue the job" apart from "the LLM answered UNCERTAIN". Call sites re-
-# raise TransientLLMError past their broad `except Exception` handlers; the
-# worker (drain_one_job) leaves the job PENDING (attempt++, honouring
-# grounding.max_attempts) instead of writing a terminal row.
+# (not a generic Exception) so a caller can tell "transient failure" apart
+# from a real response. `db/capture/extractor.py` catches it and degrades to
+# an empty extraction (fail-soft) rather than treating a transport error as
+# a real answer.
 
 
 class TransientLLMError(Exception):
@@ -222,15 +212,7 @@ try:
 except ImportError:
     _HAVE_OPENAI = False
 
-# ---------------------------------------------------------------------------
-# Config (backward-compat module attrs — every value now SOURCED from
-# grounding_config.py / stack.toml, never hardcoded here. Kept as module
-# attributes because grounding_author.py / grounding_resolve.py import
-# `GROUNDING_MODEL` directly; new code should prefer
-# `grounding_config.get_config()` instead.)
-# ---------------------------------------------------------------------------
-
-_cfg = grounding_config.get_config()
+_cfg = llm_config.get_config()
 
 _CREDS_FILE = Path(os.environ.get(
     "CLAUDE_CREDENTIALS_FILE",
@@ -261,22 +243,13 @@ def _read_openrouter_token() -> Optional[str]:
     return None
 
 
-PROXY_BASE_URL: str = _cfg.base_url
-GROUNDING_MODEL: str = _cfg.model
-
 # ---------------------------------------------------------------------------
-# Per-call usage sidecar — thread-local so concurrent grounding workers each
-# see only their own most recent call. Lets author_recipe/adjudicate/
-# draft_correction report token usage + the model actually used (which may
-# differ from GROUNDING_MODEL when escalation fired) back to their callers
-# WITHOUT changing those functions' existing return contracts (multiple
-# tests unpack `result, reason = author_recipe(...)` / `adj = adjudicate(...)`
-# as fixed-shape values; adding a return element would break every one of
-# them). Callers that care about cost call `get_last_usage()` immediately
-# after invoking one of those functions, in the same thread, before any
-# other LLM call — this is safe because drain_one_job() processes one job
-# to completion per worker thread, never interleaving two LLM calls from the
-# same thread.
+# Per-call usage sidecar — thread-local so concurrent callers (e.g. multiple
+# capture worker threads) each see only their own most recent call. Lets a
+# caller report token usage + the model actually used back WITHOUT changing
+# the calling function's existing return contract. Callers that care about
+# cost call `get_last_usage()` immediately after invoking the LLM call, in
+# the same thread, before any other LLM call.
 # ---------------------------------------------------------------------------
 
 _usage_local = threading.local()
@@ -410,7 +383,7 @@ class _OpenAICompatClient:
 # ---------------------------------------------------------------------------
 # Per-provider lazy singletons (module-level; per-process — daemon is
 # single-process). Cached separately per provider so a test/CLI that swaps
-# CRAG_ANCHOR_GROUNDING_PROVIDER mid-process (via grounding_config.reload_config())
+# CRAG_ANCHOR_LLM_PROVIDER mid-process (via llm_config.reload_config())
 # doesn't reuse a stale client built for a different backend.
 # ---------------------------------------------------------------------------
 
@@ -436,7 +409,7 @@ def invalidate_oauth_client() -> None:
     _client_token = None
 
 
-def _get_anthropic_oauth_client(cfg: "grounding_config.GroundingLLMConfig"):
+def _get_anthropic_oauth_client(cfg: "llm_config.LLMConfig"):
     global _client_token
     if not _HAVE_ANTHROPIC:
         _warn_once("anthropic-oauth", "llm_client: 'anthropic' package not installed — LLM features disabled")
@@ -448,7 +421,7 @@ def _get_anthropic_oauth_client(cfg: "grounding_config.GroundingLLMConfig"):
             "anthropic-oauth",
             f"llm_client: no OAuth token at {_CREDS_FILE} — LLM features disabled "
             "(sign in to the harness once to populate it, or switch "
-            "[grounding.llm].provider to an API-key backend)",
+            "[llm].provider to an API-key backend)",
         )
         return None
 
@@ -470,7 +443,7 @@ def _get_anthropic_oauth_client(cfg: "grounding_config.GroundingLLMConfig"):
         return None
 
 
-def _get_anthropic_api_client(cfg: "grounding_config.GroundingLLMConfig"):
+def _get_anthropic_api_client(cfg: "llm_config.LLMConfig"):
     if not _HAVE_ANTHROPIC:
         _warn_once("anthropic-api", "llm_client: 'anthropic' package not installed — LLM features disabled")
         return None
@@ -492,7 +465,7 @@ def _get_anthropic_api_client(cfg: "grounding_config.GroundingLLMConfig"):
         return None
 
 
-def _get_openai_client(cfg: "grounding_config.GroundingLLMConfig"):
+def _get_openai_client(cfg: "llm_config.LLMConfig"):
     if not _HAVE_OPENAI:
         _warn_once("openai", "llm_client: 'openai' package not installed — LLM features disabled")
         return None
@@ -532,7 +505,7 @@ def _get_openai_client(cfg: "grounding_config.GroundingLLMConfig"):
         return None
 
 
-def _get_ollama_client(cfg: "grounding_config.GroundingLLMConfig"):
+def _get_ollama_client(cfg: "llm_config.LLMConfig"):
     if not _HAVE_OPENAI:
         _warn_once("ollama-local", "llm_client: 'openai' package not installed (required for ollama-local's OpenAI-compat endpoint) — LLM features disabled")
         return None
@@ -570,7 +543,7 @@ def get_client(provider: Optional[str] = None) -> Optional[Any]:
         provider: override the configured provider for this call (used by
             tests only; production always omits this and uses stack.toml).
     """
-    cfg = grounding_config.get_config()
+    cfg = llm_config.get_config()
     active_provider = provider or cfg.provider
 
     factory = _PROVIDER_FACTORIES.get(active_provider)
@@ -588,14 +561,10 @@ def get_client(provider: Optional[str] = None) -> Optional[Any]:
 # MODEL ROLES — per-role model within the single configured provider.
 #    Routing isolation is enforced in code (assert_no_interactive_proxy).
 #
-# Relocated 2026-08-04 from claim_layer.py (rot-removal wave 3, insight
-# #4251/#4252 decomposition rule): these five functions have nothing to do
-# with claims -- they are the generic "pick a model + build a client for a
-# named background role" primitives, used by db/capture/run_capture.py's
-# extract role. They lived in claim_layer.py only because the claim-authoring
-# pipeline (decompose/classify/author, deleted this same wave) was the first
-# and for a long time the only caller. This is their natural home: the
-# provider-agnostic client factory.
+# These five functions have nothing to do with claims -- they are the
+# generic "pick a model + build a client for a named background role"
+# primitives, used by db/capture/run_capture.py's extract role. This is
+# their natural home: the provider-agnostic client factory.
 # ===========================================================================
 
 # Loopback ports an interactive agent session's local proxy commonly binds.
@@ -603,41 +572,31 @@ def get_client(provider: Optional[str] = None) -> Optional[Any]:
 # same bucket as a live session steals that session's rate limit.
 _INTERACTIVE_PROXY_PORTS = (":8788", ":8787")
 
-_ROLE_KEYS = ("decompose", "classify", "author", "verdict", "adjudicate", "extract")
-
-
 def get_role_model(role: str) -> str:
     """Return the model name for a named role from stack.toml [models], falling
-    back to the grounding primary model. Reads via grounding_config's raw TOML
-    accessor so a missing [models] section degrades gracefully."""
-    cfg = grounding_config.get_config()
-    doc = grounding_config._load_toml()
-    models = grounding_config._section(doc, "models")
+    back to the primary LLM model. Reads via llm_config's raw TOML accessor
+    so a missing [models] section degrades gracefully."""
+    cfg = llm_config.get_config()
+    doc = llm_config._load_toml()
+    models = llm_config._section(doc, "models")
     val = models.get(role) if isinstance(models, dict) else None
     if val:
         return str(val)
-    # adjudicate/verdict default to escalation model; others to the primary.
-    if role in ("adjudicate", "verdict"):
-        return cfg.escalation_model or cfg.model
     return cfg.model
 
 
 def get_role_provider() -> str:
     """The single active provider for all roles (model doctrine: provider-uniform)."""
-    return grounding_config.get_config().provider
+    return llm_config.get_config().provider
 
 
 def assert_no_interactive_proxy(base_url: str, role: str = "") -> None:
     """Routing-isolation guard: background roles must never route through the
     interactive session's local proxy path (:8788 / :8787).
     Raises RuntimeError if the configured base_url points at either. Callers
-    that build a role client MUST call this first.
-
-    EXCEPTION: an anthropic-oauth deployment historically routed grounding
-    through such a proxy (it has no metered key). The doctrine says
-    background roles use a direct api.anthropic.com base_url for oauth. This
-    guard is enforced for role clients specifically; it is not retroactively
-    applied to the legacy author/adjudicate path (kept one release).
+    that build a role client MUST call this first. For anthropic-oauth
+    deployments (no metered key), background roles use a direct
+    api.anthropic.com base_url instead.
     """
     if not base_url:
         return
@@ -657,9 +616,9 @@ def get_role_base_url() -> str:
     [models].base_url; for anthropic-oauth defaults to the DIRECT Anthropic API
     (never the :8788 proxy), per the model doctrine. Validated by
     assert_no_interactive_proxy before use."""
-    cfg = grounding_config.get_config()
-    doc = grounding_config._load_toml()
-    models = grounding_config._section(doc, "models")
+    cfg = llm_config.get_config()
+    doc = llm_config._load_toml()
+    models = llm_config._section(doc, "models")
     explicit = models.get("base_url") if isinstance(models, dict) else None
     if explicit:
         return str(explicit)
@@ -683,7 +642,7 @@ def get_role_client(role: str) -> Any:
     base_url = get_role_base_url()
     assert_no_interactive_proxy(base_url, role)
 
-    cfg = grounding_config.get_config()
+    cfg = llm_config.get_config()
 
     if cfg.provider == "anthropic-oauth":
         # Build a direct-API oauth client (no proxy base_url).

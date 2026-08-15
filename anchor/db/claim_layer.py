@@ -1,41 +1,18 @@
 # coding: utf-8
 """Claim rollup — insight/principle liveness derivation.
 
-2026-08-04 (rot-removal wave 3): this module used to be "Grounding v3 — the
-Claim Layer", a full decompose -> classify -> author -> persist pipeline that
-turned an insight's narrative into atomic, independently-verifiable claims.
-That pipeline's write path had been off since 2026-07-31 (no live caller ever
-called process_insight_claims outside its own tests) and was deleted outright
-along with decompose_insight, classify_claim, author_predicate, persist_claims,
-find_canonical_match, ClaimDraft, and every private helper that only served
-them (see the deletion commit for the full inventory).
-
-What remains is the ONE half of the module still called from production: the
-ROLLUP. `claims` rows keep being written by other paths (backfills, manual
-authoring); this module answers "given a parent's linked claims, what is its
-liveness verdict right now" — the two functions engine_daemon.py calls to
-back the console's Claims view and an insight's detail drawer.
-
-2026-08-04: grounding_queue_v2.py (the "verify executors" this docstring used
-to credit with re-grounding claims) is deleted -- a caller audit found zero
-real callers of its enqueue/drain functions outside the grounding-v2 pipeline
-itself, which is also gone. Nothing currently re-grounds claims; `claims`
-rows persist from whatever last wrote them.
-
-The five get_role_* functions that used to live here (generic "pick a model +
-build a client for a named background role" primitives) relocated to
-llm_client.py in the same wave — they had nothing to do with claims, they only
-lived here because the deleted authoring pipeline was their first caller.
+`claims` rows are read-only history, written by no live path. This module
+answers "given a parent's linked claims, what is its liveness verdict right
+now" — the two functions engine_daemon.py calls to back the console's Claims
+view and an insight's detail drawer.
 
 House style (db/lifecycle.py): pure functions take an open sqlite3.Connection
 as an arg, never open/close connections themselves.
 """
 from __future__ import annotations
 
-# Predicate class this module still reasons about: P5 axiomatic claims
-# (preference/decision/cost/history) are terminal and never count as stale in
-# the rollup. P1-P4 no longer have named constants here -- nothing outside the
-# deleted authoring pipeline ever compared against them.
+# P5 axiomatic claims (preference/decision/cost/history) are terminal and
+# never count as stale in the rollup.
 P5_AXIOMATIC = "P5"
 
 # Verdict ordering, worst -> best. worst-of-core picks the minimum.
@@ -68,13 +45,11 @@ def claim_rollup(conn, parent_kind: str, parent_id: int) -> dict:
     from worst-of (they are terminal, never stale). If a parent has no claims
     yet, verdict='unverified'.
     """
-    # 2026-08-03 (migration 037): `principles` collapsed into rule-marked
-    # insights -- a "principle" parent's claim links live in insight_claims
-    # too, same table an ordinary insight uses. No real caller passes
-    # parent_kind='principle' anymore (both remaining call sites in
-    # engine_daemon.py already use 'insight'), kept consistent with
-    # the write side rather than left to silently 500 if ever invoked that
-    # way again.
+    # Principles are rule-marked insights; a "principle" parent's claim links
+    # live in insight_claims too, same table an ordinary insight uses. No
+    # caller passes parent_kind='principle' — both call sites in
+    # engine_daemon.py use 'insight' — kept consistent with the write side
+    # rather than left to silently 500 if ever invoked that way.
     tbl = "insight_claims"
     col = "insight_id"
     rows = conn.execute(

@@ -16,11 +16,11 @@ consume this exact contract (crag repo, src/commands/memory.js):
     crag-anchor --version       print the installed package version
     crag-anchor --help          this usage
 
-History: until 2026-07-18 this shim ran the daemon unconditionally — even
-`--help` booted a daemon on the configured port (insight #3636). The crag CLI
-contract (spawnSync probes, detached lifecycle, stdio MCP) requires real
-subcommands; bare invocation keeps the old foreground-boot behavior so
-existing Task Scheduler / launchd / systemd / docker entries are unaffected.
+Bare invocation (no subcommand) boots the daemon in the foreground, matching
+existing Task Scheduler / launchd / systemd / docker entries. `--help` and
+`--version` must NOT boot a daemon as a side effect: the crag CLI contract
+(spawnSync probes, detached lifecycle, stdio MCP) depends on being able to
+probe those flags without spawning a process on the configured port.
 """
 from __future__ import annotations
 

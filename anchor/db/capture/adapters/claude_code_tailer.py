@@ -25,7 +25,7 @@ compaction-proof and crash-proof by construction:
     treats EOF itself as a boundary so the final in-flight span is captured
     without waiting for the next user turn.
 
-JSONL shape (verified against live transcripts, 2026-07-17):
+JSONL shape (verified against live transcripts):
   each line: {"type": "user"|"assistant"|"system"|"mode"|..., "message":
   {"role", "content": str|[{type:"text"|"thinking"|"tool_use"|"tool_result",
   ...}]}, "sessionId", "uuid", "timestamp", "cwd", ...}

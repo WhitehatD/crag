@@ -2,7 +2,7 @@
 
 The operator console is built to drop into any page as an iframe widget. Every
 route works standalone — embed the whole console or a single view (`/console/claims`,
-`/console/grounding`, …).
+`/console/rules`, …).
 
 ## Quick start
 
@@ -82,6 +82,6 @@ and all work inside an embed, e.g.:
 
 ```
 /console/claims?embed=1&predicate_class=P1&verdict=stale
-/console/grounding?embed=1&tab=audit
+/console/rules?embed=1
 /console/?embed=1&glossary=1
 ```

@@ -25,8 +25,7 @@ Design invariants (mirror aggregates.py EXACTLY):
   a 500. The end-capture path in particular is fail-open — a hook must never
   break the user's session.
 - NO NEW VERDICT LOGIC: everything verification-related is reused from
-  aggregates (which reuses THE-LOOP v2's assertions model, 2026-08-03 cutover).
-  One source of truth.
+  aggregates (THE-LOOP v2's assertions model). One source of truth.
 
 The daemon owns HTTP concerns (executor offload); this module owns the data.
 `router` is mounted by engine_daemon.py right after the aggregates router.
@@ -73,8 +72,7 @@ def _now_iso() -> str:
 def build_session_start(conn, project: Optional[str] = None) -> dict:
     """The context payload injected at session start. ONE composed round-trip:
       - overview: the full cockpit aggregate (counts, assertion verification,
-        red-list size, today's activity — no trust_score, no needs_you count;
-        THE-LOOP v2, 2026-08-03)
+        red-list size, today's activity)
       - needs_you_top: the first 3 true-t2-ish inbox items (human-decision
         surface), each self-describing (title + why) so the harness can render
         them as plain markdown
@@ -88,10 +86,7 @@ def build_session_start(conn, project: Optional[str] = None) -> dict:
     # "true-t2-ish": the items that genuinely await a human. A red (failing)
     # assertion ranks first — THE-LOOP v2's red list is the thing that blocks
     # trust in the loop itself — then human-required dispositions, then
-    # everything else. (Rewired 2026-08-03: the old "grounding_proposal" kind
-    # no longer exists — it was the retired grounding-v2 worker's output.
-    # The Phase 9 "contradiction" kind was deleted 2026-08-04 along with the
-    # detector that produced it.)
+    # everything else.
     def _rank(i: dict) -> int:
         k = i.get("kind")
         if k == "red_assertion":

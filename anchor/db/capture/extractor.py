@@ -221,9 +221,9 @@ def extract_candidates(span: CaptureSpan, llm: Any = None, model: Optional[str] 
         return []
 
     try:
-        import grounding_config
+        import llm_config
         import llm_client
-        cfg = grounding_config.get_config()
+        cfg = llm_config.get_config()
         prompt = _build_prompt(span_text)
         resp = llm_client.call_with_retry(
             llm,

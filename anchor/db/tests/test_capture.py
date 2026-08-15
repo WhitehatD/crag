@@ -455,19 +455,24 @@ def run_T_EMIT():
 # ---------------------------------------------------------------------------
 
 def _apply_sql_file(conn: sqlite3.Connection, path: Path) -> None:
+    # Mirrors apps/daemon/tests/test_aggregates.py::_apply_sql_file.
+    # executescript (not a manual `;`-split loop) so a migration wrapped in
+    # its own explicit BEGIN/COMMIT runs correctly instead of raising "cannot
+    # start a transaction within a transaction". Tolerance also covers
+    # "no such table": a migration in MIGRATIONS that ALTERs a table the
+    # live-schema clone no longer has is a no-op, not an error -- the clone
+    # already carries the final shape.
     raw = path.read_text(encoding="utf-8")
     no_comments = "\n".join(ln for ln in raw.splitlines() if not ln.strip().startswith("--"))
-    for chunk in no_comments.split(";"):
-        stmt = chunk.strip()
-        if not stmt:
-            continue
-        try:
-            conn.execute(stmt)
-        except sqlite3.OperationalError as exc:
-            msg = str(exc).lower()
-            if "duplicate column name" in msg or "already exists" in msg:
-                continue
-            raise
+    try:
+        conn.executescript(no_comments)
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if ("duplicate column name" in msg or "already exists" in msg
+                or "no such table" in msg):
+            conn.rollback()
+            return
+        raise
 
 
 def _build_temp_daemon_db() -> str:

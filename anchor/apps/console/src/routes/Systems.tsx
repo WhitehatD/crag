@@ -11,9 +11,6 @@ import type { SystemsResponse, HealthCheck } from "../lib/types";
 // this is" header and a collapsed summary that expands for debugging (progressive
 // disclosure). Everything v2 sprawled across six panels, contained + explained.
 
-// 2026-08-07: `fmtAge()` removed — its only caller was the deleted "Grounding
-// queue" block's oldest-pending-age readout.
-
 // An accordion block: a plain-language summary line always visible; details on
 // expand. `tone` colours the status dot.
 function Accordion({
@@ -165,10 +162,9 @@ export default function Systems() {
               </div>
             </Accordion>
 
-            {/* Assertion sweep — THE-LOOP v2's verification engine. Replaced
-                the "Grounding queue" + "Grounding throughput" blocks on
-                2026-08-07 when grounding_jobs / grounding_history were dropped
-                (their producers had already been deleted 2026-08-04). */}
+            {/* Assertion sweep is the verification engine: how much
+                verification ran, how it split by outcome, and how many
+                assertions are currently red. */}
             <Accordion
               title="Assertion sweep (24h)"
               what="How much verification actually ran in the last day, how it split by outcome, and how many assertions are currently failing (red)."

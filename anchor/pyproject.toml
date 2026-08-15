@@ -36,11 +36,11 @@ dependencies = [
     # surface through; importing it under 2.x dies at module scope with
     # AttributeError: 'Server' object has no attribute 'list_tools'.
     #
-    # The old `mcp>=1.0` was unbounded, so any fresh install resolving 2.x
-    # shipped a package whose MCP server could not start at all -- silently,
-    # because nothing exercises the installed stdio binary in CI. Found
-    # 2026-07-30 by probing a newly built venv over stdio before trusting it.
-    # Remove the bound only together with a port to the 2.x server API.
+    # An unbounded `mcp` spec lets a fresh install resolve 2.x, shipping a
+    # package whose MCP server cannot start at all -- silently, because
+    # nothing exercises the installed stdio binary in CI. Remove the bound
+    # only together with a port to the 2.x server API, and verify by
+    # probing a freshly built venv over stdio before trusting it.
     "mcp>=1.0,<2",
 ]
 

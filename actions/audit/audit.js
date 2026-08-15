@@ -133,11 +133,9 @@ function formatAllClear() {
 }
 
 function formatDriftReport(report) {
-  // 2026-08-07: `stale`/`missing` axes are gone from `crag audit --json`
-  // entirely (the compile-target registry that made them meaningful was
-  // removed — see src/commands/audit.js's removal note). The summary shape
-  // is now { drift, extra, unmanagedCI, advisory, placeholderOnly,
-  // fenceErrors, total, ...memory fields }.
+  // `crag audit --json`'s summary shape is { drift, extra, unmanagedCI,
+  // advisory, placeholderOnly, fenceErrors, total, ...memory fields } — no
+  // `stale`/`missing` axes.
   const { summary, drift, extra, fenceErrors } = report;
   const lines = [];
 

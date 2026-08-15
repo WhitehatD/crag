@@ -8,10 +8,10 @@
  * (failing assertions), and today's capture/verify/promote strip. `--json`
  * prints the raw contract JSON for scripting; nothing else.
  *
- * THE-LOOP v2 (2026-08-03): deliberately no "trust score" (a single smoothed
- * number that hides red assertions inside an average) and no persistent
- * "needs you" counter (a backlog widget that only grows). A failing
- * assertion is named — run `crag inbox` to see it with its receipt.
+ * Deliberately no "trust score" (a single smoothed number that hides red
+ * assertions inside an average) and no persistent "needs you" counter (a
+ * backlog widget that only grows). A failing assertion is named — run
+ * `crag inbox` to see it with its receipt.
  *
  * Read-only. NOT part of the deterministic compile path — see cockpit-client.js.
  */

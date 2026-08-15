@@ -27,14 +27,6 @@ function useStats() {
 // The flywheel, live: capture staged -> dispositions pending -> distilled rules
 // adopted. Each stage links to its view with a filter preset so a click lands
 // on exactly what the card counts.
-//
-// 2026-08-04: dropped the three cards sourced from /ground/stats (Claims
-// classified, Grounded 24h, Flagged claims) along with grounding-v2 itself
-// (rot-removal wave 4, ~75% of the queue was jobs a permanently-paused worker
-// pool would never process). Removed rather than rebuilt against a new
-// endpoint -- same precedent as the Phase 9 contradiction queue removal:
-// delete the dead surface, don't half-replace it with new functionality
-// during a deletion pass.
 function Pipeline() {
   const dispo = useQuery({
     queryKey: ["dispo_all"],

@@ -1,14 +1,7 @@
-"""crag-anchor lifecycle helpers shared by the daemon and the operator CLI
-(WS2 T2). decay_insights() is the confidence-decay rule (trust must be able
-to fall). Called by the daemon's weekly _decay_loop AND by crag-anchor-cli's
-`decay` command so there is exactly ONE implementation.
-
-2026-08-04: this module used to also carry falsifier_resolvable() (T3a), the
-Tier-A mechanical-falsifier resolvability predicate shared by recall Tier-2,
-the groundskeeper cron, and /admin/reconcile_grounding. All three callers
-were deleted outright with the rest of grounding-v2 + Phase 25 -- THE-LOOP's
-assertions model is the authority on claim liveness now. Deleted alongside
-it: _is_windows_abs, _WIN_ABS_RE, _TEST_E_RE, which existed only to serve it.
+"""crag-anchor lifecycle helpers shared by the daemon and the operator CLI.
+decay_insights() is the confidence-decay rule (trust must be able to fall).
+Called by the daemon's weekly _decay_loop AND by crag-anchor-cli's `decay`
+command so there is exactly ONE implementation.
 
 Pure-ish: functions take an open sqlite3 connection; they never open/close it
 and never touch the network. Import-safe from db/ (same dir as scoring.py).

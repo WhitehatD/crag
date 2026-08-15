@@ -79,10 +79,9 @@ TOOLS_MANIFEST: list[dict] = [
     },
     {
         "name": "recall_stats",
-        "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
-                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what
-                       # makes mcp_tool_count truthful (it was hardcoded len(TOOLS_MANIFEST),
-                       # which counts HTTP-only entries mcp-server.py never registers).
+        "mcp": False,  # HTTP/CLI-only — not part of the MCP tool surface (schema tax).
+                       # mcp_tool_count derives from this flag, not len(TOOLS_MANIFEST),
+                       # so it never counts an HTTP-only entry mcp-server.py doesn't register.
         "category": "recall",
         "description": (
             "crag Anchor usage telemetry: hottest insights, top queries, dead-weight and cross-project "
@@ -96,10 +95,9 @@ TOOLS_MANIFEST: list[dict] = [
     },
     {
         "name": "recent_insights",
-        "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
-                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what
-                       # makes mcp_tool_count truthful (it was hardcoded len(TOOLS_MANIFEST),
-                       # which counts HTTP-only entries mcp-server.py never registers).
+        "mcp": False,  # HTTP/CLI-only — not part of the MCP tool surface (schema tax).
+                       # mcp_tool_count derives from this flag, not len(TOOLS_MANIFEST),
+                       # so it never counts an HTTP-only entry mcp-server.py doesn't register.
         "category": "recall",
         "description": (
             "List recent insights for a project ordered by creation, confidence, or recall frequency. "
@@ -151,11 +149,9 @@ TOOLS_MANIFEST: list[dict] = [
     },
     {
         "name": "suggest_tags",
-        "mcp": False,  # HTTP-only — folded into save_insight 2026-07-27 (it existed only as a
-                       # mandatory pre-call before save_insight; that workflow tax + the double
-                       # _embed_one() call on the same content are both gone now that save_insight
-                       # auto-suggests tags server-side when the caller leaves tags empty).
-                       # /suggest_tags HTTP endpoint stays live for CLI/console callers.
+        "mcp": False,  # HTTP-only — save_insight auto-suggests tags server-side when the
+                       # caller leaves tags empty. /suggest_tags HTTP endpoint stays live
+                       # for CLI/console callers that want to call it directly.
         "category": "write",
         "description": (
             "Suggest existing tags for draft insight content by semantic similarity. "
@@ -274,10 +270,8 @@ TOOLS_MANIFEST: list[dict] = [
         "name": "audit",
         "category": "batch",
         "description": (
-            "List insights matching a stale pattern. "
-            "2026-08-04: kind='grounding' (the Phase 25 drift queue) removed with "
-            "the rest of grounding-v2 -- THE-LOOP's assertions model is the "
-            "authority on claim liveness now."
+            "List insights matching a stale pattern (kind='drift' only). "
+            "THE-LOOP's assertions model is the authority on claim liveness."
         ),
         "required": ["kind"],
         "params": {
@@ -303,10 +297,9 @@ TOOLS_MANIFEST: list[dict] = [
     },
     {
         "name": "health_check",
-        "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
-                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what
-                       # makes mcp_tool_count truthful (it was hardcoded len(TOOLS_MANIFEST),
-                       # which counts HTTP-only entries mcp-server.py never registers).
+        "mcp": False,  # HTTP/CLI-only — not part of the MCP tool surface (schema tax).
+                       # mcp_tool_count derives from this flag, not len(TOOLS_MANIFEST),
+                       # so it never counts an HTTP-only entry mcp-server.py doesn't register.
         "category": "ops",
         "description": (
             "Structured self-check of the crag Anchor across 5 failure classes (proxy cord, embedding "
@@ -445,10 +438,9 @@ TOOLS_MANIFEST: list[dict] = [
     # ── D self-describing ─────────────────────────────────────────────────
     {
         "name": "engine_guide",
-        "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
-                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what
-                       # makes mcp_tool_count truthful (it was hardcoded len(TOOLS_MANIFEST),
-                       # which counts HTTP-only entries mcp-server.py never registers).
+        "mcp": False,  # HTTP/CLI-only — not part of the MCP tool surface (schema tax).
+                       # mcp_tool_count derives from this flag, not len(TOOLS_MANIFEST),
+                       # so it never counts an HTTP-only entry mcp-server.py doesn't register.
         "category": "meta",
         "description": (
             "Return a structured JSON guide to all crag Anchor tools, endpoints, and workflows. "
@@ -462,10 +454,9 @@ TOOLS_MANIFEST: list[dict] = [
     # ── E graph traversal (migration 027) ─────────────────────────────────
     {
         "name": "graph",
-        "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
-                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what
-                       # makes mcp_tool_count truthful (it was hardcoded len(TOOLS_MANIFEST),
-                       # which counts HTTP-only entries mcp-server.py never registers).
+        "mcp": False,  # HTTP/CLI-only — not part of the MCP tool surface (schema tax).
+                       # mcp_tool_count derives from this flag, not len(TOOLS_MANIFEST),
+                       # so it never counts an HTTP-only entry mcp-server.py doesn't register.
         "category": "graph",
         "description": (
             "Graph v2 traversal. action='siblings': claims sharing canonical entities. "
@@ -485,10 +476,9 @@ TOOLS_MANIFEST: list[dict] = [
     # ── F disposition engine + governance back-edge ────────────────────────
     {
         "name": "disposition_list",
-        "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
-                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what
-                       # makes mcp_tool_count truthful (it was hardcoded len(TOOLS_MANIFEST),
-                       # which counts HTTP-only entries mcp-server.py never registers).
+        "mcp": False,  # HTTP/CLI-only — not part of the MCP tool surface (schema tax).
+                       # mcp_tool_count derives from this flag, not len(TOOLS_MANIFEST),
+                       # so it never counts an HTTP-only entry mcp-server.py doesn't register.
         "category": "disposition",
         "description": (
             "List pending insights_staging entries by tier (t0 auto / t1 agent-delegable / "
@@ -504,10 +494,9 @@ TOOLS_MANIFEST: list[dict] = [
     },
     {
         "name": "disposition_resolve",
-        "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
-                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what
-                       # makes mcp_tool_count truthful (it was hardcoded len(TOOLS_MANIFEST),
-                       # which counts HTTP-only entries mcp-server.py never registers).
+        "mcp": False,  # HTTP/CLI-only — not part of the MCP tool surface (schema tax).
+                       # mcp_tool_count derives from this flag, not len(TOOLS_MANIFEST),
+                       # so it never counts an HTTP-only entry mcp-server.py doesn't register.
         "category": "disposition",
         "description": (
             "Resolve a staging entry: accept (staging->corpus), reject, merge (into "
@@ -539,10 +528,9 @@ TOOLS_MANIFEST: list[dict] = [
     },
     {
         "name": "staging_triage",
-        "mcp": False,  # HTTP/CLI-only — demoted from the MCP tool surface 2026-07-18 (schema tax);
-                       # daemon endpoint still live. Fixed 2026-07-27: this flag is what
-                       # makes mcp_tool_count truthful (it was hardcoded len(TOOLS_MANIFEST),
-                       # which counts HTTP-only entries mcp-server.py never registers).
+        "mcp": False,  # HTTP/CLI-only — not part of the MCP tool surface (schema tax).
+                       # mcp_tool_count derives from this flag, not len(TOOLS_MANIFEST),
+                       # so it never counts an HTTP-only entry mcp-server.py doesn't register.
         "category": "disposition",
         "description": (
             "Read ONE staging entry + its tier + the matched policy rule — the "
@@ -592,9 +580,6 @@ ENDPOINTS_MANIFEST: list[dict] = [
     {"method": "GET", "path": "/query/session/{session_id}", "summary": "Get session metadata"},
     {"method": "GET", "path": "/query/entities", "summary": "List all entity types"},
     {"method": "GET", "path": "/query/entity/{entity_type}", "summary": "Entities by type"},
-    # Grounding v2 + Phase 25 (all 18 /ground/* + /admin/reconcile_grounding
-    # endpoints) deleted outright 2026-08-04 -- THE-LOOP's assertions model is
-    # the authority on claim liveness now.
     # ── Arena ────────────────────────────────────────────────────────────────
     {"method": "POST", "path": "/arena", "summary": "Adjudicate contradicting pairs"},
     # ── Lifecycle (C2) ───────────────────────────────────────────────────────

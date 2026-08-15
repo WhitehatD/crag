@@ -78,10 +78,8 @@ function ClaimRung({ c }: { c: LineageClaim }) {
         <span className="num ml-auto text-[11px] text-[var(--color-muted)]">#{c.id}</span>
       </div>
       <div className="mt-1 text-[12px] leading-snug">{c.text}</div>
-      {/* 2026-08-07: the per-claim grounding-history sub-list was removed —
-          build_lineage no longer emits `claim.grounding` (grounding_history
-          dropped with the retired grounding-v2 storage). The VerdictChip above
-          is the surviving liveness signal. */}
+      {/* The VerdictChip above is the liveness signal; there is no separate
+          per-claim history to render. */}
     </div>
   );
 }

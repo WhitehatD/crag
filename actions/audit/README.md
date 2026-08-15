@@ -169,12 +169,8 @@ MIT -- [Alexandru Cioc (WhitehatD)](https://github.com/WhitehatD)
 
 ## Provenance
 
-Absorbed into the crag monorepo on 2026-07-30 from the standalone
-`WhitehatD/crag-audit-action` repo, which is archived. This directory is the
-canonical source; the two uncommitted fixes that were sitting in that
-checkout — Node 18 → 22 (Node 18 is EOL and GitHub-deprecated for Actions) and
-comment pagination past 100 (the "already commented?" lookup silently missed
-older markers on busy PRs, producing duplicate comments) — came along with it.
+This directory is the canonical source for the action; there is no separate
+standalone repo to keep in sync.
 
 Publishing to the GitHub Marketplace still requires a standalone repo with its
 own tags, so releasing this action means exporting this directory. That is a

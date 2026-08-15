@@ -2,7 +2,7 @@
   "$schema": "https://openmcp.ai/schema/v1/descriptor.json",
   "name": "crag-anchor",
   "version": "0.4.0",
-  "description": "crag Anchor cross-session memory — 22 MCP tools (generated from the live mcp-server.py tools/list response; regenerate with packages/mcp-spec/generate.py).",
+  "description": "crag Anchor cross-session memory — 21 MCP tools (generated from the live mcp-server.py tools/list response; regenerate with packages/mcp-spec/generate.py).",
   "transport": "stdio",
   "tools": [
     {
@@ -497,17 +497,16 @@
     },
     {
       "name": "audit",
-      "description": "List open review queues. kind='grounding': drifted-claim queue. kind='drift': insights matching a stale pattern (pattern required).",
+      "description": "List insights matching a stale pattern (kind='drift' only). THE-LOOP's assertions model is the authority on claim liveness.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "kind": {
             "type": "string",
             "enum": [
-              "grounding",
               "drift"
             ],
-            "description": "grounding = drifted claims; drift = stale-pattern scan"
+            "description": "drift = stale-pattern scan"
           },
           "project": {
             "type": "string",
@@ -520,73 +519,6 @@
         },
         "required": [
           "kind"
-        ]
-      }
-    },
-    {
-      "name": "grounding",
-      "description": "Grounded-memory triage. action='audit' lists drift-flagged claims; 'check' returns a claim's falsifier + liveness stamp; 'clear' resolves the queue row after you re-verify. action='jobs' lists grounding work queue; 'history' returns chain-of-thought for one claim; 'stats' returns queue depth + throughput counters.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "action": {
-            "type": "string",
-            "enum": [
-              "audit",
-              "check",
-              "clear",
-              "jobs",
-              "history",
-              "stats"
-            ],
-            "description": "audit=list queue; check=get falsifier; clear=resolve row; jobs=list v2 work queue; history=chain-of-thought; stats=queue depth"
-          },
-          "project": {
-            "type": "string",
-            "description": "audit only: scope to a project (optional)"
-          },
-          "limit": {
-            "type": "integer",
-            "default": 100,
-            "description": "audit/jobs only: max rows"
-          },
-          "claim_kind": {
-            "type": "string",
-            "enum": [
-              "insight",
-              "principle"
-            ],
-            "description": "check/clear/history: kind of the claim"
-          },
-          "claim_id": {
-            "type": "integer",
-            "description": "check/clear/history: ID of the claim"
-          },
-          "resolution": {
-            "type": "string",
-            "enum": [
-              "verified",
-              "dismissed",
-              "noted"
-            ],
-            "default": "verified",
-            "description": "clear only: why the row closes"
-          },
-          "grounded_against": {
-            "type": "string",
-            "description": "clear only: what was checked and passed"
-          },
-          "reason": {
-            "type": "string",
-            "description": "clear only: optional explanation"
-          },
-          "status": {
-            "type": "string",
-            "description": "jobs only: filter by status (pending|running|done|failed)"
-          }
-        },
-        "required": [
-          "action"
         ]
       }
     },
@@ -837,7 +769,7 @@
     },
     {
       "name": "brief",
-      "description": "ONE call returning a coordinator pre-flight brief: top principles, pending events, grounding flags, last session summary, token-ledger nudge. Target <200 ms. Call at session start instead of four separate warm-up queries.",
+      "description": "ONE call returning a coordinator pre-flight brief: top principles, pending events, last session summary, token-ledger nudge. Target <200 ms. Call at session start instead of four separate warm-up queries.",
       "inputSchema": {
         "type": "object",
         "properties": {

@@ -47,8 +47,8 @@ function projectFlag(args) {
  */
 function renderContextMarkdown(data) {
   const ov = data.overview || {};
-  // THE-LOOP v2 (2026-08-03): no trust_score — pass rate + red list instead,
-  // so a failing assertion is named, never smoothed into an average.
+  // Pass rate + red list, not a trust score, so a failing assertion is
+  // named, never smoothed into an average.
   const verification = ov.verification || {};
   const redList = ov.red_list || {};
   const counts = ov.counts || {};

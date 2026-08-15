@@ -93,10 +93,11 @@ checkouts move; an entry point eliminates that failure class.
 
 ## Auth: local mode vs server/team mode
 
-Grounding (the LLM-backed re-verification of memories) needs a model. Two modes:
+Background LLM roles (`judged` checks, capture's `extract` role) need a
+model. Two modes:
 
 ### Local mode — **default**, zero extra config
-`CRAG_ANCHOR_GROUNDING_PROVIDER=anthropic-oauth` (the default). The daemon
+`CRAG_ANCHOR_LLM_PROVIDER=anthropic-oauth` (the default). The daemon
 calls a local OAuth passthrough using your Claude Code subscription
 credentials. Nothing to set.
 
@@ -105,15 +106,15 @@ For a shared server with no interactive Claude session, use the Anthropic API:
 
 ```bash
 pip install -e '.[anthropic-api]'
-export CRAG_ANCHOR_GROUNDING_PROVIDER=anthropic-api
+export CRAG_ANCHOR_LLM_PROVIDER=anthropic-api
 export ANTHROPIC_API_KEY=sk-ant-...      # never commit; use an env_file / secret store
 crag-anchor
 ```
 
 An OpenAI-compatible provider (`openai` / `ollama`) is also available via
-`pip install -e '.[openai]'` + `CRAG_ANCHOR_GROUNDING_PROVIDER=openai` +
-`CRAG_ANCHOR_LLM_BASE_URL=...`. All grounding LLM knobs live in `db/stack.toml`
-`[grounding.llm]` / env (`CRAG_ANCHOR_GROUNDING_*`); see `db/grounding_config.py`.
+`pip install -e '.[openai]'` + `CRAG_ANCHOR_LLM_PROVIDER=openai` +
+`CRAG_ANCHOR_LLM_BASE_URL=...`. All background LLM knobs live in
+`db/stack.toml` `[llm]` / env (`CRAG_ANCHOR_LLM_*`); see `db/llm_config.py`.
 
 > **Secrets never go in git.** `db/stack.toml` holds *references* and
 > non-secret defaults only; API keys stay in env or an env_file.
@@ -130,7 +131,7 @@ An OpenAI-compatible provider (`openai` / `ollama`) is also available via
 | Daemon bind | `CRAG_ANCHOR_DAEMON_HOST` / `CRAG_ANCHOR_DAEMON_PORT` | `[paths].daemon_host` / `daemon_port` | `127.0.0.1:8786` |
 | MCP → daemon | `CRAG_ANCHOR_DAEMON_URL` | (derived from bind) | `http://127.0.0.1:8786` |
 | External sources | `CRAG_ANCHOR_SOURCE_<KEY>` | `[sources].<key>` | unset (fail-soft) |
-| Grounding LLM | `CRAG_ANCHOR_GROUNDING_*` | `[grounding.llm]` | anthropic-oauth / haiku |
+| Background LLM | `CRAG_ANCHOR_LLM_*` | `[llm]` | anthropic-oauth / haiku |
 
 Resolution order is always **env → stack.toml → repo-relative default**. Delete
 `db/stack.toml` entirely and everything falls back to defaults — nothing breaks.

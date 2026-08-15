@@ -16,7 +16,7 @@ Environment:
                       because that resolves to %TEMP%\fastembed_cache, which is
                       a volatile directory that OS cleaners and temp-management
                       tools delete without warning, causing daemon startup
-                      failures (root cause: 2026-05-23 NoSuchFile incident).
+                      failures (missing cached model raises NoSuchFile).
 
 Usage:
   from embed import embed_text, embed_batch, cosine_sim, bytes_to_vec

@@ -2,7 +2,7 @@
 """crag-anchor path + bind resolver — single source of truth for filesystem
 paths, the daemon bind (host/port), and any optional external source files.
 
-MANDATE (mirrors db/grounding_config.py's config doctrine): nothing about
+MANDATE (mirrors db/llm_config.py's config doctrine): nothing about
 *where* the engine lives on disk or *what port* the daemon binds is hardcoded
 scattered across the app scripts. Every path/bind lives here with a
 resolution order:
@@ -16,7 +16,7 @@ default — the repo root is derived from this file's location
 unchanged. Deleting stack.toml must not break anything.
 
 House style: pure module, reads stack.toml once (cached), no I/O beyond that.
-Mirrors grounding_config.py: `get_paths()` is cached; `reload_paths()` forces
+Mirrors llm_config.py: `get_paths()` is cached; `reload_paths()` forces
 a re-read (tests only — the daemon does not hot-reload; restart to pick up an
 edit, same as every other daemon constant).
 """
@@ -119,7 +119,7 @@ def _load_toml() -> dict:
             return tomllib.load(f)
     except Exception:
         # Malformed stack.toml must not crash anything — fall back to
-        # defaults + env, same as a missing file (grounding_config does this).
+        # defaults + env, same as a missing file (llm_config does this).
         return {}
 
 

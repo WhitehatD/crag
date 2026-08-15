@@ -9,11 +9,9 @@
  * This folds in the former standalone `crag doctor` (deep diagnostic) and
  * `crag check` (file presence) into a single inspect surface.
  *
- * (2026-08-07: the `Hooks` section — sandbox-guard/circuit-breaker validity
- * and `.claude/settings.local.json` wiring — was deleted along with
- * `crag compile scaffold`. crag no longer generates those files, so it has
- * no business auditing them. The `Memory delivery (hooks)` section, which
- * checks crag's OWN session hooks in `.claude/settings.json`, stays.)
+ * The `Memory delivery (hooks)` section audits crag's own session hooks in
+ * `.claude/settings.json`; crag does not generate or audit any other hook
+ * or settings files.
  *
  * Each check returns one of three statuses:
  *   pass  (green ✓)  — everything is correct
@@ -202,11 +200,6 @@ function diagnoseInfrastructure(cwd) {
     fix: src.exists ? null : `run 'crag analyze' to scaffold AGENTS.md`,
   });
 
-  // 2026-08-07: the per-file presence checks for `.claude/hooks/*.sh`,
-  // `.claude/settings.local.json`, `.claude/agents/*.md` and
-  // `.claude/ci-playbook.md` were removed with `crag compile scaffold` —
-  // crag no longer generates any of those files, so asserting they exist
-  // was auditing an artifact set the product had already abandoned.
   return { title: 'Infrastructure', checks };
 }
 
@@ -477,13 +470,8 @@ function diagnoseEnvironment(cwd) {
 
 // Memory delivery — hooks are the PRIMARY transport (enforcement-architecture.md:
 // hook adapters > MCP pull > Gate proxy last-resort), not a base-URL redirect
-// through Gate. This replaces the old "Gate routing" check (2026-08-03),
-// which verified ANTHROPIC_BASE_URL/OPENAI_BASE_URL pointed at Gate — the
-// wrong mechanism to check now that hooks are primary, and one that could
-// only ever report "no compiled harness targets detected" going forward
-// (bare `crag compile` no longer detects-and-persists a harness list at
-// all — see src/compile/targets.js). Checks the ACTUAL installed surface:
-// `crag hooks install`'s entries in .claude/settings.json.
+// through Gate. Checks the actual installed surface: `crag hooks install`'s
+// entries in .claude/settings.json.
 function diagnoseCragHooks(cwd) {
   const checks = [];
   let settings = null;

@@ -5,10 +5,13 @@ carries; see `db/memory_sync.py::SYNC_SCHEMA`).
 
 > Doctrine: **insights and principles sync; truth does not.** A principle
 > learned on device A relays through the user's crag-cloud org and lands on
-> device B as a **candidate** (`status='candidate'`, liveness verdict
-> `unverified-here`, full provenance). It must pass device B's OWN grounding —
-> its claims' falsifiers re-run against B's local reality — before it becomes
-> compile-eligible on B or rides B's Gate requests. Device-specific claims
+> device B as a **candidate** (`status='candidate'`, verdict `unverified-here`,
+> full provenance). It must pass device B's OWN verification — its own
+> assertions re-run against B's local reality (`db/memory_sync.py`'s
+> `candidate_state`, reading passing/failing/unverified-here directly; see
+> `aggregates.py`'s `_inbox_synced_candidates`) — before it becomes
+> compile-eligible on B or
+> rides B's Gate requests. Device-specific assertions
 > (hardware, local services, paths) naturally fail elsewhere and stay
 > device-local — correct by construction. Verified-local content is NEVER
 > overwritten by sync: an incoming conflicting assertion arrives as a
@@ -36,7 +39,7 @@ and per-row provenance.
 {
   "schema": "memory-sync/v1",
   "origin": { "device_id": "<sha256(uuid4)[:32]>", "hostname": "<socket.gethostname()>" },
-  "generated_at": "<ISO-8601 UTC, e.g. 2026-07-19T03:00:00+00:00>",
+  "generated_at": "<ISO-8601 UTC, e.g. YYYY-MM-DDTHH:MM:SS+00:00>",
   "cursor": "<updated_at>|<id>",
   "count": 2,
   "principles": [
@@ -75,11 +78,13 @@ Field notes:
 - **`content_hash`** — sha256 of `normalize_text(content)` (lowercase, strip
   punctuation, collapse whitespace). The import-time dedup key alongside
   `origin_device_id` + `remote_id`.
-- **`claims[]`** — the atomic claims backing a principle, in the exact
-  org-agnostic shape `_principle_claims()` emits: `canonical_key`, `text`,
-  `predicate_class`, `primary_entity`, `primary_entity_type`, `role`. No
-  falsifier command ships in the payload — B re-derives its own falsifier from
-  `primary_entity` against its own local reality (that's the point).
+- **`assertions[]`** — the checks backing an insight, in the exact
+  org-agnostic shape `db/memory_sync.py`'s `_insight_assertions()` emits:
+  `claim`, `proposition_fp`, `kind`, `spec`, `spec_version`, `substrate_fp`,
+  `host_scope`. Ships the CHECK, never its answer — no state, no outcome, no
+  receipt, no run count. `host_scope` rides along so B knows a device-pinned
+  check isn't for it. B runs the spec itself against its own local reality
+  (that's the point — hypotheses travel, truth verifies locally).
 - **Export scope** — only `status='active'` principles are exported. A device
   shares what it holds as local truth; it never re-exports a candidate it
   itself imported and hasn't yet promoted.
@@ -124,28 +129,36 @@ result — both are idempotent windows, proven by
                                                                        (engine, local)
                                                                      → candidate rows,
                                                                        status='candidate',
-                                                                       verdict
+                                                                       state
                                                                        'unverified-here'
-                                                                     → enqueued on B's
-                                                                       LOCAL grounding
-                                                                       queue
-                                                                     → B's falsifiers run
-                                                                       against B's own
-                                                                       reality
-                                                                     → claim_rollup=='fresh'
+                                                                     → picked up by B's
+                                                                       continuous
+                                                                       assertion sweep +
+                                                                       access-triggered
+                                                                       re-verification
+                                                                     → B's own assertions
+                                                                       run against B's
+                                                                       own reality
+                                                                     → try_promote_candidate:
+                                                                       ≥1 assertion
+                                                                       'passing' AND none
+                                                                       'failing'
                                                                        → status flips to
                                                                        'active' (LAW on B)
-                                                                     → still failing/
-                                                                       unverified stays a
-                                                                       candidate, visible
-                                                                       in B's Needs You
+                                                                     → any 'failing', or
+                                                                       all still
+                                                                       'unchecked'/
+                                                                       'unverifiable_here',
+                                                                       stays a candidate,
+                                                                       visible in B's
+                                                                       Needs You
 ```
 
 The relay is a passive store-and-forward: it never inspects, ranks, or
 merges principles — every decision (dedup/link, conflict-flagging, candidacy,
 promotion) happens inside `memory_sync.import_payload()` /
 `try_promote_candidate()` on the *importing* device, against *that device's*
-local claim pool and grounding results.
+own local assertion runs.
 
 ## 4. Cloud relay endpoints (crag-cloud)
 

@@ -1,26 +1,20 @@
 # coding: utf-8
-"""Grounding LLM configuration — single source of truth (migration-free;
-Phase 1b / insight #3339).
+"""Background-role LLM configuration — single source of truth.
 
-MANDATE: nothing about the grounding LLM (provider, model, tokens,
-temperature, timeouts, retries, concurrency, budget) is hardcoded in Python.
-Every parameter lives in `db/stack.toml` under `[grounding]` /
-`[grounding.llm]` / `[grounding.budget]`, and every parameter can be
-overridden by an environment variable at process start (env always wins).
-Deleting stack.toml entirely must not break the daemon — every key falls
-back to the default baked into `_DEFAULTS` below, which mirrors the values
-that were hardcoded across llm_client.py / engine_daemon.py before this
-module existed. (grounding_author.py / grounding_resolve.py /
-grounding_queue_v2.py, also on that original list, were deleted outright
-2026-08-04 with the rest of grounding-v2 -- this module survives them
-because llm_client.py's role-client routing, unrelated to grounding, still
-reads it.)
+MANDATE: nothing about the background LLM (provider, model, tokens,
+temperature, timeouts) is hardcoded in Python. Every parameter lives in
+`db/stack.toml` under `[llm]`, and every parameter can be overridden by an
+environment variable at process start (env always wins). Deleting stack.toml
+entirely must not break the daemon — every key falls back to the default baked
+into `_DEFAULTS` below. `llm_client.py`'s role-client routing (used by
+`db/capture/`, the only live consumer) reads this module for provider/model
+selection.
 
 House style: pure module, no I/O beyond reading stack.toml once. The config
 is loaded lazily and cached (`get_config()`); call `reload_config()` to force
 a re-read (tests only — the daemon does not hot-reload mid-process, a
 restart is required to pick up a stack.toml edit, same as every other daemon
-constant today).
+constant).
 """
 from __future__ import annotations
 
@@ -33,116 +27,42 @@ from typing import Optional
 _THIS_DIR = Path(__file__).resolve().parent
 _STACK_TOML = Path(os.environ.get("CRAG_ANCHOR_STACK_TOML", str(_THIS_DIR / "stack.toml")))
 
-# Mirrors the values hardcoded in the pre-Phase-1b modules — the fallback
-# path if stack.toml is missing/unreadable/malformed.
+# Fallback path if stack.toml is missing/unreadable/malformed.
 _DEFAULTS: dict = {
-    "grounding": {
-        "max_attempts": 3,
-        "worker_concurrency": 2,
-        "poll_interval_sec": 5,
-        "sweep_interval_sec": 60,
-        "sweep_batch": 10,
-        # Minimum seconds between successive LLM-calling drains (global pace on
-        # the anthropic-oauth path so the loop can't burst-429 the shared
-        # Claude subscription the interactive session uses).
-        # 0 = no spacing.
-        "min_call_interval_sec": 8,
-    },
-    "grounding.llm": {
+    "llm": {
         "provider": "anthropic-oauth",
         "model": "claude-haiku-4-5-20251001",
-        "escalation_model": "claude-sonnet-5",
-        "escalation_enabled": True,
         "base_url": "https://api.anthropic.com",
-        "auth_source": "oauth-credentials",
         "author_max_tokens": 4096,
-        "adjudicate_max_tokens": 4096,
-        "correction_max_tokens": 4096,
         "temperature": 0.0,
-        "send_temperature": False,
         "timeout_sec": 30,
     },
-    "grounding.budget": {
-        "daily_budget_calls": 500,
-        "daily_budget_tokens": 2_000_000,
-        "pause_on_budget": True,
-    },
-    # 2026-08-04: "claims" defaults DELETED with get_claims_config() above --
-    # the Grounding v3 claim-layer pipeline they configured is gone.
 }
 
 # Env var name -> (toml_section, toml_key, caster). Env always wins over
-# stack.toml. Names preserve the pre-existing CRAG_ANCHOR_GROUNDING_MODEL /
-# CRAG_ANCHOR_LLM_BASE_URL / CRAG_ANCHOR_GROUNDING_WORKER_CONCURRENCY / _WORKER_SLEEP
-# spellings so nothing that already sets those env vars (tests, ops scripts)
-# breaks.
-def _bool(v: str) -> bool:
-    return v.strip().lower() in ("1", "true", "yes", "on")
-
-
+# stack.toml.
 _ENV_OVERRIDES: list[tuple[str, str, str, type]] = [
-    ("CRAG_ANCHOR_GROUNDING_MAX_ATTEMPTS", "grounding", "max_attempts", int),
-    ("CRAG_ANCHOR_GROUNDING_WORKER_CONCURRENCY", "grounding", "worker_concurrency", int),
-    ("CRAG_ANCHOR_GROUNDING_WORKER_SLEEP", "grounding", "poll_interval_sec", float),
-    ("CRAG_ANCHOR_GROUNDING_SWEEP_INTERVAL", "grounding", "sweep_interval_sec", float),
-    ("CRAG_ANCHOR_GROUNDING_SWEEP_BATCH", "grounding", "sweep_batch", int),
-    ("CRAG_ANCHOR_GROUNDING_MIN_CALL_INTERVAL", "grounding", "min_call_interval_sec", float),
-    ("CRAG_ANCHOR_GROUNDING_PROVIDER", "grounding.llm", "provider", str),
-    ("CRAG_ANCHOR_GROUNDING_MODEL", "grounding.llm", "model", str),
-    ("CRAG_ANCHOR_GROUNDING_ESCALATION_MODEL", "grounding.llm", "escalation_model", str),
-    ("CRAG_ANCHOR_GROUNDING_ESCALATION_ENABLED", "grounding.llm", "escalation_enabled", _bool),
-    ("CRAG_ANCHOR_LLM_BASE_URL", "grounding.llm", "base_url", str),
-    ("CRAG_ANCHOR_GROUNDING_AUTH_SOURCE", "grounding.llm", "auth_source", str),
-    ("CRAG_ANCHOR_GROUNDING_AUTHOR_MAX_TOKENS", "grounding.llm", "author_max_tokens", int),
-    ("CRAG_ANCHOR_GROUNDING_ADJUDICATE_MAX_TOKENS", "grounding.llm", "adjudicate_max_tokens", int),
-    ("CRAG_ANCHOR_GROUNDING_CORRECTION_MAX_TOKENS", "grounding.llm", "correction_max_tokens", int),
-    ("CRAG_ANCHOR_GROUNDING_TEMPERATURE", "grounding.llm", "temperature", float),
-    ("CRAG_ANCHOR_GROUNDING_SEND_TEMPERATURE", "grounding.llm", "send_temperature", _bool),
-    ("CRAG_ANCHOR_GROUNDING_TIMEOUT_SEC", "grounding.llm", "timeout_sec", float),
-    ("CRAG_ANCHOR_GROUNDING_DAILY_BUDGET_CALLS", "grounding.budget", "daily_budget_calls", int),
-    ("CRAG_ANCHOR_GROUNDING_DAILY_BUDGET_TOKENS", "grounding.budget", "daily_budget_tokens", int),
-    ("CRAG_ANCHOR_GROUNDING_PAUSE_ON_BUDGET", "grounding.budget", "pause_on_budget", _bool),
+    ("CRAG_ANCHOR_LLM_PROVIDER", "llm", "provider", str),
+    ("CRAG_ANCHOR_LLM_MODEL", "llm", "model", str),
+    ("CRAG_ANCHOR_LLM_BASE_URL", "llm", "base_url", str),
+    ("CRAG_ANCHOR_LLM_AUTHOR_MAX_TOKENS", "llm", "author_max_tokens", int),
+    ("CRAG_ANCHOR_LLM_TEMPERATURE", "llm", "temperature", float),
+    ("CRAG_ANCHOR_LLM_TIMEOUT_SEC", "llm", "timeout_sec", float),
 ]
 
-# Backward-compat: CRAG_ANCHOR_CONTRA_BASE_URL was the original name before
-# CRAG_ANCHOR_LLM_BASE_URL existed (see llm_client.py history). Honored only if
-# CRAG_ANCHOR_LLM_BASE_URL itself is unset.
+# Alternate spelling for CRAG_ANCHOR_LLM_BASE_URL. Honored only if the
+# canonical name is unset.
 _LEGACY_BASE_URL_ENV = "CRAG_ANCHOR_CONTRA_BASE_URL"
 
 
 @dataclass(frozen=True)
-class GroundingLLMConfig:
-    # [grounding]
-    max_attempts: int
-    worker_concurrency: int
-    poll_interval_sec: float
-    sweep_interval_sec: float
-    sweep_batch: int
-    min_call_interval_sec: float
-    # [grounding.llm]
+class LLMConfig:
     provider: str
     model: str
-    escalation_model: str
-    escalation_enabled: bool
     base_url: str
-    auth_source: str
     author_max_tokens: int
-    adjudicate_max_tokens: int
-    correction_max_tokens: int
     temperature: float
-    send_temperature: bool
     timeout_sec: float
-    # [grounding.budget]
-    daily_budget_calls: int
-    daily_budget_tokens: int
-    pause_on_budget: bool
-
-    def sampling_kwargs(self) -> dict:
-        """Sampling params to pass to messages.create(). Modern Anthropic
-        models DEPRECATE `temperature` (a 400 'temperature is deprecated for
-        this model' error), so it is omitted unless `send_temperature=true`
-        (valid for openai / ollama providers where the caller opts in)."""
-        return {"temperature": self.temperature} if self.send_temperature else {}
 
 
 def _load_toml() -> dict:
@@ -166,7 +86,7 @@ def _section(doc: dict, dotted: str) -> dict:
     return node if isinstance(node, dict) else {}
 
 
-def _build_config() -> GroundingLLMConfig:
+def _build_config() -> LLMConfig:
     doc = _load_toml()
 
     merged: dict = {}
@@ -186,59 +106,34 @@ def _build_config() -> GroundingLLMConfig:
     if os.environ.get("CRAG_ANCHOR_LLM_BASE_URL") is None:
         legacy = os.environ.get(_LEGACY_BASE_URL_ENV)
         if legacy:
-            merged["grounding.llm"]["base_url"] = legacy
+            merged["llm"]["base_url"] = legacy
 
-    g = merged["grounding"]
-    llm = merged["grounding.llm"]
-    budget = merged["grounding.budget"]
+    llm = merged["llm"]
 
-    return GroundingLLMConfig(
-        max_attempts=int(g["max_attempts"]),
-        worker_concurrency=int(g["worker_concurrency"]),
-        poll_interval_sec=float(g["poll_interval_sec"]),
-        sweep_interval_sec=float(g["sweep_interval_sec"]),
-        sweep_batch=int(g["sweep_batch"]),
-        min_call_interval_sec=float(g.get("min_call_interval_sec", 0) or 0),
+    return LLMConfig(
         provider=str(llm["provider"]),
         model=str(llm["model"]),
-        escalation_model=str(llm["escalation_model"]),
-        escalation_enabled=bool(llm["escalation_enabled"]),
         base_url=str(llm["base_url"]),
-        auth_source=str(llm["auth_source"]),
         author_max_tokens=int(llm["author_max_tokens"]),
-        adjudicate_max_tokens=int(llm["adjudicate_max_tokens"]),
-        correction_max_tokens=int(llm["correction_max_tokens"]),
         temperature=float(llm["temperature"]),
-        send_temperature=bool(llm["send_temperature"]),
         timeout_sec=float(llm["timeout_sec"]),
-        daily_budget_calls=int(budget["daily_budget_calls"]),
-        daily_budget_tokens=int(budget["daily_budget_tokens"]),
-        pause_on_budget=bool(budget["pause_on_budget"]),
     )
 
 
-_cached: Optional[GroundingLLMConfig] = None
+_cached: Optional[LLMConfig] = None
 
 
-def get_config() -> GroundingLLMConfig:
-    """Return the cached grounding LLM config, building it on first call."""
+def get_config() -> LLMConfig:
+    """Return the cached LLM config, building it on first call."""
     global _cached
     if _cached is None:
         _cached = _build_config()
     return _cached
 
 
-def reload_config() -> GroundingLLMConfig:
+def reload_config() -> LLMConfig:
     """Force a re-read of stack.toml + env. Tests only — the daemon does not
     hot-reload config mid-process (restart to pick up a stack.toml edit)."""
     global _cached
     _cached = _build_config()
     return _cached
-
-
-# 2026-08-04: get_claims_config() DELETED -- zero callers anywhere in the repo
-# (confirmed by grep before removal). It configured the Grounding v3
-# claim-layer pipeline (decompose/verify/claim-level-contradiction), which is
-# deleted in the same change (claim_layer.py's process_insight_claims,
-# claim_verify.py, claim_contradiction.py). The `[claims]` stack.toml section
-# + `_DEFAULTS["claims"]` above go with it.

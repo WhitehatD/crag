@@ -27,8 +27,8 @@ Stack: node
 ## Planes (naming convention — use this vocabulary)
 
 crag is **one product with three planes**. A plane is named for *when and where
-it acts*, not for how it is packaged. Call them **planes** — never "organs"
-(retired 2026-07-30), never "sub-packages", never "sub-repos".
+it acts*, not for how it is packaged. Call them **planes** — never "organs",
+never "sub-packages", never "sub-repos".
 
 | Plane | Path | Acts |
 |---|---|---|

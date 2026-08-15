@@ -55,8 +55,8 @@ from pydantic import BaseModel, Field
 # ---------------------------------------------------------------------------
 
 DAEMON_DIR = Path(__file__).parent
-# Repo root since Tier-1 split (2026-05-17): apps/daemon/engine_daemon.py →
-# parents = [apps/daemon, apps, <root>].  db/ and logs/ live at the crag-anchor root.
+# Repo root: apps/daemon/engine_daemon.py → parents = [apps/daemon, apps,
+# <root>]. db/ and logs/ live at the crag-anchor root.
 # NOTE: DB_DIR is where the daemon's sibling modules live (embed, scoring,
 # entity_extract, engine_paths, …); it is ALWAYS repo-relative regardless of a
 # CRAG_ANCHOR_HOME override, because those .py files ship with the package. Runtime
@@ -70,9 +70,9 @@ DB_DIR = CRAG_ANCHOR_ROOT / "db"
 sys.path.insert(0, str(DAEMON_DIR))  # transcript_tokens.py lives here
 sys.path.insert(0, str(DB_DIR))
 
-# WS-P (2026-07-17): data paths + bind now come from the shared resolver. With
-# zero config on this machine these yield exactly the pre-packaging values
-# (DB_PATH = <root>/db/engine.db, LOG_DIR = <root>/logs, 127.0.0.1:8786).
+# Data paths + bind come from the shared resolver. With zero config on this
+# machine these yield exactly the pre-packaging values (DB_PATH =
+# <root>/db/engine.db, LOG_DIR = <root>/logs, 127.0.0.1:8786).
 from engine_paths import get_paths as _get_engine_paths  # noqa: E402
 _BP = _get_engine_paths()
 DB_PATH = _BP.db_path
@@ -95,12 +95,11 @@ except ImportError:
 import scoring  # WS2 T6 — single source of scoring/lifecycle constants
 import lifecycle  # WS2 T2/T3a — shared decay + falsifier-resolvability
 
-# Claim rollup (2026-08-04: decompose/classify/author/persist deleted outright
-# -- dead write path, no live caller since 2026-07-31; see the deletion commit
-# for the inventory). What remains is claim liveness derivation only:
-# _claim_verdict + claim_rollup, backing the console's Claims view and an
-# insight's detail drawer. Fail-soft -- if the module or its migration is
-# absent the daemon runs without claim rollup.
+# Claim rollup is read-only: _claim_verdict + claim_rollup derive claim
+# liveness from existing `claims` rows, backing the console's Claims view and
+# an insight's detail drawer. Nothing decomposes, classifies, authors, or
+# persists new claims. Fail-soft -- if the module or its migration is absent
+# the daemon runs without claim rollup.
 try:
     import claim_layer as _claim_layer
     _CLAIM_LAYER = True
@@ -400,21 +399,12 @@ def _embed_batch_fn(texts: list) -> list:
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# 2026-08-04: Phase 25's liveness stamp (_liveness_stamp) + its server-side
-# stale banner (_attach_stale_banner) DELETED, not just neutered. THE-LOOP v2
-# retired this vocabulary explicitly (docs/THE-LOOP.md:501-502: "volatility
-# TTLs and the aging/revalidating verdicts... retired") three weeks before
-# this cut -- but the functions kept running and every /recall,
-# /query/insights, /query/principles, and /ground/check response kept
-# surfacing a "liveness"/"stale_banner" field computed from a SECOND,
-# competing freshness signal alongside the assertions model's actual
-# passing/failing/unchecked/no-check states. Confirmed live: an ordinary
-# /recall call this session returned `"stale_banner":"\u26a0 STALE-FLAGGED
-# [revalidating]..."` on a hit whose assertion status was simply unchecked.
-# Operator directive: gated-off/retired generations are deleted entirely,
-# never left running behind a flag. See the assertions model
-# (db/assertions.py, THE-LOOP v2) for the current, single source of "is this
-# still true."
+# There is exactly one freshness signal: the assertions model's
+# passing/failing/unchecked/no-check states (db/assertions.py, THE-LOOP v2).
+# /recall, /query/insights, and /query/principles surface that and nothing
+# else — no separate "liveness"/"stale_banner" field, no volatility TTL, no
+# aging/revalidating verdict. Gated-off or retired generations of this logic
+# are deleted entirely, never left running dormant behind a flag.
 # ---------------------------------------------------------------------------
 
 
@@ -552,10 +542,10 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
         insight_list.sort(key=lambda x: x["score"], reverse=True)
         insight_list = insight_list[:topk]
 
-        # Rules (2026-08-03: rule-marked insights, collapsed from the retired
-        # `principles` table — migration 037) — hybrid: cosine over embedded
-        # rule-insights + LIKE fallback. `p.` alias kept so the shape below
-        # (principles_list / the "principles" response key) needed no change.
+        # A rule/principle is a rule-marked insight (is_rule=1), not a
+        # separate table — hybrid: cosine over embedded rule-insights + LIKE
+        # fallback. `p.` alias kept so the shape below (principles_list /
+        # the "principles" response key) needs no change.
         _RULE_WHERE = "p.is_rule = 1 AND p.status = 'active' AND p.superseded_by IS NULL"
         principle_rows = []
         if _model_loaded and cosine_scores:
@@ -775,8 +765,8 @@ def _do_save_insight_fast(content: str, type_: str, tags: str, source_file: str,
     # embedding/dedup/insert. Schema gate (size/type) and content secret-scan
     # are HARD -- a failure routes the write to insights_staging with a
     # machine-readable reason and the insight is NEVER persisted to `insights`.
-    # Provenance is ADVISORY only (see write_gate.py docstring / T_DIRECT,
-    # 2026-07-04 staging-tier removal) -- it is surfaced on success, not blocking.
+    # Provenance is ADVISORY only (see write_gate.py docstring / T_DIRECT) --
+    # it is surfaced on success, not blocking.
     try:
         _gate_advisories: list = []
         try:
@@ -853,23 +843,21 @@ def _do_save_insight_fast(content: str, type_: str, tags: str, source_file: str,
                     "message": "Similar insight exists. Use force=true to insert anyway, or distill instead.",
                 }, None
 
-        # session_id root fix (2026-07-06): MCP callers send a synthetic per-process
-        # id ("mcp-<pid>") or nothing, so insights.session_id was mostly NULL/synthetic
-        # — which broke the ROI epic→session join (COUNT(DISTINCT session_id) = 0) and
-        # role derivation. Resolve to the real claude session UUID via session_meta,
-        # written by the SessionStart hook keyed by project. Conservative: only when
-        # the incoming id is empty or the synthetic mcp-<pid> form, and only from a
-        # recent row (single-operator context = one active session per project).
+        # MCP callers may send a synthetic per-process id ("mcp-<pid>") or
+        # nothing, so insights.session_id can't be trusted as-is for the ROI
+        # epic→session join or role derivation. Resolve to the real claude
+        # session UUID via session_meta, written by the SessionStart hook
+        # keyed by project. Conservative: only when the incoming id is empty
+        # or the synthetic mcp-<pid> form, and only from a recent row
+        # (single-operator context = one active session per project).
         session_id = _resolve_session_id(conn, session_id, project)
 
-        # Auto-tag (2026-07-27): suggest_tags MCP tool folded into save_insight —
-        # it existed only as a mandatory pre-call before save_insight ("call
-        # suggest_tags before save_insight to avoid tag fragmentation"), so make
-        # that happen automatically server-side instead of costing every agent a
-        # second tool call + a second embedding of the same content. Only fires
-        # when the caller left tags empty AND an embedding is available; caller-
-        # supplied tags are never touched. Fail-soft: a suggestion bug must never
-        # block this hot write path — log and fall through with tags unchanged.
+        # Auto-tag: suggest_tags folds into save_insight server-side instead
+        # of requiring a separate mandatory pre-call. Only fires when the
+        # caller left tags empty AND an embedding is available; caller-
+        # supplied tags are never touched. Fail-soft: a suggestion bug must
+        # never block this hot write path — log and fall through with tags
+        # unchanged.
         auto_tags: list = []
         if (not tags or not tags.strip()) and new_vec is not None:
             try:
@@ -990,11 +978,9 @@ def _write_time_invalidation_hook(conn, insight_id: int, content: str) -> None:
     Conservative: only explicit 'supersedes/replaces #N' numeric form. Does
     NOT auto-supersede if target already has a superseded_by set.
 
-    2026-08-04: this function used to also do volatility classification and
-    falsifier derivation (Phase 25-D / Grounding v2) -- both deleted outright
-    in the same wave as the /ground/* endpoints (THE-LOOP's assertions model
-    replaced clock-derived liveness; the falsifier system itself measured
-    76% of its own stored falsifiers as no-ops, per docs/THE-LOOP.md).
+    This function does invalidation-verb parsing only. THE-LOOP's assertions
+    model is the sole liveness signal; there is no clock-derived volatility
+    classification or falsifier derivation here.
     """
     if not content:
         return
@@ -1133,19 +1119,6 @@ def _enrich_insight(conn, insight_id: int, content: str, project: Optional[str],
     except Exception as e:
         logger.warning("write-time invalidation hook failed for insight %s: %s", insight_id, e)
 
-    # 2026-08-04: the "Grounding v3 (Claim Layer)" narrative-decomposition
-    # pipeline (P1-P5 classification, predicate authoring) and its claim-level
-    # contradiction scan (claim_contradiction.detect_for_claim) are DELETED,
-    # not left behind a flag. This block was already default-off since
-    # 2026-07-31 for two written reasons -- measured harm (held the single WAL
-    # write lock for minutes, insight #4048 took 3m21s and broke every
-    # concurrent session's save with SQLITE_BUSY) and superseded-by-design
-    # (THE-LOOP v2: "an insight is prose plus the checks that actually
-    # exist", authored in-band by the calling agent, no server-side
-    # decomposer). A gated-off generation is deleted entirely, never kept
-    # dormant behind an env var "for historical reproducibility" -- the
-    # historical corpus stays exactly as reproducible via git history.
-
 
 def _do_save_insight_post(row_id: int, content: str, project: Optional[str], emb_bytes: Optional[bytes]):
     """Slow path: entity extraction + grounding. Runs
@@ -1167,27 +1140,21 @@ def _do_promote_insight(conn, insight_id: int, actor: str = "operator",
                         session_id: Optional[str] = None) -> dict:
     """Mark one insight is_rule=1 on an ALREADY-OPEN conn — IN PLACE, no new row.
 
-    2026-08-03 (migration 037): promotion used to INSERT a copy into a
-    separate `principles` table. Measured before cutting it (brain insight
-    #4198): 92% of promotions were exactly this — one insight, copied
-    verbatim into a second table, at a confidence score that was >=0.9 for
-    165/167 rows and discriminated nothing. A rule is now the SAME insight
-    with is_rule=1; nothing is duplicated. Real distillation (2+ sources)
-    goes through _do_distill instead, which uses the existing supersede
-    mechanism.
+    A rule is the SAME insight with is_rule=1; there is no separate
+    `principles` table and nothing is duplicated. Real distillation (2+
+    sources) goes through _do_distill instead, which uses the existing
+    supersede mechanism.
 
     `principle_id` in the return value is kept as the field name (equal to
-    `insight_id` now) so callers written against the old contract still get
-    a truthy id back — the WIRE SHAPE is unchanged, only the storage is.
+    `insight_id`) so callers written against the old contract still get a
+    truthy id back — the WIRE SHAPE is unchanged, only the storage is.
 
-    Shared by the /promote_insight endpoint (actor='operator'). The WS2 T1
-    "auto-promote on repetition" gate that used to call this from
-    _do_verify_insight is RETIRED (2026-08-03) — confidence>=0.85 + 3
-    verifies + streak>=2 counts how often someone said "yep", which is
-    exactly the un-evidenced signal assertions replace; promotion is now
-    always an explicit act (agent or operator), never a repetition trigger.
-    Does NOT open, commit, or close the connection — the caller owns the
-    transaction. Writes an operator_audit_log row.
+    Shared by the /promote_insight endpoint (actor='operator'). Promotion is
+    always an explicit act (agent or operator) — there is no auto-promote-on-
+    repetition gate; a confidence/verify-count/streak threshold measures how
+    often someone said "yep", which is exactly the un-evidenced signal
+    assertions replace. Does NOT open, commit, or close the connection — the
+    caller owns the transaction. Writes an operator_audit_log row.
     """
     row = conn.execute("SELECT * FROM insights WHERE id = ?", (insight_id,)).fetchone()
     if not row:
@@ -1257,14 +1224,11 @@ def _do_verify_insight(id_: int, status: str) -> dict:
             (new_conf, new_vcount, new_streak, new_status, _verify_now, _verify_now, id_),
         )
 
-        # RETIRED 2026-08-03 (migration 037): the WS2 T1 "auto-promote on
-        # repetition" gate lived here (confidence>=0.85 + 3 verifies +
-        # streak>=2 -> auto-promote). Measured before cutting it (brain
-        # insight #4198): 165/167 promoted rows sat at that SAME confidence
-        # band, discriminating nothing -- it was a repetition counter, which
-        # is exactly the un-evidenced signal assertions exist to replace.
-        # Promotion (is_rule=1) is now always an explicit act via
-        # /promote_insight, never a side effect of verify_insight.
+        # There is no auto-promote-on-repetition gate here. Promotion
+        # (is_rule=1) is always an explicit act via /promote_insight, never
+        # a side effect of verify_insight — a confidence/streak threshold is
+        # a repetition counter, which is exactly the un-evidenced signal
+        # assertions exist to replace.
         auto_promoted = None
 
         conn.commit()
@@ -1281,12 +1245,12 @@ def _do_verify_insight(id_: int, status: str) -> dict:
 def _do_distill(insight_ids: list, content: str, project: Optional[str],
                 role: Optional[str] = None, epic_tag: Optional[str] = None,
                 session_id: Optional[str] = None) -> dict:
-    """Real distillation (2+ sources) — 2026-08-03 (migration 037): creates
-    ONE new rule-insight (is_rule=1, rule_source_insights=<the N ids>) and
-    SUPERSEDES the N sources onto it via the existing superseded_by mechanism
-    — "distillation is supersede N insights with 1 merged insight", not a
-    parallel table. `principle_id` stays the field name in the return value
-    (it is now this new insight's own id) so the wire contract is unchanged."""
+    """Real distillation (2+ sources): creates ONE new rule-insight
+    (is_rule=1, rule_source_insights=<the N ids>) and SUPERSEDES the N
+    sources onto it via the existing superseded_by mechanism — distillation
+    is supersede N insights with 1 merged insight, not a parallel table.
+    `principle_id` stays the field name in the return value (it is this new
+    insight's own id) so the wire contract is unchanged."""
     if not insight_ids or not content:
         return {"ok": False, "error": "insight_ids and content are required"}
     insight_ids = list(dict.fromkeys(insight_ids))
@@ -1348,9 +1312,8 @@ def _do_distill(insight_ids: list, content: str, project: Optional[str],
 
 def _tag_suggestions_for_vec(conn, new_vec, project: Optional[str], limit: int) -> tuple[list[str], list[dict]]:
     """Core tag-suggestion logic, factored out so both the standalone
-    /suggest_tags endpoint AND the save_insight auto-tag path (2026-07-27,
-    suggest_tags MCP-tool folded into save_insight) can reuse it without a
-    second _embed_one() call on the same content.
+    /suggest_tags endpoint AND the save_insight auto-tag path can reuse it
+    without a second _embed_one() call on the same content.
 
     Takes an ALREADY-COMPUTED embedding vector and an OPEN connection —
     does not open or close `conn`; caller owns that lifecycle. Cosine-sims
@@ -1545,11 +1508,9 @@ def _seconds_since_last_decay() -> float | None:
         conn.close()
     if not row or not row[0]:
         return None
-    # created_at is TEXT in one of two historical formats: legacy SQLite
+    # created_at is TEXT in one of two formats: legacy SQLite
     # 'YYYY-MM-DD HH:MM:SS' (space, naive-UTC) or ISO-T (offset/microseconds
-    # optional) — live corpora contain both (migration 025 note). The old
-    # strptime raised on ISO-T values and the loop logged a parse warning on
-    # every pass against a real corpus (2026-07-18 boot-test finding #4).
+    # optional) — live corpora contain both, so parsing must accept either.
     ts = datetime.fromisoformat(str(row[0]).replace(" ", "T").replace("Z", "+00:00"))
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
@@ -1606,25 +1567,15 @@ async def _retry_model_load_async(max_attempts: int = 10, interval_s: int = 60):
     )
 
 
-# Memory Sync promotion cadence. Was the grounding sweep's interval; the
-# grounding half of that loop is gone (2026-08-04) and only Memory Sync's
-# candidate promotion still rides this tick, so the env var name is kept
-# purely so an existing deployment's override keeps working.
+# Memory Sync promotion cadence. The env var name is kept as-is so an
+# existing deployment's override keeps working.
 _MEMORY_SYNC_SWEEP_INTERVAL_S: float = float(
     os.environ.get("CRAG_ANCHOR_GROUNDING_SWEEP_INTERVAL", "60")
 )
 
 
 async def _memory_sync_promotion_loop() -> None:
-    """Promote synced Memory Sync CANDIDATES whose assertions now pass locally.
-
-    2026-08-04: this was `_grounding_sweep_loop`, whose first half funnelled the
-    grounding_due=1 backlog into grounding_jobs via
-    grounding_resolve.sweep_flagged_claims. That half is deleted with the rest
-    of grounding (THE-LOOP's assertions replaced clock-derived liveness). The
-    Memory Sync promotion below always ran as an independent concern that merely
-    shared this loop's tick — it is now the loop's only job, hence the rename.
-    """
+    """Promote synced Memory Sync CANDIDATES whose assertions now pass locally."""
     loop = asyncio.get_event_loop()
     while True:
         try:
@@ -1634,8 +1585,7 @@ async def _memory_sync_promotion_loop() -> None:
             # idempotent: try_promote_candidate is a no-op unless at least one
             # assertion is passing and none is failing. A candidate whose
             # checks fail locally simply stays a candidate, visible in the
-            # inbox as a synced_candidate item (2026-08-03, migration 037:
-            # rewired off claim_layer.claim_rollup onto assertions directly).
+            # inbox as a synced_candidate item, driven by assertions directly.
             if _MEMORY_SYNC:
                 def _promote():
                     conn = get_db()
@@ -1707,7 +1657,7 @@ async def _capture_task_loop():
 # "every staging entry ages toward a terminal state... No infinite pending,
 # ever"). POST /disposition/drain existed but nothing called it — staging
 # rows past deadline never aged on their own. In-process function call
-# (never an HTTP self-POST). Env overrides (grounding_config house pattern):
+# (never an HTTP self-POST). Env overrides (llm_config house pattern):
 #   CRAG_ANCHOR_DISPOSITION_DRAIN_ENABLED (default 1)
 #   CRAG_ANCHOR_DISPOSITION_DRAIN_INTERVAL_SEC (default 3600, min clamp 60)
 def _drain_sweep_config() -> tuple:
@@ -1794,12 +1744,8 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_assertion_sweep_loop())  # THE-LOOP v2 step 2 — background reverify
         logger.info("assertion sweep loop started (interval=%ss batch=%d)",
                    _ASSERTIONS_SWEEP_INTERVAL_S, _ASSERTIONS_SWEEP_BATCH)
-    # 2026-08-04: grounding-v2 (Tier-A/B author/reground worker pool, its
-    # startup orphaned-job recovery, and the grounding half of the sweep loop)
-    # deleted outright with the /ground/* endpoints -- THE-LOOP v2's
-    # assertions model replaced clock-derived liveness. Memory Sync's
-    # candidate-promotion pass never depended on any of that; it only shared
-    # the sweep loop's tick, so it keeps its own unconditional task.
+    # Memory Sync's candidate-promotion pass is independent of the assertion
+    # sweep above; it runs its own unconditional task on its own tick.
     if _MEMORY_SYNC:
         asyncio.create_task(_memory_sync_promotion_loop())
     # REV 6/8 — in-process autonomic capture task. Stored (not fire-and-forget)
@@ -2181,7 +2127,7 @@ class UpdatePrincipleBody(BaseModel):
     id: int
     content: Optional[str] = None
     # Reject out-of-range confidence at the body-parse layer (FastAPI 422) rather than
-    # silently persisting garbage like 1.5 or -0.1 (defect found in 2026-05-28 verification).
+    # silently persisting garbage like 1.5 or -0.1.
     confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     tags: Optional[str] = None
 
@@ -2340,11 +2286,11 @@ def _check_db_integrity() -> dict:
 def _check_write_path() -> dict:
     """Synthetic WRITE probe — proves the write path is not wedged.
 
-    Every other check here is a READ. On 2026-07-31 the daemon's entire write
-    path was dead for 20+ minutes (a connection leaked mid-transaction held the
-    WAL write lock, so every writer got SQLITE_BUSY) while /health and every
-    read check stayed green: the outage was INVISIBLE to self-check. A read
-    proves the DB is reachable; only a write proves it is writable.
+    Every other check here is a READ, and a read-only outage is invisible to
+    them: a connection leaked mid-transaction can hold the WAL write lock and
+    return SQLITE_BUSY to every writer while /health and every read check
+    stay green. A read proves the DB is reachable; only a write proves it is
+    writable.
 
     Deliberately uses a SHORT busy_timeout (3s, vs the 15s of normal traffic):
     the probe must report a wedged lock quickly rather than block the checker
@@ -2574,10 +2520,9 @@ async def query_get_batch(body: GetBatchBody, request: Request):
                     ids,
                 ).fetchall()
             else:
-                # 2026-08-03 (migration 037): a "principle" is a rule-marked
-                # insight now. Filtering on is_rule keeps kind='principle'
-                # faithful — an id that resolves but isn't a rule reports
-                # not_found, same as before the collapse.
+                # A "principle" is a rule-marked insight. Filtering on
+                # is_rule keeps kind='principle' faithful — an id that
+                # resolves but isn't a rule reports not_found.
                 rows = conn.execute(
                     f"""SELECT id, project, content, tags, confidence,
                                rule_source_insights AS source_insights,
@@ -2952,18 +2897,14 @@ async def save_insight(body: SaveInsightBody, request: Request):
     t0 = time.perf_counter()
     loop = asyncio.get_event_loop()
 
-    # Legacy `insights_staged` provenance-poor tier REMOVED (2026-07-04): 233
-    # lifetime staged, 4% graduation, 79 stuck pending forever including
-    # high-value coordinator saves. Quality control = grounding v2 +
-    # verify/decay loops. The dedup guard (in
-    # _do_save_insight_fast) stays exactly as is.
+    # There is no provenance-poor staging tier -- the dedup guard (in
+    # _do_save_insight_fast) is the only quality gate on ordinary writes.
     #
-    # REV 3 (2026-07-17) adds a DIFFERENT, narrower staging tier: HARD
-    # write-path gate failures (schema/type/size, live-credential secret
-    # scan -- see write_gate.py) route to the NEW `insights_staging` table
-    # (migration 031/032, machine-readable `reason` column). This is not a
-    # resurrection of the old anti-pattern -- it only catches structurally
-    # invalid or dangerous writes, never provenance-poor ones (T_DIRECT).
+    # A narrower staging tier exists for HARD write-path gate failures
+    # (schema/type/size, live-credential secret scan -- see write_gate.py):
+    # these route to the `insights_staging` table (machine-readable `reason`
+    # column). It only catches structurally invalid or dangerous writes,
+    # never provenance-poor ones (T_DIRECT).
 
     # Fast path: dup check + INSERT + embed -- returns in ~80-150ms
     result, emb_bytes = await loop.run_in_executor(
@@ -4016,17 +3957,6 @@ async def arena_batch(body: ArenaBatchBody, request: Request):
     return result
 
 
-# ===========================================================================
-# 2026-08-07: `_ground_stats_v3()` DELETED — the last remnant of the Phase 25 /
-# Grounding-v2 "Grounded Memory" observability block. Its /ground/* endpoints
-# went 2026-08-04 with the rest of grounding-v2, leaving the helper with ZERO
-# callers repo-wide (verified by grep before removal), and two of its six stat
-# blocks (pass_rate_by_class, p4_decisiveness) read `grounding_history`, dropped
-# 2026-08-07. Claim liveness now comes from THE-LOOP v2 assertions
-# (db/assertions.py, GET /assertions, aggregates.build_systems.assertion_sweep).
-# ===========================================================================
-
-
 class CaptureEventBody(BaseModel):
     source: str                         # gate_failure|hook_block|ci_red|transcript_extract|manual
     payload: dict                       # arbitrary structured capture
@@ -4078,9 +4008,9 @@ def _authenticate_capture_event(request: "Request") -> Optional[JSONResponse]:
     # Compare BYTES, not str: hmac.compare_digest(str, str) is ASCII-only and
     # raises TypeError on non-ASCII input — starlette decodes header bytes as
     # latin-1, so a single >=0x80 byte in a forged header would turn 401 into
-    # an unhandled 500, and a non-ASCII configured token would be unusable
-    # (verification finding, 2026-07-17). UTF-8-encoding both sides keeps the
-    # constant-time property and makes the comparison total over all inputs.
+    # an unhandled 500, and a non-ASCII configured token would be unusable.
+    # UTF-8-encoding both sides keeps the constant-time property and makes
+    # the comparison total over all inputs.
     if not hmac.compare_digest(
         str(presented).encode("utf-8"), str(token).encode("utf-8")
     ):
@@ -4410,11 +4340,10 @@ async def object_claim(claim_id: int):
                 "SELECT insight_id AS id, role, weight FROM insight_claims WHERE claim_id=?",
                 (claim_id,),
             ).fetchall()]
-            # 2026-08-03 (migration 037): principle_claims was dropped with
-            # `principles` -- a rule-insight's claim links live in
-            # insight_claims now (parents_i already covers it going forward).
-            # Guarded so this legacy lineage endpoint degrades instead of
-            # 500ing on a pre-037-authored bookmark.
+            # A rule-insight's claim links live in insight_claims
+            # (parents_i already covers it); principle_claims is queried only
+            # if it still exists, so this lineage endpoint degrades instead
+            # of 500ing on a DB where that table is absent.
             parents_p = [dict(r) for r in conn.execute(
                 "SELECT principle_id AS id, role, weight FROM principle_claims WHERE claim_id=?",
                 (claim_id,),
@@ -4423,11 +4352,9 @@ async def object_claim(claim_id: int):
                 "SELECT entity, entity_type, canonical_entity_id FROM claim_entities WHERE claim_id=?",
                 (claim_id,),
             ).fetchall()]
-            # 2026-08-07: the `verdict_timeline` key is GONE. It read
-            # `grounding_history` (dropped with the retired grounding-v2
-            # storage) and had zero consumers repo-wide. The claim's own
-            # `last_verdict` / `last_checked_at` columns, already inside
-            # `claim` above, are the surviving liveness signal.
+            # There is no `verdict_timeline` key -- the claim's own
+            # `last_verdict` / `last_checked_at` columns (already inside
+            # `claim` above) are the liveness signal.
             return {
                 "ok": True,
                 "url": f"/o/claim/{claim_id}",
@@ -4565,12 +4492,9 @@ async def list_claims(
                                c.grounded_at, c.grounding_due, c.last_verdict,
                                (SELECT COUNT(*) FROM insight_claims ic WHERE ic.claim_id = c.id)
                                    AS insight_parents,
-                               -- 2026-08-03 (migration 037): principle_claims
-                               -- dropped with `principles`; a rule's claim
-                               -- links now live in insight_claims (a rule IS
-                               -- an insight). Historical principle-parent
-                               -- counts from before the collapse are not
-                               -- recoverable -- always 0 going forward.
+                               -- A rule's claim links live in insight_claims
+                               -- (a rule IS an insight); there is no
+                               -- separate principle_parents count.
                                0 AS principle_parents
                         FROM claims c
                         WHERE {id_where}
@@ -4587,12 +4511,9 @@ async def list_claims(
                                c.grounded_at, c.grounding_due, c.last_verdict,
                                (SELECT COUNT(*) FROM insight_claims ic WHERE ic.claim_id = c.id)
                                    AS insight_parents,
-                               -- 2026-08-03 (migration 037): principle_claims
-                               -- dropped with `principles`; a rule's claim
-                               -- links now live in insight_claims (a rule IS
-                               -- an insight). Historical principle-parent
-                               -- counts from before the collapse are not
-                               -- recoverable -- always 0 going forward.
+                               -- A rule's claim links live in insight_claims
+                               -- (a rule IS an insight); there is no
+                               -- separate principle_parents count.
                                0 AS principle_parents
                         FROM claims c
                         WHERE {where_sql}
@@ -4624,18 +4545,6 @@ async def list_claims(
     result = await loop.run_in_executor(None, _do)
     _log_request(request, "/claims", (time.perf_counter() - t0) * 1000)
     return result
-
-
-# 2026-08-04: /claims/contradictions DELETED. It served the retired
-# claim-vs-claim contradiction model (claim_contradictions table, dropped in
-# the same incident -- operator directive: "claim contradiction and such
-# features are part of the past"). Its only caller, the console's
-# Claims.tsx Contradictions tab, belongs to the console generation already
-# flagged for a ground-up rebuild -- not preserved here. The insight-level
-# semantic contradiction detector (db/contradiction.py, Phase 9) that backed
-# save_insight/distill and the audit(kind="contradictions")/clear_suspect/
-# arena MCP workflow was deleted in the same pass (~75% FP rate, operator
-# directive) -- see migration 041.
 
 
 @app.get("/claims/{claim_id}")
@@ -4679,10 +4588,9 @@ async def get_claim_detail(request: Request, claim_id: int):
                 (claim_id,),
             ).fetchall()]
 
-            # 2026-08-03 (migration 037): principle_claims + principles
-            # dropped -- a rule's claim parents live in insight_parents now
-            # (a rule IS an insight). Guarded so this legacy per-claim lineage
-            # view degrades instead of 500ing on old data.
+            # A rule's claim parents live in insight_parents (a rule IS an
+            # insight); principle_claims is queried only if it still exists,
+            # so this per-claim lineage view degrades instead of 500ing.
             principle_parents = [dict(r) for r in conn.execute(
                 """SELECT pc.principle_id AS id, pc.role, pc.weight,
                           substr(p.content, 1, 200) AS preview, p.project
@@ -4692,10 +4600,8 @@ async def get_claim_detail(request: Request, claim_id: int):
                 (claim_id,),
             ).fetchall()] if _table_exists(conn, "principle_claims") else []
 
-            # 2026-08-07: the `grounding_history` key is GONE (table dropped
-            # with the retired grounding-v2 storage). The console's Claims
-            # drawer rendered it and has been updated in the same change;
-            # `claim["verdict"]` above is the surviving per-claim liveness.
+            # There is no `grounding_history` key -- `claim["verdict"]`
+            # above is the per-claim liveness signal.
             return {
                 "ok": True,
                 "claim": claim,
@@ -4710,19 +4616,6 @@ async def get_claim_detail(request: Request, claim_id: int):
     result = await loop.run_in_executor(None, _do)
     _log_request(request, "/claims/{id}", (time.perf_counter() - t0) * 1000)
     return result
-
-
-# ---------------------------------------------------------------------------
-# Autonomous resolution (migration 028) — proposals + reversible resolutions
-# ---------------------------------------------------------------------------
-
-# TASK_TYPE_SEEDS + /inject_for_task + /admin/seed_task_clusters DELETED
-# 2026-08-03 (task_clusters feature, confirmed dead -- zero callers found in
-# the original rot audit). Touched here anyway because seed_task_clusters
-# wrote principle_id into task_clusters, a column pointing at the now-
-# dropped principles table with no remap (migration 037).
-
-
 
 
 @app.get("/entities")
@@ -4982,10 +4875,9 @@ def _query_entity_detail_sync(entity_type: str, entity: str) -> dict:
                ORDER BY i.created_at DESC LIMIT 50""",
             (entity, entity_type),
         ).fetchall()
-        # Rule (principle) backlinks — 2026-08-03 (migration 037): a rule is
-        # a rule-marked insight now; old principle_id values with no is_rule
-        # match (pre-collapse orphans) simply don't join, same honest
-        # degradation as the other entity_links joins above.
+        # Rule (principle) backlinks — a rule is a rule-marked insight, so
+        # any principle_id with no is_rule match simply doesn't join, same
+        # honest degradation as the other entity_links joins above.
         principle_rows = conn.execute(
             """SELECT el.principle_id AS id,
                       substr(p.content, 1, 120) AS snippet,
@@ -5456,7 +5348,7 @@ async def search_fanout(request: Request, q: str, limit: int = 8):
                     "subtitle": f"{r['type']} · {r['project']}",
                 })
 
-            # Principles (2026-08-03: rule-marked insights, migration 037)
+            # Principles are rule-marked insights (is_rule=1)
             try:
                 rows = conn.execute(
                     "SELECT id, substr(content,1,80) AS preview, project "
@@ -5891,8 +5783,8 @@ def _emit_node_edges(
             skey = add_node("session", sess_id, f"session {sess_label}")
             add_edge(this_key, skey, "session_member")
 
-        # ── promoted_to principle (2026-08-03: rule-marked insights) ────────
-        # A rule is now either THIS SAME insight (is_rule=1, no separate edge
+        # ── promoted_to principle ───────────────────────────────────────────
+        # A rule is either THIS SAME insight (is_rule=1, no separate edge
         # needed — the node already carries the flag) or, for a genuine
         # multi-source distillation, a NEW insight this one was superseded
         # into (rule_source_insights lists the originals). Only the latter
@@ -5916,8 +5808,8 @@ def _emit_node_edges(
         return this_key
 
     elif kls == "principle":
-        # 2026-08-03 (migration 037): a "principle" node is a rule-marked
-        # insight (is_rule=1) now — same id space, same table.
+        # A "principle" node is a rule-marked insight (is_rule=1) — same id
+        # space, same table.
         try:
             pid = int(id_)
         except ValueError:
@@ -6096,7 +5988,7 @@ async def query_graph(
                 return dict(row) if row else None
 
             def _load_principle(pid: int) -> Optional[dict]:
-                # 2026-08-03 (migration 037): a principle is a rule-marked insight.
+                # A principle is a rule-marked insight.
                 row = conn.execute(
                     "SELECT id, content, confidence, project, "
                     "rule_source_insights AS source_insights "
@@ -6638,10 +6530,9 @@ async def query_graph_global(
                 f"SELECT COUNT(*) FROM insights "
                 f"WHERE superseded_by IS NOT NULL AND {where_sql}", args
             ).fetchone()[0]
-            # 2026-08-03 (migration 037): only a genuine multi-source
-            # distillation carries rule_source_insights -- a single-insight
-            # promotion (the measured majority, 92%) is is_rule=1 in place,
-            # not a separate edge.
+            # Only a genuine multi-source distillation carries
+            # rule_source_insights -- a single-insight promotion is
+            # is_rule=1 in place, not a separate edge.
             total_promoted_edges = conn.execute(
                 "SELECT COUNT(*) FROM ("
                 "  SELECT rule_source_insights FROM insights "
@@ -6763,11 +6654,10 @@ async def query_roi(request: Request, days: int = 30, project: Optional[str] = N
             daily_rows = [dict(r) for r in conn.execute(daily_q, proj_args).fetchall()]
 
             # ── Per-role rollup ─────────────────────────────────────────────────
-            # Bug B2 fix (2026-05-29): old query did token_ledger LEFT JOIN insights
-            # ON i.session_id=tl.session_id — a many-to-one JOIN that fan-out
-            # inflated every SUM (→ 119,293,870,843 garbage tokens).
-            # Fix: use token_ledger.role directly (populated by /ingest/session_tokens
-            # and the backfill endpoint).  One row per session, no fan-out.
+            # Uses token_ledger.role directly (populated by /ingest/session_tokens
+            # and the backfill endpoint) rather than joining insights on
+            # session_id, which is a many-to-one join that fans out and
+            # inflates every SUM. One row per session, no fan-out.
             role_q = f"""
                 SELECT COALESCE(NULLIF(role, ''), '(unknown)') AS role,
                        COUNT(*) AS sessions,
@@ -6784,13 +6674,11 @@ async def query_roi(request: Request, days: int = 30, project: Optional[str] = N
             role_rows = [dict(r) for r in conn.execute(role_q, proj_args).fetchall()]
 
             # ── Per-epic rollup ─────────────────────────────────────────────────
-            # Bug C fix (2026-05-29): old query COUNT(DISTINCT i.session_id) returned
-            # 0 because insights.session_id was mostly NULL.
-            # Fix: join token_ledger via session_id to count real sessions per epic.
-            # session_meta is the authoritative session→project map; we use it to
-            # attribute sessions to epics via the insights.session_id foreign key.
-            # Historical insights with NULL session_id contribute to insight count
-            # but not to the session count — documented as best-effort heuristic.
+            # Joins token_ledger via session_id to count real sessions per
+            # epic, rather than COUNT(DISTINCT insights.session_id) — most
+            # insight rows have a NULL session_id, so that would undercount.
+            # Insights with NULL session_id still contribute to insight count
+            # but not to the session count — best-effort heuristic.
             epic_q = f"""
                 SELECT i.epic_tag,
                        COUNT(DISTINCT tl.session_id) AS sessions,
@@ -7237,8 +7125,8 @@ async def query_principles(
                 where_clauses.append("content LIKE ?")
                 params.append(f"%{q}%")
 
-            # where_clauses reference the (2026-08-03: rule-marked insight)
-            # table; prefix with p. for the join.
+            # where_clauses reference the insights table (a rule is a
+            # rule-marked insight); prefix with p. for the join.
             pwhere = [c.replace("project", "p.project") for c in where_clauses]
             pwhere = [c.replace("content", "p.content") for c in pwhere]
             pwhere = ["p.is_rule = 1"] + pwhere
@@ -7291,13 +7179,11 @@ async def principles_export(
     `compile_eligible=true` filters server-side to passing-only (what distill
     asks for); default false returns all active for observability callers.
 
-    2026-08-03 (migration 037): `principles` collapsed into rule-marked
-    insights (is_rule=1) and claim_health now comes from THE-LOOP v2's
-    assertions via aggregates._assertion_rollup — the SAME helper
-    build_rules/build_lineage use, so this export can never disagree with
-    `crag why`/`crag status` about one rule's health. Vocabulary changed from
-    fresh/stale/revalidating/unverified to passing/failing/unchecked/no-check;
-    render.js's eligibility check is updated in the same commit.
+    `principles` are rule-marked insights (is_rule=1); claim_health comes
+    from THE-LOOP v2's assertions via aggregates._assertion_rollup — the
+    SAME helper build_rules/build_lineage use, so this export can never
+    disagree with `crag why`/`crag status` about one rule's health.
+    Vocabulary is passing/failing/unchecked/no-check throughout.
     """
     t0 = time.perf_counter()
 
@@ -7387,9 +7273,8 @@ if _MEMORY_SYNC:
     async def sync_export(request: Request, since: str = "", limit: int = 500):
         """Export locally-true rule-insights + their assertion SPECS changed
         since `since` (a monotonic '<updated_at>|<id>' cursor). Org-agnostic
-        payload, no local paths, no verdicts (2026-08-03, migration 037 — see
-        memory_sync.py's module docstring). The CLI relays this to crag-cloud
-        for other devices."""
+        payload, no local paths, no verdicts (see memory_sync.py's module
+        docstring). The CLI relays this to crag-cloud for other devices."""
         t0 = time.perf_counter()
         device_id = _this_device_id()
         host = _device_identity.hostname()
@@ -7531,13 +7416,6 @@ async def query_entities(
     result = await loop.run_in_executor(None, _do)
     _log_request(request, "/query/entities", (time.perf_counter() - t0) * 1000)
     return {"ok": True, **result}
-
-
-# /query/task_clusters DELETED 2026-08-03 (task_clusters feature, confirmed
-# dead — zero callers found in the original rot audit; touched here anyway
-# because it referenced `principle_id`, a column pointing at the now-dropped
-# `principles` table with no remap. See /inject_for_task's deletion note
-# below for the full task_clusters removal.
 
 
 @app.get("/query/recall_events")
@@ -7851,10 +7729,9 @@ async def update_insight(body: UpdateInsightBody, request: Request):
 async def update_principle(body: UpdatePrincipleBody, request: Request):
     """Patch a principle's content / confidence / tags IN PLACE; re-embeds when content changes.
 
-    Closes the self-consistency gap discovered 2026-05-28: insights could be edited
-    (/update_insight) and superseded, but principles — the highest-trust layer, loaded
-    FIRST at pre-start — had no correction path at all (only /update embedding existed).
-    A drifted principle (stale topology, renamed service) could not be fixed by the agent.
+    Principles are the highest-trust layer, loaded FIRST at pre-start, so a
+    drifted principle (stale topology, renamed service) needs a correction
+    path parallel to /update_insight rather than requiring supersede.
     """
     t0 = time.perf_counter()
 
@@ -8614,11 +8491,10 @@ class EventBulkExpireBody(BaseModel):
 async def lifecycle_session_add(body: SessionAddBody):
     """Append (or enrich) a session diary entry. Returns {ok, id}.
 
-    Migration 029: when body.session_uuid is set, this UPSERTs the ONE
-    canonical `sessions` row for that session_uuid instead of always
-    inserting a new date-row — the fix for the fragmentation where a single
-    real Claude session accumulated multiple `sessions` rows (observed: 5
-    rows for one session_uuid on 2026-07-05, unjoinable to session_meta).
+    When body.session_uuid is set, this UPSERTs the ONE canonical `sessions`
+    row for that session_uuid instead of always inserting a new date-row —
+    a single real Claude session must never fragment into multiple
+    unjoinable `sessions` rows.
     Auto-captured columns (git_branch, commits_count, files_changed_count,
     wall_time_sec, auto_captured_at — written by /ingest/session_state) are
     NEVER touched here; this writer owns only the narrative columns.
@@ -9026,18 +8902,16 @@ async def coordinator_brief(project: str):
       last_session    — most recent session accomplished field (≤ 120 chars)
       token_nudge     — last 7-day token total for the project
 
-    2026-08-04: dropped grounding_flags (grounding_queue count) and
-    grounding_jobs (grounding_jobs count) -- both retired queues, deleted with
-    the rest of grounding-v2 / Phase 25 (THE-LOOP's assertions model is the
-    authority on claim liveness now).
+    THE-LOOP's assertions model is the sole authority on claim liveness;
+    there is no separate queue-depth signal here.
 
     Target < 200 ms (single DB connection, no LLM calls).
     """
     def _do():
         conn = get_db()
         try:
-            # Principles (2026-08-03: rule-marked insights, migration 037) —
-            # top 10 by confidence, excluding unverified synced candidates.
+            # Principles are rule-marked insights (is_rule=1) — top 10 by
+            # confidence, excluding unverified synced candidates.
             principle_rows = conn.execute(
                 """SELECT content FROM insights
                    WHERE is_rule = 1 AND (project = ? OR project IS NULL)

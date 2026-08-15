@@ -1,15 +1,15 @@
 # coding: utf-8
-# crag Anchor daemon runtime configuration — grounding LLM + cost governance.
+# crag Anchor daemon runtime configuration — background LLM + cost governance.
 # Every key below can be overridden by an
 # environment variable at process start; env always wins over this file.
 # This file ships with sane, currently-in-production defaults — editing it
-# (or setting the matching env var) is the ONLY way to change grounding LLM
-# behavior. Nothing grounding-related is hardcoded in Python outside this
-# seam (see db/grounding_config.py).
+# (or setting the matching env var) is the ONLY way to change background LLM
+# behavior. Nothing about it is hardcoded in Python outside this seam (see
+# db/llm_config.py).
 #
 # House style: additive-only, no destructive semantics. Missing keys/tables
-# fall back to the defaults baked into grounding_config.py, so an operator
-# can delete this whole file and the daemon keeps working unchanged.
+# fall back to the defaults baked into llm_config.py, so an operator can
+# delete this whole file and the daemon keeps working unchanged.
 
 # ---------------------------------------------------------------------------
 # [paths] + [sources].
@@ -49,74 +49,36 @@
 # myproject = "/home/me/src/myproject"
 
 # ---------------------------------------------------------------------------
-# 2026-08-07: the `[grounding]` section (max_attempts, worker_concurrency,
-# poll_interval_sec, min_call_interval_sec, sweep_interval_sec, sweep_batch)
-# was REMOVED. Every key configured the grounding-v2 job-queue worker
-# (grounding_queue_v2.drain_one_job + sweep_flagged_claims), deleted 2026-08-04;
-# its storage tables (grounding_jobs / grounding_queue / falsifiers /
-# grounding_history) were dropped 2026-08-07. Zero live consumers remain
-# (verified by grep). THE-LOOP v2's equivalent pacing knobs live in
-# `[assertions]` at the bottom of this file.
-#
-# `[grounding.llm]` below SURVIVES and is fully live: db/llm_client.py routes
-# every background LLM role through it, and db/capture/extractor.py reads
-# `author_max_tokens` for the autonomic-capture 'extract' role. It is the
-# provider/model seam, not grounding-pipeline config — do not delete it with
-# the pipeline. In particular the `provider = "openai"` line below is a
-# deliberate ToS-driven move OFF anthropic-oauth; grounding_config.py's
-# _DEFAULTS still fall back to "anthropic-oauth", so dropping this section
-# would SILENTLY re-enable the prohibited path.
+# [llm] — the provider/model seam every background LLM role routes through
+# (db/llm_client.py). db/capture/extractor.py reads `author_max_tokens` for
+# the 'extract' role. THE-LOOP v2's pacing knobs live in `[assertions]` at
+# the bottom of this file.
 # ---------------------------------------------------------------------------
 
-[grounding.llm]
-# Which backend authors/adjudicates grounding recipes.
-#   anthropic-oauth  — uses the local Claude Code OAuth token
-#                      (~/.claude/.credentials.json). Bills against the
-#                      CLAUDE SUBSCRIPTION WEEKLY LIMIT, not a metered API
-#                      key. THIS IS THE DEFAULT PATH.
+[llm]
+# Which backend to use.
+#   anthropic-oauth  — the local Claude Code OAuth token
+#                      (~/.claude/.credentials.json), billed against the
+#                      Claude subscription. Anthropic's Consumer Terms
+#                      prohibit using a Free/Pro/Max token in another
+#                      product/tool/service — do not use this provider for
+#                      background/automated roles.
 #   anthropic-api    — direct Anthropic API key (env:ANTHROPIC_API_KEY),
-#                      metered billing, isolates grounding off the weekly
-#                      subscription quota entirely.
+#                      metered billing.
 #   openai           — OpenAI-compatible chat completions API
-#                      (env:OPENAI_API_KEY), metered billing.
+#                      (env:OPENAI_API_KEY), metered billing. THIS IS THE
+#                      DEFAULT PATH, via OpenRouter.
 #   ollama-local     — a locally-hosted model via Ollama's OpenAI-compatible
 #                      /v1 endpoint. Zero marginal cost, zero quota risk.
-# Env: CRAG_ANCHOR_GROUNDING_PROVIDER
-# CHANGED 2026-07-27: was "anthropic-oauth", which authenticated grounding
-# with the Claude Code subscription OAuth token (~/.claude/.credentials.json)
-# from a separate process. Anthropic's Consumer Terms (enforced 2026-04-04)
-# prohibit using a Free/Pro/Max token "in any other product, tool, or
-# service". That was a live exposure, not hypothetical. DO NOT switch back.
+# Env: CRAG_ANCHOR_LLM_PROVIDER
 provider = "openai"
 
-# Primary (cheap-tier) model for routine authoring/adjudication.
-# Env: CRAG_ANCHOR_GROUNDING_MODEL
-# DeepSeek via OpenRouter — the Stage B wiring that was written against a
-# manual smoke test (deleted 2026-08-04 with claim_layer's authoring
-# pipeline) but which was never actually applied. Slugs verified against
-# OpenRouter's live /api/v1/models catalogue on 2026-07-27:
-#   deepseek-v4-flash  $0.140/M in, $0.280/M out, 1M ctx   <- primary
-#   deepseek-v4-pro    $0.435/M in, $0.870/M out, 1M ctx   <- escalation
-# v4-flash beats v3.2 ($0.269/$0.400, 164K ctx) on BOTH price and context,
-# so the intuitive "3.2 cheap / 4 strong" split is inverted by current
-# pricing — both tiers come from the v4 family instead (same prompt
-# behaviour, clean ~3x step up for the retry).
-# Paying cents beats the free tier: on OpenRouter ":free" variants the
-# payment is data retention/training, and these prompts carry source code.
+# Primary (cheap-tier) model.
+# Env: CRAG_ANCHOR_LLM_MODEL
+# DeepSeek via OpenRouter: deepseek-v4-flash $0.140/M in, $0.280/M out, 1M
+# ctx. Paying cents beats the free tier — OpenRouter ":free" variants train
+# on the traffic, and these prompts carry source code.
 model = "deepseek/deepseek-v4-flash"
-
-# Stronger model used for one retry when the primary model produces a hard
-# case (malformed recipe output, or an "uncertain" adjudication verdict).
-# Env: CRAG_ANCHOR_GROUNDING_ESCALATION_MODEL
-# MUST differ from `model` above — grounding_author.py gates escalation on
-# `escalation_model != active_model`, so collapsing them silently disables
-# the retry (verified: doing so fails 6 tests in
-# test_grounding_llm_config.py).
-escalation_model = "deepseek/deepseek-v4-pro"
-
-# Master switch for the escalation retry described above.
-# Env: CRAG_ANCHOR_GROUNDING_ESCALATION_ENABLED (1/0)
-escalation_enabled = true
 
 # Where the LLM client sends requests. For anthropic-oauth/anthropic-api this
 # is the vendor endpoint (or a self-hosted gateway); for ollama-local this is
@@ -124,59 +86,26 @@ escalation_enabled = true
 # Env: CRAG_ANCHOR_LLM_BASE_URL
 base_url = "https://openrouter.ai/api/v1"
 
-# Where credentials come from.
-#   oauth-credentials     — read ~/.claude/.credentials.json (Claude Code OAuth)
-#   env:ANTHROPIC_API_KEY — direct Anthropic API key
-#   env:OPENAI_API_KEY    — direct OpenAI API key
-#   env:OPENROUTER_API_KEY — OpenRouter key (env var, else db/.openrouter-token)
-#   none                  — no auth required (local Ollama)
-# Env: CRAG_ANCHOR_GROUNDING_AUTH_SOURCE
-# OpenRouter key resolves via $OPENROUTER_API_KEY, else the gitignored
-# token file (CRAG_ANCHOR_OPENROUTER_TOKEN_FILE -> _read_openrouter_token()).
-auth_source = "env:OPENROUTER_API_KEY"
-
-# Per-stage output token ceilings. Raised from the old hardcoded 2048/512/512
-# split to a uniform 4096 default (2026-07-05 economics review: 512 was
-# clipping longer recipes/corrections under real load).
-# Env: CRAG_ANCHOR_GROUNDING_AUTHOR_MAX_TOKENS / _ADJUDICATE_MAX_TOKENS / _CORRECTION_MAX_TOKENS
+# Output token ceiling for the 'extract' role.
+# Env: CRAG_ANCHOR_LLM_AUTHOR_MAX_TOKENS
 author_max_tokens = 4096
-adjudicate_max_tokens = 4096
-correction_max_tokens = 4096
 
-# Sampling temperature for all grounding LLM calls (deterministic by default
-# — grounding is a judgment task, not creative generation).
-# Env: CRAG_ANCHOR_GROUNDING_TEMPERATURE
+# Sampling temperature (deterministic by default — this is a judgment task,
+# not creative generation).
+# Env: CRAG_ANCHOR_LLM_TEMPERATURE
 temperature = 0.0
 
-# Whether to SEND `temperature` at all. Modern Anthropic models (sonnet-5,
-# haiku-4.5+) reject it with 400 "temperature is deprecated for this model",
-# so it is OMITTED by default. Set true only for providers that accept it
-# (openai / ollama-local). Env: CRAG_ANCHOR_GROUNDING_SEND_TEMPERATURE
-send_temperature = false
-
 # Per-call network timeout.
-# Env: CRAG_ANCHOR_GROUNDING_TIMEOUT_SEC
+# Env: CRAG_ANCHOR_LLM_TIMEOUT_SEC
 timeout_sec = 30
 
 # ---------------------------------------------------------------------------
-# 2026-08-07: the `[grounding.budget]` section (daily_budget_calls,
-# daily_budget_tokens, pause_on_budget) was REMOVED alongside `[grounding]`.
-# Its only enforcement point was grounding_queue_v2.drain_one_job()'s
-# pause-on-exceed gate, deleted 2026-08-04 — the keys have had zero readers
-# since, so leaving them here would have advertised a spend cap that nothing
-# enforces. grounding_config.py still exposes the three fields from its
-# _DEFAULTS for dataclass compatibility; they are inert.
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# [models] — Grounding v3 Claim Layer model roles (model doctrine, 2026-07-17).
-# Provider-AGNOSTIC, provider-UNIFORM: the ONE provider is [grounding.llm].provider
-# above; this section only selects a MODEL per named ROLE within that provider.
-# Roles: decompose | classify | author | verdict | adjudicate. Missing keys
-# fall back to the grounding primary model (decompose/classify/author) or the
-# escalation model (verdict/adjudicate) — delete this section and v3 still works.
+# [models] — per-role model selection. Provider-AGNOSTIC, provider-UNIFORM:
+# the ONE provider is [llm].provider above; this section only selects a
+# MODEL per named ROLE within that provider. A role with no entry falls back
+# to the primary model (db/llm_client.py::get_role_model).
 #
-# ROUTING ISOLATION (enforced in db/claim_layer.py assert_no_interactive_proxy):
+# ROUTING ISOLATION (enforced in db/llm_client.py assert_no_interactive_proxy):
 # background roles NEVER route via a local interactive-session proxy (the
 # guard refuses base_urls on the common local-proxy ports). For
 # anthropic-oauth, leave base_url unset so the SDK talks DIRECTLY to
@@ -184,28 +113,18 @@ timeout_sec = 30
 # a dedicated gateway / metered-key deployment.
 # ---------------------------------------------------------------------------
 [models]
-# Per-role model overrides. These MUST be valid slugs for the ACTIVE provider
-# ([grounding.llm].provider) — e.g. Claude slugs on anthropic-*, OpenRouter
-# slugs on an OpenAI-compatible gateway. To run grounding on a different
+# Per-role model overrides. Valid slugs for the ACTIVE provider
+# ([llm].provider) — e.g. Claude slugs on anthropic-*, OpenRouter slugs on
+# an OpenAI-compatible gateway. To run a role on a different
 # provider/model, DO NOT edit this shipped default — set it in a local,
 # gitignored overlay (db/stack.local.toml, or $CRAG_ANCHOR_STACK_OVERLAY),
-# which deep-merges over this file. See docs/grounding-provider-config.md.
-# Shipped defaults match the shipped provider above ("openai" via OpenRouter):
-# cheap tier for the high-volume, low-judgment stages, stronger tier for the
-# judgment stages. On a different provider, override per-role with slugs that
-# provider accepts (e.g. Claude slugs on anthropic-*).
-decompose = "deepseek/deepseek-v4-flash"
-classify  = "deepseek/deepseek-v4-flash"
-author    = "deepseek/deepseek-v4-flash"
-# Stronger tier for the judgment stages (semantic verdict + contradiction adjudication).
-verdict   = "deepseek/deepseek-v4-flash"
-adjudicate = "deepseek/deepseek-v4-pro"
-# Autonomic capture's mining role (docs/architecture.md REV 6/9/11) — cheap
-# tier, same routing-isolation guard as every other role (claim_layer.
-# assert_no_interactive_proxy). Falls back to the grounding primary model if
-# this key is absent.
+# which deep-merges over this file. A role with no entry here falls back to
+# [llm]'s primary model (db/llm_client.py::get_role_model).
+#
+# Capture's mining role, same routing-isolation guard as every role
+# (llm_client.assert_no_interactive_proxy).
 extract   = "deepseek/deepseek-v4-flash"
-# base_url: UNSET => defaults to [grounding.llm].base_url (and anthropic-oauth
+# base_url: UNSET => defaults to [llm].base_url (and anthropic-oauth
 # talks directly to api.anthropic.com).
 # base_url = "https://api.anthropic.com"
 
@@ -246,7 +165,7 @@ max_candidates_per_session_run = 20
 dedup_similarity = 0.92
 
 # Model used for the 'extract' role if [models].extract above is absent. Must
-# be valid for the active [grounding.llm].provider (shipped: OpenRouter).
+# be valid for the active [llm].provider (shipped: OpenRouter).
 # Env: CRAG_ANCHOR_CAPTURE_EXTRACT_MODEL_FALLBACK
 extract_model_fallback = "deepseek/deepseek-v4-flash"
 

@@ -143,11 +143,8 @@ function ClaimDrawer({ id, onClose }: { id: number; onClose: () => void }) {
             )}
           </div>
 
-          {/* 2026-08-07: the "grounding history" section was removed.
-              GET /claims/{id} no longer returns `grounding_history` — the table
-              was dropped with the retired grounding-v2 storage and its
-              producers were deleted 2026-08-04. The claim's own verdict chip
-              above is the surviving liveness signal. */}
+          {/* The claim's verdict chip above is the liveness signal; there is
+              no separate per-claim history to render. */}
         </div>
       )}
       {data && !data.ok && (

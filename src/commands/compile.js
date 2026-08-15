@@ -12,23 +12,11 @@ const { assertMigrateSafe } = require('../compile/migrate-guard');
 const { cliError, readFileOrExit, EXIT_USER, EXIT_INTERNAL, requireGovernance } = require('../cli-errors');
 const { validateFlags, wantsHelp, printFlagUsage } = require('../cli-args');
 
-// 2026-08-07 (third pass, same day): with only AGENTS.md left to compile,
-// a target REGISTRY is pointless indirection over a single hardcoded
-// output — src/compile/targets.js is deleted, and so is `--target`/`all`/
-// `list`/`--check`. --check (the CI drift gate) is gone too: it can only
-// ever report "in sync" now, because generateAgentsMd
-// (src/compile/agents-md.js) never rewrites an existing source file —
-// there is no derived artifact left that could drift FROM the source, so a
-// "compare source against derived output" command has nothing left to
-// compare.
-//
-// 2026-08-07 (fourth pass, same day): `crag compile scaffold` removed with
-// src/compile/scaffold.js — it shipped policing infrastructure
-// (sandbox-guard/circuit-breaker hooks, agent files, a CI playbook) into
-// user repos, the same enforcement shape the product moved away from. The
-// `--force` flag went with it (it only ever guarded scaffold overwrites).
-// `crag compile` now takes NO positional argument at all: it always writes
-// exactly AGENTS.md.
+// `crag compile` has a single hardcoded output, AGENTS.md, with no target
+// registry, no `--target`/`all`/`list`/`--check`, and no positional
+// argument. generateAgentsMd (src/compile/agents-md.js) never rewrites an
+// existing source file, so there is no derived artifact that could drift
+// from the source and nothing for a drift-check flag to compare.
 function compile(args) {
   validateFlags('compile', args, {
     boolean: ['--dry-run', '--verbose', '--force-fences', '--global'],
@@ -171,9 +159,8 @@ function compile(args) {
  * when inlining is off / unavailable / refused.
  */
 function maybeInlineGlobal(cwd, content, opts = {}) {
-  // `.crag/config.json` is no longer the harness-detection persistence file
-  // (src/compile/detect.js, deleted 2026-08-03) — this is its one remaining,
-  // unrelated use: an explicit opt-in flag a user sets by hand.
+  // `.crag/config.json` holds a single explicit opt-in flag the user sets
+  // by hand: `inlineGlobal`.
   let cfg = null;
   try {
     cfg = JSON.parse(fs.readFileSync(path.join(cwd, '.crag', 'config.json'), 'utf-8'));

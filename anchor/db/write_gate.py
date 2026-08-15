@@ -1,26 +1,21 @@
 # coding: utf-8
-"""Grounding v3 REV 3 — write-path governance.
+"""Write-path governance.
 
-"The same governance that gates code commits gates memory writes"
-(docs/architecture.md, REV 3, operator). Before migration 031/032 there was NO
-save-time gate at all beyond the near-dup guard: any string could enter the
-corpus. This module adds the gates that run BEFORE anything is written:
+The same governance that gates code commits gates memory writes: the gates
+below run BEFORE anything is written.
 
     schema gate (size/type sanity)  -> HARD, routes to insights_staging
     secret-pattern scan on content  -> HARD, routes to insights_staging
     dedup + lifecycle classification -> ADVISORY, annotates the response
 
 CRITICAL CONSTRAINT (read before touching provenance checks):
-apps/daemon/tests/test_staging_removal.py::T_DIRECT is a DELIBERATE, already-
-shipped operator decision (2026-07-04): low-provenance saves (no role, no
-source_file, no session_id) MUST insert DIRECTLY into `insights`, not a
-staging tier — the OLD `insights_staged` staging tier was removed because it
-had a 4% graduation rate and 79 rows stuck pending forever. The REV 3 brief
-asks for a "required provenance" schema-gate check; that requirement is
-implemented here as an ADVISORY signal only (surfaced in the response, never
-blocking) specifically to avoid resurrecting the exact anti-pattern the
-operator already tore out. This is a deliberate, documented deviation from a
-literal reading of the brief — see the docstring on `check_schema()`.
+apps/daemon/tests/test_staging_removal.py::T_DIRECT is a DELIBERATE operator
+decision: low-provenance saves (no role, no source_file, no session_id) MUST
+insert DIRECTLY into `insights`, never a staging tier — a prior
+`insights_staged` staging tier had a 4% graduation rate with rows stuck
+pending forever, and was removed for it. Provenance is surfaced here as an
+ADVISORY signal only (in the response, never blocking) so this gate cannot
+resurrect that anti-pattern — see the docstring on `check_schema()`.
 
 House style: pure functions, take an open sqlite3.Connection where needed,
 never raise to the save-path caller (fail-soft; a write_gate bug must never
@@ -64,11 +59,8 @@ _INVALIDATION_RE = re.compile(r"\b(?:supersedes|replaces)\s+#(\d+)\b", re.IGNORE
 
 # ---------------------------------------------------------------------------
 # Content secret-pattern scan — live CREDENTIAL VALUES, not command shapes.
-# (grounding_queue_v2._SECRET_PATTERNS, formerly the analogous guard for the
-# SHAPE of a read-only shell command about to run, was deleted 2026-08-04
-# with the rest of grounding-v2. This guard is unrelated and survives: it
-# guards insight TEXT about to be PERSISTED — the failure mode is a live
-# credential value landing in the memory corpus.)
+# Guards insight TEXT about to be PERSISTED — the failure mode is a live
+# credential value landing in the memory corpus.
 # ---------------------------------------------------------------------------
 _CONTENT_SECRET_PATTERNS: tuple = (
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
@@ -117,8 +109,8 @@ def check_schema(content: str, type_: str, tags: Optional[str],
                  role: Optional[str]) -> SchemaVerdict:
     """HARD gate: size caps + type constraint. Provenance (session_id /
     source_file / evidence-reference) is checked but recorded as ADVISORY
-    only — see module docstring for why this deliberately does not block
-    (T_DIRECT, 2026-07-04 staging-tier removal)."""
+    only — see module docstring (test_staging_removal.py::T_DIRECT) for why
+    this deliberately does not block."""
     content = content or ""
     if len(content.strip()) < MIN_CONTENT_LEN:
         return SchemaVerdict(ok=False, reason="schema_gate:content_too_short")
@@ -139,8 +131,7 @@ def check_schema(content: str, type_: str, tags: Optional[str],
         or (tags and "evidence:" in str(tags).lower())
     )
     if not has_provenance:
-        advisories.append("no session_id/source_file/evidence-ref — accepted per "
-                          "T_DIRECT (2026-07-04 staging-tier removal); provenance-poor")
+        advisories.append("no session_id/source_file/evidence-ref — accepted, provenance-poor")
     return SchemaVerdict(ok=True, provenance_present=has_provenance, advisories=advisories)
 
 

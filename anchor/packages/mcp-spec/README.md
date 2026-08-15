@@ -8,7 +8,7 @@ compatibility reference this descriptor.
 
 > **The descriptor is a generated artifact, and that is enforced.** The live
 > `apps/mcp/mcp-server.py` `tools/list` handler is the authoritative surface
-> (**22 tools**). `generate.py` spawns the server, reads its real `tools/list`
+> (**21 tools**). `generate.py` spawns the server, reads its real `tools/list`
 > response, and renders this file; `apps/mcp/tests/test_openmcp_spec_sync.py`
 > re-runs that render in CI and fails if the committed bytes differ. A tool
 > added, removed, renamed, re-described, or re-schema'd without a regeneration
@@ -30,30 +30,29 @@ compatibility reference this descriptor.
 | `update` | Patch an insight **or** principle in place (confidence = principle-only) |
 | `supersede` | Retire an insight **or** principle in favour of a winner (same kind) |
 | `arena` | Adjudicate contradicting ID groups (1..N pairs; dry_run first) |
-| `audit` | Review queues: `grounding` or `drift` (pattern required for drift) |
-| `grounding` | Grounded-memory triage: `audit` -> `check` -> `clear`, plus `jobs` / `history` / `stats` |
+| `audit` | `kind='drift'` stale-pattern scan (pattern required) |
 | `promote_insight` | 1 ID = promote to principle; 2+ IDs + content = distill |
 | `session_diary` | Append/read cross-session diary entries per project |
 | `project_context` | Get/set structured project context (branch, status, backlog) |
 | `events` | Pending-events queue: list/add/claim/complete/bulk_expire |
 | `cost_report` | Token/cost ledger report: totals, per-project breakdown, trend |
-| `brief` | One-call coordinator pre-flight: principles + events + grounding + ledger nudge |
+| `brief` | One-call coordinator pre-flight: principles + events + last session + ledger nudge |
 | `session_start` | Deterministic session-start context bundle (harness SessionStart hook) |
 | `session_end` | Deterministic session-end marker + payoff numbers (SessionEnd hook) |
 
 ### Not MCP tools — HTTP only
 
-Eight capabilities were **demoted out of the MCP surface on 2026-07-18** because
-every tool schema taxes every session's context. They are still fully supported;
+Eight capabilities are **kept out of the MCP surface** because every tool
+schema taxes every session's context. They are still fully supported;
 they are reached over the daemon's HTTP API (or the CLI/console on top of it),
 not as MCP tools: `recall_stats`, `recent_insights`, `health_check`
 (`GET /fail_mode_check`), `graph` (`/graph/siblings`, `/graph/neighbors`,
 `/graph/impact`), `engine_guide` (`GET /guide`, `GET /llms.txt`),
 `disposition_list`, `staging_triage`, `disposition_resolve` (the inbox surface).
 
-`suggest_tags` was folded into `save_insight` on 2026-07-27 — omit `tags` and
-the server suggests them from semantically similar insights. Its
-`/suggest_tags` HTTP endpoint remains.
+`suggest_tags` is folded into `save_insight` — omit `tags` and the server
+suggests them from semantically similar insights. Its `/suggest_tags` HTTP
+endpoint remains.
 
 These still appear in `db/capabilities.py` `TOOLS_MANIFEST` (flagged
 `"mcp": False`), which is the daemon's FULL self-describing surface and is
@@ -83,7 +82,8 @@ Three gates now cover this artifact, each catching a different drift class:
 | `apps/mcp/tests/test_mcp_smoke.py` | server ≠ the intended surface (a tool silently added/dropped) |
 | `db/tests/test_capabilities_manifest_sync.py` | capabilities manifest ≠ server (the `/guide` count lying) |
 
-All three run in the monorepo `.github/workflows/test.yml` anchor job (the
-nested `anchor/.github/workflows/ci.yml` was invisible to GitHub Actions —
-deleted 2026-08-03; its checks were migrated into the root workflow), which
-executes every `apps/mcp/tests/test_*.py` and `db/tests/test_*.py`.
+All three run in the monorepo `.github/workflows/test.yml` anchor job, which
+executes every `apps/mcp/tests/test_*.py` and `db/tests/test_*.py`. There is
+no nested `anchor/.github/workflows/ci.yml` — GitHub Actions only discovers
+workflow files at the repo root, so a nested one would be invisible; the
+root workflow is the single source of CI for this package.

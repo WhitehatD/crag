@@ -14,25 +14,19 @@ Design invariants:
 - FAIL-SOFT. A missing table or an unmigrated DB yields empty/degraded data
   with an explicit marker, never a 500. A fresh `crag-anchor up` on an empty DB
   must render, not crash (the evaluator's first-run path).
-- ONE VERDICT SOURCE (2026-08-03 cutover): "is this memory still true" is
-  answered by THE-LOOP v2's assertions model — the `assertions`/
-  `assertion_runs` tables (schema: db/migrations/036_assertions.sql), read
-  directly via `_assertion_rollup`/`_assertion_health` below (plain grouped
-  SQL — no need to go through db/assertions.py's helpers, which are shaped
-  for scheduling/authoring, not state-counting).
-- ONE RULE STORAGE (2026-08-03, migration 037): `principles` collapsed into
-  rule-marked insights (`insights.is_rule = 1`). Measured before cutting it
-  (brain insight #4198): 92% of promotions were exactly one insight copied
-  verbatim into a second table at a confidence score that was >=0.9 for
-  165/167 rows and discriminated nothing — a bookmark flag wearing a table's
-  clothes, not a distillation layer. A "principle" is now just an insight
-  with `is_rule=1`; genuine multi-source distillation (8% of cases) is the
-  existing supersede mechanism (N source insights superseded by one new
-  merged insight carrying `rule_source_insights`). `claim_layer` is no
-  longer accepted by bind() at all — Memory Sync v1's candidate display
-  (`_inbox_synced_candidates`) moved onto `assertions` directly (see
-  db/memory_sync.py's `candidate_state`), closing the last claim_layer
-  dependency this file had.
+- ONE VERDICT SOURCE: "is this memory still true" is answered by THE-LOOP
+  v2's assertions model — the `assertions`/`assertion_runs` tables (schema:
+  db/migrations/036_assertions.sql), read directly via
+  `_assertion_rollup`/`_assertion_health` below (plain grouped SQL — no need
+  to go through db/assertions.py's helpers, which are shaped for
+  scheduling/authoring, not state-counting).
+- ONE RULE STORAGE: `principles` is rule-marked insights
+  (`insights.is_rule = 1`) — not a separate table. Genuine multi-source
+  distillation is the supersede mechanism (N source insights superseded by
+  one new merged insight carrying `rule_source_insights`). Memory Sync v1's
+  candidate display (`_inbox_synced_candidates`) reads `assertions` directly
+  (see db/memory_sync.py's `candidate_state`) — `bind()` takes no
+  `claim_layer` kwarg; this module has no claim_layer dependency.
 
 The daemon owns HTTP concerns (executor offload, request logging). This module
 owns the data. `router` is included by engine_daemon.py with one line.
@@ -60,9 +54,7 @@ def bind(*, get_db, table_exists, assertions=None, memory_sync=None,
     `memory_sync` (db/memory_sync.py) backs `_inbox_synced_candidates`'s
     display verdict. `device_id` (Memory Sync v1) is optional; when present
     it is surfaced in build_overview(). No `claim_layer` kwarg — this module
-    has had no claim_layer dependency since migration 037; the no-op
-    compat kwarg that used to sit here (accepted and silently ignored) was
-    removed 2026-08-04 rather than kept for an already-updated caller."""
+    has no claim_layer dependency."""
     global _get_db, _table_exists, _assertions, _memory_sync, _device_id
     _get_db = get_db
     _table_exists = table_exists
@@ -211,11 +203,10 @@ def build_overview(conn, project: Optional[str] = None) -> dict:
     today's loop activity, last check time, coarse health. ONE round-trip for
     `crag status` and the console home.
 
-    THE-LOOP v2 shape (2026-08-03) — deliberately NO `trust_score` (a single
-    smoothed number that hid red assertions inside an average) and NO
-    persistent `needs_you` counter (a backlog widget that only grows). A
-    failing assertion is surfaced by id + receipt in /inbox, not folded into
-    a score here."""
+    Deliberately NO `trust_score` (a single smoothed number that hides red
+    assertions inside an average) and NO persistent `needs_you` counter (a
+    backlog widget that only grows). A failing assertion is surfaced by id +
+    receipt in /inbox, not folded into a score here."""
     proj_and = " AND project = ?" if project else ""
     proj_params: list = [project] if project else []
 
@@ -270,9 +261,8 @@ def _today_activity(conn, project: Optional[str]) -> dict:
     `captured` counts straight from `insights` (every save lands there
     directly — "capture is sacred", THE-LOOP v2), not the write-rejection
     quarantine `insights_staging`. `verified` counts assertion_runs that
-    actually PASSED today (real re-verification activity), not frozen
-    `claims.last_verdict` rows (that table's write path has been off since
-    2026-07-31).
+    actually PASSED today (real re-verification activity), not
+    `claims.last_verdict` rows — that table has no live write path.
 
     `promoted` counts rule-insights whose `updated_at` is today — this is
     imprecise for a same-day content edit to an existing rule (which also
@@ -403,15 +393,9 @@ def build_projects(conn) -> dict:
 def build_inbox(conn, project: Optional[str] = None, limit: int = 100) -> dict:
     """Everything that needs a human, unified. Each item is kind-prefixed and
     self-describing (title + why + evidence + actions) so the CLI, console, and
-    cloud render it without kind-specific branching.
-
-    The retired grounding-v2 worker's `resolution_proposals` (1255 pending rows
-    found frozen in the corpus, 2026-08-03 audit) and the dead-by-nesting
-    `claim_contradictions` table (243 rows) are DROPPED from this surface,
-    not migrated: mixing 1200+ stale rows about a retired verdict model into
-    a "needs you" list would drown the one signal that matters (failing
-    assertions) in noise nobody can action. They remain queryable directly
-    in the DB for a one-time operator cleanup pass; see docs/current-state.md."""
+    cloud render it without kind-specific branching. The one signal that
+    matters is a failing assertion — nothing here dilutes it with noise
+    nobody can action."""
     items: list = []
     items += _inbox_red_assertions(conn, project)
     items += _inbox_dispositions(conn, project)
@@ -430,11 +414,10 @@ def _inbox_red_assertions(conn, project: Optional[str]) -> list:
     distinctly from a check that regressed after previously passing.
 
     The `i.status = 'active'` filter is NOT optional: it is the same filter
-    `_assertion_health` applies, and without it /overview's red_list.size and
-    this list disagree (found live 2026-08-03 — an archived test-artifact
-    insight's failing assertion appeared here but not in the count). An
-    archived memory's check must not raise an alarm about a memory nobody
-    holds anymore."""
+    `_assertion_health` applies. Without it, an archived insight's failing
+    assertion can appear here while /overview's red_list.size (which does
+    apply the filter) disagrees — an archived memory's check must not raise
+    an alarm about a memory nobody holds anymore."""
     if not (_table_exists(conn, "assertions") and _table_exists(conn, "insights")):
         return []
     sql = (
@@ -481,12 +464,11 @@ def _inbox_dispositions(conn, project: Optional[str]) -> list:
     drain-SLA sweep is stuck, not that a human owes a decision (that shows in
     build_systems' capture-depth block instead).
 
-    This is NOT the old "capture is sacred" violation it might look like:
-    `insights_staging` no longer gates ordinary agent saves (that changed
-    2026-07-04, confirmed in engine_daemon.py's write path — a normal
-    save_insight call lands directly in `insights`). What still routes here is
-    a HARD-gate rejection (schema violation, secret-scan hit) or an external
-    capture-event ingestion — a safety quarantine, not a bureaucracy queue."""
+    This is not a "capture is sacred" violation: `insights_staging` does not
+    gate ordinary agent saves — a normal save_insight call lands directly in
+    `insights`. What routes here is a HARD-gate rejection (schema violation,
+    secret-scan hit) or an external capture-event ingestion — a safety
+    quarantine, not a bureaucracy queue."""
     if not _table_exists(conn, "insights_staging"):
         return []
     sql = ("SELECT id, source, project, reason, tier, deadline, created_at "
@@ -520,10 +502,8 @@ def _inbox_synced_candidates(conn, project: Optional[str]) -> list:
     re-prove, surfaced in Needs You so the operator sees what another device
     is asserting that hasn't been proven locally yet.
 
-    2026-08-03 (migration 037): rewired off claim_layer.claim_rollup onto
-    `_memory_sync.candidate_state`, which reads THIS insight's own assertions
-    directly (passing here / failing here / unverified-here) — closing the
-    last claim_layer dependency this file had."""
+    `_memory_sync.candidate_state` reads THIS insight's own assertions
+    directly (passing here / failing here / unverified-here)."""
     if not (_table_exists(conn, "insights") and _has_column(conn, "insights", "sync_status")):
         return []
     sql = ("SELECT id, content, project, origin_device_id, origin_hostname, "
@@ -599,12 +579,10 @@ def build_rules(conn, project: Optional[str] = None) -> dict:
     compiled rules, until they pass local grounding ('truth does not sync').
 
     Field names (`principle_id`, `claim_health`, `fresh_fraction`,
-    `claims_summary`, `stale`) are unchanged from the pre-2026-08-03
-    principles-table version so `crag why`/`crag status`/the console don't
-    need a parallel rewrite; only the MEANING and the verdict vocabulary
-    changed — `claim_health` takes the values passing | failing | unchecked |
-    no-check (THE-LOOP v2), never fresh/stale/revalidating/axiomatic, and
-    `principle_id` is now literally the backing insight's id."""
+    `claims_summary`, `stale`) are kept stable so `crag why`/`crag status`/
+    the console read one contract regardless of storage shape.
+    `principle_id` is the backing insight's id. `claim_health` takes the
+    THE-LOOP v2 values passing | failing | unchecked | no-check."""
     # is_rule is the gate for "any rules exist at all" pre-037; confidence
     # predates rules by many migrations but a maximally-minimal fail-soft
     # fixture (a bare insights table, no recent migrations at all) can lack
@@ -659,15 +637,11 @@ def build_lineage(conn, kind: str, item_id: int) -> dict:
     names any leg the schema can't supply (so the UI can label the missing rung
     honestly rather than imply a broken chain).
 
-    The `claims` leg (insight_claims -> claims table) is UNCHANGED legacy
-    history from the pre-assertions grounding-v3 generation — still queryable,
-    not rewired here; Phase 3.5 adds an assertion-run leg alongside it
-    (additive), not a replacement. `principle_claims` (the old principle-side
-    half of that legacy link) was dropped with `principles` — a rule's claim
-    links live in `insight_claims` now, same table an ordinary insight uses,
-    since a rule IS an insight. 2026-08-07: the per-claim `grounding` sub-leg
-    was dropped with the `grounding_history` table (retired grounding-v2
-    storage) — a claim's liveness now comes from `last_verdict` alone.
+    The `claims` leg (insight_claims -> claims table) is read-only history,
+    not rewired here; an assertion-run leg is not yet added alongside it. A
+    rule's claim links live in `insight_claims`, same table an ordinary
+    insight uses, since a rule IS an insight. A claim's liveness comes from
+    `last_verdict` alone.
 
     The `principle` leg: for an insight, either the SAME insight (if it is
     itself is_rule=1 — the majority case, promoted in place) or the insight it
@@ -712,9 +686,8 @@ def build_lineage(conn, kind: str, item_id: int) -> dict:
     if kind == "insight" and not sid:
         gaps.append("insight has no session_id (captured pre-lineage)")
 
-    # Claim leg (LEGACY — insight_claims covers a rule-insight the same way it
-    # covers any insight). The per-claim history sub-leg died with
-    # grounding_history (2026-08-07); `verdict` is the surviving liveness field.
+    # Claim leg (read-only history — insight_claims covers a rule-insight the
+    # same way it covers any insight). `verdict` is the liveness field.
     claims = []
     if _table_exists(conn, "claims") and _table_exists(conn, "insight_claims"):
         crows = conn.execute(
@@ -789,26 +762,16 @@ def build_systems(conn) -> dict:
     zeros with an explicit `available:false`, never a raise."""
     out: dict = {"generated_at": _now_iso()}
 
-    # 2026-08-07: `grounding_queue_legacy` + `grounding_throughput_legacy`
-    # REMOVED. They read `grounding_jobs` / `grounding_history`, the last
-    # storage leftovers of the retired grounding-v2 pipeline (producers deleted
-    # 2026-08-04, tables dropped 2026-08-07). Both blocks were already behind a
-    # permanently-false `_table_exists` guard once the tables went, so keeping
-    # them would have reported a healthy-looking `available:false` forever
-    # instead of admitting the machinery is gone. `assertion_sweep` below is the
-    # CURRENT verification throughput surface and the only one now.
-
-    # THE-LOOP v2 assertion sweep — the CURRENT verification engine. Runs
+    # THE-LOOP v2 assertion sweep — the verification throughput surface. Runs
     # executed in the last 24h, their outcome split, and the live red count.
     #
     # red_count MUST use the exact same corpus-wide rollup _assertion_health
-    # uses (which joins insights.status='active') — a regression found live
-    # 2026-08-03: this block used to count `assertions WHERE state='failing'`
-    # with NO status filter, so an archived insight's failing assertion was
-    # counted here but correctly excluded from /overview's red_list.size and
-    # /inbox's red-assertion list. Three surfaces reporting a red count and
-    # one of them disagreeing is exactly the bug this module's own docstring
-    # says it structurally prevents — reuse the helper, never re-derive.
+    # uses (which joins insights.status='active'), never re-derived: a bare
+    # `assertions WHERE state='failing'` with no status filter counts an
+    # archived insight's failing assertion here while /overview's
+    # red_list.size and /inbox's red-assertion list correctly exclude it —
+    # three surfaces reporting a red count that disagree is exactly the bug
+    # this module's own docstring says it structurally prevents.
     sweep = {"available": False, "runs_24h": 0, "outcome_24h": {}, "red_count": 0}
     if _table_exists(conn, "assertion_runs"):
         sweep["available"] = True
@@ -825,8 +788,8 @@ def build_systems(conn) -> dict:
     out["assertion_sweep"] = sweep
 
     # Embedding lag: active rows lacking an embedding (the backfill backlog).
-    # 2026-08-03: principles_missing is now a SUBSET of insights_missing (a
-    # rule IS an insight), not a disjoint count.
+    # principles_missing is a SUBSET of insights_missing (a rule IS an
+    # insight), not a disjoint count.
     embedding = {"available": False, "insights_missing": 0, "principles_missing": 0}
     if _table_exists(conn, "insights"):
         embedding["available"] = True

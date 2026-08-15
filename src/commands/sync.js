@@ -383,12 +383,11 @@ async function syncMemory(args) {
   const creds = readCredentials();
   if (!creds || !creds.token) return memorySoftError('not logged in. Run crag login first.', asJson);
 
-  // THE-LOOP v2 (2026-08-03): /overview dropped trust_score/needs_you in favor
-  // of verification{pass_rate,...}/red_list. crag-cloud's snapshot schema is a
-  // separate service this build doesn't touch — keep the wire-compatible
-  // trust_score shape alive (computed from the new source) so an existing
-  // cloud consumer doesn't silently start receiving `undefined`, while also
-  // sending the new fields so cloud can migrate onto them when ready.
+  // /overview reports verification{pass_rate,...}/red_list, not a single
+  // trust_score. crag-cloud's snapshot schema is a separate service this
+  // build doesn't touch, so this computes a wire-compatible trust_score
+  // shape from the new source for existing cloud consumers, while also
+  // sending the new fields for cloud to migrate onto when ready.
   const v = overviewResp.verification;
   const trustScore = v && typeof v.pass_rate === 'number'
     ? { value: v.pass_rate, verified: v.passing, active_claims: v.passing + v.failing }
@@ -463,9 +462,9 @@ function memorySoftError(message, asJson) {
 // here, in this repo's .crag/sync-state.json:
 //
 //   exportCursor — the ENGINE's own high-water mark over rule-marked
-//                  insights(updated_at, id) on THIS device (2026-08-03:
-//                  migration 037 collapsed `principles` into
-//                  `insights.is_rule=1`). Passed back as `?since=` on the
+//                  insights(updated_at, id) on THIS device (a rule is an
+//                  insight with `is_rule=1`; there is no separate
+//                  `principles` table). Passed back as `?since=` on the
 //                  next `GET /sync/export`.
 //   pullCursor   — the RELAY's plain bigserial row-id watermark over
 //                  memory_sync_payloads, scoped to (org, this device).

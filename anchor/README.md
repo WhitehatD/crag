@@ -99,7 +99,7 @@ The engine is headless; surfaces render the read-model.
 - **Embedded console** — ONE app, data-driven nav from `/console/modules`. A
   module seam lets an operator instance append its `infra` module without a
   fork. Embeds via a contract (`?embed=1` + `postMessage` + `frame-ancestors`
-  from env). *(Shipped, live 2026-07-18.)*
+  from env). *(Shipped, live.)*
 - **crag CLI cockpit** — `crag status` / `crag inbox` / `crag why <id>` read the
   aggregates; `crag sync --memory` pushes an overview+rules snapshot to
   app.crag.sh. *(On `feat/memory-seam`; ships in the next `@whitehatd/crag`
@@ -155,21 +155,21 @@ that are derived from verified reality, not vibes.
 
 ## MCP surface
 
-**22 tools** — recall (`recall`, `recall_principle`, `recall_by_entity`,
+**21 tools** — recall (`recall`, `recall_principle`, `recall_by_entity`,
 `list_principles`), knowledge capture (`save_insight` — tags are suggested
 server-side when omitted), lifecycle (`get`, `verify`, `update`, `supersede`,
-`promote_insight`), governance queues (`audit`, `arena`,
-`grounding`), session state (`session_diary`, `project_context`, `events`,
-`brief`, `session_start`, `session_end`), telemetry (`cost_report`,
-`add_token_record`), and governance export (`principles_export`).
+`promote_insight`), governance queues (`audit`, `arena`), session state
+(`session_diary`, `project_context`, `events`, `brief`, `session_start`,
+`session_end`), telemetry (`cost_report`, `add_token_record`), and
+governance export (`principles_export`).
 
-Eight capabilities are **HTTP-only, not MCP tools**: they were demoted from the
-MCP surface on 2026-07-18 because every tool schema taxes every session's
-context. Reach them over the daemon API instead — `recall_stats`,
-`recent_insights`, `health_check` (`GET /fail_mode_check`), `graph`
-(`/graph/*`), `engine_guide` (`GET /guide`, `GET /llms.txt`),
-`disposition_list`, `staging_triage`, `disposition_resolve` (the inbox
-surface). `suggest_tags` was folded into `save_insight` on 2026-07-27.
+Eight capabilities are **HTTP-only, not MCP tools**: every tool schema taxes
+every session's context, so these stay off the MCP surface. Reach them over
+the daemon API instead — `recall_stats`, `recent_insights`, `health_check`
+(`GET /fail_mode_check`), `graph` (`/graph/*`), `engine_guide` (`GET /guide`,
+`GET /llms.txt`), `disposition_list`, `staging_triage`,
+`disposition_resolve` (the inbox surface). `suggest_tags` is folded into
+`save_insight` — omit `tags` and it is suggested server-side.
 
 The descriptor at
 [packages/mcp-spec/openmcp.json](packages/mcp-spec/openmcp.json) is generated

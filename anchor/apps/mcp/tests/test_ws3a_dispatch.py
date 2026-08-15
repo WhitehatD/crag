@@ -6,9 +6,9 @@ _daemon_request to capture (method, path, body), and asserts:
   - verify(kind=principle) dispatches to /verify_principle
   - update(kind=insight, confidence=...) returns a validation error (no HTTP)
   - promote_insight with 3 ids and no content returns an error (no HTTP)
-  - grounding(action='clear') without claim_id returns an error (no HTTP)
   - arena single-pair call forwards provenance to /arena_batch
   - get / audit / supersede dispatch to the right endpoints
+  - audit only accepts kind='drift'; any other kind is a clean error, no HTTP
 
 Exit codes: 0 = all pass, 1 = any failure.
 
@@ -127,29 +127,6 @@ check("promote_insight empty ids -> error, no HTTP",
       r.get("ok") is False and not CALLS, f"{r} calls={CALLS}")
 
 # ---------------------------------------------------------------------------
-print("\n== grounding validation + dispatch ==")
-CALLS.clear()
-r = run(mcp.do_grounding("clear", claim_kind="insight"))
-check("grounding(clear) without claim_id -> error, no HTTP",
-      r.get("ok") is False and "claim_id" in r.get("error", "") and not CALLS,
-      f"{r} calls={CALLS}")
-CALLS.clear()
-r = run(mcp.do_grounding("audit", project="infra"))
-check("grounding(audit) -> GET /ground/audit with limit ALWAYS forwarded (WS5 fix)",
-      CALLS and CALLS[0][0] == "GET" and CALLS[0][1] == "/ground/audit?limit=25&project=infra",
-      str(CALLS))
-CALLS.clear()
-r = run(mcp.do_grounding("check", claim_kind="principle", claim_id=12))
-check("grounding(check) -> GET /ground/check",
-      CALLS and CALLS[0][1] == "/ground/check?claim_kind=principle&claim_id=12", str(CALLS))
-CALLS.clear()
-r = run(mcp.do_grounding("clear", claim_kind="insight", claim_id=12,
-                         resolution="dismissed", reason="structural claim"))
-check("grounding(clear) -> POST /ground/clear with resolution",
-      CALLS and CALLS[0][0] == "POST" and CALLS[0][1] == "/ground/clear"
-      and CALLS[0][2]["resolution"] == "dismissed", str(CALLS))
-
-# ---------------------------------------------------------------------------
 print("\n== arena provenance forwarding ==")
 CALLS.clear()
 r = run(mcp.do_arena([[11, 22]], "recency", dry_run=True,
@@ -191,9 +168,8 @@ check("audit(drift) -> POST /audit_drift",
       and CALLS[0][2]["pattern"] == "198.51.100.", str(CALLS))
 CALLS.clear()
 r = run(mcp.do_audit("grounding", project="infra"))
-check("audit(grounding) -> GET /ground/audit (alias to do_grounding('audit'))",
-      CALLS and CALLS[0][0] == "GET" and CALLS[0][1].startswith("/ground/audit")
-      and "project=infra" in CALLS[0][1], str(CALLS))
+check("audit(bogus kind) -> clean error, no HTTP (guards the dispatch default)",
+      r.get("ok") is False and "drift" in r.get("error", "") and not CALLS, f"{r} calls={CALLS}")
 
 CALLS.clear()
 r = run(mcp.do_supersede("principle", 1, 2, reason="drifted"))

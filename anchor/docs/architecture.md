@@ -42,13 +42,14 @@ db/engine.db                  ← SQLite in WAL mode. Single file, plus
 
 ## 2. Memory model
 
-Two trust layers plus a claims substrate:
+Two trust layers plus the verification substrate:
 
 | Layer | Table | Trust semantics |
 |---|---|---|
 | **Insights** | `insights` | Raw memories (gotchas, patterns, decisions). Confidence starts ~0.5, moves with `verify` (+0.1 / -0.2), decays when unused. |
-| **Principles** | `principles` | Distilled, high-trust rules. Seeded at 0.9 by promotion; gentler verify deltas (+0.05 / -0.1). Loaded first at session pre-flight; they override conflicting raw insights. |
-| **Claims** | `claims` + `insight_claims` / `principle_claims` | Atomic, testable decompositions of the above — the verification substrate (§4). |
+| **Principles** | is_rule=1 insights (migration 037 collapsed the standalone `principles` table) | Distilled, high-trust rules. Seeded at 0.9 by promotion; gentler verify deltas (+0.05 / -0.1). Loaded first at session pre-flight; they override conflicting raw insights. |
+| **Assertions** | `assertions` + `assertion_runs` (append-only) + `assertion_anchors` (migration 036) | Executable checks authored **in-band by the agent that just proved them**, at save time — the real verification substrate (§4). No server-side decomposer. |
+| **Claims** | `claims` + `insight_claims` | Read-only history. `_claim_verdict`/`claim_rollup` (`db/claim_layer.py`) serve the console's Claims view and the insight-detail drawer; nothing writes a new row. |
 
 Auto-promotion: the daemon promotes an insight to a principle when confidence
 ≥ 0.85 with ≥ 3 verifies and a positive streak (see the lifecycle loops in
@@ -68,65 +69,58 @@ all-MiniLM-L6-v2 embeddings (via fastembed/onnxruntime, model cached in
 `model-cache/`) + BM25 full-text + confidence weighting. Matching principles
 ride along with insight hits.
 
-Every hit carries a **liveness block**: `fresh | aging | unverified |
-revalidating | stale`, derived from when the claim was last grounded vs its
-volatility TTL. Agents are expected to discount `stale`/`revalidating` hits.
-Recall of an aging/stale hit *enqueues a grounding job* for it
-(recall-as-trigger): hot memories stay verified because using them re-tests
-them.
+Every assertion is one of four states, all mechanical, none derived from a
+clock (`docs/THE-LOOP.md` "Truth semantics"): **passing** (ran, passed, shown
+with when it last ran) / **failing** (ran, failed — bannered, never
+delivered as true) / **unchecked** (has a check that has never run) /
+**no-check** (story: recallable, never presented as verified). **No TTL,
+ever** — an assertion's state changes only on a run, never on age alone.
 
-## 4. Claim layer (`db/claim_layer.py`)
+**Access refreshes.** `POST /recall` and `GET /assertions` both enqueue
+re-runs for the assertions belonging to the insights they touched
+(`assertions.for_insight_ids` → `_run_and_record_batch`,
+`apps/daemon/engine_daemon.py`), always async, never in the recall hot path.
+A separate continuous sweep (`assertions.due_for_reverify`) picks up
+everything else on a rolling basis, deduplicated by `substrate_fp` so N
+assertions about one unchanged file cost one grep. Concurrent batches cannot
+double-run the same assertion — an in-process claim-and-run guard
+(`_INFLIGHT_ASSERTION_IDS` + lock) makes the first batch to claim a row own
+it. Hot memories stay honest because using them re-tests them; memory nobody
+touches costs nothing and the continuous sweep covers it anyway.
 
-An insight is a narrative; verification runs on atoms. The post-save async
-pipeline:
+## 4. Assertion substrate (`db/assertions.py`, `db/checks.py`)
 
-1. **Decompose** — LLM role `decompose` splits the text into atomic claim
-   drafts (fail-soft: on failure, one summary claim).
-2. **Classify** — rules first, LLM (`classify`) last, into a **closed P1–P5
-   taxonomy**:
-   - **P1 mechanical** — read-only shell check `{cmd, expect}`
-   - **P2 documentary** — source anchor `{file, load-bearing substrings}`
-   - **P3 temporal** — event assertion vs local ground truth
-   - **P4 semantic** — evidence-bundle recipe `{sources[], question}` → LLM verdict
-   - **P5 axiomatic** — preference/decision/history; terminal, never queued
-3. **Author** — for P1/P4, an LLM (`author`) writes the executable predicate
-   spec. P1 commands are validated against the same read-only guard the
-   executor enforces.
-4. **Canonicalize + link** — claims are hashed, deduped into a shared pool,
-   and linked to their parent insight/principle.
+An insight is a narrative; verification runs on **assertions** — executable
+checks authored **in-band by the agent that just proved them**, in the same
+`save_insight` call, with no server-side decomposer and no classification
+step (`docs/THE-LOOP.md` §"The unit: an assertion, not a note"). Migration
+036 (`assertions` + append-only `assertion_runs` + `assertion_anchors`).
 
-Rollup: parent claim-health is computed from its linked claims' verdicts —
-a principle whose claims roll up fresh is *compile-eligible* for
-`crag distill` (`/principles/export`, `principles_export` behavior tested in
+The only taxonomy axis is *who runs the check* — mechanical (the executor,
+free, deterministic) vs judged (an LLM reading named, gathered evidence,
+costs a key). Dispatch (`checks.KINDS`): `file_contains`, `config_key`,
+`port`, `http`, `git_history`, `command_output` (mechanical) and `judged`.
+Grammar is constrained by design — no free-form shell from the save path: the
+five mechanical file/config/port/http/git kinds are parameterized templates,
+never interpolated code; `command_output` is a read-only allowlist with a
+required output assertion, never a bare exit-0.
+
+**Birth-run.** The executor runs every authored assertion once, outside any
+write transaction, immediately at save. A malformed spec bounces back with
+the evidence attached — "you just saved something reality disagrees with" —
+never blocking the save itself (capture is sacred).
+
+Rollup: `/principles/export?compile_eligible=true` filters to principles
+whose linked claim/assertion health is `passing` — a rule with no assertions
+exports `claim_health='no-check'` and does not compile. That is the evidence
+gate working as designed, not a bug (tested in
 `apps/daemon/tests/test_principles_export_drain.py`).
 
 Routing isolation (`assert_no_interactive_proxy`): background LLM roles must
 never ride an interactive session's local proxy; they use the configured
-provider directly (§7).
+provider directly (§6).
 
-## 5. Grounding (v2 queue + v3 adjudication)
-
-- **Queue** (`db/grounding_queue_v2.py`, `grounding_jobs` table): durable,
-  deduplicated jobs (`enqueue_job` is INSERT OR IGNORE on pending). Fed by
-  recall-as-trigger (hot claims) and a periodic sweep (cold claims past their
-  volatility TTL).
-- **Workers**: an in-daemon async pool drains jobs — runs the falsifier steps
-  **read-only** (a forbidden-command guard is enforced at authoring time and
-  again at execution, defence-in-depth), gathers evidence, and for P4 claims
-  asks an LLM (`verdict`, escalating to `adjudicate` on hard cases) to judge.
-- **History** (`grounding_history`): every job leaves a full reasoning trail —
-  commands run, evidence, verdict, chain-of-thought, recipe version. Surfaced
-  via `grounding(action="history"|"jobs"|"stats")`.
-- **Doctrine: detection ≠ resolution.** Grounding *flags* drift; it never
-  auto-demotes. Resolution (verify / update / supersede / clear) is the
-  agent's or operator's job via the `audit` → `grounding(check)` → `clear`
-  triage loop. Autoresolve exists only for narrow, safe cases
-  (`db/grounding_resolve.py`, tested in `test_grounding_autoresolve.py`).
-- **Budget guard** (`db/grounding_cost.py`, migration 030): daily call/token
-  budgets, min-interval pacing, optional pause-on-budget — grounding can never
-  starve the interactive session's quota.
-
-## 6. Write path & disposition
+## 5. Write path & disposition
 
 - **Write gate** (`db/write_gate.py`): every save passes hard gates — schema
   validation, a live-credential secret scan (AWS keys, PATs, private keys...)
@@ -147,13 +141,11 @@ provider directly (§7).
     accept. An agent alone gets `requires_human`.
   A drain-SLA sweep ages every entry toward a terminal-or-safe outcome
   (T1/T2 default to `defer`, never blind auto-accept).
-- **Conflict resolution**: the automatic insight-level contradiction detector
-  (`db/contradiction.py`, Phase 9) was deleted 2026-08-04 — ~75% measured
-  false-positive rate and no reliable adjudication path. Conflicting claims
-  are now resolved only when a caller explicitly supplies a pair: `arena`
-  adjudicates it with supersede provenance. There is no automatic flagging.
+- **Conflict resolution**: conflicting claims are resolved only when a caller
+  explicitly supplies a pair — `arena` adjudicates it with supersede
+  provenance. There is no automatic contradiction detection or flagging.
 
-## 7. LLM provider seam (`db/llm_client.py`, `db/grounding_config.py`)
+## 6. LLM provider seam (`db/llm_client.py`, `db/llm_config.py`)
 
 One provider abstraction, four backends, selected by config only:
 
@@ -164,11 +156,12 @@ One provider abstraction, four backends, selected by config only:
 | `openai` | `OPENAI_API_KEY` | OpenAI-compatible endpoints |
 | `ollama-local` | none | local models, zero marginal cost |
 
-Per-role model selection (`[models]` in `db/stack.toml`): cheap tier for
-decompose/classify/author/extract, stronger tier for verdict/adjudicate.
-Fail-open: any client error returns `None` and the caller degrades gracefully.
+Per-role model selection (`[models]` in `db/stack.toml`), with `extract`
+(`db/capture/extractor.py`, §5) as the only defined role. A role with no
+entry falls back to the primary model. Fail-open: any client error returns
+`None` and the caller degrades gracefully.
 
-## 8. Observability & self-description
+## 7. Observability & self-description
 
 - `GET /health` — daemon health + model state.
 - `GET /metrics` — Prometheus text (`crag_anchor_*` counters/gauges).
@@ -180,7 +173,7 @@ Fail-open: any client error returns `None` and the caller degrades gracefully.
   that changed the approach, repeated errors already covered by a saved
   insight, novel saves).
 
-## 9. Overlay modules (`crag_anchor.modules`)
+## 8. Overlay modules (`crag_anchor.modules`)
 
 A private or superset deployment can extend the daemon with extra routes and
 console modules WITHOUT forking or editing the engine. The public daemon
@@ -222,7 +215,7 @@ during load logs a single `ERROR` line (`overlay module '<name>' failed to load
 are unaffected. With no overlays present the behavior is byte-for-byte the core
 engine (the manifest returns only the core modules).
 
-## 10. Testing
+## 9. Testing
 
 Test suites are standalone scripts (no pytest dependency): each file under
 `apps/daemon/tests/`, `apps/mcp/tests/`, `db/tests/` builds a temp DB from the

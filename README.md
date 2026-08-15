@@ -125,16 +125,16 @@ The compiler answers *"do all my agents have the same rules?"* The memory layer 
 Engineers don't trust untested code. crag Anchor treats memory the same way — **untested memory is broken memory:**
 
 ```
-agent failure → insight → atomic claims, each with an executable test
-  → grounding (the test re-run against reality, on a schedule)
+agent failure → insight → assertions, authored in-band at save time
+  → continuous background re-run + re-verification on access (no fixed schedule)
   → verified principle → crag distill → machine-local rules
   → crag compile / Gate → an enforced rule, in every agent's request
 ```
 
-- A lesson becomes law only after its test has been re-run against reality. **Stale claims stop counting by omission** — no rot, no manual cleanup.
-- Recall returns a per-hit **liveness verdict** (`fresh` / `aging` / `unverified` / `revalidating` / `stale`) so the agent knows what to discount. Trust is *how recently a claim was re-grounded against reality*, not a number that only rises.
-- Every rule answers `crag why <id>` with its full evidence chain: session → insight → claim → verification → principle → rule.
-- A rule is never trusted on vibes: it carries assertions — executable checks authored at save time — and its pass rate is what re-runs against your live system, not a smoothed score that hides a failing check inside an average.
+- A lesson becomes law only after its checks have actually passed. **No TTL, ever** — a check doesn't expire because it's old; the only thing that changes its state is a run. Stale claims stop counting by omission, not by a clock.
+- Every assertion is one of four honest states: `passing` / `failing` / `unchecked` / `no-check` (story — recallable, never presented as verified). Trust is *a timestamp, not a score*: "last confirmed 20 minutes ago, by this exact command" beats any confidence number, because you can go look.
+- Every rule answers `crag why <id>` with its full evidence chain: session → insight → assertion → verification run → principle → rule.
+- A rule is never trusted on vibes: it carries assertions — executable checks authored by the agent that just proved them — and its pass rate is what re-runs against your live system, not a smoothed score that hides a failing check inside an average.
 
 **Memory rules are never committed to your repo.** They ride requests via Gate, and land machine-locally in `.crag/AGENTS.local.md` (git-ignored automatically). Your teammates never see your personal, machine-verified lessons in a diff — but your agents always do.
 
@@ -177,9 +177,14 @@ Regenerated from `crag --help` (v1.0.0-alpha.1):
 | `crag sync push` / `crag sync pull` | Device↔cloud memory bridge: relay verified insights/principles through your org (see [memory-sync-v1](./anchor/docs/memory-sync-v1.md)) |
 
 <details>
-<summary><b>Why there's no target registry anymore</b></summary>
+<summary><b>Why there's no target registry</b></summary>
 
-There used to be one (`src/compile/targets.js`) — it's deleted. The collapse happened in four passes: 2026-08-03 cut 8 near-identical AI-assistant mirrors (Gemini, Zed, Aider, Junie, Cline, Amazon Q, Goose, Kiro) down to `claude`, since every one of those tools reads `AGENTS.md` natively and a bespoke mirror for a tool that already reads the canonical file was pure duplication, not a feature. 2026-08-07 cut the rest of the AI-tool mirrors (Cursor, Windsurf, Continue, Copilot, CodeRabbit), the CI/hook formats crag never dogfooded (Husky, pre-commit, Lefthook, GitLab CI, CircleCI, Azure Pipelines), and the CI-gate formats it *did* dogfood (GitHub Actions, Forgejo Actions — generating a workflow that fails a build on governance drift is the enforcement/policing shape the product moved away from). Later the same day, `claude` itself went too — governance canonicalization is a thin layer under the real product, not a multi-format compiler. Finally, with exactly one output left, the target *concept* itself (`--target`, `all`, `list`, the registry file) was removed — a selector over "which target" was pure indirection with nothing to select between.
+Every coding agent worth targeting reads `AGENTS.md` natively. A per-tool
+mirror for a tool that already reads the canonical file is duplication, not
+a feature — and a CI workflow that fails a build on governance drift is the
+enforcement/policing shape this product doesn't take (delivery, not veto,
+is the spine). With exactly one output, a `--target` selector is pure
+indirection with nothing to select between.
 
 `crag compile` writes `AGENTS.md`. That's the whole surface.
 </details>
@@ -243,7 +248,7 @@ Full results: [`benchmarks/leaderboard.md`](./benchmarks/leaderboard.md) · [Liv
 
 **Shipped:**
 - Deterministic compiler — `AGENTS.md` canonical, the only target `crag compile` writes.
-- crag Anchor — verified memory: assertions (executable checks authored at save time), a red list of failing ones with receipts, grounding, memory sync.
+- crag Anchor — verified memory: assertions (executable checks authored at save time), a red list of failing ones with receipts, continuous re-grounding against reality, memory sync.
 - crag Gate — rule-injecting, spend-capping OpenAI/Anthropic-compatible proxy.
 - **Memory Sync v1** — cross-device principle relay with **local re-verification**: a lesson proven on one machine replicates as a hypothesis and is re-tested per environment before it counts as truth there.
 

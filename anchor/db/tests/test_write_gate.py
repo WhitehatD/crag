@@ -82,14 +82,15 @@ def run_T_SCHEMA():
     )
     check("T_SCHEMA_TYPE", not v.ok and v.reason.startswith("schema_gate:invalid_type"), str(v))
 
-    # Provenance is ADVISORY, not blocking (T_DIRECT precedent).
+    # Provenance is ADVISORY, not blocking.
     v = write_gate.check_schema(
         "No session, no source_file, no evidence tag — still must be accepted.",
         "decision", None, None, None, None,
     )
     check("T_SCHEMA_PROV_ADV_ok", v.ok, str(v))
     check("T_SCHEMA_PROV_ADV_flag", v.provenance_present is False, str(v))
-    check("T_SCHEMA_PROV_ADV_note", len(v.advisories) == 1 and "T_DIRECT" in v.advisories[0], str(v))
+    check("T_SCHEMA_PROV_ADV_note",
+          len(v.advisories) == 1 and "provenance-poor" in v.advisories[0], str(v))
 
     # evidence: tag in `tags` counts as provenance even with no session/file.
     v = write_gate.check_schema(

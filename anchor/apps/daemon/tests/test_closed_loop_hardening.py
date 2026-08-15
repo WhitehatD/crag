@@ -6,7 +6,7 @@ Standalone (no pytest — mirrors test_grounding_v3_rev3.py). Temp DBs only: the
 live db/engine.db is snapshotted READ-ONLY then migrations layered on a temp copy.
 Never touches the live DB, never boots the daemon's real network loop.
 
-Covers the 5 hardening gaps:
+Covers:
   T_SYNC     — sync_path_guard.detect_sync_segment / check_db_path matrix
                (Dropbox/OneDrive/iCloud/Syncthing rejected; normal ok; escape
                hatch downgrades to warning).
@@ -17,15 +17,10 @@ Covers the 5 hardening gaps:
                the loop early-returns when config disables it (no boot needed).
   T_AUTH     — POST /capture/event 401/200 matrix via FastAPI TestClient with a
                monkeypatched token accessor.
-  T_BANNER   — 2026-08-04: _attach_stale_banner/_liveness_stamp are DELETED
-               (THE-LOOP v2's retired liveness/staleness vocabulary, which
-               kept surfacing on every /recall hit for 3 weeks after being
-               declared retired). Regression guard: both stay gone.
+  T_BANNER   — regression guard: _attach_stale_banner / _liveness_stamp stay
+               absent from every /recall hit.
   T_MIGR_034 — migration 034 applies + idempotent; embedding_model_version
                column present on claim_embeddings/insights/principles.
-  T_STAMP    — claim_layer.persist_claims stamps embedding_model_version on the
-               claim_embeddings row (matching embed.EMBEDDING_MODEL), and its
-               write path tolerates the column being absent (pre-034 fallback).
 
 Exit codes: 0 = all pass, 1 = any failure.
 
@@ -383,11 +378,8 @@ def run_T_BANNER(temp_db: str):
     print("\n[T_BANNER]")
     daemon = _get_daemon(temp_db)
 
-    # 2026-08-04: _attach_stale_banner + _liveness_stamp DELETED entirely —
-    # THE-LOOP v2's own retired vocabulary (aging/revalidating/stale), which
-    # kept computing and surfacing a "stale_banner" on every /recall hit for
-    # three weeks after being declared retired. Regression guard: the helpers
-    # must be GONE, not just unused, so nothing can silently resurrect them.
+    # Regression guard: these helpers must be fully absent, not just unused,
+    # so nothing can silently resurrect a stale_banner on /recall hits.
     check("T_BAN_helper_removed", not hasattr(daemon, "_attach_stale_banner"),
           "daemon still has _attach_stale_banner -- should be fully deleted")
     check("T_BAN_liveness_stamp_removed", not hasattr(daemon, "_liveness_stamp"),
@@ -427,76 +419,11 @@ def run_T_MIGR_034(temp_db: str):
 
 
 # ---------------------------------------------------------------------------
-# T_STAMP — claim_layer stamps embedding_model_version + pre-034 fallback
-# ---------------------------------------------------------------------------
-
-def run_T_STAMP(temp_db: str, temp_db_no034: str):
-    print("\n[T_STAMP]")
-    import claim_layer
-    import embed
-
-    expected_version = getattr(embed, "EMBEDDING_MODEL", None)
-    check("T_STMP_model_id_exists", bool(expected_version),
-          "embed.EMBEDDING_MODEL missing — nothing to stamp with")
-
-    # Directly exercise the stamped INSERT (WITH 034 column). We insert a claim
-    # + a stamped embedding row exactly the way persist_claims does, then read
-    # it back. This validates the column + stamp value without needing a live
-    # embedding model to run.
-    conn = sqlite3.connect(temp_db)
-    conn.row_factory = sqlite3.Row
-    emv = claim_layer._embedding_model_version()
-    check("T_STMP_accessor_matches_embed", emv == expected_version, f"{emv!r} != {expected_version!r}")
-
-    conn.execute(
-        "INSERT OR REPLACE INTO claim_embeddings "
-        "(claim_id, embedding, created_at, embedding_model_version) VALUES (?,?,?,?)",
-        (777001, b"\x00\x01\x02\x03", "2026-07-17T00:00:00+00:00", emv),
-    )
-    conn.commit()
-    row = conn.execute(
-        "SELECT embedding_model_version FROM claim_embeddings WHERE claim_id=777001"
-    ).fetchone()
-    check("T_STMP_stamped_value", row is not None and row["embedding_model_version"] == expected_version,
-          f"got {dict(row) if row else None}")
-    conn.close()
-
-    # Pre-034 fallback: on a DB WITHOUT the column, the stamped INSERT raises
-    # OperationalError and the code must fall back to the 3-column INSERT.
-    conn2 = sqlite3.connect(temp_db_no034)
-    conn2.row_factory = sqlite3.Row
-    cols = {r["name"] for r in conn2.execute("PRAGMA table_info(claim_embeddings)")}
-    check("T_STMP_no034_missing_col", "embedding_model_version" not in cols,
-          f"temp_db_no034 unexpectedly has the column: {cols}")
-
-    fell_back = False
-    try:
-        conn2.execute(
-            "INSERT OR REPLACE INTO claim_embeddings "
-            "(claim_id, embedding, created_at, embedding_model_version) VALUES (?,?,?,?)",
-            (777002, b"\x00", "2026-07-17T00:00:00+00:00", emv),
-        )
-    except sqlite3.OperationalError:
-        fell_back = True
-        conn2.execute(
-            "INSERT OR REPLACE INTO claim_embeddings (claim_id, embedding, created_at) VALUES (?,?,?)",
-            (777002, b"\x00", "2026-07-17T00:00:00+00:00"),
-        )
-    conn2.commit()
-    check("T_STMP_pre034_raises_then_fallback", fell_back,
-          "stamped INSERT did NOT raise on a pre-034 DB — fallback path unreachable")
-    got = conn2.execute("SELECT claim_id FROM claim_embeddings WHERE claim_id=777002").fetchone()
-    check("T_STMP_fallback_row_written", got is not None, "fallback INSERT did not persist the embedding")
-    conn2.close()
-
-
-# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 def main():
     temp_db = _build_temp_db(apply_034=True)
-    temp_db_no034 = _build_temp_db(apply_034=False)
 
     run_T_SYNC()
     run_T_CAPCFG()
@@ -504,13 +431,11 @@ def main():
     run_T_AUTH(temp_db)
     run_T_BANNER(temp_db)
     run_T_MIGR_034(temp_db)
-    run_T_STAMP(temp_db, temp_db_no034)
 
-    for p in (temp_db, temp_db_no034):
-        try:
-            Path(p).unlink(missing_ok=True)
-        except OSError:
-            pass
+    try:
+        Path(temp_db).unlink(missing_ok=True)
+    except OSError:
+        pass
 
     total = len(PASSES) + len(FAILURES)
     print(f"\n{'=' * 60}")

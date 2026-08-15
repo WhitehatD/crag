@@ -107,7 +107,7 @@ def _seed(conn: sqlite3.Connection) -> None:
         (ISO, ISO),
     )
 
-    # --- principles (2026-08-03: rule-marked insights, migration 037) -------
+    # --- principles (rule-marked insights) -----------------------------------
     conn.execute(
         "INSERT INTO insights (id, project, type, content, status, confidence, is_rule, "
         "tags, created_at, updated_at) "
@@ -135,8 +135,9 @@ def _seed(conn: sqlite3.Connection) -> None:
                 "pass")
 
     # link a claim to insight 1 (core) so rollup health has something to chew on.
-    # 2026-08-03 (migration 037): a rule is an insight (is_rule=1) — its claim
-    # links live in insight_claims too, same table, no separate principle_claims.
+    # A rule is an insight (is_rule=1); its claim links live in insight_claims
+    # too, the same table used for plain insights, with no separate
+    # principle_claims table.
     conn.execute(
         "INSERT INTO insight_claims (insight_id, claim_id, role, weight, created_at) "
         "VALUES (1, ?, 'core', 1.0, ?)", (c_pass, ISO),
@@ -146,13 +147,8 @@ def _seed(conn: sqlite3.Connection) -> None:
         "VALUES (101, ?, 'core', 1.0, ?)", (c_pass, ISO),
     )
 
-    # 2026-08-04: the "one OPEN claim_contradiction pair" fixture row DELETED
-    # along with claim_contradiction.py + the /claims/contradictions endpoint +
-    # its console Contradictions tab -- the retired claim-vs-claim model. The
-    # Phase 9 insight-level detector (suspect_of/contradiction_events) this
-    # fixture never seeded in the first place was deleted in the same pass.
-    # c_fail is kept seeded above (still exercises the P1_MECHANICAL
-    # fail-verdict rendering path).
+    # c_fail is seeded above to exercise the P1_MECHANICAL fail-verdict
+    # rendering path.
 
     # --- one PENDING t2 insights_staging row --------------------------------
     conn.execute(
@@ -161,12 +157,6 @@ def _seed(conn: sqlite3.Connection) -> None:
         "'needs human approval',?)",
         (ISO,),
     )
-
-    # 2026-08-08 (migration 042): the "one PENDING resolution_proposal"
-    # fixture row DELETED along with the `resolution_proposals` table itself
-    # -- the retired grounding-v2 worker's queue. aggregates.build_inbox
-    # already excluded it from every surface before the drop; no consumer
-    # in this e2e suite referenced it.
 
     conn.commit()
 

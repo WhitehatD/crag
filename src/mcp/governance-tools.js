@@ -54,10 +54,8 @@ function runCragCli(args, cwd) {
 /**
  * crag.compile — runs the existing deterministic compiler.
  * input: { dryRun?: boolean, cwd?: string }
- * 2026-08-07: `--target` is gone from `crag compile` (there is only one
- * target, AGENTS.md, always — see src/compile/targets.js's removal note in
- * src/commands/compile.js) — the param is gone too rather than silently
- * erroring on "unknown option: --target".
+ * `crag compile` always writes the single target, AGENTS.md, so this tool
+ * takes no target parameter.
  */
 async function toolCompile(input) {
   const args = ['compile'];
@@ -75,10 +73,7 @@ async function toolCompile(input) {
  * input: { cwd?: string }
  * Always requests --json from the underlying CLI so the tool result is
  * structured; the raw text is also included for humans reading transcripts.
- * 2026-08-07: `--fix` is gone from `crag audit` (it only ever recompiled
- * stale compile targets — Axis 1, removed along with the target registry;
- * see src/commands/audit.js's removal note) — this tool has nothing left
- * to auto-fix, so the param is gone too rather than silently erroring.
+ * `crag audit` is read-only reporting, so this tool takes no fix parameter.
  */
 async function toolAudit(input) {
   const args = ['audit', '--json'];

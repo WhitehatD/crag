@@ -14,7 +14,8 @@ import type { Overview, ProjectsResponse, ProjectRow } from "../lib/types";
 // not." Everything renders from the shipped read-model: /overview (pass-rate
 // hero, counts, today, red list) + /projects (per-project + machine-global
 // breakdown). Zero fake data; a fresh install shows teaching empties, never
-// blank panels. (THE-LOOP v2, 2026-08-03: pass rate replaced trust_score.)
+// blank panels. Pass rate is the health signal, not a single smoothed trust
+// score.
 
 function pct(v: number | null | undefined): string {
   if (v === null || v === undefined) return "—";
@@ -84,7 +85,7 @@ export default function Memory() {
     refetchInterval: 30000,
   });
 
-  // THE-LOOP v2 (2026-08-03): no trust_score/needs_you — pass rate + red list.
+  // Health is reported as pass rate + red list, not a single trust score.
   const verification = overview.data?.verification;
   const counts = overview.data?.counts;
   const today = overview.data?.today;

@@ -26,9 +26,8 @@ const { composeGovernance } = require('./compose');
 const { resolveHome, userCragDir } = require('../governance/layer-paths');
 const { atomicWrite } = require('./atomic-write');
 
-// The canonical machine-global AGENTS.md location. Was sourced from the now-
-// deleted src/compile/targets.js registry (2026-08-07, third collapse pass —
-// "no point in having separate targets, literally its only one target").
+// The canonical machine-global AGENTS.md location — the single target for
+// global compilation.
 const GLOBAL_CANONICAL = '~/.agents/AGENTS.md';
 
 function expandHome(p) {
@@ -36,9 +35,7 @@ function expandHome(p) {
 }
 
 // Markers that identify a file as crag-generated (so a hand-authored global
-// file is never silently overwritten). Moved here 2026-08-03 from the
-// now-deleted detect.js — this is the only caller left after the harness
-// auto-detection system it lived in was retired.
+// file is never silently overwritten).
 const CRAG_MARKERS = [
   '<!-- crag:auto-start -->',
   'by [crag]',

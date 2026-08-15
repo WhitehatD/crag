@@ -1,5 +1,5 @@
 # coding: utf-8
-"""crag_anchor — thin console-entry-point shims for crag Anchor (WS-P, 2026-07-17).
+"""crag_anchor — thin console-entry-point shims for crag Anchor.
 
 The engine apps are deliberately single-file scripts with hyphenated names
 (apps/daemon/engine_daemon.py, apps/mcp/mcp-server.py, db/engine-cli.py) —
@@ -17,9 +17,9 @@ runpy with run_name="__main__", which is byte-for-byte equivalent to running
 `python apps/daemon/engine_daemon.py`: the script's own `Path(__file__)` logic,
 sys.path inserts, and `if __name__ == "__main__":` block all behave identically.
 
-Why this matters (lesson #137/#76): MCP/daemon registration by absolute python
-path broke silently for days when a path moved. A console script on PATH
-(`claude mcp add --scope user crag-anchor crag-anchor-mcp`) eliminates that failure class.
+MCP/daemon registration by absolute python path breaks silently when the
+path moves. A console script on PATH (`claude mcp add --scope user
+crag-anchor crag-anchor-mcp`) eliminates that failure class.
 
 Install mode: this package supports the *checkout* install (`pip install -e .`
 from the repo root — the documented path for both bare-metal and the Docker

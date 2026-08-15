@@ -8,15 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Anchor crons ported into the monorepo** (`anchor/apps/cron/`): the
-  false-positive sweep, groundskeeper, and SLO-report loops now ship with the
-  engine instead of living out-of-tree. Configured via the new `[repo_roots]`
-  block in `anchor/db/stack.toml` (project slug → local checkout, used by
-  grep-class falsifiers); notifications are opt-in and off by default.
 - **MCP spec sync gate**: `anchor/packages/mcp-spec/generate.py` regenerates
   `openmcp.json` from the live `tools/list` response, and
   `anchor/apps/mcp/tests/test_openmcp_spec_sync.py` fails CI when the
-  committed descriptor drifts from the real 23-tool surface (the descriptor
+  committed descriptor drifts from the real 21-tool surface (the descriptor
   had rotted to the pre-trim 30-tool surface).
 
 ### Changed

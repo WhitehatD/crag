@@ -11,7 +11,7 @@ Rates are in USD per 1M tokens.
 from __future__ import annotations
 
 PRICING: dict[str, dict[str, float]] = {
-    # Claude Fable 5 — $10/$50 per MTok. Mythos-class; top tier (2026-06-09)
+    # Claude Fable 5 — $10/$50 per MTok. Mythos-class; top tier.
     "claude-fable-5": {
         "input": 10.0,
         "output": 50.0,

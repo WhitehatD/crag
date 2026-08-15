@@ -61,7 +61,7 @@ def _utcnow_iso() -> str:
     """Canonical TEXT timestamp: offset-aware UTC ISO-8601 ('T' separator).
     NEVER SQLite datetime('now') in write statements — its space-separated
     naive format sorts before ISO-T lexically and corrupts same-day
-    comparisons/orderings (2026-07-02 supersede-burst class)."""
+    comparisons/orderings."""
     return datetime.now(timezone.utc).isoformat()
 
 
@@ -703,13 +703,9 @@ def cmd_verify_insight_v2(args):
 
     conn.commit()
 
-    # RETIRED 2026-08-03 (migration 037): auto-promote-on-repetition
-    # (confidence>=0.85 + 3 verifies + streak>=2) lived here too. Measured
-    # before cutting it (brain insight #4198): 165/167 promoted rows sat at
-    # that SAME confidence band, discriminating nothing — a repetition
-    # counter, not evidence. Promotion (is_rule=1 on the insight itself) is
-    # now always an explicit act via the daemon's /promote_insight, never a
-    # side effect of verify.
+    # Verify never auto-promotes. Promotion (is_rule=1 on the insight itself)
+    # is always an explicit act via the daemon's /promote_insight, not a
+    # side effect of a confidence/verify-streak threshold reached here.
     conn.close()
     result = {
         "ok": True, "id": data["id"], "confidence": round(confidence, 2),
@@ -775,8 +771,8 @@ def cmd_stale_principles(args):
 
 def cmd_promote_insight(args):
     """Manually mark an insight as a rule (is_rule=1), IN PLACE — no new row.
-    2026-08-03 (migration 037): see brain insight #4198 for why promotion no
-    longer inserts into a separate `principles` table."""
+    Promotion updates the insight itself rather than inserting into a
+    separate `principles` table."""
     data = parse_json_arg(args.json)
     require_fields(data, "id")
     conn = get_db()
@@ -802,8 +798,8 @@ def cmd_promote_insight(args):
 
 def cmd_distill(args):
     """Distill multiple related insights into ONE new rule-insight, superseding
-    the sources onto it (2026-08-03, migration 037 — "distillation is supersede
-    N insights with 1 merged insight", not a parallel table)."""
+    the sources onto it: distillation is "supersede N insights with 1 merged
+    insight", not a write into a parallel table."""
     data = parse_json_arg(args.json)
     require_fields(data, "insight_ids", "content")
     conn = get_db()
@@ -2374,8 +2370,8 @@ def cmd_audit_drift(args):
 
 
 def cmd_bulk_promote(args):
-    """Mark N insights is_rule=1 IN PLACE, in one call (2026-08-03, migration
-    037 — promotion no longer inserts into a separate `principles` table).
+    """Mark N insights is_rule=1 IN PLACE, in one call — promotion updates the
+    insight itself rather than inserting into a separate `principles` table.
 
     JSON shape: {"insight_ids":[2170, 2178, 2185], "reason":"..."}
     """

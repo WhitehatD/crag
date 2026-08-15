@@ -123,15 +123,12 @@ _READ_CAP = 64 * 1024        # bytes pulled from an HTTP body / command output â
                               # not a correctness bound. Kept small on purpose.
 
 # Separate, much larger cap for file_contains/config_key: reading a file to
-# search it is not "evidence", it's the WHOLE INPUT to the check. Found live,
-# 2026-08-01: engine_daemon.py is 528KB; the pattern being searched for sat at
-# char offset 153,256 -- 2.4x past the old shared 64KB cap. The check silently
-# read only the first 64KB, found nothing, and reported a confident FAIL
-# ("born refuted") on a file that in fact contained the pattern. A check that
-# executes against truncated data and still reports a definitive answer is
-# worse than unverifiable_here: it's a wrong answer delivered with full
-# confidence. 8MB comfortably covers any real source file; _read_text also
-# now reports whether it truncated, so the caller can downgrade a
+# search it is not "evidence", it's the WHOLE INPUT to the check. A check
+# that silently reads only a truncated prefix, finds no match, and reports a
+# confident FAIL ("born refuted") on a file that in fact contains the
+# pattern is worse than unverifiable_here â€” a wrong answer delivered with
+# full confidence. 8MB comfortably covers any real source file; _read_text
+# also reports whether it truncated, so the caller can downgrade a
 # no-match-under-truncation to unverifiable_here instead of a false fail.
 _FILE_READ_CAP = 8 * 1024 * 1024
 _EVIDENCE_CAP = 400          # chars persisted per run

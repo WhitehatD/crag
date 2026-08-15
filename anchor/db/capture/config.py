@@ -1,5 +1,5 @@
 # coding: utf-8
-"""stack.toml [capture] accessor — mirrors db/grounding_config.py's pattern
+"""stack.toml [capture] accessor — mirrors db/llm_config.py's pattern
 exactly (env var wins > stack.toml > repo-relative default). Every key is
 OPTIONAL; delete the [capture] section and the runner keeps working against
 these defaults. Nothing about *where* the transcript glob lives, *where* the

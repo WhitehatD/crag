@@ -49,15 +49,6 @@ STALE_STATUS_FLOOR: float = 0.30   # unvalidated-heuristic
 # ---------------------------------------------------------------------------
 PROMOTE_SEED_CONFIDENCE: float = 0.90  # unvalidated-heuristic — manual/auto promote + distill seed
 
-# RETIRED 2026-08-03 (migration 037): the auto-promote-on-repetition trigger
-# these thresholds gated is gone (brain insight #4198: 165/167 promoted rows
-# sat at this SAME confidence band, discriminating nothing — a repetition
-# counter, not evidence). Kept defined, unreferenced, so any external code
-# still importing these names doesn't hard-fail on AttributeError.
-AUTO_PROMOTE_MIN_CONFIDENCE: float = 0.85  # unvalidated-heuristic
-AUTO_PROMOTE_MIN_VERIFY_COUNT: int = 3     # unvalidated-heuristic
-AUTO_PROMOTE_MIN_VERIFY_STREAK: int = 2    # unvalidated-heuristic
-
 # ---------------------------------------------------------------------------
 # Decay (WS2 T2): trust must be able to FALL. Weekly loop + CLI share db/lifecycle.
 #   active insight, not recalled in DECAY_WINDOW_DAYS, not promoted →
@@ -74,11 +65,4 @@ DECAY_PRINCIPLE_FLAG_DAYS: int = 90  # unvalidated-heuristic
 # ---------------------------------------------------------------------------
 DEDUP_COSINE_THRESHOLD: float = 0.85   # unvalidated-heuristic — cosine dup cutoff
 DEDUP_JACCARD_THRESHOLD: float = 0.72  # unvalidated-heuristic — shingle fallback
-
-# 2026-08-04: liveness_multiplier (WS2 T3d) DELETED. It was already a no-op
-# on the ranking path (engine_daemon.py hardcoded a literal 1.0, per the
-# migration-037 rebuild's own note) with zero call sites left anywhere in the
-# repo -- the Phase-25 grounding verdict it consumed no longer exists (see
-# engine_daemon.py's _liveness_stamp/_attach_stale_banner removal, same
-# commit). Dead code with dead callers, not a live-looking switch.
 

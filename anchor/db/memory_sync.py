@@ -8,11 +8,8 @@ its own assertions re-run against B's reality — before it is treated as a
 compiled rule here. Naive sync replicates lies across environments; crag
 replicates HYPOTHESES and re-verifies per environment.
 
-2026-08-03 REWRITE (migration 037): this used to sync `principles` and match
-them through the legacy claim pool (canonical_key/predicate_class). Principles
-collapsed into rule-marked insights, and the matching substrate is now THE-LOOP
-v2 assertions. The doctrine got SHARPER, not weaker, because the assertions
-schema was designed for exactly this and never wired up:
+Principles are rule-marked insights; the sync/matching substrate is THE-LOOP
+v2 assertions:
 
   * What syncs: the STORY (insight content) + the ASSERTION SPECS (kind +
     spec_json + the claim each one makes).
