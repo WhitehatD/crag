@@ -140,7 +140,14 @@ def _get_notices_client():
 
 
 async def _attach_notices(result):
-    """Merge undelivered assertion verdicts into an outgoing tool result."""
+    """Merge undelivered `different` check results into an outgoing tool
+    result. THE-LOOP has six states (docs/THE-LOOP.md §5); only `different`
+    is ever surfaced here -- baseline/same/gone/not_on_this_machine are
+    silent by design, so the daemon's GET /notices (db/checks_store.py:
+    drain_notices) never mails anything else. `crag_notices` therefore
+    always speaks in reply-diff language (a check's asks, its previous
+    reply, its new one), never in pass/fail verdict language -- there is no
+    verdict for a check to have."""
     if not isinstance(result, dict) or "crag_notices" in result:
         return result
     if result.get("ok") is False:
@@ -315,8 +322,8 @@ async def do_arena(pairs: list, strategy: str, dry_run: bool = False,
 
 
 async def do_audit(kind: str, project: str = None, pattern: str = None) -> dict:
-    """kind='drift' -> stale-pattern scan. THE-LOOP's assertions model is the
-    authority on claim liveness; audit has no other kind."""
+    """kind='drift' -> stale-pattern scan. THE-LOOP's checks model is the
+    authority on claim coverage; audit has no other kind."""
     if kind == "drift":
         if not pattern:
             return {"ok": False, "error": "pattern required for kind='drift' "
@@ -644,14 +651,16 @@ async def list_tools() -> list:
             description=(
                 "Persist a memory across sessions; dedup-guarded and auto-embedded for recall. Save "
                 "confirmed root causes, gotchas, patterns, decisions, and corrective user feedback.\n\n"
-                "Pass `assertions` with the CHECKS YOU JUST RAN to prove this. You grepped a file, "
+                "Pass `assertions` with the CHECKS YOU JUST RAN to back this up. You grepped a file, "
                 "curled an endpoint, read a config, ran git log — keep the check, not just the "
-                "sentence, and the memory can re-prove itself later instead of quietly rotting. "
-                "Each assertion is {claim, kind, spec}; the executor runs them right after the save "
-                "and the verdict comes back on your next tool call. Nothing here can block the "
-                "save: a rejected check is returned in `assertion_errors`, the insight still lands. "
-                "Saving with no assertions is fine and honest — it is recorded as story, never "
-                "presented as verified."
+                "sentence, and the memory can re-ask itself later instead of quietly rotting. A "
+                "check never proves or refutes anything: it reads the world and RECORDS THE REPLY, "
+                "verbatim, then diffs it against the previous reply next time it is asked. Each "
+                "assertion is {claim, kind, spec}; the reader runs them right after the save and the "
+                "reply comes back on your next tool call, as `same` (unchanged) or `different` "
+                "(here's both). Nothing here can block the save: a rejected check is returned in "
+                "`assertion_errors`, the insight still lands. Saving with no assertions is fine and "
+                "honest — it is recorded as story, never presented as confirmed."
             ),
             inputSchema={
                 "type": "object",
@@ -660,11 +669,11 @@ async def list_tools() -> list:
                     "assertions": {
                         "type": "array",
                         "description": (
-                            "The checks that prove this insight, authored from what you actually "
-                            "ran. Anchor each one to a CONTRACT or BEHAVIOUR, not to a spelling: "
-                            "ask 'would this still pass if someone refactored the internals "
-                            "without changing any behaviour?' — if no, climb a rung (a public env "
-                            "var beats a private `_variable`)."
+                            "The checks backing this insight, authored from what you actually ran. "
+                            "Anchor each one to a CONTRACT or BEHAVIOUR, not to a spelling: ask "
+                            "'would the reply still look the same if someone refactored the "
+                            "internals without changing any behaviour?' — if no, climb a rung (a "
+                            "public env var beats a private `_variable`)."
                         ),
                         "items": {
                             "type": "object",
@@ -672,10 +681,10 @@ async def list_tools() -> list:
                                 "claim": {
                                     "type": "string",
                                     "description": (
-                                        "The proposition in words, self-contained: it names its "
-                                        "evidence AND states a concrete criterion. 'Does the doc "
-                                        "still describe the architecture?' names nothing; 'config "
-                                        "and doc both say the daemon binds :8786' names both sides."
+                                        "The question in words, self-contained: it names its "
+                                        "evidence AND what a reader should look at. 'Does the doc "
+                                        "still describe the architecture?' names nothing; 'what does "
+                                        "the daemon's bind address say, in stack.toml' names both."
                                     ),
                                 },
                                 "kind": {
@@ -683,20 +692,33 @@ async def list_tools() -> list:
                                     "enum": ["file_contains", "config_key", "port", "http",
                                              "git_history", "command_output", "judged"],
                                     "description": (
-                                        "file_contains {path, pattern, mode?: substring|regex, "
-                                        "expect?: present|absent} · config_key {path, key, expect: "
-                                        "exists|absent|equals|matches, value?} · port {host, port, "
-                                        "expect?: open|closed} · http {url, expect_status?, "
-                                        "body_matches?} GET only · git_history {repo|project, "
-                                        "matches, rev?, path?, mode?: log|file_at_rev} · "
-                                        "command_output {argv[], expect:{stdout_matches|"
-                                        "stdout_not_matches|equals}} — argv list only, no shell, "
-                                        "read-only binaries, an output criterion is required "
-                                        "because a bare exit-0 proves nothing · judged {question, "
-                                        "evidence[]} stored but only run with a model key"
+                                        "file_contains {path, pattern, mode?: substring|regex} — "
+                                        "reply is the matching lines · config_key {path, key} — "
+                                        "reply is the value at that key · port {host, port} — reply "
+                                        "is open|closed · http {url} GET only — reply is "
+                                        "\"{status}\\n{body}\" · git_history {repo|project, matches, "
+                                        "rev?, path?, mode?: log|file_at_rev} — reply is the "
+                                        "matching lines · command_output {argv[], reads: [...]} — "
+                                        "argv list only, no shell, read-only binaries; reply is "
+                                        "stdout, exit code rides the receipt; `reads` (what the "
+                                        "command depends on) must be declared explicitly · judged "
+                                        "{question, evidence[], reads: [...]} — stored, only run "
+                                        "with a model key, reply is the model's answer. No `expect` "
+                                        "field on any kind — a check records what came back, it "
+                                        "never compares against a declared expectation."
                                     ),
                                 },
                                 "spec": {"type": "object", "description": "Typed fields for the kind — see above"},
+                                "reads": {
+                                    "type": "array",
+                                    "description": (
+                                        "REQUIRED for command_output and judged (crag cannot read "
+                                        "either itself, so there is nothing to derive a read surface "
+                                        "from): the paths/addresses this check's answer depends on. "
+                                        "Derived automatically for the other five kinds."
+                                    ),
+                                },
+                                "label": {"type": "string", "description": "Short name for this check (optional; defaults to the first 120 chars of claim)"},
                             },
                             "required": ["claim", "kind", "spec"],
                         },

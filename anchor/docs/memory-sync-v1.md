@@ -1,20 +1,24 @@
 # Memory Sync v1 — cross-device relay contract
 
-Schema name: **`memory-sync/v1`** (the `payload.schema` field every envelope
-carries; see `db/memory_sync.py::SYNC_SCHEMA`).
+Schema name: **`memory-sync/v3`** (the `payload.schema` field every envelope
+carries; see `db/memory_sync.py::SYNC_SCHEMA`). `memory-sync/v2` is accepted
+on import for one release; `v1` is retired.
 
-> Doctrine: **insights and principles sync; truth does not.** A principle
-> learned on device A relays through the user's crag-cloud org and lands on
-> device B as a **candidate** (`status='candidate'`, verdict `unverified-here`,
-> full provenance). It must pass device B's OWN verification — its own
-> assertions re-run against B's local reality (`db/memory_sync.py`'s
-> `candidate_state`, reading passing/failing/unverified-here directly; see
-> `aggregates.py`'s `_inbox_synced_candidates`) — before it becomes
-> compile-eligible on B or
-> rides B's Gate requests. Device-specific assertions
-> (hardware, local services, paths) naturally fail elsewhere and stay
-> device-local — correct by construction. Verified-local content is NEVER
-> overwritten by sync: an incoming conflicting assertion arrives as a
+> Doctrine: **insights sync; truth does not.** A rule-marked insight learned
+> on device A relays through the user's crag-cloud org and lands on device B
+> as a **candidate** (`sync_status='candidate'`, `candidate_state()` reports
+> `unverified-here`, full provenance). It must pass device B's OWN
+> verification — its own THE-LOOP checks re-asked against B's local reality
+> (`db/memory_sync.py`'s `candidate_state`/`try_promote_candidate`, reading
+> `checks`/`check_lanes`/`check_results` directly; see `aggregates.py`'s
+> `_inbox_synced_candidates`) — before it becomes compile-eligible on B or
+> rides B's Gate requests. THE-LOOP has no pass/fail (`docs/THE-LOOP.md` §3:
+> "crag never concludes"), so the bar is narrower than a verdict: every live
+> check attached to the candidate has answered something on B (not
+> `gone`/`not_on_this_machine`). Device-specific checks (hardware, local
+> services, paths) naturally come back `not_on_this_machine` elsewhere and
+> stay device-local — correct by construction. Verified-local content is
+> NEVER overwritten by sync: an incoming conflicting check arrives as a
 > candidate linked to the local row (`sync_conflict_with`), never as fact.
 > Naive memory sync (mem0/Letta-class systems) replicates *state* — which
 > replicates lies across environments. crag replicates *hypotheses* and
@@ -32,33 +36,36 @@ ship independently; this doc is the seam.
 
 Produced by `memory_sync.build_export()`, consumed by
 `memory_sync.import_payload()` (both in `db/memory_sync.py`). Org-agnostic and
-carries **no local filesystem paths** — only principle text, atomic claims,
-and per-row provenance.
+carries **no local filesystem paths** in the story — only insight content,
+check specs, and per-row provenance. A check's `spec` MAY name a local path;
+that is exactly why every check also carries `host_scope`.
 
 ```jsonc
 {
-  "schema": "memory-sync/v1",
+  "schema": "memory-sync/v3",
   "origin": { "device_id": "<sha256(uuid4)[:32]>", "hostname": "<socket.gethostname()>" },
   "generated_at": "<ISO-8601 UTC, e.g. YYYY-MM-DDTHH:MM:SS+00:00>",
   "cursor": "<updated_at>|<id>",
-  "count": 2,
-  "principles": [
+  "count": 1,
+  "insights": [
     {
-      "remote_id": 123,                  // principle id ON THE ORIGIN DEVICE
+      "remote_id": 123,                  // insight id ON THE ORIGIN DEVICE
       "content_hash": "<sha256 of normalize_text(content)>",
       "content": "The daemon binds 127.0.0.1 on its documented port.",
       "project": "infra",
-      "confidence": 0.9,
+      "type": "decision",
       "tags": "daemon,port,binding",
       "updated_at": "<ISO-8601 UTC>",
-      "claims": [
+      "checks": [
         {
-          "canonical_key": "ck-daemon-bind",
-          "text": "The daemon binds a documented port.",
-          "predicate_class": "P1",
-          "primary_entity": "daemon",
-          "primary_entity_type": null,
-          "role": "core"
+          "label": "the daemon's bind address",
+          "asks": "what does daemon.bind say, in db/stack.toml?",
+          "proposition_fp": "<sha256 of normalize_text(asks)>",
+          "kind": "config_key",
+          "spec": "{\"path\":\"db/stack.toml\",\"key\":\"daemon.bind\"}",
+          "reads": "[\"db/stack.toml\"]",
+          "substrate_fp": "file:db/stack.toml",
+          "host_scope": "portable"
         }
       ]
     }
@@ -68,26 +75,31 @@ and per-row provenance.
 
 Field notes:
 
-- **`schema`** — a literal version tag. `import_payload()` rejects any
-  envelope whose `schema` != `"memory-sync/v1"` with `{"ok": false, "error":
-  "unsupported schema ..."}`. Bumping the wire contract means bumping this
-  string and adding a new importer branch, not overwriting the old one.
+- **`schema`** — a literal version tag. `import_payload()` accepts
+  `"memory-sync/v3"` (current) and `"memory-sync/v2"` (one release of
+  backward compatibility — its `assertions[]` key and each item's `claim`
+  field are read as aliases for `checks[]`/`asks`); anything else is
+  rejected with `{"ok": false, "error": "unsupported schema ..."}`. Bumping
+  the wire contract again means bumping this string, not overwriting the
+  current importer branch.
 - **`origin.device_id`** — stable, privacy-safe (sha256 of a random uuid4;
   never a hardware serial/MAC — `db/device_identity.py`). Persisted once,
   beside the DB, in a `device_id` file.
 - **`content_hash`** — sha256 of `normalize_text(content)` (lowercase, strip
   punctuation, collapse whitespace). The import-time dedup key alongside
   `origin_device_id` + `remote_id`.
-- **`assertions[]`** — the checks backing an insight, in the exact
-  org-agnostic shape `db/memory_sync.py`'s `_insight_assertions()` emits:
-  `claim`, `proposition_fp`, `kind`, `spec`, `spec_version`, `substrate_fp`,
-  `host_scope`. Ships the CHECK, never its answer — no state, no outcome, no
-  receipt, no run count. `host_scope` rides along so B knows a device-pinned
-  check isn't for it. B runs the spec itself against its own local reality
-  (that's the point — hypotheses travel, truth verifies locally).
-- **Export scope** — only `status='active'` principles are exported. A device
-  shares what it holds as local truth; it never re-exports a candidate it
-  itself imported and hasn't yet promoted.
+- **`checks[]`** — the checks backing an insight, in the exact org-agnostic
+  shape `db/memory_sync.py`'s `_insight_checks()` emits: `label`, `asks`,
+  `proposition_fp`, `kind`, `spec`, `reads`, `substrate_fp`, `host_scope`.
+  Ships the CHECK, never its answer — no `check_results` row crosses the
+  wire at all (THE-LOOP §10: "a result never travels as truth"). `host_scope`
+  rides along so B knows a device-pinned check isn't for it. B asks the
+  check itself against its own local reality (that's the point — hypotheses
+  travel, truth verifies locally).
+- **Export scope** — only rule-marked (`is_rule=1`), `status='active'`
+  insights with `sync_status IS NULL` are exported. A device shares what it
+  holds as local truth; it never re-exports a candidate it itself imported
+  and hasn't yet promoted.
 
 ## 2. Cursor semantics — two independent hops
 
@@ -95,10 +107,11 @@ There are **two distinct cursors** in this pipeline; they must not be
 conflated:
 
 1. **Engine cursor** (`payload.cursor`, format `"<updated_at>|<id>"`) — a
-   monotonic high-water mark over `principles(updated_at, id)` on the
-   *exporting* device. `GET /sync/export?since=<cursor>` returns only
-   principles strictly after that mark. The CLI persists this per remote
-   (locally, per target) and passes it back on the next `crag sync push`.
+   monotonic high-water mark over `insights(updated_at, id)` (rule-marked
+   rows only) on the *exporting* device. `GET /sync/export?since=<cursor>`
+   returns only insights strictly after that mark. The CLI persists this per
+   remote (locally, per target) and passes it back on the next `crag sync
+   push`.
 2. **Relay cursor** (`?since=<row id>` on `GET /api/memory/sync-pull`,
    response field `next_since`) — a plain bigserial row-id watermark over
    `memory_sync_payloads`, scoped to *(org, pulling device)*. It has nothing
@@ -128,37 +141,48 @@ result — both are idempotent windows, proven by
                                                                      POST /sync/import
                                                                        (engine, local)
                                                                      → candidate rows,
-                                                                       status='candidate',
-                                                                       state
+                                                                       sync_status=
+                                                                       'candidate',
+                                                                       candidate_state()
+                                                                       reports
                                                                        'unverified-here'
-                                                                     → picked up by B's
-                                                                       continuous
-                                                                       assertion sweep +
-                                                                       access-triggered
-                                                                       re-verification
-                                                                     → B's own assertions
-                                                                       run against B's
-                                                                       own reality
+                                                                     → its checks are read
+                                                                       on the next access
+                                                                       that touches this
+                                                                       insight (a recall,
+                                                                       a drill-down) — no
+                                                                       background sweep
+                                                                       any more (THE-LOOP
+                                                                       §5 deletes it by
+                                                                       name)
+                                                                     → B's own checks run
+                                                                       against B's own
+                                                                       reality, each
+                                                                       result landing in
+                                                                       B's OWN lane
                                                                      → try_promote_candidate:
-                                                                       ≥1 assertion
-                                                                       'passing' AND none
-                                                                       'failing'
-                                                                       → status flips to
-                                                                       'active' (LAW on B)
-                                                                     → any 'failing', or
-                                                                       all still
-                                                                       'unchecked'/
-                                                                       'unverifiable_here',
+                                                                       EVERY live check has
+                                                                       answered something
+                                                                       here (none 'gone' /
+                                                                       'not_on_this_
+                                                                       machine')
+                                                                       → sync_status
+                                                                       clears to NULL
+                                                                       (LAW on B)
+                                                                     → any check 'gone' or
+                                                                       'not_on_this_
+                                                                       machine', or one
+                                                                       still never asked,
                                                                        stays a candidate,
                                                                        visible in B's
                                                                        Needs You
 ```
 
 The relay is a passive store-and-forward: it never inspects, ranks, or
-merges principles — every decision (dedup/link, conflict-flagging, candidacy,
+merges insights — every decision (dedup/link, conflict-flagging, candidacy,
 promotion) happens inside `memory_sync.import_payload()` /
 `try_promote_candidate()` on the *importing* device, against *that device's*
-own local assertion runs.
+own local check results.
 
 ## 4. Cloud relay endpoints (crag-cloud)
 
@@ -177,7 +201,7 @@ larger than this must be split by the caller using a smaller `limit` +
 repeated `since`-cursor calls — **chunking within a single push/pull call is
 explicitly out of scope for v1**. An oversized single push is rejected with
 HTTP 413 and a clear error; the CLI is expected to page the engine export
-(`limit` param, default 500 principles) rather than accumulate one giant
+(`limit` param, default 500 insights) rather than accumulate one giant
 envelope.
 
 ## 6. Out of scope (v1)
@@ -191,11 +215,11 @@ envelope.
   unbuilt feature with its own trust questions (should Bob's device trust
   Alice's claims the same way it trusts Alice's device? — not answered here).
 - **>2-device conflict resolution** — `sync_conflict_with` links a candidate
-  to at most one local principle sharing a canonical claim. With 3+ devices
-  cross-syncing divergent variants of the same assertion, conflict chains
-  (candidate conflicts with a candidate that conflicts with local truth) are
-  not modeled or tested. `test_memory_sync.py` only covers the 2-device case
-  (`test_two_device_simulation`).
+  to at most one local rule sharing a proposition (`proposition_fp`). With
+  3+ devices cross-syncing divergent variants of the same check, conflict
+  chains (candidate conflicts with a candidate that conflicts with local
+  truth) are not modeled or tested. `test_memory_sync.py` only covers the
+  2-device case (`test_two_device_simulation`).
 - **Payload chunking** — see §5.
 - **Deletion / retraction propagation** — a principle superseded or deleted on
   A does not currently un-sync a candidate already landed on B.
@@ -224,11 +248,15 @@ already seen" beyond the relay's own row ids. Local state lives at
 ## 8. Reference implementation
 
 - Engine: `db/memory_sync.py` (`build_export`, `import_payload`,
-  `try_promote_candidate`, `candidate_verdict`), `db/device_identity.py`
+  `try_promote_candidate`, `candidate_state`), `db/device_identity.py`
   (`get_device_id`), `db/migrations/035_memory_sync.sql` (provenance +
-  candidacy columns on `principles`), routes in `apps/daemon/engine_daemon.py`
-  (`GET /sync/export`, `POST /sync/import`, default bind `127.0.0.1:8786`).
-  Tests: `apps/daemon/tests/test_memory_sync.py`.
+  candidacy columns, now on `insights` — migration 037 collapsed the
+  standalone `principles` table), `db/migrations/045_checks_v3.sql` /
+  `046_drop_legacy_assertions_tables.sql` / `047_check_results_delivered_at.sql`
+  (the checks/check_lanes/check_results substrate the checks[] payload and
+  local re-verification both read/write), routes in
+  `apps/daemon/engine_daemon.py` (`GET /sync/export`, `POST /sync/import`,
+  default bind `127.0.0.1:8786`). Tests: `apps/daemon/tests/test_memory_sync.py`.
 - Cloud relay: `src/api/memory.ts` (`POST /sync-push`, `GET /sync-pull`),
   migration `0009_memory_sync_payloads.sql`, in the `crag-cloud` repo,
   branch `feat/memory-sync`.

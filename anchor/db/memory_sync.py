@@ -4,36 +4,62 @@
 DOCTRINE: "Insights sync; truth does not." An insight learned on device A
 relays through the user's crag-cloud org and lands on device B as a CANDIDATE
 (sync_status='candidate', full provenance). It must earn local truth on B —
-its own assertions re-run against B's reality — before it is treated as a
+its own checks re-asked against B's reality — before it is treated as a
 compiled rule here. Naive sync replicates lies across environments; crag
 replicates HYPOTHESES and re-verifies per environment.
 
-Principles are rule-marked insights; the sync/matching substrate is THE-LOOP
-v2 assertions:
+Principles are rule-marked insights; the sync/matching substrate is THE-LOOP's
+checks/check_lanes/check_results (docs/THE-LOOP.md, migrations 045-047):
 
-  * What syncs: the STORY (insight content) + the ASSERTION SPECS (kind +
-    spec_json + the claim each one makes).
-  * What NEVER syncs: `state`, `last_outcome`, `last_run_at`, `last_receipt`,
-    `last_evidence`, `run_count`. A verdict is a local fact about a local
-    machine. You cannot ship an answer — only the check that produces one.
-  * Imported assertions land `trust='imported'`, `state='unchecked'`,
-    `origin_device=<sender>`. db/assertions.py's `due_for_reverify` and
-    `for_insight_ids` ALREADY refuse to auto-run imported `command_output`
-    (running someone else's command is the one thing that cannot be undone)
-    and already skip rows host-scoped to another device. The scan and the
-    executor enforce this; it is not a convention this module has to police.
-  * A `device:<id>` host_scope from the sender is REWRITTEN to that literal
-    scope on arrival, so it returns `unverifiable_here` on B rather than a
-    false failure — the schema's own stated contract.
+  * What syncs: the STORY (insight content) + the CHECK SPECS (kind, spec,
+    the declared read surface, and the question each one asks).
+  * What NEVER syncs: any `check_results` row. THE-LOOP §10 states this as a
+    structural rule, not a convenience: "a note travels. A result never
+    travels as truth." You cannot ship an answer — only the check that
+    produces one. An imported check therefore starts with ZERO results —
+    not `state='unchecked'` (that column does not exist any more; a result
+    IS the record, and there simply isn't one yet).
+  * Imported checks land `trust='imported'`, `origin_device=<sender>`.
+    db/checks_store.py's `pending_for_insight` / `for_insight_ids` already
+    refuse to auto-run an imported `command_output` (running someone else's
+    command is the one thing that cannot be undone, THE-LOOP §10) — the scan
+    enforces this; it is not a convention this module has to police. As of
+    this rewrite, crag does not execute ANY `command_output` check itself
+    (THE-LOOP §4: "running is the agent's" — see db/checks.py's module
+    docstring for the still-open tension on locally-authored ones), so this
+    guard is now belt-and-braces rather than the only thing stopping it.
+  * `host_scope` is NEVER taken from the sender's claim — it is DERIVED
+    locally, the same way `checks_store.author()` derives it for a local
+    author, by running the received spec through `checks.validate_spec()`
+    and reading `verdict.device_specific` back. A sender's self-reported
+    host_scope is provenance-poor input like any other synced field; trusting
+    it would let a lying or buggy sender mark a device-absolute spec
+    'portable' and have it selected for execution on a machine the path was
+    never meant for. (2026-08-24, closed after adversarial review found this
+    exact gap live: an unvalidated `git_history` spec let a synced candidate
+    smuggle a git OPTION through its `rev` field, imported to
+    `_x_git_history`'s executor unrevalidated. `validate_spec()` is now
+    mandatory on every imported check, same as the local authoring path —
+    the two entry points must not diverge on this. `_x_git_history` also
+    gained a structural fix for `rev` specifically — see checks.py — but
+    this validation gate is what stops every OTHER kind's own version of
+    the same class of bug from reaching an executor un-checked.)
 
 This module is a PURE builder pair (mirroring aggregates.py): every function
 takes an open sqlite3.Connection and returns plain dicts. The daemon owns HTTP
 concerns; this module owns the export/import data logic so it is trivially
 unit-tested without a running daemon.
 
-PAYLOAD CONTRACT (versioned): schema = "memory-sync/v2". ORG-AGNOSTIC and
-carries NO local filesystem paths in the story; a spec MAY carry a path, which
-is exactly why it also carries host_scope — see docs/memory-sync-v1.md.
+PAYLOAD CONTRACT (versioned): schema = "memory-sync/v3" as of the
+checks/check_lanes/check_results rewrite — the wire shape of one check
+changed (claim -> asks, spec_version dropped, reads added) so this is a real
+break, not a compatible extension. "memory-sync/v2" is accepted for one
+release from a sender that has not rebuilt yet (its `assertions[]` key and
+`claim` field are read as aliases); v1 support (retired for several releases
+already per this module's own prior history) is dropped in the same pass —
+nothing in the field still emits it. ORG-AGNOSTIC and carries NO local
+filesystem paths in the story; a spec MAY carry a path, which is exactly why
+it also carries host_scope — see docs/memory-sync-v1.md.
 """
 from __future__ import annotations
 
@@ -41,16 +67,26 @@ import hashlib
 import json
 import logging
 import re
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
+
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+import checks  # noqa: E402 -- validate_spec() is the import-time safety gate;
+               # see _import_checks and this module's own doctrine note above.
 
 logger = logging.getLogger("crag-anchor")
 
-SYNC_SCHEMA = "memory-sync/v2"
+SYNC_SCHEMA = "memory-sync/v3"
 
-# Accepted on import for one release so a device still running v1 can hand off
-# to a device already on v2 (its principles are this device's rule-insights).
-SYNC_SCHEMA_LEGACY = "memory-sync/v1"
+# Accepted on import for one release so a device still running v2 can hand
+# off to a device already on v3 — its checks[] key is read as `assertions[]`
+# and each item's `asks` field is read as `claim` (see _import_checks).
+SYNC_SCHEMA_LEGACY = "memory-sync/v2"
 
 # Status for an insight that arrived via sync and has NOT yet been re-proved
 # here. Distinct from insights.status (active/archived — the soft-delete axis)
@@ -110,27 +146,30 @@ def _make_cursor(updated_at: Optional[str], iid: int) -> str:
     return f"{updated_at or ''}|{iid}"
 
 
-def _insight_assertions(conn, insight_id: int) -> list:
-    """The assertion SPECS backing an insight, in the org-agnostic export
-    shape. Ships the CHECK, never its answer: no state, no outcome, no
-    receipt, no evidence, no run_count. `host_scope` rides along so the
-    receiving device knows a device-pinned check is not for it."""
-    if not _table_exists(conn, "assertions"):
+def _insight_checks(conn, insight_id: int) -> list:
+    """The check SPECS backing an insight, in the org-agnostic export shape.
+    Ships the CHECK, never a RESULT: no outcome, no reply, no state, no
+    receipt, no grade. `host_scope` rides along so the receiving device
+    knows a device-pinned check is not for it. Retired checks are local
+    history and do not sync — a check the authoring device stopped asking
+    is not a question worth handing to a new one."""
+    if not _table_exists(conn, "checks"):
         return []
     rows = conn.execute(
-        """SELECT claim, proposition_fp, kind, spec_json, spec_version,
+        """SELECT label, asks, proposition_fp, kind, spec_json, reads_json,
                   substrate_fp, host_scope
-             FROM assertions
-            WHERE insight_id = ?
+             FROM checks
+            WHERE insight_id = ? AND retired_at IS NULL
             ORDER BY id""",
         (insight_id,),
     ).fetchall()
     return [{
-        "claim": r["claim"],
+        "label": r["label"],
+        "asks": r["asks"],
         "proposition_fp": r["proposition_fp"],
         "kind": r["kind"],
         "spec": r["spec_json"],
-        "spec_version": r["spec_version"],
+        "reads": r["reads_json"],
         "substrate_fp": r["substrate_fp"],
         "host_scope": r["host_scope"],
     } for r in rows]
@@ -138,13 +177,12 @@ def _insight_assertions(conn, insight_id: int) -> list:
 
 def build_export(conn, device_id: str, hostname: str,
                  since: Optional[str] = None, limit: int = 500) -> dict:
-    """Export rule-marked insights + their assertion SPECS changed since
-    `since`.
+    """Export rule-marked insights + their check SPECS changed since `since`.
 
     Returns a versioned, org-agnostic payload:
       {schema, origin:{device_id, hostname}, generated_at, cursor,
        insights:[{remote_id, content_hash, content, project, tags, type,
-                  updated_at, assertions:[...]}]}
+                  updated_at, checks:[...]}]}
 
     `cursor` is the monotonic high-water mark the caller stores and passes
     back next time."""
@@ -180,7 +218,7 @@ def build_export(conn, device_id: str, hostname: str,
             "tags": d["tags"],
             "type": d["type"],
             "updated_at": d["uat"],
-            "assertions": _insight_assertions(conn, d["id"]),
+            "checks": _insight_checks(conn, d["id"]),
         })
         high_ts, high_id = d["uat"], d["id"]
 
@@ -216,22 +254,22 @@ def _empty_export(device_id: str, hostname: str, since: Optional[str]) -> dict:
 #       a conflicting arrival becomes a candidate linked to the local row;
 #   (d) idempotent — re-importing the same payload is a no-op (dedup by
 #       origin_device_id + sync_remote_id + sync_content_hash);
-#   (e) assertions arrive as SPECS ONLY, trust='imported', state='unchecked'.
+#   (e) checks arrive as SPECS ONLY, trust='imported', zero results.
 # ---------------------------------------------------------------------------
 
 def import_payload(conn, payload: dict, local_device_id: str,
                    enqueue_checks=None) -> dict:
     """Import a sync payload from another device. Returns a summary dict:
     {ok, imported, skipped_own, duplicate_noop, matched_local, conflicts,
-     assertions_imported, checks_enqueued, candidate_ids}.
+     checks_imported, checks_enqueued, candidate_ids}.
 
     `enqueue_checks(conn, insight_id)` is an optional callback the daemon
-    passes so an imported candidate's portable assertions get run locally
+    passes so an imported candidate's portable checks get read locally
     (that IS the re-verification). When None (pure unit test) the candidate is
     still created and the summary counts what WOULD be enqueued."""
     summary = {
         "ok": True, "imported": 0, "skipped_own": 0, "duplicate_noop": 0,
-        "matched_local": 0, "conflicts": 0, "assertions_imported": 0,
+        "matched_local": 0, "conflicts": 0, "checks_imported": 0,
         "checks_enqueued": 0, "candidate_ids": [],
     }
     if not isinstance(payload, dict):
@@ -248,13 +286,7 @@ def import_payload(conn, payload: dict, local_device_id: str,
     origin_host = origin.get("hostname")
     now = _now_iso()
 
-    # v1 payloads carried `principles`; v2 carries `insights`. Same shape for
-    # everything this loop reads (remote_id/content/content_hash/project/tags),
-    # so a v1 sender is accepted verbatim — its assertions list is simply
-    # absent, and the candidate lands with no checks, which is honest.
-    items = payload.get("insights")
-    if items is None:
-        items = payload.get("principles") or []
+    items = payload.get("insights") or []
 
     for item in items:
         try:
@@ -295,19 +327,20 @@ def _import_one(conn, item, origin_device, origin_host, local_device_id,
             summary["duplicate_noop"] += 1
             return
 
-    # (a) The same assertion is already local truth here -> LINK, don't
-    # duplicate. Local row is never mutated.
+    # (a) The same rule is already local truth here -> LINK, don't duplicate.
+    # Local row is never mutated.
     local_match_id = _find_local_rule_by_hash(conn, chash)
     if local_match_id is not None:
         summary["matched_local"] += 1
         return
 
     # (c) Overlap signal: a local rule already asserts one of the SAME
-    # PROPOSITIONS (proposition_fp is the assertion's stable identity across
-    # devices — it is a hash of the normalized claim, computed identically
+    # PROPOSITIONS (proposition_fp is a check's stable identity across
+    # devices — it is a hash of the normalized `asks`, computed identically
     # everywhere). Different text, same proposition = a conflict worth a
     # human's eye, so the candidate carries the link.
-    conflict_id = _find_local_by_shared_proposition(conn, item.get("assertions") or [])
+    incoming_checks = item.get("checks") or item.get("assertions") or []
+    conflict_id = _find_local_by_shared_proposition(conn, incoming_checks)
 
     cur = conn.execute(
         """INSERT INTO insights
@@ -326,14 +359,13 @@ def _import_one(conn, item, origin_device, origin_host, local_device_id,
     if conflict_id is not None:
         summary["conflicts"] += 1
 
-    n = _import_assertions(conn, candidate_id, item.get("assertions") or [],
-                           origin_device, now)
-    summary["assertions_imported"] += n
+    n = _import_checks(conn, candidate_id, incoming_checks, origin_device, now)
+    summary["checks_imported"] += n
 
-    # The candidate's PORTABLE checks run locally — that is the whole
-    # re-verification. Imported command_output never auto-runs (assertions.py
-    # enforces that in the scan SQL itself), so a payload cannot make this
-    # device execute a stranger's command.
+    # The candidate's PORTABLE checks are read locally — that is the whole
+    # re-verification. Imported command_output never auto-runs
+    # (checks_store.py enforces that in the selection SQL itself, and as of
+    # this rewrite crag does not execute command_output at all — §4).
     if enqueue_checks is not None:
         try:
             if enqueue_checks(conn, candidate_id):
@@ -345,49 +377,95 @@ def _import_one(conn, item, origin_device, origin_host, local_device_id,
         summary["checks_enqueued"] += 1
 
 
-def _import_assertions(conn, insight_id: int, assertions: list,
-                       origin_device: Optional[str], now: str) -> int:
-    """Materialize imported assertion SPECS against the new candidate.
+def _import_checks(conn, insight_id: int, check_items: list,
+                   origin_device: Optional[str], now: str) -> int:
+    """Materialize imported check SPECS against the new candidate.
 
-    trust='imported' and state='unchecked' are NOT defaults being relied on —
-    they are written explicitly, because they are the whole point: the sender
-    shipped a check, not an answer, and nothing about the sender's verdict
-    survives the wire."""
-    if not _table_exists(conn, "assertions") or not assertions:
+    trust='imported' is not a default being relied on — it is written
+    explicitly, because it is the whole point: the sender shipped a
+    QUESTION, not an answer, and nothing about the sender's own replies
+    survives the wire (THE-LOOP §10: "a result never travels as truth").
+    No `check_results` row is created here — an imported check starts with
+    ZERO results, honestly: this device has not yet asked it.
+
+    EVERY spec is run through `checks.validate_spec()` before it is stored —
+    the same gate `checks_store.author()` applies to a local author, applied
+    here with EQUAL force to a remote one. This is not a formality: a wire
+    payload is untrusted input like any other, and skipping this gate was a
+    real, exploitable hole (closed 2026-08-24 after adversarial review) — an
+    unvalidated `git_history` spec's `rev` field reached `_x_git_history`'s
+    executor as a bare, unchecked argv element and was interpreted as a git
+    OPTION rather than a revision, on nothing more than a routine recall
+    touching the imported candidate. `validate_spec()`'s existing rejection
+    of a leading '-' in `rev` (and every other kind's own shape rules) closes
+    that class of bug at the SAME boundary local authoring already enforces
+    — two entry points into the same table must apply the same gate, or the
+    weaker one is the real gate. A spec that fails validation is simply
+    skipped (capture is sacred: the CANDIDATE still lands, just without that
+    one check) — never raised, never blocking the insight.
+
+    `host_scope` is DERIVED from `verdict.device_specific`, never taken from
+    the sender's own claim (see this module's doctrine note on why) — scoped
+    to the ORIGIN device, since a device-absolute path in an imported spec
+    is by construction the origin's path, not this device's.
+
+    Accepts both the current wire shape (`asks`) and the one-release-legacy
+    v2 shape (`claim`) so a v2 sender's payload still imports cleanly."""
+    if not _table_exists(conn, "checks") or not check_items:
         return 0
     written = 0
-    for a in assertions:
-        claim = (a.get("claim") or "").strip()
-        kind = a.get("kind")
-        spec = a.get("spec")
-        if not claim or not kind:
+    for c in check_items:
+        asks = (c.get("asks") or c.get("claim") or "").strip()
+        kind = c.get("kind")
+        spec = c.get("spec")
+        if not asks or not kind:
             continue
-        if isinstance(spec, (dict, list)):
-            spec = json.dumps(spec)
-        fp = a.get("proposition_fp") or hashlib.sha256(
-            normalize_text(claim).encode("utf-8")).hexdigest()
+        if isinstance(spec, str):
+            try:
+                spec = json.loads(spec)
+            except (TypeError, ValueError):
+                spec = {}
+        if not isinstance(spec, dict):
+            spec = {}
+
+        verdict = checks.validate_spec(kind, spec)
+        if not verdict.ok:
+            logger.debug("memory_sync: check import rejected at validation (%s): %s",
+                         asks[:60], verdict.reason)
+            continue
+
+        host_scope = f"device:{origin_device}" if (verdict.device_specific and origin_device) \
+            else ("device:unknown" if verdict.device_specific else "portable")
+
+        reads = c.get("reads")
+        if isinstance(reads, (dict, list)):
+            reads = json.dumps(reads)
+        elif not reads:
+            reads = "[]"
+        fp = c.get("proposition_fp") or hashlib.sha256(
+            normalize_text(asks).encode("utf-8")).hexdigest()
+        label = (c.get("label") or asks)[:120]
+        spec_json = json.dumps(verdict.normalized, sort_keys=True)
         try:
             conn.execute(
-                """INSERT INTO assertions
-                       (insight_id, claim, proposition_fp, kind, spec_json,
-                        spec_version, substrate_fp, host_scope, state,
-                        authored_by, trust, origin_device, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unchecked',
-                           'imported', 'imported', ?, ?, ?)""",
-                (insight_id, claim, fp, kind, spec or "{}",
-                 a.get("spec_version") or 1, a.get("substrate_fp"),
-                 a.get("host_scope") or "portable", origin_device, now, now),
+                """INSERT INTO checks
+                       (insight_id, label, asks, proposition_fp, kind, spec_json,
+                        reads_json, substrate_fp, host_scope, authored_by, trust,
+                        created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'imported', 'imported', ?, ?)""",
+                (insight_id, label, asks, fp, kind, spec_json, reads,
+                 verdict.substrate_fp, host_scope, now, now),
             )
             written += 1
         except Exception as exc:
-            logger.debug("memory_sync: assertion import skipped (%s): %s", claim[:60], exc)
+            logger.debug("memory_sync: check import skipped (%s): %s", asks[:60], exc)
             continue
     return written
 
 
 def _find_local_rule_by_hash(conn, chash) -> Optional[int]:
     """A locally-true rule whose normalized content hashes identically — the
-    SAME assertion is already local truth here. Returns its id or None."""
+    SAME insight is already local truth here. Returns its id or None."""
     rows = conn.execute(
         "SELECT id, content FROM insights "
         "WHERE is_rule = 1 AND status = 'active' AND sync_status IS NULL "
@@ -399,23 +477,24 @@ def _find_local_rule_by_hash(conn, chash) -> Optional[int]:
     return None
 
 
-def _find_local_by_shared_proposition(conn, assertions) -> Optional[int]:
-    """A locally-true rule that already asserts one of the incoming
+def _find_local_by_shared_proposition(conn, checks) -> Optional[int]:
+    """A locally-true rule that already asks one of the incoming
     propositions. proposition_fp is stable across devices by construction
-    (sha256 of the normalized claim, never recomputed after birth), so this is
-    an exact match, not a similarity guess."""
-    if not assertions or not _table_exists(conn, "assertions"):
+    (sha256 of the normalized `asks`, stamped at birth and never
+    recomputed), so this is an exact match, not a similarity guess."""
+    if not checks or not _table_exists(conn, "checks"):
         return None
-    fps = [a.get("proposition_fp") for a in assertions if a.get("proposition_fp")]
+    fps = [c.get("proposition_fp") for c in checks if c.get("proposition_fp")]
     if not fps:
         return None
     placeholders = ",".join("?" * len(fps))
     row = conn.execute(
         f"""SELECT i.id FROM insights i
-            JOIN assertions a ON a.insight_id = i.id
+            JOIN checks c ON c.insight_id = i.id
             WHERE i.is_rule = 1 AND i.status = 'active'
               AND i.sync_status IS NULL AND i.superseded_by IS NULL
-              AND a.proposition_fp IN ({placeholders})
+              AND c.retired_at IS NULL
+              AND c.proposition_fp IN ({placeholders})
             LIMIT 1""",
         fps,
     ).fetchone()
@@ -423,44 +502,101 @@ def _find_local_by_shared_proposition(conn, assertions) -> Optional[int]:
 
 
 # ===========================================================================
-# PROMOTION — candidate -> local truth, once THIS device's checks pass
+# PROMOTION — candidate -> local truth, once THIS device's checks are reached
 # ===========================================================================
 
-def try_promote_candidate(conn, insight_id: int) -> dict:
+def _local_check_states(conn, insight_id: int, device_id: str,
+                        binding_desc: str = "local") -> dict:
+    """This device's OWN latest observation of each of the insight's live
+    checks — not what the sender said, what THIS machine found. `{check_id:
+    state}`, one row per check (its latest in the given lane, or absent if
+    never asked here). Filtering to a single (device_id, binding_desc) pair
+    means each check maps to at most one lane, so 'latest' is simply that
+    lane's highest `seq` — no cross-lane comparison is ever made (THE-LOOP
+    §8: same/different is strictly intra-lane).
+
+    `device_id` is REQUIRED, not optional (2026-08-24, closed after
+    adversarial verification found the gap): an empty/falsy device_id used
+    to silently drop the `l.device_id = ?` filter, so a candidate could be
+    "promoted" on ANOTHER device's evidence — the exact doctrine inversion
+    THE-LOOP exists to prevent ("insights sync; truth does not"). Not
+    reachable through the shipped code today (the sole production caller
+    always supplies `_this_device_id()`), but a defaulted public signature
+    is a footgun waiting for its first careless caller, and a team ledger
+    that ever replicates foreign-lane results locally would have hit it.
+    Raises ValueError rather than silently degrading to an unscoped query —
+    this function has no legitimate "I don't know whose lane this is" case."""
+    if not device_id:
+        raise ValueError("_local_check_states: device_id is required — refusing to "
+                         "query check_lanes without a device to scope to")
+    if not _table_exists(conn, "checks"):
+        return {}
+    rows = conn.execute(
+        """SELECT c.id AS check_id, r.state
+             FROM checks c
+             JOIN check_lanes l ON l.check_id = c.id
+                                AND l.device_id = ? AND l.binding_desc = ?
+             LEFT JOIN check_results r
+                    ON r.check_lane_id = l.id
+                   AND r.seq = (SELECT MAX(seq) FROM check_results
+                                 WHERE check_lane_id = l.id)
+            WHERE c.insight_id = ? AND c.retired_at IS NULL""",
+        (device_id, binding_desc, insight_id),
+    ).fetchall()
+    return {r["check_id"]: r["state"] for r in rows}
+
+
+def try_promote_candidate(conn, insight_id: int, device_id: str) -> dict:
     """Clear sync_status once the candidate has earned local truth here.
 
-    The bar is EVIDENCE, not elapsed time and not the sender's say-so: at
-    least one of this insight's assertions is `passing` on this device, and
-    none is `failing`. An insight whose checks are all `unchecked` (nothing
-    has run yet) or `unverifiable_here` (device-pinned to the sender) stays a
-    candidate — correctly, because this device has proved nothing about it.
+    `device_id` is REQUIRED (no default — see `_local_check_states`'s
+    docstring for why an optional one was a doctrine-inversion footgun).
+    Every call site must say explicitly whose evidence this is.
 
-    An insight that arrives with NO assertions at all can never self-promote.
-    That is the design, not a gap: a story with no check is not something a
-    second machine can verify, so it stays visible-but-unproven until someone
-    authors a check or an operator adopts it explicitly.
+    THE-LOOP has no verdict (§3: "crag never concludes"), so the bar this
+    device can honestly apply is narrower than a pass/fail one: EVERY live
+    check attached to this insight has been asked here at least once (a
+    REPLY-outcome result exists in this device's local lane — the target is
+    reachable and answered something), and NONE of them is currently 'gone'
+    or 'not_on_this_machine' (a target this device could not even find or
+    reach). This is NOT "the answer matches" — there is no reference answer
+    to match against, because a result never travels as truth (§10). It is
+    "this device could actually ask the question and get a real answer."
 
-    Never raises. Returns {promoted: bool, reason}."""
+    An insight that arrives with NO live checks at all can never
+    self-promote. That is the design, not a gap: a story with no check is
+    not something a second machine can verify, so it stays
+    visible-but-unproven until someone authors a check here.
+
+    Never raises. Returns {promoted: bool, reason, ...counts}."""
     row = conn.execute(
         "SELECT sync_status FROM insights WHERE id = ?", (insight_id,)
     ).fetchone()
     if not row or row["sync_status"] != CANDIDATE:
         return {"promoted": False, "reason": "not a candidate"}
-    if not _table_exists(conn, "assertions"):
-        return {"promoted": False, "reason": "assertions table missing"}
+    if not _table_exists(conn, "checks"):
+        return {"promoted": False, "reason": "checks table missing"}
 
-    counts = {"passing": 0, "failing": 0, "unchecked": 0}
-    for r in conn.execute(
-        "SELECT state, COUNT(*) AS n FROM assertions WHERE insight_id = ? GROUP BY state",
+    live = conn.execute(
+        "SELECT id FROM checks WHERE insight_id = ? AND retired_at IS NULL",
         (insight_id,),
-    ).fetchall():
-        if r["state"] in counts:
-            counts[r["state"]] = r["n"]
+    ).fetchall()
+    if not live:
+        return {"promoted": False, "reason": "no live checks to verify"}
 
-    if counts["failing"] > 0:
-        return {"promoted": False, "reason": "failing here", **counts}
-    if counts["passing"] == 0:
-        return {"promoted": False, "reason": "nothing proved here yet", **counts}
+    states = _local_check_states(conn, insight_id, device_id)
+    counts = {"reached": 0, "unreached": 0, "gone": 0, "not_on_this_machine": 0}
+    for c in live:
+        state = states.get(c["id"])
+        if state is None:
+            counts["unreached"] += 1
+        elif state in ("gone", "not_on_this_machine"):
+            counts[state] += 1
+        else:
+            counts["reached"] += 1
+
+    if counts["unreached"] or counts["gone"] or counts["not_on_this_machine"]:
+        return {"promoted": False, "reason": "not fully reached here", **counts}
 
     now = _now_iso()
     conn.execute(
@@ -472,29 +608,40 @@ def try_promote_candidate(conn, insight_id: int) -> dict:
         conn.commit()
     except Exception:
         pass
-    return {"promoted": True, "reason": "passed locally", **counts}
+    return {"promoted": True, "reason": "reached locally", **counts}
 
 
-def candidate_state(conn, insight_id: int) -> str:
-    """What a synced candidate reports to a surface: 'unverified-here' until
-    one of its checks passes on this device, 'failing-here' if one has already
-    failed here, 'active' once promoted."""
+def candidate_state(conn, insight_id: int, device_id: str) -> str:
+    """`device_id` is REQUIRED (no default — see `_local_check_states`'s
+    docstring). What a synced candidate reports to a surface:
+      'unreachable-here' — at least one live check is gone/not_on_this_machine
+                            on this device.
+      'unverified-here'   — no live checks yet, or at least one has never
+                            been asked on this device.
+      'reached-here'      — every live check has answered something here
+                            (the promotion bar; try_promote_candidate will
+                            clear sync_status the next time it runs).
+      'active'            — already promoted (sync_status is NULL)."""
     row = conn.execute(
         "SELECT sync_status FROM insights WHERE id = ?", (insight_id,)
     ).fetchone()
     if not row or row["sync_status"] != CANDIDATE:
         return "active"
-    if not _table_exists(conn, "assertions"):
+    if not _table_exists(conn, "checks"):
         return "unverified-here"
-    r = conn.execute(
-        "SELECT SUM(state='failing') AS f, SUM(state='passing') AS p "
-        "FROM assertions WHERE insight_id = ?", (insight_id,),
-    ).fetchone()
-    if r and (r["f"] or 0) > 0:
-        return "failing-here"
-    if r and (r["p"] or 0) > 0:
-        return "passing-here"
-    return "unverified-here"
+    live = conn.execute(
+        "SELECT id FROM checks WHERE insight_id = ? AND retired_at IS NULL",
+        (insight_id,),
+    ).fetchall()
+    if not live:
+        return "unverified-here"
+    states = _local_check_states(conn, insight_id, device_id)
+    seen = [states.get(c["id"]) for c in live]
+    if any(s in ("gone", "not_on_this_machine") for s in seen):
+        return "unreachable-here"
+    if any(s is None for s in seen):
+        return "unverified-here"
+    return "reached-here"
 
 
 # ---------------------------------------------------------------------------

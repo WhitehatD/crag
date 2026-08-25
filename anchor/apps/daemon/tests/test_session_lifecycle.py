@@ -186,8 +186,12 @@ def test_empty():
     check("T_EMPTY_start_needs_empty", st["needs_you_top"] == [] and st["needs_you_total"] == 0,
           str(st["needs_you_top"]))
     check("T_EMPTY_start_no_last_session", st["last_session"] is None, str(st["last_session"]))
+    # THE-LOOP (docs/THE-LOOP.md, frozen at 1de6dc0): there is no pass rate
+    # any more (§3, crag never concludes) — build_overview's "verification"
+    # block is counts per state (different/confirmed/unresolved).
     check("T_EMPTY_start_overview_reused",
-          st["overview"]["verification"]["pass_rate"] is None, str(st["overview"]["verification"]))
+          st["overview"]["verification"] == {"different": 0, "confirmed": 0, "unresolved": 0},
+          str(st["overview"]["verification"]))
     en = sl.build_session_end(conn)
     check("T_EMPTY_end_shape",
           set(en) >= {"recorded", "captured_today", "verified_today",

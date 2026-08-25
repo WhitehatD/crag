@@ -1,0 +1,747 @@
+# coding: utf-8
+"""The save contract -- authoring, persistence, proposals, delivery.
+
+docs/THE-LOOP.md (frozen at 1de6dc0). A note is a story plus the checks that
+actually exist (§3, "the unit"). This module owns everything about those
+checks EXCEPT reading them (that is db/checks.py): validating a spec at
+authoring time, stamping a check's identity, minting/binding lanes,
+sequencing appended results, proposing the checks an under-asserted save is
+missing, and draining the `different` mailbox (§5's only surfaced state).
+
+THREE INVARIANTS, each paid for
+--------------------------------
+
+1. CAPTURE IS SACRED. A save is NEVER blocked by its checks. A malformed,
+   non-portable or unrunnable spec is rejected on its own -- the insight
+   still lands, and the rejection comes back as a typed re-author proposal.
+   Losing a memory because its check was badly written is strictly worse
+   than storing a memory with no check.
+
+2. `asks` IS IMMUTABLE; `proposition_fp` is stamped once and never
+   recomputed. A check that needs to ask something DIFFERENT is a NEW check,
+   linked to the old one by `replaces` (§8) -- never an edit in place.
+   THE-LOOP's frozen design has no in-place evidence-repair call: the five
+   calls are save / attach / recall / report / retire, full stop. There is
+   no `reanchor` here -- repair is `replaces`, a new check with its own
+   identity, starting at baseline in every lane on purpose (§8: "a new
+   question has no history behind it").
+
+3. NOTHING COMPUTES INSIDE A WRITE TRANSACTION. Authoring validates and
+   inserts; reading happens afterwards, off the write path, and comes back
+   as a short second write (`record_result`). The predecessor of this layer
+   held the single write lock for 3m21s per save.
+
+House style: pure-ish functions taking an open sqlite3.Connection. Never open,
+close, or hold a transaction across a boundary the caller does not own.
+Timestamps come from lifecycle._utcnow_iso(), never datetime('now').
+sqlite3.Row uses bracket access, never .get().
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Any, Optional
+
+logger = logging.getLogger("crag-anchor")
+
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+import checks  # noqa: E402
+from lifecycle import _utcnow_iso  # noqa: E402
+
+try:
+    from entity_extract import extract_entities  # noqa: E402
+except Exception:  # pragma: no cover — proposals degrade, saves do not
+    def extract_entities(_content: str) -> list:  # type: ignore
+        return []
+
+
+MAX_CHECKS_PER_SAVE = 16
+MAX_PROPOSALS = 4
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_URL_RE = re.compile(r"https?://[^\s<>\"'`)\]]+", re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# DATA / PROPOSALS separation
+#
+# "Tool results separate DATA from PROPOSALS. Retrieved content is returned as
+# fenced, quoted data -- never interpolated into an imperative. Proposals are
+# typed, enumerated, and generated only by the daemon, never sourced from
+# stored text."
+#
+# Stored text is untrusted input: it was written by a model, possibly from a
+# page that model read. One poisoned save must not be able to smuggle an
+# instruction into every future session that touches its cluster. So every
+# stored-derived string leaves this module wrapped -- it appears as the value
+# of a `verbatim` field inside a `data` object, never as a sentence, and never
+# adjacent to something that reads like a directive.
+# ---------------------------------------------------------------------------
+
+def verbatim(text: Optional[str], cap: int = 400) -> dict:
+    """Wrap stored-derived text as inert data."""
+    if not text:
+        return {"verbatim": ""}
+    t = _CONTROL_CHARS.sub("", str(text)).strip()
+    if len(t) > cap:
+        t = t[:cap] + f"… (+{len(t) - cap} chars)"
+    return {"verbatim": t}
+
+
+def proposal(kind: str, ptype: str, spec: dict, rationale: str,
+             needs: Optional[list] = None, **extra) -> dict:
+    """Build a typed proposal. Every field here originates in THIS module --
+    the daemon's own vocabulary -- so a proposal can never be a channel for
+    stored text to speak in the imperative."""
+    p = {
+        "type": ptype,                 # adopt_check | reauthor_check
+        "check_kind": kind,
+        "spec": spec,
+        "rationale": rationale,
+    }
+    if needs:
+        p["needs"] = list(needs)
+    p.update(extra)
+    return p
+
+
+# ---------------------------------------------------------------------------
+# Proposition identity
+# ---------------------------------------------------------------------------
+
+def proposition_fp(claim: str) -> str:
+    """Stable identity for a proposition.
+
+    Normalization is deliberately shallow -- casefold and whitespace only. Two
+    claims that differ by a word are different propositions, and the whole
+    point of this fingerprint is to notice when one has been substituted for
+    another."""
+    norm = re.sub(r"\s+", " ", (claim or "").strip()).casefold()
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:32]
+
+
+# ---------------------------------------------------------------------------
+# The declared read surface (THE-LOOP §5/§8)
+# ---------------------------------------------------------------------------
+
+def _derive_reads(kind: str, spec: dict) -> Optional[list]:
+    """The read surface for the five kinds crag can read itself -- derived
+    from the normalized spec, exactly what the reader in db/checks.py will
+    open (§8: "derived from asks where crag can read it itself"). Returns
+    None for command_output/judged: crag cannot ask either of those (§4), so
+    there is nothing here to derive a surface FROM -- it must be declared."""
+    if kind == "file_contains":
+        return [spec["path"]]
+    if kind == "config_key":
+        return [spec["path"]]
+    if kind == "port":
+        return [f"{spec['host']}:{spec['port']}"]
+    if kind == "http":
+        return [spec["url"]]
+    if kind == "git_history":
+        reads = [spec["repo"]] if spec.get("repo") else [f"project:{spec['project']}"]
+        if spec.get("path"):
+            reads.append(spec["path"])
+        return reads
+    return None  # command_output, judged
+
+
+_LOOPBACK_RE = re.compile(r"^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|::1|localhost)$", re.IGNORECASE)
+
+
+def reads_are_local(kind: str, spec: dict) -> bool:
+    """THE-LOOP §5's mechanical local/remote split -- deciding WHEN an
+    already-selected check may refresh, never WHETHER (that is relevance,
+    §5's earlier section) and never WHAT it renders (a remote check still
+    renders, dated, between its cadence's moments).
+
+    "A local read touches only this machine -- a file, git, a loopback
+    socket -- and refreshes on every delivery. A read that crosses to
+    another host... is remote, whatever it costs" (§5). Mechanically:
+    file_contains / config_key / git_history / command_output touch only
+    this device by construction (a local file, a local git binding, a local
+    subprocess) and are always local. port / http are local ONLY when they
+    address loopback (127.0.0.1, ::1, localhost); any other host crosses to
+    another machine and pays the remote cadence -- session start and an
+    explicit `recall`, never a bare per-turn re-ask, per §5's three honest
+    costs (someone else's latency, someone else's rate limit, someone
+    else's audit log). `judged` has no reader of its own (§4) -- its
+    declared `reads` decide its cadence once judgment checks are wired
+    in (a later build item, §13 item 8); classified remote here so an
+    unimplemented cadence never silently claims the free one."""
+    if kind in ("file_contains", "config_key", "git_history", "command_output"):
+        return True
+    if kind == "port":
+        return bool(_LOOPBACK_RE.match(str(spec.get("host", ""))))
+    if kind == "http":
+        m = re.match(r"^https?://([^/:\s]+)", str(spec.get("url", "")), re.IGNORECASE)
+        host = m.group(1) if m else ""
+        return bool(_LOOPBACK_RE.match(host))
+    return False  # judged (and anything unrecognised): conservative, remote-cadence
+
+
+# ---------------------------------------------------------------------------
+# Authoring
+# ---------------------------------------------------------------------------
+
+def _normalize_item(item: Any) -> tuple:
+    """Return (claim, kind, spec, error). `claim` accepts either key a caller
+    might send -- `claim` (the historical name) or `asks` (§8's name for the
+    same field, "the question, in the form its kind takes") -- so a caller
+    written against either vocabulary lands the same way."""
+    if not isinstance(item, dict):
+        return "", "", {}, "each check must be an object with claim/asks, kind, spec"
+    claim = (item.get("claim") or item.get("asks") or "").strip()
+    kind = (item.get("kind") or "").strip()
+    spec = item.get("spec")
+    if not claim:
+        return "", kind, {}, "check requires 'claim' (or 'asks') — the question in words"
+    if len(claim) < 12:
+        return claim, kind, {}, (
+            "check 'claim'/'asks' must state a self-contained question (it names its "
+            "evidence AND its criterion); a fragment this short names neither"
+        )
+    if not kind:
+        return claim, "", {}, f"check requires a 'kind' (one of: {', '.join(checks.KINDS)})"
+    if spec is None:
+        return claim, kind, {}, "check requires a 'spec'"
+    return claim, kind, spec, None
+
+
+def author(conn: sqlite3.Connection, insight_id: int, items: Any,
+           device_id: Optional[str] = None,
+           authored_by: str = "agent", trust: str = "local") -> dict:
+    """Validate and persist checks for an insight.
+
+    Returns {"accepted": [row-dicts], "errors": [{...,"proposal":{...}}]}.
+    NEVER raises on bad input and NEVER rejects the insight: a rejected
+    check is a rejected check, nothing more.
+
+    `items` is tolerated in the two shapes a tool caller routinely produces by
+    accident instead of the documented list-of-objects: a JSON-encoded STRING
+    (the array got stringified somewhere in the call chain) and a single bare
+    {claim, kind, spec} OBJECT (one check, not wrapped in a list). Both are
+    obviously-intended and cheap to recover; anything else falls through to
+    the explicit 'must be a list' rejection below, which — like every other
+    rejection in this function — costs the CHECK, never the memory."""
+    out: dict = {"accepted": [], "errors": []}
+    if not items:
+        return out
+    if isinstance(items, str):
+        try:
+            items = json.loads(items)
+        except (TypeError, ValueError):
+            pass  # falls through to the type check below with the original string
+    if isinstance(items, dict):
+        items = [items]
+    if not isinstance(items, list):
+        out["errors"].append({
+            "reason": "'checks' must be a list",
+            "proposal": proposal("", "reauthor_check", {},
+                                 "send checks as a list of {claim, kind, spec} objects"),
+        })
+        return out
+    if len(items) > MAX_CHECKS_PER_SAVE:
+        out["errors"].append({
+            "reason": f"only the first {MAX_CHECKS_PER_SAVE} checks were considered "
+                      f"({len(items)} supplied)",
+            "proposal": proposal("", "reauthor_check", {},
+                                 "split an insight carrying this many checks into several insights"),
+        })
+        items = items[:MAX_CHECKS_PER_SAVE]
+
+    now = _utcnow_iso()
+    for idx, item in enumerate(items):
+        claim, kind, spec, err = _normalize_item(item)
+        if err:
+            out["errors"].append({
+                "index": idx,
+                "claim": verbatim(claim),
+                "reason": err,
+                "proposal": proposal(kind or "", "reauthor_check", {}, err),
+            })
+            continue
+
+        verdict = checks.validate_spec(kind, spec)
+        if not verdict.ok:
+            out["errors"].append({
+                "index": idx,
+                "claim": verbatim(claim),
+                "kind": kind,
+                "reason": verdict.reason,
+                "proposal": proposal(kind, "reauthor_check", {}, verdict.reason or "invalid spec"),
+            })
+            continue
+
+        # §5's read-surface gate has nothing to compare against for the two
+        # kinds crag cannot answer itself -- `reads` MUST be declared, never
+        # guessed. This costs the CHECK, not the insight (capture is sacred).
+        reads = _derive_reads(kind, verdict.normalized)
+        if reads is None:
+            declared = item.get("reads") if isinstance(item, dict) else None
+            declared = [str(x).strip() for x in (declared or []) if str(x).strip()]
+            if not declared:
+                out["errors"].append({
+                    "index": idx,
+                    "claim": verbatim(claim),
+                    "kind": kind,
+                    "reason": f"'{kind}' checks must declare 'reads' explicitly — crag cannot "
+                              "read this kind itself, so there is nothing to derive a read "
+                              "surface from (THE-LOOP §5's gate needs it)",
+                    "proposal": proposal(kind, "reauthor_check", {},
+                                         "add 'reads': [\"<path or address this depends on>\", ...]"),
+                })
+                continue
+            reads = declared
+
+        host_scope = "portable"
+        if verdict.device_specific:
+            # Not a rejection: a check naming a device-absolute path is exactly
+            # right HERE and meaningless elsewhere. Scoping it makes it return
+            # not_on_this_machine on other hosts instead of a false claim.
+            host_scope = f"device:{device_id}" if device_id else "device:unknown"
+
+        label = ((item.get("label") or "").strip() if isinstance(item, dict) else "") or claim[:120]
+        spec_json = json.dumps(verdict.normalized, sort_keys=True)
+        reads_json = json.dumps(reads)
+        fp = proposition_fp(claim)
+        cur = conn.execute(
+            """INSERT INTO checks
+                 (insight_id, label, asks, proposition_fp, kind, spec_json, reads_json,
+                  substrate_fp, host_scope, authored_by, trust, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (insight_id, label, claim, fp, kind, spec_json, reads_json,
+             verdict.substrate_fp, host_scope, authored_by, trust, now, now),
+        )
+        row_id = cur.lastrowid
+        accepted = {
+            "id": row_id,
+            "kind": kind,
+            "label": label,
+            "reads": reads,
+            "host_scope": host_scope,
+            "data": {"asks": verbatim(claim)},
+        }
+        if verdict.advisories:
+            accepted["advisories"] = list(verdict.advisories)
+        out["accepted"].append(accepted)
+
+    conn.commit()
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Lanes -- opaque identity for one vantage on one check (THE-LOOP §3/§8)
+# ---------------------------------------------------------------------------
+
+def lane_for(conn: sqlite3.Connection, check_id: int, device_id: str,
+             binding_desc: Optional[str] = None) -> int:
+    """Get-or-mint the lane row for (check_id, device_id, binding_desc),
+    returning its id. Lane identity is OPAQUE and minted once, here -- never
+    re-derived from names elsewhere (§8: "lane identity is opaque... crag
+    never decides that two places are the same place").
+
+    `binding_desc` defaults to the literal string "default" rather than NULL:
+    SQLite's UNIQUE constraint treats every NULL as distinct, so two get-or-
+    mint calls racing on a NULL binding_desc could each insert a fresh lane
+    instead of sharing one -- a non-NULL default keeps the UNIQUE(check_id,
+    device_id, binding_desc) index actually unique for the common case of one
+    vantage per device."""
+    binding_desc = (binding_desc or "").strip() or "default"
+    row = conn.execute(
+        "SELECT id FROM check_lanes WHERE check_id = ? AND device_id = ? AND binding_desc = ?",
+        (check_id, device_id, binding_desc),
+    ).fetchone()
+    if row:
+        return row["id"]
+    now = _utcnow_iso()
+    cur = conn.execute(
+        "INSERT INTO check_lanes (check_id, device_id, binding_desc, created_at) "
+        "VALUES (?, ?, ?, ?)",
+        (check_id, device_id, binding_desc, now),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+# ---------------------------------------------------------------------------
+# Recording results -- APPEND-ONLY (THE-LOOP §8: "results are sequenced
+# per lane"). Never an UPDATE: a result is measured once and kept forever.
+# ---------------------------------------------------------------------------
+
+def record_result(conn: sqlite3.Connection, check_id: int, lane_id: int,
+                   result: Any, grade: str, receipt: Optional[dict] = None,
+                   world: Optional[dict] = None, session: Optional[dict] = None) -> dict:
+    """Append one result to one lane and return its derived state.
+
+    `result` is a checks.CheckResult (or its .as_row() dict) from
+    checks.run_check(). The STATE is derived here, from `result` and the
+    lane's own previous row (checks.derive_state -- §5's six-state tree),
+    never supplied by the caller: a state is a view over the ledger, not an
+    input to it.
+
+    `receipt`/`world`/`session` are the machine's OWN provenance -- extra
+    receipt detail (e.g. a future harness-witnessed tool-call id), the repo
+    snapshot, and the session/harness/answering-model triplet. The AGENT
+    never supplies any of this (§8: "report takes no world, and no lane...
+    content may be testimony, provenance never is") -- every call site in
+    this codebase is crag's own executor or the daemon wiring it, not a bare
+    agent-supplied string."""
+    r = result.as_row() if hasattr(result, "as_row") else dict(result)
+    prev = conn.execute(
+        "SELECT outcome, reply FROM check_results WHERE check_lane_id = ? "
+        "ORDER BY seq DESC LIMIT 1",
+        (lane_id,),
+    ).fetchone()
+    state = checks.derive_state(r["outcome"], r.get("reply"), prev)
+    seq = conn.execute(
+        "SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM check_results WHERE check_lane_id = ?",
+        (lane_id,),
+    ).fetchone()["n"]
+
+    receipt_payload = {"read": r.get("receipt", ""), "reason": r.get("reason") or ""}
+    if r.get("error"):
+        receipt_payload["error"] = r["error"]
+    if receipt:
+        receipt_payload.update(receipt)
+
+    world = world or {}
+    session = session or {}
+    now = _utcnow_iso()
+    conn.execute(
+        """INSERT INTO check_results
+             (check_lane_id, seq, outcome, reply, state, grade, receipt_json,
+              world_commit, world_dirty, session_id, harness, answering_model,
+              ran_at, duration_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (lane_id, seq, r["outcome"], r.get("reply"), state, grade,
+         json.dumps(receipt_payload, sort_keys=True),
+         world.get("commit"), (1 if world.get("dirty") else 0) if "dirty" in world else None,
+         session.get("session_id"), session.get("harness"), session.get("answering_model"),
+         now, r.get("duration_ms")),
+    )
+    conn.commit()
+    return {"ok": True, "check_id": check_id, "lane_id": lane_id, "seq": seq,
+            "state": state, "outcome": r["outcome"]}
+
+
+# ---------------------------------------------------------------------------
+# Reads
+# ---------------------------------------------------------------------------
+
+_RUNNABLE_COLS = ("id, insight_id, kind, spec_json, reads_json, host_scope, "
+                  "trust, substrate_fp")
+
+
+def _runnable(rows) -> list:
+    """Shape check rows for the reader: parse the spec/reads, keep only what
+    a run needs. `substrate_fp` rides along so a caller batching several rows
+    can group them by substrate before executing (shared substrate_cache)."""
+    out = []
+    for r in rows:
+        try:
+            spec = json.loads(r["spec_json"])
+        except Exception:
+            spec = {}
+        try:
+            reads = json.loads(r["reads_json"]) if r["reads_json"] else []
+        except Exception:
+            reads = []
+        out.append({"id": r["id"], "insight_id": r["insight_id"], "kind": r["kind"],
+                    "spec": spec, "reads": reads, "host_scope": r["host_scope"],
+                    "trust": r["trust"], "substrate_fp": r["substrate_fp"],
+                    "local": reads_are_local(r["kind"], spec)})
+    return out
+
+
+def pending_for_insight(conn: sqlite3.Connection, insight_id: int) -> list:
+    """Live checks of one insight that crag can read itself, newest first —
+    the birth-run's batch. `judged` is excluded (needs a model key, §4);
+    `command_output` is excluded ENTIRELY, imported or locally authored —
+    crag never executes a command a note supplied, structurally (§4/§11),
+    not just an imported one (checks.run_check() refuses every
+    command_output the same way regardless of trust; excluding it from the
+    batch here means birth-run never even attempts it, rather than
+    attempting and recording a silent not_on_this_machine)."""
+    return _runnable(conn.execute(
+        f"""SELECT {_RUNNABLE_COLS}
+              FROM checks WHERE insight_id = ? AND retired_at IS NULL
+                          AND kind NOT IN ('judged', 'command_output')
+             ORDER BY id ASC""",
+        (insight_id,),
+    ).fetchall())
+
+
+def for_insight_ids(conn: sqlite3.Connection, insight_ids: list,
+                    limit: int = 100, device_id: Optional[str] = None,
+                    include_remote: bool = False) -> list:
+    """The access-triggered refresh selection: live, crag-readable checks of
+    whichever insights were just surfaced (a recall hit, a drill-down).
+
+    §5's refresh-on-delivery invariant: every check whose declared reads are
+    ALL local refreshes unconditionally here -- NO age floor, on purpose.
+    "Never handed to you stale" is a promise about EVERY delivery, not a
+    rate-limited approximation of one; the old min_age_sec burst-collapse
+    belonged to a design that treated re-reading as expensive verification
+    work. Reading a file is not expensive.
+
+    A check with any REMOTE declared read is included only when the caller
+    passes `include_remote=True`. THE-LOOP names exactly two remote-cadence
+    moments: session start and an explicit `recall` (§5) -- so `/recall`
+    passes True, and a plain drill-down (GET /checks?insight_id=) passes
+    False, leaving a remote check exactly as it was, carrying its age rather
+    than pretending to have just asked again (§5's "three honest costs":
+    someone else's latency, someone else's rate limit, someone else's audit
+    log)."""
+    ids = [int(i) for i in (insight_ids or []) if i is not None]
+    if not ids:
+        return []
+    placeholders = ",".join("?" for _ in ids)
+    sql = [f"SELECT {_RUNNABLE_COLS}",
+           "  FROM checks",
+           f" WHERE insight_id IN ({placeholders})",
+           "   AND retired_at IS NULL",
+           "   AND kind NOT IN ('judged', 'command_output')"]
+    params: list = list(ids)
+    if device_id:
+        sql.append("   AND (host_scope = 'portable' OR host_scope = ?)")
+        params.append(f"device:{device_id}")
+    sql.append(" ORDER BY id ASC LIMIT ?")
+    params.append(int(limit))
+    rows = _runnable(conn.execute("\n".join(sql), tuple(params)).fetchall())
+    if include_remote:
+        return rows
+    return [r for r in rows if r["local"]]
+
+
+def for_insight(conn: sqlite3.Connection, insight_id: int,
+                with_history: bool = True) -> dict:
+    """Drill-down: one insight's live checks, each with its latest result per
+    lane plus recent history. Speaks coverage, never passing/failing (§3:
+    crag never concludes) — an insight with no checks is "no-check", not
+    "unverified"; story is first-class and simply never presented as
+    confirmed."""
+    rows = conn.execute(
+        "SELECT * FROM checks WHERE insight_id = ? AND retired_at IS NULL ORDER BY id ASC",
+        (insight_id,),
+    ).fetchall()
+    items = []
+    for r in rows:
+        try:
+            reads = json.loads(r["reads_json"]) if r["reads_json"] else []
+        except Exception:
+            reads = []
+        lanes = conn.execute(
+            "SELECT id, device_id, binding_desc, created_at FROM check_lanes "
+            "WHERE check_id = ? ORDER BY id ASC",
+            (r["id"],),
+        ).fetchall()
+        lane_items = []
+        for lane in lanes:
+            latest = conn.execute(
+                """SELECT seq, outcome, reply, state, grade, ran_at, duration_ms
+                     FROM check_results WHERE check_lane_id = ?
+                    ORDER BY seq DESC LIMIT 1""",
+                (lane["id"],),
+            ).fetchone()
+            lane_item: dict = {
+                "lane_id": lane["id"], "device_id": lane["device_id"],
+                "binding_desc": lane["binding_desc"], "latest": None,
+            }
+            if latest:
+                lane_item["latest"] = {
+                    "seq": latest["seq"], "outcome": latest["outcome"],
+                    "state": latest["state"], "grade": latest["grade"],
+                    "ran_at": latest["ran_at"], "duration_ms": latest["duration_ms"],
+                    "data": {"reply": verbatim(latest["reply"])},
+                }
+                if with_history:
+                    hist = conn.execute(
+                        """SELECT seq, outcome, state, grade, ran_at, reply
+                             FROM check_results WHERE check_lane_id = ?
+                            ORDER BY seq DESC LIMIT 20""",
+                        (lane["id"],),
+                    ).fetchall()
+                    lane_item["history"] = [{
+                        "seq": h["seq"], "outcome": h["outcome"], "state": h["state"],
+                        "grade": h["grade"], "ran_at": h["ran_at"],
+                        "data": {"reply": verbatim(h["reply"])},
+                    } for h in hist]
+            lane_items.append(lane_item)
+        items.append({
+            "id": r["id"], "label": r["label"], "kind": r["kind"],
+            "reads": reads, "host_scope": r["host_scope"], "trust": r["trust"],
+            "proposition_fp": r["proposition_fp"],
+            "data": {"asks": verbatim(r["asks"]), "spec": verbatim(r["spec_json"])},
+            "lanes": lane_items,
+        })
+    return {
+        "insight_id": insight_id,
+        # An insight with no checks is not "unverified" — it is story, and
+        # story is first-class. It is simply never presented as confirmed.
+        "coverage": "no-check" if not items else "checked",
+        "checks": items,
+        "count": len(items),
+    }
+
+
+# ---------------------------------------------------------------------------
+# The mailbox -- delivery of `different` results, and ONLY `different` (§5's
+# states table: baseline/same/gone/not_on_this_machine are silent — "this is
+# the promise being kept"). `delivered_at` lives on check_results itself
+# (migration 047) rather than a queue table: a queue can disagree with the
+# rows it describes, a derived view cannot.
+# ---------------------------------------------------------------------------
+
+def drain_notices(conn: sqlite3.Connection, limit: int = 20,
+                  mark: bool = True) -> dict:
+    """Undelivered `different` results, oldest first.
+
+    Called on the way out of a tool result: whatever a birth-run or an
+    access-triggered refresh has finished by then rides along with whatever
+    the agent asked for next. No budget is imposed on a read and no call
+    ever waits for one."""
+    rows = conn.execute(
+        """SELECT cr.id, cr.check_lane_id, cr.seq, cr.reply, cr.state, cr.grade,
+                  cr.ran_at, cl.check_id, c.insight_id, c.label, c.kind, c.asks
+             FROM check_results cr
+             JOIN check_lanes cl ON cl.id = cr.check_lane_id
+             JOIN checks c ON c.id = cl.check_id
+            WHERE cr.delivered_at IS NULL AND cr.state = 'different'
+            ORDER BY cr.ran_at ASC, cr.id ASC
+            LIMIT ?""",
+        (limit,),
+    ).fetchall()
+    if not rows:
+        return {}
+
+    items = []
+    for r in rows:
+        prev = conn.execute(
+            """SELECT reply FROM check_results WHERE check_lane_id = ? AND seq < ?
+                ORDER BY seq DESC LIMIT 1""",
+            (r["check_lane_id"], r["seq"]),
+        ).fetchone()
+        items.append({
+            "check_id": r["check_id"],
+            "insight_id": r["insight_id"],
+            "lane_id": r["check_lane_id"],
+            "label": r["label"],
+            "kind": r["kind"],
+            "state": r["state"],
+            "grade": r["grade"],
+            "ran_at": r["ran_at"],
+            "data": {
+                "asks": verbatim(r["asks"]),
+                "reply": verbatim(r["reply"]),
+                "previous_reply": verbatim(prev["reply"] if prev else None),
+            },
+        })
+
+    if mark:
+        now = _utcnow_iso()
+        conn.executemany(
+            "UPDATE check_results SET delivered_at = ? WHERE id = ?",
+            [(now, r["id"]) for r in rows],
+        )
+        conn.commit()
+
+    return {"summary": {"different": len(items)}, "items": items}
+
+
+# ---------------------------------------------------------------------------
+# Proposals for an under-asserted save
+#
+# Free, mechanical, no key. entity_extract already pulls paths, ports, URLs and
+# symbols out of prose; the legacy layer used that to silently store a guessed
+# falsifier. Here the same signal becomes a DRAFT HANDED BACK to the agent that
+# has the session context to finish it. The machine proposes; it never disposes.
+# ---------------------------------------------------------------------------
+
+def _path_exists(p: str) -> bool:
+    try:
+        return Path(p).exists()
+    except Exception:
+        return False
+
+
+def propose_for_content(content: str, existing_fps: Optional[set] = None) -> list:
+    """Draft checks for facts the prose names but nothing proves.
+
+    Deliberately conservative: a proposal whose target is not on this device is
+    not offered at all (it would come back not_on_this_machine), and a
+    proposal that cannot state a criterion is offered with an explicit `needs`
+    hole rather than a criterion invented by the machine. An existence-only
+    check that proves nothing about what the file SAYS is the exact no-op that
+    made 76% of the legacy corpus worthless (§3) -- and there is no `expect`
+    field to draft any more anyway: a check records what came back, never a
+    declared expectation (§3, "results, not verdicts")."""
+    if not content:
+        return []
+    existing_fps = existing_fps or set()
+    out: list = []
+    seen_fp: set = set()
+
+    def add(kind: str, spec: dict, fp: str, rationale: str,
+            needs: Optional[list] = None):
+        # Dedupe on the SUBSTRATE, not on the draft: once a file has a check
+        # (or a proposed one), a second draft naming the same file is noise.
+        if fp in seen_fp or fp in existing_fps:
+            return
+        seen_fp.add(fp)
+        out.append(proposal(kind, "adopt_check", spec, rationale, needs))
+
+    try:
+        entities = extract_entities(content)
+    except Exception as exc:  # pragma: no cover
+        logger.debug("checks_store.propose_for_content: entity extraction failed: %s", exc)
+        entities = []
+
+    paths = [e["entity"] for e in entities if e["entity_type"] == "path" and _path_exists(e["entity"])]
+    symbols = [e["entity"] for e in entities if e["entity_type"] in ("env_var", "classname", "service")]
+    ports = [e["entity"] for e in entities if e["entity_type"] == "port"]
+    ips = [e["entity"] for e in entities if e["entity_type"] == "ip"]
+
+    def _file_fp(p: str) -> str:
+        return "file:" + str(Path(p)).replace("\\", "/")
+
+    # A path AND a symbol in the same insight is the strongest free draft
+    # available: both sides of the question are already named.
+    for p in paths[:2]:
+        for s in symbols[:2]:
+            add("file_contains",
+                {"path": p, "pattern": s, "mode": "substring"},
+                _file_fp(p),
+                f"the insight names both a file and the symbol {s!r} — this check records "
+                f"whether the symbol is still there, and surfaces `different` the day it moves")
+
+    for p in paths[:2]:
+        add("file_contains",
+            {"path": p, "pattern": None, "mode": "substring"},
+            _file_fp(p),
+            "the insight names this file but nothing that would prove what it says — supply the "
+            "line or contract that carries the claim (an existence-only check reads whatever the "
+            "file contains, which observes nothing specific)",
+            needs=["pattern"])
+
+    for prt in ports[:2]:
+        host = ips[0] if ips else "127.0.0.1"
+        add("port", {"host": host, "port": int(prt)},
+            f"port:{host.lower()}:{prt}",
+            f"the insight names port {prt} — this check records whether something is still "
+            f"listening there")
+
+    for m in _URL_RE.finditer(content):
+        url = m.group(0).rstrip(".,;:)")
+        add("http", {"url": url}, f"http:GET {url}",
+            "the insight names a URL — this check records what the endpoint answers")
+        break
+
+    return out[:MAX_PROPOSALS]

@@ -51,8 +51,7 @@
 # ---------------------------------------------------------------------------
 # [llm] — the provider/model seam every background LLM role routes through
 # (db/llm_client.py). db/capture/extractor.py reads `author_max_tokens` for
-# the 'extract' role. THE-LOOP v2's pacing knobs live in `[assertions]` at
-# the bottom of this file.
+# the 'extract' role.
 # ---------------------------------------------------------------------------
 
 [llm]
@@ -191,38 +190,9 @@ daemon_task_interval_sec = 120
 # auth_token_file = "/opt/crag-anchor/db/.capture-token"
 # event_token = ""
 
-# ---------------------------------------------------------------------------
-# [assertions] — THE LOOP v2 step 2 (docs/THE-LOOP.md; db/assertions.py
-# sweep_config). Governs the background loop that keeps re-running assertions
-# nobody is actively recalling, so a check that was true at birth and later
-# drifted false still gets caught. No forced TTL: elapsed time never changes
-# an assertion's state by itself, this only paces how often the SWEEP
-# revisits it — access-triggered re-verification (POST /recall, GET
-# /assertions) is the other half and is not governed by this section.
-# ---------------------------------------------------------------------------
-[assertions]
-# Seconds the sweep loop sleeps between ticks.
-# Env: CRAG_ANCHOR_ASSERTIONS_SWEEP_INTERVAL
-reverify_sweep_interval_sec = 180
-
-# Max assertions re-run per tick. Local file/socket/subprocess checks have no
-# external rate limit to protect (unlike grounding's LLM calls), so this only
-# bounds one tick's I/O burst.
-# Env: CRAG_ANCHOR_ASSERTIONS_SWEEP_BATCH
-reverify_batch = 25
-
-# An assertion checked more recently than this is skipped by the sweep, even
-# if it would otherwise sort to the head of the queue. Without a floor, a
-# corpus smaller than one batch would re-fetch the same URLs and re-spawn the
-# same subprocesses every single tick. This is a rate limit on the EXECUTOR,
-# not a trust TTL — state still only ever moves on an actual run.
-# Env: CRAG_ANCHOR_ASSERTIONS_SWEEP_MIN_AGE
-reverify_min_age_sec = 900
-
-# Same floor, applied to access-triggered re-verification (POST /recall,
-# GET /assertions) instead of the sweep. Short on purpose: recall is the
-# most frequent operation in the system, and the point of access-triggering
-# is read-time freshness, not backlog pacing — an agent recalling the same
-# insight twenty times in a minute should not fetch its URLs twenty times.
-# Env: CRAG_ANCHOR_ASSERTIONS_ACCESS_MIN_AGE
-access_min_age_sec = 60
+# THE-LOOP's frozen design (docs/THE-LOOP.md §5, "delete the background
+# sweep") retires the pacing knobs that used to live here as `[assertions]`.
+# There is no cadence-less background timer any more: a local check refreshes
+# on every delivery (no floor, no batch, no interval — reading a file is not
+# expensive) and a remote check refreshes on its own published cadence
+# (session start + an explicit `recall`), never on a tick nobody asked for.

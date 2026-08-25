@@ -167,19 +167,20 @@ except Exception as _cap_err:  # broad: capture subtree has optional deps
     import builtins
     builtins.print(f"[daemon] capture task modules not found ({_cap_err}) — in-process capture disabled")
 
-# THE LOOP v2 step 1 — the save contract. `assertions` owns authoring/
-# persistence/proposals/notices; `checks` is the executor that decides what is
-# true. Fail-soft import: without them the save path behaves exactly as it did
-# before assertions existed (capture is sacred — a missing executor must never
+# THE-LOOP save contract (docs/THE-LOOP.md, frozen at 1de6dc0). `checks_store`
+# owns authoring/lanes/results/proposals/the mailbox; `checks` is the reader
+# that obtains replies -- it decides nothing (§3: crag never concludes).
+# Fail-soft import: without them the save path behaves exactly as it did
+# before checks existed (capture is sacred — a missing reader must never
 # cost a memory).
 try:
-    import assertions as _assertions          # noqa: E402
+    import checks_store as _checks_store      # noqa: E402
     import checks as _checks                  # noqa: E402
-    _ASSERTIONS = True
+    _CHECKS_STORE = True
 except ImportError as _as_err:
-    _ASSERTIONS = False
+    _CHECKS_STORE = False
     import builtins
-    builtins.print(f"[daemon] assertions/checks not found ({_as_err}) — saves store story only")
+    builtins.print(f"[daemon] checks_store/checks not found ({_as_err}) — saves store story only")
 
 # WS4 — canonical per-model pricing (packages/pricing/pricing.py). Used for
 # model-aware ROI cost math instead of a hardcoded $3/$15 blend.
@@ -398,12 +399,14 @@ def _embed_batch_fn(texts: list) -> list:
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# There is exactly one freshness signal: the assertions model's
-# passing/failing/unchecked/no-check states (db/assertions.py, THE-LOOP v2).
-# /recall, /query/insights, and /query/principles surface that and nothing
-# else — no separate "liveness"/"stale_banner" field, no volatility TTL, no
-# aging/revalidating verdict. Gated-off or retired generations of this logic
-# are deleted entirely, never left running dormant behind a flag.
+# There is exactly one coverage signal: the checks model's six states
+# (baseline/same/different/needs-the-agent/not_on_this_machine/gone --
+# db/checks.py, docs/THE-LOOP.md §5) and the fresh/stale/no-check rollup
+# aggregates.py derives from them. No separate "liveness"/"stale_banner"
+# field, no volatility TTL, no aging/revalidating verdict — THE-LOOP never
+# concludes (§3), it reports what a check's latest reply says. Gated-off or
+# retired generations of this logic are deleted entirely, never left running
+# dormant behind a flag.
 # ---------------------------------------------------------------------------
 
 
@@ -888,19 +891,19 @@ def _do_save_insight_fast(content: str, type_: str, tags: str, source_file: str,
             except Exception as e:
                 logger.warning("save_insight embed UPDATE failed for #%s: %s", row_id, e)
 
-        # ── THE LOOP v2: the checks the agent just proved ──────────────────
+        # ── THE-LOOP: the checks the agent authored alongside this save ────
         # (device id stamps host-specific checks so they return
-        # unverifiable_here on other machines instead of a false fail)
+        # not_on_this_machine on other hosts instead of a false claim)
         # Authoring is validation + INSERT, nothing more: no embedding, no
-        # model call, no execution. The birth-run happens after the response,
-        # off this path. Every failure here is contained to the assertion --
+        # model call, no reading. The birth-run happens after the response,
+        # off this path. Every failure here is contained to the check --
         # the insight is already committed above and capture is sacred.
         _assert_result: dict = {}
         _assert_proposals: list = []
-        if _ASSERTIONS:
+        if _CHECKS_STORE:
             try:
                 if assertions:
-                    _assert_result = _assertions.author(
+                    _assert_result = _checks_store.author(
                         conn, row_id, assertions,
                         device_id=_device_id_or_none(), authored_by=(role or "agent"),
                     )
@@ -908,7 +911,7 @@ def _do_save_insight_fast(content: str, type_: str, tags: str, source_file: str,
                     # Nothing proved: hand back drafts for the facts the prose
                     # names. A proposal is a draft the agent completes, never a
                     # guess the machine stores on its behalf.
-                    _assert_proposals = _assertions.propose_for_content(content)
+                    _assert_proposals = _checks_store.propose_for_content(content)
             except Exception as _as_exc:
                 logger.warning("save_insight: assertion authoring failed "
                                "(insight #%s kept): %s", row_id, _as_exc)
@@ -944,7 +947,7 @@ def _do_save_insight_fast(content: str, type_: str, tags: str, source_file: str,
         # Assertions ride in their own keys so a caller that predates them
         # sees an unchanged response. `verification` is the honest headline:
         # an insight with no checks is story, not a failure to verify.
-        if _ASSERTIONS:
+        if _CHECKS_STORE:
             _accepted = _assert_result.get("accepted") or []
             _errors = _assert_result.get("errors") or []
             _resp["verification"] = "checked" if _accepted else "no-check"
@@ -978,8 +981,8 @@ def _write_time_invalidation_hook(conn, insight_id: int, content: str) -> None:
     Conservative: only explicit 'supersedes/replaces #N' numeric form. Does
     NOT auto-supersede if target already has a superseded_by set.
 
-    This function does invalidation-verb parsing only. THE-LOOP's assertions
-    model is the sole liveness signal; there is no clock-derived volatility
+    This function does invalidation-verb parsing only. THE-LOOP's checks
+    model is the sole coverage signal; there is no clock-derived volatility
     classification or falsifier derivation here.
     """
     if not content:
@@ -1228,7 +1231,7 @@ def _do_verify_insight(id_: int, status: str) -> dict:
         # (is_rule=1) is always an explicit act via /promote_insight, never
         # a side effect of verify_insight — a confidence/streak threshold is
         # a repetition counter, which is exactly the un-evidenced signal
-        # assertions exist to replace.
+        # checks exist to replace.
         auto_promoted = None
 
         conn.commit()
@@ -1576,17 +1579,20 @@ _MEMORY_SYNC_SWEEP_INTERVAL_S: float = float(
 
 
 async def _memory_sync_promotion_loop() -> None:
-    """Promote synced Memory Sync CANDIDATES whose assertions now pass locally."""
+    """Promote synced Memory Sync CANDIDATES whose checks have now been
+    reached on THIS device."""
     loop = asyncio.get_event_loop()
     while True:
         try:
-            # Memory Sync v1: promote synced CANDIDATES whose assertions have
-            # now passed on THIS device ('truth does not sync' — only local
+            # Memory Sync v1: promote synced CANDIDATES whose checks have now
+            # been REACHED on THIS device ('truth does not sync' — only local
             # verification flips sync_status 'candidate' -> NULL). Bounded,
-            # idempotent: try_promote_candidate is a no-op unless at least one
-            # assertion is passing and none is failing. A candidate whose
-            # checks fail locally simply stays a candidate, visible in the
-            # inbox as a synced_candidate item, driven by assertions directly.
+            # idempotent: try_promote_candidate is a no-op unless every live
+            # check has answered something here (THE-LOOP has no pass/fail —
+            # see memory_sync.py's own docstring for the exact bar). A
+            # candidate whose checks are gone or unreachable here simply
+            # stays a candidate, visible in the inbox as a synced_candidate
+            # item.
             if _MEMORY_SYNC:
                 def _promote():
                     conn = get_db()
@@ -1597,8 +1603,9 @@ async def _memory_sync_promotion_loop() -> None:
                             "SELECT id FROM insights WHERE sync_status='candidate' LIMIT 50"
                         ).fetchall()
                         promoted = 0
+                        this_device = _this_device_id()
                         for r in cand:
-                            res = _memory_sync.try_promote_candidate(conn, r["id"])
+                            res = _memory_sync.try_promote_candidate(conn, r["id"], this_device)
                             if res.get("promoted"):
                                 promoted += 1
                         return promoted
@@ -1741,12 +1748,13 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_retry_model_load_async())
     logger.info(f"daemon ready version={VERSION} port={PORT} model_loaded={_model_loaded}")
     asyncio.create_task(_decay_loop())  # WS2 T2 — weekly confidence decay
-    if _ASSERTIONS:
-        asyncio.create_task(_assertion_sweep_loop())  # THE-LOOP v2 step 2 — background reverify
-        logger.info("assertion sweep loop started (interval=%ss batch=%d)",
-                   _ASSERTIONS_SWEEP_INTERVAL_S, _ASSERTIONS_SWEEP_BATCH)
-    # Memory Sync's candidate-promotion pass is independent of the assertion
-    # sweep above; it runs its own unconditional task on its own tick.
+    # THE-LOOP §5 retires the background re-verification sweep BY NAME
+    # ("delete the background sweep") — there is no successor task here.
+    # Refresh happens on delivery instead: every local check re-reads on
+    # every access-triggered path (see _reverify_insights_bg / birth-run
+    # above), a remote check on its own published cadence.
+    # Memory Sync's candidate-promotion pass runs its own unconditional task
+    # on its own tick, independent of the (now-deleted) check sweep.
     if _MEMORY_SYNC:
         asyncio.create_task(_memory_sync_promotion_loop())
     # REV 6/8 — in-process autonomic capture task. Stored (not fire-and-forget)
@@ -1785,12 +1793,14 @@ try:
     _aggregates.bind(
         get_db=get_db,
         table_exists=_table_exists,
-        # THE-LOOP v2 — the live verdict source for trust/rules/lineage.
-        assertions=(_assertions if _ASSERTIONS else None),
-        # Memory Sync v1 (migration 037) — candidate-verdict display now
-        # reads assertions via memory_sync.candidate_state, not claim_layer.
+        # THE-LOOP §5/§8 — check coverage (fresh/stale/no-check) is read
+        # directly from checks/check_lanes/check_results via plain SQL now
+        # (see aggregates.py's module docstring); no store module injected.
+        # Memory Sync v1 — inject the module so _inbox_synced_candidates can
+        # call candidate_state() for the real per-candidate liveness read,
+        # and surface this device's stable id (both required by
+        # candidate_state() now that device_id is mandatory there).
         memory_sync=(_memory_sync if _MEMORY_SYNC else None),
-        # Memory Sync v1 — surface this device's stable id in /overview.
         device_id=(_device_identity.get_device_id(DB_PATH) if _MEMORY_SYNC else None),
     )
     app.include_router(_aggregates.router)
@@ -2006,19 +2016,20 @@ class SaveInsightBody(BaseModel):
     role: Optional[str] = None        # 'coordinator'|'subagent'|'operator'
     epic_tag: Optional[str] = None    # e.g. 'phase-16', 'vps-migration'
     session_id: Optional[str] = None  # CLAUDE_SESSION_ID at save time
-    # THE LOOP v2 — the checks the agent just proved, authored in-band:
-    #   [{"claim": "<proposition>", "kind": "<dispatch>", "spec": {...}}, ...]
-    # Optional and NEVER blocking: a rejected assertion is a rejected
-    # assertion, never a rejected memory.
+    # THE-LOOP (docs/THE-LOOP.md) — the checks the agent authored, in-band:
+    #   [{"claim": "<the question>", "kind": "<dispatch>", "spec": {...}}, ...]
+    # Optional and NEVER blocking: a rejected check is a rejected check,
+    # never a rejected memory.
     #
     # Typed as Any, not list, ON PURPOSE. A `list` annotation makes Pydantic
     # reject the WHOLE REQUEST with a 422 the instant the shape is wrong —
     # a stringified array (a routine LLM tool-call slip) or a single
     # {claim,kind,spec} object sent unwrapped would lose the memory before
-    # the handler, and the write_gate below, ever run. assertions.author()
-    # coerces both of those shapes and rejects anything else per-item,
-    # never per-request, which is the actual contract: a bad assertion is
-    # a bad assertion, never a bad SAVE.
+    # the handler, and the write_gate below, ever run. checks_store.author()
+    # coerces both of those shapes and rejects anything else per-item, never
+    # per-request, which is the actual contract: a bad check is a bad
+    # check, never a bad SAVE. Wire field name stays `assertions` — this is
+    # the MCP tool's documented parameter name, unchanged by the rewrite.
     assertions: Optional[Any] = None
 
 
@@ -2223,6 +2234,102 @@ async def health(request: Request):
     status = 200 if _model_loaded else 503
     _log_request(request, "/health", (time.perf_counter() - t0) * 1000)
     return JSONResponse(content=payload, status_code=status)
+
+
+# ── /project_for_path ────────────────────────────────────────────────────────
+# The reverse of what db/project_roots.py already did (slug -> root). Exists so
+# a hook firing from a bare cwd (a UserPromptSubmit hook has no other way to
+# know "which project am I in") can ask crag instead of a hand-maintained
+# path->slug table baked into a personal dotfile — project_roots.py's own
+# module docstring already states the doctrine this enforces: "no hardcoded
+# slugs or paths. The same engine ships to every user." (2026-08-25)
+
+@app.get("/project_for_path")
+async def project_for_path_route(request: Request, path: str):
+    t0 = time.perf_counter()
+    import project_roots
+    conn = get_db()
+    try:
+        slug = project_roots.project_for_path(conn, path)
+    finally:
+        conn.close()
+    _log_request(request, "/project_for_path", (time.perf_counter() - t0) * 1000)
+    return JSONResponse(content={"path": path, "project": slug})
+
+
+# ── /recall_for_prompt ───────────────────────────────────────────────────────
+# The server-side half of automatic prompt-time recall (2026-08-25) -- a
+# UserPromptSubmit hook is a thin client of THIS, the same way session.js's
+# hooks are thin clients of /session/start. Two pulls, not one score:
+#
+#   PROJECT AS A FLOOR — inside the project resolved from `cwd`, the top hits
+#   render regardless of absolute score. Standing in a project IS the
+#   relevance signal; a single global threshold gets a short/oblique prompt
+#   wrong every time.
+#
+#   GLOBAL AS A GATE — outside that project, a hit has to clear
+#   GLOBAL_MIN_SCORE (published, fixed, not adaptive -- Rule 2) to earn a
+#   slot, and never repeats an id the project pull already surfaced.
+#
+# `.principles` are deliberately EXCLUDED from both -- confidence-scored,
+# promoted-by-hand, not re-verified this turn (THE-LOOP §13 item 11 has not
+# retired that model yet). A caller that also wants them reads them
+# separately and labels them itself; this endpoint's whole purpose is
+# handing the model checked, current insights, and quietly attaching a
+# legacy trust number to that would be the exact false-precision problem
+# crag exists to catch.
+
+GLOBAL_MIN_SCORE = 0.30  # see memory-inject.sh's identical constant and comment
+
+
+class RecallForPromptBody(BaseModel):
+    prompt: str
+    cwd: Optional[str] = None
+    project_topk: int = 3
+    global_topk: int = 5
+
+
+def _do_recall_for_prompt(prompt: str, cwd: Optional[str],
+                          project_topk: int, global_topk: int) -> dict:
+    import project_roots
+    conn = get_db()
+    try:
+        project = project_roots.project_for_path(conn, cwd) if cwd else None
+    finally:
+        conn.close()
+
+    project_hits: list = []
+    if project:
+        p = _do_recall(prompt, project, project_topk, None, False, None, None)
+        project_hits = (p or {}).get("insights", [])
+
+    seen_ids = {h["id"] for h in project_hits}
+    g = _do_recall(prompt, None, global_topk, None, False, None, None)
+    global_hits = [
+        h for h in (g or {}).get("insights", [])
+        if h.get("score", 0) >= GLOBAL_MIN_SCORE
+        and h["id"] not in seen_ids
+        and (h.get("project") or "global") != project
+    ]
+
+    return {
+        "project": project,
+        "project_hits": project_hits,
+        "global_hits": global_hits,
+        "global_min_score": GLOBAL_MIN_SCORE,
+    }
+
+
+@app.post("/recall_for_prompt")
+async def recall_for_prompt(body: RecallForPromptBody, request: Request):
+    t0 = time.perf_counter()
+    loop = asyncio.get_event_loop()
+    result = await loop.run_in_executor(
+        None, _do_recall_for_prompt, body.prompt, body.cwd, body.project_topk, body.global_topk,
+    )
+    _log_request(request, "/recall_for_prompt", (time.perf_counter() - t0) * 1000,
+                 project=result.get("project"))
+    return JSONResponse(content=result)
 
 
 # ── /fail_mode_check ─────────────────────────────────────────────────────────
@@ -2561,15 +2668,17 @@ async def recall(body: RecallBody, request: Request):
             _conn.close()
     except Exception:
         pass
-    # THE-LOOP v2 step 2 — access-triggered re-verification: whatever just
-    # surfaced to an agent is the highest-value thing to have checked.
+    # THE-LOOP §5 — access-triggered refresh: whatever just surfaced to an
+    # agent is the highest-value thing to have re-read. `recall` is one of
+    # §5's two explicit remote-cadence moments (session start is the other),
+    # so this refreshes remote-read checks too, not just local ones.
     # Fire-and-forget, scheduled AFTER `result` is built so it can never add
     # latency to this response.
-    if _ASSERTIONS:
+    if _CHECKS_STORE:
         try:
             _hit_ids = [h["id"] for h in (result or {}).get("insights", []) if h.get("id") is not None]
             if _hit_ids:
-                asyncio.create_task(_reverify_insights_bg(_hit_ids))
+                asyncio.create_task(_reverify_insights_bg(_hit_ids, include_remote=True))
         except Exception:
             pass
     return result
@@ -2584,9 +2693,10 @@ async def recall_principle(body: RecallPrincipleBody, request: Request):
     return result
 
 
-# ── THE LOOP v2: birth-run ────────────────────────────────────────────────
-# "The executor runs them once, outside any write transaction. An assertion
-# failing AT BIRTH bounces back with the evidence."
+# ── THE-LOOP: birth-run ─────────────────────────────────────────────────────
+# "The reader runs them once, outside any write transaction." A check's first
+# read happens right after its insight is saved and lands as that check's
+# `baseline` (§5: "the first answer lands as baseline, silently").
 #
 # No time budget is imposed and no request ever waits: the save has already
 # returned. Results are written as they land and delivered by the mailbox
@@ -2617,77 +2727,98 @@ def _exec_context(conn):
     return _checks.ExecContext(resolve_root=_root, device_id=_device_id_or_none())
 
 
-# In-process claim guard, NOT a durable queue: two batches (a sweep tick and
-# a concurrent access trigger, or several concurrent access triggers on the
-# same hot insight) can otherwise both pass "not run recently enough" at the
-# same instant and BOTH execute the same assertion — a thundering herd
-# against whatever the check reads. For file_contains/config_key/git_history
-# that only wastes a redundant local read; for http/port/command_output it
-# is a real amplification against an external endpoint or subprocess, which
-# `min_age_sec`'s check-then-act read cannot prevent on its own (it only
-# throttles across TIME, not across CONCURRENT batches). This is
-# check-and-claim under one lock: whichever batch claims an id first runs
-# it; every other concurrent batch skips that row outright — its result
-# covers the need. Best-effort and in-memory ONLY: a crash mid-batch just
-# loses the claim with the process, nothing is stranded and nothing needs
-# orphan recovery (the exact machinery THE-LOOP step 2 deliberately avoided
-# reimplementing from the legacy job queue — this is a much smaller problem
-# than that queue solved, and does not need that queue's answer).
-_INFLIGHT_ASSERTION_IDS: set = set()
+# In-process claim guard, NOT a durable queue: several concurrent access
+# triggers on the same hot insight (e.g. two overlapping /recall calls) can
+# otherwise both select the same check at the same instant and BOTH read it
+# — a thundering herd against whatever the check reads. For
+# file_contains/config_key/git_history that only wastes a redundant local
+# read; for http/port/command_output it is a real amplification against an
+# external endpoint or subprocess. There is no background sweep any more
+# (THE-LOOP §5 deletes it by name) so the only source of concurrent batches
+# is overlapping access triggers, but the guard is unconditional regardless
+# of source. This is check-and-claim under one lock: whichever batch claims
+# an id first runs it; every other concurrent batch skips that row outright
+# — its result covers the need. Best-effort and in-memory ONLY: a crash
+# mid-batch just loses the claim with the process, nothing is stranded and
+# nothing needs orphan recovery (the exact machinery this design
+# deliberately avoids reimplementing from the legacy job queue — this is a
+# much smaller problem than that queue solved, and does not need that
+# queue's answer).
+_INFLIGHT_CHECK_IDS: set = set()
 _INFLIGHT_LOCK = threading.Lock()
+
+# The lane this daemon's own reader stands in. THE-LOOP's full lane model
+# (§3/§8) mints a distinct lane per clone/worktree/declared-connection, bound
+# at `crag init` time (§9, a later build item) — this daemon has exactly one
+# standing binding today, so every result it records lives in the ONE lane
+# for (check_id, this device_id, "local"). Multiple worktrees on one machine
+# will want distinct bindings when `crag init` exists to make that binding;
+# until then this is the honest single-vantage default, not a placeholder
+# that silently mixes vantages.
+_STANDING_BINDING = "local"
 
 
 def _run_and_record_batch(conn, ctx, rows: list) -> int:
-    """Execute a batch of assertion rows, sharing ONE substrate_cache across
-    the whole batch so N rows reading the same file/URL cost one read, not N
-    (THE-LOOP step 2 dedup — see checks.run_check's `substrate_cache` param).
-    The cache is keyed by each executor's own resolved path/URL, so rows
-    need not be pre-grouped by `substrate_fp` for the dedup to land — any two
-    rows resolving to the same underlying read hit the same cache entry
-    regardless of batch order.
+    """Read a batch of checks, sharing ONE substrate_cache across the whole
+    batch so N checks reading the same file/URL cost one read, not N (see
+    checks.run_check's `substrate_cache` param). The cache is keyed by each
+    reader's own resolved path/URL, so rows need not be pre-grouped by
+    `substrate_fp` for the dedup to land — any two rows resolving to the
+    same underlying read hit the same cache entry regardless of batch order.
 
-    Shared by birth-run (batch = one insight's assertions), the background
-    sweep (batch = the next due_for_reverify page), and access-triggered
-    re-verification (batch = the assertions of whatever insights were just
-    surfaced) — the dedup logic exists exactly once, and so does the
-    in-flight claim guard above.
+    Shared by birth-run (batch = one insight's checks) and access-triggered
+    refresh (batch = the checks of whatever insights were just surfaced) —
+    the dedup logic exists exactly once, and so does the in-flight claim
+    guard below. There is no background sweep any more (THE-LOOP §5 retires
+    it by name: refresh happens on delivery, never on a cadence-less timer).
 
-    Fail-open per row: one executor fault must never stop the rest of the
+    Every result is graded 'measured': every kind this batch can actually
+    reach is crag's own reader opening something itself. command_output is
+    NOT among them — checks_store.py's selection SQL excludes it entirely
+    (crag never executes a command a note supplied, §4/§11), so a row of
+    that kind never reaches this function at all. 'witnessed' (the harness
+    catching an agent-run command) and 'attested' (a model judging) are
+    both future grades — neither path is wired yet (§13 item 5/8).
+
+    Fail-open per row: one reader fault must never stop the rest of the
     batch, same contract birth-run always had. Returns the count actually
     run (rows skipped because another concurrent batch already claimed them
     are not counted — they did not run HERE, correctly)."""
     cache: dict = {}
     ran = 0
     claimed: list = []
+    device_id = _device_id_or_none() or "unknown"
     try:
         for a in rows:
             aid = a["id"]
             with _INFLIGHT_LOCK:
-                if aid in _INFLIGHT_ASSERTION_IDS:
+                if aid in _INFLIGHT_CHECK_IDS:
                     continue  # a concurrent batch already owns this row right now
-                _INFLIGHT_ASSERTION_IDS.add(aid)
+                _INFLIGHT_CHECK_IDS.add(aid)
             claimed.append(aid)
             try:
                 res = _checks.run_check(a["kind"], a["spec"], ctx, a["host_scope"],
                                         a["trust"], substrate_cache=cache)
-                _assertions.record_run(conn, a["id"], res)
+                lane_id = _checks_store.lane_for(conn, aid, device_id, _STANDING_BINDING)
+                _checks_store.record_result(conn, aid, lane_id, res, grade="measured")
                 ran += 1
             except Exception as exc:
-                logger.warning("assertion run: #%s raised: %s", a["id"], exc)
+                logger.warning("check read: #%s raised: %s", aid, exc)
     finally:
         if claimed:
             with _INFLIGHT_LOCK:
-                _INFLIGHT_ASSERTION_IDS.difference_update(claimed)
+                _INFLIGHT_CHECK_IDS.difference_update(claimed)
     return ran
 
 
 def _do_birth_run(insight_id: int) -> int:
-    """Run every assertion of one insight once. Synchronous; called in the
-    thread executor so it never blocks the event loop. Returns rows run."""
+    """Read every crag-readable check of one insight once. Synchronous;
+    called in the thread executor so it never blocks the event loop. Returns
+    rows run — each lands as that check's `baseline` (§5)."""
     conn = get_db()
     try:
         ctx = _exec_context(conn)
-        pending = _assertions.pending_for_insight(conn, insight_id)
+        pending = _checks_store.pending_for_insight(conn, insight_id)
         return _run_and_record_batch(conn, ctx, pending)
     finally:
         conn.close()
@@ -2699,105 +2830,55 @@ async def _birth_run_bg(insight_id: int):
         loop = asyncio.get_event_loop()
         ran = await loop.run_in_executor(None, _do_birth_run, insight_id)
         if ran:
-            logger.info("birth-run: executed %d assertion(s) for insight #%d", ran, insight_id)
+            logger.info("birth-run: read %d check(s) for insight #%d", ran, insight_id)
     except Exception as exc:
         logger.warning("birth-run failed for insight #%d: %s", insight_id, exc)
 
 
-# ── THE LOOP v2 step 2: background sweep + access-triggered re-verification ─
-# docs/THE-LOOP.md, "Build state (honest) and order", step 2: "...what
-# remains here is the async re-run queue with substrate-fingerprint dedup
-# ... and access-triggered re-verification." An assertion previously only
-# ever ran twice (birth, on-demand /assertions/run) — nothing caught a check
-# that was true at birth and silently drifted false. Two mechanisms close
-# that, matching the Scope section's "verification runs at save, on recall,
-# and continuously in background": a sweep that keeps cycling the whole
-# corpus (below), and access-triggered re-runs hooked into /recall and
-# GET /assertions (see those handlers). Relying on access-triggering ALONE
-# is the exact failure the legacy grounding queue lived: 449 flagged claims
-# rotted because most insights are never recalled
-# (anchor/docs/legacy-grounding-inventory.md:398-401, "reground barely
-# runs") — so both mechanisms exist, deliberately.
-#
-# No queue TABLE, no claim/lock/orphan-recovery state machine: the legacy
-# grounding_jobs queue paid hard for that machinery (a claiming UPDATE under
-# SQLITE_BUSY is a lost race, not a success — ~20% double-counted; a crash
-# mid-job stranded rows in 'running' forever) to protect a SHARED,
-# RATE-LIMITED LLM budget. Assertion checks are local, free, and read-only —
-# there is nothing to protect from a second worker — so a stateless due-scan
-# (assertions.due_for_reverify, every skip condition in the SQL, never a
-# Python-loop skip — see that function's docstring for the starvation trap
-# it avoids) sidesteps the whole class instead of reimplementing it.
-
-_ASSERTIONS_SWEEP_CFG = _assertions.sweep_config() if _ASSERTIONS else {}
-_ASSERTIONS_SWEEP_INTERVAL_S: float = float(_ASSERTIONS_SWEEP_CFG.get("reverify_sweep_interval_sec", 180))
-_ASSERTIONS_SWEEP_BATCH: int = int(_ASSERTIONS_SWEEP_CFG.get("reverify_batch", 25))
-_ASSERTIONS_SWEEP_MIN_AGE_S: int = int(_ASSERTIONS_SWEEP_CFG.get("reverify_min_age_sec", 900))
-_ASSERTIONS_ACCESS_MIN_AGE_S: int = int(_ASSERTIONS_SWEEP_CFG.get("access_min_age_sec", 60))
-
-
-def _do_assertion_sweep_tick() -> int:
-    """One sweep tick: pull the next due batch, run it, record it. Synchronous
-    — called in the thread executor so it never blocks the event loop."""
+# ── THE-LOOP §5: refresh-on-delivery, access-triggered ──────────────────────
+# "Every path that delivers a check asks it again first, when asking is a
+# local read... crag re-reads the surface and applies the gate at every
+# delivery." There is no background sweep (§5 retires it by name — refresh
+# happens on delivery, never on a cadence-less timer nobody is standing in
+# front of). Two access-triggered moments hook this: `/recall` (one of §5's
+# two explicit remote-cadence moments, so it refreshes local AND remote
+# checks) and the drill-down read (GET /checks?insight_id=, an ordinary
+# access — local checks only, remote checks render dated).
+def _do_reverify_insights(insight_ids: list, limit: int = 50,
+                          include_remote: bool = False) -> int:
+    """Re-read the crag-readable checks of whichever insights were just
+    SURFACED to an agent — touching a memory re-reads it. Synchronous; called
+    in the thread executor. `limit` bounds one access's burst so a wide
+    recall can never turn into an unbounded read spike. NO age floor for
+    local checks (§5: "never handed to you stale" is a promise about every
+    delivery, not a rate-limited approximation of one — reading a file is not
+    expensive)."""
     conn = get_db()
     try:
         ctx = _exec_context(conn)
-        due = _assertions.due_for_reverify(
-            conn, limit=_ASSERTIONS_SWEEP_BATCH, device_id=_device_id_or_none(),
-            min_age_sec=_ASSERTIONS_SWEEP_MIN_AGE_S,
-        )
-        return _run_and_record_batch(conn, ctx, due)
-    finally:
-        conn.close()
-
-
-async def _assertion_sweep_loop():
-    """Background re-verification. Mirrors _grounding_sweep_loop's shape:
-    fixed-interval tick, blocking work in the thread pool, fail-open on any
-    exception so one bad tick can never kill the loop."""
-    loop = asyncio.get_event_loop()
-    while True:
-        try:
-            if _ASSERTIONS:
-                ran = await loop.run_in_executor(None, _do_assertion_sweep_tick)
-                if ran:
-                    logger.info("assertion sweep: re-ran %d assertion(s)", ran)
-            await asyncio.sleep(_ASSERTIONS_SWEEP_INTERVAL_S)
-        except Exception as exc:
-            logger.warning("assertion sweep: unhandled error: %s", exc)
-            await asyncio.sleep(_ASSERTIONS_SWEEP_INTERVAL_S)
-
-
-def _do_reverify_insights(insight_ids: list, limit: int = 50) -> int:
-    """Re-run the assertions of whichever insights were just SURFACED to an
-    agent (a recall hit, a drill-down read) — touching a memory re-proves it.
-    Synchronous; called in the thread executor. `limit` bounds one access's
-    burst so a wide recall can never turn into an unbounded execution spike."""
-    conn = get_db()
-    try:
-        ctx = _exec_context(conn)
-        rows = _assertions.for_insight_ids(conn, insight_ids, limit=limit,
-                                           min_age_sec=_ASSERTIONS_ACCESS_MIN_AGE_S,
-                                           device_id=_device_id_or_none())
+        rows = _checks_store.for_insight_ids(conn, insight_ids, limit=limit,
+                                             device_id=_device_id_or_none(),
+                                             include_remote=include_remote)
         return _run_and_record_batch(conn, ctx, rows)
     finally:
         conn.close()
 
 
-async def _reverify_insights_bg(insight_ids: list):
-    """Fire-and-forget access-triggered re-verification. Never raises, never
-    delays the response that triggered it — scheduled with
-    asyncio.create_task exactly like birth-run."""
-    if not insight_ids or not _ASSERTIONS:
+async def _reverify_insights_bg(insight_ids: list, include_remote: bool = False):
+    """Fire-and-forget access-triggered refresh. Never raises, never delays
+    the response that triggered it — scheduled with asyncio.create_task
+    exactly like birth-run."""
+    if not insight_ids or not _CHECKS_STORE:
         return
     try:
         loop = asyncio.get_event_loop()
-        ran = await loop.run_in_executor(None, _do_reverify_insights, insight_ids)
+        ran = await loop.run_in_executor(
+            None, _do_reverify_insights, insight_ids, 50, include_remote)
         if ran:
-            logger.info("access-triggered reverify: re-ran %d assertion(s) for %d insight(s)",
+            logger.info("access-triggered refresh: read %d check(s) for %d insight(s)",
                        ran, len(insight_ids))
     except Exception as exc:
-        logger.warning("access-triggered reverify failed for %s: %s", insight_ids, exc)
+        logger.warning("access-triggered refresh failed for %s: %s", insight_ids, exc)
 
 
 async def _save_insight_bg(row_id: int, content: str, project: Optional[str],
@@ -2856,7 +2937,7 @@ async def save_insight(body: SaveInsightBody, request: Request):
         )
         # Birth-run: prove (or refute) the checks that just arrived. Scheduled,
         # never awaited -- the response above is already on its way out.
-        if _ASSERTIONS and result.get("assertions"):
+        if _CHECKS_STORE and result.get("assertions"):
             asyncio.create_task(_birth_run_bg(result["id"]))
         # v2.6 SSE — broadcast insight_saved immediately (don't wait for bg task)
         asyncio.create_task(_sse_publish("insight_saved", {
@@ -2868,81 +2949,82 @@ async def save_insight(body: SaveInsightBody, request: Request):
     return result
 
 
-# ── THE LOOP v2: assertion surfaces ───────────────────────────────────────
+# ── THE-LOOP: check surfaces (docs/THE-LOOP.md, frozen at 1de6dc0) ─────────
 
-def _assertions_unavailable() -> dict:
-    return {"ok": False, "error": "assertions layer unavailable (db/assertions.py not importable)"}
+def _checks_unavailable() -> dict:
+    return {"ok": False, "error": "checks layer unavailable (db/checks_store.py not importable)"}
 
 
 @app.get("/notices")
 async def notices(limit: int = 20, mark: bool = True):
-    """The mailbox: assertion state changes that have not been delivered yet.
+    """The mailbox: `different` results that have not been delivered yet.
+    Every other state is silent by design (§5's states table) — this is the
+    ONLY thing that ever surfaces here.
 
-    Drained on the way out of an MCP tool result, so a birth-run's verdict
-    rides along with whatever the agent asked for next. Returns {} when there
-    is nothing to say -- silence costs the caller nothing."""
-    if not _ASSERTIONS:
+    Drained on the way out of an MCP tool result, so a birth-run's read rides
+    along with whatever the agent asked for next. Returns {} when there is
+    nothing to say -- silence costs the caller nothing."""
+    if not _CHECKS_STORE:
         return {}
     def _work():
         conn = get_db()
         try:
-            return _assertions.drain_notices(conn, limit=max(1, min(int(limit), 100)),
+            return _checks_store.drain_notices(conn, limit=max(1, min(int(limit), 100)),
                                              mark=bool(mark))
         finally:
             conn.close()
     return await asyncio.get_event_loop().run_in_executor(None, _work)
 
 
-@app.get("/assertions")
-async def get_assertions(insight_id: int, runs: bool = True):
-    """Drill-down: one insight's checks and every receipt behind them.
-
-    Every verification number any surface shows has to lead here. A metric with
-    no path to its underlying records is a black box."""
-    if not _ASSERTIONS:
-        return _assertions_unavailable()
+@app.get("/checks")
+async def get_checks(insight_id: int, runs: bool = True):
+    """Drill-down: one insight's live checks, each lane's latest reply plus
+    recent history. Speaks coverage, never passing/failing (§3) — every
+    number any surface shows about coverage has to lead here."""
+    if not _CHECKS_STORE:
+        return _checks_unavailable()
     def _work():
         conn = get_db()
         try:
-            return _assertions.for_insight(conn, int(insight_id), with_runs=bool(runs))
+            return _checks_store.for_insight(conn, int(insight_id), with_history=bool(runs))
         finally:
             conn.close()
     result = await asyncio.get_event_loop().run_in_executor(None, _work)
-    # THE-LOOP v2 step 2 — access-triggered re-verification: an explicit
-    # drill-down into one insight's checks is the strongest access signal
-    # there is. Fire-and-forget, after the response is already built.
+    # THE-LOOP §5 — access-triggered refresh: an explicit drill-down into one
+    # insight's checks is the strongest access signal there is. Fire-and-
+    # forget, after the response is already built. A plain drill-down is not
+    # one of §5's two remote-cadence moments, so remote checks render dated.
     asyncio.create_task(_reverify_insights_bg([int(insight_id)]))
     return result
 
 
-class AssertionRunBody(BaseModel):
+class CheckRunBody(BaseModel):
     id: int
 
 
-@app.post("/assertions/run")
-async def run_assertion(body: AssertionRunBody):
-    """Re-run one assertion on demand. Appends a ledger row like any other run."""
-    if not _ASSERTIONS:
-        return _assertions_unavailable()
+@app.post("/checks/run")
+async def run_check_now(body: CheckRunBody):
+    """Read one check on demand. Appends a ledger row to its standing lane
+    like any other read (never an UPDATE — the ledger is append-only)."""
+    if not _CHECKS_STORE:
+        return _checks_unavailable()
     def _work():
         conn = get_db()
         try:
             row = conn.execute(
-                "SELECT id, kind, spec_json, host_scope, trust FROM assertions WHERE id = ?",
+                "SELECT id, kind, spec_json, host_scope, trust FROM checks "
+                "WHERE id = ? AND retired_at IS NULL",
                 (int(body.id),),
             ).fetchone()
             if row is None:
-                return {"ok": False, "error": f"assertion #{body.id} not found"}
+                return {"ok": False, "error": f"check #{body.id} not found (or retired)"}
             spec = json.loads(row["spec_json"])
             res = _checks.run_check(row["kind"], spec, _exec_context(conn),
                                     row["host_scope"], row["trust"])
-            out = _assertions.record_run(conn, row["id"], res)
-            out["data"] = {
-                "receipt": _assertions.verbatim(res.receipt),
-                "evidence": _assertions.verbatim(res.evidence),
-                "reason": _assertions.verbatim(res.reason),
-            }
-            out["target_present"] = res.target_present
+            device_id = _device_id_or_none() or "unknown"
+            lane_id = _checks_store.lane_for(conn, row["id"], device_id, _STANDING_BINDING)
+            out = _checks_store.record_result(conn, row["id"], lane_id, res, grade="measured")
+            out["data"] = {"reply": _checks_store.verbatim(res.reply)}
             out["duration_ms"] = res.duration_ms
             return out
         finally:
@@ -2950,44 +3032,49 @@ async def run_assertion(body: AssertionRunBody):
     return await asyncio.get_event_loop().run_in_executor(None, _work)
 
 
-class ReanchorBody(BaseModel):
-    id: int
-    kind: str
-    spec: dict
-    entailment_basis: str
-    accepted_by: str = "agent"
-    note: Optional[str] = None
-
-
-@app.post("/assertions/reanchor")
-async def reanchor_assertion(body: ReanchorBody):
-    """Replace an assertion's EVIDENCE while its PROPOSITION stays fixed.
-
-    `entailment_basis` is required: it records why the new evidence implies the
-    ORIGINAL proposition rather than merely resembling it. Without that record,
-    a repair pass can quietly weaken what you believed you had proved."""
-    if not _ASSERTIONS:
-        return _assertions_unavailable()
+@app.get("/checks/history")
+async def check_history(id: int):
+    """The full append-only ledger for one check, every lane. There is no
+    `/assertions/reanchor` successor here (THE-LOOP §8 has no in-place
+    evidence-repair call) — repair is `replaces` (retire + attach + a
+    lineage link), a later build item; this route only ever reads what the
+    ledger already recorded."""
+    if not _CHECKS_STORE:
+        return _checks_unavailable()
     def _work():
         conn = get_db()
         try:
-            return _assertions.reanchor(conn, int(body.id), body.kind, body.spec,
-                                        body.entailment_basis, body.accepted_by, body.note)
-        finally:
-            conn.close()
-    return await asyncio.get_event_loop().run_in_executor(None, _work)
-
-
-@app.get("/assertions/history")
-async def assertion_history(id: int):
-    """Every evidence substitution this proposition has been through."""
-    if not _ASSERTIONS:
-        return _assertions_unavailable()
-    def _work():
-        conn = get_db()
-        try:
-            return {"ok": True, "assertion_id": int(id),
-                    "anchors": _assertions.anchor_history(conn, int(id))}
+            check = conn.execute(
+                "SELECT id, label, asks, kind FROM checks WHERE id = ?",
+                (int(id),),
+            ).fetchone()
+            if check is None:
+                return {"ok": False, "error": f"check #{id} not found"}
+            lanes = conn.execute(
+                "SELECT id, device_id, binding_desc, created_at FROM check_lanes "
+                "WHERE check_id = ? ORDER BY id ASC",
+                (int(id),),
+            ).fetchall()
+            lane_items = []
+            for lane in lanes:
+                hist = conn.execute(
+                    """SELECT seq, outcome, reply, state, grade, ran_at, duration_ms
+                         FROM check_results WHERE check_lane_id = ?
+                        ORDER BY seq DESC LIMIT 100""",
+                    (lane["id"],),
+                ).fetchall()
+                lane_items.append({
+                    "lane_id": lane["id"], "device_id": lane["device_id"],
+                    "binding_desc": lane["binding_desc"],
+                    "history": [{
+                        "seq": h["seq"], "outcome": h["outcome"], "state": h["state"],
+                        "grade": h["grade"], "ran_at": h["ran_at"], "duration_ms": h["duration_ms"],
+                        "data": {"reply": _checks_store.verbatim(h["reply"])},
+                    } for h in hist],
+                })
+            return {"ok": True, "check_id": int(id),
+                    "data": {"asks": _checks_store.verbatim(check["asks"])},
+                    "kind": check["kind"], "lanes": lane_items}
         finally:
             conn.close()
     return await asyncio.get_event_loop().run_in_executor(None, _work)
@@ -4585,21 +4672,23 @@ async def principles_export(
       {"principles": [{id, text, confidence, claim_health, ...}], "as_of": iso}
     Field mapping: engine `content` -> `text` (verbatim — crag only places
     text, never rephrases). `claim_health` is a FLAT STRING; render.js's
-    eligibility gate accepts only 'fresh'/'passing' and OMITS everything else
-    (retirement by omission). We report the assertion rollup verdict honestly:
-    a rule with no assertions exports claim_health='no-check' and therefore
+    eligibility gate accepts only 'fresh' and OMITS everything else
+    (retirement by omission). We report the check rollup verdict honestly:
+    a rule with no live checks exports claim_health='no-check' and therefore
     does NOT compile — that is the evidence gate working, not a bug.
     No `scope` column exists yet; render.js fail-safes missing scope to the
     project layer, which is the correct conservative default.
 
-    `compile_eligible=true` filters server-side to passing-only (what distill
+    `compile_eligible=true` filters server-side to fresh-only (what distill
     asks for); default false returns all active for observability callers.
 
     `principles` are rule-marked insights (is_rule=1); claim_health comes
-    from THE-LOOP v2's assertions via aggregates._assertion_rollup — the
-    SAME helper build_rules/build_lineage use, so this export can never
-    disagree with `crag why`/`crag status` about one rule's health.
-    Vocabulary is passing/failing/unchecked/no-check throughout.
+    from THE-LOOP's checks via aggregates._check_rollup — the SAME helper
+    build_rules/build_lineage use, so this export can never disagree with
+    `crag why`/`crag status` about one rule's health. Vocabulary is
+    fresh/stale/no-check throughout (§3: crag never concludes, so there is
+    no passing/failing here — only whether the evidence still agrees with
+    itself).
     """
     t0 = time.perf_counter()
 
@@ -4626,9 +4715,9 @@ async def principles_export(
             for r in rows:
                 src_ids = _agg._principle_insight_ids(
                     r["rule_source_insights"] if has_rsi else None)
-                roll = _agg._assertion_rollup(conn, [r["id"]] + src_ids)
-                health = roll["verdict"]
-                if compile_eligible and health != "passing":
+                roll = _agg._check_rollup(conn, [r["id"]] + src_ids)
+                health = roll["claim_health"]
+                if compile_eligible and health != "fresh":
                     continue
                 out.append({
                     "id": r["id"],
@@ -4711,13 +4800,20 @@ if _MEMORY_SYNC:
     @app.post("/sync/import")
     async def sync_import(request: Request, body: SyncImportBody):
         """Import a memory-sync payload from another device. New insights land
-        as candidates (sync_status='candidate', "unverified-here") with their
-        assertion SPECS (trust='imported', state='unchecked' — never a
-        verdict); local verified rows are never overwritten; re-import is a
-        no-op. No enqueue callback needed here: the existing assertion sweep
-        (assertions.due_for_reverify) already picks up fresh `unchecked` rows
-        first (last_run_at IS NULL sorts to the front) on its next tick —
-        rebuilding that scheduling here would just be a second copy of it."""
+        as candidates (sync_status='candidate', "unverified-here"); local
+        verified rows are never overwritten; re-import is a no-op.
+
+        db/memory_sync.py reads/writes `checks`/`check_lanes`/`check_results`
+        directly (rewired onto migrations 045-047 alongside this route's own
+        checks/check_lanes/check_results rewrite). An imported check lands
+        with ZERO results — there is no background sweep any more to "pick
+        up" and run it on its own cadence (THE-LOOP §5 deletes that by name);
+        it is read on the next access-triggered refresh that touches its
+        insight (a recall, a drill-down) or an explicit adoption, same as any
+        other check. This endpoint does not pass an `enqueue_checks`
+        callback, so nothing here forces that refresh — the candidate is
+        created and its checks materialize unasked until something else
+        surfaces the insight."""
         t0 = time.perf_counter()
         device_id = _this_device_id()
         payload = body.model_dump(by_alias=True)
@@ -6064,8 +6160,8 @@ async def coordinator_brief(project: str):
       last_session    — most recent session accomplished field (≤ 120 chars)
       token_nudge     — last 7-day token total for the project
 
-    THE-LOOP's assertions model is the sole authority on claim liveness;
-    there is no separate queue-depth signal here.
+    THE-LOOP's checks model is the sole authority on claim coverage; there
+    is no separate queue-depth signal here.
 
     Target < 200 ms (single DB connection, no LLM calls).
     """

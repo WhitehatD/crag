@@ -4,20 +4,25 @@
 
 Standalone (no pytest — house style, mirrors test_grounding_v3_rev3.py).
 
+Updated for docs/THE-LOOP.md (frozen at 1de6dc0): claim_health now comes from
+checks/check_lanes/check_results (migrations 045-047) via
+aggregates._check_rollup, and speaks fresh/stale/no-check — never
+passing/failing (§3: crag never concludes).
+
   T_EXPORT_SHAPE     — /principles/export returns the crag fetch-principles.js
                        contract: {ok, principles:[{id,text,confidence,
                        claim_health,...}], as_of}. `text` carries the verbatim
                        principle content (engine `content` -> `text` mapping).
-  T_EXPORT_HEALTH    — a principle (rule-marked insight, migration 037) with
-                       a passing assertion exports claim_health='passing';
-                       one with a failing assertion does NOT export
-                       'fresh'/'passing'; one with no assertions exports
-                       'no-check'.
-  T_EXPORT_FILTER    — compile_eligible=true returns ONLY fresh/passing;
-                       false returns all with honest health.
+  T_EXPORT_HEALTH    — a principle (rule-marked insight, migration 037) whose
+                       check's latest result is baseline/same exports
+                       claim_health='fresh'; one whose latest result is
+                       `different` exports 'stale'; one with no checks at all
+                       exports 'no-check'.
+  T_EXPORT_FILTER    — compile_eligible=true returns ONLY fresh; false
+                       returns all with honest health.
   T_EXPORT_CRAG_GATE — the exported objects pass crag render.js's eligibility
                        semantics: eligible iff id present, text non-empty,
-                       claim_health in {fresh, passing}.
+                       claim_health == 'fresh'.
   T_DRAIN_CONFIG     — _drain_sweep_config(): default (enabled, 3600s);
                        env disable; interval min-clamp at 60s; bad value
                        falls back to 3600.
@@ -142,10 +147,11 @@ client = TestClient(daemon.app)
 
 def _seed(conn):
     """2026-08-03 (migration 037): a principle is a rule-marked insight
-    (is_rule=1) now, and claim_health comes from THE-LOOP v2's assertions
-    (via aggregates._assertion_rollup), not the legacy claims/
-    principle_claims link. 9101 gets a PASSING assertion, 9102 a FAILING
-    one, 9103 none at all (no-check)."""
+    (is_rule=1). 2026-08-24 (migrations 045-047, docs/THE-LOOP.md): claim_
+    health comes from checks/check_lanes/check_results via
+    aggregates._check_rollup, and speaks fresh/stale/no-check. 9101 gets a
+    check whose latest result is `baseline` (fresh), 9102 a check whose
+    latest result is `different` (stale), 9103 none at all (no-check)."""
     now = _utcnow()
     for pid, content in ((9101, "Fresh-claims principle body."),
                          (9102, "Stale-claims principle body."),
@@ -155,18 +161,23 @@ def _seed(conn):
             " is_rule, created_at, updated_at)"
             " VALUES (?, 'testproj', 'decision', ?, 'active', 0.9, 1, ?, ?)",
             (pid, content, now, now))
-    conn.execute(
-        "INSERT INTO assertions (insight_id, claim, proposition_fp, kind, spec_json,"
-        " state, last_outcome, last_run_at, run_count, authored_by, trust,"
-        " created_at, updated_at) VALUES"
-        " (9101, 'the fresh fact', 'fp-9101', 'command_output', '{}',"
-        " 'passing', 'pass', ?, 1, 'agent', 'local', ?, ?)", (now, now, now))
-    conn.execute(
-        "INSERT INTO assertions (insight_id, claim, proposition_fp, kind, spec_json,"
-        " state, last_outcome, last_run_at, run_count, authored_by, trust,"
-        " created_at, updated_at) VALUES"
-        " (9102, 'the drifted fact', 'fp-9102', 'command_output', '{}',"
-        " 'failing', 'fail', ?, 1, 'agent', 'local', ?, ?)", (now, now, now))
+
+    def _check_with_result(insight_id: int, cid: int, asks: str, state: str) -> None:
+        conn.execute(
+            "INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind,"
+            " spec_json, reads_json, host_scope, authored_by, trust, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, 'command_output', '{}', '[]', 'portable',"
+            " 'agent', 'local', ?, ?)",
+            (cid, insight_id, asks[:120], asks, f"fp-{cid}", now, now))
+        conn.execute(
+            "INSERT INTO check_lanes (id, check_id, device_id, binding_desc, created_at)"
+            " VALUES (?, ?, 'devTest', 'local', ?)", (cid, cid, now))
+        conn.execute(
+            "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)"
+            " VALUES (?, 1, 'REPLY', 'x', ?, 'measured', ?)", (cid, state, now))
+
+    _check_with_result(9101, 9101, "the fresh fact", "baseline")
+    _check_with_result(9102, 9102, "the drifted fact", "different")
     conn.commit()
 
 
@@ -206,10 +217,12 @@ def run_T_EXPORT_HEALTH():
     print("\n[T_EXPORT_HEALTH]")
     body = client.get("/principles/export", params={"project": "testproj"}).json()
     by_id = {p["id"]: p for p in body["principles"]}
-    check("T_EH_fresh", by_id[9101]["claim_health"] == "passing",
+    check("T_EH_fresh", by_id[9101]["claim_health"] == "fresh",
           f"9101 health={by_id[9101]['claim_health']!r}")
-    check("T_EH_stale_not_fresh", by_id[9102]["claim_health"] not in ("fresh", "passing"),
-          f"9102 health={by_id[9102]['claim_health']!r} — a failing assertion must not export eligible")
+    check("T_EH_stale_not_fresh", by_id[9102]["claim_health"] != "fresh",
+          f"9102 health={by_id[9102]['claim_health']!r} — a `different` check must not export eligible")
+    check("T_EH_stale_is_stale", by_id[9102]["claim_health"] == "stale",
+          f"9102 health={by_id[9102]['claim_health']!r}")
     check("T_EH_claimless_unverified", by_id[9103]["claim_health"] == "no-check",
           f"9103 health={by_id[9103]['claim_health']!r}")
 
@@ -236,7 +249,7 @@ def run_T_EXPORT_FILTER():
 
 def run_T_EXPORT_CRAG_GATE():
     print("\n[T_EXPORT_CRAG_GATE]")
-    ELIGIBLE = {"fresh", "passing"}
+    ELIGIBLE = {"fresh"}
 
     def crag_eligible(p):
         if not isinstance(p, dict):

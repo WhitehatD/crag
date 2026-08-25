@@ -1,65 +1,81 @@
 # coding: utf-8
-"""The executor -- runs the checks that ARE the memory (THE LOOP v2, step 1/2).
+"""The reader -- obtains the replies that ARE the memory (docs/THE-LOOP.md §4).
 
-crag keeps the check and treats it as the memory. This module is the only
-thing allowed to decide what is true: it takes an assertion's `kind` + `spec`
-and executes it against local reality, deterministically and for free.
+crag keeps the question and treats the reply as the memory. This module asks:
+it takes a check's `kind` + `spec`, opens whatever the question addresses, and
+reports WHAT CAME BACK. It decides nothing. There is no expectation in a spec,
+no comparison against one, and no pass or fail anywhere in this file -- an
+earlier design had all three and broke three ways (§3, "Results, not
+verdicts"): a pass could be vacuous (76% of the legacy corpus would have
+passed against an empty file), a failure could be noise (a busy port reported
+as "this memory is false"), and anything pass/fail could not settle had
+nowhere to live.
 
 WHAT THIS IS NOT
 ----------------
-It is not a place where an agent runs commands. The asymmetry that sets the
-security bar: a Bash tool call is approved once and runs once with a human
-watching; an assertion is approved once -- implicitly, by being saved -- and
-then runs FOREVER, UNATTENDED, and under Sharing eventually arrives from
-another machine. A denylist is the wrong shape for that surface.
+It is not a place where an agent runs commands, and as of this rewrite that
+is structural, not policy (§4: "running is the agent's. A command a note
+supplied is never executed by crag; that capability does not exist in the
+component." / §11: "crag runs no command a note supplied"). The asymmetry
+that used to set a security bar here still explains WHY that line is drawn
+where it is: a Bash tool call is approved once and runs once with a human
+watching; a check saved once would otherwise run FOREVER, UNATTENDED, and
+under Sharing eventually arrive from another machine. crag does not try to
+sandbox that risk with a denylist or an allowlist any more -- it removes the
+capability instead.
 
-So of the six deterministic kinds, five never let the author supply a command
-at all -- they are PARAMETERIZED TEMPLATES, a spec never code:
+So of the six mechanical kinds, five never let the author supply a command at
+all -- they are PARAMETERIZED TEMPLATES, a spec never code:
 
     file_contains   pure Python: open + substring/regex
     config_key      json / tomllib / configparser / dotenv / yaml-lite
     port            socket.create_connection
     http            httpx or urllib, GET only, no request body, size-capped
-    git_history     THE EXECUTOR builds the argv from typed fields
+    git_history     THE READER builds the argv from typed fields -- crag
+                    owns the invocation (fixed to `git log`/`git show`), the
+                    author only supplies VALUES (a rev, a path, a match
+                    regex), never a binary or a flag. §4 lists "query git"
+                    under "reading is crag's", not under "running is the
+                    agent's" -- this is a read, not an exception to the rule
+                    below.
 
-and `command_output` is the single escape hatch, capability-scoped:
+`command_output` is the sixth: the author supplies the WHOLE argv -- which
+binary, which subcommand, which flags. That is "a command a note supplied",
+and crag never runs it, full stop -- not behind an allowlist, not with a
+screen, not for a locally-authored check either. It is still an authorable
+kind (`_v_command_output` validates its SHAPE: a non-empty argv list, no
+control characters -- well-formed enough to be captured and compared later,
+not "safe to execute here", because it never runs here). Every attempt to
+read one returns UNREACHABLE with an honest reason. It stays NEEDS THE AGENT
+until a real invocation's argv is captured byte-for-byte (THE-LOOP §13 item
+5, not built yet) or its reply is reported directly (item 8, not built yet).
 
-    argv[] only, NEVER a shell string -- so pipes, redirects, $( ), backticks,
-    `;` and `&&` are not "blocked", they simply have no interpreter to mean
-    anything to. argv[0] must be a BARE command name (no slash, backslash, or
-    drive letter) checked against an allowlist with per-binary read-only screens,
-    then resolved through the OS's own PATH search at execution time -- a
-    path in argv[0] would let it name any file on disk sharing an allowed
-    tool's name, which the allowlist does not mean to trust. An output
-    assertion is REQUIRED (a bare exit-0 proves nothing). Env is scrubbed,
-    cwd pinned, output capped, timeout enforced.
+THE READER CONTRACT (§4)
+------------------------
+Every reader here, and every reader added later, reduces one attempted read to
+exactly one of three outcomes. This is what makes the states in §5 exhaustive
+by interface rather than by diagram:
 
-OUTCOMES vs STATES
-------------------
-A run produces an OUTCOME; the caller maps it to the assertion's STATE.
+    UNREACHABLE   no representation was obtained AT ALL -- no route, refused,
+                  timed out, TLS failed, the repo is not cloned here, this
+                  machine declines to look.
+    ABSENT        the binding was opened and the addressed thing was
+                  POSITIVELY not in it. Never a timeout, never an error that
+                  merely resembles one.
+    REPLY(text)   a representation came back, whatever it says. Wider than it
+                  looks, on purpose: an HTTP 403 with a body, a database error
+                  response, a malformed payload are all REPLY. The server
+                  answered; what it answered is the reply, recorded verbatim.
+                  An EMPTY reply is a valid reply -- the file exists and says
+                  nothing matching.
 
-    pass                 target present, proposition holds        -> passing
-    fail                 target present, proposition contradicted -> failing
-    unverifiable_here    could not be decided HERE                -> unchecked
-    error                executor fault / timeout on a local target -> unchecked
-
-"A check that cannot execute must never report failing. False failures corrode
-trust exactly like false alarms." A repo that is not cloned here, a host this
-machine cannot route to, a tool that is not installed, a host_scope mismatch --
-all neutral, all logged with a reason, none of them a fail.
-
-`target_present` rides alongside the outcome and carries the split that the
-whole product turns on:
-
-    target_present=0             -> the spec names something that is not there:
-                                    re-author the check
-    target_present=1 + fail      -> BORN REFUTED: the evidence contradicts the
-                                    claim. "You just saved something reality
-                                    disagrees with."
+`derive_state` below maps (outcome, reply, the previous reply IN THIS LANE)
+onto the stored state. Nothing in this module ever looks at a lane; it hands
+back one observation and the store sequences it.
 
 House style: pure functions. Nothing here opens a database, holds a lock, or
-mutates anything -- the executor reads the world and reports. Persistence is
-db/assertions.py's job.
+mutates anything -- the reader reads the world and reports. Persistence is
+db/checks_store.py's job.
 """
 from __future__ import annotations
 
@@ -114,46 +130,49 @@ KINDS: tuple = (
 #: Kinds the executor can decide on its own, for free, forever.
 MECHANICAL_KINDS: tuple = tuple(k for k in KINDS if k != "judged")
 
-OUTCOMES: tuple = ("pass", "fail", "unverifiable_here", "error")
+#: The reader contract's three outcomes (§4). Exhaustive by interface: a new
+#: reader implements these three and can never add a fourth.
+OUTCOMES: tuple = ("REPLY", "ABSENT", "UNREACHABLE")
 
-# Caps. Evidence is a receipt, not a payload -- it exists so a human can go
-# look, and anything longer is stored in neither the row nor the ledger.
-_READ_CAP = 64 * 1024        # bytes pulled from an HTTP body / command output — an
-                              # EVIDENCE cap (how much of a response to remember),
-                              # not a correctness bound. Kept small on purpose.
+# Caps. A reply is stored verbatim in full; these bound what is CARRIED as a
+# receipt/reply payload through this module, not a correctness bound.
+_READ_CAP = 64 * 1024        # bytes pulled from an HTTP body / command output
+                              # before scrubbing -- a transport cap, not the
+                              # reply cap below.
 
 # Separate, much larger cap for file_contains/config_key: reading a file to
 # search it is not "evidence", it's the WHOLE INPUT to the check. A check
 # that silently reads only a truncated prefix, finds no match, and reports a
-# confident FAIL ("born refuted") on a file that in fact contains the
-# pattern is worse than unverifiable_here — a wrong answer delivered with
-# full confidence. 8MB comfortably covers any real source file; _read_text
-# also reports whether it truncated, so the caller can downgrade a
-# no-match-under-truncation to unverifiable_here instead of a false fail.
+# confident REPLY("") on a file that in fact contains the pattern is worse
+# than UNREACHABLE — a wrong answer delivered with full confidence. 8MB
+# comfortably covers any real source file; _read_text also reports whether it
+# truncated, so the caller can downgrade a no-match-under-truncation to
+# UNREACHABLE instead of a false empty reply.
 _FILE_READ_CAP = 8 * 1024 * 1024
-_EVIDENCE_CAP = 400          # chars persisted per run
+_REPLY_CAP = 2000            # chars persisted per reply after scrub()
 _DEFAULT_TIMEOUT = 10.0
 _MAX_TIMEOUT = 30.0
 
 
 @dataclass
 class CheckResult:
-    """What one execution of one assertion produced."""
+    """What one attempted read of one check produced -- the reader contract's
+    three outcomes (§4), never a verdict. `reply` is None for ABSENT/
+    UNREACHABLE (there is nothing to store); for REPLY it is the verbatim
+    (scrubbed, capped) text that came back, and an empty string is a valid
+    reply -- the thing was opened and said nothing matching."""
     outcome: str                                  # see OUTCOMES
-    target_present: Optional[bool] = None
-    receipt: str = ""                             # the exact check that ran
-    evidence: str = ""                            # head of what came back
-    reason: Optional[str] = None                  # machine-readable why (non-pass)
+    reply: Optional[str] = None
+    receipt: str = ""                             # the exact read that was attempted
+    reason: str = ""                               # machine-readable why, esp. for ABSENT/UNREACHABLE
     duration_ms: int = 0
-    error: Optional[str] = None
+    error: Optional[str] = None                    # reader-fault detail (timeout, OS refusal, ...)
 
     def as_row(self) -> dict:
         return {
             "outcome": self.outcome,
-            "target_present": (None if self.target_present is None
-                               else int(self.target_present)),
+            "reply": self.reply,
             "receipt": self.receipt,
-            "evidence": self.evidence,
             "reason": self.reason,
             "duration_ms": self.duration_ms,
             "error": self.error,
@@ -174,335 +193,36 @@ class SpecVerdict:
 
 
 # ---------------------------------------------------------------------------
-# command_output -- the capability model
+# _run_argv/_child_env below are a general-purpose no-shell subprocess
+# helper. It has exactly ONE caller: `_x_git_history`, which invokes `git
+# log`/`git show` to satisfy a git_history check.
 #
-# argv[0] must resolve to one of these. Each entry may declare a screen that
-# inspects the remaining argv for anything that writes, sends, or mutates.
-# Adding a binary here is a code change plus a test, deliberately: the list is
-# the security boundary, so it does not get an env-var escape hatch.
+# THE-LOOP §4 draws the line at WHO CHOOSES THE ARGV, not at "does crag ever
+# fork a process": "reading is crag's... query git" is named alongside
+# reading a file, hitting a port, GETting a URL, as one of crag's own
+# capabilities (§3, §4's own reader table: "when did migrate.py last
+# change? | read git's history | crag"). git_history's executor BUILDS the
+# argv itself, entirely, from typed fields (rev, path, a match regex) that
+# are inserted as VALUES -- the author never supplies a binary name, a
+# subcommand, or a flag. That is structurally the same shape as `http`
+# building a GET request from a URL, or `port` building a socket.connect()
+# from host+port: a fixed reader crag owns, parameterized by data.
 #
-# Interpreters are absent on purpose. bash/sh/cmd/powershell/pwsh/wscript/
-# cscript/perl/ruby/awk/sed -e would each re-open the shell surface this whole
-# design closes -- and "run this script and see what it says" is not a check,
-# it is code.
+# `command_output` used to be the other case: the author supplies the WHOLE
+# argv -- which binary, which subcommand, which flags -- and until this
+# rewrite crag ran exactly that, behind a hand-maintained allowlist of
+# read-only binaries and per-binary flag screens (the block this comment
+# replaces, deleted along with `_x_command_output`'s subprocess call). That
+# is "a command a note supplied," which §4 states crag structurally may
+# never execute: "that capability does not exist in the component." A
+# command_output check is still authorable (see `_v_command_output` below)
+# and still declares an `asks`/`reads`/`spec` — but crag itself never runs
+# it. It is `NEEDS THE AGENT` on every delivery, cleared only by a future
+# capture match (the harness observing a real tool call whose argv matches
+# byte-for-byte, THE-LOOP §13 item 5 -- not built yet) or a future `report`
+# call (item 8). No allowlist is needed for that: nothing here resolves or
+# spawns the argv, so there is nothing left for an allowlist to protect.
 # ---------------------------------------------------------------------------
-
-_GIT_READONLY_SUBCOMMANDS = frozenset({
-    "log", "show", "rev-parse", "rev-list", "ls-files", "ls-tree", "ls-remote",
-    "diff", "status", "cat-file", "describe", "shortlog", "blame", "grep",
-    "for-each-ref", "symbolic-ref", "count-objects", "check-ignore", "version",
-})
-
-_DOCKER_READONLY_SUBCOMMANDS = frozenset({
-    "ps", "inspect", "images", "image", "version", "info", "port", "top", "stats",
-})
-
-# `docker image` (and any future namespace command) is itself in the
-# top-level allowlist so `docker image ls`/`docker image inspect` work, but
-# that namespace ALSO has mutating second-level verbs (`docker image rm`,
-# `docker image prune`, `docker image build`) that a first-token-only screen
-# would wave through. Every namespace-style subcommand needs its own
-# second-level denylist.
-_DOCKER_NAMESPACE_FORBIDDEN = {
-    "image": frozenset({"rm", "remove", "prune", "build", "tag", "push", "pull",
-                        "load", "import", "save"}),
-}
-
-_SYSTEMCTL_READONLY_SUBCOMMANDS = frozenset({
-    "is-active", "is-enabled", "is-failed", "status", "show", "list-units",
-    "list-unit-files", "list-timers", "cat",
-})
-
-_NPM_READONLY_SUBCOMMANDS = frozenset({"ls", "list", "view", "outdated", "root", "prefix"})
-
-# curl flags that write a file, change the method, or send a body.
-_CURL_FORBIDDEN_FLAGS = (
-    "-o", "-O", "--output", "--remote-name", "--remote-name-all", "--create-dirs",
-    "--output-dir", "-X", "--request", "-d", "--data", "--data-raw", "--data-binary",
-    "--data-urlencode", "-T", "--upload-file", "-F", "--form",
-    "-K", "--config", "--trace", "--trace-ascii", "--dump-header", "-D",
-    # File-write side channels that have nothing to do with fetching a URL:
-    # --libcurl emits a C source file reproducing the request; -c/--cookie-jar
-    # and --etag-save persist server-supplied state to an author-chosen path.
-    "--libcurl", "-c", "--cookie-jar", "--etag-save",
-)
-
-# find primaries that execute or delete.
-_FIND_FORBIDDEN_FLAGS = ("-delete", "-exec", "-execdir", "-ok", "-okdir",
-                         "-fls", "-fprint", "-fprint0", "-fprintf")
-
-# rg preprocessor hooks spawn an ARBITRARY EXTERNAL COMMAND per matched file --
-# this is code execution, not a read, regardless of what the command claims
-# to filter.
-_RG_FORBIDDEN_FLAGS = ("--pre", "--pre-glob")
-
-# Version probes: the only reason these binaries are reachable at all.
-_VERSION_ONLY_FLAGS = frozenset({"--version", "-v", "-V", "version"})
-
-
-def _is_version_probe(args: list) -> bool:
-    """`<tool> --version` is the one flag-only form every screened binary
-    allows: "which version is installed here" is a legitimate, common check and
-    reads nothing else."""
-    return len(args) == 1 and args[0] in _VERSION_ONLY_FLAGS
-
-
-def _screen_git(args: list) -> Optional[str]:
-    if _is_version_probe(args):
-        return None
-
-    # `git diff --output=<file>` writes a patch to disk. Applies to any
-    # subcommand, so it is screened across the whole argv, not just the head.
-    for a in args:
-        if a == "-o" or a == "--output" or a.startswith("--output="):
-            return "git: '-o'/'--output' writes a file"
-
-    # Leading options are an ALLOWLIST, never a blind skip.
-    #
-    # git's pre-verb options are a code-execution surface, not decoration:
-    # `-c core.sshCommand=<cmd>`, `-c core.gitProxy=<cmd>`, `-c
-    # diff.external=<cmd>` and `-c protocol.ext.allow=always` all make git
-    # invoke an arbitrary command, and `--exec-path=<dir>` redirects where git
-    # finds the helper binaries it execs. Skipping unrecognised dash-tokens to
-    # get to the verb therefore hands the whole allowlist away: the verb ends
-    # up read-only while the option next to it runs anything.
-    #
-    # There is no read-only check that needs to set git config, so `-c` is not
-    # permitted at all. `-C <dir>` only chooses which repository to read.
-    sub = None
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a == "-C":
-            i += 2
-            continue
-        if a.startswith("-"):
-            return (f"git: leading option '{a}' is not permitted — only '-C <dir>' may precede "
-                    f"the subcommand (options like -c/--exec-path can make git execute "
-                    f"arbitrary commands)")
-        sub = a
-        break
-    if sub is None:
-        return "git: no subcommand"
-    if sub not in _GIT_READONLY_SUBCOMMANDS:
-        return f"git: subcommand '{sub}' is not read-only"
-    return None
-
-
-def _screen_docker(args: list) -> Optional[str]:
-    if _is_version_probe(args):
-        return None
-    positionals = [a for a in args if not a.startswith("-")]
-    sub = positionals[0] if positionals else None
-    if sub is None:
-        return "docker: no subcommand"
-    if sub not in _DOCKER_READONLY_SUBCOMMANDS:
-        return f"docker: subcommand '{sub}' is not read-only"
-    forbidden = _DOCKER_NAMESPACE_FORBIDDEN.get(sub)
-    if forbidden:
-        verb = positionals[1] if len(positionals) > 1 else None
-        if verb in forbidden:
-            return f"docker: '{sub} {verb}' is not read-only"
-    if sub == "stats" and "--no-stream" not in args:
-        # Without --no-stream, `docker stats` streams forever. The executor's
-        # timeout would still bound it, but a check that structurally cannot
-        # finish should be rejected at authoring, not discovered by waiting
-        # out its whole budget for nothing.
-        return "docker: 'stats' without --no-stream streams indefinitely"
-    return None
-
-
-def _screen_netstat(args: list) -> Optional[str]:
-    for a in args:
-        if a in ("-c", "--continuous"):
-            return "netstat: '-c'/'--continuous' repeats indefinitely"
-    return None
-
-
-def _screen_jq(args: list) -> Optional[str]:
-    """--rawfile/--slurpfile bind an EXTRA file into the filter's variables --
-    a hidden read that never appears as the check's declared target. (A
-    pathologically recursive filter like `def f: f; f` is a different problem
-    -- it is bounded by the executor's own timeout the same as any other hang,
-    the same reason `docker stats`/`tail -f` are rejected up front rather than
-    left to time out for nothing.)"""
-    for a in args:
-        if a in ("--rawfile", "--slurpfile") or a.startswith(("--rawfile=", "--slurpfile=")):
-            return f"jq: '{a.split('=')[0]}' reads a file outside the declared spec"
-    return None
-
-
-def _screen_systemctl(args: list) -> Optional[str]:
-    if _is_version_probe(args):
-        return None
-    sub = next((a for a in args if not a.startswith("-")), None)
-    if sub is None:
-        return "systemctl: no subcommand"
-    if sub not in _SYSTEMCTL_READONLY_SUBCOMMANDS:
-        return f"systemctl: subcommand '{sub}' is not read-only"
-    return None
-
-
-def _screen_npm(args: list) -> Optional[str]:
-    if args and args[0] in _VERSION_ONLY_FLAGS:
-        return None
-    sub = next((a for a in args if not a.startswith("-")), None)
-    if sub is None:
-        return "npm: no subcommand"
-    if sub not in _NPM_READONLY_SUBCOMMANDS:
-        return f"npm: subcommand '{sub}' is not read-only"
-    return None
-
-
-_URL_SCHEME_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*)://")
-
-
-def _screen_curl(args: list) -> Optional[str]:
-    for a in args:
-        for bad in _CURL_FORBIDDEN_FLAGS:
-            if a == bad or a.startswith(bad + "="):
-                return f"curl: flag '{bad}' writes or sends"
-    for a in args:
-        if a.startswith("-"):
-            continue
-        m = _URL_SCHEME_RE.match(a)
-        if m and m.group(1).lower() not in ("http", "https"):
-            # curl's non-http(s) schemes are not "fetching a URL": file://
-            # reads the local filesystem, and curl also implements
-            # ftp/scp/sftp/smb/telnet/gopher/dict/ldap — each a different
-            # capability than "make an HTTP request", none of it what a
-            # read-only check is supposed to mean.
-            return f"curl: scheme '{m.group(1)}://' is not http/https"
-    return None
-
-
-def _screen_rg(args: list) -> Optional[str]:
-    for a in args:
-        for bad in _RG_FORBIDDEN_FLAGS:
-            if a == bad or a.startswith(bad + "="):
-                return f"rg: flag '{bad}' runs an external command per file"
-    return None
-
-
-def _screen_find(args: list) -> Optional[str]:
-    for a in args:
-        if a in _FIND_FORBIDDEN_FLAGS:
-            return f"find: primary '{a}' executes or deletes"
-    return None
-
-
-_UNIQ_VALUE_FLAGS = ("-f", "--skip-fields", "-s", "--skip-chars", "-w", "--check-chars")
-
-
-def _screen_uniq(args: list) -> Optional[str]:
-    """uniq's SECOND file operand is an output path, taken purely by
-    position -- `uniq in out` writes `out`, no flag involved. Cap the
-    non-option operands at one (the input)."""
-    positionals = 0
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a in _UNIQ_VALUE_FLAGS:
-            i += 2
-            continue
-        if any(a.startswith(f + "=") for f in _UNIQ_VALUE_FLAGS if f.startswith("--")):
-            i += 1
-            continue
-        if a.startswith("-"):
-            i += 1
-            continue
-        positionals += 1
-        i += 1
-    if positionals > 1:
-        return "uniq: a second file argument is an OUTPUT path — only the input file is permitted"
-    return None
-
-
-def _screen_sort(args: list) -> Optional[str]:
-    """`sort -o file` / `--output=file` writes its result to disk. Every other
-    sort flag only affects the read/compare/emit behaviour of stdout."""
-    for a in args:
-        if a == "-o" or a == "--output" or a.startswith("--output="):
-            return "sort: '-o'/'--output' writes a file"
-    return None
-
-
-_DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]:")
-
-
-def _has_path_component(name: str) -> bool:
-    """True if `name` is anything other than a bare command word.
-
-    The allowlist is checked against argv[0]'s BASENAME. If argv[0] were
-    allowed to be a path, that basename check trusts any file on disk that
-    happens to share an allowed tool's name -- 'C:/an/untrusted/checkout/git'
-    passes the same gate as the real git and then EXECUTES THAT FILE, not the
-    system binary the allowlist means to vouch for. Requiring a bare name
-    forces resolution through the OS's own PATH search at execution time,
-    onto whatever the system actually calls 'git'."""
-    return "/" in name or "\\" in name or bool(_DRIVE_LETTER_RE.match(name))
-
-
-def _screen_version_only(args: list) -> Optional[str]:
-    """Binaries reachable ONLY to answer 'what version is installed here'.
-
-    Running an interpreter with anything else is code execution wearing a
-    check's clothes."""
-    if len(args) == 1 and args[0] in _VERSION_ONLY_FLAGS:
-        return None
-    return "only a --version probe is permitted for this binary"
-
-
-def _screen_sc(args: list) -> Optional[str]:
-    if _is_version_probe(args):
-        return None
-    sub = next((a for a in args if not a.startswith("/")), None)
-    if sub is None or sub.lower() not in {"query", "queryex", "qc"}:
-        return "sc: only query/queryex/qc are read-only"
-    return None
-
-
-def _screen_tail(args: list) -> Optional[str]:
-    """`tail -f` never returns. The timeout would catch it, but burning the
-    full budget on every run to learn nothing is not a check."""
-    for a in args:
-        if a in ("-f", "-F", "--follow") or a.startswith("--follow="):
-            return "tail: follow mode never terminates"
-    return None
-
-
-#: binary basename -> optional screen over the remaining argv.
-ALLOWED_BINARIES: dict = {
-    "git": _screen_git,
-    "grep": None,
-    "rg": _screen_rg,
-    "ls": None,
-    "cat": None,
-    "head": None,
-    "tail": _screen_tail,
-    "wc": None,
-    "sort": _screen_sort,
-    "uniq": _screen_uniq,
-    "jq": _screen_jq,
-    "find": _screen_find,
-    "curl": _screen_curl,
-    "docker": _screen_docker,
-    "systemctl": _screen_systemctl,
-    "ss": None,
-    "netstat": _screen_netstat,
-    "tasklist": None,
-    "sc": _screen_sc,
-    "sc.exe": _screen_sc,
-    "npm": _screen_npm,
-    "node": _screen_version_only,
-    "python": _screen_version_only,
-    "python3": _screen_version_only,
-    "py": _screen_version_only,
-    "uname": None,
-    "hostname": None,
-    "whoami": None,
-    "date": None,
-}
 
 # Environment variables a check may see. Everything else -- every API key,
 # token and credential in the daemon's environment -- is dropped, because
@@ -561,21 +281,21 @@ def _run_argv(argv: list, cwd: Optional[Path], timeout: float) -> tuple:
 # Evidence handling
 # ---------------------------------------------------------------------------
 
-def scrub(text: str) -> str:
-    """Cap and secret-scan text before it is persisted.
+def scrub(text: str, cap: int = _REPLY_CAP) -> str:
+    """Cap and secret-scan text before it is persisted as a reply.
 
     A check that reads a config file can trivially pull a live credential into
-    its evidence, and evidence lands in the corpus. If the secret scanner
-    recognises one, the WHOLE fragment is replaced -- redacting in place would
-    leave the surrounding shape, and the shape is often enough."""
+    its reply, and a reply lands in the corpus verbatim. If the secret
+    scanner recognises one, the WHOLE fragment is replaced -- redacting in
+    place would leave the surrounding shape, and the shape is often enough."""
     if not text:
         return ""
     hit = scan_content_secrets(text)
     if hit:
-        return f"[redacted: evidence matched {hit}]"
+        return f"[redacted: reply matched {hit}]"
     t = text.strip()
-    if len(t) > _EVIDENCE_CAP:
-        return t[:_EVIDENCE_CAP] + f"… (+{len(t) - _EVIDENCE_CAP} chars)"
+    if len(t) > cap:
+        return t[:cap] + f"… (+{len(t) - cap} chars)"
     return t
 
 
@@ -587,27 +307,38 @@ def _clamp_timeout(spec: dict) -> float:
     return max(0.5, min(t, _MAX_TIMEOUT))
 
 
-def _match(text: str, pattern: str, mode: str, ignore_case: bool) -> tuple:
-    """Return (matched, sample). `sample` is the matching line, for the receipt."""
+#: The reader contract's reply shaper for every line-oriented reader
+#: (file_contains, git_history): the matching lines, "{lineno}:{line}",
+#: first 20 then a "(+N more)" marker -- zero matches is a valid, empty
+#: REPLY (the thing was opened and said nothing matching), never ABSENT.
+_MAX_MATCH_LINES = 20
+
+
+def _matches_with_lineno(text: str, pattern: str, mode: str, ignore_case: bool) -> list:
+    """Every line matching `pattern`, as (lineno, line) pairs, 1-indexed."""
     if mode == "regex":
         flags = re.IGNORECASE if ignore_case else 0
         try:
             rx = re.compile(pattern, flags)
         except re.error as exc:
             raise ValueError(f"bad regex: {exc}") from exc
-        for line in text.splitlines():
-            if rx.search(line):
-                return True, line.strip()
-        return bool(rx.search(text)), ""
-    hay = text.lower() if ignore_case else text
-    needle = pattern.lower() if ignore_case else pattern
-    if needle not in hay:
-        return False, ""
-    for line in text.splitlines():
-        probe = line.lower() if ignore_case else line
-        if needle in probe:
-            return True, line.strip()
-    return True, ""
+        test = rx.search
+    else:
+        needle = pattern.lower() if ignore_case else pattern
+
+        def test(line: str) -> bool:
+            hay = line.lower() if ignore_case else line
+            return needle in hay
+
+    return [(i, line) for i, line in enumerate(text.splitlines(), start=1) if test(line)]
+
+
+def _line_match_reply(matches: list) -> str:
+    """Format (lineno, line) pairs into the shared line-reader reply shape."""
+    lines = [f"{ln}:{line}" for ln, line in matches[:_MAX_MATCH_LINES]]
+    if len(matches) > _MAX_MATCH_LINES:
+        lines.append(f"(+{len(matches) - _MAX_MATCH_LINES} more)")
+    return scrub("\n".join(lines)) if lines else ""
 
 
 # ---------------------------------------------------------------------------
@@ -664,6 +395,15 @@ def validate_spec(kind: str, spec: Any) -> SpecVerdict:
         return SpecVerdict(False, f"spec validation error: {exc}")
 
 
+#: The old v2 spec shape's expectation fields, one message: a check records
+#: what came back, it never compares against a declared expectation (§3). A
+#: caller still sending the old shape is not rejected -- the key is dropped
+#: and the drop is surfaced as an advisory, once per key, on the way in.
+def _expect_advisory(key: str) -> str:
+    return (f"`{key}` is ignored — a check records what came back; nothing is "
+            "compared against an expectation.")
+
+
 def _v_file_contains(s: dict) -> SpecVerdict:
     path = (s.get("path") or "").strip()
     pattern = s.get("pattern")
@@ -679,14 +419,13 @@ def _v_file_contains(s: dict) -> SpecVerdict:
             re.compile(pattern)
         except re.error as exc:
             return SpecVerdict(False, f"file_contains 'pattern' is not a valid regex: {exc}")
-    expect = (s.get("expect") or "present").lower()
-    if expect not in ("present", "absent"):
-        return SpecVerdict(False, "file_contains 'expect' must be 'present' or 'absent'")
-    norm = {"path": path, "pattern": pattern, "mode": mode, "expect": expect,
+    norm = {"path": path, "pattern": pattern, "mode": mode,
             "ignore_case": bool(s.get("ignore_case", False))}
     if s.get("project"):
         norm["project"] = s["project"]
     adv = []
+    if "expect" in s:
+        adv.append(_expect_advisory("expect"))
     if mode == "substring" and re.fullmatch(r"_[A-Za-z0-9_]+", pattern.strip()):
         adv.append("pattern targets a private symbol (leading underscore) — it is free to be "
                    "renamed; anchoring to a public contract or behaviour survives refactors")
@@ -700,22 +439,11 @@ def _v_config_key(s: dict) -> SpecVerdict:
         return SpecVerdict(False, "config_key requires 'path'")
     if not key:
         return SpecVerdict(False, "config_key requires 'key' (dotted path into the document)")
-    expect = (s.get("expect") or "exists").lower()
-    if expect not in ("exists", "absent", "equals", "matches"):
-        return SpecVerdict(False, "config_key 'expect' must be exists|absent|equals|matches")
-    if expect in ("equals", "matches") and s.get("value") in (None, ""):
-        return SpecVerdict(False, f"config_key expect='{expect}' requires 'value'")
-    if expect == "matches":
-        try:
-            re.compile(str(s.get("value")))
-        except re.error as exc:
-            return SpecVerdict(False, f"config_key 'value' is not a valid regex: {exc}")
-    norm = {"path": path, "key": key, "expect": expect}
-    if s.get("value") is not None:
-        norm["value"] = s["value"]
+    norm = {"path": path, "key": key}
     if s.get("project"):
         norm["project"] = s["project"]
-    return SpecVerdict(True, None, norm, f"file:{_norm_path(path)}", is_device_path(path))
+    adv = [_expect_advisory(k) for k in ("expect", "value") if k in s]
+    return SpecVerdict(True, None, norm, f"file:{_norm_path(path)}", is_device_path(path), adv)
 
 
 def _v_port(s: dict) -> SpecVerdict:
@@ -728,11 +456,9 @@ def _v_port(s: dict) -> SpecVerdict:
         return SpecVerdict(False, "port requires an integer 'port'")
     if not (1 <= port <= 65535):
         return SpecVerdict(False, f"port {port} out of range")
-    expect = (s.get("expect") or "open").lower()
-    if expect not in ("open", "closed"):
-        return SpecVerdict(False, "port 'expect' must be 'open' or 'closed'")
-    norm = {"host": host, "port": port, "expect": expect, "timeout_s": _clamp_timeout(s)}
-    return SpecVerdict(True, None, norm, f"port:{host.lower()}:{port}", is_device_host(host))
+    norm = {"host": host, "port": port, "timeout_s": _clamp_timeout(s)}
+    adv = [_expect_advisory("expect")] if "expect" in s else []
+    return SpecVerdict(True, None, norm, f"port:{host.lower()}:{port}", is_device_host(host), adv)
 
 
 def _v_http(s: dict) -> SpecVerdict:
@@ -744,30 +470,13 @@ def _v_http(s: dict) -> SpecVerdict:
     method = (s.get("method") or "GET").upper()
     if method != "GET":
         return SpecVerdict(False, "http is GET-only (a check never sends a request body)")
-    status = s.get("expect_status")
-    if status is not None:
-        codes = status if isinstance(status, list) else [status]
-        try:
-            codes = [int(c) for c in codes]
-        except (TypeError, ValueError):
-            return SpecVerdict(False, "http 'expect_status' must be an int or list of ints")
-        if any(not (100 <= c <= 599) for c in codes):
-            return SpecVerdict(False, "http 'expect_status' out of range")
-    for f in ("body_matches", "body_not_matches"):
-        if s.get(f):
-            try:
-                re.compile(str(s[f]))
-            except re.error as exc:
-                return SpecVerdict(False, f"http '{f}' is not a valid regex: {exc}")
     norm = {"url": url, "method": "GET", "timeout_s": _clamp_timeout(s)}
-    for f in ("expect_status", "body_matches", "body_not_matches"):
-        if s.get(f) is not None:
-            norm[f] = s[f]
+    adv = [_expect_advisory(k) for k in ("expect_status", "body_matches", "body_not_matches") if k in s]
     host = ""
     m = re.match(r"^https?://([^/:\s]+)", url, re.IGNORECASE)
     if m:
         host = m.group(1)
-    return SpecVerdict(True, None, norm, f"http:GET {url}", is_device_host(host))
+    return SpecVerdict(True, None, norm, f"http:GET {url}", is_device_host(host), adv)
 
 
 _REV_RANGE_RE = re.compile(r"^[A-Za-z0-9_./^~@{}\-]+(\.\.\.?[A-Za-z0-9_./^~@{}\-]+)?$")
@@ -797,10 +506,7 @@ def _v_git_history(s: dict) -> SpecVerdict:
     path = (s.get("path") or "").strip()
     if path.startswith("-"):
         return SpecVerdict(False, "git_history 'path' may not start with '-'")
-    expect = (s.get("expect") or "present").lower()
-    if expect not in ("present", "absent"):
-        return SpecVerdict(False, "git_history 'expect' must be 'present' or 'absent'")
-    norm = {"mode": mode, "matches": str(matches), "expect": expect}
+    norm = {"mode": mode, "matches": str(matches)}
     if repo:
         norm["repo"] = repo
     if project:
@@ -810,16 +516,25 @@ def _v_git_history(s: dict) -> SpecVerdict:
     if path:
         norm["path"] = path
     fp = f"git:{_norm_path(repo)}" if repo else f"git:project:{project}"
-    return SpecVerdict(True, None, norm, fp, is_device_path(repo))
+    adv = [_expect_advisory("expect")] if "expect" in s else []
+    return SpecVerdict(True, None, norm, fp, is_device_path(repo), adv)
 
 
 def _v_command_output(s: dict) -> SpecVerdict:
+    """Validates SHAPE only. There is no allowlist and no per-binary screen
+    here any more: crag itself never runs this argv (see the module-level
+    comment above `_child_env`), so there is nothing left for an allowlist
+    to protect. What is validated is the same thing THE-LOOP §3 asks of any
+    command check's identity — "the argv that actually ran, captured
+    verbatim" — well-formed enough to be captured and compared byte-for-byte
+    later, not safe-to-execute-here, because crag will not execute it here."""
     argv = s.get("argv")
     if isinstance(argv, str):
         return SpecVerdict(
             False,
             "command_output takes 'argv' as a LIST of arguments, never a shell string "
-            "(there is no shell: pipes, redirects and substitutions cannot be interpreted)",
+            "(this is the argv a real invocation used, captured verbatim — not a shell "
+            "command for crag to interpret; crag never runs this)",
         )
     if not isinstance(argv, list) or not argv:
         return SpecVerdict(False, "command_output requires a non-empty 'argv' list")
@@ -827,49 +542,10 @@ def _v_command_output(s: dict) -> SpecVerdict:
     for a in argv:
         if "\x00" in a or "\n" in a or "\r" in a:
             return SpecVerdict(False, "command_output argv entries may not contain control characters")
-    if _has_path_component(argv[0]):
-        return SpecVerdict(
-            False,
-            f"command_output argv[0] ({argv[0]!r}) must be a BARE command name, never a path — "
-            "a path lets argv[0] name any file on disk that happens to share an allowed "
-            "binary's name, which is not the same binary the allowlist means to trust. "
-            "The executor resolves the real tool from PATH at execution time",
-        )
-    binary = argv[0].lower()
-    if binary not in ALLOWED_BINARIES:
-        return SpecVerdict(
-            False,
-            f"command_output binary '{binary}' is not on the read-only allowlist "
-            f"({', '.join(sorted(ALLOWED_BINARIES))})",
-        )
-    screen = ALLOWED_BINARIES[binary]
-    if screen is not None:
-        bad = screen(argv[1:])
-        if bad:
-            return SpecVerdict(False, f"command_output rejected: {bad}")
 
-    expect = s.get("expect") if isinstance(s.get("expect"), dict) else {}
-    out_keys = [k for k in ("stdout_matches", "stdout_not_matches", "equals") if expect.get(k)]
-    if not out_keys:
-        return SpecVerdict(
-            False,
-            "command_output requires an output assertion (stdout_matches / stdout_not_matches / "
-            "equals). A bare exit-0 proves the command ran, not that anything is true",
-        )
-    for k in ("stdout_matches", "stdout_not_matches"):
-        if expect.get(k):
-            try:
-                re.compile(str(expect[k]))
-            except re.error as exc:
-                return SpecVerdict(False, f"command_output '{k}' is not a valid regex: {exc}")
-    norm_expect = {k: expect[k] for k in out_keys}
-    if expect.get("exit") is not None:
-        try:
-            norm_expect["exit"] = int(expect["exit"])
-        except (TypeError, ValueError):
-            return SpecVerdict(False, "command_output 'expect.exit' must be an integer")
-
-    norm = {"argv": argv, "expect": norm_expect, "timeout_s": _clamp_timeout(s)}
+    # §3: the stdout IS the reply now, so no output assertion is required or
+    # accepted -- a stored `expect` from the old shape is dropped, advised.
+    norm = {"argv": argv}
     cwd = (s.get("cwd") or "").strip()
     if cwd:
         norm["cwd"] = cwd
@@ -877,8 +553,12 @@ def _v_command_output(s: dict) -> SpecVerdict:
         norm["project"] = s["project"]
 
     device = is_device_path(cwd) or any(is_device_path(a) for a in argv)
-    fp = "cmd:" + binary + ":" + hashlib.sha1("\x1f".join(argv).encode("utf-8")).hexdigest()[:16]
-    return SpecVerdict(True, None, norm, fp, device)
+    fp = "cmd:" + argv[0].lower() + ":" + hashlib.sha1("\x1f".join(argv).encode("utf-8")).hexdigest()[:16]
+    adv = [_expect_advisory("expect")] if "expect" in s else []
+    adv.append("crag does not execute command_output checks itself (THE-LOOP §4) — this "
+              "check is 'needs the agent' until a real invocation's argv is captured "
+              "verbatim, or its reply is reported directly")
+    return SpecVerdict(True, None, norm, fp, device, adv)
 
 
 def _v_judged(s: dict) -> SpecVerdict:
@@ -916,12 +596,11 @@ _VALIDATORS = {
 
 @dataclass
 class ExecContext:
-    """Everything the executor needs that is NOT in the spec.
+    """Everything the reader needs that is NOT in the spec.
 
     `resolve_root` maps a project slug to a directory ON THIS DEVICE (or None
-    when the repo simply is not here -- which is `unverifiable_here`, never a
-    fail). `device_id` decides whether a device-scoped assertion may run at
-    all."""
+    when the repo simply is not here -- which is UNREACHABLE, never ABSENT).
+    `device_id` decides whether a device-scoped check may run at all."""
     resolve_root: Any = None                 # Callable[[str], Optional[Path]]
     device_id: Optional[str] = None
     allow_network: bool = True
@@ -939,7 +618,7 @@ class ExecContext:
 def _resolve_path(raw: str, spec: dict, ctx: ExecContext) -> Optional[Path]:
     """Absolute paths are used as-is; relative ones resolve against the spec's
     project root on this device. Returns None when a relative path has no root
-    here -- the caller yields unverifiable_here."""
+    here -- the caller yields UNREACHABLE."""
     p = Path(raw)
     if p.is_absolute() or _DRIVE_ABS.match(raw):
         return p
@@ -1001,36 +680,30 @@ def _x_file_contains(spec: dict, ctx: ExecContext,
     raw = spec["path"]
     path = _resolve_path(raw, spec, ctx)
     if path is None:
-        return CheckResult("unverifiable_here", None,
-                           f"file_contains {raw}", "",
+        return CheckResult("UNREACHABLE", None, f"file_contains {raw}",
                            "relative path and no project root on this device")
-    receipt = f"file_contains {path} /{spec['pattern']}/ ({spec['mode']}, expect {spec['expect']})"
+    receipt = f"file_contains {path} /{spec['pattern']}/ ({spec['mode']})"
     text, truncated, err = _cached_file_read(path, substrate_cache)
     if err == "missing":
-        return CheckResult("unverifiable_here", False, receipt, "",
-                           "target file does not exist")
+        # Positive evidence of absence: the binding (this device, this repo)
+        # was reachable, the file simply is not there (§4's ABSENT).
+        return CheckResult("ABSENT", None, receipt, "target file does not exist")
     if err == "dir":
-        return CheckResult("error", True, receipt, "", "target is a directory")
+        return CheckResult("UNREACHABLE", None, receipt, "target is a directory")
     if err:
-        return CheckResult("error", True, receipt, "", "unreadable", error=err)
+        return CheckResult("UNREACHABLE", None, receipt, "unreadable", error=err)
     try:
-        found, sample = _match(text, spec["pattern"], spec["mode"], spec.get("ignore_case", False))
+        matches = _matches_with_lineno(text, spec["pattern"], spec["mode"], spec.get("ignore_case", False))
     except ValueError as exc:
-        return CheckResult("error", True, receipt, "", "bad pattern", error=str(exc))
-    if truncated and not found:
-        # A match found in the read portion is still definitive (present, or
-        # -- for expect=absent -- proof the pattern is NOT absent). Only the
-        # negative is uncertain under truncation: the pattern could still be
-        # in the part we didn't read. Reporting fail here would be exactly
-        # the false-negative this cap exists to prevent.
-        return CheckResult("unverifiable_here", True, receipt, "",
+        return CheckResult("UNREACHABLE", None, receipt, "bad pattern", error=str(exc))
+    if truncated and not matches:
+        # No representation of the WHOLE file was obtained -- a no-match
+        # under truncation could still be sitting in the unread remainder,
+        # so this is not a trustworthy empty REPLY.
+        return CheckResult("UNREACHABLE", None, receipt,
                            f"file exceeds the {_FILE_READ_CAP // (1024*1024)}MB read cap; "
                            "no match in the portion read, but the rest is unsearched")
-    want = spec["expect"] == "present"
-    ok = (found == want)
-    evidence = scrub(sample) if sample else ("match found" if found else "no match in file")
-    return CheckResult("pass" if ok else "fail", True, receipt, evidence,
-                       None if ok else ("pattern absent" if want else "pattern present"))
+    return CheckResult("REPLY", _line_match_reply(matches), receipt, "")
 
 
 def _load_config(path: Path) -> tuple:
@@ -1123,51 +796,45 @@ def _x_config_key(spec: dict, ctx: ExecContext,
     raw = spec["path"]
     path = _resolve_path(raw, spec, ctx)
     if path is None:
-        return CheckResult("unverifiable_here", None, f"config_key {raw}:{spec['key']}", "",
+        return CheckResult("UNREACHABLE", None, f"config_key {raw}:{spec['key']}",
                            "relative path and no project root on this device")
-    receipt = f"config_key {path}:{spec['key']} expect {spec['expect']}"
+    receipt = f"config_key {path}:{spec['key']}"
     loaded = _cached_config_load(path, substrate_cache)
     if loaded is None:
-        return CheckResult("unverifiable_here", False, receipt, "", "target file does not exist")
+        # File missing collapses into the same ABSENT as a missing key: both
+        # mean "this address has nothing at it right now" (§4).
+        return CheckResult("ABSENT", None, receipt, "target file does not exist")
     doc, err, truncated = loaded
     if err:
-        # The file is there but could not be read as a document: the check did
-        # not execute, so it cannot report failing.
-        return CheckResult("unverifiable_here", True, receipt, "", err)
+        # The file is there but could not be parsed as a document: no
+        # representation was obtained, so this is UNREACHABLE, not ABSENT.
+        return CheckResult("UNREACHABLE", None, receipt, err)
     found, value = _dig(doc, spec["key"])
     if truncated and not found:
-        # Same rule as file_contains: a partial document can only prove a key
-        # IS there, never that it isn't -- the rest is unread.
-        return CheckResult("unverifiable_here", True, receipt, "",
+        # A partial document can only prove a key IS there, never that it
+        # isn't -- the rest is unread, so a negative here is not trustworthy.
+        return CheckResult("UNREACHABLE", None, receipt,
                            f"file exceeds the {_FILE_READ_CAP // (1024*1024)}MB read cap; "
                            "key not found in the portion read, but the rest is unsearched")
-    expect = spec["expect"]
-    if expect == "exists":
-        ok = found
-    elif expect == "absent":
-        ok = not found
-    elif expect == "equals":
-        ok = found and str(value) == str(spec.get("value"))
-    else:  # matches
-        ok = bool(found and re.search(str(spec.get("value")), str(value)))
-    evidence = scrub(f"{spec['key']} = {value!r}" if found else f"{spec['key']} not present")
-    return CheckResult("pass" if ok else "fail", True, receipt, evidence,
-                       None if ok else f"expect {expect} not satisfied")
+    if not found:
+        return CheckResult("ABSENT", None, receipt, "key not present")
+    reply = json.dumps(value, sort_keys=True) if isinstance(value, (dict, list)) else str(value)
+    return CheckResult("REPLY", scrub(reply), receipt, "")
 
 
 def _x_port(spec: dict, ctx: ExecContext,
             substrate_cache: Optional[dict] = None) -> CheckResult:
     host, port = spec["host"], int(spec["port"])
-    receipt = f"port {host}:{port} expect {spec['expect']}"
+    receipt = f"port {host}:{port}"
     if not ctx.allow_network:
-        return CheckResult("unverifiable_here", None, receipt, "", "network checks disabled")
+        return CheckResult("UNREACHABLE", None, receipt, "network checks disabled")
     timeout = float(spec.get("timeout_s") or _DEFAULT_TIMEOUT)
     try:
         socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
     except socket.gaierror as exc:
         # The name does not resolve HERE. That is a statement about this
         # machine's view, not about whether the service exists.
-        return CheckResult("unverifiable_here", None, receipt, "", f"dns: {exc}")
+        return CheckResult("UNREACHABLE", None, receipt, f"dns: {exc}")
     open_ = None
     detail = ""
     for attempt in (1, 2):
@@ -1177,7 +844,8 @@ def _x_port(spec: dict, ctx: ExecContext,
             break
         except ConnectionRefusedError:
             # The host answered with a refusal: it is reachable and nothing is
-            # listening. That is evidence, so it is allowed to be definitive.
+            # listening. That IS an observation (§4), not a failure to
+            # observe -- "closed" is a valid, definitive REPLY.
             open_, detail = False, "connection refused"
             break
         except (socket.timeout, TimeoutError):
@@ -1187,11 +855,8 @@ def _x_port(spec: dict, ctx: ExecContext,
         if attempt == 1:
             time.sleep(0.25)
     if open_ is None:
-        return CheckResult("unverifiable_here", None, receipt, "", detail)
-    want_open = spec["expect"] == "open"
-    ok = (open_ == want_open)
-    return CheckResult("pass" if ok else "fail", True, receipt, scrub(detail),
-                       None if ok else f"port is {'open' if open_ else 'closed'}")
+        return CheckResult("UNREACHABLE", None, receipt, detail)
+    return CheckResult("REPLY", "open" if open_ else "closed", receipt, "")
 
 
 _REFUSED_ERRNOS = {61, 111, 10061}     # ECONNREFUSED on macOS / Linux / Windows
@@ -1244,7 +909,12 @@ def _http_get(url: str, timeout: float) -> tuple:
             body = resp.read(_READ_CAP).decode("utf-8", errors="replace")
             return resp.status, body, None, None
     except urllib.error.HTTPError as exc:
-        return exc.code, "", None, None
+        # §4: "an application error is an observation, not a failure to
+        # observe" -- a 403/500 IS a response, so its body is read too, the
+        # same as the httpx branch above (HTTPError is itself a readable
+        # file-like object carrying the response).
+        body = exc.read(_READ_CAP).decode("utf-8", errors="replace") if hasattr(exc, "read") else ""
+        return exc.code, body, None, None
     except Exception as exc:
         return None, "", f"{type(exc).__name__}: {exc}", _conn_error_class(exc)
 
@@ -1253,20 +923,20 @@ def _cached_http_fetch(url: str, timeout: float, substrate_cache: Optional[dict]
     """Return (status, body, err, ecls), fetched at most once per cache.
 
     The "never a fail on the first miss" one-retry policy is applied HERE,
-    once, before the result is cached — so a cache hit from a second
-    assertion on the same URL never re-triggers the retry (it would only
-    delay a result the first caller already resolved) and never loses it
-    (the retried outcome is exactly what gets cached and shared).
+    once, before the result is cached — so a cache hit from a second check
+    on the same URL never re-triggers the retry (it would only delay a
+    result the first caller already resolved) and never loses it (the
+    retried outcome is exactly what gets cached and shared).
 
     `timeout` is part of the cache key, not just an argument: unlike a file
     read or a config parse, the fetch RESULT can depend on how long the
-    caller was willing to wait (a slow endpoint reads as `pass` under a 10s
-    budget and `unverifiable_here` under a 0.3s one). Two assertions on the
-    same URL with different timeouts must never share a cache entry — if
-    they did, whichever one ran first would silently hand its timeout
-    budget's outcome to the other, order-dependently. Two assertions that
-    DO carry the same timeout (the common case: most callers use the
-    default) still dedup exactly as before."""
+    caller was willing to wait (a slow endpoint reads as REPLY under a 10s
+    budget and UNREACHABLE under a 0.3s one). Two checks on the same URL
+    with different timeouts must never share a cache entry — if they did,
+    whichever one ran first would silently hand its timeout budget's
+    outcome to the other, order-dependently. Two checks that DO carry the
+    same timeout (the common case: most callers use the default) still
+    dedup exactly as before."""
     key = ("http", url, timeout)
     if substrate_cache is not None and key in substrate_cache:
         return substrate_cache[key]
@@ -1285,39 +955,19 @@ def _x_http(spec: dict, ctx: ExecContext,
     url = spec["url"]
     receipt = f"http GET {url}"
     if not ctx.allow_network:
-        return CheckResult("unverifiable_here", None, receipt, "", "network checks disabled")
+        return CheckResult("UNREACHABLE", None, receipt, "network checks disabled")
     timeout = float(spec.get("timeout_s") or _DEFAULT_TIMEOUT)
-    status, body, err, ecls = _cached_http_fetch(url, timeout, substrate_cache)
-    if status is None and ecls == "refused":
-        # The host answered with a refusal: reachable, nothing listening. That
-        # is evidence, so it is allowed to be definitive -- and there is
-        # nothing to gain by retrying it.
-        return CheckResult("fail", True, receipt, scrub(err or "connection refused"),
-                           "connection refused — nothing is listening there")
+    status, body, err, _ecls = _cached_http_fetch(url, timeout, substrate_cache)
     if status is None:
-        # No HTTP response at all: DNS, routing, TLS or silence. This machine
-        # could not see the evidence -- never a fail on that basis.
-        return CheckResult("unverifiable_here", None, receipt, "", f"no response ({err})")
-
-    want = spec.get("expect_status")
-    if want is None:
-        ok = 200 <= status < 300
-        why = f"status {status} not 2xx"
-    else:
-        codes = want if isinstance(want, list) else [want]
-        ok = status in [int(c) for c in codes]
-        why = f"status {status} not in {codes}"
-    detail = f"HTTP {status}"
-    if ok and spec.get("body_matches"):
-        if not re.search(str(spec["body_matches"]), body):
-            ok, why = False, "body did not match"
-        else:
-            detail += "; body matched"
-    if ok and spec.get("body_not_matches"):
-        if re.search(str(spec["body_not_matches"]), body):
-            ok, why = False, "body matched a forbidden pattern"
-    return CheckResult("pass" if ok else "fail", True, receipt, scrub(detail),
-                       None if ok else why)
+        # No HTTP response at all: DNS, connect (including a refusal --
+        # unlike `port`, there is no HTTP representation to record when the
+        # transport itself never completed), timeout or TLS. UNREACHABLE
+        # covers exactly this set (§4).
+        return CheckResult("UNREACHABLE", None, receipt, f"no response ({err})")
+    # §4 is explicit: "an application error is an observation, not a failure
+    # to observe" -- a 403/500 WITH a body is REPLY, recorded verbatim.
+    body_head = scrub((body or "")[:2000])
+    return CheckResult("REPLY", f"{status}\n{body_head}", receipt, "")
 
 
 def _git_repo_dir(spec: dict, ctx: ExecContext) -> Optional[Path]:
@@ -1333,23 +983,39 @@ def _x_git_history(spec: dict, ctx: ExecContext,
     repo = _git_repo_dir(spec, ctx)
     label = spec.get("repo") or f"project:{spec.get('project')}"
     if repo is None:
-        return CheckResult("unverifiable_here", None, f"git_history {label}", "",
+        return CheckResult("UNREACHABLE", None, f"git_history {label}",
                            "repository is not on this device")
     if not repo.exists() or not (repo / ".git").exists():
         # "A repo you do not have can never make a claim false here."
-        return CheckResult("unverifiable_here", None, f"git_history {label}", "",
+        return CheckResult("UNREACHABLE", None, f"git_history {label}",
                            "repository is not on this device")
     if shutil.which("git") is None:
-        return CheckResult("unverifiable_here", None, f"git_history {label}", "",
+        return CheckResult("UNREACHABLE", None, f"git_history {label}",
                            "git is not installed here")
 
     if spec["mode"] == "file_at_rev":
         rev = spec.get("rev") or "HEAD"
+        # `rev` and `path` are FUSED into one argv token here ("rev:path"),
+        # so there is no argv boundary for either half to land on as its
+        # own option -- git parses the whole string as one object name and
+        # a flag-shaped rev just fails to resolve (ABSENT), never executes
+        # as an option. Structurally safe regardless of validation.
         argv = ["git", "-C", str(repo), "show", f"{rev}:{spec['path']}"]
     else:
         argv = ["git", "-C", str(repo), "log", "--pretty=%h%x09%ad%x09%s",
                 "--date=short", "-n", "200"]
         if spec.get("rev"):
+            # `--end-of-options` (git >=2.24) forces every argv element
+            # between it and the next `--` to be read as a POSITIONAL rev,
+            # never as an option -- so `rev="--output=<path>"` fails as "bad
+            # revision" instead of being parsed as a flag. `_v_git_history`
+            # already rejects a leading '-' in `rev` at authoring time; this
+            # is the SAME protection `path` already has structurally (the
+            # `--` separator below), applied to `rev` too, so a spec that
+            # reaches this executor unvalidated (e.g. a future entry point
+            # that forgets to call validate_spec) still cannot smuggle a
+            # git option through this field.
+            argv.append("--end-of-options")
             argv.append(spec["rev"])
         if spec.get("path"):
             argv += ["--", spec["path"]]
@@ -1357,101 +1023,36 @@ def _x_git_history(spec: dict, ctx: ExecContext,
     receipt = "git_history " + " ".join(argv[3:]) + f" @ {repo}"
     code, out, err = _run_argv(argv, repo, _DEFAULT_TIMEOUT)
     if err:
-        return CheckResult("error", True, receipt, "", "git invocation failed", error=err)
-    if code != 0 and spec["mode"] == "file_at_rev":
-        # A path missing at that revision IS the answer for expect='absent'.
-        matched = False
-    elif code != 0:
-        return CheckResult("unverifiable_here", True, receipt, scrub(out),
-                           f"git exited {code}")
-    else:
-        matched = bool(re.search(spec["matches"], out))
-        if spec["mode"] == "file_at_rev":
-            matched = bool(re.search(spec["matches"], out))
-    want = spec["expect"] == "present"
-    ok = (matched == want)
-    sample = ""
-    if matched:
-        for line in out.splitlines():
-            if re.search(spec["matches"], line):
-                sample = line
-                break
-    evidence = scrub(sample or ("matched" if matched else "no match in git output"))
-    return CheckResult("pass" if ok else "fail", True, receipt, evidence,
-                       None if ok else ("no match in git history" if want else "unexpected match"))
-
-
-def _x_command_output(spec: dict, ctx: ExecContext,
-                       substrate_cache: Optional[dict] = None) -> CheckResult:
-    argv = list(spec["argv"])
-    binary = argv[0]
-    receipt = "command_output " + " ".join(argv)
-
-    # Re-screen at EXECUTION time, not just at authoring time. A row can be
-    # edited, imported, or restored from a backup written by an older build;
-    # the allowlist has to hold at the moment of execution or it is decoration.
-    # This also re-enforces the bare-command-name rule below: a row saved
-    # before that rule existed must not get a pass on age.
-    verdict = validate_spec("command_output", spec)
-    if not verdict.ok:
-        return CheckResult("error", None, receipt, "", "spec rejected at execution",
-                           error=verdict.reason)
-
-    # Resolve the BARE name to one concrete path via the OS's own search, and
-    # execute exactly that resolved path -- never argv[0] as typed. This is
-    # what makes the binary allowlist mean "the real git", not "whatever file
-    # on this filesystem happens to be named git": there is no argv[0] a spec
-    # can supply that names a file directly, so there is nothing here for a
-    # path-based impersonation to attach to.
-    resolved = shutil.which(binary)
-    if resolved is None:
-        return CheckResult("unverifiable_here", False, receipt, "",
-                           f"'{binary}' is not installed here")
-    argv = [resolved] + argv[1:]
-
-    cwd = None
-    if spec.get("cwd"):
-        cwd = _resolve_path(spec["cwd"], spec, ctx)
-        if cwd is None or not cwd.exists():
-            return CheckResult("unverifiable_here", False, receipt, "",
-                               "working directory is not on this device")
-    elif spec.get("project"):
-        cwd = ctx.root_for(spec["project"])
-        if cwd is None:
-            return CheckResult("unverifiable_here", None, receipt, "",
-                               "project root is not on this device")
-
-    code, out, err = _run_argv(argv, cwd, float(spec.get("timeout_s") or _DEFAULT_TIMEOUT))
-    if err:
-        return CheckResult("error", True, receipt, "", "command did not complete", error=err)
-
-    expect = spec.get("expect") or {}
-    ok, why = True, None
-    if expect.get("exit") is not None and code != int(expect["exit"]):
-        ok, why = False, f"exit {code}, expected {expect['exit']}"
-    if ok and expect.get("stdout_matches") and not re.search(str(expect["stdout_matches"]), out):
-        ok, why = False, "output did not match"
-    if ok and expect.get("stdout_not_matches") and re.search(str(expect["stdout_not_matches"]), out):
-        ok, why = False, "output matched a forbidden pattern"
-    if ok and expect.get("equals") is not None and out.strip() != str(expect["equals"]).strip():
-        ok, why = False, "output did not equal the expected value"
-    return CheckResult("pass" if ok else "fail", True, receipt, scrub(out or f"exit {code}"), why)
+        return CheckResult("UNREACHABLE", None, receipt, "git invocation failed", error=err)
+    if code != 0:
+        # Reachability already settled above (repo is here, git is here) --
+        # a nonzero exit means the ADDRESS itself (the rev, the path at that
+        # rev) is not there: positive absence, §4's ABSENT.
+        return CheckResult("ABSENT", None, receipt, "rev/path not found in this repository")
+    matches = [(i, line) for i, line in enumerate(out.splitlines(), start=1)
+               if re.search(spec["matches"], line)]
+    return CheckResult("REPLY", _line_match_reply(matches), receipt, "")
 
 
 def _x_judged(spec: dict, ctx: ExecContext,
               substrate_cache: Optional[dict] = None) -> CheckResult:
-    return CheckResult("unverifiable_here", None,
-                       f"judged: {spec.get('question', '')[:120]}", "",
+    return CheckResult("UNREACHABLE", None,
+                       f"judged: {spec.get('question', '')[:120]}",
                        "judged checks require a model key; stored, not executed")
 
 
+# command_output has NO entry here, structurally -- there is no executor for
+# it to dispatch to. §11: "crag runs no command a note supplied — structural:
+# the component that asks questions has no parameter that accepts a
+# command." run_check() below refuses it before this dict is even consulted,
+# with an honest reason rather than the generic "unknown kind" a missing
+# entry would otherwise produce.
 _EXECUTORS = {
     "file_contains": _x_file_contains,
     "config_key": _x_config_key,
     "port": _x_port,
     "http": _x_http,
     "git_history": _x_git_history,
-    "command_output": _x_command_output,
     "judged": _x_judged,
 }
 
@@ -1463,19 +1064,22 @@ _EXECUTORS = {
 def run_check(kind: str, spec: dict, ctx: Optional[ExecContext] = None,
               host_scope: str = "portable", trust: str = "local",
               substrate_cache: Optional[dict] = None) -> CheckResult:
-    """Execute one check. Never raises; every failure path is an outcome.
+    """Read one check once. Never raises; every failure path is an outcome —
+    the reader contract (§4) has no fourth bucket for "the reader itself
+    broke", so a reader fault is reported as UNREACHABLE with `error` set.
 
-    `host_scope` mismatch and imported-but-unadopted `command_output` both
-    yield unverifiable_here: they are reasons this machine declines to decide,
-    which is exactly what unverifiable_here means.
+    `host_scope` mismatch and EVERY `command_output` check (imported or
+    locally authored — `trust` no longer distinguishes them here, since
+    crag never runs either) both yield UNREACHABLE: this machine declining
+    to look is exactly what UNREACHABLE means, whether the reason is a
+    network route or a missing capability.
 
     `substrate_cache`: an optional dict the CALLER owns across a batch of
-    calls (one sweep tick, one access-triggered batch). file_contains,
-    config_key and http read through it so N assertions sharing one
-    substrate cost one read/fetch, not N (THE-LOOP step 2). Omit it (the
-    default) for a single ad-hoc run — birth-run and the on-demand
-    `/assertions/run` endpoint both do, correctly: there is nothing to share
-    across a batch of one."""
+    calls (one delivery, one access-triggered batch). file_contains,
+    config_key and http read through it so N checks sharing one substrate
+    cost one read/fetch, not N. Omit it (the default) for a single ad-hoc
+    run — birth-run and the on-demand `/checks/run` endpoint both do,
+    correctly: there is nothing to share across a batch of one."""
     ctx = ctx or ExecContext()
     t0 = time.perf_counter()
 
@@ -1483,35 +1087,69 @@ def run_check(kind: str, spec: dict, ctx: Optional[ExecContext] = None,
         res.duration_ms = int((time.perf_counter() - t0) * 1000)
         return res
 
+    if kind == "command_output":
+        # §4/§11: crag structurally never executes a command a note supplied
+        # -- not a policy, a missing capability. This is NEEDS THE AGENT
+        # (checks_store.py's selection SQL already excludes command_output
+        # from crag's own runnable batch entirely, same as `judged`; this
+        # branch is the honest answer for anyone who calls run_check()
+        # directly anyway, imported or locally authored, no distinction).
+        return _stamp(CheckResult("UNREACHABLE", None, f"{kind}",
+                                  "crag does not execute command_output checks (THE-LOOP §4) "
+                                  "— needs a captured invocation or a reported reply"))
+
     if kind not in _EXECUTORS:
-        return _stamp(CheckResult("error", None, "", "", f"unknown kind '{kind}'"))
+        return _stamp(CheckResult("UNREACHABLE", None, "", f"unknown kind '{kind}'"))
 
     if host_scope and host_scope.startswith("device:"):
         want = host_scope.split(":", 1)[1]
         if ctx.device_id and want and want != ctx.device_id:
-            return _stamp(CheckResult("unverifiable_here", None, f"{kind} (host-specific)", "",
+            return _stamp(CheckResult("UNREACHABLE", None, f"{kind} (host-specific)",
                                       "authored for a different host"))
-
-    if trust == "imported" and kind == "command_output":
-        # A command that arrived from another machine is a hypothesis about
-        # what to RUN, and running it is the one thing that cannot be undone.
-        return _stamp(CheckResult("unverifiable_here", None, f"{kind} (imported)", "",
-                                  "imported command checks require explicit adoption"))
 
     try:
         return _stamp(_EXECUTORS[kind](spec, ctx, substrate_cache))
     except Exception as exc:  # pragma: no cover — executors are defensive
         logger.warning("checks.run_check(%s) raised: %s", kind, exc)
-        return _stamp(CheckResult("error", None, f"{kind}", "", "executor fault", error=str(exc)))
+        return _stamp(CheckResult("UNREACHABLE", None, f"{kind}", "reader fault", error=str(exc)))
 
 
-def state_for(outcome: str, previous_state: str = "unchecked") -> str:
-    """Map a run outcome onto the assertion's stored state.
+def canonical(text: Optional[str]) -> str:
+    """§5 'What counts as the same reply' -- the canonical form, fixed,
+    published and NOT extensible. Exactly two rules and nothing else, ever,
+    and never per check:
 
-    Only pass/fail move it. unverifiable_here and error leave the state
-    untouched -- time and inability are not evidence."""
-    if outcome == "pass":
-        return "passing"
-    if outcome == "fail":
-        return "failing"
-    return previous_state or "unchecked"
+      1. line endings: CRLF and CR become LF
+      2. at most one trailing newline at the very end
+
+    Raw bytes are what get stored and what get shown in a diff; this exists
+    only for the same/different comparison in `derive_state`."""
+    if not text:
+        return ""
+    t = text.replace("\r\n", "\n").replace("\r", "\n")
+    stripped = t.rstrip("\n")
+    return stripped + "\n" if len(stripped) < len(t) else stripped
+
+
+def derive_state(outcome: str, reply: Optional[str], previous: Optional[Any]) -> str:
+    """§5 'The six states' -- the tree for one refresh ATTEMPT. `needs the
+    agent` is a delivery-time fact about a check that was NOT run (no row is
+    ever written for it), so it never reaches this function.
+
+    `previous` is the previous check_results row in the SAME lane (a
+    dict/sqlite3.Row with at least `outcome` and `reply`), or None if this
+    lane has never answered."""
+    if outcome == "UNREACHABLE":
+        return "not_on_this_machine"
+    if outcome == "ABSENT":
+        return "gone"
+    # outcome == "REPLY"
+    if previous is None or previous["outcome"] != "REPLY":
+        # The epoch rule: the first REPLY after no history, or after a gone/
+        # not-on-this-machine attempt, is a baseline -- never a `same`.
+        # Comparing across the gap would assert a continuity nobody observed
+        # (§5: "an epoch is the stretch between absences").
+        return "baseline"
+    if canonical(reply) == canonical(previous["reply"]):
+        return "same"
+    return "different"

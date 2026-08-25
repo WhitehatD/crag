@@ -4,7 +4,7 @@ ONE contract, four consumers. `crag status`/`inbox`/`why`, the embedded
 console nav, the app.crag.sh snapshot push, and any overlay Infra module all
 read these same shapes — so they are defined ONCE here and mounted as a router
 on the daemon. The invariant: a surface renders the read-model, it never
-re-derives it. Two surfaces disagreeing about "is this rule still true" is a
+re-derives it. Two surfaces disagreeing about "is this memory still true" is a
 bug this module structurally prevents.
 
 Design invariants:
@@ -14,19 +14,21 @@ Design invariants:
 - FAIL-SOFT. A missing table or an unmigrated DB yields empty/degraded data
   with an explicit marker, never a 500. A fresh `crag-anchor up` on an empty DB
   must render, not crash (the evaluator's first-run path).
-- ONE VERDICT SOURCE: "is this memory still true" is answered by THE-LOOP
-  v2's assertions model — the `assertions`/`assertion_runs` tables (schema:
-  db/migrations/036_assertions.sql), read directly via
-  `_assertion_rollup`/`_assertion_health` below (plain grouped SQL — no need
-  to go through db/assertions.py's helpers, which are shaped for
-  scheduling/authoring, not state-counting).
+- ONE COVERAGE SOURCE, NO VERDICT (docs/THE-LOOP.md, frozen at 1de6dc0):
+  "is this memory still true" is not a question this module answers — crag
+  never concludes (§3). What it CAN say is whether a memory's checks are
+  still confirming what they last said: the `checks`/`check_lanes`/
+  `check_results` tables (schema: db/migrations/045_checks_v3.sql), read
+  directly via `_check_rollup`/`_check_health` below (plain grouped SQL — no
+  need to go through db/checks_store.py's helpers, which are shaped for
+  authoring/lane binding, not state-counting). Vocabulary throughout this
+  module is `fresh` (every live check's latest reply still matches) /
+  `stale` (some check's latest reply changed) / `no-check` (no live checks)
+  — never passing/failing, because there is no verdict to have.
 - ONE RULE STORAGE: `principles` is rule-marked insights
   (`insights.is_rule = 1`) — not a separate table. Genuine multi-source
   distillation is the supersede mechanism (N source insights superseded by
-  one new merged insight carrying `rule_source_insights`). Memory Sync v1's
-  candidate display (`_inbox_synced_candidates`) reads `assertions` directly
-  (see db/memory_sync.py's `candidate_state`) — `bind()` takes no
-  `claim_layer` kwarg; this module has no claim_layer dependency.
+  one new merged insight carrying `rule_source_insights`).
 
 The daemon owns HTTP concerns (executor offload, request logging). This module
 owns the data. `router` is included by engine_daemon.py with one line.
@@ -40,25 +42,35 @@ from fastapi import APIRouter
 
 # The daemon injects these at import-mount time (see engine_daemon.py). We take
 # them as module globals rather than importing the 10k-line daemon (circular).
-# Set via `aggregates.bind(get_db=..., table_exists=..., memory_sync=..., ...)`.
+# Set via `aggregates.bind(get_db=..., table_exists=..., memory_sync=..., device_id=...)`.
 _get_db = None
 _table_exists = None
-_assertions = None    # THE-LOOP v2 (db/assertions.py) — the live verdict source
 _memory_sync = None   # db/memory_sync.py — candidate_state() for synced-candidate display
 _device_id = None     # Memory Sync v1: stable id of THIS device, if resolvable
 
 
-def bind(*, get_db, table_exists, assertions=None, memory_sync=None,
-         device_id=None) -> None:
+def bind(*, get_db, table_exists, memory_sync=None, device_id=None) -> None:
     """Wire the daemon's DB accessors into this module. Called once at startup.
-    `memory_sync` (db/memory_sync.py) backs `_inbox_synced_candidates`'s
-    display verdict. `device_id` (Memory Sync v1) is optional; when present
-    it is surfaced in build_overview(). No `claim_layer` kwarg — this module
-    has no claim_layer dependency."""
-    global _get_db, _table_exists, _assertions, _memory_sync, _device_id
+
+    `memory_sync` is INJECTED, never imported, so this module stays a pure
+    builder pair with no hard dependency on Memory Sync v1 — the same reason
+    `get_db`/`table_exists` are injected rather than imported. This kwarg was
+    dropped during the THE-LOOP item-1 rewrite (2026-08-24) and
+    `_inbox_synced_candidates` fell back to a hardcoded 'unverified-here'
+    string with a docstring justifying it as deliberate — it was not; it was
+    a live liveness read silently replaced with a lie, caught by the
+    operator, not by either verification pass that ran that day (a real gap
+    in what those passes checked, not a false claim about their PASS
+    verdicts). Restored: `memory_sync.candidate_state()` reads
+    `checks`/`check_lanes`/`check_results` directly and is called again.
+
+    `device_id` (Memory Sync v1) is optional; when present it is surfaced in
+    build_overview() AND passed to `candidate_state()` (required there since
+    the same 2026-08-24 session closed a separate device-scoping gap — see
+    memory_sync.py's `_local_check_states` docstring)."""
+    global _get_db, _table_exists, _memory_sync, _device_id
     _get_db = get_db
     _table_exists = table_exists
-    _assertions = assertions
     _memory_sync = memory_sync
     _device_id = device_id
 
@@ -76,77 +88,118 @@ def _iso_hours_ago(hours: int) -> str:
 
 
 # ----------------------------------------------------------------------------
-# Assertion rollups — THE ONE PLACE "is this memory still true" is computed.
-# Worst-first: a single failing assertion makes the rollup 'failing' even if
-# nine others pass (THE-LOOP: a red assertion is exactly one red assertion, it
-# never gets averaged away). 'no-check' means zero assertion rows exist across
-# the given insights — pure story, never presented as verified.
+# Check rollups — THE ONE PLACE "is this memory's coverage still confirming
+# itself" is computed. Worst-first: a single `different` check makes the
+# rollup 'stale' even if nine others are quietly `same` (THE-LOOP: one
+# disagreement is exactly one disagreement, it never gets averaged away).
+# 'no-check' means zero LIVE checks exist across the given insights, or none
+# of them has ever produced a result yet — pure story, or story with a check
+# still waiting on its first read, never presented as confirmed.
 # ----------------------------------------------------------------------------
 
-def _assertion_rollup(conn, insight_ids: list) -> dict:
-    """Roll up assertion state across a specific set of insight ids (used for
+def _latest_states_by_check(conn, check_ids: list) -> dict:
+    """{check_id: {state, state, ...}} — every LANE's latest state for each
+    check, not just one lane. A rollup has no device context to prefer "the
+    standing lane" (THE-LOOP §8) the way a live delivery would, so it applies
+    the same worst-first rule one level up: any lane disagreeing is enough to
+    call the check `different`, exactly as one `different` check is enough to
+    call a whole rollup `stale`."""
+    if not check_ids:
+        return {}
+    placeholders = ",".join("?" for _ in check_ids)
+    rows = conn.execute(
+        f"""SELECT cl.check_id AS check_id, cr.state AS state
+              FROM check_lanes cl
+              JOIN check_results cr ON cr.check_lane_id = cl.id
+             WHERE cl.check_id IN ({placeholders})
+               AND cr.seq = (SELECT MAX(seq) FROM check_results
+                               WHERE check_lane_id = cl.id)""",
+        check_ids,
+    ).fetchall()
+    out: dict = {}
+    for r in rows:
+        out.setdefault(r["check_id"], set()).add(r["state"])
+    return out
+
+
+def _classify_checks(check_ids: list, by_check: dict) -> dict:
+    """Bucket each check by its worst lane state: `different` beats
+    `confirmed` (latest state baseline/same) beats `unresolved` (no result
+    yet, or every lane gone/not_on_this_machine — nothing has actually
+    confirmed anything about this check)."""
+    different = confirmed = unresolved = 0
+    for cid in check_ids:
+        states = by_check.get(cid, set())
+        if "different" in states:
+            different += 1
+        elif states & {"baseline", "same"}:
+            confirmed += 1
+        else:
+            unresolved += 1
+    return {"different": different, "confirmed": confirmed, "unresolved": unresolved}
+
+
+def _check_rollup(conn, insight_ids: list) -> dict:
+    """Roll up check coverage across a specific set of insight ids (used for
     one rule's own id + its `rule_source_insights`, or one lineage leg). For a
-    corpus-wide or per-project number use `_assertion_health` instead — it
-    does one grouped SQL scan rather than materializing an id list first."""
+    corpus-wide or per-project number use `_check_health` instead — it does
+    one grouped SQL scan rather than materializing an id list first.
+
+    Returns `claim_health`, never `verdict` — THE-LOOP has no verdicts (§3:
+    "crag never concludes"). `claim_health` takes fresh | stale | no-check,
+    describing whether the evidence still agrees with itself, not whether
+    anything passed or failed (renamed 2026-08-24; the callers already
+    consumed it under this name, only the dict key itself still said
+    'verdict' — naming residue from the pre-rewrite vocabulary, flagged by
+    adversarial verification)."""
     ids = [int(i) for i in (insight_ids or []) if i is not None]
-    empty = {"verdict": "no-check", "total": 0, "passing": 0, "failing": 0,
-             "unchecked": 0, "pass_rate": None}
-    if not ids or not _table_exists(conn, "assertions"):
+    empty = {"claim_health": "no-check", "total": 0, "different": 0, "confirmed": 0, "unresolved": 0}
+    if not ids or not _table_exists(conn, "checks"):
         return empty
     placeholders = ",".join("?" for _ in ids)
-    rows = conn.execute(
-        f"SELECT state, COUNT(*) AS n FROM assertions "
-        f"WHERE insight_id IN ({placeholders}) GROUP BY state",
+    check_ids = [r["id"] for r in conn.execute(
+        f"SELECT id FROM checks WHERE insight_id IN ({placeholders}) AND retired_at IS NULL",
         ids,
-    ).fetchall()
-    counts = {"passing": 0, "failing": 0, "unchecked": 0}
-    for r in rows:
-        if r["state"] in counts:
-            counts[r["state"]] = r["n"]
-    total = sum(counts.values())
-    if total == 0:
-        verdict = "no-check"
-    elif counts["failing"] > 0:
-        verdict = "failing"
-    elif counts["passing"] > 0:
-        verdict = "passing"
-    else:
-        verdict = "unchecked"
-    checked = counts["passing"] + counts["failing"]
-    pass_rate = round(counts["passing"] / checked, 3) if checked > 0 else None
-    return {"verdict": verdict, "total": total, "pass_rate": pass_rate, **counts}
-
-
-def _assertion_health(conn, project: Optional[str] = None) -> dict:
-    """Corpus-wide (or project-scoped) assertion counts — one grouped SQL scan
-    joined to `insights`, no Python-side id list. Backs the headline numbers in
-    build_overview/build_systems (pass rate, red-list size)."""
-    empty = {"total": 0, "passing": 0, "failing": 0, "unchecked": 0, "pass_rate": None}
-    if not (_table_exists(conn, "assertions") and _table_exists(conn, "insights")):
+    ).fetchall()]
+    if not check_ids:
         return empty
-    sql = ("SELECT a.state AS state, COUNT(*) AS n FROM assertions a "
-           "JOIN insights i ON i.id = a.insight_id WHERE i.status = 'active'")
+    counts = _classify_checks(check_ids, _latest_states_by_check(conn, check_ids))
+    if counts["different"]:
+        claim_health = "stale"
+    elif counts["confirmed"]:
+        claim_health = "fresh"
+    else:
+        claim_health = "no-check"
+    return {"claim_health": claim_health, "total": len(check_ids), **counts}
+
+
+def _check_health(conn, project: Optional[str] = None) -> dict:
+    """Corpus-wide (or project-scoped) check-state counts — one grouped SQL
+    scan joined to `insights`, no Python-side id list. Backs the headline
+    numbers in build_overview/build_systems (red-list size, today's activity)."""
+    empty = {"total": 0, "different": 0, "confirmed": 0, "unresolved": 0}
+    if not (_table_exists(conn, "checks") and _table_exists(conn, "insights")):
+        return empty
+    sql = ("SELECT c.id AS id FROM checks c JOIN insights i ON i.id = c.insight_id "
+           "WHERE i.status = 'active' AND c.retired_at IS NULL")
     params: list = []
     if project:
         sql += " AND i.project = ?"
         params.append(project)
-    sql += " GROUP BY a.state"
-    counts = {"passing": 0, "failing": 0, "unchecked": 0}
-    for r in conn.execute(sql, params).fetchall():
-        if r["state"] in counts:
-            counts[r["state"]] = r["n"]
-    total = sum(counts.values())
-    checked = counts["passing"] + counts["failing"]
-    pass_rate = round(counts["passing"] / checked, 3) if checked > 0 else None
-    return {"total": total, "pass_rate": pass_rate, **counts}
+    check_ids = [r["id"] for r in conn.execute(sql, params).fetchall()]
+    if not check_ids:
+        return empty
+    counts = _classify_checks(check_ids, _latest_states_by_check(conn, check_ids))
+    return {"total": len(check_ids), **counts}
 
 
-def _last_check_at(conn) -> Optional[str]:
-    """Newest assertion_runs.ran_at — the honest "last verification activity"
-    signal (no separate sweep-stats table exists yet; Phase 2 may add one)."""
-    if not _table_exists(conn, "assertion_runs"):
+def _last_check_activity(conn) -> Optional[str]:
+    """Newest check_results.ran_at — the honest "last read activity" signal
+    (no separate sweep-stats table: the background sweep THE-LOOP §5 retires
+    by name has no successor to report on)."""
+    if not _table_exists(conn, "check_results"):
         return None
-    row = conn.execute("SELECT MAX(ran_at) FROM assertion_runs").fetchone()
+    row = conn.execute("SELECT MAX(ran_at) FROM check_results").fetchone()
     return row[0] if row else None
 
 
@@ -199,14 +252,15 @@ def _rule_where(conn) -> str:
 # ----------------------------------------------------------------------------
 
 def build_overview(conn, project: Optional[str] = None) -> dict:
-    """The cockpit payload: corpus counts, assertion pass rate, red-list size,
-    today's loop activity, last check time, coarse health. ONE round-trip for
-    `crag status` and the console home.
+    """The cockpit payload: corpus counts, check coverage, red-list size,
+    today's loop activity, last check activity, coarse health. ONE round-trip
+    for `crag status` and the console home.
 
-    Deliberately NO `trust_score` (a single smoothed number that hides red
-    assertions inside an average) and NO persistent `needs_you` counter (a
-    backlog widget that only grows). A failing assertion is surfaced by id +
-    receipt in /inbox, not folded into a score here."""
+    Deliberately NO `trust_score` (a single smoothed number that hides a
+    `different` check inside an average) and NO persistent `needs_you`
+    counter (a backlog widget that only grows), and deliberately NO pass
+    rate — there is no pass (THE-LOOP §3). A `different` check is surfaced by
+    id + reply in /inbox, not folded into a score here."""
     proj_and = " AND project = ?" if project else ""
     proj_params: list = [project] if project else []
 
@@ -221,8 +275,8 @@ def build_overview(conn, project: Optional[str] = None) -> dict:
             proj_params,
         ).fetchone()[0]
 
-    health = _assertion_health(conn, project)
-    counts["assertions"] = health["total"]
+    health = _check_health(conn, project)
+    counts["checks"] = health["total"]
 
     # Memory Sync v1: how many synced candidates await LOCAL re-verification.
     synced_candidates = 0
@@ -238,15 +292,15 @@ def build_overview(conn, project: Optional[str] = None) -> dict:
 
     return {
         "counts": counts,
+        # No pass_rate: THE-LOOP has no verdict. Counts per state instead.
         "verification": {
-            "pass_rate": health["pass_rate"],
-            "passing": health["passing"],
-            "failing": health["failing"],
-            "unchecked": health["unchecked"],
+            "different": health["different"],
+            "confirmed": health["confirmed"],
+            "unresolved": health["unresolved"],
         },
-        "red_list": {"size": health["failing"]},
+        "red_list": {"size": health["different"]},
         "today": _today_activity(conn, project),
-        "last_check_at": _last_check_at(conn),
+        "last_check_at": _last_check_activity(conn),
         "health": {"daemon": "ok"},  # deep health lives in /stats + ops /infra
         # Memory Sync v1: this device's stable identity + pending sync candidates.
         "device": {"id": _device_id, "synced_candidates": synced_candidates},
@@ -259,10 +313,12 @@ def _today_activity(conn, project: Optional[str]) -> dict:
     when given. Fail-soft: any table absent contributes 0.
 
     `captured` counts straight from `insights` (every save lands there
-    directly — "capture is sacred", THE-LOOP v2), not the write-rejection
-    quarantine `insights_staging`. `verified` counts assertion_runs that
-    actually PASSED today (real re-verification activity), not
-    `claims.last_verdict` rows — that table has no live write path.
+    directly — "capture is sacred"), not the write-rejection quarantine
+    `insights_staging`. `verified` counts check_results rows appended TODAY
+    whose state is `baseline` or `same` — a check that ran today and
+    confirmed what it already believed (there is no "passed" to count;
+    `different` is not counted here because it belongs in the red list, not
+    a daily-activity tally).
 
     `promoted` counts rule-insights whose `updated_at` is today — this is
     imprecise for a same-day content edit to an existing rule (which also
@@ -288,13 +344,15 @@ def _today_activity(conn, project: Optional[str]) -> dict:
                 sql += " AND project = ?"
                 params.append(project)
             out["promoted"] = conn.execute(sql, params).fetchone()[0]
-    if _table_exists(conn, "assertion_runs") and _table_exists(conn, "assertions"):
-        sql = ("SELECT COUNT(*) FROM assertion_runs ar "
-               "JOIN assertions a ON a.id = ar.assertion_id "
-               "WHERE ar.outcome='pass' AND substr(ar.ran_at,1,10)=?")
+    if _table_exists(conn, "check_results") and _table_exists(conn, "check_lanes") \
+            and _table_exists(conn, "checks"):
+        sql = ("SELECT COUNT(*) FROM check_results cr "
+               "JOIN check_lanes cl ON cl.id = cr.check_lane_id "
+               "JOIN checks c ON c.id = cl.check_id "
+               "WHERE cr.state IN ('baseline','same') AND substr(cr.ran_at,1,10)=?")
         params = [day]
         if project and _table_exists(conn, "insights"):
-            sql += " AND a.insight_id IN (SELECT id FROM insights WHERE project = ?)"
+            sql += " AND c.insight_id IN (SELECT id FROM insights WHERE project = ?)"
             params.append(project)
         out["verified"] = conn.execute(sql, params).fetchone()[0]
     return out
@@ -319,39 +377,40 @@ def _project_key(raw) -> str:
     return str(raw)
 
 
-def _assertion_health_by_project(conn) -> dict:
-    """One grouped scan: assertion state counts bucketed by project (global
-    collapses NULL/'global' exactly like the corpus counts above)."""
-    buckets: dict[str, dict] = {}
-    if not (_table_exists(conn, "assertions") and _table_exists(conn, "insights")):
-        return buckets
+def _check_health_by_project(conn) -> dict:
+    """Check-state counts bucketed by project (global collapses NULL/'global'
+    exactly like the corpus counts above). Not a single grouped SQL scan like
+    the old assertions version (a lane's LATEST state cannot be expressed as
+    a bare GROUP BY), so this reuses `_classify_checks` per project bucket."""
+    if not (_table_exists(conn, "checks") and _table_exists(conn, "insights")):
+        return {}
     rows = conn.execute(
-        "SELECT i.project AS project, a.state AS state, COUNT(*) AS n "
-        "FROM assertions a JOIN insights i ON i.id = a.insight_id "
-        "WHERE i.status = 'active' GROUP BY i.project, a.state"
+        "SELECT c.id AS id, i.project AS project FROM checks c "
+        "JOIN insights i ON i.id = c.insight_id "
+        "WHERE i.status = 'active' AND c.retired_at IS NULL"
     ).fetchall()
+    by_project: dict = {}
     for r in rows:
-        key = _project_key(r["project"])
-        b = buckets.setdefault(key, {"passing": 0, "failing": 0, "unchecked": 0})
-        if r["state"] in b:
-            b[r["state"]] += r["n"]
-    return buckets
+        by_project.setdefault(_project_key(r["project"]), []).append(r["id"])
+    all_ids = [cid for ids in by_project.values() for cid in ids]
+    by_check = _latest_states_by_check(conn, all_ids)
+    return {key: _classify_checks(ids, by_check) for key, ids in by_project.items()}
 
 
 def build_projects(conn) -> dict:
-    """Per-project corpus + assertion-health breakdown for the Memory cockpit.
+    """Per-project corpus + check-coverage breakdown for the Memory cockpit.
 
-    Returns {projects: [{project, is_global, insights, principles, assertions,
-    passing, failing, pass_rate}], global: <the universal-layer row or None>}.
-    Fail-soft: a missing table contributes zeros; a project with no checked
-    assertions gets pass_rate=None."""
+    Returns {projects: [{project, is_global, insights, principles, checks,
+    different, confirmed}], global: <the universal-layer row or None>}.
+    Fail-soft: a missing table contributes zeros. No pass_rate (THE-LOOP has
+    no verdict)."""
     buckets: dict[str, dict] = {}
 
     def _bucket(key: str) -> dict:
         return buckets.setdefault(key, {
             "project": key, "is_global": key == _GLOBAL_KEY,
             "insights": 0, "principles": 0,
-            "assertions": 0, "passing": 0, "failing": 0, "pass_rate": None,
+            "checks": 0, "different": 0, "confirmed": 0,
         })
 
     if _table_exists(conn, "insights"):
@@ -367,13 +426,11 @@ def build_projects(conn) -> dict:
         ).fetchall():
             _bucket(_project_key(r["project"]))["principles"] += r["n"]
 
-    for key, h in _assertion_health_by_project(conn).items():
+    for key, h in _check_health_by_project(conn).items():
         b = _bucket(key)
-        b["passing"] = h["passing"]
-        b["failing"] = h["failing"]
-        checked = h["passing"] + h["failing"]
-        b["assertions"] = h["passing"] + h["failing"] + h["unchecked"]
-        b["pass_rate"] = round(h["passing"] / checked, 3) if checked > 0 else None
+        b["different"] = h["different"]
+        b["confirmed"] = h["confirmed"]
+        b["checks"] = h["different"] + h["confirmed"] + h["unresolved"]
 
     glob = buckets.pop(_GLOBAL_KEY, None)
     # Projects sorted by corpus size desc (biggest scopes first), global pulled
@@ -394,10 +451,10 @@ def build_inbox(conn, project: Optional[str] = None, limit: int = 100) -> dict:
     """Everything that needs a human, unified. Each item is kind-prefixed and
     self-describing (title + why + evidence + actions) so the CLI, console, and
     cloud render it without kind-specific branching. The one signal that
-    matters is a failing assertion — nothing here dilutes it with noise
+    matters is a `different` check — nothing here dilutes it with noise
     nobody can action."""
     items: list = []
-    items += _inbox_red_assertions(conn, project)
+    items += _inbox_red_checks(conn, project)
     items += _inbox_dispositions(conn, project)
     items += _inbox_stale_rules(conn, project)
     items += _inbox_synced_candidates(conn, project)
@@ -406,51 +463,50 @@ def build_inbox(conn, project: Optional[str] = None, limit: int = 100) -> dict:
     return {"items": items[: max(1, min(limit, 500))], "total": len(items)}
 
 
-def _inbox_red_assertions(conn, project: Optional[str]) -> list:
-    """Failing assertions — THE-LOOP v2's red list. A red assertion is
-    surfaced by name with its receipt, never smoothed into a score.
-    `born_refuted` (run_count == 1, i.e. it failed on its very first
-    execution — the memory contradicted reality from birth) is called out
-    distinctly from a check that regressed after previously passing.
+def _inbox_red_checks(conn, project: Optional[str]) -> list:
+    """Checks whose latest result is `different` — THE-LOOP's red list (§5:
+    "different... yes, with both"). Nothing else is surfaced here:
+    baseline/same/gone/not_on_this_machine are silent by design (§5's states
+    table), never smoothed into a count and never listed as a problem.
 
     The `i.status = 'active'` filter is NOT optional: it is the same filter
-    `_assertion_health` applies. Without it, an archived insight's failing
-    assertion can appear here while /overview's red_list.size (which does
-    apply the filter) disagrees — an archived memory's check must not raise
-    an alarm about a memory nobody holds anymore."""
-    if not (_table_exists(conn, "assertions") and _table_exists(conn, "insights")):
+    `_check_health` applies. Without it, an archived insight's `different`
+    check can appear here while /overview's red_list.size (which does apply
+    the filter) disagrees — an archived memory's check must not raise an
+    alarm about a memory nobody holds anymore."""
+    if not (_table_exists(conn, "checks") and _table_exists(conn, "insights")
+            and _table_exists(conn, "check_lanes") and _table_exists(conn, "check_results")):
         return []
     sql = (
-        "SELECT a.id, a.insight_id, a.claim, a.kind, a.run_count, a.last_outcome, "
-        "a.last_receipt, a.last_evidence, a.last_reason, a.last_run_at, "
-        "i.project AS project "
-        "FROM assertions a JOIN insights i ON i.id = a.insight_id "
-        "WHERE a.state = 'failing' AND i.status = 'active'"
+        "SELECT c.id AS check_id, c.insight_id AS insight_id, c.asks AS asks, "
+        "c.kind AS kind, i.project AS project, cr.reply AS reply, cr.ran_at AS ran_at, "
+        "cl.id AS lane_id "
+        "FROM check_results cr "
+        "JOIN check_lanes cl ON cl.id = cr.check_lane_id "
+        "JOIN checks c ON c.id = cl.check_id "
+        "JOIN insights i ON i.id = c.insight_id "
+        "WHERE cr.state = 'different' AND c.retired_at IS NULL AND i.status = 'active' "
+        "AND cr.seq = (SELECT MAX(seq) FROM check_results WHERE check_lane_id = cl.id)"
     )
     params: list = []
     if project:
         sql += " AND i.project = ?"
         params.append(project)
-    sql += " ORDER BY a.last_run_at DESC LIMIT 200"
+    sql += " ORDER BY cr.ran_at DESC LIMIT 200"
     out = []
     for r in conn.execute(sql, params).fetchall():
         d = dict(r)
-        born_refuted = d.get("run_count") == 1
         out.append({
-            "id": f"assertion:{d['id']}",
-            "kind": "red_assertion",
-            "title": ("Born-refuted: this memory contradicted reality on its "
-                      "first check" if born_refuted else
-                      "Assertion regressed to failing"),
-            "why": d.get("claim") or "A saved assertion is currently failing.",
+            "id": f"check:{d['check_id']}:{d['lane_id']}",
+            "kind": "different_check",
+            "title": "A check's reply changed",
+            "why": d.get("asks") or "A saved check's latest reply no longer matches its previous one.",
             "evidence": {
                 "insight_id": d["insight_id"], "check_kind": d["kind"],
-                "receipt": d.get("last_receipt"), "outcome": d.get("last_outcome"),
-                "reason": d.get("last_reason"), "born_refuted": born_refuted,
-                "project": d.get("project"),
+                "reply": d.get("reply"), "project": d.get("project"),
             },
-            "actions": ["reanchor", "supersede", "defer"],
-            "created_at": d.get("last_run_at"),
+            "actions": ["review", "supersede", "defer"],
+            "created_at": d.get("ran_at"),
             "deadline": None,
         })
     return out
@@ -502,8 +558,16 @@ def _inbox_synced_candidates(conn, project: Optional[str]) -> list:
     re-prove, surfaced in Needs You so the operator sees what another device
     is asserting that hasn't been proven locally yet.
 
-    `_memory_sync.candidate_state` reads THIS insight's own assertions
-    directly (passing here / failing here / unverified-here)."""
+    `memory_sync.candidate_state()` is the real liveness read — reads
+    `checks`/`check_lanes`/`check_results` directly and returns one of
+    unreachable-here/unverified-here/reached-here/active. Called here via the
+    injected `_memory_sync` (see `bind()`), exactly the way `_get_db`/
+    `_table_exists` are injected rather than imported, so this module stays
+    a pure builder pair with no hard dependency on Memory Sync v1. `_memory_sync`
+    may be None (bind() never called with it, or the daemon's own import of
+    memory_sync failed) — falls back to "unverified-here", the correct floor
+    for a candidate that has not yet been read: never a false 'active' or
+    'reached-here', only ever wrong toward the safe direction."""
     if not (_table_exists(conn, "insights") and _has_column(conn, "insights", "sync_status")):
         return []
     sql = ("SELECT id, content, project, origin_device_id, origin_hostname, "
@@ -518,7 +582,7 @@ def _inbox_synced_candidates(conn, project: Optional[str]) -> list:
         verdict = "unverified-here"
         if _memory_sync is not None:
             try:
-                verdict = _memory_sync.candidate_state(conn, d["id"])
+                verdict = _memory_sync.candidate_state(conn, d["id"], _device_id)
             except Exception:
                 verdict = "unverified-here"
         title = "Synced insight awaits local verification"
@@ -548,16 +612,16 @@ def _inbox_synced_candidates(conn, project: Optional[str]) -> list:
 
 
 def _inbox_stale_rules(conn, project: Optional[str]) -> list:
-    """Compiled rules (rule-marked insights) whose assertion coverage has gone
-    failing — the rule is live in governance but its evidence contradicts
-    reality, so it needs a re-distill."""
+    """Compiled rules (rule-marked insights) whose check coverage has gone
+    stale — the rule is live in governance but at least one of its checks'
+    latest reply disagrees with its previous one, so it needs a re-distill."""
     out = []
     for rule in build_rules(conn, project)["rules"]:
         if rule.get("stale"):
             out.append({
                 "id": f"stale_rule:{rule['principle_id']}",
                 "kind": "stale_rule",
-                "title": f"Compiled rule (principle #{rule['principle_id']}) has a failing assertion",
+                "title": f"Compiled rule (principle #{rule['principle_id']}) has a `different` check",
                 "why": f"claim_health={rule['claim_health']} — re-distill recommended.",
                 "evidence": {"claim_health": rule["claim_health"],
                              "confidence": rule["confidence"]},
@@ -573,16 +637,18 @@ def _inbox_stale_rules(conn, project: Optional[str]) -> list:
 # ----------------------------------------------------------------------------
 
 def build_rules(conn, project: Optional[str] = None) -> dict:
-    """Active rule-marked insights with their live assertion health — the
-    compiled governance inventory. `stale=True` marks a rule with a failing
-    assertion. Synced CANDIDATES are EXCLUDED — they are hypotheses, not
-    compiled rules, until they pass local grounding ('truth does not sync').
+    """Active rule-marked insights with their live check coverage — the
+    compiled governance inventory. `stale=True` marks a rule with a
+    `different` check.  Synced CANDIDATES are EXCLUDED — they are hypotheses,
+    not compiled rules, until they pass local grounding ('truth does not
+    sync').
 
-    Field names (`principle_id`, `claim_health`, `fresh_fraction`,
-    `claims_summary`, `stale`) are kept stable so `crag why`/`crag status`/
-    the console read one contract regardless of storage shape.
-    `principle_id` is the backing insight's id. `claim_health` takes the
-    THE-LOOP v2 values passing | failing | unchecked | no-check."""
+    Field names (`principle_id`, `claim_health`, `checks_summary`, `stale`)
+    are kept stable so `crag why`/`crag status`/the console read one
+    contract regardless of storage shape. `principle_id` is the backing
+    insight's id. `claim_health` takes the values fresh | stale | no-check
+    (§3: crag never concludes, so there is no passing/failing here — only
+    whether the evidence still agrees with itself)."""
     # is_rule is the gate for "any rules exist at all" pre-037; confidence
     # predates rules by many migrations but a maximally-minimal fail-soft
     # fixture (a bare insights table, no recent migrations at all) can lack
@@ -605,24 +671,23 @@ def build_rules(conn, project: Optional[str] = None) -> dict:
     rules = []
     for r in rows:
         src_ids = _principle_insight_ids(r["rule_source_insights"]) if has_rsi else []
-        roll = _assertion_rollup(conn, [r["id"]] + src_ids)
+        roll = _check_rollup(conn, [r["id"]] + src_ids)
         rules.append({
             "principle_id": r["id"],
             "text": r["content"],
             "confidence": r["confidence"],
             "project": r["project"],
             "tags": r["tags"],
-            "claim_health": roll["verdict"],
-            "fresh_fraction": roll["pass_rate"],
-            "claims_summary": roll,
-            "stale": roll["verdict"] == "failing",
+            "claim_health": roll["claim_health"],
+            "checks_summary": roll,
+            "stale": roll["claim_health"] == "stale",
         })
     return {"rules": rules}
 
 
 # ----------------------------------------------------------------------------
 # Lineage — the Browser drawer's payload: the full evidence chain for one item,
-# session -> insight -> assertions -> principle -> compiled rule. Composed
+# session -> insight -> checks -> principle -> compiled rule. Composed
 # server-side from the existing link tables so the console renders ONE call, not
 # a stitch of 4 endpoints. Cheap: every leg is LIMITed and keyed on an index.
 # ----------------------------------------------------------------------------
@@ -637,18 +702,16 @@ def build_lineage(conn, kind: str, item_id: int) -> dict:
     names any leg the schema can't supply (so the UI can label the missing rung
     honestly rather than imply a broken chain).
 
-    The `claims` leg (insight_claims -> claims table) is read-only history,
-    not rewired here; an assertion-run leg is not yet added alongside it. A
-    rule's claim links live in `insight_claims`, same table an ordinary
-    insight uses, since a rule IS an insight. A claim's liveness comes from
-    `last_verdict` alone.
+    The `claims` leg (insight_claims -> claims table) is read-only history
+    from an older decomposition experiment, not rewired here; it has no
+    relationship to checks and its own `verdict` field predates THE-LOOP.
 
     The `principle` leg: for an insight, either the SAME insight (if it is
     itself is_rule=1 — the majority case, promoted in place) or the insight it
     was superseded into (if a multi-source distillation merged it away). The
-    `compiled_rule` leg rolls up through the SAME `_assertion_rollup` helper
+    `compiled_rule` leg rolls up through the SAME `_check_rollup` helper
     build_rules uses, keyed by the SAME id + rule_source_insights, so the two
-    surfaces can never disagree about one rule's health — the file's own
+    surfaces can never disagree about one rule's coverage — the file's own
     stated invariant."""
     gaps: list[str] = []
     if kind not in ("insight", "principle"):
@@ -729,18 +792,18 @@ def build_lineage(conn, kind: str, item_id: int) -> dict:
     if not principle and kind == "insight":
         gaps.append("insight not promoted into a principle")
 
-    # Compiled-rule leg: rolled up from the SAME assertion source build_rules
+    # Compiled-rule leg: rolled up from the SAME check source build_rules
     # uses (the rule's own id + its rule_source_insights).
     compiled_rule = None
     if principle:
         insight_ids = [principle["id"]] + _principle_insight_ids(
             principle.get("rule_source_insights"))
-        roll = _assertion_rollup(conn, insight_ids)
+        roll = _check_rollup(conn, insight_ids)
         compiled_rule = {
             "principle_id": principle["id"],
-            "claim_health": roll["verdict"],
-            "fresh_fraction": roll["pass_rate"],
-            "stale": roll["verdict"] == "failing",
+            "claim_health": roll["claim_health"],
+            "checks_summary": roll,
+            "stale": roll["claim_health"] == "stale",
         }
 
     return {
@@ -752,9 +815,9 @@ def build_lineage(conn, kind: str, item_id: int) -> dict:
 
 
 # ----------------------------------------------------------------------------
-# Systems — the machinery on one page: daemon liveness, queue depths, sweep
+# Systems — the machinery on one page: daemon liveness, queue depths, read
 # throughput, embedding lag. Summary-first (design law: progressive disclosure);
-# deep per-assertion drill-down stays on the /assertions/* endpoints.
+# deep per-check drill-down stays on the /checks/* endpoints.
 # ----------------------------------------------------------------------------
 
 def build_systems(conn) -> dict:
@@ -762,30 +825,33 @@ def build_systems(conn) -> dict:
     zeros with an explicit `available:false`, never a raise."""
     out: dict = {"generated_at": _now_iso()}
 
-    # THE-LOOP v2 assertion sweep — the verification throughput surface. Runs
-    # executed in the last 24h, their outcome split, and the live red count.
+    # Check read throughput — results appended in the last 24h, their state
+    # split, and the live red count. There is no background sweep any more
+    # (THE-LOOP §5 retires it by name: "delete the background sweep" —
+    # refresh happens on delivery instead), so this reports READ activity,
+    # not a sweep's own progress.
     #
-    # red_count MUST use the exact same corpus-wide rollup _assertion_health
+    # red_count MUST use the exact same corpus-wide rollup _check_health
     # uses (which joins insights.status='active'), never re-derived: a bare
-    # `assertions WHERE state='failing'` with no status filter counts an
-    # archived insight's failing assertion here while /overview's
-    # red_list.size and /inbox's red-assertion list correctly exclude it —
+    # `check_results WHERE state='different'` with no status filter counts an
+    # archived insight's `different` check here while /overview's
+    # red_list.size and /inbox's red-check list correctly exclude it —
     # three surfaces reporting a red count that disagree is exactly the bug
     # this module's own docstring says it structurally prevents.
-    sweep = {"available": False, "runs_24h": 0, "outcome_24h": {}, "red_count": 0}
-    if _table_exists(conn, "assertion_runs"):
-        sweep["available"] = True
+    checks_block = {"available": False, "runs_24h": 0, "state_24h": {}, "red_count": 0}
+    if _table_exists(conn, "check_results"):
+        checks_block["available"] = True
         cutoff = _iso_hours_ago(24)
-        sweep["runs_24h"] = conn.execute(
-            "SELECT COUNT(*) FROM assertion_runs WHERE ran_at >= ?", (cutoff,)
+        checks_block["runs_24h"] = conn.execute(
+            "SELECT COUNT(*) FROM check_results WHERE ran_at >= ?", (cutoff,)
         ).fetchone()[0]
         for r in conn.execute(
-            "SELECT outcome, COUNT(*) AS n FROM assertion_runs "
-            "WHERE ran_at >= ? GROUP BY outcome", (cutoff,)
+            "SELECT state, COUNT(*) AS n FROM check_results "
+            "WHERE ran_at >= ? GROUP BY state", (cutoff,)
         ).fetchall():
-            sweep["outcome_24h"][r["outcome"]] = r["n"]
-    sweep["red_count"] = _assertion_health(conn)["failing"]
-    out["assertion_sweep"] = sweep
+            checks_block["state_24h"][r["state"]] = r["n"]
+    checks_block["red_count"] = _check_health(conn)["different"]
+    out["checks"] = checks_block
 
     # Embedding lag: active rows lacking an embedding (the backfill backlog).
     # principles_missing is a SUBSET of insights_missing (a rule IS an

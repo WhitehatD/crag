@@ -1,33 +1,45 @@
 #!/usr/bin/env python3
 # coding: utf-8
-"""db/checks.py — executor test suite (THE LOOP v2, step 1).
+"""db/checks.py — reader test suite (docs/THE-LOOP.md, frozen at 1de6dc0).
 
 Standalone (no pytest — mirrors db/tests/test_write_gate.py).
 
 What is being defended, per section:
 
-  T_FILE_*      file_contains: pass / born-refute / absent target. The absent
-                target and the contradicted claim MUST NOT collapse into one
-                signal — one means "re-author the check", the other means
-                "reality disagrees with the memory".
-  T_CONFIG_*    config_key over json/toml/env; a present-but-unparseable file
-                is unverifiable_here (the check did not execute), never a fail.
-  T_PORT_*      port: open=pass, refused=definitive fail, DNS=unverifiable.
-  T_HTTP_*      http: GET-only at authoring; status/body criteria; refused is
-                definitive (the host answered), silence is not.
-  T_GIT_*       git_history: executor-built argv, match/no-match, absent repo
-                is unverifiable_here ("a repo you do not have can never make a
-                claim false here").
-  T_CMD_*       command_output capability model: shell strings, unlisted
-                binaries, mutating subcommands, write-flags, interpreter
-                execution and bare exit-0 specs are all rejected AT AUTHORING;
-                a legitimate read-only command runs and is judged by its
-                OUTPUT criterion.
-  T_SCOPE_*     host_scope mismatch and imported command checks yield
-                unverifiable_here, never a fail and never an execution.
-  T_SCRUB_*     evidence that matches a live-credential pattern is replaced
-                before it can land in the corpus.
-  T_STATE_*     outcome->state mapping: only pass/fail move state.
+  T_FILE_*      file_contains: matching lines, empty reply on no match (never
+                ABSENT), a missing file IS absent -> gone. The absent target
+                and an empty reply MUST NOT collapse into one signal — one
+                means "gone", the other means "read it, nothing matched".
+  T_CONFIG_*    config_key over json/toml/env; a missing key OR a missing
+                file both collapse to ABSENT (gone); an unparseable file is
+                UNREACHABLE (no representation obtained), never ABSENT.
+  T_PORT_*      port: open/closed are BOTH a definitive REPLY (a refusal is
+                an observation); DNS failure is UNREACHABLE.
+  T_HTTP_*      http: GET-only at authoring; a 403/500 WITH a body is REPLY
+                (§4 is explicit); refused/DNS/timeout is UNREACHABLE.
+  T_GIT_*       git_history: reader-built argv, matching lines, an absent
+                rev/path in an existing repo is ABSENT; an absent repo is
+                UNREACHABLE ("a repo you do not have can never answer here").
+  T_CMD_*       command_output: crag never executes this argv, structurally
+                (THE-LOOP §4/§11 — "running is the agent's"). The old
+                binary allowlist + per-binary flag screens are GONE (there
+                is nothing left for them to protect); only argv SHAPE is
+                validated at authoring (non-empty list, no control chars).
+                run_check() always returns UNREACHABLE with an honest
+                reason, for every binary and every trust level alike.
+  T_SCOPE_*     host_scope mismatch yields UNREACHABLE, never ABSENT. Every
+                command_output check yields UNREACHABLE identically whether
+                trust='local' or 'imported' — trust no longer distinguishes
+                anything for this kind (crag executes neither).
+  T_SCRUB_*     a reply matching a live-credential pattern is replaced before
+                it can land in the corpus.
+  T_CACHE_*     substrate_cache dedup: N checks sharing one substrate cost
+                one read, and each still gets its OWN correct reply — the
+                cache holds the raw read, never a reply, so a shared read
+                must never collapse two different checks into one answer.
+  T_CANON_*     canonical()'s two rules.
+  T_DERIVE_*    derive_state()'s six-state tree.
+  T_JUDGED_*    a judged check is stored, never run without a model key.
 
 Exit codes: 0 = all pass, 1 = any failure.
 
@@ -94,23 +106,20 @@ def run_T_FILE():
     marker.write_text("alpha\nthe daemon binds 8786 on loopback\nomega\n", encoding="utf-8")
 
     r = run("file_contains", {"path": str(marker), "pattern": "binds 8786"})
-    check("T_FILE_PASS", r.outcome == "pass" and r.target_present is True, f"{r.outcome}/{r.target_present}")
-    check("T_FILE_PASS_EVIDENCE_LINE", "binds 8786" in r.evidence, r.evidence)
+    check("T_FILE_REPLY_HAS_LINE",
+          r.outcome == "REPLY" and r.reply.startswith("2:") and "binds 8786" in r.reply,
+          f"{r.outcome}/{r.reply!r}")
 
     r = run("file_contains", {"path": str(marker), "pattern": "NOT_IN_FILE_XYZ"})
-    check("T_FILE_BORN_REFUTED", r.outcome == "fail" and r.target_present is True,
-          f"{r.outcome}/{r.target_present}")
+    check("T_FILE_NO_MATCH_IS_EMPTY_REPLY", r.outcome == "REPLY" and r.reply == "",
+          f"{r.outcome}/{r.reply!r} — an empty reply is valid, never a failure")
 
     r = run("file_contains", {"path": str(TMP / "absent.txt"), "pattern": "x"})
-    check("T_FILE_ABSENT_TARGET", r.outcome == "unverifiable_here" and r.target_present is False,
-          f"{r.outcome}/{r.target_present}")
-    check("T_FILE_ABSENT_IS_NOT_FAIL", r.outcome != "fail")
+    check("T_FILE_ABSENT_IS_GONE", r.outcome == "ABSENT" and r.reply is None,
+          f"{r.outcome}/{r.reply!r}")
 
     r = run("file_contains", {"path": str(marker), "pattern": r"binds \d+", "mode": "regex"})
-    check("T_FILE_REGEX", r.outcome == "pass", r.outcome)
-
-    r = run("file_contains", {"path": str(marker), "pattern": "NOT_IN_FILE_XYZ", "expect": "absent"})
-    check("T_FILE_EXPECT_ABSENT", r.outcome == "pass", r.outcome)
+    check("T_FILE_REGEX", r.outcome == "REPLY" and "binds 8786" in r.reply, r.reply)
 
     v = checks.validate_spec("file_contains", {"path": str(marker)})
     check("T_FILE_NO_PATTERN_REJECTED", not v.ok and "criterion" in (v.reason or ""), v.reason)
@@ -122,6 +131,18 @@ def run_T_FILE():
     check("T_FILE_SPELLING_ADVISORY", v.ok and any("private symbol" in a for a in v.advisories),
           str(v.advisories))
 
+    v = checks.validate_spec("file_contains", {"path": str(marker), "pattern": "x", "expect": "present"})
+    check("T_FILE_EXPECT_DROPPED_AND_ADVISED",
+          v.ok and "expect" not in v.normalized and any("is ignored" in a for a in v.advisories),
+          f"{v.normalized} {v.advisories}")
+
+    # Many matches: first 20, then a "(+N more)" marker.
+    many = TMP / "many.txt"
+    many.write_text("\n".join(f"hit {i}" for i in range(25)) + "\n", encoding="utf-8")
+    r = run("file_contains", {"path": str(many), "pattern": "hit"})
+    check("T_FILE_CAPS_AT_20_PLUS_MARKER",
+          r.reply.count("\n") == 20 and r.reply.endswith("(+5 more)"), r.reply)
+
 
 # ---------------------------------------------------------------------------
 # config_key
@@ -132,31 +153,42 @@ def run_T_CONFIG():
     j = TMP / "cfg.json"
     j.write_text(json.dumps({"server": {"port": 8786, "host": "127.0.0.1"}}), encoding="utf-8")
 
-    r = run("config_key", {"path": str(j), "key": "server.port", "expect": "equals", "value": "8786"})
-    check("T_CONFIG_JSON_EQUALS", r.outcome == "pass", f"{r.outcome} {r.reason}")
+    r = run("config_key", {"path": str(j), "key": "server.port"})
+    check("T_CONFIG_JSON_VALUE", r.outcome == "REPLY" and r.reply == "8786",
+          f"{r.outcome} {r.reply!r}")
 
-    r = run("config_key", {"path": str(j), "key": "server.port", "expect": "equals", "value": "9999"})
-    check("T_CONFIG_JSON_REFUTED", r.outcome == "fail" and r.target_present is True, r.outcome)
+    r = run("config_key", {"path": str(j), "key": "server"})
+    check("T_CONFIG_STRUCTURED_VALUE_IS_JSON",
+          r.outcome == "REPLY" and json.loads(r.reply) == {"host": "127.0.0.1", "port": 8786},
+          f"{r.outcome} {r.reply!r}")
 
-    r = run("config_key", {"path": str(j), "key": "server.tls", "expect": "absent"})
-    check("T_CONFIG_ABSENT_KEY_PASS", r.outcome == "pass", r.outcome)
+    r = run("config_key", {"path": str(j), "key": "server.tls"})
+    check("T_CONFIG_MISSING_KEY_IS_ABSENT", r.outcome == "ABSENT", r.outcome)
+
+    r = run("config_key", {"path": str(TMP / "nope.json"), "key": "a"})
+    check("T_CONFIG_MISSING_FILE_IS_ALSO_ABSENT", r.outcome == "ABSENT", r.outcome)
 
     t = TMP / "cfg.toml"
     t.write_text('[paths]\nanchor_launcher = "x/y.ps1"\n', encoding="utf-8")
-    r = run("config_key", {"path": str(t), "key": "paths.anchor_launcher", "expect": "matches", "value": r"\.ps1$"})
-    check("T_CONFIG_TOML_MATCHES", r.outcome == "pass", f"{r.outcome} {r.reason}")
+    r = run("config_key", {"path": str(t), "key": "paths.anchor_launcher"})
+    check("T_CONFIG_TOML_VALUE", r.outcome == "REPLY" and r.reply == "x/y.ps1",
+          f"{r.outcome} {r.reply!r}")
 
     e = TMP / ".env"
     e.write_text("CRAG_ANCHOR_LEGACY_CLAIM_LAYER=0\n", encoding="utf-8")
-    r = run("config_key", {"path": str(e), "key": "CRAG_ANCHOR_LEGACY_CLAIM_LAYER", "expect": "equals", "value": "0"})
-    check("T_CONFIG_ENV_EQUALS", r.outcome == "pass", f"{r.outcome} {r.reason}")
+    r = run("config_key", {"path": str(e), "key": "CRAG_ANCHOR_LEGACY_CLAIM_LAYER"})
+    check("T_CONFIG_ENV_VALUE", r.outcome == "REPLY" and r.reply == "0", f"{r.outcome} {r.reply!r}")
 
     bad = TMP / "broken.json"
     bad.write_text("{not json", encoding="utf-8")
-    r = run("config_key", {"path": str(bad), "key": "a", "expect": "exists"})
-    check("T_CONFIG_UNPARSEABLE_IS_UNVERIFIABLE",
-          r.outcome == "unverifiable_here" and r.target_present is True,
-          f"{r.outcome}/{r.target_present} — a check that could not execute must never fail")
+    r = run("config_key", {"path": str(bad), "key": "a"})
+    check("T_CONFIG_UNPARSEABLE_IS_UNREACHABLE",
+          r.outcome == "UNREACHABLE",
+          f"{r.outcome} — a check that could not read the document must never claim absence")
+
+    v = checks.validate_spec("config_key", {"path": str(j), "key": "server.port", "expect": "equals", "value": "8786"})
+    check("T_CONFIG_EXPECT_AND_VALUE_DROPPED",
+          v.ok and "expect" not in v.normalized and "value" not in v.normalized, str(v.normalized))
 
 
 # ---------------------------------------------------------------------------
@@ -194,25 +226,27 @@ def run_T_PORT():
     th.start()
     try:
         r = run("port", {"host": "127.0.0.1", "port": port})
-        check("T_PORT_OPEN_PASS", r.outcome == "pass", f"{r.outcome} {r.reason}")
-
-        r = run("port", {"host": "127.0.0.1", "port": port, "expect": "closed"})
-        check("T_PORT_OPEN_VS_CLOSED_REFUTED", r.outcome == "fail", r.outcome)
+        check("T_PORT_OPEN_IS_REPLY", r.outcome == "REPLY" and r.reply == "open",
+              f"{r.outcome} {r.reply!r}")
     finally:
         stop.set()
         th.join(timeout=2)
         lst.close()
 
-    # Windows takes ~2s to RST a loopback SYN, so a 2s budget times out just
-    # before the refusal lands and the check correctly reports unverifiable.
-    # The distinction under test is refusal-vs-silence, not the clock.
+    # Windows takes ~2s to RST a loopback SYN, so a generous budget lets the
+    # refusal land instead of timing out first. The distinction under test
+    # is refusal-vs-silence, not the clock.
     r = run("port", {"host": "127.0.0.1", "port": _free_port(), "timeout_s": 8})
-    check("T_PORT_REFUSED_IS_DEFINITIVE", r.outcome == "fail" and r.target_present is True,
-          f"{r.outcome} — a refusal is evidence: the host answered")
+    check("T_PORT_CLOSED_IS_ALSO_A_DEFINITIVE_REPLY",
+          r.outcome == "REPLY" and r.reply == "closed",
+          f"{r.outcome} {r.reply!r} — a refusal is evidence: the host answered")
 
     r = run("port", {"host": "crag-no-such-host.invalid", "port": 80, "timeout_s": 2})
-    check("T_PORT_DNS_IS_UNVERIFIABLE", r.outcome == "unverifiable_here",
+    check("T_PORT_DNS_IS_UNREACHABLE", r.outcome == "UNREACHABLE",
           f"{r.outcome} — a name that does not resolve here is not evidence")
+
+    v = checks.validate_spec("port", {"host": "127.0.0.1", "port": 8786, "expect": "open"})
+    check("T_PORT_EXPECT_DROPPED", v.ok and "expect" not in v.normalized, str(v.normalized))
 
 
 # ---------------------------------------------------------------------------
@@ -221,8 +255,12 @@ def run_T_PORT():
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body = b'{"status":"ok","service":"crag-test"}'
-        self.send_response(200)
+        if self.path == "/error":
+            body = b'{"error":"forbidden"}'
+            self.send_response(403)
+        else:
+            body = b'{"status":"ok","service":"crag-test"}'
+            self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -241,32 +279,39 @@ def run_T_HTTP():
     try:
         url = f"http://127.0.0.1:{port}/health"
         r = run("http", {"url": url})
-        check("T_HTTP_200_PASS", r.outcome == "pass", f"{r.outcome} {r.reason}")
+        check("T_HTTP_REPLY_SHAPE", r.outcome == "REPLY" and r.reply.startswith("200\n"),
+              f"{r.outcome} {r.reply!r}")
+        check("T_HTTP_BODY_IN_REPLY", '"status":"ok"' in r.reply, r.reply)
 
-        r = run("http", {"url": url, "body_matches": '"status":"ok"'})
-        check("T_HTTP_BODY_MATCH", r.outcome == "pass", f"{r.outcome} {r.reason}")
-
-        r = run("http", {"url": url, "body_matches": "NOT_IN_BODY_XYZ"})
-        check("T_HTTP_BODY_REFUTED", r.outcome == "fail" and r.target_present is True, r.outcome)
-
-        r = run("http", {"url": url, "expect_status": 404})
-        check("T_HTTP_STATUS_REFUTED", r.outcome == "fail", r.outcome)
+        # §4 is explicit: an application error WITH a body is REPLY, not a
+        # failure to observe — the server answered.
+        r = run("http", {"url": f"http://127.0.0.1:{port}/error"})
+        check("T_HTTP_403_WITH_BODY_IS_REPLY",
+              r.outcome == "REPLY" and r.reply.startswith("403\n") and "forbidden" in r.reply,
+              f"{r.outcome} {r.reply!r}")
     finally:
         srv.shutdown()
         srv.server_close()
 
     r = run("http", {"url": f"http://127.0.0.1:{_free_port()}/health", "timeout_s": 8})
-    check("T_HTTP_REFUSED_IS_DEFINITIVE", r.outcome == "fail" and r.target_present is True,
-          f"{r.outcome} — refused means reachable and not listening")
+    check("T_HTTP_REFUSED_IS_UNREACHABLE", r.outcome == "UNREACHABLE",
+          f"{r.outcome} — unlike `port`, there is no HTTP representation when the "
+          "transport never completed")
 
     r = run("http", {"url": "http://crag-no-such-host.invalid/", "timeout_s": 2})
-    check("T_HTTP_DNS_IS_UNVERIFIABLE", r.outcome == "unverifiable_here", r.outcome)
+    check("T_HTTP_DNS_IS_UNREACHABLE", r.outcome == "UNREACHABLE", r.outcome)
 
     v = checks.validate_spec("http", {"url": "http://x.test/", "method": "POST"})
     check("T_HTTP_GET_ONLY", not v.ok and "GET-only" in (v.reason or ""), v.reason)
 
     v = checks.validate_spec("http", {"url": "ftp://x.test/"})
     check("T_HTTP_SCHEME_REJECTED", not v.ok, v.reason)
+
+    v = checks.validate_spec("http", {"url": "http://x.test/", "expect_status": 200,
+                                      "body_matches": "ok"})
+    check("T_HTTP_EXPECTATION_FIELDS_DROPPED",
+          v.ok and "expect_status" not in v.normalized and "body_matches" not in v.normalized,
+          str(v.normalized))
 
 
 # ---------------------------------------------------------------------------
@@ -294,18 +339,24 @@ def run_T_GIT():
     g("commit", "-q", "-m", "feat: add the marker contract")
 
     r = run("git_history", {"repo": str(repo), "matches": "marker contract"})
-    check("T_GIT_LOG_MATCH", r.outcome == "pass", f"{r.outcome} {r.reason}")
+    check("T_GIT_LOG_MATCH_IN_REPLY",
+          r.outcome == "REPLY" and "marker contract" in r.reply, f"{r.outcome} {r.reply!r}")
 
     r = run("git_history", {"repo": str(repo), "matches": "ZZZ_NEVER_COMMITTED"})
-    check("T_GIT_LOG_REFUTED", r.outcome == "fail" and r.target_present is True, r.outcome)
+    check("T_GIT_LOG_NO_MATCH_IS_EMPTY_REPLY", r.outcome == "REPLY" and r.reply == "",
+          f"{r.outcome} {r.reply!r}")
 
     r = run("git_history", {"repo": str(repo), "mode": "file_at_rev", "path": "a.txt",
                             "matches": "one"})
-    check("T_GIT_FILE_AT_REV", r.outcome == "pass", f"{r.outcome} {r.reason}")
+    check("T_GIT_FILE_AT_REV", r.outcome == "REPLY" and "one" in r.reply, f"{r.outcome} {r.reply!r}")
+
+    r = run("git_history", {"repo": str(repo), "mode": "file_at_rev", "path": "no_such_file.txt",
+                            "matches": "x"})
+    check("T_GIT_FILE_AT_REV_ABSENT_PATH_IS_ABSENT", r.outcome == "ABSENT", r.outcome)
 
     r = run("git_history", {"repo": str(TMP / "no_repo"), "matches": "x"})
-    check("T_GIT_ABSENT_REPO_UNVERIFIABLE", r.outcome == "unverifiable_here",
-          f"{r.outcome} — a repo you do not have can never make a claim false here")
+    check("T_GIT_ABSENT_REPO_IS_UNREACHABLE", r.outcome == "UNREACHABLE",
+          f"{r.outcome} — a repo you do not have can never answer here")
 
     v = checks.validate_spec("git_history", {"repo": str(repo), "matches": "x",
                                              "rev": "--exec=evil"})
@@ -318,213 +369,99 @@ def run_T_GIT():
     v = checks.validate_spec("git_history", {"repo": str(repo)})
     check("T_GIT_NO_CRITERION_REJECTED", not v.ok and "criterion" in (v.reason or ""), v.reason)
 
+    v = checks.validate_spec("git_history", {"repo": str(repo), "matches": "x", "expect": "present"})
+    check("T_GIT_EXPECT_DROPPED", v.ok and "expect" not in v.normalized, str(v.normalized))
+
+    # REGRESSION PIN (2026-08-24): `rev` in mode=log is appended as a bare
+    # argv element with no `--` boundary of its own (unlike `path`, which
+    # sits after `--` and is therefore ALREADY structurally safe). A rev
+    # shaped like a flag is rejected by THIS validator (T_GIT_REV_INJECTION_
+    # REJECTED above) -- but memory_sync's import path was found to skip
+    # this validator entirely, so an imported spec's `rev` reached the
+    # EXECUTOR unvalidated and was parsed as a git OPTION, writing an
+    # attacker-chosen file (`git log --output=<path>`). Fixed at BOTH
+    # layers: memory_sync now validates (see test_memory_sync.py's
+    # T_INJECTION), and `_x_git_history` now inserts `--end-of-options`
+    # before `rev` so even a spec that reaches the executor unvalidated
+    # cannot have its `rev` interpreted as a flag. This test drives the
+    # EXECUTOR directly with a spec that never went through validate_spec,
+    # proving the second, structural layer holds on its own.
+    # NOTE: goes straight to run_check(), deliberately BYPASSING validate_spec
+    # (which would correctly reject this rev, per T_GIT_REV_INJECTION_REJECTED
+    # above) -- the point is to prove the EXECUTOR is safe even when handed a
+    # spec that skipped the validator, the exact way memory_sync's import
+    # path was found to skip it.
+    canary = repo / "canary.txt"
+    malicious_spec = {"repo": str(repo), "mode": "log", "matches": "x",
+                      "rev": f"--output={canary}"}
+    r = checks.run_check("git_history", malicious_spec)
+    check("T_GIT_REV_FLAG_NEVER_EXECUTES_AS_OPTION",
+          not canary.exists(), f"canary written: {canary.exists()} (outcome={r.outcome})")
+    check("T_GIT_REV_FLAG_FAILS_AS_BAD_REVISION",
+          r.outcome in ("ABSENT", "UNREACHABLE"),
+          f"a flag-shaped rev must fail to resolve, never succeed as a revision: {r.outcome} {r.reply!r}")
+
 
 # ---------------------------------------------------------------------------
-# command_output — the capability model
+# command_output — crag never executes this (THE-LOOP §4/§11). Authorable
+# (shape-validated only, no allowlist), never dispatched: run_check() always
+# returns UNREACHABLE, regardless of binary, subcommand, or trust.
 # ---------------------------------------------------------------------------
 
 def run_T_CMD():
-    print("\nT_CMD — command_output capability model")
+    print("\nT_CMD — command_output: crag never executes it")
 
-    v = checks.validate_spec("command_output",
-                             {"argv": "grep -r x . | wc -l", "expect": {"stdout_matches": "1"}})
+    v = checks.validate_spec("command_output", {"argv": "grep -r x . | wc -l"})
     check("T_CMD_SHELL_STRING_REJECTED", not v.ok and "shell string" in (v.reason or ""), v.reason)
 
-    v = checks.validate_spec("command_output",
-                             {"argv": ["bash", "-lc", "ls"], "expect": {"stdout_matches": "x"}})
-    check("T_CMD_INTERPRETER_REJECTED", not v.ok and "allowlist" in (v.reason or ""), v.reason)
+    v = checks.validate_spec("command_output", {"argv": []})
+    check("T_CMD_EMPTY_ARGV_REJECTED", not v.ok, v.reason)
 
-    v = checks.validate_spec("command_output",
-                             {"argv": ["git", "push", "origin", "main"],
-                              "expect": {"stdout_matches": "x"}})
-    check("T_CMD_GIT_MUTATE_REJECTED", not v.ok and "not read-only" in (v.reason or ""), v.reason)
-
-    v = checks.validate_spec("command_output",
-                             {"argv": ["curl", "-o", "loot.bin", "http://x.test/"],
-                              "expect": {"stdout_matches": "x"}})
-    check("T_CMD_CURL_WRITE_REJECTED", not v.ok, v.reason)
-
-    v = checks.validate_spec("command_output",
-                             {"argv": ["find", ".", "-name", "*.tmp", "-delete"],
-                              "expect": {"stdout_matches": "x"}})
-    check("T_CMD_FIND_DELETE_REJECTED", not v.ok, v.reason)
-
-    v = checks.validate_spec("command_output",
-                             {"argv": ["python", "-c", "import os; os.remove('x')"],
-                              "expect": {"stdout_matches": "x"}})
-    check("T_CMD_PYTHON_CODE_REJECTED", not v.ok and "--version" in (v.reason or ""), v.reason)
-
-    v = checks.validate_spec("command_output",
-                             {"argv": ["git", "status"], "expect": {"exit": 0}})
-    check("T_CMD_BARE_EXIT_REJECTED", not v.ok and "output assertion" in (v.reason or ""),
-          f"{v.reason} — a bare exit-0 proves the command ran, not that anything is true")
-
-    v = checks.validate_spec("command_output",
-                             {"argv": ["grep", "x\ny", "f"], "expect": {"stdout_matches": "x"}})
+    v = checks.validate_spec("command_output", {"argv": ["grep", "x\ny", "f"]})
     check("T_CMD_CONTROL_CHARS_REJECTED", not v.ok, v.reason)
 
-    v = checks.validate_spec("command_output",
-                             {"argv": ["docker", "rm", "-f", "everything"],
-                              "expect": {"stdout_matches": "x"}})
-    check("T_CMD_DOCKER_MUTATE_REJECTED", not v.ok, v.reason)
-
-    v = checks.validate_spec("command_output",
-                             {"argv": ["sc", "stop", "Spooler"], "expect": {"stdout_matches": "x"}})
-    check("T_CMD_SC_STOP_REJECTED", not v.ok, v.reason)
-
-    # argv[0] must be a BARE command name. Accepting a path lets it name ANY
-    # file on disk sharing an allowed tool's basename, executed verbatim at
-    # that literal path — not the system binary the allowlist means to trust.
-    for label, path in (
-        ("forward-slash path", "D:/anything/git"),
-        ("dot-dot traversal", "/usr/bin/../bin/git"),
-        ("backslash path", "C:\\evil\\git"),
-    ):
-        v = checks.validate_spec("command_output",
-                                 {"argv": [path, "log"], "expect": {"stdout_matches": "x"}})
-        check(f"T_CMD_ARGV0_PATH_REJECTED[{label}]",
-              not v.ok and "BARE command name" in (v.reason or ""), v.reason)
-
-    # `docker image` is itself an allowed top-level subcommand (so `image ls`
-    # / `image inspect` work) — its mutating second-level verbs must still be
-    # screened, not waved through because the namespace token matched.
-    v = checks.validate_spec("command_output",
-                             {"argv": ["docker", "image", "rm", "x"], "expect": {"stdout_matches": "x"}})
-    check("T_CMD_DOCKER_IMAGE_RM_REJECTED", not v.ok and "not read-only" in (v.reason or ""), v.reason)
-    v = checks.validate_spec("command_output",
-                             {"argv": ["docker", "image", "ls"], "expect": {"stdout_matches": ".*"}})
-    check("T_CMD_DOCKER_IMAGE_LS_ACCEPTED", v.ok, v.reason)
-
-    # `sort` had no screen at all — `-o`/`--output` writes a file.
-    v = checks.validate_spec("command_output",
-                             {"argv": ["sort", "-o", "out.txt", "in.txt"], "expect": {"stdout_matches": "x"}})
-    check("T_CMD_SORT_OUTPUT_REJECTED", not v.ok and "writes a file" in (v.reason or ""), v.reason)
-    v = checks.validate_spec("command_output",
-                             {"argv": ["sort", "in.txt"], "expect": {"stdout_matches": ".*"}})
-    check("T_CMD_SORT_PLAIN_ACCEPTED", v.ok, v.reason)
-
-    # `tail -f` never returns — it would just burn the whole timeout budget.
-    v = checks.validate_spec("command_output",
-                             {"argv": ["tail", "-f", "x.log"], "expect": {"stdout_matches": "x"}})
-    check("T_CMD_TAIL_FOLLOW_REJECTED", not v.ok and "never terminates" in (v.reason or ""), v.reason)
-    v = checks.validate_spec("command_output",
-                             {"argv": ["tail", "-n", "5", "x.log"], "expect": {"stdout_matches": ".*"}})
-    check("T_CMD_TAIL_N_ACCEPTED", v.ok, v.reason)
-
-    # `rg --pre <hook>` spawns an ARBITRARY EXTERNAL COMMAND per matched file
-    # — confirmed live code execution during adversarial review.
-    v = checks.validate_spec("command_output",
-                             {"argv": ["rg", "--pre", "hook.bat", "x", "y.txt"],
-                              "expect": {"stdout_matches": "x"}})
-    check("T_CMD_RG_PRE_REJECTED", not v.ok and "external command" in (v.reason or ""), v.reason)
-    v = checks.validate_spec("command_output",
-                             {"argv": ["rg", "pattern", "file.txt"], "expect": {"stdout_matches": ".*"}})
-    check("T_CMD_RG_PLAIN_ACCEPTED", v.ok, v.reason)
-
-    # git's LEADING options are an allowlist, not a blind skip: `-c
-    # core.sshCommand=`, `-c core.gitProxy=`, `--exec-path=` all make git run
-    # an arbitrary command. Confirmed live via `git -c core.sshCommand=touch
-    # ... ls-remote` during adversarial review — only '-C <dir>' is permitted.
+    # There is no allowlist any more — ANY well-formed argv is authorable,
+    # including one that would have been rejected by the old binary
+    # allowlist / per-binary screens. Shape validation is not a safety
+    # boundary here because nothing ever executes this argv.
     for label, argv in (
-        ("git -c core.sshCommand", ["git", "-c", "core.sshCommand=touch pwned", "ls-remote", "x"]),
-        ("git --exec-path", ["git", "--exec-path=D:/evil", "log"]),
-        ("git -c anything", ["git", "-c", "color.ui=false", "log"]),
+        ("previously-interpreter-rejected", ["bash", "-lc", "ls"]),
+        ("previously-mutate-rejected", ["git", "push", "origin", "main"]),
+        ("previously-not-allowlisted", ["rm", "-rf", "everything"]),
     ):
-        v = checks.validate_spec("command_output", {"argv": argv, "expect": {"stdout_matches": "x"}})
-        check(f"T_CMD_GIT_LEADING_OPTION_REJECTED[{label}]",
-              not v.ok and "leading option" in (v.reason or ""), v.reason)
-    v = checks.validate_spec("command_output",
-                             {"argv": ["git", "-C", "D:/x", "log"], "expect": {"stdout_matches": ".*"}})
-    check("T_CMD_GIT_DASH_C_ACCEPTED", v.ok, v.reason)
+        v = checks.validate_spec("command_output", {"argv": argv})
+        check(f"T_CMD_NO_ALLOWLIST[{label}]", v.ok, v.reason)
 
-    # `git diff --output=<file>` writes a patch to disk — confirmed live.
-    v = checks.validate_spec("command_output",
-                             {"argv": ["git", "diff", "--output=out.patch"], "expect": {"stdout_matches": "x"}})
-    check("T_CMD_GIT_DIFF_OUTPUT_REJECTED", not v.ok and "writes a file" in (v.reason or ""), v.reason)
+    # The output-assertion requirement is GONE: a bare argv is a complete,
+    # valid question — the stdout WOULD BE the reply, if crag ever ran it.
+    v = checks.validate_spec("command_output", {"argv": ["git", "status"]})
+    check("T_CMD_BARE_ARGV_ACCEPTED", v.ok, v.reason)
+    v = checks.validate_spec("command_output", {"argv": ["git", "status"], "expect": {"exit": 0}})
+    check("T_CMD_STALE_EXPECT_DROPPED_NOT_REJECTED",
+          v.ok and "expect" not in v.normalized and any("is ignored" in a for a in v.advisories),
+          f"{v.normalized} {v.advisories}")
 
-    # find's -fprint0 is the null-delimited sibling of the already-blocked
-    # -fprint — same file-write primitive, missed the first pass.
-    v = checks.validate_spec("command_output",
-                             {"argv": ["find", ".", "-fprint0", "out"], "expect": {"stdout_matches": "x"}})
-    check("T_CMD_FIND_FPRINT0_REJECTED", not v.ok, v.reason)
+    # A path in argv[0] is no longer rejected either — the BARE-name rule
+    # existed only to stop PATH-shadowing against crag's OWN execution,
+    # which does not exist any more.
+    v = checks.validate_spec("command_output", {"argv": ["D:/anything/git", "log"]})
+    check("T_CMD_ARGV0_PATH_NOW_ACCEPTED", v.ok, v.reason)
 
-    # curl side channels beyond the original write-flag set — all confirmed
-    # live during adversarial review.
-    for label, argv in (
-        ("--libcurl", ["curl", "--libcurl", "out.c", "http://x"]),
-        ("-c cookie-jar", ["curl", "-c", "out.txt", "http://x"]),
-        ("--etag-save", ["curl", "--etag-save", "out.txt", "http://x"]),
-    ):
-        v = checks.validate_spec("command_output", {"argv": argv, "expect": {"stdout_matches": "x"}})
-        check(f"T_CMD_CURL_SIDECHANNEL_REJECTED[{label}]", not v.ok, v.reason)
+    # The advisory names the real reason, every time.
+    v = checks.validate_spec("command_output", {"argv": ["git", "--version"]})
+    check("T_CMD_ADVISORY_NAMES_NON_EXECUTION",
+          v.ok and any("does not execute" in a for a in v.advisories), v.advisories)
 
-    # curl is not scheme-restricted to http(s) by construction — file:// reads
-    # the local filesystem outright, bypassing every path guard the other
-    # kinds have. Confirmed live: curl file:///<path> returned file contents.
-    v = checks.validate_spec("command_output",
-                             {"argv": ["curl", "file:///D:/secrets.txt"], "expect": {"stdout_matches": ".*"}})
-    check("T_CMD_CURL_FILE_SCHEME_REJECTED", not v.ok and "http/https" in (v.reason or ""), v.reason)
-    v = checks.validate_spec("command_output",
-                             {"argv": ["curl", "https://example.com/"], "expect": {"stdout_matches": ".*"}})
-    check("T_CMD_CURL_HTTPS_ACCEPTED", v.ok, v.reason)
-
-    # uniq's second operand is an OUTPUT path taken purely by position, no
-    # flag involved — `uniq in out` writes `out`. Confirmed live.
-    v = checks.validate_spec("command_output",
-                             {"argv": ["uniq", "in.txt", "out.txt"], "expect": {"stdout_matches": "x"}})
-    check("T_CMD_UNIQ_TWO_FILES_REJECTED", not v.ok and "OUTPUT path" in (v.reason or ""), v.reason)
-    v = checks.validate_spec("command_output",
-                             {"argv": ["uniq", "in.txt"], "expect": {"stdout_matches": ".*"}})
-    check("T_CMD_UNIQ_ONE_FILE_ACCEPTED", v.ok, v.reason)
-    v = checks.validate_spec("command_output",
-                             {"argv": ["uniq", "-f", "2", "in.txt"], "expect": {"stdout_matches": ".*"}})
-    check("T_CMD_UNIQ_SKIP_FIELDS_ACCEPTED", v.ok, v.reason)
-
-    # jq --rawfile/--slurpfile bind an extra file into the filter's
-    # variables — a hidden read outside the check's declared target.
-    v = checks.validate_spec("command_output",
-                             {"argv": ["jq", "-n", "--rawfile", "x", "secret.txt", "$x"],
-                              "expect": {"stdout_matches": ".*"}})
-    check("T_CMD_JQ_RAWFILE_REJECTED", not v.ok and "outside the declared spec" in (v.reason or ""), v.reason)
-    v = checks.validate_spec("command_output",
-                             {"argv": ["jq", ".", "file.json"], "expect": {"stdout_matches": ".*"}})
-    check("T_CMD_JQ_PLAIN_ACCEPTED", v.ok, v.reason)
-
-    # `docker stats` with no --no-stream streams indefinitely.
-    v = checks.validate_spec("command_output",
-                             {"argv": ["docker", "stats"], "expect": {"stdout_matches": "x"}})
-    check("T_CMD_DOCKER_STATS_NO_STREAM_FLAG_REJECTED", not v.ok, v.reason)
-    v = checks.validate_spec("command_output",
-                             {"argv": ["docker", "stats", "--no-stream"], "expect": {"stdout_matches": ".*"}})
-    check("T_CMD_DOCKER_STATS_NO_STREAM_ACCEPTED", v.ok, v.reason)
-
-    # `netstat -c` repeats indefinitely.
-    v = checks.validate_spec("command_output",
-                             {"argv": ["netstat", "-c"], "expect": {"stdout_matches": "x"}})
-    check("T_CMD_NETSTAT_CONTINUOUS_REJECTED", not v.ok, v.reason)
-
-    if shutil.which("git") is not None:
-        r = run("command_output",
-                {"argv": ["git", "--version"], "expect": {"stdout_matches": r"git version \d"}})
-        check("T_CMD_READONLY_RUNS", r.outcome == "pass", f"{r.outcome} {r.reason} {r.error}")
-
-        r = run("command_output",
-                {"argv": ["git", "--version"], "expect": {"stdout_matches": "ZZZ_NOPE"}})
-        check("T_CMD_OUTPUT_CRITERION_JUDGES", r.outcome == "fail", r.outcome)
-    else:
-        skip("T_CMD_READONLY_RUNS", "git not installed")
-
-    # a listed binary that is not installed here is unverifiable, not false
-    v = checks.validate_spec("command_output",
-                             {"argv": ["systemctl", "is-active", "nginx"],
-                              "expect": {"stdout_matches": "active"}})
-    if v.ok and shutil.which("systemctl") is None:
-        r = checks.run_check("command_output", v.normalized)
-        check("T_CMD_MISSING_BINARY_UNVERIFIABLE",
-              r.outcome == "unverifiable_here" and r.target_present is False,
-              f"{r.outcome}/{r.target_present}")
-    else:
-        skip("T_CMD_MISSING_BINARY_UNVERIFIABLE", "systemctl present on this host")
+    # run_check() refuses EVERY command_output — a "safe", read-only one
+    # included, whether or not the binary is even installed here.
+    v = checks.validate_spec("command_output", {"argv": ["git", "--version"]})
+    r = checks.run_check("command_output", v.normalized)
+    check("T_CMD_NEVER_EXECUTED",
+          r.outcome == "UNREACHABLE" and "does not execute" in (r.reason or ""),
+          f"{r.outcome} {r.reason!r}")
+    check("T_CMD_NEVER_TOUCHES_ALLOWED_BINARIES_SYMBOL",
+          not hasattr(checks, "ALLOWED_BINARIES"),
+          "checks.ALLOWED_BINARIES must not exist — the allowlist was deleted, not hidden")
 
 
 # ---------------------------------------------------------------------------
@@ -539,19 +476,21 @@ def run_T_SCOPE():
 
     ctx = checks.ExecContext(device_id="devA")
     r = checks.run_check("file_contains", spec, ctx, host_scope="device:devB")
-    check("T_SCOPE_MISMATCH_UNVERIFIABLE", r.outcome == "unverifiable_here",
-          f"{r.outcome} — authored for a different host, never a fail")
+    check("T_SCOPE_MISMATCH_IS_UNREACHABLE", r.outcome == "UNREACHABLE",
+          f"{r.outcome} — authored for a different host, never an absence")
 
     r = checks.run_check("file_contains", spec, ctx, host_scope="device:devA")
-    check("T_SCOPE_MATCH_RUNS", r.outcome == "pass", r.outcome)
+    check("T_SCOPE_MATCH_RUNS", r.outcome == "REPLY", r.outcome)
 
-    cmd = checks.validate_spec("command_output",
-                               {"argv": ["git", "--version"],
-                                "expect": {"stdout_matches": "git"}}).normalized
-    r = checks.run_check("command_output", cmd, ctx, trust="imported")
-    check("T_SCOPE_IMPORTED_CMD_NEVER_RUNS", r.outcome == "unverifiable_here"
-          and "adoption" in (r.reason or ""),
-          f"{r.outcome} — a command from another machine needs explicit adoption")
+    # trust no longer distinguishes anything here: crag refuses EVERY
+    # command_output identically, imported or locally authored (§4/§11).
+    cmd = checks.validate_spec("command_output", {"argv": ["git", "--version"]}).normalized
+    r_imported = checks.run_check("command_output", cmd, ctx, trust="imported")
+    r_local = checks.run_check("command_output", cmd, ctx, trust="local")
+    check("T_SCOPE_CMD_NEVER_RUNS_REGARDLESS_OF_TRUST",
+          r_imported.outcome == "UNREACHABLE" and r_local.outcome == "UNREACHABLE"
+          and r_imported.reason == r_local.reason and "does not execute" in (r_imported.reason or ""),
+          f"imported={r_imported.outcome}/{r_imported.reason!r} local={r_local.outcome}/{r_local.reason!r}")
 
     check("T_SCOPE_DEVICE_PATH_DETECTED", checks.is_device_path("D:/playground/x.py")
           and checks.is_device_path("/home/alex/x") and not checks.is_device_path("src/x.py"))
@@ -560,37 +499,33 @@ def run_T_SCOPE():
 
 
 # ---------------------------------------------------------------------------
-# evidence scrubbing
+# reply scrubbing
 # ---------------------------------------------------------------------------
 
 def run_T_SCRUB():
-    print("\nT_SCRUB — evidence secret scrubbing")
+    print("\nT_SCRUB — reply secret scrubbing")
     leaky = TMP / "leaky.txt"
     leaky.write_text("aws key AKIAIOSFODNN7EXAMPLE lives here\n", encoding="utf-8")
     r = run("file_contains", {"path": str(leaky), "pattern": "aws key"})
     check("T_SCRUB_CREDENTIAL_REDACTED",
-          r.outcome == "pass" and "AKIA" not in r.evidence and "redacted" in r.evidence,
-          f"evidence={r.evidence!r} — a check must not pull a live credential into the corpus")
+          r.outcome == "REPLY" and "AKIA" not in r.reply and "redacted" in r.reply,
+          f"reply={r.reply!r} — a check must not pull a live credential into the corpus")
 
     long = checks.scrub("x" * 5000)
-    check("T_SCRUB_CAPPED", len(long) < 500, str(len(long)))
+    check("T_SCRUB_CAPPED", len(long) < 2100, str(len(long)))
+    long2 = checks.scrub("x" * 5000, cap=100)
+    check("T_SCRUB_CAP_OVERRIDABLE", len(long2) < 150, str(len(long2)))
 
 
 # ---------------------------------------------------------------------------
-# outcome -> state
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# substrate_cache dedup (THE-LOOP step 2)
+# substrate_cache dedup
 # ---------------------------------------------------------------------------
 
 def run_T_CACHE():
-    print("\nT_CACHE — substrate_cache dedup (THE-LOOP step 2)")
+    print("\nT_CACHE — substrate_cache dedup")
 
     # file_contains: two DIFFERENT patterns against the SAME file share one
-    # read, and each still gets its OWN correct verdict — the cache holds
-    # the raw read, never a verdict, so a shared read must never collapse
-    # two different assertions into one answer.
+    # read, and each still gets its OWN correct reply.
     shared = TMP / "shared.txt"
     shared.write_text("alpha PATTERN_A beta\n", encoding="utf-8")
     calls = {"n": 0}
@@ -606,9 +541,10 @@ def run_T_CACHE():
         r1 = run("file_contains", {"path": str(shared), "pattern": "PATTERN_A"}, substrate_cache=cache)
         r2 = run("file_contains", {"path": str(shared), "pattern": "PATTERN_B_NOT_HERE"}, substrate_cache=cache)
         check("T_CACHE_FILE_ONE_READ", calls["n"] == 1, f"read {calls['n']} times, expected 1")
-        check("T_CACHE_FILE_INDEPENDENT_VERDICT_PASS", r1.outcome == "pass", r1.outcome)
-        check("T_CACHE_FILE_INDEPENDENT_VERDICT_FAIL",
-              r2.outcome == "fail" and r2.target_present is True, f"{r2.outcome}/{r2.target_present}")
+        check("T_CACHE_FILE_INDEPENDENT_REPLY_MATCH", r1.outcome == "REPLY" and "PATTERN_A" in r1.reply,
+              f"{r1.outcome}/{r1.reply!r}")
+        check("T_CACHE_FILE_INDEPENDENT_REPLY_EMPTY", r2.outcome == "REPLY" and r2.reply == "",
+              f"{r2.outcome}/{r2.reply!r}")
         check("T_CACHE_FILE_ONE_KEY", len(cache) == 1, str(list(cache.keys())))
 
         other = TMP / "other.txt"
@@ -619,11 +555,10 @@ def run_T_CACHE():
     finally:
         checks._read_text = _orig_read_text
 
-    # substrate_cache=None (the default — birth-run and the on-demand
-    # /assertions/run both call run_check this way) must behave identically
-    # to a cache hit/miss: no cache, no sharing, still correct.
+    # substrate_cache=None (the default) must behave identically to a
+    # cache hit/miss: no cache, no sharing, still correct.
     r = run("file_contains", {"path": str(shared), "pattern": "PATTERN_A"})
-    check("T_CACHE_NONE_STILL_WORKS", r.outcome == "pass", r.outcome)
+    check("T_CACHE_NONE_STILL_WORKS", r.outcome == "REPLY" and "PATTERN_A" in r.reply, r.reply)
 
     # config_key: two different keys against the same file share one parse.
     cfg = TMP / "cache_cfg.json"
@@ -638,19 +573,15 @@ def run_T_CACHE():
     checks._load_config = _counting_load_config
     try:
         cache2: dict = {}
-        ra = run("config_key", {"path": str(cfg), "key": "a", "expect": "equals", "value": "1"},
-                substrate_cache=cache2)
-        rb = run("config_key", {"path": str(cfg), "key": "b", "expect": "equals", "value": "999"},
-                substrate_cache=cache2)
+        ra = run("config_key", {"path": str(cfg), "key": "a"}, substrate_cache=cache2)
+        rb = run("config_key", {"path": str(cfg), "key": "b"}, substrate_cache=cache2)
         check("T_CACHE_CONFIG_ONE_LOAD", load_calls["n"] == 1, f"loaded {load_calls['n']} times")
-        check("T_CACHE_CONFIG_INDEPENDENT_PASS", ra.outcome == "pass", ra.outcome)
-        check("T_CACHE_CONFIG_INDEPENDENT_FAIL", rb.outcome == "fail", rb.outcome)
+        check("T_CACHE_CONFIG_INDEPENDENT_A", ra.outcome == "REPLY" and ra.reply == "1", ra.reply)
+        check("T_CACHE_CONFIG_INDEPENDENT_B", rb.outcome == "REPLY" and rb.reply == "2", rb.reply)
     finally:
         checks._load_config = _orig_load_config
 
-    # http: two assertions with DIFFERENT criteria against the SAME url
-    # share one fetch. A dedicated counting handler (not the shared
-    # _Handler from T_HTTP) so this section's request count is exact.
+    # http: two checks against the SAME url share one fetch.
     class _CountingHandler(http.server.BaseHTTPRequestHandler):
         hits = {"n": 0}
 
@@ -673,31 +604,60 @@ def run_T_CACHE():
     try:
         url = f"http://127.0.0.1:{port}/health"
         cache3: dict = {}
-        rh1 = run("http", {"url": url, "expect_status": 200}, substrate_cache=cache3)
-        rh2 = run("http", {"url": url, "expect_status": 404}, substrate_cache=cache3)
+        rh1 = run("http", {"url": url}, substrate_cache=cache3)
+        rh2 = run("http", {"url": url}, substrate_cache=cache3)
         check("T_CACHE_HTTP_ONE_FETCH", _CountingHandler.hits["n"] == 1,
               f"fetched {_CountingHandler.hits['n']} times")
-        check("T_CACHE_HTTP_INDEPENDENT_PASS", rh1.outcome == "pass", rh1.outcome)
-        check("T_CACHE_HTTP_INDEPENDENT_FAIL", rh2.outcome == "fail", rh2.outcome)
+        check("T_CACHE_HTTP_BOTH_SEE_REPLY",
+              rh1.outcome == "REPLY" and rh2.outcome == "REPLY" and rh1.reply == rh2.reply,
+              f"{rh1.reply!r} vs {rh2.reply!r}")
     finally:
         srv.shutdown()
         srv.server_close()
 
 
-def run_T_STATE():
-    print("\nT_STATE — outcome/state mapping")
-    check("T_STATE_PASS", checks.state_for("pass", "unchecked") == "passing")
-    check("T_STATE_FAIL", checks.state_for("fail", "passing") == "failing")
-    check("T_STATE_UNVERIFIABLE_KEEPS", checks.state_for("unverifiable_here", "passing") == "passing")
-    check("T_STATE_ERROR_KEEPS", checks.state_for("error", "unchecked") == "unchecked")
+# ---------------------------------------------------------------------------
+# judged — stored, never executed without a model key
+# ---------------------------------------------------------------------------
 
+def run_T_JUDGED():
+    print("\nT_JUDGED — a judgment check is stored, never run without a key")
     v = checks.validate_spec("judged", {"question": "is the gate off by default in the daemon?",
                                         "evidence": ["docs/THE-LOOP.md"]})
+    check("T_JUDGED_STORED_ADVISED", v.ok and any("never executed" in a for a in v.advisories),
+          str(v.advisories))
     r = checks.run_check("judged", v.normalized)
-    check("T_STATE_JUDGED_STORED_NOT_RUN", r.outcome == "unverifiable_here", r.outcome)
+    check("T_JUDGED_NOT_RUN_IS_UNREACHABLE", r.outcome == "UNREACHABLE", r.outcome)
+    check("T_JUDGED_NO_REPLY_WITHOUT_A_KEY", r.reply is None, repr(r.reply))
 
-    v = checks.validate_spec("judged", {"question": "is it good?"})
-    check("T_STATE_JUDGED_NEEDS_EVIDENCE", not v.ok and "evidence" in (v.reason or ""), v.reason)
+    v2 = checks.validate_spec("judged", {"question": "is it good?"})
+    check("T_JUDGED_NEEDS_EVIDENCE", not v2.ok and "evidence" in (v2.reason or ""), v2.reason)
+
+
+# ---------------------------------------------------------------------------
+# canonical() and derive_state()
+# ---------------------------------------------------------------------------
+
+def run_T_CANON():
+    print("\nT_CANON — canonical form (§5's two rules)")
+    check("T_CANON_CRLF", checks.canonical("a\r\nb\r\n") == "a\nb\n")
+    check("T_CANON_CR", checks.canonical("a\rb") == "a\nb")
+    check("T_CANON_MULTI_TRAILING_COLLAPSED", checks.canonical("a\n\n\n") == "a\n")
+    check("T_CANON_NO_TRAILING_ADDED", checks.canonical("a") == "a")
+    check("T_CANON_EMPTY", checks.canonical("") == "" and checks.canonical(None) == "")
+    check("T_CANON_NOTHING_ELSE_TRIMMED", checks.canonical("  a  \n") == "  a  \n")
+
+
+def run_T_DERIVE():
+    print("\nT_DERIVE — derive_state (§5's six-state tree)")
+    d = checks.derive_state
+    check("T_DERIVE_UNREACHABLE", d("UNREACHABLE", None, None) == "not_on_this_machine")
+    check("T_DERIVE_ABSENT", d("ABSENT", None, None) == "gone")
+    check("T_DERIVE_BASELINE", d("REPLY", "x", None) == "baseline")
+    check("T_DERIVE_SAME", d("REPLY", "x", {"outcome": "REPLY", "reply": "x"}) == "same")
+    check("T_DERIVE_DIFFERENT", d("REPLY", "y", {"outcome": "REPLY", "reply": "x"}) == "different")
+    check("T_DERIVE_EPOCH_AFTER_GONE",
+          d("REPLY", "x", {"outcome": "ABSENT", "reply": None}) == "baseline")
 
 
 # ---------------------------------------------------------------------------
@@ -714,7 +674,9 @@ def main():
     run_T_SCOPE()
     run_T_SCRUB()
     run_T_CACHE()
-    run_T_STATE()
+    run_T_JUDGED()
+    run_T_CANON()
+    run_T_DERIVE()
 
     total = len(PASSES) + len(FAILURES)
     print(f"\n{'=' * 60}")
