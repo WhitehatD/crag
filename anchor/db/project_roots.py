@@ -101,6 +101,64 @@ def resolve_root(conn: sqlite3.Connection, project: Optional[str]) -> Optional[P
     return None
 
 
+def project_for_path(conn: sqlite3.Connection, path: str) -> Optional[str]:
+    """The reverse of `resolve_root`: given a directory on THIS device, which
+    project slug's root contains it? Same two-tier resolution, same doctrine
+    ("no hardcoded slugs or paths" — see module docstring) — this function is
+    what makes that doctrine actually hold for callers that only have a path
+    (a hook firing from a cwd), not a slug. Longest-matching-root wins, so a
+    project nested inside another project's directory resolves to the more
+    specific one.
+
+    Added 2026-08-25: this direction previously did not exist, so a
+    UserPromptSubmit hook could not ask crag "which project am I in" and fell
+    back to a hand-maintained path->slug table baked into a personal dotfile
+    — exactly the anti-pattern this module's own docstring already forbade."""
+    target = _normalize_root(path) or (Path(path) if path else None)
+    if target is None:
+        return None
+    try:
+        target = target.resolve()
+    except OSError:
+        pass
+
+    best_slug: Optional[str] = None
+    best_len = -1
+
+    for slug, raw in _load_overrides().items():
+        root = _normalize_root(raw)
+        if root is None:
+            continue
+        try:
+            root = root.resolve()
+        except OSError:
+            pass
+        if target == root or root in target.parents:
+            depth = len(root.parts)
+            if depth > best_len:
+                best_len, best_slug = depth, slug
+
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT project, cwd FROM session_meta "
+            "WHERE project IS NOT NULL AND project != '' "
+            "AND cwd IS NOT NULL AND cwd != '' "
+            "ORDER BY last_seen_at DESC LIMIT 500"
+        ).fetchall()
+    except sqlite3.Error:
+        rows = []
+    for project, cwd in rows:
+        root = _normalize_root(cwd)
+        if root is None:
+            continue
+        if target == root or root in target.parents:
+            depth = len(root.parts)
+            if depth > best_len:
+                best_len, best_slug = depth, str(project)
+
+    return best_slug
+
+
 def project_for_claim(conn: sqlite3.Connection, claim_id: int) -> Optional[str]:
     """The project slug a claim inherits from its parent insight (or a
     rule-marked insight — migration 037 collapsed `principles` into
