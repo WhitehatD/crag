@@ -38,7 +38,17 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-from lifecycle import _utcnow_iso  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+
+
+def _utcnow_iso() -> str:
+    """Canonical TEXT timestamp: offset-aware UTC ISO-8601 ('T' separator).
+    NEVER SQLite datetime('now') in write statements — its space-separated
+    naive format sorts before ISO-T lexically and corrupts same-day
+    comparisons/orderings. (Was imported from db/lifecycle.py, deleted
+    2026-08-26 along with the age-based decay loop it otherwise housed —
+    this one function moved local rather than orphaning three importers.)"""
+    return datetime.now(timezone.utc).isoformat()
 
 # ---------------------------------------------------------------------------
 # Schema gate constants

@@ -1,10 +1,10 @@
-"""crag-anchor scoring & lifecycle constants — SINGLE SOURCE OF TRUTH (WS2 T6).
+"""crag-anchor scoring constants — SINGLE SOURCE OF TRUTH (WS2 T6).
 
-Every tunable that governs how the engine ranks, verifies, promotes, decays,
-dedups, and grounds knowledge lived scattered across engine_daemon.py (3×
-duplicated hybrid weights + inline formula strings) and engine-cli.py (decay
-factor/window). This module collects them so a change lands in exactly one
-place and the daemon, the operator CLI, and the cron jobs all agree.
+Every tunable that governs how the engine ranks, verifies, promotes, and
+dedups knowledge lived scattered across engine_daemon.py (3× duplicated
+hybrid weights + inline formula strings) and engine-cli.py. This module
+collects them so a change lands in exactly one place and the daemon and the
+operator CLI agree.
 
 Honesty tags on every constant:
   measured              — value backed by logged/measured evidence in the engine.
@@ -13,7 +13,19 @@ Honesty tags on every constant:
 Do NOT add behaviour here. This is data only. Importers:
   - apps/daemon/engine_daemon.py  (path-inserts db/ — see its sys.path.insert)
   - db/engine-cli.py              (same dir)
-  - db/lifecycle.py              (decay + resolvability share these)
+
+Time-based confidence DECAY (DECAY_FACTOR/DECAY_WINDOW_DAYS/DECAY_FLOOR/
+DECAY_PRINCIPLE_FLAG_DAYS, and their sole consumer db/lifecycle.py) was
+REMOVED 2026-08-26 — a weekly scheduled loop silently shrinking confidence
+by age directly contradicted THE-LOOP.md:158 ("Nothing expires. Age is not
+evidence.") and Rule 2 ("nothing is in charge... no scheduler or
+truth-policy layer"). ~44% of the corpus (1,900+/4,349 insights) already
+carried a decayed value; archived to
+_archive/crag-dumps/049_pre_decay_removal_confidence_snapshot.json before
+removal. VERIFY_*_UP/DOWN below is a DIFFERENT, non-decaying mechanism —
+an explicit evidence-triggered confidence update (agent calls
+`verify(id, status)` after acting on a claim), not a scheduled age-based
+mutation, and is unaffected by this removal.
 """
 from __future__ import annotations
 
@@ -47,16 +59,6 @@ STALE_STATUS_FLOOR: float = 0.30   # unvalidated-heuristic
 # ---------------------------------------------------------------------------
 PROMOTE_SEED_CONFIDENCE: float = 0.90  # unvalidated-heuristic — manual/auto promote + distill seed
 
-# ---------------------------------------------------------------------------
-# Decay (WS2 T2): trust must be able to FALL. Weekly loop + CLI share db/lifecycle.
-#   active insight, not recalled in DECAY_WINDOW_DAYS, not promoted →
-#   confidence *= DECAY_FACTOR (floored at DECAY_FLOOR). Principles NOT decayed.
-# ---------------------------------------------------------------------------
-DECAY_FACTOR: float = 0.90        # unvalidated-heuristic — multiplicative shrink
-DECAY_WINDOW_DAYS: int = 60       # unvalidated-heuristic — recall recency window
-DECAY_FLOOR: float = 0.10         # unvalidated-heuristic — never decay below this
-# Principle re-verify nudge window (CLI flags stale principles, does not decay them)
-DECAY_PRINCIPLE_FLAG_DAYS: int = 90  # unvalidated-heuristic
 
 # ---------------------------------------------------------------------------
 # Dedup guard (save_insight cosine gate)

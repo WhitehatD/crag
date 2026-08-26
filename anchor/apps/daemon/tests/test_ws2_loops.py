@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""WS2 "close the loops" test suite — T1/T2/T3b/T3c/T3d/T7a/T4b.
+"""WS2 "close the loops" test suite — T1/T3b/T3c/T3d/T7a/T4b.
+
+T2 (age-based confidence decay) removed 2026-08-26 — see the retirement
+comment in the body where its test block used to be, and
+docs/THE-LOOP.md:158.
 
 Standalone (no pytest — mirrors apps/mcp/tests/test_mcp_smoke.py style).
 Runs the daemon FastAPI app via TestClient against a THROWAWAY temp DB whose
@@ -78,8 +82,6 @@ daemon.DB_PATH = Path(TEMP_DB)  # get_db() reads the module global
 from fastapi.testclient import TestClient  # noqa: E402
 client = TestClient(daemon.app)  # no context manager => no lifespan/model/loops
 
-import lifecycle  # noqa: E402  (daemon put db/ on sys.path)
-
 
 def db() -> sqlite3.Connection:
     conn = sqlite3.connect(TEMP_DB)
@@ -127,47 +129,19 @@ def seed_insight(conn, content="x", project="infra", conf=0.5, verify_count=0,
 # never a side effect of /verify_insight. See engine_daemon.py's
 # _do_verify_insight and _do_promote_insight docstrings for the full story.
 
-# ===========================================================================
-print("\n== T2: decay function ==")
-conn = db()
-d_old = seed_insight(conn, "T2 old never recalled", conf=0.8, created_ago_days=90)
-d_recent = seed_insight(conn, "T2 recalled recently", conf=0.8, created_ago_days=90, last_recalled_ago_days=5)
-d_promoted = seed_insight(conn, "T2 promoted exempt", conf=0.8, created_ago_days=90, promoted_to=1)
-d_floor = seed_insight(conn, "T2 at floor", conf=0.1, created_ago_days=90)
-d_near_floor = seed_insight(conn, "T2 near floor", conf=0.105, created_ago_days=90)
-d_old_recall = seed_insight(conn, "T2 recalled long ago", conf=0.5, created_ago_days=200, last_recalled_ago_days=90)
-
-res_dry = lifecycle.decay_insights(conn, dry_run=True)
-vals_after_dry = {r["id"]: r["confidence"] for r in conn.execute(
-    "SELECT id, confidence FROM insights WHERE id IN (?,?,?,?,?,?)",
-    (d_old, d_recent, d_promoted, d_floor, d_near_floor, d_old_recall)).fetchall()}
-check("T2 dry-run mutates nothing", abs(vals_after_dry[d_old] - 0.8) < 1e-9, f"{vals_after_dry}")
-check("T2 dry-run reports the right ids",
-      set(res_dry["ids"]) & {d_old, d_near_floor, d_old_recall} == {d_old, d_near_floor, d_old_recall}
-      and d_recent not in res_dry["ids"] and d_promoted not in res_dry["ids"] and d_floor not in res_dry["ids"],
-      f"ids={res_dry['ids']}")
-
-res_live = lifecycle.decay_insights(conn, dry_run=False)
-conn.commit()
-vals = {r["id"]: r["confidence"] for r in conn.execute(
-    "SELECT id, confidence FROM insights WHERE id IN (?,?,?,?,?,?)",
-    (d_old, d_recent, d_promoted, d_floor, d_near_floor, d_old_recall)).fetchall()}
-check("T2 old unrecalled decays 0.8 -> 0.72", abs(vals[d_old] - 0.72) < 1e-9, f"{vals[d_old]}")
-check("T2 recently-recalled untouched", abs(vals[d_recent] - 0.8) < 1e-9, f"{vals[d_recent]}")
-check("T2 promoted exempt", abs(vals[d_promoted] - 0.8) < 1e-9, f"{vals[d_promoted]}")
-check("T2 at-floor untouched", abs(vals[d_floor] - 0.1) < 1e-9, f"{vals[d_floor]}")
-check("T2 near-floor floors at 0.1", abs(vals[d_near_floor] - 0.1) < 1e-9, f"{vals[d_near_floor]}")
-check("T2 stale-recall decays too", abs(vals[d_old_recall] - 0.45) < 1e-9, f"{vals[d_old_recall]}")
-
-# daemon-side run writes ONE audit summary row
-res_daemon = daemon._run_decay_once() if hasattr(daemon, "_run_decay_once") else daemon._do_decay_run()
-conn2 = db()
-adecay = conn2.execute("SELECT COUNT(*) c FROM operator_audit_log WHERE actor='auto-decay'").fetchone()["c"]
-check("T2 daemon decay run writes one 'auto-decay' audit row", adecay == 1, f"count={adecay} res={res_daemon}")
-check("T2 daemon second run idempotent-ish (nothing left to decay this window)",
-      res_daemon.get("ok", True) is not False, f"{res_daemon}")
-conn2.close()
-conn.close()
+# T2 (age-based confidence decay: lifecycle.decay_insights + daemon
+# _run_decay_once/_decay_loop) DELETED 2026-08-26. The weekly loop
+# multiplied every non-recalled insight's confidence by 0.90 every 60
+# days, silently, forever -- a scheduled truth-policy mutation THE-LOOP.md
+# (docs/THE-LOOP.md:158, "Nothing expires. Age is not evidence.") and its
+# Rule 2 ("nothing is in charge... no scheduler or truth-policy layer")
+# both explicitly forbid. Measured before cutting it: ~44% of the live
+# corpus (1,900+/4,349 insights) already carried a value shrunk by this
+# loop rather than by any evidence. db/lifecycle.py had no other content
+# and was deleted outright; the one non-decay utility it also housed
+# (_utcnow_iso) moved local to its three importers (checks_store.py,
+# disposition.py, write_gate.py). Pre-removal confidence snapshot:
+# _archive/crag-dumps/049_pre_decay_removal_confidence_snapshot.json.
 
 # 2026-08-04: T3a (falsifier_resolvable resolvability predicate) deleted --
 # lifecycle.falsifier_resolvable no longer exists, retired with the rest of

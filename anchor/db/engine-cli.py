@@ -50,11 +50,10 @@ DB_PATH = DB_DIR / "engine.db"
 SCHEMA_PATH = DB_DIR / "schema.sql"
 
 # WS2 T2 — crag-anchor-cli lives in db/, so db/ is on sys.path[0] when run as a script;
-# ensure it's importable even if invoked oddly. Shares the decay rule with the daemon.
+# ensure it's importable even if invoked oddly.
 if str(DB_DIR) not in sys.path:
     sys.path.insert(0, str(DB_DIR))
-import lifecycle  # noqa: E402 — decay_insights (shared with daemon _decay_loop)
-import scoring  # noqa: E402 — WS2 T6: single source of scoring/lifecycle constants
+import scoring  # noqa: E402 — WS2 T6: single source of scoring constants
 
 
 def _utcnow_iso() -> str:
@@ -1774,75 +1773,15 @@ def cmd_backfill_graph_v2(args):
     }))
 
 
-def cmd_decay(args):
-    """Decay confidence of insights not recalled recently.
-
-    WS2 T2 — the insight-decay rule now lives in db/lifecycle.py, SHARED with the
-    daemon's weekly _decay_loop (one implementation, two callers). Behavioral
-    change vs the old inline copy: promoted insights (promoted_to NOT NULL) are
-    exempt — their trust lives in the principle. Principle flagging (pending
-    events for re-verification) remains CLI-only below.
-    """
-    project = args.project
-    dry_run = args.dry_run
-    insight_days = args.insight_days
-    principle_days = args.principle_days
-
-    conn = get_db()
-
-    decay_res = lifecycle.decay_insights(
-        conn, project=project, window_days=insight_days, dry_run=dry_run,
-    )
-    decayed_count = decay_res["decayed_insights"]
-    dry_run_details = decay_res.get("preview", [])
-
-    # Flag stale principles (rule-marked insights, migration 037; no recall
-    # in principle_days)
-    principles_flagged = 0
-    if project:
-        p_rows = conn.execute(
-            """SELECT p.id, p.content, p.updated_at
-               FROM insights p
-               WHERE p.is_rule = 1 AND p.project = ?
-                 AND p.updated_at < datetime('now', ? )""",
-            (project, f"-{principle_days} days"),
-        ).fetchall()
-    else:
-        p_rows = conn.execute(
-            """SELECT p.id, p.content, p.updated_at
-               FROM insights p
-               WHERE p.is_rule = 1 AND p.updated_at < ?""",
-            ((datetime.now(timezone.utc) - timedelta(days=principle_days)).isoformat(),),
-        ).fetchall()
-
-    for p_row in p_rows:
-        if not dry_run:
-            # Add a pending event to flag this principle for re-verification
-            conn.execute(
-                """INSERT OR IGNORE INTO pending_events
-                   (project, source, event_type, summary, payload, priority)
-                   VALUES (?, 'engine-decay', 'principle_re_verify', ?, ?, 'normal')""",
-                (
-                    project,
-                    f"Principle #{p_row['id']} has not been updated in {principle_days}+ days",
-                    json.dumps({"principle_id": p_row["id"], "content_preview": p_row["content"][:80]}),
-                ),
-            )
-        principles_flagged += 1
-
-    if not dry_run:
-        conn.commit()
-    conn.close()
-
-    result = {
-        "ok": True,
-        "dry_run": dry_run,
-        "decayed_insights": decayed_count,
-        "principles_flagged": principles_flagged,
-    }
-    if dry_run and dry_run_details:
-        result["preview"] = dry_run_details
-    print(json.dumps(result))
+# cmd_decay (age-based confidence decay + a time-based principle re-verify
+# nudge) was REMOVED 2026-08-26. Both halves were the same class of thing
+# THE-LOOP forbids: a scheduled truth-policy mutation running on age alone,
+# not on any check ever actually asking the world again. THE-LOOP.md:158
+# ("Nothing expires. Age is not evidence.") and Rule 2 ("nothing is in
+# charge... no scheduler or truth-policy layer") both rule it out; build
+# order item 11 names "decay" explicitly as a standalone verb to retire.
+# Pre-removal confidence values archived to
+# _archive/crag-dumps/049_pre_decay_removal_confidence_snapshot.json.
 
 
 def cmd_distill_candidates(args):
@@ -2678,13 +2617,6 @@ def main():
     p = sub.add_parser("supersede-chain", help="Walk supersede chain; return canonical (live) ID")
     p.add_argument("id", type=int, help="Insight ID")
 
-    # Phase 4 Lifecycle & Hygiene
-    p = sub.add_parser("decay")
-    p.add_argument("--project", default=None, help="Limit to a specific project")
-    p.add_argument("--dry-run", action="store_true", help="Show what would be decayed without changing the DB")
-    p.add_argument("--insight-days", type=int, default=60, help="Days without recall before decaying insight confidence")
-    p.add_argument("--principle-days", type=int, default=90, help="Days without update before flagging principle for re-verification")
-
     p = sub.add_parser("distill-candidates")
     p.add_argument("--project", required=True, help="Project to scan")
     p.add_argument("--threshold", type=float, default=0.85, help="Cosine similarity threshold (default: 0.85)")
@@ -2748,8 +2680,7 @@ def main():
         "backfill-embeddings": cmd_backfill_embeddings,
         # Phase 3 Hot Insights
         "hot-insights": cmd_hot_insights,
-        # Phase 4 Lifecycle & Hygiene
-        "decay": cmd_decay,
+        # Phase 4 Hygiene
         "distill-candidates": cmd_distill_candidates,
         "suggest-tags": cmd_suggest_tags,
         # Staging salvage

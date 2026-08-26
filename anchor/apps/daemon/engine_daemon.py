@@ -91,8 +91,7 @@ except ImportError:
     _graph_v2_available = False
     def _normalize_entity(entity_type, raw_value):  # type: ignore[misc]
         return {"canonical": raw_value, "reject": False, "reason": None}
-import scoring  # WS2 T6 — single source of scoring/lifecycle constants
-import lifecycle  # WS2 T2/T3a — shared decay + falsifier-resolvability
+import scoring  # WS2 T6 — single source of scoring constants
 
 # Claim rollup is read-only: _claim_verdict + claim_rollup derive claim
 # liveness from existing `claims` rows, backing the console's Claims view and
@@ -1457,92 +1456,6 @@ def _do_recall_stats(project: Optional[str], days: int) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# WS2 T2 — Decay loop (trust must be able to fall)
-#
-# Weekly cadence. Applies the shared decay rule (db/lifecycle.decay_insights):
-# active, non-promoted insights not recalled in DECAY_WINDOW_DAYS → confidence
-# *= DECAY_FACTOR (floored). Principles are NOT decayed. Writes ONE summary row
-# to operator_audit_log per run (actor='auto-decay') so the mutation is auditable.
-# The no-op _cross_project_promotion_task was REMOVED (dead ceremony — the
-# candidates it merely logged remain visible via recall_stats).
-# ---------------------------------------------------------------------------
-
-DECAY_LOOP_INTERVAL_S = int(os.environ.get("CRAG_ANCHOR_DECAY_INTERVAL_S", str(7 * 86400)))  # weekly
-
-
-def _run_decay_once() -> dict:
-    """Blocking decay pass (all projects). Called in an executor by the loop."""
-    conn = get_db()
-    try:
-        res = lifecycle.decay_insights(conn, project=None, dry_run=False)
-        ids = res.get("ids", [])
-        # ONE audit summary row per run (never per-insight — keeps the log honest).
-        try:
-            conn.execute(
-                "INSERT INTO operator_audit_log (created_at, actor, action, target_class, target_id, payload, result, note) "
-                "VALUES (?, 'auto-decay', 'decay', 'insight', NULL, ?, 'ok', ?)",
-                (_utcnow_iso(), json.dumps({"count": len(ids), "ids": ids[:500],
-                             "factor": scoring.DECAY_FACTOR,
-                             "window_days": scoring.DECAY_WINDOW_DAYS}),
-                 f"decayed {len(ids)} insight(s)"),
-            )
-        except Exception as _aexc:
-            logger.debug("decay audit-log write skipped: %s", _aexc)
-        conn.commit()
-        return res
-    finally:
-        conn.close()
-
-
-def _seconds_since_last_decay() -> float | None:
-    """Age of the newest 'auto-decay' audit row (persistent last-run marker).
-
-    Returns None if decay has never run. The audit row is written on EVERY
-    decay pass (even count=0), so it is a reliable schedule marker across
-    daemon restarts — a sleep-first loop would never fire on a machine that
-    restarts more often than the interval (same dead-loop class WS2 fixed).
-    """
-    conn = get_db()
-    try:
-        row = conn.execute(
-            "SELECT created_at FROM operator_audit_log "
-            "WHERE actor='auto-decay' ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-    finally:
-        conn.close()
-    if not row or not row[0]:
-        return None
-    # created_at is TEXT in one of two formats: legacy SQLite
-    # 'YYYY-MM-DD HH:MM:SS' (space, naive-UTC) or ISO-T (offset/microseconds
-    # optional) — live corpora contain both, so parsing must accept either.
-    ts = datetime.fromisoformat(str(row[0]).replace(" ", "T").replace("Z", "+00:00"))
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
-    return (datetime.now(timezone.utc) - ts).total_seconds()
-
-
-async def _decay_loop():
-    """Weekly decay, restart-safe: runs on startup when overdue, else sleeps
-    the remainder of the interval (persistent marker = auto-decay audit row)."""
-    loop = asyncio.get_event_loop()
-    while True:
-        try:
-            since = await loop.run_in_executor(None, _seconds_since_last_decay)
-        except Exception as e:
-            logger.warning("decay_loop marker read failed: %s", e)
-            since = 0.0  # fail toward sleeping a full interval, not tight-looping
-        if since is None or since >= DECAY_LOOP_INTERVAL_S:
-            try:
-                res = await loop.run_in_executor(None, _run_decay_once)
-                logger.info("decay_loop: decayed %d insight(s)", res.get("decayed_insights", 0))
-            except Exception as e:
-                logger.warning("decay_loop failed: %s", e)
-            await asyncio.sleep(DECAY_LOOP_INTERVAL_S)
-        else:
-            await asyncio.sleep(DECAY_LOOP_INTERVAL_S - since)
-
-
-# ---------------------------------------------------------------------------
 # Lifespan
 # ---------------------------------------------------------------------------
 
@@ -1747,7 +1660,15 @@ async def lifespan(app: FastAPI):
         )
         asyncio.create_task(_retry_model_load_async())
     logger.info(f"daemon ready version={VERSION} port={PORT} model_loaded={_model_loaded}")
-    asyncio.create_task(_decay_loop())  # WS2 T2 — weekly confidence decay
+    # WS2 T2's weekly confidence-decay loop was REMOVED (2026-08-26): it
+    # multiplied every non-recalled insight's confidence by 0.90 every
+    # DECAY_WINDOW_DAYS, silently, forever — a scheduled truth-policy
+    # mutation THE-LOOP.md:158 explicitly forbids ("Nothing expires. Age is
+    # not evidence.") and Rule 2 separately forbids on its own terms
+    # ("nothing is in charge. No monitor, scheduler or truth-policy layer.").
+    # Pre-change confidence values archived to
+    # _archive/crag-dumps/049_pre_decay_removal_confidence_snapshot.json
+    # (4,349 rows) before this was touched.
     # THE-LOOP §5 retires the background re-verification sweep BY NAME
     # ("delete the background sweep") — there is no successor task here.
     # Refresh happens on delivery instead: every local check re-reads on
