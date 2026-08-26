@@ -14,10 +14,11 @@ in this order:
                                     # already created them) then 046 (drops
                                     # the old tables)
 
-ALWAYS run against a copy first, or confirm the dump exists:
-D:/playground/_archive/crag-dumps/045_assertions_v2_substrate.json (full
-schema + rows for assertions/assertion_runs/assertion_anchors, integrity
-checked before this script was written).
+ALWAYS run against a copy first, or confirm the dump exists: an
+operator-local archive OUTSIDE this repo entirely (not merely gitignored),
+045_assertions_v2_substrate.json -- full schema + rows for
+assertions/assertion_runs/assertion_anchors, integrity checked before this
+script was written.
 
 WHAT THIS DOES
 

@@ -32,10 +32,12 @@
 --
 -- Corpus: the operator's 492 live `assertions` rows (233 passing / 47
 -- failing / 212 never-run) plus 94,488 `assertion_runs` and 493
--- `assertion_anchors` were dumped in full (schema + rows) to
--- D:/playground/_archive/crag-dumps/045_assertions_v2_substrate.json before
--- this migration was authored, integrity-checked (row counts + column sets
--- against the live tables) -- same discipline as 041/042. The 492 CHECKS
+-- `assertion_anchors` were dumped in full (schema + rows) to an
+-- operator-local archive OUTSIDE this repo entirely (not merely
+-- gitignored -- see 041/042's own reasoning for why that distinction
+-- matters) before this migration was authored, integrity-checked (row
+-- counts + column sets against the live tables) -- same discipline as
+-- 041/042. The 492 CHECKS
 -- (the durable, questions-worth-keeping part) are backfilled into this
 -- schema by anchor/scripts/backfill-checks-v3-from-assertions-v2.py, run
 -- BY HAND once, BEFORE this file is applied (mirrors the 039/040 precedent:

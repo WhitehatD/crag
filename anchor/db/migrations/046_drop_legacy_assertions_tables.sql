@@ -34,8 +34,9 @@
 -- applying this file on any install that had live v2 data.
 --
 -- DUMP-THEN-DROP, same discipline as migration 042: full schema + every row
--- of all three tables dumped to
--- D:/playground/_archive/crag-dumps/045_assertions_v2_substrate.json,
+-- of all three tables dumped to an operator-local archive OUTSIDE this
+-- repo entirely (045_assertions_v2_substrate.json -- the same dump 045
+-- made before creating checks/check_lanes/check_results),
 -- integrity-checked (row counts + column sets matched the live tables)
 -- before this migration was allowed to run. That file, not this repo, is
 -- the record for these rows -- git history is the record for the code that
