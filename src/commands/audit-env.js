@@ -31,7 +31,7 @@ const { detectBranchStrategy, countFeatureBranches, detectCommitConvention, clas
 const { detectWorkspace } = require('../workspace/detect');
 const { enumerateMembers } = require('../workspace/enumerate');
 const { validateFlags } = require('../cli-args');
-const { START_CMD, END_CMD } = require('./hooks');
+const { START_CMD, END_CMD, RECALL_CMD } = require('./hooks');
 
 const G = '\x1b[32m';  // green
 const Y = '\x1b[33m';  // yellow
@@ -490,15 +490,18 @@ function diagnoseCragHooks(cwd) {
 
   const sessionStart = hasHook('SessionStart', START_CMD);
   const sessionEnd = hasHook('SessionEnd', END_CMD);
-  const installed = sessionStart && sessionEnd;
+  const recallInject = hasHook('UserPromptSubmit', RECALL_CMD);
+  const installed = sessionStart && sessionEnd && recallInject;
 
   checks.push({
     name: 'Claude Code: crag hooks installed',
     status: installed ? 'pass' : 'warn',
     detail: installed
-      ? 'SessionStart + SessionEnd wired in .claude/settings.json'
+      ? 'SessionStart + SessionEnd + UserPromptSubmit wired in .claude/settings.json'
       : settings
-        ? 'settings.json exists but crag hook entries are missing'
+        ? (sessionStart && sessionEnd
+            ? 'SessionStart + SessionEnd wired, but UserPromptSubmit (prompt-time recall) is missing -- re-run the installer to pick it up'
+            : 'settings.json exists but crag hook entries are missing')
         : 'no .claude/settings.json found',
     fix: installed ? null : "run 'crag hooks install'",
   });

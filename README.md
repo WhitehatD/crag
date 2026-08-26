@@ -116,6 +116,8 @@ crag hook install  # keep it in sync on every commit
 
 Coming from a legacy `.claude/governance.md`? `crag migrate` folds it into the fence-model `AGENTS.md` (with a banner, never deleting your file). Want a preview first? `crag analyze --dry-run` prints the inferred governance without writing a byte.
 
+Want the memory layer too? `crag init` runs the whole setup in one shot — analyze+compile, start the Anchor daemon, detect your harness (Claude Code / Codex CLI / Cursor by config shape), wire hooks and register the MCP server for real (`claude mcp add`, not just a printed hint), then self-tests the chain end-to-end. It's idempotent — re-run it any time, it reports "already configured" per step and never duplicates.
+
 ---
 
 ## Verified memory — unit tests for your agent's memory
@@ -158,6 +160,7 @@ Regenerated from `crag --help` (v1.0.0-alpha.1):
 | Command | What it does |
 |---|---|
 | `crag` | analyze + compile in one shot (auto-detects the project) |
+| `crag init` | One-shot setup: analyze+compile, start the memory daemon, detect your harness (Claude Code/Codex/Cursor), wire hooks + real MCP registration, self-test — idempotent, safe to re-run |
 | `crag analyze` | Infer gates from the repo → update the `AGENTS.md` gates fence (scaffolds one if none) |
 | `crag compile` | Always exactly `AGENTS.md` — there is no target concept anymore |
 | `crag compile --global` | Machine-global user layer → `~/.agents/AGENTS.md` |
@@ -171,7 +174,7 @@ Regenerated from `crag --help` (v1.0.0-alpha.1):
 | `crag memory up` / `status` / `down` | Manage the opt-in Anchor backend |
 | `crag up` / `--status` / `down` | Start / probe / stop the loop (anchor + gate) from a monorepo checkout |
 | `crag status` / `inbox` / `why <id>` | Verified-memory cockpit (needs Anchor) |
-| `crag hooks install` | Wire SessionStart/SessionEnd into `.claude/settings.json` |
+| `crag hooks install` | Wire SessionStart/SessionEnd/UserPromptSubmit into `.claude/settings.json` |
 | `crag workspace` | Monorepo map: workspace type, members, governance hierarchy |
 | `crag login` / `sync` / `team` | crag cloud: sync governance + verified-memory snapshots to [app.crag.sh](https://app.crag.sh) |
 | `crag sync push` / `crag sync pull` | Device↔cloud memory bridge: relay verified insights/principles through your org (see [memory-sync-v1](./anchor/docs/memory-sync-v1.md)) |

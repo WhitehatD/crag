@@ -2,7 +2,8 @@
 
 /**
  * Deterministic session lifecycle — `crag session-start` / `session-end` /
- * `crag hooks install` (design laws 1-2: prompts suggest, hooks enforce).
+ * `crag recall-inject` / `crag hooks install` (design laws 1-2: prompts
+ * suggest, hooks enforce).
  *
  * Pins the load-bearing contracts:
  *  - --hook mode emits the EXACT Claude Code SessionStart hook JSON on stdout.
@@ -10,6 +11,8 @@
  *    broken hook must never break the user's session).
  *  - plain mode with a dead daemon prints the friendly hint and exits 1.
  *  - hooks install MERGES into .claude/settings.json (a clobber is a bug).
+ *  - recall-inject --hook emits PLAIN TEXT (not a JSON envelope) — the
+ *    UserPromptSubmit contract differs from SessionStart's.
  */
 
 const assert = require('assert');
@@ -49,6 +52,22 @@ function runCrag(args, env = {}) {
     encoding: 'utf-8',
     timeout: 15000,
     stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, CRAG_NO_UPDATE_CHECK: '1', NO_COLOR: '1', ...env },
+  });
+  return {
+    rc: r.status ?? (r.error ? 1 : 0),
+    stdout: (r.stdout || '').toString(),
+    stderr: (r.stderr || '').toString(),
+  };
+}
+
+/** Same as runCrag, but feeds `stdinInput` on the child's stdin — needed for
+ * --hook commands that read the harness's JSON payload (recall-inject). */
+function runCragStdin(args, stdinInput, env = {}) {
+  const r = spawnSync('node', [CRAG_BIN, ...args], {
+    encoding: 'utf-8',
+    timeout: 15000,
+    input: stdinInput,
     env: { ...process.env, CRAG_NO_UPDATE_CHECK: '1', NO_COLOR: '1', ...env },
   });
   return {
@@ -104,14 +123,38 @@ test('hookJson: emits the exact Claude Code SessionStart hook shape', () => {
   });
 });
 
+test('renderPromptContext: renders project + global blocks, truncates long content', () => {
+  const { renderPromptContext } = require('../src/commands/recall-inject');
+  const longContent = 'x'.repeat(200);
+  const text = renderPromptContext({
+    project: 'crag',
+    project_hits: [{ id: 1, type: 'decision', content: longContent }],
+    global_hits: [{ id: 2, project: 'infra', content: 'short note' }],
+    global_min_score: 0.3,
+  });
+  assert.ok(text.startsWith('[crag/crag] memory for this prompt:'));
+  assert.ok(text.includes('[decision 1] '));
+  assert.ok(text.includes('x'.repeat(150) + '...'), 'content over 150 chars must be truncated');
+  assert.ok(text.includes('[crag/elsewhere] scored above 0.3 from other projects:'));
+  assert.ok(text.includes('[infra 2] short note'));
+  assert.ok(!text.includes('\x1b['), 'prompt context must be ANSI-free (injected into agent context)');
+});
+
+test('renderPromptContext: no hits -> empty string (nothing injected)', () => {
+  const { renderPromptContext } = require('../src/commands/recall-inject');
+  const text = renderPromptContext({ project: 'crag', project_hits: [], global_hits: [], global_min_score: 0.3 });
+  assert.strictEqual(text, '');
+});
+
 // ── mergeHooks (the clobber guard) ──────────────────────────────────────
 
-test('mergeHooks: fresh object gains both events', () => {
-  const { mergeHooks, START_CMD, END_CMD } = require('../src/commands/hooks');
+test('mergeHooks: fresh object gains all three events', () => {
+  const { mergeHooks, START_CMD, END_CMD, RECALL_CMD } = require('../src/commands/hooks');
   const { settings, changed } = mergeHooks({});
   assert.strictEqual(changed, true);
   assert.strictEqual(settings.hooks.SessionStart[0].hooks[0].command, START_CMD);
   assert.strictEqual(settings.hooks.SessionEnd[0].hooks[0].command, END_CMD);
+  assert.strictEqual(settings.hooks.UserPromptSubmit[0].hooks[0].command, RECALL_CMD);
 });
 
 test('mergeHooks: preserves unrelated keys, events, and existing entries', () => {
@@ -186,6 +229,31 @@ test('session-end plain with dead daemon: friendly hint, exit 1', () => {
   assert.ok(r.stderr.includes('crag memory up'), `expected down-hint, got: ${r.stderr}`);
 });
 
+test('recall-inject --hook with dead daemon: SILENT, exit 0 (fail-open)', () => {
+  const stdin = JSON.stringify({ user_prompt: 'what does the daemon port config say right now', cwd: process.cwd() });
+  const r = runCragStdin(['recall-inject', '--hook'], stdin, { CRAG_ANCHOR_URL: DEAD_URL });
+  assert.strictEqual(r.rc, 0, `expected exit 0, got ${r.rc}: ${r.stderr}`);
+  assert.strictEqual(r.stdout.trim(), '', `expected empty stdout, got: ${r.stdout}`);
+});
+
+test('recall-inject --hook with a too-short prompt: SILENT, exit 0 (no daemon call needed)', () => {
+  const stdin = JSON.stringify({ user_prompt: 'yes', cwd: process.cwd() });
+  // Dead URL too -- if this reached the network it would hang past the short
+  // prompt guard, proving the guard fires before any fetch is attempted.
+  const r = runCragStdin(['recall-inject', '--hook'], stdin, { CRAG_ANCHOR_URL: DEAD_URL });
+  assert.strictEqual(r.rc, 0);
+  assert.strictEqual(r.stdout.trim(), '');
+});
+
+test('recall-inject --hook accepts the legacy `.prompt` field as a fallback', () => {
+  // API-drift guard: memory-inject.sh's own history records this exact field
+  // rename silently killing prompt-time recall for weeks. `.user_prompt` is
+  // read first (see the other tests); this pins the fallback still works.
+  const stdin = JSON.stringify({ prompt: 'what does the daemon port config say right now', cwd: process.cwd() });
+  const r = runCragStdin(['recall-inject', '--hook'], stdin, { CRAG_ANCHOR_URL: DEAD_URL });
+  assert.strictEqual(r.rc, 0, `expected exit 0, got ${r.rc}: ${r.stderr}`);
+});
+
 // ── CLI behavior against a live (mock) daemon ───────────────────────────
 
 const START_PAYLOAD = {
@@ -202,6 +270,12 @@ const START_PAYLOAD = {
   last_session: { date: '2026-07-16', accomplished: 'shipped', next_steps: null },
 };
 const END_PAYLOAD = { ok: true, recorded: true, captured_today: 3, verified_today: 1, promoted_today: 2 };
+const RECALL_PAYLOAD = {
+  project: 'crag',
+  project_hits: [{ id: 42, type: 'architecture', content: 'the daemon binds 127.0.0.1:8786' }],
+  global_hits: [],
+  global_min_score: 0.3,
+};
 
 // The mock daemon MUST run out-of-process: runCrag uses spawnSync, which blocks
 // this process's event loop, so an in-process http server could never accept the
@@ -216,11 +290,13 @@ function startMockDaemon() {
 const http = require('http');
 const START = ${JSON.stringify(START_PAYLOAD)};
 const END = ${JSON.stringify(END_PAYLOAD)};
+const RECALL = ${JSON.stringify(RECALL_PAYLOAD)};
 const srv = http.createServer((req, res) => {
   let b = ''; req.on('data', c => b += c); req.on('end', () => {
     res.setHeader('content-type', 'application/json');
     if (req.url.startsWith('/session/start')) return res.end(JSON.stringify(START));
     if (req.url.startsWith('/session/end')) return res.end(JSON.stringify(END));
+    if (req.url.startsWith('/recall_for_prompt')) return res.end(JSON.stringify(RECALL));
     res.statusCode = 404; res.end('{}');
   });
 });
@@ -285,6 +361,23 @@ const lifecycleTestsDone = (async () => {
     assert.strictEqual(r.stdout.trim(), '');
   });
 
+  await testAsync('recall-inject --hook against live daemon: PLAIN TEXT on stdout, not a JSON envelope', async () => {
+    const stdin = JSON.stringify({ user_prompt: 'what does the daemon port config say right now', cwd: process.cwd() });
+    const r = runCragStdin(['recall-inject', '--hook'], stdin, { CRAG_ANCHOR_URL: url });
+    assert.strictEqual(r.rc, 0, r.stderr);
+    // UserPromptSubmit's contract is plain text injected verbatim -- unlike
+    // SessionStart, there is no hookSpecificOutput envelope to parse.
+    assert.throws(() => JSON.parse(r.stdout), 'must not be JSON');
+    assert.ok(r.stdout.includes('[crag/crag] memory for this prompt:'), r.stdout);
+    assert.ok(r.stdout.includes('[architecture 42] the daemon binds 127.0.0.1:8786'), r.stdout);
+  });
+
+  await testAsync('recall-inject plain mode: positional prompt arg against live daemon', async () => {
+    const r = runCrag(['recall-inject', 'what does the daemon port config say right now'], { CRAG_ANCHOR_URL: url });
+    assert.strictEqual(r.rc, 0, r.stderr);
+    assert.ok(r.stdout.includes('[crag/crag] memory for this prompt:'), r.stdout);
+  });
+
   try { child.kill(); } catch { /* already gone */ }
   try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort */ }
 })();
@@ -297,6 +390,7 @@ test('boundary: nothing under src/compile/ references the lifecycle files', () =
     const content = fs.readFileSync(path.join(compileDir, f), 'utf-8');
     assert.ok(!content.includes('commands/session'), `${f} must not import commands/session`);
     assert.ok(!content.includes('commands/hooks'), `${f} must not import commands/hooks`);
+    assert.ok(!content.includes('commands/recall-inject'), `${f} must not import commands/recall-inject`);
     assert.ok(!content.includes('cockpit-client'), `${f} must not import cockpit-client`);
   }
 });

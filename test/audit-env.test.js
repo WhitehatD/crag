@@ -323,7 +323,27 @@ test('audit --env: crag hooks warns when settings.json exists but lacks the crag
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('audit --env: crag hooks passes when SessionStart + SessionEnd are both wired', () => {
+test('audit --env: crag hooks passes only when SessionStart + SessionEnd + UserPromptSubmit are all wired', () => {
+  const dir = mkProject({
+    'README.md': 'x',
+    '.claude/settings.json': JSON.stringify({
+      hooks: {
+        SessionStart: [{ hooks: [{ type: 'command', command: 'crag session-start --hook' }] }],
+        SessionEnd: [{ hooks: [{ type: 'command', command: 'crag session-end --hook' }] }],
+        UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'crag recall-inject --hook' }] }],
+      },
+    }),
+  });
+  const report = runDiagnostics(dir);
+  assert.strictEqual(statusOf(report, 'Memory delivery (hooks)', 'Claude Code: crag hooks installed'), 'pass');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// Regression: an older crag installed only SessionStart/SessionEnd (before
+// recall-inject existed). Verification (2026-08-26) found audit --env gave
+// this a false green, reporting the upgrade path this feature exists to
+// serve as fully wired when prompt-time recall was silently missing.
+test('audit --env: crag hooks warns, names the gap, when SessionStart + SessionEnd are wired but UserPromptSubmit is missing', () => {
   const dir = mkProject({
     'README.md': 'x',
     '.claude/settings.json': JSON.stringify({
@@ -334,7 +354,10 @@ test('audit --env: crag hooks passes when SessionStart + SessionEnd are both wir
     }),
   });
   const report = runDiagnostics(dir);
-  assert.strictEqual(statusOf(report, 'Memory delivery (hooks)', 'Claude Code: crag hooks installed'), 'pass');
+  assert.strictEqual(statusOf(report, 'Memory delivery (hooks)', 'Claude Code: crag hooks installed'), 'warn');
+  const section = report.sections.find(s => s.title === 'Memory delivery (hooks)');
+  const check = section.checks.find(c => c.name === 'Claude Code: crag hooks installed');
+  assert.ok(/UserPromptSubmit.*missing/i.test(check.detail), check.detail);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

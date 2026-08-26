@@ -32,20 +32,24 @@ function looksLikeProject(cwd) {
 }
 
 /**
- * crag (no args) — auto-detect, analyze if needed, compile AGENTS.md.
+ * Shared step: analyze (if no governance source exists) + compile AGENTS.md.
+ * Extracted so `auto()` and `crag init` (src/commands/init.js) run the exact
+ * same underlying logic in-process — `init` orchestrates more steps around
+ * it (harness detection, daemon, MCP, hooks, self-test) but does not change
+ * what this step itself does or prints when analyze runs.
  *
- * The zero-friction onboarding experience:
- *   $ npx @whitehatd/crag
- *   Detected: Node 25 · TypeScript · Vitest · pnpm · GitHub Actions
- *   Generated: .claude/governance.md (34 lines)
- *   Compiled: AGENTS.md in 487ms
+ * The console-patching here (pass through ✓/✗/→ progress lines, suppress
+ * analyze's own header/footer) is load-bearing for `auto()`'s existing
+ * output shape — kept verbatim, just relocated.
+ *
+ * @param {string} cwd
+ * @param {{ dryRun?: boolean }} [opts]
+ * @returns {{ hadGovernance: boolean, source: object, content: string,
+ *   parsed: object, flat: object, gateCount: number, govLines: number,
+ *   sourceRel: string, written: string[], elapsed: number }}
  */
-function auto(args) {
-  validateFlags('auto', args, {
-    boolean: ['--dry-run'],
-  });
-  const dryRun = args.includes('--dry-run');
-  const cwd = process.cwd();
+function analyzeAndCompile(cwd, opts = {}) {
+  const dryRun = !!opts.dryRun;
   // AGENTS.md-as-source: the governance source is AGENTS.md (fence model) or
   // legacy .claude/governance.md for un-migrated repos.
   const { resolveSource } = require('../governance/agents-source');
@@ -105,6 +109,28 @@ function auto(args) {
 
   const elapsed = Date.now() - start;
 
+  return { hadGovernance, source, content, parsed, flat, gateCount, govLines, sourceRel, written, elapsed };
+}
+
+/**
+ * crag (no args) — auto-detect, analyze if needed, compile AGENTS.md.
+ *
+ * The zero-friction onboarding experience:
+ *   $ npx @whitehatd/crag
+ *   Detected: Node 25 · TypeScript · Vitest · pnpm · GitHub Actions
+ *   Generated: .claude/governance.md (34 lines)
+ *   Compiled: AGENTS.md in 487ms
+ */
+function auto(args) {
+  validateFlags('auto', args, {
+    boolean: ['--dry-run'],
+  });
+  const dryRun = args.includes('--dry-run');
+  const cwd = process.cwd();
+
+  const { hadGovernance, parsed, flat, gateCount, govLines, sourceRel, elapsed } =
+    analyzeAndCompile(cwd, { dryRun });
+
   // Step 3: Print summary
   const G = '\x1b[32m';  // green
   const B = '\x1b[1m';   // bold
@@ -157,4 +183,4 @@ function auto(args) {
   }
 }
 
-module.exports = { auto, looksLikeProject };
+module.exports = { auto, looksLikeProject, analyzeAndCompile };

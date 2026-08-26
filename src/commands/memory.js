@@ -111,50 +111,131 @@ const INSTALL_HINT = `crag Anchor is not installed (the \`crag-anchor\` CLI is n
 
   Then re-run: crag memory up`;
 
-async function up(cwd, args) {
+/**
+ * Daemon-start+poll primitive, factored out of `up()` so `crag init`
+ * (src/commands/init.js) can reuse it in-process without going through the
+ * `crag memory up` CLI surface. Returns a result object instead of calling
+ * cliError/process.exit — callers decide how to report failure.
+ *
+ * `opts.quiet` suppresses the progress lines (`starting crag-anchor ...`,
+ * the `/health` polling dots) — `crag memory up`'s own CLI behavior passes
+ * quiet:false and is unchanged; `crag init` passes quiet:true and reports
+ * its own summary line instead.
+ *
+ * @param {string} cwd
+ * @param {{ quiet?: boolean }} [opts]
+ * @returns {Promise<{ ok: true, url: string, version: string, modelLoaded: boolean, alreadyRunning: boolean }
+ *   | { ok: false, url: string, reason: 'not-installed'|'start-failed'|'timeout', detail?: string }>}
+ */
+async function ensureDaemonUp(cwd, opts = {}) {
+  const quiet = !!opts.quiet;
   const url = engineUrl(cwd);
 
-  // Already running? Then just make sure the repo is wired.
+  // Already running? Nothing to start.
   const pre = await getJson(url, '/health');
   if (pre && pre.ok) {
-    const cfgPath = registerConfig(cwd, args.includes('--force'));
-    console.log(`  engine already running at ${url} (version ${pre.version || '?'})`);
-    console.log(`  wired: ${path.relative(cwd, cfgPath)}`);
-    installLifecycleHooks(cwd);
-    printMcpHint();
-    return;
+    return { ok: true, url, version: pre.version || '?', modelLoaded: pre.model_loaded === true, alreadyRunning: true };
   }
 
   const version = engineCliVersion();
-  if (!version) cliError(INSTALL_HINT, EXIT_USER);
+  if (!version) return { ok: false, url, reason: 'not-installed' };
 
-  console.log(`  starting crag-anchor (${version}) ...`);
+  if (!quiet) console.log(`  starting crag-anchor (${version}) ...`);
   const start = spawnSync('crag-anchor', ['up', '--detach'], {
     encoding: 'utf-8', timeout: 60000, shell: process.platform === 'win32',
   });
   if (start.error || start.status !== 0) {
-    cliError(`crag-anchor up failed: ${(start.stderr || start.error && start.error.message || 'unknown error').trim()}`, EXIT_USER);
+    return {
+      ok: false, url, reason: 'start-failed',
+      detail: (start.stderr || (start.error && start.error.message) || 'unknown error').trim(),
+    };
   }
 
   // Poll /health until the model is loaded (first boot downloads/loads ~60s).
   const deadline = Date.now() + UP_WAIT_TOTAL_MS;
-  process.stdout.write('  waiting for /health ');
+  if (!quiet) process.stdout.write('  waiting for /health ');
   while (Date.now() < deadline) {
     const h = await getJson(url, '/health');
     if (h && h.ok) {
-      process.stdout.write('\n');
-      const cfgPath = registerConfig(cwd, args.includes('--force'));
-      console.log(`  engine up at ${url} (version ${h.version || '?'}, model_loaded=${h.model_loaded === true})`);
-      console.log(`  wired: ${path.relative(cwd, cfgPath)}`);
-      installLifecycleHooks(cwd);
-      printMcpHint();
-      return;
+      if (!quiet) process.stdout.write('\n');
+      return { ok: true, url, version: h.version || '?', modelLoaded: h.model_loaded === true, alreadyRunning: false };
     }
-    process.stdout.write('.');
+    if (!quiet) process.stdout.write('.');
     await new Promise((r) => setTimeout(r, UP_POLL_INTERVAL_MS));
   }
-  process.stdout.write('\n');
-  cliError(`engine did not become healthy at ${url} within ${UP_WAIT_TOTAL_MS / 1000}s — check \`crag-anchor logs\`.`, EXIT_USER);
+  if (!quiet) process.stdout.write('\n');
+  return { ok: false, url, reason: 'timeout' };
+}
+
+async function up(cwd, args) {
+  const result = await ensureDaemonUp(cwd, { quiet: false });
+  if (!result.ok) {
+    if (result.reason === 'not-installed') cliError(INSTALL_HINT, EXIT_USER);
+    else if (result.reason === 'start-failed') cliError(`crag-anchor up failed: ${result.detail}`, EXIT_USER);
+    else cliError(`engine did not become healthy at ${result.url} within ${UP_WAIT_TOTAL_MS / 1000}s — check \`crag-anchor logs\`.`, EXIT_USER);
+    return;
+  }
+
+  const cfgPath = registerConfig(cwd, args.includes('--force'));
+  if (result.alreadyRunning) {
+    console.log(`  engine already running at ${result.url} (version ${result.version})`);
+  } else {
+    console.log(`  engine up at ${result.url} (version ${result.version}, model_loaded=${result.modelLoaded})`);
+  }
+  console.log(`  wired: ${path.relative(cwd, cfgPath)}`);
+  installLifecycleHooks(cwd);
+  printMcpHint();
+}
+
+/**
+ * Scan a single directory for an executable named `name` (+ PATHEXT
+ * extensions on Windows). Config-shape presence check only — never spawns
+ * anything, so it's safe to use on a binary that would otherwise hang
+ * waiting on stdin (crag-anchor-mcp is an MCP stdio server).
+ */
+function findExecutableInDir(dir, name) {
+  const win = process.platform === 'win32';
+  const exts = win ? String(process.env.PATHEXT || '.EXE;.CMD;.BAT').split(';') : [''];
+  for (const ext of exts) {
+    const candidate = ext && !name.toLowerCase().endsWith(ext.toLowerCase()) ? path.join(dir, name + ext) : path.join(dir, name);
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+    } catch { /* ignore */ }
+  }
+  return null;
+}
+
+/** Resolve `name` against every directory on PATH. Returns the first match or null. */
+function commandExistsOnPath(name) {
+  const dirs = String(process.env.PATH || process.env.Path || '').split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    const found = findExecutableInDir(dir, name);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * Resolve the `crag-anchor-mcp` binary `crag init` should register with
+ * `claude mcp add`. Config-shape resolution only — never executes the
+ * candidate (it's an MCP stdio server; probing it with e.g. `--version`
+ * would hang waiting on stdin, not exit).
+ *
+ *   1. <cwd>/.venv/Scripts/crag-anchor-mcp.exe (win) or
+ *      <cwd>/.venv/bin/crag-anchor-mcp (posix) — the project-local venv
+ *      install, the documented source-checkout dev flow (see INSTALL_HINT).
+ *   2. crag-anchor-mcp resolved from PATH (a global/activated install).
+ *   3. null — not found; caller reports and skips, never throws.
+ *
+ * @param {string} cwd
+ * @returns {string|null}
+ */
+function resolveAnchorMcpBinary(cwd) {
+  const win = process.platform === 'win32';
+  const localName = win ? 'crag-anchor-mcp.exe' : 'crag-anchor-mcp';
+  const local = path.join(cwd, '.venv', win ? 'Scripts' : 'bin', localName);
+  if (fs.existsSync(local)) return local;
+  return commandExistsOnPath('crag-anchor-mcp');
 }
 
 async function status(cwd) {
@@ -193,18 +274,28 @@ function down() {
 }
 
 function printMcpHint() {
+  // Was `claude mcp add crag crag-mcp` -- the Node governance-tools gateway
+  // binary. Corrected 2026-08-26: `crag init` registers `crag-anchor-mcp`
+  // (Python, the actual memory server) under the SAME server name `crag`.
+  // Printing the old command here told users to overwrite a correct
+  // registration with the wrong binary under an identical name -- run it
+  // and `claude mcp add crag crag-mcp`'s real error was silent, since it
+  // just re-registers "crag" pointing somewhere else. `crag init` runs the
+  // real command for real (not a printed hint) with the right binary.
   console.log(`
-  Memory tools are now available through the crag-mcp gateway:
-    claude mcp add crag crag-mcp
+  Memory tools need an MCP registration to reach your harness. Run:
+    crag init
+  (wires the real crag-anchor-mcp server, hooks, and self-tests the chain)
   Verified principles compile into governance with:
     crag distill`);
 }
 
 /**
- * Wire the deterministic session lifecycle hooks (SessionStart/SessionEnd) into
- * .claude/settings.json once the engine is up. Idempotent + merge-safe. Prints
- * ONE line on success. Best-effort: a hook-install failure must not fail
- * `crag memory up` — the engine is already running, which is the point.
+ * Wire the deterministic session lifecycle hooks (SessionStart/SessionEnd/
+ * UserPromptSubmit) into .claude/settings.json once the engine is up.
+ * Idempotent + merge-safe. Prints ONE line on success. Best-effort: a
+ * hook-install failure must not fail `crag memory up` — the engine is
+ * already running, which is the point.
  */
 function installLifecycleHooks(cwd) {
   try {
@@ -238,4 +329,4 @@ async function memory(args) {
   cliError(`unknown subcommand \`${sub}\` — expected up | status | down | register`, EXIT_USER);
 }
 
-module.exports = { memory, engineUrl, registerConfig };
+module.exports = { memory, engineUrl, registerConfig, ensureDaemonUp, resolveAnchorMcpBinary };

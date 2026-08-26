@@ -11,11 +11,14 @@
  *   SessionStart → crag session-start --hook   (injects context via stdout JSON)
  *   SessionEnd   → crag session-end --hook     (fire-and-forget capture)
  *
+ *   UserPromptSubmit → crag recall-inject --hook (injects relevant memory via stdout)
+ *
  * MERGE semantics are load-bearing: we read the existing settings.json, deep-
- * merge our two hook entries into the `hooks.SessionStart` / `hooks.SessionEnd`
- * arrays WITHOUT clobbering any existing keys (permissions, other hooks, other
- * matchers), and atomic-write the result. Re-running is idempotent — a crag
- * entry is identified by its command string and never duplicated.
+ * merge our hook entries into the `hooks.SessionStart` / `hooks.SessionEnd` /
+ * `hooks.UserPromptSubmit` arrays WITHOUT clobbering any existing keys
+ * (permissions, other hooks, other matchers), and atomic-write the result.
+ * Re-running is idempotent — a crag entry is identified by its command
+ * string and never duplicated.
  *
  * NOT part of the deterministic compile path — like the cockpit/memory
  * commands, this is the opt-in harness-bridge layer. Nothing under
@@ -31,6 +34,7 @@ const { G, B, D, Y, X } = require('../colors');
 
 const START_CMD = 'crag session-start --hook';
 const END_CMD = 'crag session-end --hook';
+const RECALL_CMD = 'crag recall-inject --hook';
 
 /** The Claude Code hook entry shape: a matcher-group wrapping command hooks. */
 function hookEntry(command) {
@@ -38,12 +42,13 @@ function hookEntry(command) {
 }
 
 /**
- * Deep-merge our SessionStart/SessionEnd command hooks into an existing
- * settings object WITHOUT clobbering anything. Returns { settings, changed }.
+ * Deep-merge our SessionStart/SessionEnd/UserPromptSubmit command hooks into
+ * an existing settings object WITHOUT clobbering anything. Returns
+ * { settings, changed }.
  *
  * - Preserves every unrelated top-level key (permissions, env, model, …).
  * - Preserves every existing hook event and every existing entry within
- *   SessionStart / SessionEnd.
+ *   SessionStart / SessionEnd / UserPromptSubmit.
  * - Idempotent: if an entry with our exact command already exists in the
  *   event's array, we do not add a duplicate.
  */
@@ -56,7 +61,7 @@ function mergeHooks(existing) {
 
   let changed = false;
 
-  for (const [event, command] of [['SessionStart', START_CMD], ['SessionEnd', END_CMD]]) {
+  for (const [event, command] of [['SessionStart', START_CMD], ['SessionEnd', END_CMD], ['UserPromptSubmit', RECALL_CMD]]) {
     const arr = Array.isArray(hooks[event]) ? hooks[event].slice() : [];
     const present = arr.some((grp) =>
       grp && Array.isArray(grp.hooks) &&
@@ -121,7 +126,7 @@ function hooks(args) {
   if (sub !== 'install') {
     console.log(`\n  ${B}crag hooks${X} ${D}\u2014 deterministic session lifecycle${X}\n`);
     console.log(`  Usage:`);
-    console.log(`    crag hooks install            Wire SessionStart/SessionEnd into .claude/settings.json`);
+    console.log(`    crag hooks install            Wire SessionStart/SessionEnd/UserPromptSubmit into .claude/settings.json`);
     console.log(`    crag hooks install --codex    Also wire the Codex CLI equivalents (if supported)\n`);
     if (sub && sub !== '--help' && sub !== '-h') process.exitCode = 1;
     return;
@@ -139,8 +144,9 @@ function hooks(args) {
   } else {
     console.log(`  ${D}\u25cb already installed \u2014 ${rel} unchanged${X}`);
   }
-  console.log(`    ${D}SessionStart${X}  ${START_CMD}`);
-  console.log(`    ${D}SessionEnd${X}    ${END_CMD}`);
+  console.log(`    ${D}SessionStart${X}      ${START_CMD}`);
+  console.log(`    ${D}SessionEnd${X}        ${END_CMD}`);
+  console.log(`    ${D}UserPromptSubmit${X}  ${RECALL_CMD}`);
 
   if (args.includes('--codex')) {
     const cx = installCodex();
@@ -149,4 +155,4 @@ function hooks(args) {
   console.log('');
 }
 
-module.exports = { hooks, installHooks, mergeHooks, printInstalledLine, START_CMD, END_CMD };
+module.exports = { hooks, installHooks, mergeHooks, printInstalledLine, START_CMD, END_CMD, RECALL_CMD };

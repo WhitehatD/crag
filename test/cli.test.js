@@ -62,8 +62,10 @@ test('removed inspect commands hint at crag audit', () => {
   }
 });
 
-test('removed skills commands (init/install/upgrade/demo) exit with a hint', () => {
-  for (const cmd of ['init', 'install', 'upgrade', 'demo']) {
+test('removed skills commands (install/upgrade/demo) exit with a hint', () => {
+  // `init` is NOT in this list: it was rebuilt from scratch on the current
+  // primitives (analyze+compile, daemon, hooks, MCP) — see init.test.js.
+  for (const cmd of ['install', 'upgrade', 'demo']) {
     let err;
     try { run([cmd]); } catch (e) { err = e; }
     assert.ok(err && err.status === 1, `crag ${cmd} should exit 1`);

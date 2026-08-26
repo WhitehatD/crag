@@ -1,6 +1,7 @@
 'use strict';
 
 const { compile } = require('./commands/compile');
+const { init } = require('./commands/init');
 const { analyze } = require('./commands/analyze');
 const { workspace } = require('./commands/workspace');
 const { audit } = require('./commands/audit');
@@ -16,6 +17,7 @@ const { status } = require('./commands/status');
 const { inbox } = require('./commands/inbox');
 const { why } = require('./commands/why');
 const { sessionStart, sessionEnd } = require('./commands/session');
+const { recallInject } = require('./commands/recall-inject');
 const { hooks } = require('./commands/hooks');
 const { up, down } = require('./commands/up');
 const { checkOnce } = require('./update/version-check');
@@ -29,6 +31,8 @@ function printUsage() {
 
   Usage:
     crag                Run analyze + compile in one shot (auto-detects project)
+    crag init           One-shot setup: analyze+compile, start the memory daemon,
+                        detect your harness, wire hooks + MCP, self-test (idempotent)
     crag analyze        Infer gates from the repo → update the AGENTS.md gates fence
                         (scaffolds a minimal AGENTS.md when none exists)
     crag compile        Write AGENTS.md — the only compile output
@@ -50,7 +54,8 @@ function printUsage() {
     crag why <id>        Lineage receipt: rule → principle → claims → verification (--json)
     crag session-start   Load session context (invoked by the SessionStart hook; --hook for harness JSON)
     crag session-end     Capture + payoff receipt (invoked by the SessionEnd hook; --hook = silent)
-    crag hooks install   Wire SessionStart/SessionEnd into .claude/settings.json (--codex too)
+    crag recall-inject   Prompt-time memory recall (invoked by the UserPromptSubmit hook; --hook for harness JSON)
+    crag hooks install   Wire SessionStart/SessionEnd/UserPromptSubmit into .claude/settings.json (--codex too)
     crag workspace      Inspect detected workspace (type, members, governance hierarchy)
     crag login          Authenticate with crag cloud (GitHub OAuth)
     crag sync           Sync governance.md with crag cloud
@@ -138,9 +143,10 @@ const REMOVED_INSPECT = {
 };
 
 // Skills subsystem removed (superseded by hooks + MCP). These commands no
-// longer exist; point users at the replacement path.
+// longer exist; point users at the replacement path. `init` was removed
+// alongside them (it scaffolded .claude/skills/) but has since been rebuilt
+// from scratch on the current primitives — see `case 'init'` below, not this map.
 const REMOVED_SKILLS = {
-  init:    'crag analyze  (then: crag compile · crag hooks install)',
   install: 'crag compile --global',
   upgrade: 'crag compile  (configs are recompiled, not upgraded)',
   demo:    'crag audit  (or: crag analyze --dry-run)',
@@ -170,6 +176,7 @@ function run(args) {
 
   switch (command) {
     case 'compile':   compile(args); break;
+    case 'init':      init(args.slice(1)).catch(e => { console.error(e.message); process.exit(1); }); break;
     case 'analyze':   analyze(args); break;
     case 'migrate':   require('./commands/migrate').migrate(args.slice(1)); break;
     case 'workspace': workspace(args); break;
@@ -185,6 +192,7 @@ function run(args) {
     case 'why':       why(args.slice(1)).catch(e => { console.error(e.message); process.exit(1); }); break;
     case 'session-start': sessionStart(args.slice(1)).catch(e => { console.error(e.message); process.exit(1); }); break;
     case 'session-end':   sessionEnd(args.slice(1)).catch(e => { console.error(e.message); process.exit(1); }); break;
+    case 'recall-inject': recallInject(args.slice(1)).catch(e => { console.error(e.message); process.exit(1); }); break;
     case 'hooks':     hooks(args.slice(1)); break;
     case 'login':     login(args).catch(e => { console.error(e.message); process.exit(1); }); break;
     case 'sync':      sync(args).catch(e => { console.error(e.message); process.exit(1); }); break;
