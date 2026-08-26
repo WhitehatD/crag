@@ -6,8 +6,15 @@ Standalone (no pytest — mirrors prior test files in this repo, e.g.
 test_staging_removal.py).
 
 Covers:
-  T_MIGR_032   — migration 032 applies cleanly + is idempotent on double-run
-                 (claims.applicability, insights_staging.reason/lifecycle_action).
+  T_MIGR_032   — migration 032's insights_staging.reason/lifecycle_action
+                 columns exist and schema_version advanced. The
+                 claims.applicability + double-run-idempotency half was
+                 REMOVED 2026-08-26: migration 048 dropped claims/
+                 insight_claims/claim_entities/claim_embeddings outright
+                 (THE-LOOP superseded the v3 claim-decomposition pipeline
+                 with checks/results; zero live writers by the time it was
+                 cut — see migration 048's own header). Same fate as
+                 T_CONTRA below, one entry later.
   T_SCHEMA     — write_gate.check_schema: size caps, type constraint (HARD),
                  provenance is ADVISORY only (T_DIRECT preserved, see module
                  docstring on write_gate.check_schema).
@@ -166,31 +173,19 @@ def db() -> sqlite3.Connection:
 
 def run_T_MIGR_032():
     print("\n[T_MIGR_032]")
+    # claims.applicability + the double-run idempotency re-apply of the whole
+    # migration 032 file were REMOVED 2026-08-26: migration 048 dropped
+    # `claims` outright, so re-applying 032's ALTER TABLE claims statement no
+    # longer raises the tolerated "duplicate column name" error, it raises
+    # "no such table: claims" -- a real error, correctly. insights_staging is
+    # untouched by 048 and still checked below.
     conn = db()
-    cols_claims = {r["name"] for r in conn.execute("PRAGMA table_info(claims)")}
     cols_staging = {r["name"] for r in conn.execute("PRAGMA table_info(insights_staging)")}
-    check("T_M32_applicability", "applicability" in cols_claims, str(cols_claims))
     check("T_M32_reason", "reason" in cols_staging, str(cols_staging))
     check("T_M32_lifecycle_action", "lifecycle_action" in cols_staging, str(cols_staging))
     version = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
     check("T_M32_version", version >= 32, f"schema_version={version}")
     conn.close()
-
-    # Double-run: re-applying 032 to the SAME (already-migrated) connection
-    # must raise ONLY the documented tolerated errors (duplicate column name /
-    # already exists), never anything else, and must not corrupt the DB.
-    conn2 = db()
-    tolerated = _apply_sql_file(conn2, MIGRATION_032)
-    conn2.commit()
-    check("T_M32_idempotent_tolerated", len(tolerated) >= 2,
-          f"expected >=2 tolerated ADD COLUMN errors on re-run, got {len(tolerated)}: {tolerated}")
-    check("T_M32_idempotent_all_dup",
-          all("duplicate column name" in t.lower() for t in tolerated),
-          f"unexpected non-duplicate-column error in re-run: {tolerated}")
-    # Table still queryable post double-run.
-    row = conn2.execute("SELECT COUNT(*) FROM insights_staging").fetchone()
-    check("T_M32_post_rerun_queryable", row is not None, "insights_staging unqueryable after re-run")
-    conn2.close()
 
 
 # ---------------------------------------------------------------------------

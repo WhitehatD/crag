@@ -396,8 +396,12 @@ def run_T_MIGR_034(temp_db: str):
     conn.row_factory = sqlite3.Row
     # `principles` dropped 2026-08-03 (migration 037, collapsed into
     # rule-marked insights) — "insights" already covers the same guarantee,
-    # since a rule IS an insight now.
-    for tbl in ("claim_embeddings", "insights"):
+    # since a rule IS an insight now. `claim_embeddings` dropped 2026-08-26
+    # (migration 048, THE-LOOP superseded v3 claim-decomposition with
+    # checks/results; zero live writers by the time it was cut) — same
+    # reasoning, one column check fewer, "insights" alone still proves the
+    # migration ran.
+    for tbl in ("insights",):
         cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})")}
         check(f"T_M34_col_{tbl}", "embedding_model_version" in cols, f"{tbl} cols: {cols}")
     version = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
