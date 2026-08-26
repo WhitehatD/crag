@@ -13,7 +13,11 @@ number here now comes from the checks/check_lanes/check_results model
 aggregates._check_rollup/_check_health -- fresh/stale/no-check, never
 passing/failing (§3: crag never concludes). 2026-08-04 (rot wave 3):
 claim_layer's decompose/classify/author/persist pipeline was deleted outright
-(write path had been off since 2026-07-31 with no live caller). `bind()`
+(write path had been off since 2026-07-31 with no live caller). 2026-08-26:
+the rest of claim_layer.py (its read-only rollup) and the `claims` table it
+read went too, migration 048 -- nothing referenced it here either way, but
+noting it since the module this file's history describes no longer exists
+at all. `bind()`
 takes get_db/table_exists/memory_sync/device_id — `memory_sync` is INJECTED
 (never imported) so `_inbox_synced_candidates` can call
 `memory_sync.candidate_state()` for its real per-candidate liveness read

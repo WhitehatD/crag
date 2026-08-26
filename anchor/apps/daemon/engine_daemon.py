@@ -93,18 +93,12 @@ except ImportError:
         return {"canonical": raw_value, "reject": False, "reason": None}
 import scoring  # WS2 T6 — single source of scoring constants
 
-# Claim rollup is read-only: _claim_verdict + claim_rollup derive claim
-# liveness from existing `claims` rows, backing the console's Claims view and
-# an insight's detail drawer. Nothing decomposes, classifies, authors, or
-# persists new claims. Fail-soft -- if the module or its migration is absent
-# the daemon runs without claim rollup.
-try:
-    import claim_layer as _claim_layer
-    _CLAIM_LAYER = True
-except ImportError as _cl_err:
-    _CLAIM_LAYER = False
-    import builtins
-    builtins.print(f"[daemon] claim_layer (rollup) not found ({_cl_err}) — running without claim rollup")
+# claim_layer.py (rollup) and the `claims` table it read were removed
+# 2026-08-26, migration 048 -- THE-LOOP superseded the v3 claim-decomposition
+# lineage with checks/check_lanes/check_results, and claims had zero live
+# writers by then (only an e2e fixture ever inserted). The response shape
+# below still carries `claims_summary`, always None now, for wire-shape
+# compat with the console (see the insight-detail route).
 
 # Memory Sync v1: cross-device principle sync with LOCAL re-verification.
 # "Insights and principles sync; truth does not." Fail-soft: absent module ->
@@ -1833,7 +1827,10 @@ def _load_overlay_modules() -> None:
                     "get_db": get_db,
                     "table_exists": _table_exists,
                     "aggregates": _aggregates if "_aggregates" in globals() else None,
-                    "claim_layer": (_claim_layer if _CLAIM_LAYER else None),
+                    # claim_layer removed 2026-08-26 (migration 048) -- kept
+                    # as an explicit None so an overlay's bind(claim_layer=...)
+                    # still resolves rather than KeyError-ing.
+                    "claim_layer": None,
                 }
                 try:
                     params = inspect.signature(bind).parameters
@@ -4189,7 +4186,7 @@ async def query_insight_detail(request: Request, insight_id: int):
                 conn.close()
                 return None
 
-            # Linked entities (console drawer mini-graph anchor) + claims rollup.
+            # Linked entities (console drawer mini-graph anchor).
             entities: list = []
             if _table_exists(conn, "entity_links"):
                 entities = [dict(r) for r in conn.execute(
@@ -4197,21 +4194,12 @@ async def query_insight_detail(request: Request, insight_id: int):
                     "WHERE insight_id = ? ORDER BY id LIMIT 20",
                     (insight_id,),
                 ).fetchall()]
-            claims_summary = None
-            if _CLAIM_LAYER and _table_exists(conn, "claims"):
-                try:
-                    _roll = _claim_layer.claim_rollup(conn, "insight", insight_id)
-                    if _roll.get("claims_summary", {}).get("total"):
-                        claims_summary = {
-                            **_roll["claims_summary"],
-                            "claim_verdict": _roll.get("verdict"),
-                            "fresh_fraction": _roll.get("fresh_fraction"),
-                        }
-                except Exception:
-                    pass
+            # claims_summary: always None -- the `claims` table + claim_layer
+            # rollup it was computed from were removed 2026-08-26 (migration
+            # 048). Key kept for wire-shape compat with the console.
             conn.close()
             return {"insight": dict(row), "entities": entities,
-                    "claims_summary": claims_summary}
+                    "claims_summary": None}
         finally:
             conn.close()
 
