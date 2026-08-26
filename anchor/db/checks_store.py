@@ -611,23 +611,70 @@ def for_insight(conn: sqlite3.Connection, insight_id: int,
 # ---------------------------------------------------------------------------
 
 def drain_notices(conn: sqlite3.Connection, limit: int = 20,
-                  mark: bool = True) -> dict:
-    """Undelivered `different` results, oldest first.
+                  mark: bool = True, device_id: Optional[str] = None,
+                  binding_desc: Optional[str] = None) -> dict:
+    """Undelivered `different` results, oldest first, scoped to the STANDING
+    lane when the caller names one (THE-LOOP §8 build item 2).
+
+    §8: "Delivery renders from the lane you are standing in... Your own
+    other lanes are refreshed first where this machine can reach them; a
+    teammate's lane renders as recorded, labelled as theirs and dated,
+    because their vantage was never yours to refresh." A `different` result
+    recorded in a lane this drain does not own -- a teammate's device (via
+    team-ledger replication, §10) most concretely -- is a real and valuable
+    signal, never wrong to have happened, but it was not observed from here:
+    this drain must not silently mark it delivered on that lane's behalf,
+    and must not hand it to an agent standing somewhere else as if it were
+    local.
+
+    `device_id` / `binding_desc` name the standing lane the caller is
+    draining on behalf of:
+      - both omitted (the pre-item-2 default) -- unscoped, across every
+        lane. Back-compatible with every caller that predates a standing-
+        lane concept (existing tests, and any surface not yet threaded
+        through).
+      - `device_id` only -- scoped to THIS device's own lanes (every
+        worktree/clone/connection on it), excluding every OTHER device's.
+        This is what the daemon's own `/notices` mailbox passes: THE-LOOP
+        treats a device's own other lanes as reachable and deliverable
+        together ("this machine can reach them"), so a device-wide poll
+        does not need to pick one worktree over another -- it just must
+        never silently drain a device it is not.
+      - both -- scoped to exactly the one (device_id, binding_desc) lane,
+        the precise vantage THE-LOOP's "delivery renders from the lane you
+        are standing in" describes. No production caller passes both yet
+        (nothing today carries a per-request project/worktree context this
+        deep); this is the shape a future project-scoped notices call would
+        use.
+    A result excluded by this scope is left exactly as it was:
+    `delivered_at` stays NULL, so a later drain scoped to ITS lane still
+    finds it, and a cross-lane reader (aggregates.py's rollup, §1 of this
+    build) still sees it as `different` — it is simply never mailed to a
+    caller standing somewhere else.
 
     Called on the way out of a tool result: whatever a birth-run or an
     access-triggered refresh has finished by then rides along with whatever
     the agent asked for next. No budget is imposed on a read and no call
     ever waits for one."""
+    where = ["cr.delivered_at IS NULL", "cr.state = 'different'"]
+    params: list = []
+    if device_id:
+        where.append("cl.device_id = ?")
+        params.append(device_id)
+        if binding_desc:
+            where.append("cl.binding_desc = ?")
+            params.append(binding_desc)
     rows = conn.execute(
-        """SELECT cr.id, cr.check_lane_id, cr.seq, cr.reply, cr.state, cr.grade,
-                  cr.ran_at, cl.check_id, c.insight_id, c.label, c.kind, c.asks
+        f"""SELECT cr.id, cr.check_lane_id, cr.seq, cr.reply, cr.state, cr.grade,
+                  cr.ran_at, cl.check_id, cl.device_id, cl.binding_desc,
+                  c.insight_id, c.label, c.kind, c.asks
              FROM check_results cr
              JOIN check_lanes cl ON cl.id = cr.check_lane_id
              JOIN checks c ON c.id = cl.check_id
-            WHERE cr.delivered_at IS NULL AND cr.state = 'different'
+            WHERE {' AND '.join(where)}
             ORDER BY cr.ran_at ASC, cr.id ASC
             LIMIT ?""",
-        (limit,),
+        (*params, limit),
     ).fetchall()
     if not rows:
         return {}
@@ -643,6 +690,7 @@ def drain_notices(conn: sqlite3.Connection, limit: int = 20,
             "check_id": r["check_id"],
             "insight_id": r["insight_id"],
             "lane_id": r["check_lane_id"],
+            "lane": {"device_id": r["device_id"], "binding_desc": r["binding_desc"]},
             "label": r["label"],
             "kind": r["kind"],
             "state": r["state"],

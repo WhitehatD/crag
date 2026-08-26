@@ -582,6 +582,12 @@ def _inbox_synced_candidates(conn, project: Optional[str]) -> list:
         verdict = "unverified-here"
         if _memory_sync is not None:
             try:
+                # NOT threaded to a real per-checkout lane (THE-LOOP §8
+                # item 2): a candidate's live checks can span more than one
+                # spec, each with its own (or no) `project`, so there is no
+                # single honest binding for "this insight" the way there is
+                # for one check's own write — see candidate_state's
+                # docstring. Stays on its "local" default.
                 verdict = _memory_sync.candidate_state(conn, d["id"], _device_id)
             except Exception:
                 verdict = "unverified-here"

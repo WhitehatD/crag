@@ -169,6 +169,7 @@ except Exception as _cap_err:  # broad: capture subtree has optional deps
 try:
     import checks_store as _checks_store      # noqa: E402
     import checks as _checks                  # noqa: E402
+    import lane_identity as _lane_identity     # noqa: E402 — THE-LOOP §8 item 2
     _CHECKS_STORE = True
 except ImportError as _as_err:
     _CHECKS_STORE = False
@@ -1512,6 +1513,16 @@ async def _memory_sync_promotion_loop() -> None:
                         promoted = 0
                         this_device = _this_device_id()
                         for r in cand:
+                            # NOT threaded to a real per-checkout lane
+                            # (THE-LOOP §8 item 2): a candidate's live
+                            # checks can span more than one spec, each with
+                            # its own (or no) `project`, so there is no
+                            # single honest binding for "this insight" the
+                            # way there is for one check's own write. Stays
+                            # on try_promote_candidate's "local" default —
+                            # see that function's docstring for the fuller
+                            # reasoning and the narrow gap this leaves for a
+                            # project-scoped check under a synced candidate.
                             res = _memory_sync.try_promote_candidate(conn, r["id"], this_device)
                             if res.get("promoted"):
                                 promoted += 1
@@ -2665,15 +2676,62 @@ def _exec_context(conn):
 _INFLIGHT_CHECK_IDS: set = set()
 _INFLIGHT_LOCK = threading.Lock()
 
-# The lane this daemon's own reader stands in. THE-LOOP's full lane model
-# (§3/§8) mints a distinct lane per clone/worktree/declared-connection, bound
-# at `crag init` time (§9, a later build item) — this daemon has exactly one
-# standing binding today, so every result it records lives in the ONE lane
-# for (check_id, this device_id, "local"). Multiple worktrees on one machine
-# will want distinct bindings when `crag init` exists to make that binding;
-# until then this is the honest single-vantage default, not a placeholder
-# that silently mixes vantages.
+# The lane binding used when a check's project cannot be resolved to a root
+# on this device (no project on the insight, or project_roots has no
+# self-populated cwd for it yet — see project_roots.resolve_root). Also the
+# literal every check_lanes row minted before THE-LOOP §8 item 2 landed
+# already carries, so keeping it as the fallback (rather than inventing a
+# new default) means existing lane rows and their history are never orphaned
+# — a project that resolves today keeps writing into that SAME "local" lane
+# tomorrow if it ever stops resolving.
 _STANDING_BINDING = "local"
+
+
+def _lane_binding_for_spec(ctx, spec: dict) -> str:
+    """Real per-checkout lane binding for one check (THE-LOOP §8 item 2).
+
+    Deliberately keyed off the CHECK'S OWN `spec.project`, resolved through
+    the exact same `ctx.root_for` a project-relative read already calls
+    (see `checks._resolve_path`) — never off the insight's `project` label.
+    Two reasons, one of them found the hard way:
+
+      1. Correctness: the lane names the vantage a reply was actually
+         obtained from. A check whose spec has no `project` key (an
+         absolute path, a command, a judgment, http/port) never touches a
+         checkout at all, so it has no checkout to be a vantage of — it
+         belongs on the single-vantage-per-device fallback, same as every
+         lane before this build item.
+      2. Safety: `ctx.root_for` only calls `project_roots.resolve_root` when
+         asked about a project, and resolve_root can find a REAL directory
+         on this device (its tier-1 override file, `db/.project-roots.toml`,
+         is machine-local and can map ANY project slug to ANY real path —
+         see project_roots.py's own docstring). Resolving off `insights.
+         project` was tried first and DID reach real project directories
+         from unrelated check runs purely because an insight happened to be
+         tagged with a project slug that resolves on this device — with no
+         relation to what the check's own spec actually reads. Keying off
+         `spec.project` instead means this only ever fires for a check that
+         was ALREADY going to touch that project's root to answer itself.
+
+    `root_for` returns None immediately for a spec with no `project` key or
+    an unresolvable one — no resolve_root call in the common case — so this
+    falls back to `_STANDING_BINDING` (the fixed literal every lane predates
+    this function with) without ever consulting project_roots. Never
+    raises."""
+    if ctx is None or ctx.resolve_root is None:
+        return _STANDING_BINDING
+    try:
+        root = ctx.root_for(spec.get("project"))
+    except Exception as exc:
+        logger.debug("lane binding: root_for(%r) failed: %s", spec.get("project"), exc)
+        return _STANDING_BINDING
+    if root is None:
+        return _STANDING_BINDING
+    try:
+        return _lane_identity.lane_binding(root)
+    except Exception as exc:
+        logger.debug("lane binding: lane_binding(%s) failed: %s", root, exc)
+        return _STANDING_BINDING
 
 
 def _run_and_record_batch(conn, ctx, rows: list) -> int:
@@ -2717,7 +2775,8 @@ def _run_and_record_batch(conn, ctx, rows: list) -> int:
             try:
                 res = _checks.run_check(a["kind"], a["spec"], ctx, a["host_scope"],
                                         a["trust"], substrate_cache=cache)
-                lane_id = _checks_store.lane_for(conn, aid, device_id, _STANDING_BINDING)
+                binding = _lane_binding_for_spec(ctx, a["spec"])
+                lane_id = _checks_store.lane_for(conn, aid, device_id, binding)
                 _checks_store.record_result(conn, aid, lane_id, res, grade="measured")
                 ran += 1
             except Exception as exc:
@@ -2887,8 +2946,18 @@ async def notices(limit: int = 20, mark: bool = True):
     def _work():
         conn = get_db()
         try:
+            # Scoped to THIS device's own lanes (THE-LOOP §8 build item 2) —
+            # a `different` recorded in another device's lane (a teammate's,
+            # replicated in via a team ledger, §10) must never be silently
+            # drained/marked-delivered by a poll running on a machine that
+            # never observed it. binding_desc is left unscoped: this device's
+            # own other worktrees/clones are lanes THE-LOOP treats as
+            # reachable and deliverable together from here ("this machine
+            # can reach them"), and no per-request project/worktree context
+            # exists at this endpoint to narrow further yet.
             return _checks_store.drain_notices(conn, limit=max(1, min(int(limit), 100)),
-                                             mark=bool(mark))
+                                             mark=bool(mark),
+                                             device_id=_device_id_or_none())
         finally:
             conn.close()
     return await asyncio.get_event_loop().run_in_executor(None, _work)
@@ -2937,10 +3006,11 @@ async def run_check_now(body: CheckRunBody):
             if row is None:
                 return {"ok": False, "error": f"check #{body.id} not found (or retired)"}
             spec = json.loads(row["spec_json"])
-            res = _checks.run_check(row["kind"], spec, _exec_context(conn),
-                                    row["host_scope"], row["trust"])
+            ctx = _exec_context(conn)
+            res = _checks.run_check(row["kind"], spec, ctx, row["host_scope"], row["trust"])
             device_id = _device_id_or_none() or "unknown"
-            lane_id = _checks_store.lane_for(conn, row["id"], device_id, _STANDING_BINDING)
+            binding = _lane_binding_for_spec(ctx, spec)
+            lane_id = _checks_store.lane_for(conn, row["id"], device_id, binding)
             out = _checks_store.record_result(conn, row["id"], lane_id, res, grade="measured")
             out["data"] = {"reply": _checks_store.verbatim(res.reply)}
             out["duration_ms"] = res.duration_ms

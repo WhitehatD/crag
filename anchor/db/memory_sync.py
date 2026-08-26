@@ -546,12 +546,34 @@ def _local_check_states(conn, insight_id: int, device_id: str,
     return {r["check_id"]: r["state"] for r in rows}
 
 
-def try_promote_candidate(conn, insight_id: int, device_id: str) -> dict:
+def try_promote_candidate(conn, insight_id: int, device_id: str,
+                          binding_desc: str = "local") -> dict:
     """Clear sync_status once the candidate has earned local truth here.
 
     `device_id` is REQUIRED (no default — see `_local_check_states`'s
     docstring for why an optional one was a doctrine-inversion footgun).
     Every call site must say explicitly whose evidence this is.
+
+    `binding_desc` defaults to the pre-THE-LOOP-item-2 literal "local" so
+    every existing caller (tests included) keeps reading the same lane it
+    always has. Deliberately NOT auto-resolved from the candidate's project
+    here (THE-LOOP §8 item 2 build note): the write path
+    (`checks_store.lane_for` via `engine_daemon._lane_binding_for_spec`)
+    keys a check's real per-checkout lane off THAT CHECK'S OWN
+    `spec.project` — the exact root its own read touches — not off the
+    insight's `project` label, and one insight's live checks can carry
+    different (or no) `spec.project` each. There is no single honest
+    binding_desc for "this insight" to resolve automatically, and resolving
+    off the insight's label instead was tried and rejected: it reaches
+    `project_roots.resolve_root`, whose device-local override file can map
+    an unrelated project slug to a REAL directory elsewhere on this
+    machine, so an insight merely LABELLED with a project some check never
+    actually reads would still mint (and write) a lane token into that
+    real directory — a live, observed side effect, not a hypothetical one.
+    A caller that genuinely knows the one lane a specific check's evidence
+    landed in (e.g. reading a single check's own binding straight from its
+    `check_lanes` row) may still pass it explicitly here; nothing production
+    does that automatically today.
 
     THE-LOOP has no verdict (§3: "crag never concludes"), so the bar this
     device can honestly apply is narrower than a pass/fail one: EVERY live
@@ -584,7 +606,7 @@ def try_promote_candidate(conn, insight_id: int, device_id: str) -> dict:
     if not live:
         return {"promoted": False, "reason": "no live checks to verify"}
 
-    states = _local_check_states(conn, insight_id, device_id)
+    states = _local_check_states(conn, insight_id, device_id, binding_desc)
     counts = {"reached": 0, "unreached": 0, "gone": 0, "not_on_this_machine": 0}
     for c in live:
         state = states.get(c["id"])
@@ -611,9 +633,15 @@ def try_promote_candidate(conn, insight_id: int, device_id: str) -> dict:
     return {"promoted": True, "reason": "reached locally", **counts}
 
 
-def candidate_state(conn, insight_id: int, device_id: str) -> str:
+def candidate_state(conn, insight_id: int, device_id: str,
+                    binding_desc: str = "local") -> str:
     """`device_id` is REQUIRED (no default — see `_local_check_states`'s
-    docstring). What a synced candidate reports to a surface:
+    docstring). `binding_desc` defaults to "local" for the same reason
+    `try_promote_candidate`'s does — see that docstring; a caller that wants
+    the real per-checkout vantage resolves one via
+    `lane_identity.standing_binding_for_project` and passes it explicitly.
+
+    What a synced candidate reports to a surface:
       'unreachable-here' — at least one live check is gone/not_on_this_machine
                             on this device.
       'unverified-here'   — no live checks yet, or at least one has never
@@ -635,7 +663,7 @@ def candidate_state(conn, insight_id: int, device_id: str) -> str:
     ).fetchall()
     if not live:
         return "unverified-here"
-    states = _local_check_states(conn, insight_id, device_id)
+    states = _local_check_states(conn, insight_id, device_id, binding_desc)
     seen = [states.get(c["id"]) for c in live]
     if any(s in ("gone", "not_on_this_machine") for s in seen):
         return "unreachable-here"
