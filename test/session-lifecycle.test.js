@@ -85,9 +85,9 @@ test('renderContextMarkdown: full payload renders every section, no ANSI', () =>
   const { renderContextMarkdown } = require('../src/commands/session');
   const md = renderContextMarkdown({
     overview: {
-      verification: { pass_rate: 0.5, passing: 1, failing: 1, unchecked: 0 },
+      verification: { different: 1, confirmed: 1, unresolved: 0 },
       red_list: { size: 1 },
-      counts: { insights: 3, principles: 1, assertions: 2 },
+      counts: { insights: 3, principles: 1, checks: 2 },
       today: { captured: 1, verified: 0, promoted: 0 },
     },
     needs_you_top: [{ id: 'x', kind: 't2_disposition', title: 'T', why: 'W' }],
@@ -96,8 +96,8 @@ test('renderContextMarkdown: full payload renders every section, no ANSI', () =>
     last_session: { date: '2026-07-16', accomplished: 'A', next_steps: 'N' },
   });
   assert.ok(md.startsWith('## crag session context'));
-  assert.ok(md.includes('Pass rate: 50%'));
-  assert.ok(md.includes('Red list: 1 failing assertion'));
+  assert.ok(md.includes('Checks: 1 different (1 confirmed / 0 unresolved)'));
+  assert.ok(md.includes('Red list: 1 check(s) answering `different`'));
   assert.ok(md.includes('T — W'));
   assert.ok(md.includes('4 total'));
   assert.ok(md.includes('2 compiled rule(s)'));
@@ -109,7 +109,7 @@ test('renderContextMarkdown: full payload renders every section, no ANSI', () =>
 test('renderContextMarkdown: empty payload degrades to dashes/zeros', () => {
   const { renderContextMarkdown } = require('../src/commands/session');
   const md = renderContextMarkdown({ overview: {}, needs_you_top: [] });
-  assert.ok(md.includes('Pass rate: —'));
+  assert.ok(md.includes('Checks: 0 different (0 confirmed / 0 unresolved)'));
   assert.ok(md.includes('Needs you: 0 (all clear)'));
   assert.ok(!md.includes('Red list:'), 'no red_list.size -> no red-list line at all');
   assert.ok(!md.includes('Last session'));
@@ -187,17 +187,129 @@ test('mergeHooks: idempotent — second merge reports changed=false', () => {
 
 // ── installHooks on disk ────────────────────────────────────────────────
 
-test('installHooks: creates settings.json when absent; merge-safe when present', () => {
+test('installHooks: creates settings.json when absent; merge-safe when present (project scope)', () => {
   const { installHooks } = require('../src/commands/hooks');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-hooks-'));
   try {
-    const r1 = installHooks(dir);
+    // { project: true } is REQUIRED here -- the default target is now
+    // ~/.claude/settings.json (global), and this test must never touch the
+    // real machine's settings file.
+    const r1 = installHooks(dir, { project: true });
     assert.strictEqual(r1.created, true);
+    assert.strictEqual(r1.scope, 'project');
+    assert.strictEqual(r1.path, path.join(dir, '.claude', 'settings.json'));
     const s1 = JSON.parse(fs.readFileSync(r1.path, 'utf-8'));
     assert.ok(s1.hooks.SessionStart && s1.hooks.SessionEnd);
     // Second run: unchanged.
-    const r2 = installHooks(dir);
+    const r2 = installHooks(dir, { project: true });
     assert.strictEqual(r2.changed, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('installHooks: default scope is global (~/.claude/settings.json), not cwd', () => {
+  const { installHooks, globalSettingsPath } = require('../src/commands/hooks');
+  // Don't actually call installHooks() with no opts here -- that would write
+  // to the REAL machine's ~/.claude/settings.json during a test run. Just
+  // prove the path resolution is what we expect via the exported helper.
+  assert.strictEqual(globalSettingsPath(), path.join(os.homedir(), '.claude', 'settings.json'));
+});
+
+test('uninstallHooks: exact inverse of installHooks, leaves unrelated keys untouched (project scope)', () => {
+  const { installHooks, uninstallHooks } = require('../src/commands/hooks');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-hooks-uninstall-'));
+  try {
+    fs.mkdirSync(path.join(dir, '.claude'), { recursive: true });
+    const settingsPath = path.join(dir, '.claude', 'settings.json');
+    fs.writeFileSync(settingsPath, JSON.stringify({
+      env: { SOME_VAR: '1' },
+      hooks: { Stop: [{ hooks: [{ type: 'command', command: 'some-other-tool.sh' }] }] },
+    }, null, 2));
+
+    installHooks(dir, { project: true });
+    const mid = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
+    assert.ok(mid.hooks.SessionStart, 'crag hooks present after install');
+    assert.ok(mid.hooks.Stop, 'unrelated Stop hook preserved through install');
+
+    const r = uninstallHooks(dir, { project: true });
+    assert.strictEqual(r.changed, true);
+    const after = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
+    assert.strictEqual(after.hooks.SessionStart, undefined, 'crag SessionStart removed');
+    assert.strictEqual(after.hooks.SessionEnd, undefined, 'crag SessionEnd removed');
+    assert.strictEqual(after.hooks.UserPromptSubmit, undefined, 'crag UserPromptSubmit removed');
+    assert.ok(after.hooks.Stop, 'unrelated Stop hook still present after uninstall');
+    assert.strictEqual(after.env.SOME_VAR, '1', 'unrelated env key untouched');
+
+    // Idempotent: second uninstall is a no-op.
+    const r2 = uninstallHooks(dir, { project: true });
+    assert.strictEqual(r2.changed, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('uninstallHooks: missing settings.json reports missing, not an error', () => {
+  const { uninstallHooks } = require('../src/commands/hooks');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-hooks-missing-'));
+  try {
+    const r = uninstallHooks(dir, { project: true });
+    assert.strictEqual(r.missing, true);
+    assert.strictEqual(r.changed, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ── REGRESSION (verification 2026-08-28, FAIL 2): a settings.json that
+// exists but fails to parse must NEVER be silently discarded — global
+// default means this file can carry permissions/env/model/other tools'
+// hooks, not just crag's own entries. installHooks used to catch the parse
+// error and proceed as if the file were absent, i.e. overwrite it with a
+// hooks-only file and report `created: true` — indistinguishable from a
+// fresh install while actually destroying everything else in the file. ──
+
+test('installHooks: a settings.json that exists but fails to parse is REFUSED, backed up, and never overwritten', () => {
+  const { installHooks } = require('../src/commands/hooks');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-hooks-corrupt-'));
+  try {
+    fs.mkdirSync(path.join(dir, '.claude'), { recursive: true });
+    const settingsPath = path.join(dir, '.claude', 'settings.json');
+    const broken = '{ "permissions": {"defaultMode":"bypassPermissions"}, "model": "opus", "hooks": { "Stop": [ }, }'; // trailing comma + truncated array
+    fs.writeFileSync(settingsPath, broken);
+
+    const r = installHooks(dir, { project: true });
+
+    assert.ok(r.error, 'must report an error, not silently succeed');
+    assert.strictEqual(r.changed, false, 'must not report a successful write');
+    assert.strictEqual(r.created, false, 'must NOT claim this was a fresh install');
+
+    const stillThere = fs.readFileSync(settingsPath, 'utf-8');
+    assert.strictEqual(stillThere, broken, 'the original (broken) file must be byte-identical — never overwritten');
+
+    const backups = fs.readdirSync(path.join(dir, '.claude')).filter((f) => f.includes('.invalid-'));
+    assert.strictEqual(backups.length, 1, 'a backup of the raw content must be written');
+    assert.strictEqual(fs.readFileSync(path.join(dir, '.claude', backups[0]), 'utf-8'), broken);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('uninstallHooks: a settings.json that exists but fails to parse is reported as an error, not as "missing"', () => {
+  const { uninstallHooks } = require('../src/commands/hooks');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-hooks-corrupt-uninstall-'));
+  try {
+    fs.mkdirSync(path.join(dir, '.claude'), { recursive: true });
+    const settingsPath = path.join(dir, '.claude', 'settings.json');
+    const broken = '{ "hooks": { totally not json';
+    fs.writeFileSync(settingsPath, broken);
+
+    const r = uninstallHooks(dir, { project: true });
+
+    assert.ok(r.error, 'must report an error');
+    assert.strictEqual(r.missing, false, 'must NOT report this as "missing" — the file exists, it just does not parse');
+    assert.strictEqual(r.changed, false);
+    assert.strictEqual(fs.readFileSync(settingsPath, 'utf-8'), broken, 'left byte-identical');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -259,9 +371,9 @@ test('recall-inject --hook accepts the legacy `.prompt` field as a fallback', ()
 const START_PAYLOAD = {
   ok: true,
   overview: {
-    verification: { pass_rate: 0.667, passing: 2, failing: 0, unchecked: 1 },
+    verification: { different: 0, confirmed: 2, unresolved: 1 },
     red_list: { size: 0 },
-    counts: { insights: 5, principles: 2, assertions: 3 },
+    counts: { insights: 5, principles: 2, checks: 3 },
     today: { captured: 1, verified: 0, promoted: 1 },
   },
   needs_you_top: [{ id: 'disposition:1', kind: 't2_disposition', title: 'Approve me', why: 'T2.' }],
@@ -335,14 +447,14 @@ const lifecycleTestsDone = (async () => {
     const parsed = JSON.parse(r.stdout.trim()); // single JSON line, nothing else
     assert.strictEqual(parsed.hookSpecificOutput.hookEventName, 'SessionStart');
     const ctx = parsed.hookSpecificOutput.additionalContext;
-    assert.ok(ctx.includes('Pass rate: 67%'), ctx);
+    assert.ok(ctx.includes('Checks: 0 different (2 confirmed / 1 unresolved)'), ctx);
     assert.ok(ctx.includes('Approve me'), ctx);
   });
 
   await testAsync('session-start plain: human block with trust + last session', async () => {
     const r = runCrag(['session-start'], { CRAG_ANCHOR_URL: url });
     assert.strictEqual(r.rc, 0, r.stderr);
-    assert.ok(r.stdout.includes('Pass rate: 67%'), r.stdout);
+    assert.ok(r.stdout.includes('Checks: 0 different (2 confirmed / 1 unresolved)'), r.stdout);
     assert.ok(r.stdout.includes('Last session (2026-07-16): shipped'), r.stdout);
   });
 

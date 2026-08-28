@@ -297,46 +297,90 @@ test('audit --env: Environment section reports node and git', () => {
 // --- Memory delivery (crag hooks) check ---
 // Replaces the old "Gate routing" check (2026-08-03): hooks are the PRIMARY
 // delivery transport now (enforcement-architecture.md), not a base-URL
-// redirect through Gate — and `.crag/config.json`'s harness-target list this
-// check used to read no longer gets populated at all (bare `crag compile`
-// no longer detects-and-persists targets). Checks the real installed
-// surface: `crag hooks install`'s entries in .claude/settings.json.
-test('audit --env: crag hooks warns when settings.json is missing', () => {
-  const dir = mkProject({ 'README.md': 'x' });
-  const report = runDiagnostics(dir);
-  assert.strictEqual(statusOf(report, 'Memory delivery (hooks)', 'Claude Code: crag hooks installed'), 'warn');
-  const check = report.sections.find(s => s.title === 'Memory delivery (hooks)').checks[0];
-  assert.ok(/no \.claude\/settings\.json found/i.test(check.detail));
-  assert.strictEqual(check.fix, "run 'crag hooks install'");
-  fs.rmSync(dir, { recursive: true, force: true });
+// redirect through Gate. Hooks now default to GLOBAL (~/.claude/settings.json,
+// machine-wide) with the project path as a legacy fallback — so every test
+// below runs with HOME/USERPROFILE redirected to an isolated fake-home dir,
+// otherwise `runDiagnostics` (in-process, no subprocess) would read the REAL
+// machine's actual global settings.json and these tests would depend on
+// whatever state this machine happens to be in.
+function withFakeHome(fn) {
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-audit-fakehome-'));
+  const savedHome = process.env.HOME;
+  const savedUserProfile = process.env.USERPROFILE;
+  process.env.HOME = fakeHome;
+  process.env.USERPROFILE = fakeHome;
+  try {
+    fn();
+  } finally {
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedUserProfile;
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+}
+
+test('audit --env: crag hooks warns when no settings.json exists anywhere (global or project)', () => {
+  withFakeHome(() => {
+    const dir = mkProject({ 'README.md': 'x' });
+    const report = runDiagnostics(dir);
+    assert.strictEqual(statusOf(report, 'Memory delivery (hooks)', 'Claude Code: crag hooks installed'), 'warn');
+    const check = report.sections.find(s => s.title === 'Memory delivery (hooks)').checks[0];
+    assert.ok(/no crag hook entries found/i.test(check.detail), check.detail);
+    assert.strictEqual(check.fix, "run 'crag init' (or 'crag hooks install')");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });
 
 test('audit --env: crag hooks warns when settings.json exists but lacks the crag entries', () => {
-  const dir = mkProject({
-    'README.md': 'x',
-    '.claude/settings.json': JSON.stringify({ hooks: {} }),
+  withFakeHome(() => {
+    const dir = mkProject({
+      'README.md': 'x',
+      '.claude/settings.json': JSON.stringify({ hooks: {} }),
+    });
+    const report = runDiagnostics(dir);
+    assert.strictEqual(statusOf(report, 'Memory delivery (hooks)', 'Claude Code: crag hooks installed'), 'warn');
+    const check = report.sections.find(s => s.title === 'Memory delivery (hooks)').checks[0];
+    assert.ok(/no crag hook entries found/i.test(check.detail), check.detail);
+    fs.rmSync(dir, { recursive: true, force: true });
   });
-  const report = runDiagnostics(dir);
-  assert.strictEqual(statusOf(report, 'Memory delivery (hooks)', 'Claude Code: crag hooks installed'), 'warn');
-  const check = report.sections.find(s => s.title === 'Memory delivery (hooks)').checks[0];
-  assert.ok(/crag hook entries are missing/i.test(check.detail));
-  fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('audit --env: crag hooks passes only when SessionStart + SessionEnd + UserPromptSubmit are all wired', () => {
-  const dir = mkProject({
-    'README.md': 'x',
-    '.claude/settings.json': JSON.stringify({
+test('audit --env: crag hooks passes when all three are wired GLOBALLY (~/.claude/settings.json)', () => {
+  withFakeHome(() => {
+    const dir = mkProject({ 'README.md': 'x' });
+    fs.mkdirSync(path.join(process.env.HOME, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(process.env.HOME, '.claude', 'settings.json'), JSON.stringify({
       hooks: {
         SessionStart: [{ hooks: [{ type: 'command', command: 'crag session-start --hook' }] }],
         SessionEnd: [{ hooks: [{ type: 'command', command: 'crag session-end --hook' }] }],
         UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'crag recall-inject --hook' }] }],
       },
-    }),
+    }));
+    const report = runDiagnostics(dir);
+    assert.strictEqual(statusOf(report, 'Memory delivery (hooks)', 'Claude Code: crag hooks installed'), 'pass');
+    const check = report.sections.find(s => s.title === 'Memory delivery (hooks)').checks[0];
+    assert.ok(/machine-wide/i.test(check.detail), check.detail);
+    fs.rmSync(dir, { recursive: true, force: true });
   });
-  const report = runDiagnostics(dir);
-  assert.strictEqual(statusOf(report, 'Memory delivery (hooks)', 'Claude Code: crag hooks installed'), 'pass');
-  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('audit --env: crag hooks still passes via the legacy per-project (--project) install when global is absent', () => {
+  withFakeHome(() => {
+    const dir = mkProject({
+      'README.md': 'x',
+      '.claude/settings.json': JSON.stringify({
+        hooks: {
+          SessionStart: [{ hooks: [{ type: 'command', command: 'crag session-start --hook' }] }],
+          SessionEnd: [{ hooks: [{ type: 'command', command: 'crag session-end --hook' }] }],
+          UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'crag recall-inject --hook' }] }],
+        },
+      }),
+    });
+    const report = runDiagnostics(dir);
+    assert.strictEqual(statusOf(report, 'Memory delivery (hooks)', 'Claude Code: crag hooks installed'), 'pass');
+    const check = report.sections.find(s => s.title === 'Memory delivery (hooks)').checks[0];
+    assert.ok(/legacy --project install/i.test(check.detail), check.detail);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });
 
 // Regression: an older crag installed only SessionStart/SessionEnd (before
@@ -344,35 +388,39 @@ test('audit --env: crag hooks passes only when SessionStart + SessionEnd + UserP
 // this a false green, reporting the upgrade path this feature exists to
 // serve as fully wired when prompt-time recall was silently missing.
 test('audit --env: crag hooks warns, names the gap, when SessionStart + SessionEnd are wired but UserPromptSubmit is missing', () => {
-  const dir = mkProject({
-    'README.md': 'x',
-    '.claude/settings.json': JSON.stringify({
-      hooks: {
-        SessionStart: [{ hooks: [{ type: 'command', command: 'crag session-start --hook' }] }],
-        SessionEnd: [{ hooks: [{ type: 'command', command: 'crag session-end --hook' }] }],
-      },
-    }),
+  withFakeHome(() => {
+    const dir = mkProject({
+      'README.md': 'x',
+      '.claude/settings.json': JSON.stringify({
+        hooks: {
+          SessionStart: [{ hooks: [{ type: 'command', command: 'crag session-start --hook' }] }],
+          SessionEnd: [{ hooks: [{ type: 'command', command: 'crag session-end --hook' }] }],
+        },
+      }),
+    });
+    const report = runDiagnostics(dir);
+    assert.strictEqual(statusOf(report, 'Memory delivery (hooks)', 'Claude Code: crag hooks installed'), 'warn');
+    const section = report.sections.find(s => s.title === 'Memory delivery (hooks)');
+    const check = section.checks.find(c => c.name === 'Claude Code: crag hooks installed');
+    assert.ok(/some crag hook entries found, but not all three/i.test(check.detail), check.detail);
+    fs.rmSync(dir, { recursive: true, force: true });
   });
-  const report = runDiagnostics(dir);
-  assert.strictEqual(statusOf(report, 'Memory delivery (hooks)', 'Claude Code: crag hooks installed'), 'warn');
-  const section = report.sections.find(s => s.title === 'Memory delivery (hooks)');
-  const check = section.checks.find(c => c.name === 'Claude Code: crag hooks installed');
-  assert.ok(/UserPromptSubmit.*missing/i.test(check.detail), check.detail);
-  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('audit --env: crag hooks warns (never fails) when only one of the two events is wired', () => {
-  const dir = mkProject({
-    'README.md': 'x',
-    '.claude/settings.json': JSON.stringify({
-      hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'crag session-start --hook' }] }] },
-    }),
+  withFakeHome(() => {
+    const dir = mkProject({
+      'README.md': 'x',
+      '.claude/settings.json': JSON.stringify({
+        hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'crag session-start --hook' }] }] },
+      }),
+    });
+    const report = runDiagnostics(dir);
+    const section = report.sections.find(s => s.title === 'Memory delivery (hooks)');
+    assert.strictEqual(section.checks[0].status, 'warn');
+    assert.ok(section.checks.every(c => c.status !== 'fail'), 'must never contribute a fail');
+    fs.rmSync(dir, { recursive: true, force: true });
   });
-  const report = runDiagnostics(dir);
-  const section = report.sections.find(s => s.title === 'Memory delivery (hooks)');
-  assert.strictEqual(section.checks[0].status, 'warn');
-  assert.ok(section.checks.every(c => c.status !== 'fail'), 'must never contribute a fail');
-  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 // --- Summary counts ---

@@ -471,39 +471,62 @@ function diagnoseEnvironment(cwd) {
 // Memory delivery — hooks are the PRIMARY transport (enforcement-architecture.md:
 // hook adapters > MCP pull > Gate proxy last-resort), not a base-URL redirect
 // through Gate. Checks the actual installed surface: `crag hooks install`'s
-// entries in .claude/settings.json.
+// entries, which default to ~/.claude/settings.json (machine-wide) but may
+// still live in <cwd>/.claude/settings.json for a repo on the legacy
+// per-project (`--project`) install. Global counts as satisfied even when a
+// project has no local settings.json at all — that's the point of it being
+// global.
 function diagnoseCragHooks(cwd) {
   const checks = [];
-  let settings = null;
-  try {
-    settings = JSON.parse(fs.readFileSync(path.join(cwd, '.claude', 'settings.json'), 'utf-8'));
-  } catch {
-    settings = null;
-  }
 
-  const hasHook = (event, command) => {
+  const readSettings = (p) => {
+    try { return JSON.parse(fs.readFileSync(p, 'utf-8')); } catch { return null; }
+  };
+  const hasHook = (settings, event, command) => {
     const entries = settings && settings.hooks && Array.isArray(settings.hooks[event])
       ? settings.hooks[event] : [];
     return entries.some((group) =>
       Array.isArray(group.hooks) && group.hooks.some((h) => h.command === command));
   };
+  const allThree = (settings) => ({
+    sessionStart: hasHook(settings, 'SessionStart', START_CMD),
+    sessionEnd: hasHook(settings, 'SessionEnd', END_CMD),
+    recallInject: hasHook(settings, 'UserPromptSubmit', RECALL_CMD),
+  });
 
-  const sessionStart = hasHook('SessionStart', START_CMD);
-  const sessionEnd = hasHook('SessionEnd', END_CMD);
-  const recallInject = hasHook('UserPromptSubmit', RECALL_CMD);
-  const installed = sessionStart && sessionEnd && recallInject;
+  const home = process.env.HOME || process.env.USERPROFILE || require('os').homedir();
+  const globalPath = path.join(home, '.claude', 'settings.json');
+  const projectPath = path.join(cwd, '.claude', 'settings.json');
+
+  const globalSettings = readSettings(globalPath);
+  const g = allThree(globalSettings);
+  const globalInstalled = g.sessionStart && g.sessionEnd && g.recallInject;
+
+  let installed = globalInstalled;
+  let where = '~/.claude/settings.json (machine-wide)';
+  let partial = g.sessionStart || g.sessionEnd || g.recallInject;
+
+  if (!installed) {
+    const projectSettings = readSettings(projectPath);
+    const p = allThree(projectSettings);
+    const projectInstalled = p.sessionStart && p.sessionEnd && p.recallInject;
+    if (projectInstalled) {
+      installed = true;
+      where = '.claude/settings.json (this repo only, legacy --project install)';
+    } else {
+      partial = partial || p.sessionStart || p.sessionEnd || p.recallInject;
+    }
+  }
 
   checks.push({
     name: 'Claude Code: crag hooks installed',
     status: installed ? 'pass' : 'warn',
     detail: installed
-      ? 'SessionStart + SessionEnd + UserPromptSubmit wired in .claude/settings.json'
-      : settings
-        ? (sessionStart && sessionEnd
-            ? 'SessionStart + SessionEnd wired, but UserPromptSubmit (prompt-time recall) is missing -- re-run the installer to pick it up'
-            : 'settings.json exists but crag hook entries are missing')
-        : 'no .claude/settings.json found',
-    fix: installed ? null : "run 'crag hooks install'",
+      ? `SessionStart + SessionEnd + UserPromptSubmit wired in ${where}`
+      : partial
+        ? 'some crag hook entries found, but not all three -- re-run the installer to pick up the rest'
+        : 'no crag hook entries found in ~/.claude/settings.json or .claude/settings.json',
+    fix: installed ? null : "run 'crag init' (or 'crag hooks install')",
   });
 
   return { title: 'Memory delivery (hooks)', checks };

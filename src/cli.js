@@ -2,6 +2,7 @@
 
 const { compile } = require('./commands/compile');
 const { init } = require('./commands/init');
+const { uninstall } = require('./commands/uninstall');
 const { analyze } = require('./commands/analyze');
 const { workspace } = require('./commands/workspace');
 const { audit } = require('./commands/audit');
@@ -32,7 +33,11 @@ function printUsage() {
   Usage:
     crag                Run analyze + compile in one shot (auto-detects project)
     crag init           One-shot setup: analyze+compile, start the memory daemon,
-                        detect your harness, wire hooks + MCP, self-test (idempotent)
+                        detect your harness, wire hooks + MCP globally, self-test
+                        (idempotent; hooks/MCP install once per machine, not per repo)
+    crag uninstall      Undo crag init's machine-level setup: remove the global
+                        hooks + MCP registration (--stop-daemon to also stop it).
+                        Project content (AGENTS.md, .crag/) is left untouched
     crag analyze        Infer gates from the repo → update the AGENTS.md gates fence
                         (scaffolds a minimal AGENTS.md when none exists)
     crag compile        Write AGENTS.md — the only compile output
@@ -49,13 +54,13 @@ function printUsage() {
     crag up              Start the loop (anchor + gate) from a monorepo checkout
     crag up --status     Two-line ✓/✗ probe: anchor health + gate port
     crag down            Stop only the processes \`crag up\` started (pidfile-owned)
-    crag status          Cockpit: pass rate, corpus counts, red list, today (--json)
+    crag status          Cockpit: check states, corpus counts, red list, today (--json)
     crag inbox           Review queue: items that need a human decision (--json)
     crag why <id>        Lineage receipt: rule → principle → claims → verification (--json)
     crag session-start   Load session context (invoked by the SessionStart hook; --hook for harness JSON)
     crag session-end     Capture + payoff receipt (invoked by the SessionEnd hook; --hook = silent)
     crag recall-inject   Prompt-time memory recall (invoked by the UserPromptSubmit hook; --hook for harness JSON)
-    crag hooks install   Wire SessionStart/SessionEnd/UserPromptSubmit into .claude/settings.json (--codex too)
+    crag hooks install   Wire SessionStart/SessionEnd/UserPromptSubmit into ~/.claude/settings.json (--project for this repo only, --codex too)
     crag workspace      Inspect detected workspace (type, members, governance hierarchy)
     crag login          Authenticate with crag cloud (GitHub OAuth)
     crag sync           Sync governance.md with crag cloud
@@ -177,6 +182,7 @@ function run(args) {
   switch (command) {
     case 'compile':   compile(args); break;
     case 'init':      init(args.slice(1)).catch(e => { console.error(e.message); process.exit(1); }); break;
+    case 'uninstall': uninstall(args.slice(1)).catch(e => { console.error(e.message); process.exit(1); }); break;
     case 'analyze':   analyze(args); break;
     case 'migrate':   require('./commands/migrate').migrate(args.slice(1)); break;
     case 'workspace': workspace(args); break;

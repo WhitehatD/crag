@@ -27,12 +27,14 @@
  * duplicates.
  */
 
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { execFileSync, execSync } = require('child_process');
 const { validateFlags, wantsHelp, printFlagUsage } = require('../cli-args');
 const { looksLikeProject, analyzeAndCompile } = require('./auto');
 const { detectHarness } = require('../harness-detect');
-const { installHooks } = require('./hooks');
+const { installHooks, uninstallHooks } = require('./hooks');
 const { ensureDaemonUp, engineUrl, resolveAnchorMcpBinary } = require('./memory');
 const { postJson } = require('./cockpit-client');
 const { renderPromptContext } = require('./recall-inject');
@@ -111,6 +113,29 @@ function runClaude(argv) {
  *
  * @returns {{ status: 'wired'|'already'|'skipped'|'failed', reason?: string, binary?: string, argv?: string[] }}
  */
+/**
+ * The binary `claude` itself currently has registered for the `crag` MCP
+ * server, read directly from `~/.claude.json` — not inferred from a
+ * command's exit code. Verified 2026-08-28 (crag uninstall's mirror bug):
+ * an operator's own `claude` PATH wrapper can inject flags that make the
+ * real CLI start its REPL instead of running the subcommand, exit 0, and
+ * print a banner — indistinguishable from success by exit code alone.
+ * Returns the registered command string, `null` if `crag` isn't registered
+ * at all, or `undefined` if the registry file couldn't be read/parsed
+ * (distinct from "confirmed absent" — never claim to know what we didn't
+ * verify).
+ */
+function readRegisteredMcpBinary() {
+  try {
+    const raw = fs.readFileSync(path.join(os.homedir(), '.claude.json'), 'utf-8');
+    const parsed = JSON.parse(raw);
+    const entry = parsed && parsed.mcpServers && parsed.mcpServers.crag;
+    return entry && typeof entry.command === 'string' ? entry.command : null;
+  } catch {
+    return undefined;
+  }
+}
+
 function registerClaudeMcp(cwd) {
   const binary = resolveAnchorMcpBinary(cwd);
   if (!binary) {
@@ -123,18 +148,35 @@ function registerClaudeMcp(cwd) {
   const argv = ['mcp', 'add', '--scope', 'user', 'crag', binary, '--env', `CRAG_ANCHOR_URL=${engineUrl(cwd)}`];
   try {
     runClaude(argv);
-    return { status: 'wired', binary, argv };
   } catch (err) {
     if (isCommandNotFound(err)) {
       return { status: 'skipped', reason: '`claude` CLI not found on PATH', binary, argv };
     }
     const text = `${(err && err.stdout) || ''}\n${(err && err.stderr) || ''}\n${(err && err.message) || ''}`;
-    if (/already exists/i.test(text)) {
-      return { status: 'already', binary, argv };
+    if (!/already exists/i.test(text)) {
+      // Fall through to the post-check below even here — some `claude`
+      // builds report a benign warning on stderr while still succeeding,
+      // and the registry file is the only thing that actually matters.
     }
-    const firstLine = text.split('\n').map((s) => s.trim()).find(Boolean) || 'unknown error';
-    return { status: 'failed', reason: firstLine, binary, argv };
   }
+
+  // Never trust the exit code (or an "already exists" message) alone —
+  // confirm what's ACTUALLY registered, and that it points at the binary
+  // we intended. A stale/wrong registration silently reported as fine is
+  // exactly the class of bug item 9 was built to catch in the first place.
+  const registered = readRegisteredMcpBinary();
+  if (registered === binary) return { status: 'wired', binary, argv };
+  if (registered === undefined) {
+    return { status: 'failed', reason: 'could not verify against ~/.claude.json — ran `claude mcp add` but cannot confirm the result', binary, argv };
+  }
+  if (registered === null) {
+    return {
+      status: 'failed',
+      reason: 'still not registered after running `claude mcp add` — your `claude` on PATH may be a wrapper that did not actually run the subcommand (check `where claude` / `which claude`)',
+      binary, argv,
+    };
+  }
+  return { status: 'failed', reason: `registered but pointing at a different binary (${registered}) than intended (${binary}) — run \`claude mcp remove --scope user crag\` then re-run \`crag init\``, binary, argv };
 }
 
 /**
@@ -167,7 +209,14 @@ function statusMark(status) {
   return `${R}\u2717${X}`; // failed
 }
 
-function printSummary({ cwd, harness, compileResult, daemon, mcp, hooksResult, selfTest }) {
+/** `~/...` for the global settings path, cwd-relative for the (legacy) project one. */
+function displayHooksPath(cwd, hooksResult) {
+  if (hooksResult.scope === 'project') return path.relative(cwd, hooksResult.path);
+  const home = os.homedir();
+  return hooksResult.path.startsWith(home) ? `~${hooksResult.path.slice(home.length).replace(/\\/g, '/')}` : hooksResult.path;
+}
+
+function printSummary({ cwd, harness, compileResult, daemon, mcp, hooksResult, hooksMigrated, selfTest }) {
   console.log(`\n  ${B}crag init${X} ${D}\u2014 summary${X}\n`);
 
   const detected = [];
@@ -198,7 +247,15 @@ function printSummary({ cwd, harness, compileResult, daemon, mcp, hooksResult, s
   }
 
   if (harness.claudeCode) {
-    console.log(`  ${statusMark(hooksResult.status)} Hooks        ${hooksResult.status === 'already' ? `${D}already installed \u2014 ${path.relative(cwd, hooksResult.path)} unchanged${X}` : `wired \u2014 ${path.relative(cwd, hooksResult.path)}`}`);
+    const hooksLine = hooksResult.status === 'failed'
+      ? hooksResult.reason
+      : hooksResult.status === 'already'
+        ? `${D}already installed \u2014 ${displayHooksPath(cwd, hooksResult)} unchanged${X}`
+        : `wired \u2014 ${displayHooksPath(cwd, hooksResult)} (machine-wide)`;
+    console.log(`  ${statusMark(hooksResult.status)} Hooks        ${hooksLine}`);
+    if (hooksMigrated) {
+      console.log(`               ${D}\u2192 removed this repo's older per-project hook entries (superseded by the global ones)${X}`);
+    }
   } else {
     console.log(`  ${statusMark('skipped')} Hooks        ${D}skipped \u2014 no harness with a hook mechanism detected${X}`);
   }
@@ -250,18 +307,34 @@ async function init(args) {
   }
 
   // Step 6: install hooks for every detected harness with a hook mechanism
-  // (today: Claude Code only).
-  let hooksResult = { status: 'skipped', path: null };
+  // (today: Claude Code only). GLOBAL by default (~/.claude/settings.json,
+  // machine-wide) — memory now works in any project the moment Claude Code
+  // opens there, zero per-repo setup. If THIS repo still carries hook
+  // entries from an older per-project `crag init`/`crag hooks install` run,
+  // remove them here too — once the global entry exists they'd otherwise
+  // double-fire every SessionStart/UserPromptSubmit.
+  let hooksResult = { status: 'skipped', path: null, scope: null };
+  let hooksMigrated = false;
   if (harness.claudeCode) {
     const r = installHooks(cwd);
-    hooksResult = { status: (r.created || r.changed) ? 'installed' : 'already', path: r.path };
+    hooksResult = r.error
+      ? { status: 'failed', path: r.path, scope: r.scope, reason: r.error }
+      : { status: (r.created || r.changed) ? 'installed' : 'already', path: r.path, scope: r.scope };
+
+    // Only attempt the stale-per-project migration cleanup once the primary
+    // (global) install actually succeeded — no point reporting a migration
+    // on top of a hooks step that just failed.
+    if (!r.error) {
+      const stale = uninstallHooks(cwd, { project: true });
+      hooksMigrated = !stale.error && stale.changed;
+    }
   }
 
   // Step 7: self-test — prove the chain end-to-end.
   const selfTest = await runSelfTest(cwd, daemon.ok);
 
   // Step 8: summary. Never silent about a skip.
-  printSummary({ cwd, harness, compileResult, daemon, mcp, hooksResult, selfTest });
+  printSummary({ cwd, harness, compileResult, daemon, mcp, hooksResult, hooksMigrated, selfTest });
 }
 
 module.exports = { init, registerClaudeMcp, runSelfTest, isCommandNotFound };
