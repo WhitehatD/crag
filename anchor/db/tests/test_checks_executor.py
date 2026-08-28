@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import re
 import shutil
 import socket
 import subprocess
@@ -345,6 +346,23 @@ def run_T_GIT():
     r = run("git_history", {"repo": str(repo), "matches": "ZZZ_NEVER_COMMITTED"})
     check("T_GIT_LOG_NO_MATCH_IS_EMPTY_REPLY", r.outcome == "REPLY" and r.reply == "",
           f"{r.outcome} {r.reply!r}")
+
+    # Regression (insight #4784, live bug found 2026-08-28): the matched
+    # commit's POSITION in `git log`'s output is not a line number -- it
+    # shifts by one for every new commit landed since, even though the
+    # matched content never moved. A log-mode reply must therefore carry no
+    # positional prefix at all, and stay byte-identical after unrelated
+    # commits land on top.
+    r = run("git_history", {"repo": str(repo), "matches": "marker contract"})
+    reply_before_shift = r.reply
+    check("T_GIT_LOG_REPLY_HAS_NO_LINE_PREFIX",
+          re.match(r"^\d+:", reply_before_shift) is None, repr(reply_before_shift))
+    (repo / "b.txt").write_text("two\n", encoding="utf-8")
+    g("add", "b.txt")
+    g("commit", "-q", "-m", "chore: unrelated commit shifting log position")
+    r = run("git_history", {"repo": str(repo), "matches": "marker contract"})
+    check("T_GIT_LOG_REPLY_STABLE_ACROSS_POSITION_SHIFT",
+          r.reply == reply_before_shift, f"before={reply_before_shift!r} after={r.reply!r}")
 
     r = run("git_history", {"repo": str(repo), "mode": "file_at_rev", "path": "a.txt",
                             "matches": "one"})

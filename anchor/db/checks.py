@@ -1029,9 +1029,28 @@ def _x_git_history(spec: dict, ctx: ExecContext,
         # a nonzero exit means the ADDRESS itself (the rev, the path at that
         # rev) is not there: positive absence, §4's ABSENT.
         return CheckResult("ABSENT", None, receipt, "rev/path not found in this repository")
-    matches = [(i, line) for i, line in enumerate(out.splitlines(), start=1)
-               if re.search(spec["matches"], line)]
-    return CheckResult("REPLY", _line_match_reply(matches), receipt, "")
+    if spec["mode"] == "file_at_rev":
+        # `git show rev:path` returns real file content -- line numbers here
+        # are the same stable, meaningful thing `file_contains` reports.
+        matches = [(i, line) for i, line in enumerate(out.splitlines(), start=1)
+                   if re.search(spec["matches"], line)]
+        return CheckResult("REPLY", _line_match_reply(matches), receipt, "")
+
+    # `git log` orders newest-first, so a matched commit's POSITION in this
+    # output shifts by exactly one for every new commit landed since the
+    # last ask -- even when the matched line is byte-identical. That is not
+    # a line number, it is a coordinate in a list that reshuffles on its
+    # own, and storing it as if it were part of the reply manufactures a
+    # `different` on content that never changed (confirmed live: check #507
+    # flipped when a two-line shift moved "77: if (clean...)" to replace
+    # "75: if (clean...)" -- same code). git log rows carry no stable
+    # position at all, so the reply is the matched lines, verbatim, with no
+    # index.
+    matched = [line for line in out.splitlines() if re.search(spec["matches"], line)]
+    lines = matched[:_MAX_MATCH_LINES]
+    if len(matched) > _MAX_MATCH_LINES:
+        lines.append(f"(+{len(matched) - _MAX_MATCH_LINES} more)")
+    return CheckResult("REPLY", scrub("\n".join(lines)) if lines else "", receipt, "")
 
 
 def _x_judged(spec: dict, ctx: ExecContext,
