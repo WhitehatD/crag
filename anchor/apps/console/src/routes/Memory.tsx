@@ -17,31 +17,10 @@ import type { Overview, ProjectsResponse, ProjectRow } from "../lib/types";
 // blank panels. Pass rate is the health signal, not a single smoothed trust
 // score.
 
-function pct(v: number | null | undefined): string {
-  if (v === null || v === undefined) return "—";
-  return `${Math.round(v * 100)}%`;
-}
-
-// A slim horizontal bar for a scope's assertion pass rate. Still used by
-// ProjectCard below (see the /projects 404 note in lib/types.ts — left
-// as-is pending that separate decision, not reused by the hero anymore).
-function TrustBar({ value }: { value: number | null }) {
-  const v = value ?? 0;
-  const tone =
-    v >= 0.6 ? "var(--color-brand)" : v >= 0.3 ? "var(--color-amber)" : "var(--color-red)";
-  return (
-    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--color-surface-2)]">
-      <div
-        className="h-full rounded-full transition-all"
-        style={{ width: `${Math.max(2, Math.min(100, v * 100))}%`, background: value === null ? "var(--color-border)" : tone }}
-      />
-    </div>
-  );
-}
-
 // THE-LOOP has no verdict, so there is no ratio to color like a pass rate —
 // `different` is either 0 (all clear) or a count worth naming. Same two-tone
-// logic crag status uses on the CLI side (fmtDifferent in status.js).
+// logic crag status uses on the CLI side (fmtDifferent in status.js). Shared
+// by the hero above and ProjectCard below.
 function differentColor(n: number): string {
   return n > 0 ? "var(--color-red)" : "var(--color-brand)";
 }
@@ -59,27 +38,19 @@ function ProjectCard({ p }: { p: ProjectRow }) {
             universal
           </Chip>
         )}
-        <span className="num ml-auto text-[13px]" style={{ color: trustColor(p.pass_rate) }}>
-          {pct(p.pass_rate)}
+        <span className="num ml-auto text-[13px]" style={{ color: differentColor(p.different) }}>
+          {p.different.toLocaleString()} different
         </span>
       </div>
-      <TrustBar value={p.pass_rate} />
       <div className="num flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-[var(--color-muted)]">
         <span>{p.insights.toLocaleString()} insights</span>
         <span>{p.principles.toLocaleString()} principles</span>
-        <span>{p.assertions.toLocaleString()} assertions</span>
-        {p.failing > 0 && <span className="text-[var(--color-red)]">{p.failing.toLocaleString()} failing</span>}
+        <span>{p.checks.toLocaleString()} checks</span>
+        <span>{p.confirmed.toLocaleString()} confirmed</span>
         <span className="opacity-70">{corpus.toLocaleString()} corpus</span>
       </div>
     </div>
   );
-}
-
-function trustColor(v: number | null): string {
-  if (v === null) return "var(--color-muted)";
-  if (v >= 0.6) return "var(--color-brand)";
-  if (v >= 0.3) return "var(--color-amber)";
-  return "var(--color-red)";
 }
 
 export default function Memory() {

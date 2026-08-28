@@ -182,23 +182,24 @@ export interface Overview {
   generated_at: string;
 }
 
-// NOTE (2026-08-28): ProjectRow's backing endpoint, GET /projects, does not
-// exist anywhere in engine_daemon.py — confirmed by grep, not merely
-// unobserved. This type (and Memory.tsx's ProjectCard/`projects` query that
-// consumes it) is calling a route that 404s on every real page load, not
-// just carrying stale field names. Left AS FOUND rather than guessed at:
-// whether the fix is a new /projects endpoint in the checks vocabulary or
-// removing the per-project breakdown feature is a product decision, not a
-// mechanical one — flagged rather than silently patched over.
+// CORRECTED 2026-08-28 (verification caught the first pass wrong): GET
+// /projects is NOT missing — it is live, mounted from aggregates.py:956
+// (build_projects), just not a literal string in engine_daemon.py, which is
+// where the first grep looked and found nothing. The real response shape is
+// {project, is_global, insights, principles, checks, different, confirmed}
+// (aggregates.py:400-405) — already in THE-LOOP's vocabulary; this type was
+// simply never updated to match, so ProjectCard below was reading
+// `.assertions`/`.pass_rate`/`.failing` off a response that never carried
+// them, throwing an uncaught TypeError on the first real row (no
+// ErrorBoundary in this app), crashing the Memory page on real data.
 export interface ProjectRow {
   project: string;
   is_global: boolean;
   insights: number;
   principles: number;
-  assertions: number;
-  passing: number;
-  failing: number;
-  pass_rate: number | null;
+  checks: number;
+  different: number;
+  confirmed: number;
 }
 
 export interface ProjectsResponse {
