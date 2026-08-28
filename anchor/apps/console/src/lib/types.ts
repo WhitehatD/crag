@@ -163,13 +163,18 @@ export interface Slo {
 
 // --- v3 read-model shapes (aggregates.py) -----------------------------------
 
-// /overview reports verification{pass_rate,...} and red_list rather than a
-// single smoothed trust score — a failing assertion is named, never averaged
-// away. See anchor/apps/daemon/aggregates.py.
+// /overview reports verification{different,confirmed,unresolved} and
+// red_list rather than a single smoothed trust score — THE-LOOP has no
+// verdict, so there is no pass rate; a `different` check is named, never
+// averaged away. Fixed 2026-08-28: this interface described a pass_rate/
+// passing/failing/unchecked shape the daemon stopped returning when
+// aggregates.py moved to THE-LOOP's model (see the identical fix in
+// src/commands/status.js) — every field here was silently reading
+// undefined. See anchor/apps/daemon/aggregates.py.
 export interface Overview {
   ok: boolean;
-  verification: { pass_rate: number | null; passing: number; failing: number; unchecked: number };
-  counts: { insights: number; principles: number; assertions: number };
+  verification: { different: number; confirmed: number; unresolved: number };
+  counts: { insights: number; principles: number; checks: number };
   red_list: { size: number };
   today: { captured: number; verified: number; promoted: number };
   last_check_at: string | null;
@@ -177,6 +182,14 @@ export interface Overview {
   generated_at: string;
 }
 
+// NOTE (2026-08-28): ProjectRow's backing endpoint, GET /projects, does not
+// exist anywhere in engine_daemon.py — confirmed by grep, not merely
+// unobserved. This type (and Memory.tsx's ProjectCard/`projects` query that
+// consumes it) is calling a route that 404s on every real page load, not
+// just carrying stale field names. Left AS FOUND rather than guessed at:
+// whether the fix is a new /projects endpoint in the checks vocabulary or
+// removing the per-project breakdown feature is a product decision, not a
+// mechanical one — flagged rather than silently patched over.
 export interface ProjectRow {
   project: string;
   is_global: boolean;

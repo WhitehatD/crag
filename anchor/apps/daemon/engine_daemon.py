@@ -501,26 +501,25 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
         for r in candidates:
             cos = cosine_scores.get(r["id"], 0.0)
             fts = fts_scores.get(r["id"], 0.0)
+            # confidence is reported alongside the result below (metadata),
+            # but no longer feeds ranking — THE-LOOP item 11, see scoring.py.
             conf = r["confidence"] if r["confidence"] is not None else 0.5
             if embed_available and cosine_scores:
-                hybrid = round(scoring.HYBRID_W_COSINE * cos + scoring.HYBRID_W_FTS * fts
-                               + scoring.HYBRID_W_CONF * conf, 4)
+                hybrid = round(scoring.HYBRID_W_COSINE * cos + scoring.HYBRID_W_FTS * fts, 4)
             else:
-                hybrid = round(scoring.NOEMB_W_FTS * fts + scoring.NOEMB_W_CONF * conf, 4)
+                hybrid = round(scoring.NOEMB_W_FTS * fts, 4)
 
-            # Phase 18 — score breakdown (always included; 3 extra floats, negligible overhead)
+            # Phase 18 — score breakdown (always included; negligible overhead)
             if embed_available and cosine_scores:
                 _breakdown = {
-                    "cosine_weighted":     round(scoring.HYBRID_W_COSINE * cos,  4),
-                    "fts_weighted":        round(scoring.HYBRID_W_FTS * fts,  4),
-                    "confidence_weighted": round(scoring.HYBRID_W_CONF * conf, 4),
+                    "cosine_weighted": round(scoring.HYBRID_W_COSINE * cos, 4),
+                    "fts_weighted":    round(scoring.HYBRID_W_FTS * fts, 4),
                     "formula": scoring.HYBRID_FORMULA,
                 }
             else:
                 _breakdown = {
-                    "cosine_weighted":     0.0,
-                    "fts_weighted":        round(scoring.NOEMB_W_FTS * fts,  4),
-                    "confidence_weighted": round(scoring.NOEMB_W_CONF * conf, 4),
+                    "cosine_weighted": 0.0,
+                    "fts_weighted":    round(scoring.NOEMB_W_FTS * fts, 4),
                     "formula": scoring.NOEMB_FORMULA,
                 }
             item: dict = {
@@ -2012,6 +2011,29 @@ class AuditDriftBody(BaseModel):
     project: Optional[str] = None
 
 
+class AttachBody(BaseModel):
+    """THE-LOOP §8's `attach` — add ONE check to an insight that already
+    exists, any time after its save. Same {claim,kind,spec} item shape as
+    save_insight's inline `assertions=`; `replaces_check_id`, if given,
+    links this check as the replacement half of a `replaces` repair
+    (retiring the old check is a SEPARATE call to /retire)."""
+    insight_id: int
+    claim: str
+    kind: str
+    spec: dict = {}
+    label: Optional[str] = None
+    reads: Optional[list] = None
+    device_id: Optional[str] = None
+    replaces_check_id: Optional[int] = None
+
+
+class RetireBody(BaseModel):
+    """THE-LOOP §8's `retire` — stop offering a check on delivery. Never a
+    delete: every result it ever recorded stays exactly where it is."""
+    check_id: int
+    reason: Optional[str] = None
+
+
 # Phase 13 — Memory arena body. The single-pair ArenaBody died with POST /arena
 # on 2026-08-15: /arena_batch is a superset (one pair = [[a, b]]) and the MCP
 # arena tool never called anything else.
@@ -3184,30 +3206,29 @@ async def recall_explain(body: RecallExplainBody, request: Request):
                 cos_raw = max(0.0, min(1.0, cos_raw))
         conn.close()
 
-        # Compute hybrid score and breakdown
+        # Compute hybrid score and breakdown. confidence_raw stays in the
+        # breakdown as transparency (this is a debug/explain endpoint), but
+        # no longer feeds the hybrid score itself — THE-LOOP item 11.
         if embed_available:
-            hybrid = round(scoring.HYBRID_W_COSINE * cos_raw + scoring.HYBRID_W_FTS * fts_raw
-                           + scoring.HYBRID_W_CONF * insight_conf, 4)
+            hybrid = round(scoring.HYBRID_W_COSINE * cos_raw + scoring.HYBRID_W_FTS * fts_raw, 4)
             breakdown = {
-                "cosine_raw":          round(cos_raw, 4),
-                "cosine_weighted":     round(scoring.HYBRID_W_COSINE * cos_raw, 4),
-                "fts_raw":             round(fts_raw, 4),
-                "fts_weighted":        round(scoring.HYBRID_W_FTS * fts_raw, 4),
-                "confidence_raw":      round(insight_conf, 4),
-                "confidence_weighted": round(scoring.HYBRID_W_CONF * insight_conf, 4),
-                "hybrid_score":        hybrid,
+                "cosine_raw":      round(cos_raw, 4),
+                "cosine_weighted": round(scoring.HYBRID_W_COSINE * cos_raw, 4),
+                "fts_raw":         round(fts_raw, 4),
+                "fts_weighted":    round(scoring.HYBRID_W_FTS * fts_raw, 4),
+                "confidence_raw":  round(insight_conf, 4),
+                "hybrid_score":    hybrid,
                 "formula": scoring.HYBRID_FORMULA,
             }
         else:
-            hybrid = round(scoring.NOEMB_W_FTS * fts_raw + scoring.NOEMB_W_CONF * insight_conf, 4)
+            hybrid = round(scoring.NOEMB_W_FTS * fts_raw, 4)
             breakdown = {
-                "cosine_raw":          None,
-                "cosine_weighted":     None,
-                "fts_raw":             round(fts_raw, 4),
-                "fts_weighted":        round(scoring.NOEMB_W_FTS * fts_raw, 4),
-                "confidence_raw":      round(insight_conf, 4),
-                "confidence_weighted": round(scoring.NOEMB_W_CONF * insight_conf, 4),
-                "hybrid_score":        hybrid,
+                "cosine_raw":      None,
+                "cosine_weighted": None,
+                "fts_raw":         round(fts_raw, 4),
+                "fts_weighted":    round(scoring.NOEMB_W_FTS * fts_raw, 4),
+                "confidence_raw":  round(insight_conf, 4),
+                "hybrid_score":    hybrid,
                 "formula": scoring.NOEMB_FORMULA,
             }
 
@@ -3645,6 +3666,52 @@ async def supersede(body: SupersedeBody, request: Request):
             "winner_id": body.winner_id,
             "reason": body.reason or "manual",
         })
+    return result
+
+
+@app.post("/attach")
+async def attach(body: AttachBody, request: Request):
+    """THE-LOOP §8's `attach` — add one check to an insight that already
+    exists. See AttachBody / checks_store.attach for the full contract."""
+    t0 = time.perf_counter()
+    loop = asyncio.get_event_loop()
+
+    def _do():
+        conn = get_db()
+        try:
+            item = {"claim": body.claim, "kind": body.kind, "spec": body.spec}
+            if body.label:
+                item["label"] = body.label
+            if body.reads is not None:
+                item["reads"] = body.reads
+            return _checks_store.attach(
+                conn, body.insight_id, item,
+                device_id=body.device_id, replaces_check_id=body.replaces_check_id,
+            )
+        finally:
+            conn.close()
+
+    result = await loop.run_in_executor(None, _do)
+    _log_request(request, "/attach", (time.perf_counter() - t0) * 1000)
+    return result
+
+
+@app.post("/retire")
+async def retire(body: RetireBody, request: Request):
+    """THE-LOOP §8's `retire` — stop offering a check on delivery. Never a
+    delete; see RetireBody / checks_store.retire_check for the contract."""
+    t0 = time.perf_counter()
+    loop = asyncio.get_event_loop()
+
+    def _do():
+        conn = get_db()
+        try:
+            return _checks_store.retire_check(conn, body.check_id, reason=body.reason)
+        finally:
+            conn.close()
+
+    result = await loop.run_in_executor(None, _do)
+    _log_request(request, "/retire", (time.perf_counter() - t0) * 1000)
     return result
 
 

@@ -306,6 +306,25 @@ async def do_supersede(kind: str, loser_id: int, winner_id: int, reason: str = "
     })
 
 
+async def do_attach(insight_id: int, claim: str, kind: str, spec: dict,
+                    label: str = None, reads: list = None,
+                    replaces_check_id: int = None) -> dict:
+    """THE-LOOP §8's `attach` — dispatch to /attach."""
+    body = {"insight_id": insight_id, "claim": claim, "kind": kind, "spec": spec or {}}
+    if label:
+        body["label"] = label
+    if reads is not None:
+        body["reads"] = reads
+    if replaces_check_id is not None:
+        body["replaces_check_id"] = replaces_check_id
+    return await _daemon_request("POST", "/attach", body)
+
+
+async def do_retire(check_id: int, reason: str = None) -> dict:
+    """THE-LOOP §8's `retire` — dispatch to /retire."""
+    return await _daemon_request("POST", "/retire", {"check_id": check_id, "reason": reason})
+
+
 async def do_arena(pairs: list, strategy: str, dry_run: bool = False,
                    merged_content: str = None, project: str = None,
                    role: str = None, epic_tag: str = None, session_id: str = None) -> dict:
@@ -839,6 +858,45 @@ async def list_tools() -> list:
             },
         ),
         Tool(
+            name="attach",
+            description=(
+                "Add ONE check to an insight that already exists (any time after it was saved, not only at "
+                "save time). Same {claim, kind, spec} shape as save_insight's assertions. replaces_check_id "
+                "links this check as the repair for an existing one — retiring the old check is a separate "
+                "retire call, never automatic."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "insight_id": {"type": "integer", "description": "The insight to attach this check to"},
+                    "claim": {"type": "string", "description": "The question, self-contained (names its evidence AND its criterion)"},
+                    "kind": {"type": "string", "enum": ["file_contains", "config_key", "port", "http", "git_history", "command_output", "judged"],
+                             "description": "What runs the check"},
+                    "spec": {"type": "object", "description": "Typed fields for the kind"},
+                    "label": {"type": "string", "description": "Short display name (optional; defaults to a truncated claim)"},
+                    "reads": {"type": "array", "items": {"type": "string"},
+                              "description": "REQUIRED for command_output/judged: the read surface this check's answer depends on"},
+                    "replaces_check_id": {"type": "integer", "description": "Existing check this one repairs (optional)"},
+                },
+                "required": ["insight_id", "claim", "kind", "spec"],
+            },
+        ),
+        Tool(
+            name="retire",
+            description=(
+                "Stop offering a check on delivery. Never a delete — every result it ever recorded stays "
+                "exactly where it is; retiring only stops future offers."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "check_id": {"type": "integer", "description": "The check to retire"},
+                    "reason": {"type": "string", "description": "Why (optional, audit trail)"},
+                },
+                "required": ["check_id"],
+            },
+        ),
+        Tool(
             name="arena",
             description=(
                 "Adjudicate contradicting insight groups; losers are superseded by the winner. pairs is a "
@@ -1122,6 +1180,21 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
                 arguments.get("role"),
                 arguments.get("epic_tag"),
                 arguments.get("session_id"),
+            )
+        elif name == "attach":
+            result = await do_attach(
+                arguments["insight_id"],
+                arguments["claim"],
+                arguments["kind"],
+                arguments.get("spec", {}),
+                arguments.get("label"),
+                arguments.get("reads"),
+                arguments.get("replaces_check_id"),
+            )
+        elif name == "retire":
+            result = await do_retire(
+                arguments["check_id"],
+                arguments.get("reason"),
             )
         elif name == "arena":
             result = await do_arena(

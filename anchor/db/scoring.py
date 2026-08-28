@@ -31,18 +31,28 @@ from __future__ import annotations
 
 # ---------------------------------------------------------------------------
 # Hybrid recall ranking weights (with embeddings available)
-#   hybrid = W_COSINE*cosine + W_FTS*fts + W_CONF*confidence
+#   hybrid = W_COSINE*cosine + W_FTS*fts
 # Duplicated pre-WS2 at daemon ~385, ~2621, ~2735 plus 3 formula strings.
+#
+# CONFIDENCE REMOVED FROM RANKING (THE-LOOP item 11, 2026-08-28). THE-LOOP.md
+# section 14 lists "confidence as trust" as explicitly excluded from the
+# final model — a note's rank should come from how well it matches, not from
+# a number an agent assigned it. The prior 0.15/0.35 weights were carried
+# over from a since-superseded 2026-07-20 design revision that accepted
+# confidence as a "weak retrieval prior, never gates trust"; the current
+# THE-LOOP.md tightened that position and this constant never caught up
+# until now. Renormalized the remaining two weights to sum to 1.0 rather
+# than reusing the old 0.50/0.35 ratio verbatim — both were "unvalidated-
+# heuristic" to begin with, so there was no measured ratio to preserve.
 # ---------------------------------------------------------------------------
-HYBRID_W_COSINE: float = 0.50  # unvalidated-heuristic — semantic weight
-HYBRID_W_FTS: float = 0.35     # unvalidated-heuristic — lexical (BM25) weight
-HYBRID_W_CONF: float = 0.15    # unvalidated-heuristic — trust prior weight
-HYBRID_FORMULA: str = "0.50*cosine + 0.35*fts + 0.15*confidence"
+HYBRID_W_COSINE: float = 0.60  # unvalidated-heuristic — semantic weight
+HYBRID_W_FTS: float = 0.40     # unvalidated-heuristic — lexical (BM25) weight
+HYBRID_FORMULA: str = "0.60*cosine + 0.40*fts"
 
-# No-embedding fallback weights (model not loaded / row unembedded)
-NOEMB_W_FTS: float = 0.65      # unvalidated-heuristic
-NOEMB_W_CONF: float = 0.35     # unvalidated-heuristic
-NOEMB_FORMULA: str = "0.65*fts + 0.35*confidence (no embeddings)"
+# No-embedding fallback (model not loaded / row unembedded) — FTS is now the
+# only signal available, so it carries the full weight.
+NOEMB_W_FTS: float = 1.0
+NOEMB_FORMULA: str = "1.0*fts (no embeddings)"
 
 # ---------------------------------------------------------------------------
 # Verification confidence deltas

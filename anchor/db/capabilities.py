@@ -236,6 +236,38 @@ TOOLS_MANIFEST: list[dict] = [
         },
     },
     {
+        "name": "attach",
+        "category": "write",
+        "description": (
+            "Add ONE check to an insight that already exists (any time after it was saved). "
+            "replaces_check_id links this check as the repair for an existing one — retiring "
+            "the old check is a separate `retire` call, never automatic."
+        ),
+        "required": ["insight_id", "claim", "kind", "spec"],
+        "params": {
+            "insight_id": "The insight to attach this check to",
+            "claim": "The question, self-contained (names its evidence AND its criterion)",
+            "kind": "file_contains | config_key | port | http | git_history | command_output | judged",
+            "spec": "Typed fields for the kind",
+            "label": "Short display name (optional; defaults to a truncated claim)",
+            "reads": "REQUIRED for command_output/judged: the read surface this check's answer depends on",
+            "replaces_check_id": "Existing check this one repairs (optional)",
+        },
+    },
+    {
+        "name": "retire",
+        "category": "write",
+        "description": (
+            "Stop offering a check on delivery. Never a delete — every result it ever recorded "
+            "stays exactly where it is; retiring only stops future offers."
+        ),
+        "required": ["check_id"],
+        "params": {
+            "check_id": "The check to retire",
+            "reason": "Why (optional, audit trail)",
+        },
+    },
+    {
         "name": "supersede",
         "category": "batch",
         "description": (

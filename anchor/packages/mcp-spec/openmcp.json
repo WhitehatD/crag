@@ -2,7 +2,7 @@
   "$schema": "https://openmcp.ai/schema/v1/descriptor.json",
   "name": "crag-anchor",
   "version": "0.4.0",
-  "description": "crag Anchor cross-session memory — 21 MCP tools (generated from the live mcp-server.py tools/list response; regenerate with packages/mcp-spec/generate.py).",
+  "description": "crag Anchor cross-session memory — 23 MCP tools (generated from the live mcp-server.py tools/list response; regenerate with packages/mcp-spec/generate.py).",
   "transport": "stdio",
   "tools": [
     {
@@ -451,6 +451,81 @@
           "kind",
           "loser_id",
           "winner_id"
+        ]
+      }
+    },
+    {
+      "name": "attach",
+      "description": "Add ONE check to an insight that already exists (any time after it was saved, not only at save time). Same {claim, kind, spec} shape as save_insight's assertions. replaces_check_id links this check as the repair for an existing one — retiring the old check is a separate retire call, never automatic.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "insight_id": {
+            "type": "integer",
+            "description": "The insight to attach this check to"
+          },
+          "claim": {
+            "type": "string",
+            "description": "The question, self-contained (names its evidence AND its criterion)"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "file_contains",
+              "config_key",
+              "port",
+              "http",
+              "git_history",
+              "command_output",
+              "judged"
+            ],
+            "description": "What runs the check"
+          },
+          "spec": {
+            "type": "object",
+            "description": "Typed fields for the kind"
+          },
+          "label": {
+            "type": "string",
+            "description": "Short display name (optional; defaults to a truncated claim)"
+          },
+          "reads": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "REQUIRED for command_output/judged: the read surface this check's answer depends on"
+          },
+          "replaces_check_id": {
+            "type": "integer",
+            "description": "Existing check this one repairs (optional)"
+          }
+        },
+        "required": [
+          "insight_id",
+          "claim",
+          "kind",
+          "spec"
+        ]
+      }
+    },
+    {
+      "name": "retire",
+      "description": "Stop offering a check on delivery. Never a delete — every result it ever recorded stays exactly where it is; retiring only stops future offers.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "check_id": {
+            "type": "integer",
+            "description": "The check to retire"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why (optional, audit trail)"
+          }
+        },
+        "required": [
+          "check_id"
         ]
       }
     },

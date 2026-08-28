@@ -22,7 +22,9 @@ function pct(v: number | null | undefined): string {
   return `${Math.round(v * 100)}%`;
 }
 
-// A slim horizontal bar for a scope's assertion pass rate.
+// A slim horizontal bar for a scope's assertion pass rate. Still used by
+// ProjectCard below (see the /projects 404 note in lib/types.ts — left
+// as-is pending that separate decision, not reused by the hero anymore).
 function TrustBar({ value }: { value: number | null }) {
   const v = value ?? 0;
   const tone =
@@ -35,6 +37,13 @@ function TrustBar({ value }: { value: number | null }) {
       />
     </div>
   );
+}
+
+// THE-LOOP has no verdict, so there is no ratio to color like a pass rate —
+// `different` is either 0 (all clear) or a count worth naming. Same two-tone
+// logic crag status uses on the CLI side (fmtDifferent in status.js).
+function differentColor(n: number): string {
+  return n > 0 ? "var(--color-red)" : "var(--color-brand)";
 }
 
 function ProjectCard({ p }: { p: ProjectRow }) {
@@ -109,20 +118,22 @@ export default function Memory() {
         }
         about={
           <>
-            <b>Pass rate</b> is the fraction of checked assertions currently
-            passing (an assertion is an executable check authored at save
-            time — see docs/THE-LOOP.md). A failing assertion is named in the
-            red list below, never smoothed into this number. Below it, the
-            corpus counts and today's loop activity; then a per-project
-            breakdown so you can see <i>where</i> memory is strong and where
-            it has drifted. The<b> machine-global</b> row is the universal
-            layer — insights and rules not scoped to any single project.
+            THE-LOOP has no verdict — a check records a reply and diffs it
+            against the last one IN THE SAME LANE; there is no pass/fail to
+            average into a rate (see docs/THE-LOOP.md). <b>Different</b> is
+            the one count worth a look: checks whose reply changed since last
+            time, named in the red list below, never smoothed into a score.
+            Below it, the corpus counts and today's loop activity; then a
+            per-project breakdown so you can see <i>where</i> memory is
+            strong and where it has drifted. The<b> machine-global</b> row is
+            the universal layer — insights and rules not scoped to any single
+            project.
           </>
         }
       />
 
-      {/* Pass-rate hero — big, calm, the one number. */}
-      <Section title="Pass rate">
+      {/* Different-count hero — big, calm, the one number. */}
+      <Section title="Checks">
         {overview.isLoading ? (
           <Skeleton rows={2} />
         ) : (
@@ -130,18 +141,18 @@ export default function Memory() {
             <div>
               <div
                 className="num text-6xl leading-none tracking-tight"
-                style={{ color: trustColor(verification?.pass_rate ?? null) }}
+                style={{ color: differentColor(verification?.different ?? 0) }}
               >
-                {pct(verification?.pass_rate)}
+                {(verification?.different ?? 0).toLocaleString()}
               </div>
               <div className="mt-2 num text-[12px] text-[var(--color-muted)]">
-                {(verification?.passing ?? 0).toLocaleString()} passing /{" "}
-                {(verification?.failing ?? 0).toLocaleString()} failing /{" "}
-                {(verification?.unchecked ?? 0).toLocaleString()} unchecked
+                different, of{" "}
+                {(verification?.confirmed ?? 0).toLocaleString()} confirmed /{" "}
+                {(verification?.unresolved ?? 0).toLocaleString()} unresolved
               </div>
               {redListSize > 0 && (
                 <div className="mt-1 text-[12px] text-[var(--color-red)]">
-                  {redListSize.toLocaleString()} failing assertion(s) — see the red list.
+                  {redListSize.toLocaleString()} check(s) answering different — see the red list.
                 </div>
               )}
             </div>
@@ -154,7 +165,7 @@ export default function Memory() {
                 label="Principles"
                 value={(counts?.principles ?? 0).toLocaleString()}
               />
-              <StatCard label="Assertions" value={(counts?.assertions ?? 0).toLocaleString()} />
+              <StatCard label="Checks" value={(counts?.checks ?? 0).toLocaleString()} />
             </div>
           </div>
         )}

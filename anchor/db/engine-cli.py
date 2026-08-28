@@ -1317,9 +1317,10 @@ def cmd_recall(args):
         for r in candidates:
             cos = cosine_scores.get(r["id"], 0.0)
             fts = fts_scores.get(r["id"], 0.0)
+            # confidence is reported below (metadata) but no longer feeds
+            # ranking — THE-LOOP item 11, see scoring.py.
             conf = r["confidence"] if r["confidence"] is not None else 0.5
-            hybrid = round(scoring.HYBRID_W_COSINE * cos + scoring.HYBRID_W_FTS * fts
-                           + scoring.HYBRID_W_CONF * conf, 4)
+            hybrid = round(scoring.HYBRID_W_COSINE * cos + scoring.HYBRID_W_FTS * fts, 4)
             insight_list.append({
                 "kind": "insight",
                 "id": r["id"],
@@ -1347,7 +1348,7 @@ def cmd_recall(args):
                 "tags": r["tags"],
                 "source_file": r["source_file"],
                 "confidence": conf,
-                "score": round(scoring.NOEMB_W_FTS * fts + scoring.NOEMB_W_CONF * conf, 4),
+                "score": round(scoring.NOEMB_W_FTS * fts, 4),
             })
 
     insight_list.sort(key=lambda x: x["score"], reverse=True)

@@ -72,7 +72,11 @@ EXPECTED_TOOLS = {
     "session_end",
     # Governance back-edge (1)
     "principles_export",
-}  # 21 tools
+    # THE-LOOP §8's remaining two of five calls -- save/recall/report already
+    # existed as real callables; attach/retire did not (2026-08-28).
+    "attach",
+    "retire",
+}  # 23 tools
 
 # ── JSON-RPC helpers ──────────────────────────────────────────────────────────
 def rpc_bytes(method: str, params: dict | None = None, req_id: int = 1) -> bytes:

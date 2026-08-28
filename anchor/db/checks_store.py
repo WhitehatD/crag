@@ -348,6 +348,124 @@ def author(conn: sqlite3.Connection, insight_id: int, items: Any,
 
 
 # ---------------------------------------------------------------------------
+# attach / retire -- THE-LOOP §8's five calls are save / attach / recall /
+# report / retire, full stop. `save` (save_insight's inline `assertions=`)
+# and `report` (record_result, below) already existed as real callables;
+# `recall` lives in db/recall.py. `attach` and `retire` did not exist as
+# standalone operations anywhere in this codebase until this pair -- a check
+# could only ever be authored at the SAME moment its insight was first
+# saved, and `retired_at` was queried everywhere (`WHERE retired_at IS
+# NULL`) but nothing ever wrote to it, so a check could never actually be
+# retired. Both are thin, composable primitives, not a merged "replace"
+# call: the `replaces` repair THE-LOOP §8 describes ("retire the old check,
+# attach a new one, link the two") is these two calls used together by
+# whatever composes them (an endpoint, a future repair flow), not a third
+# function that hides the composition.
+# ---------------------------------------------------------------------------
+
+def attach(conn: sqlite3.Connection, insight_id: int, item: dict,
+           device_id: Optional[str] = None, authored_by: str = "agent",
+           trust: str = "local", replaces_check_id: Optional[int] = None) -> dict:
+    """Attach ONE check to an insight that already exists (any time after
+    its save, not only at save time). Reuses `author`'s validation and
+    insertion for the single item — same rejection contract (capture is
+    sacred; a bad spec costs the check, never the insight) — and adds the
+    one thing `author` does not do, because at save time it is always true
+    by construction: confirm `insight_id` actually exists before writing a
+    check that would otherwise dangle from nothing.
+
+    `replaces_check_id`, if given, is THE-LOOP §8's `replaces` link: the
+    newly attached check records that it is standing in for an existing
+    one whose evidence needs to ask something different (§8: "a check that
+    needs to ask something different is a NEW check ... never an edit in
+    place"). This call only links the two rows — it does NOT retire the
+    old one; call `retire_check` for that, explicitly, so each half of a
+    repair is its own auditable event.
+
+    Returns `author`'s single-item shape: `{"accepted":[...]}` (0 or 1
+    entries) or `{"errors":[...]}`. An unknown `insight_id` is reported the
+    same way — a typed error, not an exception — matching the module's
+    never-raise-on-bad-input contract throughout.
+    """
+    row = conn.execute("SELECT id FROM insights WHERE id = ?", (insight_id,)).fetchone()
+    if not row:
+        return {"accepted": [], "errors": [{
+            "reason": f"insight {insight_id} does not exist — nothing to attach a check to",
+            "proposal": proposal("", "reauthor_check", {},
+                                 "attach requires an existing insight_id; save the note first"),
+        }]}
+
+    if replaces_check_id is not None:
+        target = conn.execute(
+            "SELECT id, insight_id FROM checks WHERE id = ? AND retired_at IS NULL",
+            (replaces_check_id,),
+        ).fetchone()
+        if not target:
+            return {"accepted": [], "errors": [{
+                "reason": f"replaces_check_id {replaces_check_id} does not exist or is already retired",
+                "proposal": proposal("", "reauthor_check", {},
+                                     "attach without replaces_check_id, or name a live check"),
+            }]}
+        if target["insight_id"] != insight_id:
+            return {"accepted": [], "errors": [{
+                "reason": f"replaces_check_id {replaces_check_id} belongs to insight "
+                          f"{target['insight_id']}, not {insight_id} — a replacement stays on "
+                          "the same note it repairs",
+                "proposal": proposal("", "reauthor_check", {}, "attach to the owning insight instead"),
+            }]}
+
+    result = author(conn, insight_id, [item], device_id=device_id,
+                    authored_by=authored_by, trust=trust)
+
+    if replaces_check_id is not None and result["accepted"]:
+        new_id = result["accepted"][0]["id"]
+        now = _utcnow_iso()
+        conn.execute(
+            "UPDATE checks SET replaces_check_id = ?, updated_at = ? WHERE id = ?",
+            (replaces_check_id, now, new_id),
+        )
+        conn.commit()
+        result["accepted"][0]["replaces_check_id"] = replaces_check_id
+
+    return result
+
+
+def retire_check(conn: sqlite3.Connection, check_id: int,
+                 reason: Optional[str] = None) -> dict:
+    """Retire a check: stop offering it on delivery, keep its history
+    forever (§8: "History is never deleted — retiring stops future offers,
+    nothing else"). NOT a delete — every check_lanes/check_results row it
+    ever produced stays exactly where it is and stays readable via
+    `for_insight`; only `pending_for_insight`/`for_insight_ids` (delivery
+    and refresh) filter on `retired_at IS NULL` and so stop selecting it.
+
+    A check can be retired on its own (its question stopped mattering, no
+    replacement) or as half of a `replaces` repair (see `attach`'s
+    `replaces_check_id` for the other half). Idempotent in effect — retiring
+    an already-retired check reports `already_retired: True` rather than
+    re-stamping `retired_at`, so the original retirement timestamp is
+    preserved as the historical fact it is.
+    """
+    row = conn.execute(
+        "SELECT id, retired_at FROM checks WHERE id = ?", (check_id,)
+    ).fetchone()
+    if not row:
+        return {"ok": False, "check_id": check_id, "reason": f"check {check_id} does not exist"}
+    if row["retired_at"] is not None:
+        return {"ok": True, "check_id": check_id, "already_retired": True,
+                "retired_at": row["retired_at"]}
+
+    now = _utcnow_iso()
+    conn.execute(
+        "UPDATE checks SET retired_at = ?, updated_at = ? WHERE id = ?",
+        (now, now, check_id),
+    )
+    conn.commit()
+    return {"ok": True, "check_id": check_id, "retired_at": now,
+            "reason": (reason or "").strip() or None}
+
+
+# ---------------------------------------------------------------------------
 # Lanes -- opaque identity for one vantage on one check (THE-LOOP §3/§8)
 # ---------------------------------------------------------------------------
 
