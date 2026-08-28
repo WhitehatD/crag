@@ -142,9 +142,33 @@ def run_T_SCOPE():
           "a retired judged/command_output check must stop being surfaced here too")
 
 
+def run_T_LIMIT():
+    print("\nT_LIMIT — this is a notice, not a growing backlog")
+    con = build_db()
+    iid = seed_insight(con, "insight with many judged checks")
+    for i in range(30):
+        item = {"claim": f"is fixture question number {i} internally consistent",
+                "kind": "judged",
+                "spec": {"question": f"is fixture question {i} consistent?", "evidence": [str(MARKER)]},
+                "reads": [str(MARKER)]}
+        r = S.attach(con, iid, item)
+        assert r["accepted"], r  # sanity — not the thing under test
+
+    default_cap = S.needs_the_agent_for_insight_ids(con, [iid])
+    check("T_LIMIT_DEFAULT_CAPS_AT_20", len(default_cap) == 20,
+          f"30 live checks exist, default limit=20 must cap the notice, got {len(default_cap)}")
+
+    custom = S.needs_the_agent_for_insight_ids(con, [iid], limit=5)
+    check("T_LIMIT_CUSTOM_RESPECTED", len(custom) == 5, len(custom))
+
+    generous = S.needs_the_agent_for_insight_ids(con, [iid], limit=100)
+    check("T_LIMIT_ALL_30_WHEN_LIMIT_EXCEEDS_COUNT", len(generous) == 30, len(generous))
+
+
 def main() -> int:
     run_T_NEEDS()
     run_T_SCOPE()
+    run_T_LIMIT()
 
     print(f"\n{len(PASSES)} passed, {len(FAILURES)} failed")
     if FAILURES:

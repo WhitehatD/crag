@@ -102,7 +102,8 @@ function renderPromptContext(data) {
   if (needsAgent.length) {
     lines.push(`[crag] ${needsAgent.length} check(s) need you to run them:`);
     for (const n of needsAgent) {
-      lines.push(`  [check ${n.id}, ${n.kind}] ${truncate(n.claim || n.label)}`);
+      const text = n && (n.claim || n.label);
+      lines.push(`  [check ${n && n.id}, ${n && n.kind}] ${text ? truncate(text) : '(no claim recorded)'}`);
     }
   }
 

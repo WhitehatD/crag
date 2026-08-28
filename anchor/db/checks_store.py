@@ -609,7 +609,8 @@ def _runnable(rows) -> list:
     return out
 
 
-def needs_the_agent_for_insight_ids(conn: sqlite3.Connection, insight_ids: list) -> list:
+def needs_the_agent_for_insight_ids(conn: sqlite3.Connection, insight_ids: list,
+                                    limit: int = 20) -> list:
     """THE-LOOP §5's third non-observation state: a check whose kind crag
     structurally cannot answer itself -- `judged` needs a model key (§4);
     `command_output` crag never executes, imported or locally authored,
@@ -630,7 +631,13 @@ def needs_the_agent_for_insight_ids(conn: sqlite3.Connection, insight_ids: list)
     given insights -- id/insight_id/label/kind/claim, enough for a caller
     to say "N checks need you" and let the agent decide whether to run
     them. Never runs anything itself; this is a read of what exists, not
-    an attempt to answer."""
+    an attempt to answer.
+
+    `limit` caps the result (default 20, matching the "bounded nag, never a
+    growing backlog" discipline the rest of this delivery surface holds to
+    -- for_insight_ids caps at 100 for the same reason). Found unbounded by
+    verification: one insight carrying 26 judged checks produced 26 lines
+    in every prompt that recalled it. This is a notice, not an inbox."""
     ids = [int(i) for i in (insight_ids or []) if i is not None]
     if not ids:
         return []
@@ -640,8 +647,9 @@ def needs_the_agent_for_insight_ids(conn: sqlite3.Connection, insight_ids: list)
              WHERE insight_id IN ({placeholders})
                AND retired_at IS NULL
                AND kind IN ('judged', 'command_output')
-             ORDER BY id ASC""",
-        tuple(ids),
+             ORDER BY id ASC
+             LIMIT ?""",
+        tuple(ids) + (max(1, int(limit)),),
     ).fetchall()
     return [{"id": r["id"], "insight_id": r["insight_id"], "label": r["label"],
              "kind": r["kind"], "claim": r["asks"]} for r in rows]

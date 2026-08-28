@@ -2325,6 +2325,22 @@ async def recall_for_prompt(body: RecallForPromptBody, request: Request):
     )
     _log_request(request, "/recall_for_prompt", (time.perf_counter() - t0) * 1000,
                  project=result.get("project"))
+    # Same access-triggered refresh /recall schedules below — found missing
+    # here during verification of the needs_the_agent delivery work: this is
+    # the session-start / every-prompt path, so its hits were being
+    # delivered without their runnable checks ever refreshing, in tension
+    # with §5's refresh-on-delivery invariant. Fire-and-forget, scheduled
+    # after `result` is built so it never adds latency to this response.
+    if _CHECKS_STORE:
+        try:
+            _hit_ids = [
+                h["id"] for h in (result or {}).get("project_hits", []) + (result or {}).get("global_hits", [])
+                if h.get("id") is not None
+            ]
+            if _hit_ids:
+                asyncio.create_task(_reverify_insights_bg(_hit_ids, include_remote=True))
+        except Exception:
+            pass
     return JSONResponse(content=result)
 
 
@@ -3733,9 +3749,18 @@ async def attach(body: AttachBody, request: Request):
                 item["label"] = body.label
             if body.reads is not None:
                 item["reads"] = body.reads
+            # Fall back to the server-resolved device id when the caller
+            # doesn't supply one — matches save_insight's own author() call
+            # (line ~922). Found live 2026-08-28: without this, a
+            # device-specific check (any absolute path) got stamped
+            # host_scope="device:unknown" literally, which never equals a
+            # real device id — silently excluding it from
+            # for_insight_ids/pending_for_insight forever, on every host,
+            # including the one it was authored on.
             return _checks_store.attach(
                 conn, body.insight_id, item,
-                device_id=body.device_id, replaces_check_id=body.replaces_check_id,
+                device_id=body.device_id or _device_id_or_none(),
+                replaces_check_id=body.replaces_check_id,
             )
         finally:
             conn.close()
