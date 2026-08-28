@@ -862,8 +862,8 @@ async def list_tools() -> list:
             description=(
                 "Add ONE check to an insight that already exists (any time after it was saved, not only at "
                 "save time). Same {claim, kind, spec} shape as save_insight's assertions. replaces_check_id "
-                "links this check as the repair for an existing one — retiring the old check is a separate "
-                "retire call, never automatic."
+                "performs the full replaces operation as one call — links this check as the repair for an "
+                "existing one AND retires the old one, atomically."
             ),
             inputSchema={
                 "type": "object",

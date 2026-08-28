@@ -240,8 +240,8 @@ TOOLS_MANIFEST: list[dict] = [
         "category": "write",
         "description": (
             "Add ONE check to an insight that already exists (any time after it was saved). "
-            "replaces_check_id links this check as the repair for an existing one — retiring "
-            "the old check is a separate `retire` call, never automatic."
+            "replaces_check_id performs the full replaces operation as one call — links this "
+            "check as the repair for an existing one AND retires the old one, atomically."
         ),
         "required": ["insight_id", "claim", "kind", "spec"],
         "params": {

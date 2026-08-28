@@ -2015,8 +2015,9 @@ class AttachBody(BaseModel):
     """THE-LOOP §8's `attach` — add ONE check to an insight that already
     exists, any time after its save. Same {claim,kind,spec} item shape as
     save_insight's inline `assertions=`; `replaces_check_id`, if given,
-    links this check as the replacement half of a `replaces` repair
-    (retiring the old check is a SEPARATE call to /retire)."""
+    performs the full `replaces` operation as one call — links this check
+    as the repair AND retires the old check, atomically (§8: "replaces =
+    retire + attach + lineage link as one call")."""
     insight_id: int
     claim: str
     kind: str

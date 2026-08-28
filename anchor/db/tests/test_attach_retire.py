@@ -119,7 +119,7 @@ def run_T_ATTACH():
 
 
 def run_T_REPLACES():
-    print("\nT_REPLACES — attach()'s replaces_check_id links without retiring")
+    print("\nT_REPLACES — attach()'s replaces_check_id performs retire+attach+link as ONE call")
     con = build_db()
     iid = seed_insight(con)
     old_id = S.attach(con, iid, ITEM_A)["accepted"][0]["id"]
@@ -129,20 +129,28 @@ def run_T_REPLACES():
     new_id = r["accepted"][0]["id"]
     check("T_REPLACES_LINK_STAMPED",
           con.execute("SELECT replaces_check_id FROM checks WHERE id = ?", (new_id,)).fetchone()["replaces_check_id"] == old_id)
-    check("T_REPLACES_OLD_CHECK_NOT_AUTO_RETIRED",
-          con.execute("SELECT retired_at FROM checks WHERE id = ?", (old_id,)).fetchone()["retired_at"] is None,
-          "attach must not retire the old check itself — that is retire_check's job")
+    # Frozen spec (e401712): "replaces = retire + attach + lineage link as
+    # ONE call" — not two calls a caller must remember to make together.
+    check("T_REPLACES_OLD_CHECK_AUTO_RETIRED",
+          con.execute("SELECT retired_at FROM checks WHERE id = ?", (old_id,)).fetchone()["retired_at"] is not None,
+          "attach(replaces_check_id=...) must retire the old check itself, atomically, per the frozen spec")
+    check("T_REPLACES_RESULT_REPORTS_RETIREMENT",
+          r["accepted"][0].get("retired", {}).get("ok") is True, repr(r["accepted"][0]))
 
     check("T_REPLACES_UNKNOWN_TARGET_REJECTED",
           (lambda r: len(r["accepted"]) == 0 and "does not exist" in r["errors"][0]["reason"])
           (S.attach(con, iid, ITEM_B, replaces_check_id=999999)))
 
+    # A fresh, still-live check — old_id is already retired by the
+    # T_REPLACES_ACCEPTED call above (replaces retires atomically now), so
+    # reusing it here would test "already retired" rejection, not the
+    # cross-insight rule this check is actually for.
     other_iid = seed_insight(con, "a different insight")
+    still_live_id = S.attach(con, iid, ITEM_A)["accepted"][0]["id"]
     check("T_REPLACES_CROSS_INSIGHT_REJECTED",
           (lambda r: len(r["accepted"]) == 0 and "same note" in r["errors"][0]["reason"])
-          (S.attach(con, other_iid, ITEM_B, replaces_check_id=old_id)))
+          (S.attach(con, other_iid, ITEM_B, replaces_check_id=still_live_id)))
 
-    S.retire_check(con, old_id)
     check("T_REPLACES_RETIRED_TARGET_REJECTED",
           (lambda r: len(r["accepted"]) == 0 and "already retired" in r["errors"][0]["reason"])
           (S.attach(con, iid, ITEM_B, replaces_check_id=old_id)))

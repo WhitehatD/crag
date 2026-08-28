@@ -356,11 +356,19 @@ def author(conn: sqlite3.Connection, insight_id: int, items: Any,
 # could only ever be authored at the SAME moment its insight was first
 # saved, and `retired_at` was queried everywhere (`WHERE retired_at IS
 # NULL`) but nothing ever wrote to it, so a check could never actually be
-# retired. Both are thin, composable primitives, not a merged "replace"
-# call: the `replaces` repair THE-LOOP §8 describes ("retire the old check,
-# attach a new one, link the two") is these two calls used together by
-# whatever composes them (an endpoint, a future repair flow), not a third
-# function that hides the composition.
+# retired.
+#
+# `retire` is also its own standalone call -- the frozen spec (e401712)
+# gives it a reason independent of `replaces`: "a question can stop
+# mattering with NOTHING to replace it (legacy daemon removed for good);
+# without it the check stays eligible forever rediscovering GONE." So
+# retire_check() below is called two ways: directly (a check just stops
+# mattering, nothing replaces it), and internally by attach() when
+# `replaces_check_id` is given (a check is replaced BY something). The
+# spec is explicit that the second case is ONE call, not two composed by
+# hand -- "replaces = retire + attach + lineage link as one call" -- so
+# attach() performs both writes itself rather than leaving retirement as a
+# second step a caller could forget.
 # ---------------------------------------------------------------------------
 
 def attach(conn: sqlite3.Connection, insight_id: int, item: dict,
@@ -374,16 +382,24 @@ def attach(conn: sqlite3.Connection, insight_id: int, item: dict,
     by construction: confirm `insight_id` actually exists before writing a
     check that would otherwise dangle from nothing.
 
-    `replaces_check_id`, if given, is THE-LOOP §8's `replaces` link: the
-    newly attached check records that it is standing in for an existing
-    one whose evidence needs to ask something different (§8: "a check that
-    needs to ask something different is a NEW check ... never an edit in
-    place"). This call only links the two rows — it does NOT retire the
-    old one; call `retire_check` for that, explicitly, so each half of a
-    repair is its own auditable event.
+    `replaces_check_id`, if given, performs THE-LOOP §8's `replaces` as ONE
+    call — "retire + attach + lineage link as one call" — not two calls a
+    caller must remember to make together. (An earlier version of this
+    function deliberately split retirement out as a second, separate call;
+    that was wrong — the frozen spec (docs/THE-LOOP.md, e401712) states
+    `replaces` explicitly as a single operation, and this was corrected on
+    reread rather than left as a design choice.) The old check is retired
+    via `retire_check` internally, in the SAME call, so a caller can never
+    attach a replacement and forget to retire what it replaces. `replaces`
+    LINKS LINEAGE, NEVER CONTINUES A COMPARISON — the new check's every
+    lane starts at baseline; two checks asking near-identical questions
+    (`daemon.port` → `server.port`, both answering "8786") must never be
+    treated as `same`, because that would be crag asserting two different
+    questions are one question.
 
     Returns `author`'s single-item shape: `{"accepted":[...]}` (0 or 1
-    entries) or `{"errors":[...]}`. An unknown `insight_id` is reported the
+    entries, with `retired` added to the accepted item when a replacement
+    happened) or `{"errors":[...]}`. An unknown `insight_id` is reported the
     same way — a typed error, not an exception — matching the module's
     never-raise-on-bad-input contract throughout.
     """
@@ -426,6 +442,10 @@ def attach(conn: sqlite3.Connection, insight_id: int, item: dict,
         )
         conn.commit()
         result["accepted"][0]["replaces_check_id"] = replaces_check_id
+        # `replaces` is retire + attach + lineage link as ONE call (§8) — the
+        # old check is retired here, inline, not left as a second call the
+        # caller must remember to make.
+        result["accepted"][0]["retired"] = retire_check(conn, replaces_check_id)
 
     return result
 
