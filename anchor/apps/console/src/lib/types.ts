@@ -112,6 +112,12 @@ export interface GroundJob {
   last_error: string;
 }
 
+// `liveness` is typed optional, not required: live /query/insights and
+// /query/principles have never included this key (confirmed 2026-08-28,
+// same audit that found the /projects crash). Every consumer already reads
+// it defensively (`r.liveness?.verdict`), so this was a type-only lie with
+// no runtime consequence — but marking it required told a future caller it
+// could rely on presence when it never has been.
 export interface InsightRow {
   id: number;
   content: string;
@@ -121,7 +127,7 @@ export interface InsightRow {
   confidence: number;
   created_at: string;
   recall_count: number;
-  liveness: Liveness;
+  liveness?: Liveness;
 }
 
 export interface PrincipleRow {
@@ -131,7 +137,7 @@ export interface PrincipleRow {
   confidence: number;
   created_at: string;
   updated_at: string;
-  liveness: Liveness;
+  liveness?: Liveness;
 }
 
 export interface CostReport {
@@ -225,6 +231,16 @@ export interface InboxResponse {
   total: number;
 }
 
+// CORRECTED 2026-08-28 (follow-up to the /projects crash in 55c3502 — same
+// bug class, found by that fix's own verification pass): the live /rules
+// endpoint has never returned `fresh_fraction` or `claims_summary` with
+// fresh/stale/axiomatic/unverified/revalidating/aging keys — that was the
+// v3 claim-decomposition layer's vocabulary, and claim_layer.py was deleted
+// outright (commit cff8909, "the last of the v3 claim lineage"), not just
+// renamed. There is no fraction to recover in that sense. The real shape
+// (anchor/apps/daemon/aggregates.py) is `checks_summary: {claim_health,
+// total, different, confirmed, unresolved}` — THE-LOOP's vocabulary, not a
+// percentage. `claim_health` itself is real and was already read correctly.
 export interface RuleRow {
   principle_id: number;
   text: string;
@@ -232,16 +248,13 @@ export interface RuleRow {
   project: string | null;
   tags: string | null;
   claim_health: string;
-  fresh_fraction: number | null;
-  claims_summary: {
+  checks_summary: {
+    claim_health: string;
     total: number;
-    fresh: number;
-    stale: number;
-    axiomatic: number;
-    unverified: number;
-    revalidating: number;
-    aging: number;
-  } | null;
+    different: number;
+    confirmed: number;
+    unresolved: number;
+  };
   stale: boolean;
 }
 
@@ -272,21 +285,32 @@ export interface LineageResponse {
     | null;
   claims: LineageClaim[];
   principle: (Record<string, unknown> & { id: number; content: string }) | null;
+  // CORRECTED 2026-08-28 (same dead-contract bug class, see RuleRow above):
+  // fresh_fraction was never real here either — compiled_rule carries the
+  // same checks_summary shape as RuleRow.
   compiled_rule:
-    | { principle_id: number; claim_health: string | null; fresh_fraction: number | null; stale: boolean }
+    | {
+        principle_id: number;
+        claim_health: string | null;
+        checks_summary: { claim_health: string; total: number; different: number; confirmed: number; unresolved: number };
+        stale: boolean;
+      }
     | null;
   gaps: string[];
 }
 
+// CORRECTED 2026-08-28 (same dead-contract bug class as the /projects crash
+// in 55c3502): the live /systems endpoint has never returned
+// `assertion_sweep` at all — the real key is `checks`, and its outcome
+// breakdown is THE-LOOP's six states (state_24h: {baseline, different,
+// gone, not_on_this_machine, same}), never `outcome_24h`/"pass"/"fail".
 export interface SystemsResponse {
   ok: boolean;
   generated_at: string;
-  // `assertion_sweep` is the verification-throughput surface: how many sweeps
-  // ran, what they returned, and how many claims sit on the red list.
-  assertion_sweep: {
+  checks: {
     available: boolean;
     runs_24h: number;
-    outcome_24h: Record<string, number>;
+    state_24h: Record<string, number>;
     red_count: number;
   };
   embedding: { available: boolean; insights_missing: number; principles_missing: number };

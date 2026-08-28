@@ -94,7 +94,7 @@ export default function Systems() {
     health.data?.checks.filter((c) => c.status !== "ok" && c.status !== "not_applicable") ?? [];
   const critCheck = badChecks.some((c) => c.severity === "critical");
 
-  const sweep = s?.assertion_sweep;
+  const sweep = s?.checks;
   const emb = s?.embedding;
   const embLag = (emb?.insights_missing ?? 0) + (emb?.principles_missing ?? 0);
   const cap = s?.capture;
@@ -162,32 +162,33 @@ export default function Systems() {
               </div>
             </Accordion>
 
-            {/* Assertion sweep is the verification engine: how much
-                verification ran, how it split by outcome, and how many
-                assertions are currently red. */}
+            {/* Check sweep is the verification engine: how many checks ran,
+                how they split by state (THE-LOOP's six states — no pass/
+                fail here, only same/different/baseline/gone/etc.), and how
+                many checks are currently answering `different`. */}
             <Accordion
-              title="Assertion sweep (24h)"
-              what="How much verification actually ran in the last day, how it split by outcome, and how many assertions are currently failing (red)."
+              title="Check sweep (24h)"
+              what="How many checks actually ran in the last day, how they split by state, and how many are currently answering different (red)."
               tone={(sweep?.red_count ?? 0) > 0 ? "warn" : sweep?.available ? "ok" : "idle"}
               summary={
                 sweep?.available
-                  ? `${sweep.runs_24h.toLocaleString()} runs · ${sweep.red_count.toLocaleString()} red`
+                  ? `${sweep.runs_24h.toLocaleString()} runs · ${sweep.red_count.toLocaleString()} different`
                   : "not migrated"
               }
             >
               {sweep?.available && (
                 <div>
                   <KV k="runs (24h)" v={sweep.runs_24h.toLocaleString()} />
-                  {Object.entries(sweep.outcome_24h).map(([k, v]) => (
+                  {Object.entries(sweep.state_24h).map(([k, v]) => (
                     <KV
                       key={k}
-                      k={`outcome: ${k}`}
+                      k={`state: ${k}`}
                       v={v.toLocaleString()}
-                      tone={k === "fail" ? "var(--color-red)" : "var(--color-brand)"}
+                      tone={k === "different" ? "var(--color-red)" : "var(--color-brand)"}
                     />
                   ))}
                   <KV
-                    k="red (failing now)"
+                    k="red (different now)"
                     v={sweep.red_count.toLocaleString()}
                     tone={sweep.red_count > 0 ? "var(--color-red)" : undefined}
                   />

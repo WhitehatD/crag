@@ -16,14 +16,19 @@ import {
 import { ViewHeader, TeachingEmpty, Skeleton } from "../components/explain";
 import type { CostReport, Slo } from "../lib/types";
 
+// CORRECTED 2026-08-28 (same dead-contract bug class as the /projects
+// crash, 55c3502): live /lifecycle/session/get has never returned
+// commits_count/files_changed_count/wall_time_sec as typed numbers — the
+// real fields are commits/files_changed/duration, free-text strings
+// (e.g. commits: "8956a13, 1de6dc0"), and id is a string, not a number.
 interface SessionRow {
-  id: number;
+  id: string;
   project: string;
   date: string;
   accomplished: string | null;
-  commits_count: number | null;
-  files_changed_count: number | null;
-  wall_time_sec: number | null;
+  commits: string | null;
+  files_changed: string | null;
+  duration: string | null;
 }
 
 function CostTiles() {
@@ -203,11 +208,9 @@ function SessionsTable() {
           {data.sessions.map((s) => (
             <Row key={s.id}>
               <Cell mono>{s.date}</Cell>
-              <Cell mono>{s.commits_count ?? "—"}</Cell>
-              <Cell mono>{s.files_changed_count ?? "—"}</Cell>
-              <Cell mono>
-                {s.wall_time_sec ? `${Math.round(s.wall_time_sec / 60)}m` : "—"}
-              </Cell>
+              <Cell mono>{s.commits ?? "—"}</Cell>
+              <Cell mono>{s.files_changed ?? "—"}</Cell>
+              <Cell mono>{s.duration ?? "—"}</Cell>
               <Cell>{truncate(s.accomplished ?? "", 100)}</Cell>
             </Row>
           ))}

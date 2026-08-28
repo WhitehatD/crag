@@ -18,12 +18,8 @@ import type { RulesResponse, RuleRow } from "../lib/types";
 // compile-eligible principles, their live claim-health rollups, and a re-distill
 // flag when the evidence drifted. This view is the one an evaluator screenshots.
 
-function healthFraction(r: RuleRow): number {
-  return r.fresh_fraction ?? 0;
-}
-
 function RuleCard({ r }: { r: RuleRow }) {
-  const cs = r.claims_summary;
+  const cs = r.checks_summary;
   return (
     <div
       className="rounded-[12px] border bg-[var(--color-surface)] px-4 py-3"
@@ -43,30 +39,32 @@ function RuleCard({ r }: { r: RuleRow }) {
 
       <p className="mt-2 text-[13px] leading-relaxed">{r.text}</p>
 
-      {/* claim-health bar — the fraction of this rule's claims that stay fresh */}
+      {/* check coverage — THE-LOOP has no verdict, so there is no fraction to
+          color like a pass rate; `different` is the one count worth naming,
+          same vocabulary as the Memory cockpit hero and ProjectCard. */}
       <div className="mt-3">
         <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--color-muted)]">
-          <span>claim health</span>
-          <span className="num">
-            {Math.round(healthFraction(r) * 100)}% fresh
-            {cs ? ` · ${cs.total} claims` : ""}
+          <span>checks</span>
+          <span className="num" style={{ color: cs.different > 0 ? "var(--color-red)" : "var(--color-muted)" }}>
+            {cs.total === 0 ? "no-check" : `${cs.different} different · ${cs.total} total`}
           </span>
         </div>
-        <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--color-surface-2)]">
-          <div
-            className="h-full rounded-full"
-            style={{
-              width: `${Math.max(2, Math.min(100, healthFraction(r) * 100))}%`,
-              background: r.stale ? "var(--color-red)" : "var(--color-brand)",
-            }}
-          />
-        </div>
-        {cs && (
+        {cs.total > 0 && (
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--color-surface-2)]">
+            <div
+              className="h-full rounded-full"
+              style={{
+                width: `${Math.max(2, Math.min(100, (cs.confirmed / cs.total) * 100))}%`,
+                background: cs.different > 0 ? "var(--color-red)" : "var(--color-brand)",
+              }}
+            />
+          </div>
+        )}
+        {cs.total > 0 && (
           <div className="num mt-1 flex flex-wrap gap-x-3 text-[11px] text-[var(--color-muted)]">
-            <span>{cs.fresh} fresh</span>
-            {cs.stale > 0 && <span style={{ color: "var(--color-red)" }}>{cs.stale} stale</span>}
-            {cs.unverified > 0 && <span>{cs.unverified} unverified</span>}
-            {cs.axiomatic > 0 && <span>{cs.axiomatic} axiomatic</span>}
+            <span>{cs.confirmed} confirmed</span>
+            {cs.different > 0 && <span style={{ color: "var(--color-red)" }}>{cs.different} different</span>}
+            {cs.unresolved > 0 && <span>{cs.unresolved} unresolved</span>}
           </div>
         )}
       </div>

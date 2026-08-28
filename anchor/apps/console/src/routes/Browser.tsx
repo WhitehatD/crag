@@ -170,8 +170,13 @@ function LineageDrawer({
             {data.compiled_rule ? (
               <div className="flex flex-wrap items-center gap-2 text-[12px]">
                 <VerdictChip verdict={data.compiled_rule.claim_health ?? "unverified"} />
-                <span className="num text-[var(--color-muted)]">
-                  fresh {Math.round((data.compiled_rule.fresh_fraction ?? 0) * 100)}%
+                <span
+                  className="num"
+                  style={{ color: data.compiled_rule.checks_summary.different > 0 ? "var(--color-red)" : "var(--color-muted)" }}
+                >
+                  {data.compiled_rule.checks_summary.total === 0
+                    ? "no-check"
+                    : `${data.compiled_rule.checks_summary.different} different · ${data.compiled_rule.checks_summary.total} total`}
                 </span>
                 {data.compiled_rule.stale && <Chip fg="#ef4444">re-distill</Chip>}
               </div>
