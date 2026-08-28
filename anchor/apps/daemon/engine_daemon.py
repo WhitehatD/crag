@@ -616,6 +616,24 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
             except Exception as _rfe_exc:
                 logger.debug("recall_filter_events insert skipped: %s", _rfe_exc)
 
+        # §5's "needs the agent" boundary, surfaced here so it reaches BOTH
+        # callers of this function: /recall directly, and
+        # _do_recall_for_prompt (session-start / prompt-time delivery,
+        # which calls this in-process and never goes through the async
+        # /recall HTTP handler). Without this, a judged/command_output
+        # check on a recalled insight was invisible to the agent that just
+        # recalled it — excluded from refresh (correctly — crag cannot run
+        # it) but never told about either. Cheap indexed SELECT, done here
+        # while `conn` is still open rather than reopening one downstream.
+        needs_agent: list = []
+        if _CHECKS_STORE and insight_list:
+            try:
+                needs_agent = _checks_store.needs_the_agent_for_insight_ids(
+                    conn, [h["id"] for h in insight_list],
+                )
+            except Exception:
+                needs_agent = []
+
         conn.close()
 
         elapsed_ms = (time.perf_counter() - t0) * 1000
@@ -629,13 +647,16 @@ def _do_recall(query: str, project: Optional[str], topk: int, session_id: Option
             pd: dict = {"id": r["id"], "content": r["content"], "confidence": r["confidence"]}
             principles_list.append(pd)
 
-        return {
+        result: dict = {
             "query": query,
             "insights": insight_list,
             "principles": principles_list,
             "count": len(insight_list) + len(principles_list),
             "embed_available": embed_available,
         }
+        if needs_agent:
+            result["needs_the_agent"] = needs_agent
+        return result
     finally:
         conn.close()
 
@@ -2251,6 +2272,7 @@ def _do_recall_for_prompt(prompt: str, cwd: Optional[str],
         conn.close()
 
     project_hits: list = []
+    p: Optional[dict] = None
     if project:
         p = _do_recall(prompt, project, project_topk, None, False, None, None)
         project_hits = (p or {}).get("insights", [])
@@ -2264,12 +2286,34 @@ def _do_recall_for_prompt(prompt: str, cwd: Optional[str],
         and (h.get("project") or "global") != project
     ]
 
-    return {
+    # `needs_the_agent` (§5) from both calls, scoped down to insights that
+    # actually survived into project_hits/global_hits — a check attached to
+    # an insight that got trimmed by topk/threshold/dedup should not be
+    # announced for an insight the prompt-time response never mentions.
+    surfaced_ids = {h["id"] for h in project_hits} | {h["id"] for h in global_hits}
+    needs_agent = [
+        n for n in (p or {}).get("needs_the_agent", []) + (g or {}).get("needs_the_agent", [])
+        if n["insight_id"] in surfaced_ids
+    ]
+    # de-dup: a check could appear twice only if the SAME insight surfaced
+    # from both project and global recall, which project/global de-dup
+    # above already prevents, but a check-level id de-dup costs nothing.
+    seen_check_ids: set = set()
+    deduped_needs_agent = []
+    for n in needs_agent:
+        if n["id"] not in seen_check_ids:
+            seen_check_ids.add(n["id"])
+            deduped_needs_agent.append(n)
+
+    result: dict = {
         "project": project,
         "project_hits": project_hits,
         "global_hits": global_hits,
         "global_min_score": GLOBAL_MIN_SCORE,
     }
+    if deduped_needs_agent:
+        result["needs_the_agent"] = deduped_needs_agent
+    return result
 
 
 @app.post("/recall_for_prompt")
@@ -2626,6 +2670,10 @@ async def recall(body: RecallBody, request: Request):
     # so this refreshes remote-read checks too, not just local ones.
     # Fire-and-forget, scheduled AFTER `result` is built so it can never add
     # latency to this response.
+    # `needs_the_agent` (§5's third non-observation state) is computed
+    # inside _do_recall itself now, on the SAME connection, so it reaches
+    # both this handler and _do_recall_for_prompt's in-process calls — see
+    # _do_recall's tail. This block only schedules the refresh.
     if _CHECKS_STORE:
         try:
             _hit_ids = [h["id"] for h in (result or {}).get("insights", []) if h.get("id") is not None]

@@ -609,6 +609,44 @@ def _runnable(rows) -> list:
     return out
 
 
+def needs_the_agent_for_insight_ids(conn: sqlite3.Connection, insight_ids: list) -> list:
+    """THE-LOOP §5's third non-observation state: a check whose kind crag
+    structurally cannot answer itself -- `judged` needs a model key (§4);
+    `command_output` crag never executes, imported or locally authored,
+    structurally, not a trust policy (checks.run_check() refuses every one
+    the same way).
+
+    `pending_for_insight`/`for_insight_ids` above deliberately EXCLUDE this
+    exact population from the refresh batch (`kind NOT IN ('judged',
+    'command_output')`) -- correct, since crag cannot run them. But nothing
+    else in the codebase surfaces this population anywhere: an agent
+    recalling an insight that carries a live `judged`/`command_output`
+    check would never learn the check exists at all, silently losing the
+    boundary "needs the agent" is supposed to name (found 2026-08-28,
+    rereading the frozen spec's six states against the live delivery path
+    after the same reread caught attach/replaces non-atomicity).
+
+    Returns one row per live (not retired) check of this kind across the
+    given insights -- id/insight_id/label/kind/claim, enough for a caller
+    to say "N checks need you" and let the agent decide whether to run
+    them. Never runs anything itself; this is a read of what exists, not
+    an attempt to answer."""
+    ids = [int(i) for i in (insight_ids or []) if i is not None]
+    if not ids:
+        return []
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"""SELECT id, insight_id, label, kind, asks FROM checks
+             WHERE insight_id IN ({placeholders})
+               AND retired_at IS NULL
+               AND kind IN ('judged', 'command_output')
+             ORDER BY id ASC""",
+        tuple(ids),
+    ).fetchall()
+    return [{"id": r["id"], "insight_id": r["insight_id"], "label": r["label"],
+             "kind": r["kind"], "claim": r["asks"]} for r in rows]
+
+
 def pending_for_insight(conn: sqlite3.Connection, insight_id: int) -> list:
     """Live checks of one insight that crag can read itself, newest first —
     the birth-run's batch. `judged` is excluded (needs a model key, §4);

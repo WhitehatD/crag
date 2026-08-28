@@ -92,6 +92,20 @@ function renderPromptContext(data) {
     }
   }
 
+  // THE-LOOP §5's third non-observation state: a check crag structurally
+  // cannot run itself (judged needs a model key; command_output crag never
+  // executes). Without this, a check on a recalled insight was invisible
+  // to the agent that just recalled it — excluded from refresh, but never
+  // announced either. One line per check, no repeated nagging block —
+  // this only ever lists checks tied to insights THIS prompt just recalled.
+  const needsAgent = Array.isArray(data.needs_the_agent) ? data.needs_the_agent : [];
+  if (needsAgent.length) {
+    lines.push(`[crag] ${needsAgent.length} check(s) need you to run them:`);
+    for (const n of needsAgent) {
+      lines.push(`  [check ${n.id}, ${n.kind}] ${truncate(n.claim || n.label)}`);
+    }
+  }
+
   return lines.join('\n');
 }
 
