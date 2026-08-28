@@ -4,13 +4,14 @@
  * `crag status` — the cockpit dashboard.
  *
  * A thin client of the crag-anchor daemon's GET /overview aggregate endpoint.
- * Renders a compact cockpit: corpus size, assertion pass rate, red-list size
- * (failing assertions), and today's capture/verify/promote strip. `--json`
- * prints the raw contract JSON for scripting; nothing else.
+ * Renders a compact cockpit: corpus size, check states (confirmed/different/
+ * unresolved — THE-LOOP has no verdict, so there is no pass rate), red-list
+ * size (checks answering `different`), and today's capture/verify/promote
+ * strip. `--json` prints the raw contract JSON for scripting; nothing else.
  *
- * Deliberately no "trust score" (a single smoothed number that hides red
- * assertions inside an average) and no persistent "needs you" counter (a
- * backlog widget that only grows). A failing assertion is named — run
+ * Deliberately no "trust score" (a single smoothed number that hides a
+ * `different` check inside an average) and no persistent "needs you" counter
+ * (a backlog widget that only grows). A `different` check is named — run
  * `crag inbox` to see it with its receipt.
  *
  * Read-only. NOT part of the deterministic compile path — see cockpit-client.js.
@@ -28,13 +29,10 @@ function projectFlag(args) {
   return a.includes('=') ? a.split('=').slice(1).join('=') : args[i + 1] || null;
 }
 
-/** Assertion pass rate → colored percentage string. null = "—" (no checked assertions yet). */
-function fmtPassRate(verification) {
-  const v = verification && verification.pass_rate;
-  if (v === null || v === undefined) return `${GRAY}—${X}`;
-  const pct = Math.round(v * 100);
-  const color = pct >= 80 ? G : pct >= 50 ? Y : R;
-  return `${color}${B}${pct}%${X}`;
+/** Colored count for the `different` state — the one THE-LOOP says is worth a look. */
+function fmtDifferent(n) {
+  if (!n) return `${G}${B}0${X}`;
+  return `${R}${B}${n}${X}`;
 }
 
 async function status(args) {
@@ -65,11 +63,11 @@ async function status(args) {
   console.log('');
   console.log(`  ${B}crag cockpit${X}${project ? ` ${GRAY}·${X} ${C}${project}${X}` : ''}`);
   console.log(`  ${GRAY}${'─'.repeat(40)}${X}`);
-  console.log(`  pass rate ${fmtPassRate(verification)}   ${GRAY}${num(verification.passing)} passing / ${num(verification.failing)} failing / ${num(verification.unchecked)} unchecked${X}`);
-  console.log(`  corpus    ${num(counts.insights)} insights ${GRAY}·${X} ${num(counts.principles)} principles ${GRAY}·${X} ${num(counts.assertions)} assertions`);
+  console.log(`  checks    ${fmtDifferent(num(verification.different))} different   ${GRAY}${num(verification.confirmed)} confirmed / ${num(verification.unresolved)} unresolved${X}`);
+  console.log(`  corpus    ${num(counts.insights)} insights ${GRAY}·${X} ${num(counts.principles)} principles ${GRAY}·${X} ${num(counts.checks)} checks`);
 
   const redSize = num(redList.size);
-  const redStr = redSize > 0 ? `${R}${B}${redSize}${X} ${GRAY}failing (run \`crag inbox\`)${X}` : `${G}0${X} ${GRAY}(all clear)${X}`;
+  const redStr = redSize > 0 ? `${R}${B}${redSize}${X} ${GRAY}different (run \`crag inbox\`)${X}` : `${G}0${X} ${GRAY}(all clear)${X}`;
   console.log(`  red list  ${redStr}`);
 
   console.log(`  today     ${GRAY}captured${X} ${num(today.captured)}  ${GRAY}verified${X} ${num(today.verified)}  ${GRAY}promoted${X} ${num(today.promoted)}`);

@@ -24,11 +24,109 @@
  * and return, never process.exit(). Pre-fetch exits (bad flags) are unaffected.
  */
 
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
 const { validateFlags } = require('../cli-args');
 const { engineUrl, getJson, postJson, printDownHint } = require('./cockpit-client');
 const { G, B, D, GRAY, C, X } = require('../colors');
 
 const HOOK_TIMEOUT_MS = 2000; // hooks can't block — a tight bound, fail-open past it.
+
+// ── token/state telemetry (absorbed from the retired global dotfiles:
+// session-snapshot.sh, token-ledger-log.sh, session-state-log.sh) ──────────
+//
+// Those three bash hooks did this same job by hand-building JSON with
+// `printf` and shelling out to jq/curl/git. That printf construction never
+// escaped Windows path backslashes, so every real session for weeks posted
+// MALFORMED JSON to /ingest/session_tokens — the daemon accepted it and
+// silently recorded ZERO tokens (confirmed 2026-08-28: `cost_report`
+// showed avg_rtk 0.0 / avg_headroom 0.0 across all 66 sessions, and the
+// live transcript this bug was found in parsed correctly in isolation:
+// 1124 fresh input tokens, 202416 output). This isn't dead code being
+// replaced for tidiness — it was actively lying. `JSON.stringify` here
+// makes the whole bug class impossible, and being Node instead of bash
+// means it works on any machine crag is installed on, not just this one.
+
+function baselinePath(sessionId) {
+  return path.join(os.tmpdir(), `crag-session-baseline-${sessionId}.json`);
+}
+
+/** Best-effort, synchronous (must complete before the hook's stdout prints,
+ * and there is no reliable async "flush before exit" guarantee in a
+ * short-lived hook process). Never throws. */
+function writeSessionBaseline(sessionId, cwd) {
+  try {
+    fs.writeFileSync(baselinePath(sessionId), JSON.stringify({ started: Math.floor(Date.now() / 1000), cwd }));
+  } catch { /* best-effort */ }
+}
+
+/** git branch + commits/files changed since `sinceEpoch` (if given). Never
+ * throws — not being a git repo, or git not being on PATH, degrades to
+ * nulls, exactly like the retired bash version's fail-open behavior. */
+function gitInfo(cwd, sinceEpoch) {
+  const out = { branch: null, commitsCount: null, filesChangedCount: null };
+  const opts = { encoding: 'utf-8', timeout: 3000 };
+  try {
+    out.branch = execFileSync('git', ['-C', cwd, 'branch', '--show-current'], opts).trim() || null;
+  } catch { /* not a git repo */ }
+  if (sinceEpoch) {
+    try {
+      const log = execFileSync('git', ['-C', cwd, 'log', `--since=@${sinceEpoch}`, '--oneline'], opts);
+      out.commitsCount = log.split('\n').filter(Boolean).length;
+    } catch { /* ignore */ }
+    try {
+      const files = execFileSync('git', ['-C', cwd, 'log', `--since=@${sinceEpoch}`, '--name-only', '--pretty=format:'], opts);
+      out.filesChangedCount = new Set(files.split('\n').map((s) => s.trim()).filter(Boolean)).size;
+    } catch { /* ignore */ }
+  }
+  return out;
+}
+
+/**
+ * Posts /ingest/session_tokens (transcript-derived token counts) and
+ * /ingest/session_state (git branch/commits/files/wall-time since
+ * session-start). Both best-effort, bounded, never affect the hook's exit
+ * code — this mirrors the retired dotfiles' fire-and-forget contract
+ * exactly, just correctly encoded and awaited so it actually completes
+ * before this short-lived process exits.
+ */
+async function postTelemetry(url, hookInput, cwd) {
+  if (!hookInput || !hookInput.session_id) return;
+
+  let project = 'unknown';
+  try {
+    const p = await getJson(url, `/project_for_path?path=${encodeURIComponent(cwd)}`, HOOK_TIMEOUT_MS);
+    if (p && typeof p.project === 'string' && p.project) project = p.project;
+  } catch { /* keep 'unknown' — same degraded value the bash version used */ }
+
+  const jobs = [];
+
+  const transcriptPath = typeof hookInput.transcript_path === 'string' ? hookInput.transcript_path : null;
+  if (transcriptPath) {
+    jobs.push(postJson(url, '/ingest/session_tokens', {
+      session_id: hookInput.session_id, project, transcript_path: transcriptPath,
+    }, HOOK_TIMEOUT_MS));
+  }
+
+  const bPath = baselinePath(hookInput.session_id);
+  let baseline = null;
+  try { baseline = JSON.parse(fs.readFileSync(bPath, 'utf-8')); } catch { /* no baseline */ }
+  try { fs.unlinkSync(bPath); } catch { /* best-effort cleanup */ }
+
+  const git = gitInfo(cwd, baseline && baseline.started);
+  const stateBody = { session_id: hookInput.session_id, project };
+  if (git.branch) stateBody.git_branch = git.branch;
+  if (baseline && baseline.started) {
+    stateBody.wall_time_sec = Math.max(0, Math.floor(Date.now() / 1000) - baseline.started);
+    if (git.commitsCount !== null) stateBody.commits_count = git.commitsCount;
+    if (git.filesChangedCount !== null) stateBody.files_changed_count = git.filesChangedCount;
+  }
+  jobs.push(postJson(url, '/ingest/session_state', stateBody, HOOK_TIMEOUT_MS));
+
+  await Promise.allSettled(jobs);
+}
 
 function projectFlag(args) {
   const i = args.findIndex((a) => a === '--project' || a.startsWith('--project='));
@@ -47,7 +145,7 @@ function projectFlag(args) {
  */
 function renderContextMarkdown(data) {
   const ov = data.overview || {};
-  // Pass rate + red list, not a trust score, so a failing assertion is
+  // Check counts + red list, not a trust score, so a `different` check is
   // named, never smoothed into an average.
   const verification = ov.verification || {};
   const redList = ov.red_list || {};
@@ -56,10 +154,9 @@ function renderContextMarkdown(data) {
   const lines = [];
   lines.push('## crag session context');
 
-  const pct = typeof verification.pass_rate === 'number' ? `${Math.round(verification.pass_rate * 100)}%` : '—';
-  lines.push(`- Pass rate: ${pct} (${verification.passing || 0} passing / ${verification.failing || 0} failing / ${verification.unchecked || 0} unchecked)`);
-  lines.push(`- Corpus: ${counts.insights || 0} insights · ${counts.principles || 0} principles · ${counts.assertions || 0} assertions`);
-  if (redList.size) lines.push(`- Red list: ${redList.size} failing assertion(s) — run \`crag inbox\``);
+  lines.push(`- Checks: ${verification.different || 0} different (${verification.confirmed || 0} confirmed / ${verification.unresolved || 0} unresolved)`);
+  lines.push(`- Corpus: ${counts.insights || 0} insights · ${counts.principles || 0} principles · ${counts.checks || 0} checks`);
+  if (redList.size) lines.push(`- Red list: ${redList.size} check(s) answering \`different\` — run \`crag inbox\``);
   lines.push(`- Today: captured ${today.captured || 0} · verified ${today.verified || 0} · promoted ${today.promoted || 0}`);
 
   const needs = Array.isArray(data.needs_you_top) ? data.needs_you_top : [];
@@ -103,7 +200,18 @@ async function sessionStart(args) {
 
   // Tight timeout in hook mode (must not stall the session); normal otherwise.
   const timeout = isHook ? HOOK_TIMEOUT_MS : undefined;
-  const data = await getJson(url, `/session/start${q}`, timeout);
+  // Read the hook's own stdin IN PARALLEL with the context fetch, never
+  // serially — its 250ms cap is small next to the network call, so this
+  // adds no meaningful latency to the budget the harness already tolerates.
+  // Used only to drop a tiny baseline file session-end reads back later for
+  // its git/wall-time diff (see postTelemetry above).
+  const [data, hookInput] = await Promise.all([
+    getJson(url, `/session/start${q}`, timeout),
+    isHook ? readHookStdin(timeout) : Promise.resolve(null),
+  ]);
+  if (isHook && hookInput && typeof hookInput.session_id === 'string' && hookInput.session_id) {
+    writeSessionBaseline(hookInput.session_id, typeof hookInput.cwd === 'string' ? hookInput.cwd : process.cwd());
+  }
 
   if (!data || !data.ok) {
     if (isHook) {
@@ -191,8 +299,9 @@ async function sessionEnd(args) {
   if (summary) body.summary = summary;
   // Session identity precedence: hook stdin JSON (the harness's own id) beats
   // the env var; env remains the fallback for non-hook/manual invocations.
+  let hookInput = null;
   if (isHook) {
-    const hookInput = await readHookStdin();
+    hookInput = await readHookStdin();
     if (hookInput && typeof hookInput.session_id === 'string' && hookInput.session_id) {
       body.session_id = hookInput.session_id;
     }
@@ -205,6 +314,13 @@ async function sessionEnd(args) {
   const data = await postJson(url, '/session/end', body, timeout);
 
   if (isHook) {
+    // Token/state telemetry (transcript token counts, git branch/commits/
+    // wall-time) — best-effort, bounded, awaited so it completes before this
+    // short-lived process exits. Never affects the exit code below.
+    try {
+      await postTelemetry(url, hookInput, (hookInput && typeof hookInput.cwd === 'string') ? hookInput.cwd : process.cwd());
+    } catch { /* best-effort */ }
+
     // Fire-and-forget: SessionEnd can't block and must never fail the session.
     // Whatever happened (recorded, no-op, daemon down), exit 0 silently.
     process.exitCode = 0;
