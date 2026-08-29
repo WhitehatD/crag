@@ -107,9 +107,25 @@ def run_T_FILE():
     marker.write_text("alpha\nthe daemon binds 8786 on loopback\nomega\n", encoding="utf-8")
 
     r = run("file_contains", {"path": str(marker), "pattern": "binds 8786"})
-    check("T_FILE_REPLY_HAS_LINE",
-          r.outcome == "REPLY" and r.reply.startswith("2:") and "binds 8786" in r.reply,
+    check("T_FILE_REPLY_IS_CONTENT_ONLY_NO_LINE_PREFIX",
+          r.outcome == "REPLY" and r.reply == "the daemon binds 8786 on loopback",
           f"{r.outcome}/{r.reply!r}")
+    check("T_FILE_LOCATIONS_CARRIES_THE_LINE_NUMBER",
+          r.locations == [{"line": 2}], repr(r.locations))
+
+    # Regression: a line number is a receipt, not content -- inserting a line
+    # ABOVE the match must move `locations`, never `reply`, and must not
+    # manufacture a diff against the ORIGINAL reply text (the same class of
+    # bug fixed for git_history's log mode, one rung less obviously: a file
+    # line number is real and stable, unlike a git-log row's position, but
+    # it still is not the answer). Confirmed live the same night this was
+    # built (check #48 on /notices, twice in twenty minutes).
+    marker.write_text("prefix\nalpha\nthe daemon binds 8786 on loopback\nomega\n", encoding="utf-8")
+    r2 = run("file_contains", {"path": str(marker), "pattern": "binds 8786"})
+    check("T_FILE_REPLY_STABLE_WHEN_MATCH_SHIFTS_DOWN",
+          r2.reply == r.reply, f"before={r.reply!r} after={r2.reply!r}")
+    check("T_FILE_LOCATIONS_TRACKS_THE_SHIFT",
+          r2.locations == [{"line": 3}], repr(r2.locations))
 
     r = run("file_contains", {"path": str(marker), "pattern": "NOT_IN_FILE_XYZ"})
     check("T_FILE_NO_MATCH_IS_EMPTY_REPLY", r.outcome == "REPLY" and r.reply == "",
@@ -367,6 +383,12 @@ def run_T_GIT():
     r = run("git_history", {"repo": str(repo), "mode": "file_at_rev", "path": "a.txt",
                             "matches": "one"})
     check("T_GIT_FILE_AT_REV", r.outcome == "REPLY" and "one" in r.reply, f"{r.outcome} {r.reply!r}")
+    check("T_GIT_FILE_AT_REV_HAS_LOCATIONS",
+          r.locations == [{"line": 1}], repr(r.locations))
+
+    r_log = run("git_history", {"repo": str(repo), "matches": "marker contract"})
+    check("T_GIT_LOG_MODE_HAS_NO_LOCATIONS",
+          r_log.locations is None, repr(r_log.locations))
 
     r = run("git_history", {"repo": str(repo), "mode": "file_at_rev", "path": "no_such_file.txt",
                             "matches": "x"})

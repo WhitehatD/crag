@@ -635,6 +635,43 @@ def run_T_MAILBOX():
     peek = S.drain_notices(con, mark=False)
     check("T_MAILBOX_PEEK_DOES_NOT_MARK",
           peek.get("items") and S.drain_notices(con).get("items"), str(peek))
+
+    # `locations` -- proof of place, decomposed from proof of content
+    # (checks.py's CheckResult.locations, migration 050). Round-trips
+    # through record_result's locations_json column and surfaces beside
+    # BOTH replies in the mailbox, never inside either.
+    S.drain_notices(con)  # clear the mailbox so the next pair is isolated
+    S.record_result(con, cid, lane,
+                    checks.CheckResult("REPLY", "the daemon binds 8786", "r", "",
+                                       locations=[{"line": 2}]),
+                    grade="measured")
+    S.drain_notices(con)  # deliver+mark the baseline-vs-7777 different alone
+    S.record_result(con, cid, lane,
+                    checks.CheckResult("REPLY", "the daemon binds 9000", "r", "",
+                                       locations=[{"line": 3}]),
+                    grade="measured")
+    out2 = S.drain_notices(con)
+    item2 = (out2.get("items") or [{}])[0]
+    check("T_MAILBOX_LOCATIONS_ON_CURRENT_REPLY",
+          item2.get("data", {}).get("locations") == [{"line": 3}], str(item2.get("data")))
+    check("T_MAILBOX_LOCATIONS_ON_PREVIOUS_REPLY",
+          item2.get("data", {}).get("previous_locations") == [{"line": 2}],
+          str(item2.get("data")))
+
+    # The exact bug this decomposition exists to prevent: content unchanged,
+    # ONLY its line number moves (something was added above the match) --
+    # must be `same`, not `different`. Confirmed live 2026-08-29 on check #48
+    # (the daemon's own /notices route) before this fix landed.
+    S.record_result(con, cid, lane,
+                    checks.CheckResult("REPLY", "the daemon binds 9000", "r", "",
+                                       locations=[{"line": 3}]),
+                    grade="measured")
+    S.record_result(con, cid, lane,
+                    checks.CheckResult("REPLY", "the daemon binds 9000", "r", "",
+                                       locations=[{"line": 41}]),
+                    grade="measured")
+    check("T_MAILBOX_LINE_SHIFT_ALONE_IS_SILENT", S.drain_notices(con) == {},
+          "identical content at a new line number must never be `different`")
     con.close()
 
 

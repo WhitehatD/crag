@@ -167,6 +167,15 @@ class CheckResult:
     reason: str = ""                               # machine-readable why, esp. for ABSENT/UNREACHABLE
     duration_ms: int = 0
     error: Optional[str] = None                    # reader-fault detail (timeout, OS refusal, ...)
+    locations: Optional[list] = None               # WHERE the reply's content was found, e.g.
+                                                    # [{"line": 42}] -- proof of place, decomposed
+                                                    # from proof of content (`reply`) rather than
+                                                    # folded into it (see _line_match_reply). Never
+                                                    # part of same/different: derive_state reads
+                                                    # only `reply`. None for readers with no
+                                                    # location concept (config_key, port, http) and
+                                                    # for git_history's log mode, whose matches have
+                                                    # no stable position at all to report.
 
     def as_row(self) -> dict:
         return {
@@ -176,6 +185,7 @@ class CheckResult:
             "reason": self.reason,
             "duration_ms": self.duration_ms,
             "error": self.error,
+            "locations": self.locations,
         }
 
 
@@ -333,12 +343,36 @@ def _matches_with_lineno(text: str, pattern: str, mode: str, ignore_case: bool) 
     return [(i, line) for i, line in enumerate(text.splitlines(), start=1) if test(line)]
 
 
-def _line_match_reply(matches: list) -> str:
-    """Format (lineno, line) pairs into the shared line-reader reply shape."""
-    lines = [f"{ln}:{line}" for ln, line in matches[:_MAX_MATCH_LINES]]
+def _line_match_reply(matches: list) -> tuple:
+    """Split (lineno, line) pairs into (reply, locations) -- DECOMPOSED, never
+    folded back into one string. `reply` is content only: the matched text,
+    verbatim, with no position baked in -- that is the thing derive_state
+    canonicalizes and diffs, and a line number is not content, it is where
+    the content was found. `locations` is a parallel list of `{"line": n}`
+    receipts, same order, same slice -- proof of where, carried beside the
+    proof of what, never merged into it.
+
+    This is the general form of the fix in `_x_git_history`'s log mode
+    (which has no stable position at all, so it carries no locations): a
+    FILE line number is real and worth keeping, unlike a git-log row's
+    position, but it is still not part of the ANSWER. It is the receipt for
+    the answer. Confirmed live the same night this was built (check #48 on
+    `anchor/apps/daemon/engine_daemon.py`'s own `/notices` route): the file
+    never changed at that line, only grew ABOVE it, and the check reported
+    `different` twice in twenty minutes purely because `"3006:@app.get(...)"`
+    became `"3042:@app.get(...)"` then `"3081:@app.get(...)"` -- the same
+    class of manufactured diff §5's baseline rule and the git-log fix both
+    exist to prevent, just one rung less obviously than a reshuffling list
+    position. The overflow marker ("(+N more)") describes the batch, not one
+    line, so it carries no location entry -- `len(locations) <=
+    len(reply.splitlines())`, never equal when the marker is present."""
+    capped = matches[:_MAX_MATCH_LINES]
+    lines = [line for _ln, line in capped]
+    locations = [{"line": ln} for ln, _line in capped]
     if len(matches) > _MAX_MATCH_LINES:
         lines.append(f"(+{len(matches) - _MAX_MATCH_LINES} more)")
-    return scrub("\n".join(lines)) if lines else ""
+    reply = scrub("\n".join(lines)) if lines else ""
+    return reply, (locations or None)
 
 
 # ---------------------------------------------------------------------------
@@ -703,7 +737,8 @@ def _x_file_contains(spec: dict, ctx: ExecContext,
         return CheckResult("UNREACHABLE", None, receipt,
                            f"file exceeds the {_FILE_READ_CAP // (1024*1024)}MB read cap; "
                            "no match in the portion read, but the rest is unsearched")
-    return CheckResult("REPLY", _line_match_reply(matches), receipt, "")
+    reply, locations = _line_match_reply(matches)
+    return CheckResult("REPLY", reply, receipt, "", locations=locations)
 
 
 def _load_config(path: Path) -> tuple:
@@ -1034,7 +1069,8 @@ def _x_git_history(spec: dict, ctx: ExecContext,
         # are the same stable, meaningful thing `file_contains` reports.
         matches = [(i, line) for i, line in enumerate(out.splitlines(), start=1)
                    if re.search(spec["matches"], line)]
-        return CheckResult("REPLY", _line_match_reply(matches), receipt, "")
+        reply, locations = _line_match_reply(matches)
+        return CheckResult("REPLY", reply, receipt, "", locations=locations)
 
     # `git log` orders newest-first, so a matched commit's POSITION in this
     # output shifts by exactly one for every new commit landed since the

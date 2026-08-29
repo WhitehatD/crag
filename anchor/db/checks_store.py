@@ -563,17 +563,23 @@ def record_result(conn: sqlite3.Connection, check_id: int, lane_id: int,
     world = world or {}
     session = session or {}
     now = _utcnow_iso()
+    # `locations` rides in its OWN column, never folded into `reply` -- see
+    # checks.py's CheckResult.locations / _line_match_reply. Proof of place,
+    # stored beside proof of content, never compared: `derive_state` above
+    # was given `r.get("reply")` only -- `state` is already decided by the
+    # time this row is built, with no way for a location to have reached it.
+    locations_json = json.dumps(r["locations"], sort_keys=True) if r.get("locations") else None
     conn.execute(
         """INSERT INTO check_results
              (check_lane_id, seq, outcome, reply, state, grade, receipt_json,
               world_commit, world_dirty, session_id, harness, answering_model,
-              ran_at, duration_ms)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+              ran_at, duration_ms, locations_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (lane_id, seq, r["outcome"], r.get("reply"), state, grade,
          json.dumps(receipt_payload, sort_keys=True),
          world.get("commit"), (1 if world.get("dirty") else 0) if "dirty" in world else None,
          session.get("session_id"), session.get("harness"), session.get("answering_model"),
-         now, r.get("duration_ms")),
+         now, r.get("duration_ms"), locations_json),
     )
     conn.commit()
     return {"ok": True, "check_id": check_id, "lane_id": lane_id, "seq": seq,
@@ -1015,7 +1021,7 @@ def drain_notices(conn: sqlite3.Connection, limit: int = 20,
             params.append(binding_desc)
     rows = conn.execute(
         f"""SELECT cr.id, cr.check_lane_id, cr.seq, cr.reply, cr.state, cr.grade,
-                  cr.ran_at, cl.check_id, cl.device_id, cl.binding_desc,
+                  cr.ran_at, cr.locations_json, cl.check_id, cl.device_id, cl.binding_desc,
                   c.insight_id, c.label, c.kind, c.asks
              FROM check_results cr
              JOIN check_lanes cl ON cl.id = cr.check_lane_id
@@ -1031,10 +1037,21 @@ def drain_notices(conn: sqlite3.Connection, limit: int = 20,
     items = []
     for r in rows:
         prev = conn.execute(
-            """SELECT reply FROM check_results WHERE check_lane_id = ? AND seq < ?
+            """SELECT reply, locations_json FROM check_results
+                WHERE check_lane_id = ? AND seq < ?
                 ORDER BY seq DESC LIMIT 1""",
             (r["check_lane_id"], r["seq"]),
         ).fetchone()
+        # `locations` rides beside `reply`/`previous_reply`, never inside
+        # either -- proof of place is a receipt on the proof of content, and
+        # the agent deciding what a diff means (Rule 1) is better served
+        # knowing WHERE to look than not, as long as it can never be
+        # mistaken for part of what changed. Absent for outcomes/kinds that
+        # never had a location (config_key, port, http; git_history's log
+        # mode) -- None there, exactly as stored.
+        locations = json.loads(r["locations_json"]) if r["locations_json"] else None
+        prev_locations = (json.loads(prev["locations_json"])
+                          if prev and prev["locations_json"] else None)
         items.append({
             "check_id": r["check_id"],
             "insight_id": r["insight_id"],
@@ -1048,7 +1065,9 @@ def drain_notices(conn: sqlite3.Connection, limit: int = 20,
             "data": {
                 "asks": verbatim(r["asks"]),
                 "reply": verbatim(r["reply"]),
+                "locations": locations,
                 "previous_reply": verbatim(prev["reply"] if prev else None),
+                "previous_locations": prev_locations,
             },
         })
 
