@@ -112,6 +112,10 @@ except Exception:  # pragma: no cover — executor must run even if write_gate m
     def scan_content_secrets(_content: str):  # type: ignore
         return None
 
+import repo_identity  # noqa: E402 — the repo-anchored path primitive (§5);
+                      # a hard dependency, not a local/try-import, since
+                      # every file-shaped substrate_fp goes through it
+
 
 # ---------------------------------------------------------------------------
 # Public vocabulary
@@ -407,6 +411,93 @@ def _norm_path(p: str) -> str:
         return p
 
 
+# A project-slug resolver, shaped exactly like ExecContext.root_for at read
+# time: `project -> absolute root on this device, or None`. validate_spec
+# runs before any ExecContext exists (authoring, not execution), so a
+# caller that can supply this (checks_store.author, which already holds an
+# open connection) opts a relative path's substrate_fp into the decomposed
+# form; a caller that cannot (every existing two-argument call site) gets
+# exactly today's fused-path behavior, unchanged.
+ResolveRootFn = Optional[Any]  # Callable[[str], Optional[Path]], kept loose to avoid a hard typing import
+
+
+def _abs_for_substrate(raw: str, spec: dict, resolve_root: ResolveRootFn) -> Optional[Path]:
+    """The best absolute path validate_spec can compute for `raw`, or None.
+
+    Mirrors `_resolve_path`'s own absolute-vs-relative rule (absolute stays
+    as given; relative resolves against the spec's declared project root)
+    so authoring-time and read-time never disagree about what a path
+    field means. Only the relative branch needs `resolve_root` at all --
+    an already-absolute path decomposes without it, which is why most
+    file-shaped checks in this codebase (authored with an absolute path)
+    get the decomposed form even from the two-argument call sites."""
+    if not raw:
+        return None
+    if Path(raw).is_absolute() or _DRIVE_ABS.match(raw):
+        return Path(raw)
+    if resolve_root is None:
+        return None
+    project = (spec.get("project") or "").strip()
+    if not project:
+        return None
+    try:
+        root = resolve_root(project)
+    except Exception:
+        return None
+    if root is None:
+        return None
+    return Path(root) / raw
+
+
+def _decomposed_file_fp(path: str, spec: dict, resolve_root: ResolveRootFn) -> Optional[str]:
+    """The decomposed `file:{anchor}:{relative}` substrate_fp for a
+    file-shaped read, or None when there is nothing to decompose (not
+    inside a git repository, or a relative path with no resolvable
+    project root) -- the caller keeps the fused form in that case."""
+    abs_path = _abs_for_substrate(path, spec, resolve_root)
+    if abs_path is None:
+        return None
+    project = (spec.get("project") or "").strip()
+    repo_root: Optional[Path] = None
+    if project and resolve_root is not None:
+        try:
+            repo_root = resolve_root(project)
+        except Exception:
+            repo_root = None
+    if repo_root is None:
+        repo_root = abs_path.parent
+    decomposed = repo_identity.decompose(abs_path, repo_root)
+    if decomposed is None:
+        return None
+    anchor, rel = decomposed
+    return f"file:{anchor}:{rel}"
+
+
+def _decomposed_git_fp(repo_raw: str, project: str, spec: dict,
+                       resolve_root: ResolveRootFn) -> Optional[str]:
+    """The decomposed `git:{anchor}` (or `git:{anchor}:{relative}` when the
+    declared repo root sits inside a larger repository) substrate_fp for a
+    git_history check's repo-scoped read, or None. The repo path itself
+    stands in as both the file-path-to-decompose and the repo-root hint --
+    there is no sub-path here, only the anchor."""
+    if repo_raw:
+        repo_dir = _abs_for_substrate(repo_raw, spec, resolve_root)
+    elif project and resolve_root is not None:
+        try:
+            repo_dir = resolve_root(project)
+        except Exception:
+            repo_dir = None
+    else:
+        repo_dir = None
+    if repo_dir is None:
+        return None
+    decomposed = repo_identity.decompose(repo_dir, repo_dir)
+    if decomposed is None:
+        return None
+    anchor, rel = decomposed
+    return f"git:{anchor}:{rel}" if rel else f"git:{anchor}"
+
+
 # ---------------------------------------------------------------------------
 # Authoring-time validation
 #
@@ -415,7 +506,7 @@ def _norm_path(p: str) -> str:
 # lands, and the caller turns `reason` into a typed re-author proposal.
 # ---------------------------------------------------------------------------
 
-def validate_spec(kind: str, spec: Any) -> SpecVerdict:
+def validate_spec(kind: str, spec: Any, resolve_root: ResolveRootFn = None) -> SpecVerdict:
     if kind not in KINDS:
         return SpecVerdict(False, f"unknown kind '{kind}' (expected one of: {', '.join(KINDS)})")
     if not isinstance(spec, dict):
@@ -423,6 +514,8 @@ def validate_spec(kind: str, spec: Any) -> SpecVerdict:
 
     fn = _VALIDATORS.get(kind)
     try:
+        if kind in ("file_contains", "config_key", "git_history"):
+            return fn(dict(spec), resolve_root)
         return fn(dict(spec))
     except Exception as exc:  # pragma: no cover — validators are total
         logger.warning("checks.validate_spec(%s) raised: %s", kind, exc)
@@ -438,7 +531,7 @@ def _expect_advisory(key: str) -> str:
             "compared against an expectation.")
 
 
-def _v_file_contains(s: dict) -> SpecVerdict:
+def _v_file_contains(s: dict, resolve_root: ResolveRootFn = None) -> SpecVerdict:
     path = (s.get("path") or "").strip()
     pattern = s.get("pattern")
     if not path:
@@ -463,10 +556,11 @@ def _v_file_contains(s: dict) -> SpecVerdict:
     if mode == "substring" and re.fullmatch(r"_[A-Za-z0-9_]+", pattern.strip()):
         adv.append("pattern targets a private symbol (leading underscore) — it is free to be "
                    "renamed; anchoring to a public contract or behaviour survives refactors")
-    return SpecVerdict(True, None, norm, f"file:{_norm_path(path)}", is_device_path(path), adv)
+    fp = _decomposed_file_fp(path, norm, resolve_root) or f"file:{_norm_path(path)}"
+    return SpecVerdict(True, None, norm, fp, is_device_path(path), adv)
 
 
-def _v_config_key(s: dict) -> SpecVerdict:
+def _v_config_key(s: dict, resolve_root: ResolveRootFn = None) -> SpecVerdict:
     path = (s.get("path") or "").strip()
     key = (s.get("key") or "").strip()
     if not path:
@@ -477,7 +571,8 @@ def _v_config_key(s: dict) -> SpecVerdict:
     if s.get("project"):
         norm["project"] = s["project"]
     adv = [_expect_advisory(k) for k in ("expect", "value") if k in s]
-    return SpecVerdict(True, None, norm, f"file:{_norm_path(path)}", is_device_path(path), adv)
+    fp = _decomposed_file_fp(path, norm, resolve_root) or f"file:{_norm_path(path)}"
+    return SpecVerdict(True, None, norm, fp, is_device_path(path), adv)
 
 
 def _v_port(s: dict) -> SpecVerdict:
@@ -516,7 +611,7 @@ def _v_http(s: dict) -> SpecVerdict:
 _REV_RANGE_RE = re.compile(r"^[A-Za-z0-9_./^~@{}\-]+(\.\.\.?[A-Za-z0-9_./^~@{}\-]+)?$")
 
 
-def _v_git_history(s: dict) -> SpecVerdict:
+def _v_git_history(s: dict, resolve_root: ResolveRootFn = None) -> SpecVerdict:
     repo = (s.get("repo") or "").strip()
     project = (s.get("project") or "").strip()
     if not repo and not project:
@@ -549,7 +644,8 @@ def _v_git_history(s: dict) -> SpecVerdict:
         norm["rev"] = rev
     if path:
         norm["path"] = path
-    fp = f"git:{_norm_path(repo)}" if repo else f"git:project:{project}"
+    fp_fallback = f"git:{_norm_path(repo)}" if repo else f"git:project:{project}"
+    fp = _decomposed_git_fp(repo, project, norm, resolve_root) or fp_fallback
     adv = [_expect_advisory("expect")] if "expect" in s else []
     return SpecVerdict(True, None, norm, fp, is_device_path(repo), adv)
 

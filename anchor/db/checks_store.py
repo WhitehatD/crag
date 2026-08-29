@@ -54,6 +54,7 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 import checks  # noqa: E402
+import repo_identity  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 
 
@@ -267,6 +268,18 @@ def author(conn: sqlite3.Connection, insight_id: int, items: Any,
         })
         items = items[:MAX_CHECKS_PER_SAVE]
 
+    # A project-slug resolver for validate_spec's optional decomposed-path
+    # attempt (db/repo_identity.py) -- same local-import-and-degrade shape
+    # as lane_identity.standing_binding_for_project, so a project_roots
+    # failure here costs only the decomposed form, never the save.
+    try:
+        import project_roots
+
+        def _resolve_root(project: str):
+            return project_roots.resolve_root(conn, project)
+    except Exception:
+        _resolve_root = None
+
     now = _utcnow_iso()
     for idx, item in enumerate(items):
         claim, kind, spec, err = _normalize_item(item)
@@ -279,7 +292,7 @@ def author(conn: sqlite3.Connection, insight_id: int, items: Any,
             })
             continue
 
-        verdict = checks.validate_spec(kind, spec)
+        verdict = checks.validate_spec(kind, spec, _resolve_root)
         if not verdict.ok:
             out["errors"].append({
                 "index": idx,
@@ -773,36 +786,44 @@ def for_changed_paths(conn: sqlite3.Connection, repo_root: Any, project: Optiona
     Two substrate_fp-indexed lookups, never a scan of every live check:
 
       1. file_contains / config_key -- substrate_fp IS the read surface for
-         these two kinds ("file:<path-as-authored>"). Tried in BOTH the
-         absolute form (each changed path resolved against `repo_root`,
-         matching a check authored with an absolute path regardless of
-         which project it declares) and the bare repo-relative form git
-         already reports (matching a check authored with a relative path --
-         but ONLY kept when that check's own declared `project` is THIS
-         exact project: substrate_fp carries no project qualifier of its
-         own, so two unrelated repos each happening to have, say,
-         "README.md" at their root would otherwise collide on the bare
-         relative form).
+         these two kinds. A check authored since db/repo_identity.py landed
+         carries the DECOMPOSED form ("file:<anchor>:<relative>"), which
+         this repo's own anchor plus each changed path (already
+         repo-relative) reproduces exactly -- an exact match, not a guess,
+         and it needs no project guard: two different repositories compute
+         different anchors by construction, so a same-named relative file
+         in each can never collide here. A check authored before that, or
+         on a file outside any git repository, still carries the FUSED
+         form ("file:<path-as-authored>"), tried in both the absolute form
+         (each changed path resolved against `repo_root`) and the bare
+         repo-relative form git already reports -- kept ONLY when that
+         check's own declared `project` is THIS exact project, since the
+         fused form carries no project qualifier of its own and two
+         unrelated repos can otherwise share a relative path like
+         "README.md". The decomposed form is tried first; a check only
+         falls through to the fused-form guard when its own substrate_fp
+         predates decomposition.
 
-      2. git_history -- substrate_fp is REPO-level ("git:<repo>" or
-         "git:project:<slug>"), never path-level: `_derive_reads` appends an
-         optional narrowing `path` to `reads`, not to the substrate
-         fingerprint. So this lookup first narrows to the live git_history
-         checks ABOUT THIS REPO (still index-backed, still bounded, just not
-         path-selective yet), then tests each one's own declared
-         `reads[1:]` (`reads[0]` is always the repo/project reference
-         itself, never a bare path -- see `_derive_reads`) against
-         `changed_paths` in Python. DELIBERATE SCOPE NOTE: a git_history
-         check with NO `path` narrowing has nothing in `reads[1:]` to test
-         and is therefore never selected here just because *some* file in
-         its repo moved -- deciding that would mean deciding whether a NEW
-         COMMIT landed (a `git log`-mode check's actual dependency), a
-         different question this build item does not answer. Such a check
-         is unaffected: it keeps refreshing exactly as it always has, on
-         access to its own insight via for_insight_ids/pending_for_insight
-         above. Picked deliberately conservative, per THE-LOOP's own
-         guidance for an unsettled design point -- report less, state only
-         what can be proven, never a manufactured match.
+      2. git_history -- substrate_fp is REPO-level ("git:<anchor>",
+         "git:<repo>", or "git:project:<slug>"), never path-level:
+         `_derive_reads` appends an optional narrowing `path` to `reads`,
+         not to the substrate fingerprint. So this lookup first narrows to
+         the live git_history checks ABOUT THIS REPO (still index-backed,
+         still bounded, just not path-selective yet), then tests each
+         one's own declared `reads[1:]` (`reads[0]` is always the
+         repo/project reference itself, never a bare path -- see
+         `_derive_reads`) against `changed_paths` in Python. DELIBERATE
+         SCOPE NOTE: a git_history check with NO `path` narrowing has
+         nothing in `reads[1:]` to test and is therefore never selected
+         here just because *some* file in its repo moved -- deciding that
+         would mean deciding whether a NEW COMMIT landed (a `git
+         log`-mode check's actual dependency), a different question this
+         build item does not answer. Such a check is unaffected: it keeps
+         refreshing exactly as it always has, on access to its own insight
+         via for_insight_ids/pending_for_insight above. Picked
+         deliberately conservative, per THE-LOOP's own guidance for an
+         unsettled design point -- report less, state only what can be
+         proven, never a manufactured match.
 
     `device_id` applies the SAME host_scope filter for_insight_ids does
     (a check authored `device:X` never selects on a different device)."""
@@ -827,6 +848,11 @@ def for_changed_paths(conn: sqlite3.Connection, repo_root: Any, project: Optiona
     if not changed_abs and not changed_rel:
         return []
 
+    try:
+        anchor = repo_identity.anchor_for(root)
+    except Exception:
+        anchor = None
+
     scope_sql = ""
     scope_params: list = []
     if device_id:
@@ -838,7 +864,9 @@ def for_changed_paths(conn: sqlite3.Connection, repo_root: Any, project: Optiona
     seen_ids: set = set()
 
     # -- 1. file_contains / config_key, substrate_fp indexed ---------------
-    fp_candidates = {f"file:{p}" for p in (changed_abs | changed_rel)}
+    fp_fused = {f"file:{p}" for p in (changed_abs | changed_rel)}
+    fp_decomposed = {f"file:{anchor}:{rel}" for rel in changed_rel} if anchor else set()
+    fp_candidates = fp_fused | fp_decomposed
     if fp_candidates:
         placeholders = ",".join("?" for _ in fp_candidates)
         rows = conn.execute(
@@ -850,16 +878,23 @@ def for_changed_paths(conn: sqlite3.Connection, repo_root: Any, project: Optiona
         ).fetchall()
         for row in _runnable(rows):
             fp = row["substrate_fp"] or ""
-            path_field = fp[len("file:"):] if fp.startswith("file:") else ""
-            if path_field in changed_abs:
-                pass  # absolute form: self-describing, no project check needed
-            elif path_field in changed_rel:
-                # A bare relative form can only be trusted within the SAME
-                # project it was authored for -- see docstring above.
-                if not project or row["spec"].get("project") != project:
-                    continue
+            if fp in fp_decomposed:
+                pass  # exact (anchor, relative) match -- the repository
+                      # already told two projects apart, nothing to guess
             else:
-                continue
+                # OLD fused form -- the permanent fallback for a check
+                # authored before decomposition, or on a file outside any
+                # git repository.
+                path_field = fp[len("file:"):] if fp.startswith("file:") else ""
+                if path_field in changed_abs:
+                    pass  # absolute form: self-describing, no project check needed
+                elif path_field in changed_rel:
+                    # A bare relative form can only be trusted within the
+                    # SAME project it was authored for -- see docstring above.
+                    if not project or row["spec"].get("project") != project:
+                        continue
+                else:
+                    continue
             if row["id"] not in seen_ids:
                 seen_ids.add(row["id"])
                 out.append(row)
@@ -868,6 +903,8 @@ def for_changed_paths(conn: sqlite3.Connection, repo_root: Any, project: Optiona
     git_fps = {f"git:{_norm_fp_path(str(root))}"}
     if project:
         git_fps.add(f"git:project:{project}")
+    if anchor:
+        git_fps.add(f"git:{anchor}")
     placeholders2 = ",".join("?" for _ in git_fps)
     rows2 = conn.execute(
         f"SELECT {_RUNNABLE_COLS} FROM checks "
