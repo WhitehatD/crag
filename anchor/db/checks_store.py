@@ -715,6 +715,171 @@ def for_insight_ids(conn: sqlite3.Connection, insight_ids: list,
     return [r for r in rows if r["local"]]
 
 
+# ---------------------------------------------------------------------------
+# The git trigger's selection (THE-LOOP §5, build item 4 -- db/change_feed.py
+# supplies WHAT MOVED; this answers WHICH CHECKS CARE). "git names what
+# moved... crag then considers only the checks that involve it, never the
+# whole ledger" -- unlike for_insight_ids/pending_for_insight above (scoped
+# to one insight's checks, because an access trigger touches a note),
+# this is scoped by PATH across every insight, because git names files, not
+# notes. Both lookups below are substrate_fp-indexed (idx_checks_substrate),
+# never a scan of every live check.
+# ---------------------------------------------------------------------------
+
+def _norm_fp_path(p: str) -> str:
+    """Forward-slash normalization, nothing else -- deliberately mirrors
+    checks._norm_path byte for byte (kept as a small local copy rather than
+    reaching into that module's private helper, so this file's own contract
+    does not silently drift if checks.py's ever changes shape). substrate_fp
+    was stamped with EXACTLY that normalization at authoring time, so a path
+    built here has to go through the identical transform to ever compare
+    equal to one."""
+    try:
+        return str(Path(p)).replace("\\", "/")
+    except Exception:
+        return p
+
+
+def _resolve_read_entry(entry: str, root: Path) -> str:
+    """One check's declared read-surface entry, resolved against `root`
+    exactly the way checks.py's own `_resolve_path` resolves it AT READ TIME
+    (absolute stays as-is; relative resolves against the project root) -- so
+    a check authored with a relative path and a changed-file path git
+    reports (also repo-relative, see db/change_feed.py) compare on the same
+    footing regardless of how the check happened to be authored."""
+    if not entry:
+        return ""
+    try:
+        p = Path(entry)
+        resolved = p if p.is_absolute() else (root / entry)
+        return _norm_fp_path(str(resolved))
+    except Exception:
+        return ""
+
+
+def for_changed_paths(conn: sqlite3.Connection, repo_root: Any, project: Optional[str],
+                      changed_paths: list, device_id: Optional[str] = None,
+                      limit: int = 100) -> list:
+    """Live, crag-readable checks whose declared read surface names one of
+    `changed_paths` (repo-root-relative, git's own native form -- see
+    db/change_feed.changed_since) inside `repo_root`.
+
+    Two substrate_fp-indexed lookups, never a scan of every live check:
+
+      1. file_contains / config_key -- substrate_fp IS the read surface for
+         these two kinds ("file:<path-as-authored>"). Tried in BOTH the
+         absolute form (each changed path resolved against `repo_root`,
+         matching a check authored with an absolute path regardless of
+         which project it declares) and the bare repo-relative form git
+         already reports (matching a check authored with a relative path --
+         but ONLY kept when that check's own declared `project` is THIS
+         exact project: substrate_fp carries no project qualifier of its
+         own, so two unrelated repos each happening to have, say,
+         "README.md" at their root would otherwise collide on the bare
+         relative form).
+
+      2. git_history -- substrate_fp is REPO-level ("git:<repo>" or
+         "git:project:<slug>"), never path-level: `_derive_reads` appends an
+         optional narrowing `path` to `reads`, not to the substrate
+         fingerprint. So this lookup first narrows to the live git_history
+         checks ABOUT THIS REPO (still index-backed, still bounded, just not
+         path-selective yet), then tests each one's own declared
+         `reads[1:]` (`reads[0]` is always the repo/project reference
+         itself, never a bare path -- see `_derive_reads`) against
+         `changed_paths` in Python. DELIBERATE SCOPE NOTE: a git_history
+         check with NO `path` narrowing has nothing in `reads[1:]` to test
+         and is therefore never selected here just because *some* file in
+         its repo moved -- deciding that would mean deciding whether a NEW
+         COMMIT landed (a `git log`-mode check's actual dependency), a
+         different question this build item does not answer. Such a check
+         is unaffected: it keeps refreshing exactly as it always has, on
+         access to its own insight via for_insight_ids/pending_for_insight
+         above. Picked deliberately conservative, per THE-LOOP's own
+         guidance for an unsettled design point -- report less, state only
+         what can be proven, never a manufactured match.
+
+    `device_id` applies the SAME host_scope filter for_insight_ids does
+    (a check authored `device:X` never selects on a different device)."""
+    if not changed_paths:
+        return []
+    try:
+        root = Path(repo_root)
+    except Exception:
+        return []
+
+    changed_abs: set = set()
+    changed_rel: set = set()
+    for rel in changed_paths:
+        rel_n = _norm_fp_path(rel)
+        if not rel_n:
+            continue
+        changed_rel.add(rel_n)
+        try:
+            changed_abs.add(_norm_fp_path(str(root / rel)))
+        except Exception:
+            pass
+    if not changed_abs and not changed_rel:
+        return []
+
+    scope_sql = ""
+    scope_params: list = []
+    if device_id:
+        scope_sql = " AND (host_scope = 'portable' OR host_scope = ?)"
+        scope_params = [f"device:{device_id}"]
+
+    lim = max(1, int(limit))
+    out: list = []
+    seen_ids: set = set()
+
+    # -- 1. file_contains / config_key, substrate_fp indexed ---------------
+    fp_candidates = {f"file:{p}" for p in (changed_abs | changed_rel)}
+    if fp_candidates:
+        placeholders = ",".join("?" for _ in fp_candidates)
+        rows = conn.execute(
+            f"SELECT {_RUNNABLE_COLS} FROM checks "
+            f"WHERE retired_at IS NULL AND kind IN ('file_contains','config_key') "
+            f"AND substrate_fp IN ({placeholders}){scope_sql} "
+            f"ORDER BY id ASC LIMIT ?",
+            tuple(fp_candidates) + tuple(scope_params) + (lim,),
+        ).fetchall()
+        for row in _runnable(rows):
+            fp = row["substrate_fp"] or ""
+            path_field = fp[len("file:"):] if fp.startswith("file:") else ""
+            if path_field in changed_abs:
+                pass  # absolute form: self-describing, no project check needed
+            elif path_field in changed_rel:
+                # A bare relative form can only be trusted within the SAME
+                # project it was authored for -- see docstring above.
+                if not project or row["spec"].get("project") != project:
+                    continue
+            else:
+                continue
+            if row["id"] not in seen_ids:
+                seen_ids.add(row["id"])
+                out.append(row)
+
+    # -- 2. git_history, narrowed to THIS repo, then path-tested in Python -
+    git_fps = {f"git:{_norm_fp_path(str(root))}"}
+    if project:
+        git_fps.add(f"git:project:{project}")
+    placeholders2 = ",".join("?" for _ in git_fps)
+    rows2 = conn.execute(
+        f"SELECT {_RUNNABLE_COLS} FROM checks "
+        f"WHERE retired_at IS NULL AND kind = 'git_history' "
+        f"AND substrate_fp IN ({placeholders2}){scope_sql} "
+        f"ORDER BY id ASC LIMIT ?",
+        tuple(git_fps) + tuple(scope_params) + (lim,),
+    ).fetchall()
+    for row in _runnable(rows2):
+        narrowing = (row["reads"] or [])[1:]  # reads[0] is the repo/project reference
+        if any(_resolve_read_entry(e, root) in changed_abs for e in narrowing):
+            if row["id"] not in seen_ids:
+                seen_ids.add(row["id"])
+                out.append(row)
+
+    return out[:lim]
+
+
 def for_insight(conn: sqlite3.Connection, insight_id: int,
                 with_history: bool = True) -> dict:
     """Drill-down: one insight's live checks, each with its latest result per

@@ -178,6 +178,21 @@ function renderContextMarkdown(data) {
     if (last.next_steps) lines.push(`  - Next steps: ${last.next_steps}`);
   }
 
+  // THE-LOOP §5/§13 item 4 — the git trigger's delivery line: "git names
+  // what moved since crag last looked... crag then considers only the
+  // checks that involve it." Rendered ONLY when there is something to say
+  // (§6: "a crag message has to stay rare enough to mean something") — a
+  // quiet session (nothing moved, nothing intersected) produces no line at
+  // all, same as an unreachable repo produces no feed rather than an error.
+  const cf = data.change_feed;
+  if (cf && (cf.files_moved > 0 || cf.checks_asked > 0)) {
+    const parts = [`${cf.files_moved} files moved`];
+    if (cf.checks_asked > 0) {
+      parts.push(`${cf.checks_asked} checks asked again`, `${cf.same} same`, `${cf.different} different`);
+    }
+    lines.push(`- ${parts.join(' · ')}`);
+  }
+
   return lines.join('\n');
 }
 

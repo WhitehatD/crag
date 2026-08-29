@@ -35,6 +35,7 @@ import os
 import re
 import sqlite3
 import sys
+import contextlib
 import threading
 import time
 import uuid
@@ -170,6 +171,8 @@ try:
     import checks_store as _checks_store      # noqa: E402
     import checks as _checks                  # noqa: E402
     import lane_identity as _lane_identity     # noqa: E402 — THE-LOOP §8 item 2
+    import change_feed as _change_feed         # noqa: E402 — THE-LOOP §13 item 4
+    import project_roots as _project_roots     # noqa: E402
     _CHECKS_STORE = True
 except ImportError as _as_err:
     _CHECKS_STORE = False
@@ -1761,11 +1764,37 @@ except ImportError as _agg_err:  # pragma: no cover
 # module simply means those two routes are disabled.
 try:
     import session_lifecycle as _session_lifecycle
-    _session_lifecycle.bind(
-        get_db=get_db,
-        table_exists=_table_exists,
-        aggregates=_aggregates,
-    )
+    # The five checks/change_feed-family kwargs below reference names
+    # (_exec_context, _device_id_or_none, _lane_binding_for_spec) that are
+    # defined LATER in this file than this bind() call runs — wrapped in
+    # lambdas so the lookup happens at CALL time (a real /session/start
+    # request, long after module load finishes), not here at bind time. Only
+    # passed when _CHECKS_STORE actually loaded (checks/checks_store/
+    # lane_identity/change_feed/project_roots all import together, see the
+    # try block above) — session_lifecycle.bind() treats every one of these
+    # as optional, so an environment without checks_store simply gets the
+    # pre-item-4 payload shape, same as it always did.
+    _sl_kwargs = dict(get_db=get_db, table_exists=_table_exists, aggregates=_aggregates)
+    if _CHECKS_STORE:
+        _sl_kwargs.update(
+            checks=_checks,
+            checks_store=_checks_store,
+            change_feed=_change_feed,
+            lane_identity=_lane_identity,
+            project_roots=_project_roots,
+            exec_context=lambda conn: _exec_context(conn),
+            device_id=lambda: _device_id_or_none(),
+            lane_binding_for_spec=lambda ctx, spec: _lane_binding_for_spec(ctx, spec),
+            # Lambda for the SAME reason as the three above: `_claim_check_id`
+            # is defined ~1000 lines BELOW this bind() call, so a bare
+            # reference here is a NameError at import time -- which this
+            # block's own `except (ImportError, NameError)` would swallow,
+            # silently disabling BOTH session routes rather than failing
+            # loudly. (Done exactly once, live, 2026-08-29: /session/start
+            # started 404-ing and the only evidence was a startup print.)
+            claim_check_id=lambda cid: _claim_check_id(cid),
+        )
+    _session_lifecycle.bind(**_sl_kwargs)
     app.include_router(_session_lifecycle.router)
 except (ImportError, NameError) as _sl_err:  # pragma: no cover
     import builtins
@@ -2762,6 +2791,36 @@ def _exec_context(conn):
 # queue's answer).
 _INFLIGHT_CHECK_IDS: set = set()
 _INFLIGHT_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _claim_check_id(check_id):
+    """The SAME in-flight guard `_run_and_record_batch` uses below, exposed
+    standalone for a caller that reads/records ONE row at a time instead of
+    as a batch -- currently only session_lifecycle.py's git-change-feed
+    reconciliation (THE-LOOP §13 item 4), which cannot go through
+    `_run_and_record_batch` itself because it also needs a per-row
+    same/different tally that function does not return.
+
+    Yields False when another concurrent caller already owns `check_id`
+    right now; the caller must skip running it, exactly as a row dropped
+    from a batch is silently not counted -- never retried, never an error.
+    Found live (2026-08-29): without this, 8 concurrent `/session/start`
+    calls for one project raced `record_result`'s `(check_lane_id, seq)`
+    sequencing and one request's check silently failed with a UNIQUE
+    constraint error, under-reporting that session's tally by exactly the
+    checks two requests both grabbed."""
+    with _INFLIGHT_LOCK:
+        if check_id in _INFLIGHT_CHECK_IDS:
+            yield False
+            return
+        _INFLIGHT_CHECK_IDS.add(check_id)
+    try:
+        yield True
+    finally:
+        with _INFLIGHT_LOCK:
+            _INFLIGHT_CHECK_IDS.discard(check_id)
+
 
 # The lane binding used when a check's project cannot be resolved to a root
 # on this device (no project on the insight, or project_roots has no
