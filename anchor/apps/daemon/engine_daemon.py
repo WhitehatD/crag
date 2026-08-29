@@ -2334,6 +2334,31 @@ def _do_recall_for_prompt(prompt: str, cwd: Optional[str],
             seen_check_ids.add(n["id"])
             deduped_needs_agent.append(n)
 
+    # THE-LOOP §5: "a story is never rendered apart from its checks' latest
+    # replies" -- the same invariant the MCP tool-result path keeps via
+    # crag_notices, applied here to the prompt-time delivery path. One
+    # batched call over every insight this response is about to hand over
+    # (project + global together), same store, same shape drain_notices
+    # uses -- never a second per-insight query path. Attached onto each hit
+    # in place so the renderer never has to cross-reference an id.
+    if _CHECKS_STORE and surfaced_ids:
+        try:
+            conn2 = get_db()
+            try:
+                checks_by_insight = _checks_store.latest_for_insight_ids(
+                    conn2, list(surfaced_ids), device_id=_device_id_or_none(),
+                )
+            finally:
+                conn2.close()
+            for h in project_hits:
+                if h["id"] in checks_by_insight:
+                    h["checks"] = checks_by_insight[h["id"]]
+            for h in global_hits:
+                if h["id"] in checks_by_insight:
+                    h["checks"] = checks_by_insight[h["id"]]
+        except Exception:
+            pass
+
     result: dict = {
         "project": project,
         "project_hits": project_hits,

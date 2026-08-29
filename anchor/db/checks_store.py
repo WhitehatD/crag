@@ -674,6 +674,103 @@ def needs_the_agent_for_insight_ids(conn: sqlite3.Connection, insight_ids: list,
              "kind": r["kind"], "claim": r["asks"]} for r in rows]
 
 
+def latest_for_insight_ids(conn: sqlite3.Connection, insight_ids: list,
+                           device_id: Optional[str] = None, limit: int = 60) -> dict:
+    """Batched, one-reply-per-check view for prompt-time delivery -- THE-LOOP
+    §5's "a story is never rendered apart from its checks' latest replies",
+    on the path that fires every turn.
+
+    `for_insight` (below) is the drill-down for ONE insight: every lane,
+    every check, recent history. This is deliberately smaller -- a caller
+    juggling several just-surfaced insights at once, that needs exactly one
+    reply per check, not a lane breakdown. Same underlying rows, same
+    reply/previous_reply/locations/previous_locations shape `drain_notices`
+    already uses; this reuses that shape rather than inventing a second one.
+
+    Lane choice per check: `device_id`'s own lane when it has one (the
+    vantage this call is actually standing in); otherwise the most recently
+    answered lane, so a portable check answered only elsewhere still shows
+    something, dated, rather than nothing.
+
+    A LIVE CHECK WITH NO RESULT IN ANY LANE STILL EARNS ITS INSIGHT A KEY IN
+    THE RETURNED DICT -- with an empty list. This is deliberate, and callers
+    must not treat "key present, list empty" the same as "key absent": the
+    key's presence answers "does this insight have live checks at all"
+    (needed to tell "no evidence exists" apart from "evidence exists but
+    isn't ready to show yet" -- an insight can genuinely have checks that
+    have simply never been asked). An insight with ZERO live checks gets no
+    key at all -- that is the "pure story, nothing to verify" case, a
+    different thing again.
+
+    Returns {insight_id: [item, ...]}, live checks only, capped at `limit`
+    checks total across every insight passed in -- the same burst guard
+    `for_insight_ids`/`needs_the_agent_for_insight_ids` apply, so a wide
+    recall can never turn into an unbounded read here either."""
+    ids = [int(i) for i in (insight_ids or []) if i is not None]
+    if not ids:
+        return {}
+    placeholders = ",".join("?" for _ in ids)
+    check_rows = conn.execute(
+        f"""SELECT id, insight_id, label, kind, asks FROM checks
+             WHERE insight_id IN ({placeholders})
+               AND retired_at IS NULL
+             ORDER BY id ASC
+             LIMIT ?""",
+        tuple(ids) + (max(1, int(limit)),),
+    ).fetchall()
+
+    out: dict = {}
+    for c in check_rows:
+        out.setdefault(c["insight_id"], [])
+        lanes = conn.execute(
+            "SELECT id, device_id FROM check_lanes WHERE check_id = ? ORDER BY id ASC",
+            (c["id"],),
+        ).fetchall()
+        if not lanes:
+            continue
+        chosen = next((l for l in lanes if device_id and l["device_id"] == device_id), None)
+        if chosen is None:
+            best_ran_at = None
+            for l in lanes:
+                r = conn.execute(
+                    "SELECT ran_at FROM check_results WHERE check_lane_id = ? "
+                    "ORDER BY seq DESC LIMIT 1", (l["id"],),
+                ).fetchone()
+                if r and (best_ran_at is None or r["ran_at"] > best_ran_at):
+                    chosen, best_ran_at = l, r["ran_at"]
+        if chosen is None:
+            continue
+        latest = conn.execute(
+            """SELECT seq, state, reply, locations_json, ran_at
+                 FROM check_results WHERE check_lane_id = ?
+                ORDER BY seq DESC LIMIT 1""",
+            (chosen["id"],),
+        ).fetchone()
+        if not latest:
+            continue
+        prev = conn.execute(
+            """SELECT reply, locations_json FROM check_results
+                WHERE check_lane_id = ? AND seq < ?
+               ORDER BY seq DESC LIMIT 1""",
+            (chosen["id"], latest["seq"]),
+        ).fetchone()
+        item = {
+            "id": c["id"], "insight_id": c["insight_id"], "label": c["label"],
+            "kind": c["kind"], "state": latest["state"], "ran_at": latest["ran_at"],
+            "data": {
+                "asks": verbatim(c["asks"]),
+                "reply": verbatim(latest["reply"]),
+                "locations": (json.loads(latest["locations_json"])
+                              if latest["locations_json"] else None),
+                "previous_reply": verbatim(prev["reply"]) if prev else None,
+                "previous_locations": (json.loads(prev["locations_json"])
+                                       if prev and prev["locations_json"] else None),
+            },
+        }
+        out.setdefault(c["insight_id"], []).append(item)
+    return out
+
+
 def pending_for_insight(conn: sqlite3.Connection, insight_id: int) -> list:
     """Live checks of one insight that crag can read itself, newest first —
     the birth-run's batch. `judged` is excluded (needs a model key, §4);

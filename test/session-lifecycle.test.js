@@ -123,20 +123,25 @@ test('hookJson: emits the exact Claude Code SessionStart hook shape', () => {
   });
 });
 
-test('renderPromptContext: renders project + global blocks, truncates long content', () => {
+// ── renderPromptContext (THE-LOOP §5: "a story is never rendered apart
+// from its checks' latest replies") ─────────────────────────────────────
+
+test('renderPromptContext: unbacked insight (no .checks) renders truncated at a word boundary, marked "(no checks)"', () => {
   const { renderPromptContext } = require('../src/commands/recall-inject');
-  const longContent = 'x'.repeat(200);
+  const words = 'alpha '.repeat(60); // 360 chars, well past STORY_TRUNCATE_UNBACKED=200
   const text = renderPromptContext({
     project: 'crag',
-    project_hits: [{ id: 1, type: 'decision', content: longContent }],
+    project_hits: [{ id: 1, type: 'decision', content: words }],
     global_hits: [{ id: 2, project: 'infra', content: 'short note' }],
     global_min_score: 0.3,
   });
   assert.ok(text.startsWith('[crag/crag] memory for this prompt:'));
   assert.ok(text.includes('[decision 1] '));
-  assert.ok(text.includes('x'.repeat(150) + '...'), 'content over 150 chars must be truncated');
+  assert.ok(text.includes('(no checks)'), 'an insight with no checks must be visibly marked unbacked');
+  assert.ok(!text.includes('alphaalpha'), 'truncation must land on a word boundary, never mid-word');
+  assert.ok(text.includes('\u2026'), 'truncated text must carry an ellipsis');
   assert.ok(text.includes('[crag/elsewhere] scored above 0.3 from other projects:'));
-  assert.ok(text.includes('[infra 2] short note'));
+  assert.ok(text.includes('[infra 2] short note (no checks)'));
   assert.ok(!text.includes('\x1b['), 'prompt context must be ANSI-free (injected into agent context)');
 });
 
@@ -144,6 +149,82 @@ test('renderPromptContext: no hits -> empty string (nothing injected)', () => {
   const { renderPromptContext } = require('../src/commands/recall-inject');
   const text = renderPromptContext({ project: 'crag', project_hits: [], global_hits: [], global_min_score: 0.3 });
   assert.strictEqual(text, '');
+});
+
+test('renderPromptContext: checks:[] (evidence promised, none ready) omits the insight entirely', () => {
+  const { renderPromptContext } = require('../src/commands/recall-inject');
+  const text = renderPromptContext({
+    project: 'crag',
+    project_hits: [{ id: 9, type: 'gotcha', content: 'has a check nobody has answered yet', checks: [] }],
+    global_hits: [],
+    global_min_score: 0.3,
+  });
+  assert.strictEqual(text, '', 'a story is never rendered without its checks\' replies -- omit, do not render bare');
+});
+
+test('renderPromptContext: same/baseline checks render as a quiet count, no reply text repeated', () => {
+  const { renderPromptContext } = require('../src/commands/recall-inject');
+  const text = renderPromptContext({
+    project: 'crag',
+    project_hits: [{
+      id: 5, type: 'gotcha', content: 'the daemon binds to the port declared in stack.toml',
+      checks: [
+        { id: 101, state: 'same', data: { reply: { verbatim: '8786' } } },
+        { id: 102, state: 'baseline', data: { reply: { verbatim: 'ok' } } },
+      ],
+    }],
+    global_hits: [],
+    global_min_score: 0.3,
+  });
+  assert.ok(text.includes('[gotcha 5]'));
+  assert.ok(text.includes('[2 confirmed]'), 'same+baseline fold into one quiet count');
+  assert.ok(!text.includes('8786'), 'a confirmed reply must not be repeated verbatim every turn -- that is the noise this replaces');
+  assert.ok(!text.includes('DIFFERENT'));
+});
+
+test('renderPromptContext: a different check is loud and shows BOTH replies plus their locations', () => {
+  const { renderPromptContext } = require('../src/commands/recall-inject');
+  const text = renderPromptContext({
+    project: 'crag',
+    project_hits: [{
+      id: 7, type: 'gotcha', content: 'the daemon port setting',
+      checks: [{
+        id: 201, state: 'different', label: 'the daemon port setting',
+        data: {
+          asks: { verbatim: 'what does daemon.port say in stack.toml' },
+          reply: { verbatim: '9000' }, locations: [{ line: 12 }],
+          previous_reply: { verbatim: '8786' }, previous_locations: [{ line: 12 }],
+        },
+      }],
+    }],
+    global_hits: [],
+    global_min_score: 0.3,
+  });
+  assert.ok(text.includes('!! DIFFERENT'), 'different must be visually unmissable');
+  assert.ok(text.includes('was: 8786'), 'both the previous reply...');
+  assert.ok(text.includes('now: 9000'), '...and the current reply must be shown -- "here is both"');
+  assert.ok(text.includes('@L12'), 'a location rides beside its reply');
+});
+
+test('renderPromptContext: byte budget drops whole lower-priority insights, never slices a check mid-way', () => {
+  const { renderPromptContext } = require('../src/commands/recall-inject');
+  // Twenty unbacked insights with long content -- if the budget were not
+  // enforced this would render several KB. It must stay well under the
+  // documented ceiling and every rendered insight must be COMPLETE (its
+  // marker present), never half a line.
+  const hits = [];
+  for (let i = 0; i < 20; i += 1) {
+    hits.push({ id: i, type: 'gotcha', content: `insight number ${i} says something moderately long about the system `.repeat(4) });
+  }
+  const text = renderPromptContext({ project: 'crag', project_hits: hits, global_hits: [], global_min_score: 0.3 });
+  assert.ok(Buffer.byteLength(text, 'utf-8') < 2000, `expected well under the 1800-byte budget, got ${Buffer.byteLength(text, 'utf-8')}`);
+  assert.ok(text.length > 0);
+  // Every rendered insight block is complete -- each kept line that opens
+  // an insight also has its "(no checks)" marker, never a bare fragment.
+  const openedInsights = (text.match(/\[gotcha \d+\]/g) || []).length;
+  const markedInsights = (text.match(/\(no checks\)/g) || []).length;
+  assert.strictEqual(openedInsights, markedInsights, 'every rendered insight must be whole, never cut mid-block');
+  assert.ok(openedInsights < 20, 'the budget must actually drop some insights out of 20 long ones');
 });
 
 // ── mergeHooks (the clobber guard) ──────────────────────────────────────
