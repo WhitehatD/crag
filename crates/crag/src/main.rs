@@ -5,6 +5,8 @@
 //! again when the ground moves under a question, and puts the diff — never a
 //! verdict — in front of the agent while it is standing exactly there.
 
+mod daemon;
+
 use anyhow::{bail, Result};
 use crag_core::reader::{self, ExecContext, ResolveRoot};
 use crag_core::store::{DeviceRoots, Store};
@@ -22,6 +24,7 @@ USAGE:
     crag reconcile --db <path> --project <slug> [--json]
     crag refresh   --db <path> [--roots <file>] [--kind <kind>] [--limit N]
     crag fingerprint --db <path>
+    crag daemon    --db <path> [--roots <file>] [--port N]
 
     inbox    What crag is putting in front of you: every occasion derived
              from the results already in the ledger. Asks nothing, writes
@@ -40,6 +43,10 @@ fn main() -> Result<()> {
         Some("reconcile") => reconcile(&args[1..]),
         Some("refresh") => refresh(&args[1..]),
         Some("fingerprint") => fingerprint(&args[1..]),
+        Some("daemon") => {
+            let args = parse_args(&args[1..])?;
+            daemon::serve(args.db, args.roots, args.port.unwrap_or(8786))
+        }
         Some("-h") | Some("--help") | None => {
             print!("{USAGE}");
             Ok(())
@@ -56,6 +63,7 @@ struct Args {
     roots: Option<PathBuf>,
     kind: Option<Kind>,
     json: bool,
+    port: Option<u16>,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args> {
@@ -63,12 +71,14 @@ fn parse_args(argv: &[String]) -> Result<Args> {
     let mut roots = None;
     let mut kind = None;
     let mut json = false;
+    let mut port = None;
     let mut it = argv.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--db" => db = it.next().map(PathBuf::from),
             "--roots" => roots = it.next().map(PathBuf::from),
             "--json" => json = true,
+            "--port" => port = it.next().and_then(|p| p.parse().ok()),
             "--kind" => {
                 let raw = it.next().map(String::as_str).unwrap_or("");
                 kind = Some(
@@ -83,7 +93,7 @@ fn parse_args(argv: &[String]) -> Result<Args> {
         }
     }
     let Some(db) = db else { bail!("--db <path to engine.db> is required") };
-    Ok(Args { db, roots, kind, json })
+    Ok(Args { db, roots, kind, json, port })
 }
 
 /// A resolver that caches per project — fifty checks about one repo must not
