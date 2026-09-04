@@ -116,8 +116,8 @@ fn matches_with_lineno(
 /// These three and nothing else. A form feed, a vertical tab and U+2028 are
 /// page and paragraph separators, not line breaks: an editor renders them
 /// inside a line, so counting them would hand a human a number their editor
-/// disagrees with. Measured on a 417KB document carrying 152 form feeds, that
-/// is a receipt pointing 152 lines past the match.
+/// disagrees with. Measured on a 417KB document carrying 152 form feeds, 122 of
+/// them above the match, that is a receipt pointing 122 lines past it.
 fn split_lines(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
