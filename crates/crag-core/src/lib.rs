@@ -14,13 +14,17 @@
 //! * it never CONCLUDES — no verdicts, no pass/fail, no truth states
 
 pub mod config;
+pub mod identity;
 pub mod occasion;
 pub mod reader;
 pub mod reply;
 pub mod scrub;
 pub mod spec;
 pub mod store;
+pub mod trigger;
 
+pub use identity::{anchor_for, changed_since, decompose, head_commit, lane_binding};
 pub use occasion::{occasions_for_lane, run_length, Attempt, Occasion, UNSETTLED_RUN};
 pub use reply::{canonical, derive_state, CheckResult, Location, Outcome, PreviousResult, State};
 pub use spec::Kind;
+pub use trigger::{parse_surface, ChangeSet, Surface};

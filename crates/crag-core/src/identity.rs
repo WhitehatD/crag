@@ -1,0 +1,334 @@
+//! Who is answering, and what they are answering about.
+//!
+//! Two identities, and neither is inferred from a name.
+//!
+//! A LANE is a vantage — one checkout on one machine. Its token is MINTED at
+//! binding and persisted, never derived from a path, a directory name, a remote
+//! or a branch, because equivalence is identity and not inference. Two clones
+//! of the same repository are two vantages that can legitimately disagree, and
+//! anything derived from what they have in common would collapse them into one.
+//!
+//! A PATH is two facts: WHICH REPOSITORY, and WHERE INSIDE IT. The repository
+//! is named by its root commits — sorted, joined, identical across every clone
+//! on any operating system, and unrenameable. The location inside it is
+//! relative and forward-slash, the way git itself says it.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Root commits are joined with this. A repository with more than one root —
+/// a history that had two beginnings grafted together — is named by all of
+/// them, sorted, so the name does not depend on which one git happened to
+/// print first.
+const ANCHOR_SEP: &str = "+";
+
+const LANE_DIR: &str = ".crag";
+const LANE_FILE: &str = "lane";
+
+fn git(cwd: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).current_dir(cwd).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn nonempty_lines(text: &str) -> Vec<String> {
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
+}
+
+/// The repository's anchor — its sorted, joined root commit(s).
+///
+/// `None` covers every reason this machine cannot answer: the path does not
+/// exist, git is not installed here, the invocation failed. `repo_path` need
+/// not be the literal repository root; git resolves upward from any directory
+/// inside the working tree on its own.
+pub fn anchor_for(repo_path: &Path) -> Option<String> {
+    if !repo_path.exists() {
+        return None;
+    }
+    let out = git(repo_path, &["rev-list", "--max-parents=0", "HEAD"])?;
+    let mut roots = nonempty_lines(&out);
+    roots.sort();
+    roots.dedup();
+    (!roots.is_empty()).then(|| roots.join(ANCHOR_SEP))
+}
+
+/// The working tree's top-level directory containing `path`.
+pub fn git_toplevel(path: &Path) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    let out = git(path, &["rev-parse", "--show-toplevel"])?;
+    let top = out.lines().next()?.trim();
+    (!top.is_empty()).then(|| PathBuf::from(top).canonicalize().unwrap_or_else(|_| top.into()))
+}
+
+/// Split a resolved path into `(anchor, relative_path)`.
+///
+/// The repository is discovered from `abs_path` ITSELF, not from `repo_root` —
+/// a file inside a nested repository (a submodule, or any checkout living
+/// inside a larger one) belongs to its OWN repository, not its container's.
+/// `repo_root` is only a fallback, used when `abs_path`'s own location cannot
+/// answer because its parent does not exist yet.
+///
+/// `None` is the honest answer whenever there is nothing to decompose, rather
+/// than a guessed one. `relative_path` is empty exactly when `abs_path` IS the
+/// top level — there is no sub-path to name, only the anchor matters.
+pub fn decompose(abs_path: &Path, repo_root: Option<&Path>) -> Option<(String, String)> {
+    let top = abs_path
+        .parent()
+        .and_then(git_toplevel)
+        .or_else(|| repo_root.and_then(git_toplevel))?;
+    let anchor = anchor_for(&top)?;
+    let ap = abs_path.canonicalize().unwrap_or_else(|_| abs_path.to_path_buf());
+    let rel = ap.strip_prefix(&top).ok()?;
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    Some((anchor, if rel == "." { String::new() } else { rel }))
+}
+
+/// This checkout's opaque vantage token, minted and persisted on first use at
+/// `<project_root>/.crag/lane`.
+///
+/// A checkout that cannot persist one still gets a token for this process, with
+/// the honest consequence that the next process will mint a different one.
+/// Degrading is required; collapsing into another checkout's identity is not.
+/// Never fails.
+pub fn lane_binding(project_root: Option<&Path>) -> String {
+    let Some(root) = project_root else { return fresh_token() };
+    let Ok(root) = root.canonicalize() else { return fresh_token() };
+    let path = root.join(LANE_DIR).join(LANE_FILE);
+
+    // Present and non-empty means this IS the identity. Present but empty or
+    // unreadable is treated as absent and minted fresh — an empty file is not
+    // a vantage.
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let existing = existing.trim();
+        if !existing.is_empty() {
+            return existing.to_string();
+        }
+    }
+
+    let token = fresh_token();
+    if let Some(dir) = path.parent() {
+        if std::fs::create_dir_all(dir).is_ok() {
+            ensure_self_ignoring(dir);
+            let _ = std::fs::write(&path, &token);
+        }
+    }
+    token
+}
+
+/// Make `.crag/` self-ignoring regardless of what the host project's own
+/// `.gitignore` covers. Never overwrites an existing file — a project may
+/// already manage this directory's ignore rules its own way — and never touches
+/// the project's top-level `.gitignore`.
+fn ensure_self_ignoring(crag_dir: &Path) {
+    let ignore = crag_dir.join(".gitignore");
+    if !ignore.exists() {
+        let _ = std::fs::write(ignore, "*\n");
+    }
+}
+
+/// A random, path-agnostic vantage token.
+///
+/// Hand-rolled rather than pulled from a uuid crate: this needs 128 bits that
+/// no two checkouts share, not RFC-4122 conformance, and the value is opaque
+/// to everything that reads it.
+fn fresh_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    // RandomState is seeded per-process from the OS, so two processes starting
+    // in the same nanosecond still diverge.
+    let mut h = RandomState::new().build_hasher();
+    h.write_u128(nanos);
+    h.write_usize(std::process::id() as usize);
+    let a = h.finish();
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(a);
+    h2.write_u128(nanos.rotate_left(17));
+    format!("{a:016x}{:016x}", h2.finish())
+}
+
+/// The current HEAD sha, or `None` when this machine cannot answer.
+pub fn head_commit(repo: &Path) -> Option<String> {
+    if !is_git_repo(repo) {
+        return None;
+    }
+    let out = git(repo, &["rev-parse", "HEAD"])?;
+    let head = out.lines().next()?.trim().to_string();
+    (!head.is_empty()).then_some(head)
+}
+
+pub fn is_git_repo(repo: &Path) -> bool {
+    repo.join(".git").exists() || git_toplevel(repo).is_some()
+}
+
+fn commit_reachable(repo: &Path, sha: &str) -> bool {
+    git(repo, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_some()
+}
+
+/// Paths from `git status --porcelain=v1 --untracked-files=all`.
+///
+/// Each line is `XY PATH`, or `XY PATH1 -> PATH2` for a rename, where PATH2 is
+/// what exists NOW and is the one that matters. A path git had to quote arrives
+/// wrapped in double quotes with C-style escapes inside; the wrapping is
+/// stripped and the interior deliberately is not unescaped. Worst case an
+/// exotic path fails to intersect anything and this feed reports one fewer
+/// changed file — report less, never fabricate.
+fn parse_porcelain_paths(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|l| l.len() >= 4)
+        .map(|l| {
+            // "XY " is always exactly three characters wide, and the third is
+            // a significant space that must not be trimmed away before the
+            // slice.
+            let rest = &l[3..];
+            let rest = rest.split_once(" -> ").map_or(rest, |(_, after)| after).trim();
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
+                &rest[1..rest.len() - 1]
+            } else {
+                rest
+            }
+        })
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Files that moved in `repo` since `since_commit`, plus the current HEAD.
+///
+/// Paths are repo-relative and forward-slash, de-duplicated and sorted.
+///
+/// `since_commit` may be absent (first look) or a sha this clone no longer has
+/// (a rebase or a GC since it was recorded). BOTH degrade to "no changed files,
+/// just record where we are now" rather than diffing against something that
+/// cannot be proven to have existed.
+///
+/// Two sources are unioned, because "what moved" means everything this checkout
+/// can currently see differently, not only what got committed. Untracked files
+/// are included on purpose: a check reading a not-yet-tracked file answers
+/// ABSENT, and the moment that file exists is exactly the moment the trigger
+/// should notice. Working-tree state has no "since" of its own — `git status`
+/// always reports the full current delta — so it is asked unconditionally on
+/// every call, first look or not.
+pub fn changed_since(repo: &Path, since_commit: Option<&str>) -> (Vec<String>, Option<String>) {
+    if !is_git_repo(repo) {
+        return (Vec::new(), None);
+    }
+    let Some(head) = head_commit(repo) else { return (Vec::new(), None) };
+
+    let mut changed: std::collections::BTreeSet<String> = Default::default();
+
+    if let Some(since) = since_commit {
+        if commit_reachable(repo, since) {
+            if let Some(out) = git(repo, &["diff", "--name-only", &format!("{since}..HEAD")]) {
+                changed.extend(nonempty_lines(&out));
+            }
+        }
+    }
+
+    if let Some(out) = git(repo, &["status", "--porcelain=v1", "--untracked-files=all"]) {
+        changed.extend(parse_porcelain_paths(&out));
+    }
+
+    (changed.into_iter().collect(), Some(head))
+}
+
+/// Silence the unused-constant warning on a timeout the process API does not
+/// take directly; git invocations here are bounded by git's own behaviour.
+#[allow(dead_code)]
+const _TIMEOUT_NOTE: std::time::Duration = GIT_TIMEOUT;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn porcelain_keeps_the_destination_of_a_rename() {
+        // PATH2 is what exists now; a check reading PATH1 will report it gone
+        // on its own, which is the correct separate observation.
+        let paths = parse_porcelain_paths("R  old/a.rs -> new/b.rs\n M src/x.rs\n?? untracked.txt\n");
+        assert_eq!(paths, vec!["new/b.rs", "src/x.rs", "untracked.txt"]);
+    }
+
+    #[test]
+    fn porcelain_does_not_eat_the_significant_leading_space() {
+        // " M path" — the status field is two columns wide and the first is a
+        // space here. Trimming the line before slicing would swallow one
+        // character of the path.
+        assert_eq!(parse_porcelain_paths(" M a.rs\n"), vec!["a.rs"]);
+        assert_eq!(parse_porcelain_paths("?? b.rs\n"), vec!["b.rs"]);
+        assert_eq!(parse_porcelain_paths("MM c.rs\n"), vec!["c.rs"]);
+    }
+
+    #[test]
+    fn a_quoted_path_loses_its_wrapping_but_keeps_its_interior() {
+        assert_eq!(parse_porcelain_paths("?? \"we\\303\\251ird.rs\"\n"), vec!["we\\303\\251ird.rs"]);
+    }
+
+    #[test]
+    fn porcelain_ignores_lines_too_short_to_carry_a_path() {
+        assert!(parse_porcelain_paths("\n M\nXY\n").is_empty());
+    }
+
+    #[test]
+    fn a_lane_token_is_minted_not_derived() {
+        let a = fresh_token();
+        let b = fresh_token();
+        assert_ne!(a, b, "two mints must never collide");
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn a_lane_persists_and_is_reused_verbatim() {
+        let dir = std::env::temp_dir().join(format!("crag-lane-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let first = lane_binding(Some(&dir));
+        let second = lane_binding(Some(&dir));
+        assert_eq!(first, second, "the persisted token IS the identity");
+
+        // And the directory hides itself from the host repository.
+        let ignore = dir.join(LANE_DIR).join(".gitignore");
+        assert_eq!(std::fs::read_to_string(ignore).unwrap(), "*\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_lane_file_is_not_a_vantage() {
+        let dir = std::env::temp_dir().join(format!("crag-lane-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(LANE_DIR)).unwrap();
+        std::fs::write(dir.join(LANE_DIR).join(LANE_FILE), "   \n").unwrap();
+
+        let token = lane_binding(Some(&dir));
+        assert!(!token.trim().is_empty(), "an empty file mints fresh rather than binding to nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn this_repository_names_itself_by_its_root_commits() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let Some(anchor) = anchor_for(here) else { return }; // git absent: nothing to assert
+        assert!(anchor.chars().all(|c| c.is_ascii_hexdigit() || c == '+'));
+        // Identical from anywhere inside the same working tree — that is what
+        // makes it a name for the REPOSITORY and not for a directory.
+        assert_eq!(anchor_for(&here.join("src")).as_deref(), Some(anchor.as_str()));
+    }
+
+    #[test]
+    fn a_path_decomposes_into_which_repo_and_where_inside_it() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file = here.join("src").join("identity.rs");
+        let Some((anchor, rel)) = decompose(&file, Some(here)) else { return };
+        assert_eq!(anchor_for(here).as_deref(), Some(anchor.as_str()));
+        assert_eq!(rel, "crates/crag-core/src/identity.rs");
+        assert!(!rel.contains('\\'), "git speaks forward slashes on every OS");
+    }
+}

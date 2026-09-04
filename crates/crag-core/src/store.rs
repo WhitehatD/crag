@@ -22,6 +22,11 @@ pub struct Check {
     pub spec: Spec,
     pub host_scope: String,
     pub retired_at: Option<String>,
+    /// The read surface as fingerprinted when this check was authored.
+    pub substrate_fp: Option<String>,
+    /// What the answer depends on. `reads[0]` is the repository or project
+    /// reference for a repo-level check; the tail is its narrowing.
+    pub reads: Vec<String>,
 }
 
 impl Check {
@@ -69,7 +74,8 @@ impl Store {
     /// retiring is not a delete.
     pub fn live_checks(&self) -> Result<Vec<Check>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, insight_id, label, asks, kind, spec_json, host_scope, retired_at
+            "SELECT id, insight_id, label, asks, kind, spec_json, host_scope, retired_at,
+                    substrate_fp, reads_json
                FROM checks
               WHERE retired_at IS NULL
               ORDER BY id",
@@ -84,19 +90,26 @@ impl Store {
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
                 r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, String>(9)?,
             ))
         })?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (id, insight_id, label, asks, kind, spec_json, host_scope, retired_at) = row?;
+            let (id, insight_id, label, asks, kind, spec_json, host_scope, retired_at,
+                 substrate_fp, reads_json) = row?;
             // A row whose kind or spec no longer parses is SKIPPED, not
             // guessed at. Inventing a shape for it would put a fabricated
             // question into the loop, which is worse than one fewer question.
             let (Some(kind), Ok(spec)) = (Kind::parse(&kind), Spec::parse(&spec_json)) else {
                 continue;
             };
-            out.push(Check { id, insight_id, label, asks, kind, spec, host_scope, retired_at });
+            let reads: Vec<String> = serde_json::from_str(&reads_json).unwrap_or_default();
+            out.push(Check {
+                id, insight_id, label, asks, kind, spec, host_scope, retired_at,
+                substrate_fp, reads,
+            });
         }
         Ok(out)
     }
@@ -174,6 +187,39 @@ impl Store {
         stmt.query_map([project], |r| r.get::<_, String>(0))
             .map(|rows| rows.filter_map(std::result::Result::ok).collect())
             .unwrap_or_default()
+    }
+}
+
+/// Where one checkout last looked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Watermark {
+    pub commit: String,
+    pub at: String,
+    pub repo_path: Option<String>,
+}
+
+impl Store {
+    /// The last-recorded watermark for a lane, or `None` if this checkout has
+    /// never been reconciled — the ordinary shape of a first-ever session start.
+    ///
+    /// KEYED BY LANE, NEVER BY PROJECT OR PATH. Two worktrees of one project
+    /// are different vantages that can be checked out at different revisions
+    /// entirely, so "since when" is inherently a fact about ONE checkout. A
+    /// renamed directory keeps its watermark, exactly as it keeps its lane.
+    pub fn watermark(&self, lane_id: &str) -> Result<Option<Watermark>> {
+        if lane_id.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT commit_sha, updated_at, repo_path FROM git_watermarks WHERE lane_id = ?1",
+        )?;
+        let mut rows = stmt.query([lane_id])?;
+        let Some(row) = rows.next()? else { return Ok(None) };
+        Ok(Some(Watermark {
+            commit: row.get(0)?,
+            at: row.get(1)?,
+            repo_path: row.get(2)?,
+        }))
     }
 }
 

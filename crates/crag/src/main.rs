@@ -8,7 +8,7 @@
 use anyhow::{bail, Result};
 use crag_core::reader::{self, ExecContext, ResolveRoot};
 use crag_core::store::{DeviceRoots, Store};
-use crag_core::{derive_state, Kind, Occasion, Outcome};
+use crag_core::{derive_state, ChangeSet, Kind, Occasion, Outcome};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -16,8 +16,10 @@ const USAGE: &str = "\
 crag — the governance engine for coding agents
 
 USAGE:
-    crag inbox  --db <path> [--json]
-    crag parity --db <path> [--roots <file>] [--kind <kind>] [--json]
+    crag inbox    --db <path> [--json]
+    crag parity   --db <path> [--roots <file>] [--kind <kind>] [--json]
+    crag identity  --repo <path> [--since <commit>] [--json]
+    crag reconcile --db <path> --project <slug> [--json]
 
     inbox    What crag is putting in front of you: every occasion derived
              from the results already in the ledger. Asks nothing, writes
@@ -32,6 +34,8 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("inbox") => inbox(&args[1..]),
         Some("parity") => parity(&args[1..]),
+        Some("identity") => identity(&args[1..]),
+        Some("reconcile") => reconcile(&args[1..]),
         Some("-h") | Some("--help") | None => {
             print!("{USAGE}");
             Ok(())
@@ -96,6 +100,155 @@ impl ResolveRoot for CachedRoots<'_> {
 fn default_roots_file(db: &Path) -> Option<PathBuf> {
     let f = db.parent()?.join(".project-roots.toml");
     f.exists().then_some(f)
+}
+
+/// What this repository is called, where HEAD is, and what has moved.
+///
+/// The git trigger's inputs, printed so they can be diffed against another
+/// implementation's — an anchor that disagreed across implementations would
+/// silently split one repository into two identities.
+fn identity(argv: &[String]) -> Result<()> {
+    let mut repo = PathBuf::from(".");
+    let mut since: Option<String> = None;
+    let mut json = false;
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--repo" => repo = it.next().map(PathBuf::from).unwrap_or(repo),
+            "--since" => since = it.next().cloned(),
+            "--json" => json = true,
+            other => bail!("unknown flag {other:?}"),
+        }
+    }
+
+    let anchor = crag_core::anchor_for(&repo);
+    let head = crag_core::head_commit(&repo);
+    let (changed, _) = crag_core::changed_since(&repo, since.as_deref());
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "anchor": anchor,
+                "head": head,
+                "changed": changed,
+            }))?
+        );
+    } else {
+        println!("anchor  {}", anchor.as_deref().unwrap_or("(not a repo here)"));
+        println!("head    {}", head.as_deref().unwrap_or("(unknown)"));
+        println!("changed {} path(s)", changed.len());
+        for p in changed.iter().take(20) {
+            println!("        {p}");
+        }
+    }
+    Ok(())
+}
+
+/// Session start: what moved since this checkout last looked, and which
+/// questions might care.
+///
+/// The watermark is keyed by LANE — the opaque token minted for this checkout —
+/// never by project or path, because two worktrees of one project can be
+/// checked out at different revisions and each has its own "since when". A
+/// renamed directory keeps its watermark exactly as it keeps its lane.
+///
+/// This reads and reports; it does not advance the watermark, because advancing
+/// it is a write and the Python daemon still owns the write path. When this
+/// binary takes that path over, the advance happens here — on every
+/// reconciliation that observed a real HEAD, whether or not anything
+/// intersected a check, so the comparison window never silently grows.
+fn reconcile(argv: &[String]) -> Result<()> {
+    let mut db = None;
+    let mut project = None;
+    let mut json = false;
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--db" => db = it.next().map(PathBuf::from),
+            "--project" => project = it.next().cloned(),
+            "--json" => json = true,
+            other => bail!("unknown flag {other:?}"),
+        }
+    }
+    let Some(db) = db else { bail!("--db <path to engine.db> is required") };
+    let Some(project) = project else { bail!("--project <slug> is required") };
+
+    let store = Store::open_readonly(&db)?;
+    let roots = DeviceRoots::load(default_roots_file(&db).as_deref());
+
+    // A project with no root on this device produces no feed — silently, never
+    // an error. A repo you do not have can never make a claim false here.
+    let Some(root) = roots.resolve(&store, &project) else {
+        if json {
+            println!("{}", serde_json::json!({"project": project, "feed": null}));
+        } else {
+            println!("{project}: no root on this device — no feed");
+        }
+        return Ok(());
+    };
+
+    let lane = crag_core::lane_binding(Some(&root));
+    let watermark = store.watermark(&lane)?;
+    let since = watermark.as_ref().map(|w| w.commit.clone());
+    let (changed, head) = crag_core::changed_since(&root, since.as_deref());
+
+    let Some(head) = head else {
+        if !json {
+            println!("{project}: {} is not a reachable git repo here", root.display());
+        }
+        return Ok(());
+    };
+
+    let anchor = crag_core::anchor_for(&root);
+    let changeset = ChangeSet::new(&root, &changed, anchor, Some(project.clone()));
+
+    let mut selected: Vec<(i64, String, &'static str)> = Vec::new();
+    for check in store.live_checks()? {
+        let check_project = check.spec.project().map(str::to_string);
+        let picked = if crag_core::trigger::fingerprint_is_surface(check.kind) {
+            check
+                .substrate_fp
+                .as_deref()
+                .map(crag_core::parse_surface)
+                .is_some_and(|s| changeset.selects(&s, check_project.as_deref()))
+        } else if check.kind == Kind::GitHistory {
+            changeset.repo_check_selects(&check.reads)
+        } else {
+            false
+        };
+        if picked {
+            selected.push((check.id, check.label.clone(), check.kind.as_str()));
+        }
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "project": project,
+                "lane": lane,
+                "since": since,
+                "head": head,
+                "files_moved": changed.len(),
+                "selected": selected.iter().map(|(id, label, kind)| {
+                    serde_json::json!({"check_id": id, "label": label, "kind": kind})
+                }).collect::<Vec<_>>(),
+            }))?
+        );
+    } else {
+        println!("project   {project}");
+        println!("lane      {lane}");
+        println!("since     {}", since.as_deref().unwrap_or("(first look)"));
+        println!("head      {head}");
+        println!("moved     {} file(s)", changed.len());
+        println!("selected  {} check(s) that might care", selected.len());
+        for (id, label, kind) in selected.iter().take(25) {
+            let label: String = label.chars().take(70).collect();
+            println!("          #{id:<5} {kind:<14} {label}");
+        }
+    }
+    Ok(())
 }
 
 /// Everything the ledger supports handing over, refreshed first.
