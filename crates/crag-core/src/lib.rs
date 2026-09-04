@@ -17,6 +17,7 @@ pub mod config;
 pub mod identity;
 pub mod occasion;
 pub mod reader;
+pub mod record;
 pub mod reply;
 pub mod scrub;
 pub mod spec;
@@ -25,6 +26,7 @@ pub mod trigger;
 
 pub use identity::{anchor_for, changed_since, decompose, head_commit, lane_binding};
 pub use occasion::{occasions_for_lane, run_length, Attempt, Occasion, UNSETTLED_RUN};
+pub use record::{lane_for, record_result, retire_check, Grade, Session, World};
 pub use reply::{canonical, derive_state, CheckResult, Location, Outcome, PreviousResult, State};
 pub use spec::Kind;
 pub use trigger::{parse_surface, ChangeSet, Surface};

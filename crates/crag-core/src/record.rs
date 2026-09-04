@@ -1,0 +1,296 @@
+//! Appending an answer to a lane.
+//!
+//! Results are never edited. Each is appended once and belongs permanently to
+//! one check and one lane, with a sequence number allocated INSIDE that lane at
+//! the moment of measurement. `same`/`different` compares `reply[n]` with
+//! `reply[n-1]` in one lane and nothing else — not wall clocks, not sync
+//! arrival, not git order — so ingestion order never decides anything, by
+//! construction.
+//!
+//! The state is DERIVED here, from the result and the lane's own previous row.
+//! A caller may not supply it: a state is a view over the ledger, not an input
+//! to it.
+//!
+//! And provenance is never the agent's. If the agent could state where a reply
+//! came from, the receipt would be its word for it. The agent hands over one
+//! thing — the reply — and crag stamps the lane, the world, the session and the
+//! grade itself.
+//!
+//! > Content may be testimony. Provenance never is.
+
+use crate::reply::{derive_state, CheckResult, Outcome, PreviousResult, State};
+use anyhow::Result;
+use rusqlite::{params, Connection};
+
+/// How an answer was obtained. The observer grades; the claimant never does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grade {
+    /// crag read it itself.
+    Measured,
+    /// The harness witnessed the agent obtain it.
+    Witnessed,
+    /// The agent reported it, unwitnessed.
+    Reported,
+}
+
+impl Grade {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Grade::Measured => "measured",
+            Grade::Witnessed => "witnessed",
+            Grade::Reported => "reported",
+        }
+    }
+}
+
+/// The commit and cleanliness at the moment a reply was obtained.
+///
+/// A LANE is where comparability lives; a WORLD is what one answer was taken
+/// in. Two results in one lane are comparable whatever their worlds.
+#[derive(Debug, Clone, Default)]
+pub struct World {
+    pub commit: Option<String>,
+    pub dirty: Option<bool>,
+}
+
+/// Who was in the room. Stamped by crag and the harness, never by the agent.
+#[derive(Debug, Clone, Default)]
+pub struct Session {
+    pub session_id: Option<String>,
+    pub harness: Option<String>,
+    pub answering_model: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Recorded {
+    pub check_id: i64,
+    pub lane_id: i64,
+    pub seq: i64,
+    pub state: State,
+    pub outcome: Outcome,
+}
+
+/// Canonical TEXT timestamp: offset-aware UTC, ISO-8601 with a `T` separator.
+///
+/// Never SQLite's `datetime('now')`, whose space-separated form sorts BEFORE
+/// ISO-T lexically and silently corrupts same-day ordering.
+pub fn utcnow_iso() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let (secs, nanos) = (now.as_secs() as i64, now.subsec_nanos());
+    let (y, mo, d, h, mi, s) = civil_from_unix(secs);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{:06}+00:00", nanos / 1000)
+}
+
+/// Days-from-civil, inverted — Howard Hinnant's algorithm, valid for any date
+/// this will ever see and free of a date-library dependency.
+fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
+}
+
+/// Append one result to one lane and return its derived state.
+pub fn record_result(
+    conn: &Connection,
+    check_id: i64,
+    lane_id: i64,
+    result: &CheckResult,
+    grade: Grade,
+    world: &World,
+    session: &Session,
+) -> Result<Recorded> {
+    let previous: Option<PreviousResult> = conn
+        .query_row(
+            "SELECT outcome, reply FROM check_results WHERE check_lane_id = ?1
+              ORDER BY seq DESC LIMIT 1",
+            [lane_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .ok()
+        .and_then(|(outcome, reply)| {
+            Outcome::parse(&outcome).map(|outcome| PreviousResult { outcome, reply })
+        });
+
+    let state = derive_state(result.outcome, result.reply.as_deref(), previous.as_ref());
+
+    let seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM check_results WHERE check_lane_id = ?1",
+        [lane_id],
+        |r| r.get(0),
+    )?;
+
+    // The receipt carries everything ABOUT the read that is not the answer.
+    // Keys are sorted so the stored JSON is byte-stable.
+    let mut receipt = serde_json::Map::new();
+    receipt.insert("read".into(), result.receipt.clone().into());
+    receipt.insert("reason".into(), result.reason.clone().into());
+    if let Some(error) = &result.error {
+        receipt.insert("error".into(), error.clone().into());
+    }
+    let receipt_json = canonical_json(&serde_json::Value::Object(receipt));
+
+    // `locations` rides in its OWN column, never folded into `reply`. Proof of
+    // place beside proof of content. The state above was decided from the reply
+    // alone, so there is no path by which a location could have reached it.
+    let locations_json = result.locations.as_ref().map(|ls| {
+        canonical_json(&serde_json::Value::Array(
+            ls.iter()
+                .map(|l| serde_json::json!({ "line": l.line }))
+                .collect(),
+        ))
+    });
+
+    conn.execute(
+        "INSERT INTO check_results
+           (check_lane_id, seq, outcome, reply, state, grade, receipt_json,
+            world_commit, world_dirty, session_id, harness, answering_model,
+            ran_at, duration_ms, locations_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            lane_id,
+            seq,
+            result.outcome.as_str(),
+            result.reply,
+            state.as_str(),
+            grade.as_str(),
+            receipt_json,
+            world.commit,
+            world.dirty.map(i64::from),
+            session.session_id,
+            session.harness,
+            session.answering_model,
+            utcnow_iso(),
+            result.duration_ms as i64,
+            locations_json,
+        ],
+    )?;
+
+    Ok(Recorded { check_id, lane_id, seq, state, outcome: result.outcome })
+}
+
+/// Find or mint the lane a check answers in on this vantage.
+///
+/// Lanes are minted at binding and never inferred, so this looks one up by its
+/// exact triple and creates it only when the binding is genuinely new.
+pub fn lane_for(
+    conn: &Connection,
+    check_id: i64,
+    device_id: &str,
+    binding_desc: Option<&str>,
+) -> Result<i64> {
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM check_lanes
+              WHERE check_id = ?1 AND device_id = ?2
+                AND binding_desc IS ?3",
+            params![check_id, device_id, binding_desc],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    conn.execute(
+        "INSERT INTO check_lanes (check_id, device_id, binding_desc, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![check_id, device_id, binding_desc, utcnow_iso()],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Stop offering a check. Never a delete: every result it ever recorded stays
+/// exactly where it is, and retiring only stops future offers.
+pub fn retire_check(conn: &Connection, check_id: i64) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE checks SET retired_at = ?1, updated_at = ?1
+          WHERE id = ?2 AND retired_at IS NULL",
+        params![utcnow_iso(), check_id],
+    )?;
+    Ok(n > 0)
+}
+
+/// `json.dumps(..., sort_keys=True)` — the exact form already stored.
+fn canonical_json(v: &serde_json::Value) -> String {
+    let mut out = String::new();
+    write_canonical(v, &mut out);
+    out
+}
+
+fn write_canonical(v: &serde_json::Value, out: &mut String) {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push_str(": ");
+                write_canonical(&map[*k], out);
+            }
+            out.push('}');
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_canonical(item, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_timestamp_sorts_lexically_in_chronological_order() {
+        // The whole reason this is not SQLite's datetime('now'): a
+        // space-separated form sorts BEFORE the ISO-T form, so a mixed column
+        // silently misorders same-day rows.
+        let ts = utcnow_iso();
+        assert!(ts.contains('T'), "{ts}");
+        assert!(ts.ends_with("+00:00"), "{ts}");
+        assert_eq!(&ts[4..5], "-");
+        assert!(ts.as_str() > "2026-01-01T00:00:00.000000+00:00");
+        assert!(ts.as_str() < "2100-01-01T00:00:00.000000+00:00");
+    }
+
+    #[test]
+    fn civil_dates_convert_at_known_boundaries() {
+        assert_eq!(civil_from_unix(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(civil_from_unix(86_399), (1970, 1, 1, 23, 59, 59));
+        assert_eq!(civil_from_unix(86_400), (1970, 1, 2, 0, 0, 0));
+        // A leap day, which is where a hand-rolled calendar usually breaks.
+        assert_eq!(civil_from_unix(1_709_164_800), (2024, 2, 29, 0, 0, 0));
+        assert_eq!(civil_from_unix(1_756_944_000), (2025, 9, 4, 0, 0, 0));
+        assert_eq!(civil_from_unix(1_788_480_000), (2026, 9, 4, 0, 0, 0));
+    }
+
+    #[test]
+    fn canonical_json_matches_the_form_already_stored() {
+        let v = serde_json::json!({"read": "x", "reason": "", "error": "e"});
+        assert_eq!(canonical_json(&v), r#"{"error": "e", "read": "x", "reason": ""}"#);
+        let locs = serde_json::json!([{"line": 3}, {"line": 9}]);
+        assert_eq!(canonical_json(&locs), r#"[{"line": 3}, {"line": 9}]"#);
+    }
+}

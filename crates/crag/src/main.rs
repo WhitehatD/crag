@@ -20,6 +20,7 @@ USAGE:
     crag parity   --db <path> [--roots <file>] [--kind <kind>] [--json]
     crag identity  --repo <path> [--since <commit>] [--json]
     crag reconcile --db <path> --project <slug> [--json]
+    crag refresh   --db <path> [--roots <file>] [--kind <kind>] [--limit N]
 
     inbox    What crag is putting in front of you: every occasion derived
              from the results already in the ledger. Asks nothing, writes
@@ -36,6 +37,7 @@ fn main() -> Result<()> {
         Some("parity") => parity(&args[1..]),
         Some("identity") => identity(&args[1..]),
         Some("reconcile") => reconcile(&args[1..]),
+        Some("refresh") => refresh(&args[1..]),
         Some("-h") | Some("--help") | None => {
             print!("{USAGE}");
             Ok(())
@@ -70,6 +72,10 @@ fn parse_args(argv: &[String]) -> Result<Args> {
                 kind = Some(
                     Kind::parse(raw).ok_or_else(|| anyhow::anyhow!("unknown kind {raw:?}"))?,
                 );
+            }
+            // Parsed by `refresh`, which re-walks argv for it.
+            "--limit" => {
+                it.next();
             }
             other => bail!("unknown flag {other:?}"),
         }
@@ -143,6 +149,117 @@ fn identity(argv: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Ask every readable check and APPEND what came back.
+///
+/// The write path. Refuses to open the ledger the live daemon is serving:
+/// two engines appending to one lane would interleave sequence numbers from
+/// two different ideas of what the previous reply was, and the comparison
+/// that makes this whole system work is `reply[n]` against `reply[n-1]` in
+/// one lane. Point it at a copy until the Python daemon is retired.
+fn refresh(argv: &[String]) -> Result<()> {
+    let args = parse_args(argv)?;
+    let mut limit = usize::MAX;
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        if a == "--limit" {
+            limit = it.next().and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
+        }
+    }
+
+    let canonical = args.db.canonicalize().unwrap_or_else(|_| args.db.clone());
+    if is_the_live_ledger(&canonical)? {
+        bail!(
+            "{} is being served by the daemon on 127.0.0.1:8786.\n\
+             Two engines appending to one lane interleave sequence numbers and \
+             break the only comparison that matters.\n\
+             Copy it first, or stop the daemon.",
+            canonical.display()
+        );
+    }
+
+    let store = Store::open_readonly(&args.db)?;
+    let roots_file = args.roots.clone().or_else(|| default_roots_file(&args.db));
+    let resolver = CachedRoots {
+        store: &store,
+        device: DeviceRoots::load(roots_file.as_deref()),
+        cache: HashMap::new().into(),
+    };
+    let ctx = ExecContext { resolve_root: &resolver };
+
+    let checks: Vec<_> = store
+        .live_checks()?
+        .into_iter()
+        .filter(|c| c.kind.is_readable() && args.kind.is_none_or(|k| k == c.kind))
+        .take(limit)
+        .collect();
+
+    // The reader borrows the read-only handle; the writer needs its own.
+    let conn = rusqlite::Connection::open(&args.db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+
+    let mut counts: HashMap<&'static str, usize> = HashMap::new();
+    let mut written = 0usize;
+
+    for check in &checks {
+        let result = match check.kind {
+            Kind::FileContains => reader::file_contains(&check.spec, &ctx),
+            Kind::ConfigKey => reader::config_key(&check.spec, &ctx),
+            Kind::GitHistory => reader::git_history(&check.spec, &ctx),
+            Kind::Port => reader::port(&check.spec),
+            Kind::Http => reader::http(&check.spec),
+            Kind::CommandOutput | Kind::Judged => continue,
+        };
+
+        // Land in the SAME lane the existing history is in, so the comparison
+        // stays continuous. A check with no lane yet gets one minted.
+        let lane_id = match store.lanes_for(check.id)?.first() {
+            Some(lane) => lane.id,
+            None => crag_core::lane_for(&conn, check.id, "local", Some("local"))?,
+        };
+
+        let recorded = crag_core::record_result(
+            &conn,
+            check.id,
+            lane_id,
+            &result,
+            // crag read it itself. The observer grades; the claimant never does.
+            crag_core::Grade::Measured,
+            &crag_core::World::default(),
+            &crag_core::Session::default(),
+        )?;
+        *counts.entry(recorded.state.as_str()).or_default() += 1;
+        written += 1;
+    }
+
+    eprintln!("appended {written} result(s) to {}", args.db.display());
+    let mut summary: Vec<_> = counts.into_iter().collect();
+    summary.sort();
+    for (state, n) in summary {
+        eprintln!("  {state:<20} {n}");
+    }
+    Ok(())
+}
+
+/// Whether this path is the database the running daemon has open.
+///
+/// Asked of the daemon itself rather than inferred from the path, because the
+/// daemon is the only thing that knows for certain and a guess here is a
+/// corrupted lane.
+fn is_the_live_ledger(db: &Path) -> Result<bool> {
+    let Ok(resp) = ureq::get("http://127.0.0.1:8786/health")
+        .timeout(std::time::Duration::from_millis(600))
+        .call()
+    else {
+        return Ok(false); // No daemon answering: nothing to collide with.
+    };
+    let Ok(body) = resp.into_string() else { return Ok(false) };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else { return Ok(false) };
+    let Some(live) = v.get("db_path").and_then(|p| p.as_str()) else { return Ok(false) };
+    let live = std::path::Path::new(live);
+    let live = live.canonicalize().unwrap_or_else(|_| live.to_path_buf());
+    Ok(live == db)
 }
 
 /// Session start: what moved since this checkout last looked, and which

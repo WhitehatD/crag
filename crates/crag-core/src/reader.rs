@@ -107,6 +107,17 @@ fn resolve_path(raw: &str, spec: &Spec, ctx: &ExecContext) -> Option<PathBuf> {
     Some(ctx.root_for(spec.project())?.join(raw))
 }
 
+/// How a path is written into a receipt.
+///
+/// Forward slashes, always, on every OS. A receipt is the record of the exact
+/// read that was attempted, and one that renders `D:\a\b` here and `D:/a/b` on
+/// a colleague's machine is claiming two different reads for one. The same rule
+/// the substrate fingerprints already follow, for the same reason: a separator
+/// is a spelling of the host, not a fact about the file.
+fn receipt_path(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
 /// `C:\...` / `C:/...` — absolute on Windows, and NOT recognised as absolute by
 /// a POSIX path parser. A check authored on Windows must resolve the same way
 /// when the ledger is read on Linux.
@@ -264,7 +275,7 @@ pub fn file_contains(spec: &Spec, ctx: &ExecContext) -> CheckResult {
     let mode = spec.match_mode();
     let receipt = format!(
         "file_contains {} /{}/ ({})",
-        path.display(),
+        receipt_path(&path),
         pattern,
         if mode == MatchMode::Regex { "regex" } else { "substring" }
     );
@@ -316,7 +327,7 @@ pub fn config_key(spec: &Spec, ctx: &ExecContext) -> CheckResult {
             "relative path and no project root on this device",
         );
     };
-    let receipt = format!("config_key {}:{}", path.display(), key);
+    let receipt = format!("config_key {}:{}", receipt_path(&path), key);
 
     // A missing file collapses into the same ABSENT as a missing key: both mean
     // "this address has nothing at it right now".
@@ -492,7 +503,10 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
     }
 
     let mode = spec.git_mode();
-    let repo_s = repo.display().to_string();
+    // The argv gets the path exactly as this OS spells it; only the RECEIPT is
+    // normalised. Normalising what git is handed would be changing the
+    // invocation to make a record look tidier.
+    let repo_s = repo.to_string_lossy().into_owned();
     let argv: Vec<String> = match mode {
         GitMode::FileAtRev => {
             let rev = spec.non_empty("rev").unwrap_or("HEAD");
@@ -530,7 +544,7 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
         }
     };
 
-    let receipt = format!("git_history {} @ {}", argv[2..].join(" "), repo_s);
+    let receipt = format!("git_history {} @ {}", argv[2..].join(" "), receipt_path(&repo));
 
     let out = match std::process::Command::new("git").args(&argv).current_dir(&repo).output() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -761,6 +775,17 @@ mod tests {
                 a("[2606:50c0:8001::154]:443"),
             ]
         );
+    }
+
+    #[test]
+    fn a_receipt_spells_a_path_the_same_way_on_every_os() {
+        // A receipt records the exact read that was attempted. One that renders
+        // D:\a\b here and D:/a/b on a colleague's machine is claiming two
+        // different reads for one, so the separator is normalised out — the
+        // same rule the substrate fingerprints already follow.
+        assert_eq!(receipt_path(Path::new(r"D:\a\b.rs")), "D:/a/b.rs");
+        assert_eq!(receipt_path(Path::new("D:/a/b.rs")), "D:/a/b.rs");
+        assert_eq!(receipt_path(Path::new("/home/a/b.rs")), "/home/a/b.rs");
     }
 
     #[test]
