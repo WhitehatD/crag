@@ -1,0 +1,17 @@
+[package]
+name = "crag-core"
+description = "The ledger of questions asked about the world, the readers that ask them again, and the replies that came back."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true

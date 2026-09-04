@@ -1,0 +1,23 @@
+//! crag-core — the ledger of questions asked about the world, the readers that
+//! ask them again, and the replies that came back.
+//!
+//! A check never proves or refutes anything. It reads the world, records the
+//! reply verbatim, and diffs it against the previous reply next time it is
+//! asked. crag reads, or the agent answers and crag keeps the answer; there is
+//! no third outcome and no verdict anywhere.
+//!
+//! Three capabilities this crate deliberately does NOT have, and their absence
+//! is the design (THE-LOOP §4, §14):
+//!
+//! * it never RUNS a command a note supplied — that is the agent's
+//! * it never DECIDES a judgment — that is the agent's; crag owns no model
+//! * it never CONCLUDES — no verdicts, no pass/fail, no truth states
+
+pub mod reader;
+pub mod reply;
+pub mod scrub;
+pub mod spec;
+pub mod store;
+
+pub use reply::{canonical, derive_state, CheckResult, Location, Outcome, PreviousResult, State};
+pub use spec::Kind;

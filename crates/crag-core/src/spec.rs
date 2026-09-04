@@ -1,0 +1,207 @@
+//! What a check asks, and how it addresses the thing it asks about.
+//!
+//! The kinds split on ONE axis: how the answer is got. Readable surfaces are an
+//! OPEN list (file, config, git, port, http today; a queue or a bucket tomorrow,
+//! each a new reader adding reach and never a rule). The closed part is the two
+//! things crag never does — run a command, decide a judgment — and that part
+//! does not grow.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    // Readable — crag opens it and looks. Asking is not executing.
+    FileContains,
+    ConfigKey,
+    Port,
+    Http,
+    GitHistory,
+    // Answered by the agent. crag keeps what came back and diffs it like any
+    // other reply; its handling NEVER depends on which of the three produced it.
+    CommandOutput,
+    Judged,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::FileContains => "file_contains",
+            Kind::ConfigKey => "config_key",
+            Kind::Port => "port",
+            Kind::Http => "http",
+            Kind::GitHistory => "git_history",
+            Kind::CommandOutput => "command_output",
+            Kind::Judged => "judged",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "file_contains" => Kind::FileContains,
+            "config_key" => Kind::ConfigKey,
+            "port" => Kind::Port,
+            "http" => Kind::Http,
+            "git_history" => Kind::GitHistory,
+            "command_output" => Kind::CommandOutput,
+            "judged" => Kind::Judged,
+            _ => return None,
+        })
+    }
+
+    /// Whether crag can obtain this kind's answer itself. `false` means the
+    /// answer is the agent's to supply — crag stores the question and waits,
+    /// it does not degrade to guessing.
+    pub fn is_readable(self) -> bool {
+        !matches!(self, Kind::CommandOutput | Kind::Judged)
+    }
+
+    /// Whether a vantage OUTSIDE this device could ever answer this kind.
+    ///
+    /// This is the whole client/cloud boundary and it is a capability fact, not
+    /// a policy: a server has no vantage on your filesystem, your git history,
+    /// or a port on your loopback. Only a public URL is askable from
+    /// elsewhere. The privacy line and the capability line are the same line.
+    pub fn is_remotely_askable(self) -> bool {
+        matches!(self, Kind::Http)
+    }
+}
+
+/// How a `file_contains` pattern is matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchMode {
+    Substring,
+    Regex,
+}
+
+impl MatchMode {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "regex" => MatchMode::Regex,
+            // Substring is the default and the fallback: an unrecognised mode
+            // must not become a regex, which would change what the question
+            // means.
+            _ => MatchMode::Substring,
+        }
+    }
+}
+
+/// How `git_history` addresses the repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitMode {
+    /// `git log` — the matching lines have no stable position to report.
+    Log,
+    /// `git show rev:path` — real file content, real line numbers.
+    FileAtRev,
+}
+
+impl GitMode {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "file_at_rev" => GitMode::FileAtRev,
+            _ => GitMode::Log,
+        }
+    }
+}
+
+/// The typed fields of a check, as stored in `checks.spec_json`.
+///
+/// Kept as the raw JSON object plus typed accessors rather than a per-kind enum:
+/// the stored corpus is the authority on shape, and a spec whose kind gained a
+/// field must still load. An accessor that finds nothing returns `None` and the
+/// reader decides what that means — this layer never invents a default that
+/// would silently change the question.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Spec(pub serde_json::Value);
+
+impl Spec {
+    pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
+        Ok(Spec(serde_json::from_str(json)?))
+    }
+
+    pub fn str(&self, key: &str) -> Option<&str> {
+        self.0.get(key)?.as_str()
+    }
+
+    pub fn bool(&self, key: &str) -> bool {
+        self.0.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+    }
+
+    /// A trimmed string field, treating empty as absent — the corpus contains
+    /// both `null` and `""` for "not set" and they mean the same thing.
+    pub fn non_empty(&self, key: &str) -> Option<&str> {
+        let v = self.str(key)?.trim();
+        (!v.is_empty()).then_some(v)
+    }
+
+    pub fn project(&self) -> Option<&str> {
+        self.non_empty("project")
+    }
+
+    pub fn match_mode(&self) -> MatchMode {
+        MatchMode::parse(self.str("mode").unwrap_or("substring"))
+    }
+
+    pub fn git_mode(&self) -> GitMode {
+        GitMode::parse(self.str("mode").unwrap_or("log"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_http_is_askable_from_elsewhere() {
+        // The client/cloud boundary. If this ever admits another kind, a server
+        // gained a vantage on someone's machine and the privacy claim is no
+        // longer arithmetic.
+        for kind in [
+            Kind::FileContains,
+            Kind::ConfigKey,
+            Kind::Port,
+            Kind::GitHistory,
+            Kind::CommandOutput,
+            Kind::Judged,
+        ] {
+            assert!(!kind.is_remotely_askable(), "{} became remotely askable", kind.as_str());
+        }
+        assert!(Kind::Http.is_remotely_askable());
+    }
+
+    #[test]
+    fn crag_reads_five_kinds_and_never_the_other_two() {
+        assert!(!Kind::CommandOutput.is_readable());
+        assert!(!Kind::Judged.is_readable());
+        for kind in [Kind::FileContains, Kind::ConfigKey, Kind::Port, Kind::Http, Kind::GitHistory] {
+            assert!(kind.is_readable());
+        }
+    }
+
+    #[test]
+    fn kind_names_round_trip() {
+        for kind in [
+            Kind::FileContains, Kind::ConfigKey, Kind::Port, Kind::Http,
+            Kind::GitHistory, Kind::CommandOutput, Kind::Judged,
+        ] {
+            assert_eq!(Kind::parse(kind.as_str()), Some(kind));
+        }
+        assert_eq!(Kind::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn an_unrecognised_match_mode_never_becomes_a_regex() {
+        // Silently upgrading to regex would change what the question means and
+        // could match far more than the author intended.
+        assert_eq!(MatchMode::parse("wat"), MatchMode::Substring);
+        assert_eq!(MatchMode::parse("regex"), MatchMode::Regex);
+    }
+
+    #[test]
+    fn empty_and_null_both_read_as_absent() {
+        let spec = Spec::parse(r#"{"project": "  ", "repo": null, "path": "a.rs"}"#).unwrap();
+        assert_eq!(spec.project(), None);
+        assert_eq!(spec.non_empty("repo"), None);
+        assert_eq!(spec.non_empty("path"), Some("a.rs"));
+    }
+}

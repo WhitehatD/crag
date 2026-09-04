@@ -1,0 +1,303 @@
+//! Reading the ledger.
+//!
+//! The ledger is the SQLite file the Python engine already writes. This crate
+//! opens it as-is — same schema, same rows, same history. The corpus does not
+//! move for a rewrite.
+
+use crate::reply::{Outcome, PreviousResult};
+use crate::spec::{Kind, Spec};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OpenFlags};
+use std::path::{Path, PathBuf};
+
+/// One question in the ledger.
+#[derive(Debug, Clone)]
+pub struct Check {
+    pub id: i64,
+    pub insight_id: i64,
+    pub label: String,
+    pub asks: String,
+    pub kind: Kind,
+    pub spec: Spec,
+    pub host_scope: String,
+    pub retired_at: Option<String>,
+}
+
+impl Check {
+    pub fn is_retired(&self) -> bool {
+        self.retired_at.is_some()
+    }
+}
+
+/// A vantage: which machine, and which binding on it. Identity is MINTED at
+/// binding and persisted, never derived from a path or a name — equivalence is
+/// identity, not inference.
+#[derive(Debug, Clone)]
+pub struct Lane {
+    pub id: i64,
+    pub check_id: i64,
+    pub device_id: String,
+    pub binding_desc: Option<String>,
+}
+
+pub struct Store {
+    conn: Connection,
+    path: PathBuf,
+}
+
+impl Store {
+    /// Open the ledger READ-ONLY. Nothing in the foundation writes: the Python
+    /// daemon owns this file until the Rust one passes parity, and two writers
+    /// on one WAL is not a thing to be casual about.
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .with_context(|| format!("opening ledger at {}", path.display()))?;
+        Ok(Self { conn, path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Every check that has not been retired. A retired check is never offered
+    /// again, but every result it ever recorded stays exactly where it is —
+    /// retiring is not a delete.
+    pub fn live_checks(&self) -> Result<Vec<Check>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, insight_id, label, asks, kind, spec_json, host_scope, retired_at
+               FROM checks
+              WHERE retired_at IS NULL
+              ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, insight_id, label, asks, kind, spec_json, host_scope, retired_at) = row?;
+            // A row whose kind or spec no longer parses is SKIPPED, not
+            // guessed at. Inventing a shape for it would put a fabricated
+            // question into the loop, which is worse than one fewer question.
+            let (Some(kind), Ok(spec)) = (Kind::parse(&kind), Spec::parse(&spec_json)) else {
+                continue;
+            };
+            out.push(Check { id, insight_id, label, asks, kind, spec, host_scope, retired_at });
+        }
+        Ok(out)
+    }
+
+    /// Every lane bound to a check.
+    pub fn lanes_for(&self, check_id: i64) -> Result<Vec<Lane>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, check_id, device_id, binding_desc
+               FROM check_lanes WHERE check_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([check_id], |r| {
+            Ok(Lane {
+                id: r.get(0)?,
+                check_id: r.get(1)?,
+                device_id: r.get(2)?,
+                binding_desc: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The latest recorded result in one lane — what the next answer is
+    /// compared against. Results are sequenced PER LANE, so "latest" is the
+    /// highest `seq` in that lane and never a global ordering.
+    pub fn latest_result(&self, lane_id: i64) -> Result<Option<PreviousResult>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT outcome, reply FROM check_results
+              WHERE check_lane_id = ?1 ORDER BY seq DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query([lane_id])?;
+        let Some(row) = rows.next()? else { return Ok(None) };
+        let outcome: String = row.get(0)?;
+        let Some(outcome) = Outcome::parse(&outcome) else { return Ok(None) };
+        Ok(Some(PreviousResult { outcome, reply: row.get(1)? }))
+    }
+
+    /// Count of every result ever recorded in a lane — the run-length surface
+    /// item 7 builds on.
+    pub fn result_count(&self, lane_id: i64) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM check_results WHERE check_lane_id = ?1",
+            [lane_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The most recently seen working directories for a project, newest first.
+    /// These are candidates, not answers — each still has to be a directory on
+    /// this device before it counts as a root.
+    fn recent_cwds(&self, project: &str) -> Vec<String> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT cwd FROM session_meta
+              WHERE project = ?1 AND cwd IS NOT NULL AND cwd != ''
+              ORDER BY last_seen_at DESC LIMIT 8",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([project], |r| r.get::<_, String>(0))
+            .map(|rows| rows.filter_map(std::result::Result::ok).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Map a stored cwd string to a real directory on THIS filesystem, or `None`.
+///
+/// The device check is the whole point: a path that does not resolve here means
+/// UNREACHABLE, and a check bound to it must stay silent rather than report an
+/// absence it has no standing to report.
+pub fn normalize_root(raw: &str) -> Option<PathBuf> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(msys_to_native(s));
+    p.is_dir().then_some(p)
+}
+
+/// git-bash writes `/d/playground/crag` for `D:/playground/crag`. A cwd
+/// recorded from a bash session has to resolve on the same machine's native
+/// filesystem, so the rewrite happens here rather than at every call site.
+#[cfg(windows)]
+fn msys_to_native(s: &str) -> String {
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/' {
+        format!("{}:/{}", (b[1] as char).to_ascii_uppercase(), &s[3..])
+    } else {
+        s.to_string()
+    }
+}
+
+#[cfg(not(windows))]
+fn msys_to_native(s: &str) -> String {
+    s.to_string()
+}
+
+/// Resolves a project slug to a directory on this device.
+///
+/// Precedence: an explicit device-local override file, then the most recent
+/// working directory the engine actually saw for that project. Both are
+/// device-local by construction — a root is never stored in the shared ledger,
+/// because "where this project lives" is true of one machine and nowhere else.
+pub struct DeviceRoots {
+    overrides: std::collections::HashMap<String, String>,
+}
+
+impl DeviceRoots {
+    /// Load `[roots]` from the override TOML, if there is one. A missing or
+    /// malformed file is not an error — it means no overrides, and resolution
+    /// falls through to observed working directories.
+    pub fn load(override_file: Option<&Path>) -> Self {
+        let mut overrides = std::collections::HashMap::new();
+        if let Some(text) = override_file.and_then(|p| std::fs::read_to_string(p).ok()) {
+            // Deliberately a 12-line scanner rather than a TOML dependency:
+            // the shape is `slug = "path"` under a `[roots]` header and nothing
+            // else is read from this file, ever.
+            let mut in_roots = false;
+            for line in text.lines() {
+                let line = line.trim();
+                if line.starts_with('[') {
+                    in_roots = line == "[roots]";
+                    continue;
+                }
+                if !in_roots || line.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once('=') {
+                    let k = k.trim().trim_matches(['"', '\'']);
+                    let v = v.trim().trim_matches(['"', '\'']);
+                    if !k.is_empty() && !v.is_empty() {
+                        overrides.insert(k.to_string(), v.to_string());
+                    }
+                }
+            }
+        }
+        Self { overrides }
+    }
+
+    pub fn resolve(&self, store: &Store, project: &str) -> Option<PathBuf> {
+        let project = project.trim();
+        if project.is_empty() {
+            return None;
+        }
+        if let Some(root) = self.overrides.get(project).and_then(|r| normalize_root(r)) {
+            return Some(root);
+        }
+        store.recent_cwds(project).iter().find_map(|c| normalize_root(c))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_root_that_is_not_a_directory_here_does_not_resolve() {
+        assert_eq!(normalize_root("/definitely/not/here/at/all"), None);
+        assert_eq!(normalize_root("   "), None);
+        assert_eq!(normalize_root(""), None);
+    }
+
+    #[test]
+    fn an_existing_directory_resolves() {
+        let tmp = std::env::temp_dir();
+        assert!(normalize_root(&tmp.display().to_string()).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_git_bash_path_rewrites_to_native() {
+        assert_eq!(msys_to_native("/d/playground/crag"), "D:/playground/crag");
+        assert_eq!(msys_to_native("D:/playground/crag"), "D:/playground/crag");
+        // Not an MSYS path — a single-letter directory under root stays put on
+        // platforms where that is meaningful, and the shape is preserved here.
+        assert_eq!(msys_to_native("/usr/local"), "/usr/local");
+    }
+
+    #[test]
+    fn overrides_parse_only_the_roots_table() {
+        let dir = std::env::temp_dir().join(format!("crag-roots-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(".project-roots.toml");
+        let tmp = std::env::temp_dir();
+        std::fs::write(
+            &file,
+            format!(
+                "[other]\ncrag = \"/ignored\"\n\n[roots]\n# a comment\ncrag = \"{}\"\n",
+                tmp.display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+
+        let roots = DeviceRoots::load(Some(&file));
+        assert!(roots.overrides.contains_key("crag"));
+        // The key under [other] must not have leaked in as an override.
+        assert_eq!(roots.overrides.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_override_file_is_not_an_error() {
+        let roots = DeviceRoots::load(Some(Path::new("/no/such/file.toml")));
+        assert!(roots.overrides.is_empty());
+        let roots = DeviceRoots::load(None);
+        assert!(roots.overrides.is_empty());
+    }
+}

@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/crag-core", "crates/crag"]
+
+# One product, one binary, one version. The number is crag's, and every crate
+# in the workspace inherits it — there is no independently versioned plane.
+[workspace.package]
+version = "25.0.0"
+edition = "2021"
+rust-version = "1.90"
+license = "Apache-2.0"
+authors = ["Alexandru Cioc (WhitehatD)"]
+repository = "https://github.com/WhitehatD/crag"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+
+[profile.release]
+# A device-resident binary is downloaded once and started thousands of times:
+# spend the build time, ship the smaller/faster artifact.
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,18 @@
+[package]
+name = "crag"
+description = "The governance engine for coding agents — one binary that attaches to the device."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "crag"
+path = "src/main.rs"
+
+[dependencies]
+crag-core = { path = "../crag-core" }
+anyhow.workspace = true
+serde_json.workspace = true
