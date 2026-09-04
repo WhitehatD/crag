@@ -18,6 +18,7 @@ pub struct Check {
     pub insight_id: i64,
     pub label: String,
     pub asks: String,
+    pub proposition_fp: String,
     pub kind: Kind,
     pub spec: Spec,
     pub host_scope: String,
@@ -74,8 +75,8 @@ impl Store {
     /// retiring is not a delete.
     pub fn live_checks(&self) -> Result<Vec<Check>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, insight_id, label, asks, kind, spec_json, host_scope, retired_at,
-                    substrate_fp, reads_json
+            "SELECT id, insight_id, label, asks, proposition_fp, kind, spec_json, host_scope,
+                    retired_at, substrate_fp, reads_json
                FROM checks
               WHERE retired_at IS NULL
               ORDER BY id",
@@ -89,16 +90,17 @@ impl Store {
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
-                r.get::<_, Option<String>>(7)?,
+                r.get::<_, String>(7)?,
                 r.get::<_, Option<String>>(8)?,
-                r.get::<_, String>(9)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, String>(10)?,
             ))
         })?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (id, insight_id, label, asks, kind, spec_json, host_scope, retired_at,
-                 substrate_fp, reads_json) = row?;
+            let (id, insight_id, label, asks, proposition_fp, kind, spec_json, host_scope,
+                 retired_at, substrate_fp, reads_json) = row?;
             // A row whose kind or spec no longer parses is SKIPPED, not
             // guessed at. Inventing a shape for it would put a fabricated
             // question into the loop, which is worse than one fewer question.
@@ -107,8 +109,8 @@ impl Store {
             };
             let reads: Vec<String> = serde_json::from_str(&reads_json).unwrap_or_default();
             out.push(Check {
-                id, insight_id, label, asks, kind, spec, host_scope, retired_at,
-                substrate_fp, reads,
+                id, insight_id, label, asks, proposition_fp, kind, spec, host_scope,
+                retired_at, substrate_fp, reads,
             });
         }
         Ok(out)

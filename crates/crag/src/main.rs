@@ -21,6 +21,7 @@ USAGE:
     crag identity  --repo <path> [--since <commit>] [--json]
     crag reconcile --db <path> --project <slug> [--json]
     crag refresh   --db <path> [--roots <file>] [--kind <kind>] [--limit N]
+    crag fingerprint --db <path>
 
     inbox    What crag is putting in front of you: every occasion derived
              from the results already in the ledger. Asks nothing, writes
@@ -38,6 +39,7 @@ fn main() -> Result<()> {
         Some("identity") => identity(&args[1..]),
         Some("reconcile") => reconcile(&args[1..]),
         Some("refresh") => refresh(&args[1..]),
+        Some("fingerprint") => fingerprint(&args[1..]),
         Some("-h") | Some("--help") | None => {
             print!("{USAGE}");
             Ok(())
@@ -147,6 +149,76 @@ fn identity(argv: &[String]) -> Result<()> {
         for p in changed.iter().take(20) {
             println!("        {p}");
         }
+    }
+    Ok(())
+}
+
+/// Recompute every stored fingerprint and report where the two authorings
+/// disagree.
+///
+/// `proposition_fp` names the question and `substrate_fp` names what the answer
+/// rests on. Both were stamped by the Python authoring path, and the gate that
+/// decides when a check is asked again compares against them. If this engine
+/// computed either differently, every check in the corpus would silently
+/// detach from its own history — so this is checked against the ledger rather
+/// than against itself.
+fn fingerprint(argv: &[String]) -> Result<()> {
+    let args = parse_args(argv)?;
+    let store = Store::open_readonly(&args.db)?;
+    let roots = DeviceRoots::load(default_roots_file(&args.db).as_deref());
+    let resolve = |p: &str| roots.resolve(&store, p);
+
+    let (mut prop_ok, mut prop_bad) = (0usize, 0usize);
+    let (mut sub_ok, mut sub_bad, mut sub_absent) = (0usize, 0usize, 0usize);
+    let mut samples: Vec<String> = Vec::new();
+
+    for check in store.live_checks()? {
+        if crag_core::proposition_fp(&check.asks) == check.proposition_fp {
+            prop_ok += 1;
+        } else {
+            prop_bad += 1;
+            if samples.len() < 5 {
+                samples.push(format!(
+                    "  #{} proposition\n    stored {}\n    rust   {}\n    asks   {}",
+                    check.id,
+                    check.proposition_fp,
+                    crag_core::proposition_fp(&check.asks),
+                    check.asks.chars().take(70).collect::<String>()
+                ));
+            }
+        }
+
+        // Only the file-shaped kinds have a fingerprint this engine derives the
+        // same way; the rest are checked when their authoring lands.
+        if !matches!(check.kind, Kind::FileContains | Kind::ConfigKey) {
+            continue;
+        }
+        let Some(stored) = check.substrate_fp.as_deref() else {
+            sub_absent += 1;
+            continue;
+        };
+        let Some(path) = check.spec.str("path") else {
+            sub_absent += 1;
+            continue;
+        };
+        let computed = crag_core::file_substrate_fp(path, &check.spec, &resolve);
+        if computed == stored {
+            sub_ok += 1;
+        } else {
+            sub_bad += 1;
+            if samples.len() < 10 {
+                samples.push(format!(
+                    "  #{} substrate\n    stored {stored}\n    rust   {computed}",
+                    check.id
+                ));
+            }
+        }
+    }
+
+    println!("proposition_fp  {prop_ok} match, {prop_bad} differ");
+    println!("substrate_fp    {sub_ok} match, {sub_bad} differ, {sub_absent} not comparable");
+    for s in &samples {
+        println!("{s}");
     }
     Ok(())
 }

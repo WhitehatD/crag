@@ -60,7 +60,24 @@ pub fn git_toplevel(path: &Path) -> Option<PathBuf> {
     }
     let out = git(path, &["rev-parse", "--show-toplevel"])?;
     let top = out.lines().next()?.trim();
-    (!top.is_empty()).then(|| PathBuf::from(top).canonicalize().unwrap_or_else(|_| top.into()))
+    (!top.is_empty()).then(|| resolved(Path::new(top)))
+}
+
+/// An absolute path in one comparable form.
+///
+/// Windows' `canonicalize` returns a VERBATIM path (`\\?\D:\...`), and the
+/// prefix appears only when the target exists. A check on a file that is not
+/// there — which is a perfectly ordinary check, since ABSENT is an answer —
+/// then has a plain path on one side of a prefix comparison and a verbatim one
+/// on the other, and the two never match. That silently drops the decomposed
+/// fingerprint for exactly the checks whose answer is "it is not there".
+fn resolved(p: &Path) -> PathBuf {
+    let c = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let s = c.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(stripped) => PathBuf::from(stripped),
+        None => c,
+    }
 }
 
 /// Split a resolved path into `(anchor, relative_path)`.
@@ -80,7 +97,7 @@ pub fn decompose(abs_path: &Path, repo_root: Option<&Path>) -> Option<(String, S
         .and_then(git_toplevel)
         .or_else(|| repo_root.and_then(git_toplevel))?;
     let anchor = anchor_for(&top)?;
-    let ap = abs_path.canonicalize().unwrap_or_else(|_| abs_path.to_path_buf());
+    let ap = resolved(abs_path);
     let rel = ap.strip_prefix(&top).ok()?;
     let rel = rel.to_string_lossy().replace('\\', "/");
     Some((anchor, if rel == "." { String::new() } else { rel }))
@@ -320,6 +337,23 @@ mod tests {
         // Identical from anywhere inside the same working tree — that is what
         // makes it a name for the REPOSITORY and not for a directory.
         assert_eq!(anchor_for(&here.join("src")).as_deref(), Some(anchor.as_str()));
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_still_decomposes() {
+        // ABSENT is an answer, so a check on a missing file is ordinary and
+        // must keep its decomposed fingerprint. On Windows the existing
+        // directory canonicalizes to a verbatim \\?\ path while the missing
+        // file does not, and comparing the two silently drops the anchor for
+        // precisely the checks whose answer is "it is not there".
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let ghost = here.join("src").join("definitely-not-here.rs");
+        assert!(!ghost.exists());
+        let Some((anchor, rel)) = decompose(&ghost, Some(here)) else {
+            return; // git absent
+        };
+        assert_eq!(anchor_for(here).as_deref(), Some(anchor.as_str()));
+        assert_eq!(rel, "crates/crag-core/src/definitely-not-here.rs");
     }
 
     #[test]
