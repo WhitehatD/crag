@@ -63,7 +63,9 @@ version = "25.0.0"
 dependencies = [
  "anyhow",
  "crag-core",
+ "rusqlite",
  "serde_json",
+ "ureq",
 ]
 
 [[package]]
