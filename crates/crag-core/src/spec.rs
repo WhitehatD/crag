@@ -55,6 +55,17 @@ impl Kind {
         !matches!(self, Kind::CommandOutput | Kind::Judged)
     }
 
+    /// Whether reading this costs a filesystem access rather than a network
+    /// round trip.
+    ///
+    /// This is the split behind refresh-on-delivery: a local read refreshes on
+    /// EVERY delivery with no floor, no batch and no interval, because opening
+    /// a file is not expensive. A remote one refreshes on its own published
+    /// cadence — session start and an explicit recall — because it is.
+    pub fn is_local_read(self) -> bool {
+        matches!(self, Kind::FileContains | Kind::ConfigKey | Kind::GitHistory)
+    }
+
     /// Whether a vantage OUTSIDE this device could ever answer this kind.
     ///
     /// This is the whole client/cloud boundary and it is a capability fact, not

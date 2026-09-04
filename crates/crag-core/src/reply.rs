@@ -113,18 +113,39 @@ impl CheckResult {
 
 /// The six states (THE-LOOP §5) — the tree for one refresh ATTEMPT.
 ///
-/// `needs the agent` is a delivery-time fact about a check that was NOT run
-/// (no row is ever written for it), so it is not in this enum.
+/// **None of these is stored as a current state.** crag stores events and
+/// observations; a state is a view computed over them at read, so there is no
+/// `current_state` column to drift. The `state` recorded beside a result is
+/// what that one attempt was, which is an observation like any other.
+///
+/// Three are observations — baseline, same, different — and three are the
+/// reasons no observation was produced, each naming its boundary: capability
+/// ([`NeedsTheAgent`](State::NeedsTheAgent)), vantage
+/// ([`NotOnThisMachine`](State::NotOnThisMachine)), address
+/// ([`Gone`](State::Gone)). Every branch of the tree ends in one of the six, so
+/// there is no seventh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     /// This lane's first answer, or the first answer after an absence.
     Baseline,
     Same,
     Different,
-    /// ABSENT — reachable, and the target is not there.
-    Gone,
-    /// UNREACHABLE — no vantage from here.
+    /// No answer, because crag may not run a command or make a judgment. This
+    /// is the CAPABILITY boundary, and it clears when the agent answers.
+    ///
+    /// Never produced by [`derive_state`]: it is a delivery-time fact about a
+    /// check that was not run, and no result row is ever written for it.
+    NeedsTheAgent,
+    /// UNREACHABLE — no vantage from here. The VANTAGE boundary; clears when
+    /// the binding is back in reach.
     NotOnThisMachine,
+    /// ABSENT — the binding was reached and the addressed thing was absent.
+    /// The ADDRESS boundary.
+    ///
+    /// An observation, never a retirement: crag has no basis for deciding an
+    /// absence is terminal. A gone check stays eligible and answers again the
+    /// moment its address does.
+    Gone,
 }
 
 impl State {
@@ -133,9 +154,33 @@ impl State {
             State::Baseline => "baseline",
             State::Same => "same",
             State::Different => "different",
-            State::Gone => "gone",
+            State::NeedsTheAgent => "needs_the_agent",
             State::NotOnThisMachine => "not_on_this_machine",
+            State::Gone => "gone",
         }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "baseline" => State::Baseline,
+            "same" => State::Same,
+            "different" => State::Different,
+            "needs_the_agent" => State::NeedsTheAgent,
+            "not_on_this_machine" => State::NotOnThisMachine,
+            "gone" => State::Gone,
+            _ => return None,
+        })
+    }
+
+    /// Whether this state is put in front of the agent on its own.
+    ///
+    /// `same` is not surfaced because it is the promise being kept, and
+    /// `baseline` has nothing to compare. `not on this machine` and `gone` are
+    /// silent because neither is news about the world — one is news about this
+    /// vantage, the other is an address that will answer again when it comes
+    /// back.
+    pub fn is_surfaced(self) -> bool {
+        matches!(self, State::Different | State::NeedsTheAgent)
     }
 }
 

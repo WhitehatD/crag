@@ -8,7 +8,7 @@
 use anyhow::{bail, Result};
 use crag_core::reader::{self, ExecContext, ResolveRoot};
 use crag_core::store::{DeviceRoots, Store};
-use crag_core::{derive_state, Kind, Outcome};
+use crag_core::{derive_state, Kind, Occasion, Outcome};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -16,8 +16,12 @@ const USAGE: &str = "\
 crag — the governance engine for coding agents
 
 USAGE:
+    crag inbox  --db <path> [--json]
     crag parity --db <path> [--roots <file>] [--kind <kind>] [--json]
 
+    inbox    What crag is putting in front of you: every occasion derived
+             from the results already in the ledger. Asks nothing, writes
+             nothing.
     parity   Ask every readable check in the ledger and print what came back,
              so the answers can be diffed against another implementation's.
              Reads the ledger; writes nothing.
@@ -26,6 +30,7 @@ USAGE:
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("inbox") => inbox(&args[1..]),
         Some("parity") => parity(&args[1..]),
         Some("-h") | Some("--help") | None => {
             print!("{USAGE}");
@@ -91,6 +96,125 @@ impl ResolveRoot for CachedRoots<'_> {
 fn default_roots_file(db: &Path) -> Option<PathBuf> {
     let f = db.parent()?.join(".project-roots.toml");
     f.exists().then_some(f)
+}
+
+/// Everything the ledger supports handing over, refreshed first.
+///
+/// REFRESH-ON-DELIVERY IS AN INVARIANT, not an optimisation, and skipping it
+/// does not merely serve stale answers — it manufactures occasions that are
+/// false. Measured here: deriving over stored history alone reported 317 checks
+/// as having never once had a vantage, and 246 of those answered immediately
+/// when asked. Their history was frozen before a repair that fixed them, so
+/// every attempt on record was out of reach while the world had moved on. A
+/// view over a history nobody refreshed is a claim about the past wearing the
+/// present tense.
+///
+/// Local reads refresh here, every time, with no floor and no batch — opening a
+/// file is not expensive. Remote ones keep to their own cadence, so an inbox
+/// never turns into 55 network round trips.
+fn inbox(argv: &[String]) -> Result<()> {
+    let args = parse_args(argv)?;
+    let store = Store::open_readonly(&args.db)?;
+    let roots_file = args.roots.clone().or_else(|| default_roots_file(&args.db));
+    let resolver = CachedRoots {
+        store: &store,
+        device: DeviceRoots::load(roots_file.as_deref()),
+        cache: HashMap::new().into(),
+    };
+    let ctx = ExecContext { resolve_root: &resolver };
+
+    let mut found: Vec<(i64, String, Occasion, usize)> = Vec::new();
+    for check in store.live_checks()? {
+        for lane in store.lanes_for(check.id)? {
+            let mut history = store.lane_history(lane.id)?;
+
+            if check.kind.is_local_read() {
+                let result = match check.kind {
+                    Kind::FileContains => reader::file_contains(&check.spec, &ctx),
+                    Kind::ConfigKey => reader::config_key(&check.spec, &ctx),
+                    Kind::GitHistory => reader::git_history(&check.spec, &ctx),
+                    _ => unreachable!("is_local_read covers exactly these three"),
+                };
+                let previous = store.latest_result(lane.id)?;
+                let state =
+                    derive_state(result.outcome, result.reply.as_deref(), previous.as_ref());
+                // Newest first, and NOT written: the Python daemon owns the
+                // write path until this binary passes the whole suite. The
+                // derivation is identical either way.
+                history.insert(0, crag_core::Attempt { state });
+            }
+
+            for occasion in crag_core::occasions_for_lane(&history) {
+                found.push((check.id, check.label.clone(), occasion, history.len()));
+            }
+        }
+    }
+
+    // Longest-running first. This is an ORDERING, not a ranking: nothing is
+    // hidden below a line, and the count is shown so the agent triages rather
+    // than trusting crag's opinion.
+    found.sort_by_key(|(_, _, occasion, _)| {
+        std::cmp::Reverse(match occasion {
+            Occasion::Unsettled { run_length } | Occasion::Different { run_length } => *run_length,
+            Occasion::NoVantage { attempts } => *attempts,
+        })
+    });
+
+    if args.json {
+        for (check_id, label, occasion, attempts) in &found {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "check_id": check_id,
+                    "label": label,
+                    "occasion": occasion.kind(),
+                    "asks": occasion.asks(),
+                    "run_length": match occasion {
+                        Occasion::Unsettled { run_length }
+                        | Occasion::Different { run_length } => Some(*run_length),
+                        Occasion::NoVantage { .. } => None,
+                    },
+                    "attempts": attempts,
+                })
+            );
+        }
+        return Ok(());
+    }
+
+    let mut counts: HashMap<&'static str, usize> = HashMap::new();
+    for (_, _, occasion, _) in &found {
+        *counts.entry(occasion.kind()).or_default() += 1;
+    }
+
+    for (check_id, label, occasion, attempts) in &found {
+        let detail = match occasion {
+            Occasion::Unsettled { run_length } => {
+                format!("differed on each of its last {run_length} asks")
+            }
+            Occasion::Different { run_length } if *run_length > 1 => {
+                format!("answers differently ({run_length} in a row)")
+            }
+            Occasion::Different { .. } => "answers differently".to_string(),
+            Occasion::NoVantage { attempts } => {
+                format!("never had a vantage — {attempts} attempts, every one out of reach")
+            }
+        };
+        let label: String = label.chars().take(72).collect();
+        println!("  #{check_id:<5} {:<10} {label}", occasion.kind());
+        println!("         {detail}  ·  {}", occasion.asks());
+        let _ = attempts;
+    }
+
+    if found.is_empty() {
+        eprintln!("\nnothing to hand over. Every check that answered, answered the same.");
+    } else {
+        let mut summary: Vec<_> = counts.into_iter().collect();
+        summary.sort();
+        let line: Vec<String> =
+            summary.iter().map(|(k, n)| format!("{n} {k}")).collect();
+        eprintln!("\n{}", line.join(" · "));
+    }
+    Ok(())
 }
 
 fn parity(argv: &[String]) -> Result<()> {
