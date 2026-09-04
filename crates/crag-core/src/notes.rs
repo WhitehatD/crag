@@ -94,6 +94,30 @@ pub fn attach(
         bail!("a check with no question asks nothing");
     }
 
+    // §8: attach "adds one check to a note that ALREADY EXISTS". The schema
+    // carries no foreign keys, so nothing downstream would ever notice an
+    // orphan — it would sit in the ledger answering a question attached to
+    // nothing, delivered by no note, forever.
+    let note_exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM insights WHERE id = ?1",
+        params![insight_id],
+        |r| r.get(0),
+    )?;
+    if note_exists == 0 {
+        bail!("note {insight_id} does not exist — nothing to attach a check to");
+    }
+
+    if let Some(old) = replaces {
+        let replaceable: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM checks WHERE id = ?1 AND retired_at IS NULL",
+            params![old],
+            |r| r.get(0),
+        )?;
+        if replaceable == 0 {
+            bail!("check {old} not found (or already retired) — nothing to replace");
+        }
+    }
+
     let reads = match derive_reads(draft.kind, &draft.spec) {
         Some(reads) => reads,
         None => {

@@ -46,8 +46,16 @@ impl HostScope {
     }
 }
 
-/// Stable identity for a proposition — casefold, collapse whitespace, sha256,
+/// Stable identity for a proposition — CASE-FOLD, collapse whitespace, sha256,
 /// first 32 hex characters.
+///
+/// Case folding, not lowercasing. The two differ on 297 code points — `ß`
+/// folds to `ss`, `µ` (MICRO SIGN, as in `200µs`) to `μ`, Greek final sigma to
+/// `σ`, the `ﬁ`/`ﬂ` ligatures apart — and lowercasing instead would give this
+/// engine a different fingerprint from the one already stored for any claim
+/// carrying German, Greek or typographic text. Every check written about such a
+/// claim would silently detach from its own history: the fingerprint would
+/// still be internally consistent, and still wrong.
 pub fn proposition_fp(claim: &str) -> String {
     let mut norm = String::with_capacity(claim.len());
     let mut in_space = false;
@@ -59,7 +67,7 @@ pub fn proposition_fp(claim: &str) -> String {
                 norm.push(' ');
             }
             in_space = false;
-            norm.extend(c.to_lowercase());
+            norm.push_str(&caseless::default_case_fold_str(c.encode_utf8(&mut [0u8; 4])));
         }
     }
     hex(&sha256(norm.as_bytes()))[..32].to_string()
@@ -292,6 +300,29 @@ mod tests {
         // substitution is the whole point of the fingerprint.
         assert_ne!(a, proposition_fp("Does the daemon still bind 9000?"));
         assert_ne!(a, proposition_fp("Does the daemon ever bind 8786?"));
+    }
+
+    #[test]
+    fn a_proposition_folds_case_rather_than_lowercasing_it() {
+        // The 297 code points where the two differ. Lowercasing would give a
+        // different fingerprint from the one already stored, and every check
+        // on such a claim would detach from its own history while still
+        // looking internally consistent.
+        //
+        // Values below come from Python's
+        // sha256(re.sub(r"\s+"," ",c.strip()).casefold())[:32] — the formula
+        // that stamped the corpus.
+        assert_eq!(proposition_fp("STRASSE vs STRAßE"), "c13554ab3a2d57656c017bc75f52e005");
+        assert_eq!(proposition_fp("\u{1e9e}"), "a31fe9656fc8d3a459e623dc8204e6d0");
+        assert_eq!(proposition_fp("\u{3a3}\u{3c2}\u{3c3}"), "6739219d2a10c2f3ba9965c8d6c1dad6");
+
+        // ß and ss are the SAME proposition once folded; lowercase says they
+        // are not.
+        assert_eq!(proposition_fp("STRASSE"), proposition_fp("straße"));
+        // MICRO SIGN and GREEK SMALL MU likewise — "200µs" written two ways.
+        assert_eq!(proposition_fp("200\u{b5}s"), proposition_fp("200\u{3bc}s"));
+        // Greek final sigma folds to the medial form.
+        assert_eq!(proposition_fp("\u{3c2}"), proposition_fp("\u{3c3}"));
     }
 
     #[test]

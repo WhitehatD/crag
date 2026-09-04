@@ -190,6 +190,20 @@ pub fn lane_for(
     device_id: &str,
     binding_desc: Option<&str>,
 ) -> Result<i64> {
+    // A lane is a vantage ON A QUESTION. Minting one for a check that does not
+    // exist creates a vantage on nothing, and since the schema carries no
+    // foreign keys nothing downstream would ever notice. A retired check is
+    // refused for the same reason it stops being offered: the agent said this
+    // is no longer a question it wants asked.
+    let askable: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM checks WHERE id = ?1 AND retired_at IS NULL",
+        [check_id],
+        |r| r.get(0),
+    )?;
+    if askable == 0 {
+        anyhow::bail!("check {check_id} not found (or retired)");
+    }
+
     let existing: Option<i64> = conn
         .query_row(
             "SELECT id FROM check_lanes
@@ -284,6 +298,64 @@ mod tests {
         assert_eq!(civil_from_unix(1_709_164_800), (2024, 2, 29, 0, 0, 0));
         assert_eq!(civil_from_unix(1_756_944_000), (2025, 9, 4, 0, 0, 0));
         assert_eq!(civil_from_unix(1_788_480_000), (2026, 9, 4, 0, 0, 0));
+    }
+
+    /// A ledger with just enough schema to exercise the guards. Deliberately
+    /// WITHOUT foreign keys, matching the real one — the guards have to hold on
+    /// their own, because there is nothing underneath them.
+    fn scratch_ledger() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE checks (id INTEGER PRIMARY KEY AUTOINCREMENT, insight_id INTEGER,
+                                  retired_at TEXT, updated_at TEXT);
+             CREATE TABLE check_lanes (id INTEGER PRIMARY KEY AUTOINCREMENT, check_id INTEGER,
+                                       device_id TEXT, binding_desc TEXT, created_at TEXT);
+             CREATE TABLE check_results (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                         check_lane_id INTEGER, seq INTEGER);
+             INSERT INTO checks (id, insight_id) VALUES (1, 100);",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn a_lane_is_never_minted_for_a_question_that_does_not_exist() {
+        // The schema carries no foreign keys, so an orphan lane would sit in
+        // the ledger as a vantage on nothing and nothing downstream would
+        // notice.
+        let conn = scratch_ledger();
+        assert!(lane_for(&conn, 1, "local", Some("local")).is_ok());
+        let err = lane_for(&conn, 999_999, "local", Some("local")).unwrap_err().to_string();
+        assert!(err.contains("999999"), "{err}");
+        assert!(err.contains("not found"), "{err}");
+    }
+
+    #[test]
+    fn a_retired_question_is_not_asked_again() {
+        // Retiring means the agent decided this is no longer a question it
+        // wants asked. A lane minted afterwards would be exactly that.
+        let conn = scratch_ledger();
+        let lane = lane_for(&conn, 1, "local", Some("local")).unwrap();
+        assert!(retire_check(&conn, 1).unwrap());
+        assert!(lane_for(&conn, 1, "local", Some("local")).is_err());
+        // And retiring is not a delete: the lane and its history are untouched.
+        let still_there: i64 = conn
+            .query_row("SELECT COUNT(*) FROM check_lanes WHERE id = ?1", [lane], |r| r.get(0))
+            .unwrap();
+        assert_eq!(still_there, 1);
+        // Retiring twice is honest about having already happened.
+        assert!(!retire_check(&conn, 1).unwrap());
+    }
+
+    #[test]
+    fn one_binding_is_one_lane_however_often_it_is_asked_for() {
+        let conn = scratch_ledger();
+        let a = lane_for(&conn, 1, "local", Some("local")).unwrap();
+        let b = lane_for(&conn, 1, "local", Some("local")).unwrap();
+        assert_eq!(a, b, "a lane is minted once and then found");
+        // A different binding on the same machine is a different vantage.
+        let c = lane_for(&conn, 1, "local", Some("other-worktree")).unwrap();
+        assert_ne!(a, c);
     }
 
     #[test]
