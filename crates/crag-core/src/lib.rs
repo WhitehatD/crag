@@ -13,6 +13,7 @@
 //! * it never DECIDES a judgment — that is the agent's; crag owns no model
 //! * it never CONCLUDES — no verdicts, no pass/fail, no truth states
 
+pub mod config;
 pub mod reader;
 pub mod reply;
 pub mod scrub;

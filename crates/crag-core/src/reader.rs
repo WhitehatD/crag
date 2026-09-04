@@ -13,17 +13,62 @@
 //! "I looked and it is gone" are different facts and collapsing them is how a
 //! memory system starts lying.
 
+use crate::config;
 use crate::reply::{CheckResult, Location};
-use crate::scrub::scrub;
+use crate::scrub::{scrub, scrub_capped};
 use crate::spec::{GitMode, MatchMode, Spec};
 use regex::{Regex, RegexBuilder};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Bytes pulled from one file before the read is treated as truncated.
 const FILE_READ_CAP: usize = 8 * 1024 * 1024;
 
+/// Bytes pulled from an HTTP body.
+const READ_CAP: usize = 64 * 1024;
+
 /// The reply shaper's cap for every line-oriented reader.
 const MAX_MATCH_LINES: usize = 20;
+
+const DEFAULT_TIMEOUT_S: f64 = 10.0;
+const MAX_TIMEOUT_S: f64 = 30.0;
+
+fn timeout_for(spec: &Spec) -> Duration {
+    let raw = spec
+        .0
+        .get("timeout_s")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(DEFAULT_TIMEOUT_S);
+    Duration::from_secs_f64(raw.clamp(0.5, MAX_TIMEOUT_S))
+}
+
+/// How long one ADDRESS may take to answer a connect, as distinct from how
+/// long the whole read may take. A host that publishes AAAA records to a
+/// machine with no IPv6 route hangs on every one of them until this expires;
+/// the overall timeout still bounds the check, this bounds each dead address.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Resolve a host and order the answers IPv4 first.
+///
+/// Resolvers return AAAA records ahead of A records, and a great many machines
+/// resolve IPv6 addresses they cannot route to. Tried in the published order,
+/// every such address costs a full connect timeout before the first one that
+/// works is reached — measured here as 28 seconds to fetch a file from GitHub
+/// under a 4-second timeout. Putting IPv4 first is not a preference for IPv4;
+/// it is putting the address family that is broken-but-present on more
+/// machines second.
+fn resolve_v4_first(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    let mut addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+    order_v4_first(&mut addrs);
+    Ok(addrs)
+}
+
+/// Stable partition: IPv4 before IPv6, and the resolver's own order preserved
+/// within each family.
+fn order_v4_first(addrs: &mut [std::net::SocketAddr]) {
+    addrs.sort_by_key(|a| a.is_ipv6());
+}
 
 /// Resolves a project slug to a directory ON THIS DEVICE, or `None` when the
 /// repo simply is not here — which is UNREACHABLE, never ABSENT.
@@ -256,6 +301,165 @@ pub fn file_contains(spec: &Spec, ctx: &ExecContext) -> CheckResult {
 
     let (reply, locations) = line_match_reply(&matches);
     CheckResult::reply(reply, receipt, locations)
+}
+
+// ---------------------------------------------------------------------------
+// config_key
+// ---------------------------------------------------------------------------
+
+pub fn config_key(spec: &Spec, ctx: &ExecContext) -> CheckResult {
+    let raw = spec.str("path").unwrap_or_default();
+    let key = spec.str("key").unwrap_or_default();
+    let Some(path) = resolve_path(raw, spec, ctx) else {
+        return CheckResult::unreachable(
+            format!("config_key {raw}:{key}"),
+            "relative path and no project root on this device",
+        );
+    };
+    let receipt = format!("config_key {}:{}", path.display(), key);
+
+    // A missing file collapses into the same ABSENT as a missing key: both mean
+    // "this address has nothing at it right now".
+    let (text, truncated) = match read_file(&path) {
+        FileRead::Missing => return CheckResult::absent(receipt, "target file does not exist"),
+        FileRead::IsDir => return CheckResult::unreachable(receipt, "target is a directory"),
+        FileRead::Unreadable(e) => {
+            return CheckResult::unreachable(receipt, "unreadable").with_error(e)
+        }
+        FileRead::Text { text, truncated } => (text, truncated),
+    };
+
+    let (doc, truncated) = match config::load(&path, &text, truncated) {
+        config::Loaded::Ok { doc, truncated } => (doc, truncated),
+        // The file is there but could not be read AS a document: no
+        // representation was obtained, so this is UNREACHABLE, not ABSENT.
+        config::Loaded::ParseFailed(why) | config::Loaded::Unsupported(why) => {
+            return CheckResult::unreachable(receipt, &why)
+        }
+    };
+
+    match config::dig(&doc, key) {
+        Some(value) => CheckResult::reply(scrub(&config::render(value)), receipt, None),
+        None if truncated => {
+            // A partial document can only prove a key IS there, never that it
+            // is not — the rest is unread, so a negative here is not
+            // trustworthy.
+            CheckResult::unreachable(
+                receipt,
+                &format!(
+                    "file exceeds the {}MB read cap; key not found in the portion read, \
+                     but the rest is unsearched",
+                    FILE_READ_CAP / (1024 * 1024)
+                ),
+            )
+        }
+        None => CheckResult::absent(receipt, "key not present"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// port
+// ---------------------------------------------------------------------------
+
+/// `open` or `closed` — and the distinction between "closed" and "I could not
+/// tell" is the whole reader contract in miniature.
+///
+/// A REFUSAL means the host answered: it is reachable and nothing is listening.
+/// That is an observation, and `closed` is a valid definitive REPLY. Silence (a
+/// timeout, an unroutable network) and a name that does not resolve here are
+/// statements about this machine's vantage point, not about the world, so they
+/// are UNREACHABLE.
+pub fn port(spec: &Spec) -> CheckResult {
+    use std::net::TcpStream;
+
+    let host = spec.str("host").unwrap_or_default();
+    let port_n = spec.0.get("port").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let receipt = format!("port {host}:{port_n}");
+    let timeout = timeout_for(spec);
+
+    let addrs = match resolve_v4_first(host, port_n as u16) {
+        Ok(a) => a,
+        // The name does not resolve HERE. That is a statement about this
+        // machine's view, not about whether the service exists.
+        Err(e) => return CheckResult::unreachable(receipt, &format!("dns: {e}")),
+    };
+    let Some(addr) = addrs.first() else {
+        return CheckResult::unreachable(receipt, "dns: no addresses");
+    };
+
+    let mut detail = String::from("timed out");
+    for attempt in 0..2 {
+        match TcpStream::connect_timeout(addr, timeout) {
+            Ok(_) => return CheckResult::reply("open".into(), receipt, None),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                return CheckResult::reply("closed".into(), receipt, None)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => detail = "timed out".into(),
+            Err(e) => detail = format!("unreachable: {e}"),
+        }
+        if attempt == 0 {
+            // Never a fail on the first miss.
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    CheckResult::unreachable(receipt, &detail)
+}
+
+// ---------------------------------------------------------------------------
+// http
+// ---------------------------------------------------------------------------
+
+/// GET only, no request body, size-capped.
+///
+/// An application error is an observation, not a failure to observe: a 403 or a
+/// 500 WITH a body is a REPLY and gets recorded verbatim. Only the absence of
+/// any HTTP response at all — DNS, connect, timeout, TLS — is UNREACHABLE.
+pub fn http(spec: &Spec) -> CheckResult {
+    let url = spec.str("url").unwrap_or_default();
+    let receipt = format!("http GET {url}");
+    let timeout = timeout_for(spec);
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout(timeout)
+        .timeout_connect(CONNECT_TIMEOUT)
+        .redirects(8)
+        .resolver(|addr: &str| {
+            let (host, port) = addr.rsplit_once(':').unwrap_or((addr, "443"));
+            resolve_v4_first(host, port.parse().unwrap_or(443))
+        })
+        .build();
+
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        match agent.get(url).call() {
+            Ok(resp) => return http_reply(resp.status(), resp.into_reader(), receipt),
+            // A status response IS a response. Its body is read the same way a
+            // 200's is.
+            Err(ureq::Error::Status(status, resp)) => {
+                return http_reply(status, resp.into_reader(), receipt)
+            }
+            Err(e) => {
+                let refused = e.to_string().to_lowercase().contains("refused");
+                last_err = format!("{e}");
+                // A refusal is definitive — retrying only delays the same
+                // answer. Everything else gets one more try.
+                if refused || attempt == 1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    CheckResult::unreachable(receipt, &format!("no response ({last_err})"))
+}
+
+fn http_reply(status: u16, body: impl std::io::Read, receipt: String) -> CheckResult {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let _ = body.take(READ_CAP as u64).read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    let head: String = text.chars().take(2000).collect();
+    CheckResult::reply(format!("{status}\n{}", scrub_capped(&head, 2000)), receipt, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -531,6 +735,32 @@ mod tests {
         assert_eq!(r.locations, Some(vec![Location { line: 3 }]));
         // And the reply carries no stray carriage return.
         assert_eq!(r.reply.as_deref(), Some("TARGET"));
+    }
+
+    #[test]
+    fn v4_addresses_are_tried_before_v6_without_reshuffling_either() {
+        // Resolvers hand back AAAA first, and a machine that resolves IPv6 it
+        // cannot route to pays a full connect timeout per address before
+        // reaching one that works — measured at 28s to fetch a file from
+        // GitHub under a 4s budget. Order within each family must survive, so
+        // a working v6-only host still connects to its first address.
+        let a = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        let mut addrs = vec![
+            a("[2606:50c0:8002::154]:443"),
+            a("[2606:50c0:8001::154]:443"),
+            a("185.199.110.133:443"),
+            a("185.199.109.133:443"),
+        ];
+        order_v4_first(&mut addrs);
+        assert_eq!(
+            addrs,
+            vec![
+                a("185.199.110.133:443"),
+                a("185.199.109.133:443"),
+                a("[2606:50c0:8002::154]:443"),
+                a("[2606:50c0:8001::154]:443"),
+            ]
+        );
     }
 
     #[test]

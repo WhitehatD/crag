@@ -26,7 +26,7 @@ sys.path.insert(0, str(ANCHOR_DB_DIR))
 import checks  # noqa: E402
 import project_roots  # noqa: E402
 
-PORTED = {"file_contains", "git_history"}
+PORTED = {"file_contains", "git_history", "config_key", "port", "http"}
 
 conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
 conn.row_factory = sqlite3.Row

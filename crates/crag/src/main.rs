@@ -121,10 +121,12 @@ fn parity(argv: &[String]) -> Result<()> {
         let result = match check.kind {
             Kind::FileContains => reader::file_contains(&check.spec, &ctx),
             Kind::GitHistory => reader::git_history(&check.spec, &ctx),
-            // Not yet ported. Skipped rather than reported as UNREACHABLE,
-            // which would be a claim about the world rather than about this
-            // binary's coverage.
-            _ => continue,
+            Kind::ConfigKey => reader::config_key(&check.spec, &ctx),
+            Kind::Port => reader::port(&check.spec),
+            Kind::Http => reader::http(&check.spec),
+            // command_output and judged are the agent's to answer — filtered
+            // above by is_readable(), so this arm is unreachable.
+            Kind::CommandOutput | Kind::Judged => continue,
         };
 
         asked += 1;
