@@ -8,7 +8,6 @@ db/engine.db-shm
 db/engine-pre-deploy-*.db
 db/token-events.db*
 db/token-history.db*
-db/capture-state.db*
 
 # Embedding model cache — re-downloaded on first run into HF_HOME on the volume.
 model-cache/

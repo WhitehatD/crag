@@ -147,19 +147,17 @@ except ImportError as _sg_err:
     import builtins
     builtins.print(f"[daemon] sync_path_guard not found ({_sg_err}) — sync-folder DB guard disabled")
 
-# Autonomic capture worker as a daemon lifespan task (docs/architecture.md REV
-# 6/8: "the loop runs AROUND the agent"). Optional-import guarded so a missing
-# capture package never breaks daemon startup — the daemon just runs without
-# the in-process tailer and an operator can still schedule run_capture.py.
+# The capture-event receiver's config seam (the shared secret and where the
+# receiver lives). Optional-import guarded so a missing capture package never
+# breaks daemon startup — /capture/event then falls back to the env var alone.
 try:
     sys.path.insert(0, str(DB_DIR / "capture"))
-    import run_capture as _run_capture           # noqa: E402
     from capture import config as _capture_config  # noqa: E402
-    _CAPTURE_TASK = True
-except Exception as _cap_err:  # broad: capture subtree has optional deps
-    _CAPTURE_TASK = False
+    _CAPTURE_CONFIG = True
+except Exception as _cap_err:
+    _CAPTURE_CONFIG = False
     import builtins
-    builtins.print(f"[daemon] capture task modules not found ({_cap_err}) — in-process capture disabled")
+    builtins.print(f"[daemon] capture config not found ({_cap_err}) — /capture/event auth reads the env var only")
 
 # THE-LOOP save contract (docs/THE-LOOP.md, frozen at 1de6dc0). `checks_store`
 # owns authoring/lanes/results/proposals/the mailbox; `checks` is the reader
@@ -1566,42 +1564,6 @@ async def _memory_sync_promotion_loop() -> None:
             await asyncio.sleep(_MEMORY_SYNC_SWEEP_INTERVAL_S)
 
 
-async def _capture_task_loop():
-    """In-process autonomic capture tailer (docs/architecture.md REV 6/8: "the
-    loop runs AROUND the agent"). Reuses run_capture.run_once — we do NOT
-    duplicate the tailer/scan logic. Each iteration is fail-soft (log +
-    continue); the blocking scan runs in a thread pool so it never stalls the
-    event loop. Gated on [capture].daemon_task_enabled; interval from config.
-    """
-    loop = asyncio.get_event_loop()
-    try:
-        cfg = _capture_config.get_config()
-    except Exception as exc:
-        logger.warning("capture task: could not read config, disabling: %s", exc)
-        return
-    if not getattr(cfg, "daemon_task_enabled", False):
-        logger.info("capture task: disabled by config (daemon_task_enabled=false)")
-        return
-    interval = max(5.0, float(getattr(cfg, "daemon_task_interval_sec", 120.0)))
-    logger.info("capture task: started (interval=%.0fs)", interval)
-    # Small initial delay so startup (model load, worker spin-up) settles first.
-    await asyncio.sleep(min(interval, 15.0))
-    while True:
-        try:
-            report = await loop.run_in_executor(None, _run_capture.run_once)
-            emitted = (report or {}).get("emit_summary", {}).get("emitted", 0)
-            if emitted:
-                logger.info("capture task: scan emitted %d candidate(s)", emitted)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("capture task: scan iteration failed (continuing): %s", exc)
-        try:
-            await asyncio.sleep(interval)
-        except asyncio.CancelledError:
-            raise
-
-
 # C3 — disposition drain sweep (docs/architecture.md rev 5.2 drain-SLA:
 # "every staging entry ages toward a terminal state... No infinite pending,
 # ever"). POST /disposition/drain existed but nothing called it — staging
@@ -1706,16 +1668,12 @@ async def lifespan(app: FastAPI):
     # on its own tick, independent of the (now-deleted) check sweep.
     if _MEMORY_SYNC:
         asyncio.create_task(_memory_sync_promotion_loop())
-    # REV 6/8 — in-process autonomic capture task. Stored (not fire-and-forget)
-    # so it can be cancelled cleanly on shutdown. Gated by config inside the loop.
-    _capture_task = None
-    if _CAPTURE_TASK:
-        _capture_task = asyncio.create_task(_capture_task_loop())
-    # C3 — disposition drain-SLA sweep (same stored-task/cancel pattern).
+    # C3 — disposition drain-SLA sweep. Stored (not fire-and-forget) so it can
+    # be cancelled cleanly on shutdown.
     _drain_task = asyncio.create_task(_drain_sweep_loop())
     yield
     logger.info("daemon stopping")
-    for _bg_name, _bg_task in (("capture task", _capture_task), ("drain sweep", _drain_task)):
+    for _bg_name, _bg_task in (("drain sweep", _drain_task),):
         if _bg_task is None:
             continue
         _bg_task.cancel()
@@ -3941,13 +3899,13 @@ async def arena_batch(body: ArenaBatchBody, request: Request):
 
 
 class CaptureEventBody(BaseModel):
-    source: str                         # gate_failure|hook_block|ci_red|transcript_extract|manual
+    source: str                         # gate_failure|hook_block|ci_red|manual
     payload: dict                       # arbitrary structured capture
     project: Optional[str] = None
     dedup_key: Optional[str] = None
 
 
-_CAPTURE_SOURCES = {"gate_failure", "hook_block", "ci_red", "transcript_extract", "manual"}
+_CAPTURE_SOURCES = {"gate_failure", "hook_block", "ci_red", "manual"}
 
 # rev-9 §9.2 — one-time unauthenticated-mode warning latch.
 _CAPTURE_UNAUTH_WARNED = False
@@ -3960,7 +3918,7 @@ def _capture_event_token() -> str:
     capture config accessor (which owns the file-vs-inline precedence) when
     available; falls back to the raw env var so auth still works even if the
     capture package is absent."""
-    if _CAPTURE_TASK:
+    if _CAPTURE_CONFIG:
         try:
             return str(_capture_config.effective_event_token() or "")
         except Exception:

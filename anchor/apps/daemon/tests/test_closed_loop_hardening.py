@@ -10,11 +10,12 @@ Covers:
   T_SYNC     — sync_path_guard.detect_sync_segment / check_db_path matrix
                (Dropbox/OneDrive/iCloud/Syncthing rejected; normal ok; escape
                hatch downgrades to warning).
-  T_CAPCFG   — capture config exposes daemon_task_enabled (default true),
-               daemon_task_interval_sec (default 120), event_token (default "");
-               env overrides win.
-  T_CAPTASK  — daemon exposes _capture_task_loop coroutine + _CAPTURE_TASK flag;
-               the loop early-returns when config disables it (no boot needed).
+  T_CAPCFG   — capture config carries where the receiver is and the secret to
+               reach it (daemon_url, event_token) and no scheduling knob; env
+               overrides win; a readable auth_token_file beats an inline token.
+  T_NOWATCHER— the daemon has no capture watcher: no _capture_task_loop, no
+               _CAPTURE_TASK, no run_capture, and transcript_extract is not an
+               accepted event source (THE-LOOP §14).
   T_AUTH     — POST /capture/event 401/200 matrix via FastAPI TestClient with a
                monkeypatched token accessor.
   T_BANNER   — regression guard: _attach_stale_banner / _liveness_stamp stay
@@ -215,27 +216,29 @@ def run_T_CAPCFG():
     import config as capture_config
 
     # Defaults (clear any env overrides first).
-    for var in ("CRAG_ANCHOR_CAPTURE_DAEMON_TASK_ENABLED", "CRAG_ANCHOR_CAPTURE_DAEMON_TASK_INTERVAL_SEC",
-                "CRAG_ANCHOR_CAPTURE_TOKEN"):
+    for var in ("CRAG_ANCHOR_CAPTURE_DAEMON_URL", "CRAG_ANCHOR_CAPTURE_TOKEN"):
         os.environ.pop(var, None)
     cfg = capture_config.reload_config()
-    check("T_CFG_default_enabled", cfg.daemon_task_enabled is True, str(cfg.daemon_task_enabled))
-    check("T_CFG_default_interval", abs(cfg.daemon_task_interval_sec - 120.0) < 1e-6,
-          str(cfg.daemon_task_interval_sec))
     check("T_CFG_default_token_empty", cfg.event_token == "", repr(cfg.event_token))
+    check("T_CFG_default_daemon_url", bool(cfg.daemon_url), repr(cfg.daemon_url))
+
+    # The config seam carries where the receiver is and the secret to reach it,
+    # and nothing that would schedule anything. A retired knob must not come
+    # back (THE-LOOP §14 — no watcher, no background process).
+    for dead in ("daemon_task_enabled", "daemon_task_interval_sec", "transcript_glob",
+                 "watermark_store", "max_spans_per_poll", "dedup_similarity",
+                 "extract_model_fallback"):
+        check(f"T_CFG_no_{dead}", not hasattr(cfg, dead),
+              f"retired capture knob {dead!r} is back on CaptureConfig")
 
     # Env overrides win.
-    os.environ["CRAG_ANCHOR_CAPTURE_DAEMON_TASK_ENABLED"] = "false"
-    os.environ["CRAG_ANCHOR_CAPTURE_DAEMON_TASK_INTERVAL_SEC"] = "45"
     os.environ["CRAG_ANCHOR_CAPTURE_TOKEN"] = "s3cr3t-token"
+    os.environ["CRAG_ANCHOR_CAPTURE_DAEMON_URL"] = "http://127.0.0.1:9999"
     cfg2 = capture_config.reload_config()
-    check("T_CFG_env_disabled", cfg2.daemon_task_enabled is False, str(cfg2.daemon_task_enabled))
-    check("T_CFG_env_interval", abs(cfg2.daemon_task_interval_sec - 45.0) < 1e-6,
-          str(cfg2.daemon_task_interval_sec))
     check("T_CFG_env_token", cfg2.event_token == "s3cr3t-token", repr(cfg2.event_token))
+    check("T_CFG_env_daemon_url", cfg2.daemon_url == "http://127.0.0.1:9999", repr(cfg2.daemon_url))
 
-    for var in ("CRAG_ANCHOR_CAPTURE_DAEMON_TASK_ENABLED", "CRAG_ANCHOR_CAPTURE_DAEMON_TASK_INTERVAL_SEC",
-                "CRAG_ANCHOR_CAPTURE_TOKEN"):
+    for var in ("CRAG_ANCHOR_CAPTURE_DAEMON_URL", "CRAG_ANCHOR_CAPTURE_TOKEN"):
         os.environ.pop(var, None)
 
     # effective_event_token: a readable auth_token_file wins over the inline
@@ -279,39 +282,27 @@ def _get_daemon(temp_db: str):
     return _daemon
 
 
-def run_T_CAPTASK(temp_db: str):
-    print("\n[T_CAPTASK]")
-    import asyncio
+def run_T_NOWATCHER(temp_db: str):
+    print("\n[T_NOWATCHER]")
     daemon = _get_daemon(temp_db)
 
-    check("T_CT_flag_present", hasattr(daemon, "_CAPTURE_TASK"), "daemon missing _CAPTURE_TASK flag")
-    check("T_CT_loop_present", hasattr(daemon, "_capture_task_loop"),
-          "daemon missing _capture_task_loop coroutine")
+    # THE-LOOP §14: no watcher, no background process, nothing that tails a
+    # transcript or asks a model what a session meant. This is a structural
+    # guard, not a comment — the machinery is gone and must stay gone.
+    for dead in ("_capture_task_loop", "_CAPTURE_TASK", "_run_capture"):
+        check(f"T_NW_no_{dead}", not hasattr(daemon, dead),
+              f"daemon grew {dead!r} back — the capture watcher is forbidden")
 
-    # Gating logic: with config disabled, the loop must early-return (no infinite
-    # loop, no exception). We monkeypatch the config accessor the loop reads.
-    if getattr(daemon, "_CAPTURE_TASK", False):
-        # Patch the SAME config module object the daemon bound as
-        # _capture_config (its get_config is what the loop actually calls).
-        cap_cfg_mod = daemon._capture_config
+    # The receiver's config seam survives: /capture/event still authenticates.
+    check("T_NW_config_seam", hasattr(daemon, "_CAPTURE_CONFIG"),
+          "daemon lost the capture-event config seam")
+    check("T_NW_token_accessor", callable(getattr(daemon, "_capture_event_token", None)),
+          "daemon lost _capture_event_token")
 
-        class _FakeCfg:
-            daemon_task_enabled = False
-            daemon_task_interval_sec = 120.0
-            event_token = ""
-
-        orig = cap_cfg_mod.get_config
-        cap_cfg_mod.get_config = lambda: _FakeCfg()
-        try:
-            # Should return promptly (disabled) rather than sleep/loop forever.
-            asyncio.run(asyncio.wait_for(daemon._capture_task_loop(), timeout=5.0))
-            check("T_CT_disabled_early_return", True)
-        except Exception as exc:
-            check("T_CT_disabled_early_return", False, f"loop raised/hung: {exc!r}")
-        finally:
-            cap_cfg_mod.get_config = orig
-    else:
-        check("T_CT_disabled_early_return", True, "capture modules absent — flag False (acceptable)")
+    # transcript_extract had exactly one producer: the tailer. It is not an
+    # acceptable source any more.
+    check("T_NW_source_retired", "transcript_extract" not in daemon._CAPTURE_SOURCES,
+          f"transcript_extract still accepted: {sorted(daemon._CAPTURE_SOURCES)}")
 
 
 def run_T_AUTH(temp_db: str):
@@ -431,7 +422,7 @@ def main():
 
     run_T_SYNC()
     run_T_CAPCFG()
-    run_T_CAPTASK(temp_db)
+    run_T_NOWATCHER(temp_db)
     run_T_AUTH(temp_db)
     run_T_BANNER(temp_db)
     run_T_MIGR_034(temp_db)

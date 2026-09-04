@@ -128,56 +128,23 @@ extract   = "deepseek/deepseek-v4-flash"
 # base_url = "https://api.anthropic.com"
 
 # ---------------------------------------------------------------------------
-# [capture] — Autonomic capture pipeline (docs/architecture.md REV 6/8/9/11).
-# Every key is OPTIONAL; delete this section and db/capture/config.py falls
-# back to these exact defaults. Env var per key: CRAG_ANCHOR_CAPTURE_<KEY_UPPER>.
+# [capture] — where the capture-event receiver lives, and the secret that
+# authenticates a POST to it. Both the emitter (db/capture/emit_event.py) and
+# the receiver (POST /capture/event) read this seam, so they can never
+# disagree about the token. Every key is OPTIONAL; delete this section and
+# db/capture/config.py falls back to these exact defaults. Env var per key:
+# CRAG_ANCHOR_CAPTURE_<KEY_UPPER>.
+#
+# An event is a gate failure, a blocked hook or a red CI job — something a
+# person already hit, pushed here by the thing that hit it. Nothing tails a
+# transcript, runs on a timer, or asks a model what a session meant: the agent
+# builds the ledger (docs/THE-LOOP.md §14).
 # ---------------------------------------------------------------------------
 [capture]
-# Recursive glob for the persisted Claude Code session transcripts the
-# tailer adapter reads (claude_code_tailer.py). Default resolves to
-# ~/.claude/projects/**/*.jsonl via os.path.expanduser at import time — NOT
-# hardcoded, so a stranger's clone works unmodified on their own home dir.
-# Env: CRAG_ANCHOR_CAPTURE_TRANSCRIPT_GLOB
-# transcript_glob = "~/.claude/projects/**/*.jsonl"
-
-# Dedicated sqlite file tracking per-transcript-file byte-offset watermarks,
-# the per-session daily emit-rate counters, and the processed-span dedup
-# set. Deliberately NOT a table in engine.db (zero migration coupling, zero
-# WAL contention with the live daemon). Default <home>/db/capture-state.db.
-# Env: CRAG_ANCHOR_CAPTURE_WATERMARK_STORE
-# watermark_store = "/opt/crag-anchor/db/capture-state.db"
-
 # Base URL for POST /capture/event. Default = the resolved daemon_url from
 # [paths] above. Env: CRAG_ANCHOR_CAPTURE_DAEMON_URL
 # daemon_url = "http://127.0.0.1:8786"
 
-# Anti-storm caps (REV 6 "rate-limited per session"). max_spans_per_poll
-# bounds one poll() call across all matching files; max_candidates_per_
-# session_run bounds how many candidates ONE session may emit per UTC day.
-# Env: CRAG_ANCHOR_CAPTURE_MAX_SPANS_PER_POLL / _MAX_CANDIDATES_PER_SESSION_RUN
-max_spans_per_poll = 50
-max_candidates_per_session_run = 20
-
-# Embedding cosine similarity threshold above which a candidate is treated
-# as "a lesson already known" (noop, REV 6) against ACTIVE insights.
-# Env: CRAG_ANCHOR_CAPTURE_DEDUP_SIMILARITY
-dedup_similarity = 0.92
-
-# Model used for the 'extract' role if [models].extract above is absent. Must
-# be valid for the active [llm].provider (shipped: OpenRouter).
-# Env: CRAG_ANCHOR_CAPTURE_EXTRACT_MODEL_FALLBACK
-extract_model_fallback = "deepseek/deepseek-v4-flash"
-
-# --- REV 8 (D8): in-daemon capture background task -------------------------
-# When true, the daemon runs the tailer->extractor->emit cycle itself as an
-# asyncio lifespan task (no external scheduler needed). Each cycle runs in a
-# thread (never blocks the event loop) and catches all exceptions (a broken
-# cycle never crashes the daemon). Env: CRAG_ANCHOR_CAPTURE_DAEMON_TASK_ENABLED
-daemon_task_enabled = true
-# Seconds between in-daemon capture cycles. Env: CRAG_ANCHOR_CAPTURE_DAEMON_TASK_INTERVAL_SEC
-daemon_task_interval_sec = 120
-
-# --- REV 9 §9.2: /capture/event shared-secret auth -------------------------
 # If a token is configured, POST /capture/event must carry a matching
 # X-Capture-Token header (constant-time compared) or it is rejected 401 with
 # no staging write. If NO token is configured, events are accepted (backward

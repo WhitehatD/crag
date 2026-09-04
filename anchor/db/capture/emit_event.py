@@ -1,20 +1,24 @@
 #!/usr/bin/env python
-"""I1 emitter CLI — POST a gate-failure / hook-block / CI-red event to the
+"""Emitter CLI — POST a gate-failure / hook-block / CI-red event to the
 crag-anchor capture receiver (POST /capture/event).
 
-This is the SENDING side of the closed-loop capture protocol. The receiver
-(apps/daemon/engine_daemon.py `/capture/event`) already validates + dedups +
-stages these; this wraps the existing db/capture/emit.post_capture_event()
-helper so shell hooks and CI YAMLs have ONE tiny, auth-aware, fail-soft
-entrypoint instead of hand-rolled curl calls that would each have to re-handle
-the X-Capture-Token header, daemon URL resolution, and JSON shaping.
+The receiver (apps/daemon/engine_daemon.py `/capture/event`) validates, dedups
+and stages the event; this is the one tiny, auth-aware, fail-soft entrypoint
+shell hooks and CI YAMLs call instead of hand-rolled curl that would each have
+to re-handle the X-Capture-Token header, daemon URL resolution and JSON
+shaping.
 
-House style (db/capture): NEVER raise, NEVER block the caller. A gate hook that
-emits must not fail the gate because the daemon is down — always exit 0 unless
---strict is passed. The failure the caller already hit is the important signal;
-losing the capture of it is a soft loss.
+The write is CAPABILITY-SCOPED to staging: a POST here can only ever land a
+row in `insights_staging` (quarantine), never in `insights` directly, never in
+`principles`. Promotion out of quarantine is the Disposition Engine's job
+(db/disposition.py).
 
-Usage (called by the 3 I1 taps):
+NEVER raise, NEVER block the caller. A gate hook that emits must not fail the
+gate because the daemon is down — always exit 0 unless --strict is passed. The
+failure the caller already hit is the important signal; losing the capture of
+it is a soft loss.
+
+Usage (called by the three taps):
 
   # gate failure (quality-gate hook after a MANDATORY gate fails)
   python -m capture.emit_event --source gate_failure \
@@ -38,20 +42,62 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
+import logging
+import os
 import sys
+import urllib.error
+import urllib.request
+from typing import Optional
 
 # Package-relative when run as `python -m capture.emit_event`; path-injected
 # fallback so a hook can also call it as a bare script.
 try:
-    from capture import emit as _emit
     from capture import config as _config
 except Exception:  # pragma: no cover - bare-script fallback
-    import os
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from capture import emit as _emit
     from capture import config as _config
 
+logger = logging.getLogger("crag-anchor-capture")
+
 VALID_SOURCES = {"gate_failure", "hook_block", "ci_red"}
+HTTP_TIMEOUT_SEC = 10
+
+
+def _resolve_event_token() -> str:
+    """The shared secret authenticating POST /capture/event, resolved through
+    the same file-vs-inline precedence the daemon enforces. "" means fail-open
+    (the daemon accepts unauthenticated loopback POSTs and says so)."""
+    try:
+        return str(_config.effective_event_token() or "")
+    except Exception:
+        return str(os.environ.get("CRAG_ANCHOR_CAPTURE_TOKEN", "") or "")
+
+
+def post_capture_event(daemon_url: str, source: str, payload: dict,
+                       project: Optional[str], dedup_key: str) -> dict:
+    """POST to /capture/event. Never raises — network/HTTP errors return
+    {"ok": False, "error": ...}. Sends X-Capture-Token when a shared secret is
+    configured."""
+    body = json.dumps({
+        "source": source, "payload": payload, "project": project, "dedup_key": dedup_key,
+    }).encode("utf-8")
+    url = daemon_url.rstrip("/") + "/capture/event"
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    token = _resolve_event_token()
+    if token:
+        headers["X-Capture-Token"] = token
+    req = urllib.request.Request(url, data=body, method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw)
+    except urllib.error.URLError as exc:
+        logger.warning("emit_event: POST %s failed (daemon unreachable?): %s", url, exc)
+        return {"ok": False, "error": f"network: {exc}"}
+    except Exception as exc:
+        logger.warning("emit_event: POST %s failed: %s", url, exc)
+        return {"ok": False, "error": str(exc)}
 
 
 def _daemon_url() -> str:
@@ -68,7 +114,7 @@ def _derive_dedup_key(source: str, title: str, extra: str) -> str:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Emit an I1 capture event to the crag-anchor receiver.")
+    ap = argparse.ArgumentParser(description="Emit a capture event to the crag-anchor receiver.")
     ap.add_argument("--source", required=True, choices=sorted(VALID_SOURCES))
     ap.add_argument("--project", default=None)
     ap.add_argument("--title", required=True, help="short label for the failure")
@@ -95,7 +141,7 @@ def main(argv=None) -> int:
 
     daemon_url = args.daemon_url or _daemon_url()
 
-    result = _emit.post_capture_event(
+    result = post_capture_event(
         daemon_url=daemon_url,
         source=args.source,
         payload=payload,
@@ -106,8 +152,7 @@ def main(argv=None) -> int:
     ok = bool(result.get("ok"))
     if ok:
         staged = result.get("staging_id")
-        deduped = result.get("deduped")
-        note = "deduped" if deduped else "staged"
+        note = "deduped" if result.get("deduped") else "staged"
         print(f"emit_event: {note} source={args.source} staging_id={staged}")
     else:
         print(f"emit_event: FAILED source={args.source} error={result.get('error')}",

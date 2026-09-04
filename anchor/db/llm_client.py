@@ -563,8 +563,8 @@ def get_client(provider: Optional[str] = None) -> Optional[Any]:
 #
 # These five functions have nothing to do with claims -- they are the
 # generic "pick a model + build a client for a named background role"
-# primitives, used by db/capture/run_capture.py's extract role. This is
-# their natural home: the provider-agnostic client factory.
+# primitives. This is their natural home: the provider-agnostic client
+# factory.
 # ===========================================================================
 
 # Loopback ports an interactive agent session's local proxy commonly binds.

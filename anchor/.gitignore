@@ -8,11 +8,6 @@ db/engine.db-wal
 db/engine.db-shm
 db/engine-pre-deploy-*.db
 
-# Autonomic capture watermark/rate-limit/dedup state (runtime, local only).
-db/capture-state.db
-db/capture-state.db-wal
-db/capture-state.db-shm
-
 # Capture-event shared-secret token file (never commit the secret).
 db/.capture-token
 .capture-token

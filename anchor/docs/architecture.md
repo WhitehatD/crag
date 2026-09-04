@@ -127,12 +127,12 @@ provider directly (§6).
   — then lifecycle resolution (new / update / supersede / noop against
   near-duplicates). Non-clean writes route to `insights_staging`, not the
   corpus.
-- **Capture pipeline** (`db/capture/`): an autonomic tailer reads agent
-  transcript files (watermark + rate-limit + dedup state in
-  `capture-state.db`), an extractor LLM (`extract` role) mines candidate
-  lessons, and `emit.py` posts them to `POST /capture/event` (optional
-  shared-secret token auth). Everything lands in staging — **capture never
-  writes the corpus directly**.
+- **Capture events** (`db/capture/`): a gate failure, a blocked hook or a red
+  CI job is pushed to `POST /capture/event` by the thing that hit it, via the
+  `emit_event.py` CLI (optional shared-secret token auth). Events land in
+  staging — **capture never writes the corpus directly**. Nothing tails a
+  transcript, runs on a timer, or asks a model what a session meant; the agent
+  builds the ledger (THE-LOOP §14).
 - **Disposition engine** (`db/disposition.py`, migrations 031–033): every
   staging row is a proposed state transition with a policy tier:
   - **T0 auto** — clean provenance, executes automatically, logged.
