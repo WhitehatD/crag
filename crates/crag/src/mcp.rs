@@ -231,6 +231,23 @@ mod tests {
     }
 
     #[test]
+    fn the_agent_surface_is_exactly_the_daemons_five_calls() {
+        // §8 is the AGENT's vocabulary, not the daemon's route table. The
+        // daemon also serves /health and /reconcile — one asks which ledger is
+        // open, the other is how a session-start hook asks what git woke — and
+        // neither is a thing an agent may call. This holds the two apart in
+        // both directions: every declared tool is one of the five calls, and
+        // no harness-internal route ever becomes a tool.
+        let names: Vec<String> =
+            tool_defs().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        let calls: Vec<&str> = crate::daemon::CALLS.iter().map(|(_, name)| *name).collect();
+        assert_eq!(names, calls, "the agent surface drifted from the daemon's five calls");
+        for internal in ["health", "reconcile"] {
+            assert!(!names.iter().any(|n| n == internal), "{internal} leaked into the tools");
+        }
+    }
+
+    #[test]
     fn calling_an_unknown_tool_is_a_tool_error_not_a_protocol_error() {
         let req = json!({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
