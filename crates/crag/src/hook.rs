@@ -20,6 +20,7 @@
 use crate::harness::{self, Event, Harness, Incoming};
 use anyhow::Result;
 use crag_core::store::{DeviceRoots, Store};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -235,6 +236,11 @@ fn detect_from_payload(v: &serde_json::Value) -> Harness {
 
 /// A repository crag is reconciling, and where it sits.
 struct Reconciled {
+    root: PathBuf,
+    lane: String,
+    /// HEAD at the moment this repository was scanned — the value that
+    /// becomes the new watermark once every selected check has been asked.
+    head: String,
     changed: Vec<String>,
     changeset: crag_core::ChangeSet,
 }
@@ -279,9 +285,7 @@ fn repos_to_reconcile(store: &Store, here: &Standing) -> Result<Vec<Reconciled>>
         let lane = crag_core::lane_binding(Some(&root));
         let since = store.watermark(&lane)?.map(|w| w.commit);
         let (changed, head) = crag_core::changed_since(&root, since.as_deref());
-        if head.is_none() {
-            continue;
-        }
+        let Some(head) = head else { continue };
 
         // git marks an embedded repository with a trailing slash and stops
         // there. That entry is the signal to go and ask it directly.
@@ -297,7 +301,7 @@ fn repos_to_reconcile(store: &Store, here: &Standing) -> Result<Vec<Reconciled>>
 
         let anchor = crag_core::anchor_for(&root);
         let changeset = crag_core::ChangeSet::new(&root, &changed, anchor, project);
-        out.push(Reconciled { changed, changeset });
+        out.push(Reconciled { root, lane, head, changed, changeset });
     }
     Ok(out)
 }
@@ -311,10 +315,16 @@ fn session_start(store: &Store, here: &Standing) -> Result<String> {
     }
 
     let checks = store.live_checks()?;
-    let mut selected = Vec::new();
+    // Grouped BY REPO, because the ask and the watermark advance are a unit
+    // per repository: a repo whose checks were not all asked must not have
+    // its watermark moved, or the file that caused a check to error would
+    // stop being reported ever again.
+    let mut request = Vec::new();
+    let mut labels: HashMap<i64, String> = HashMap::new();
     let mut moved = 0usize;
     for repo in &repos {
         moved += repo.changed.len();
+        let mut ids = Vec::new();
         for check in &checks {
             let check_project = check.spec.project().map(str::to_string);
             let picked = if crag_core::trigger::fingerprint_is_surface(check.kind) {
@@ -328,29 +338,101 @@ fn session_start(store: &Store, here: &Standing) -> Result<String> {
             } else {
                 false
             };
-            if picked && !selected.iter().any(|c: &&crag_core::store::Check| c.id == check.id) {
-                selected.push(check);
+            if picked {
+                ids.push(check.id);
+                labels.entry(check.id).or_insert_with(|| check.label.clone());
             }
+        }
+        if !ids.is_empty() {
+            request.push((repo, ids));
         }
     }
 
-    if selected.is_empty() {
+    if request.is_empty() {
         return Ok(String::new());
     }
+    let total_selected: usize = request.iter().map(|(_, ids)| ids.len()).sum();
     let where_ = if repos.len() > 1 {
         format!("{} repositories", repos.len())
     } else {
         here.describe()
     };
-    let mut out = format!(
-        "crag: {moved} file(s) moved in {where_} since this checkout was last looked at; \
-         {} question(s) read something that moved.\n",
-        selected.len()
-    );
-    for check in selected.iter().take(12) {
-        out.push_str(&format!("  #{} {}\n", check.id, check.label));
+
+    match reconcile_via_daemon(&request) {
+        Some(news) if news.is_empty() => {
+            // Everything asked came back `same` or `baseline` — the ordinary
+            // case, and worth exactly one quiet line: the watermark moved,
+            // nothing needs the agent's eye.
+            Ok(format!(
+                "crag: {moved} file(s) moved in {where_}; {total_selected} question(s) \
+                 re-checked, all consistent.\n"
+            ))
+        }
+        Some(news) => {
+            let mut out = format!(
+                "crag: {moved} file(s) moved in {where_}; {} of {total_selected} question(s) \
+                 changed answer.\n",
+                news.len()
+            );
+            for (id, state) in news.iter().take(12) {
+                let label = labels.get(id).map(String::as_str).unwrap_or("?");
+                out.push_str(&format!("  ({state}) #{id} {label}\n"));
+            }
+            Ok(out)
+        }
+        None => {
+            // The daemon is down. Say what moved, name what is outstanding,
+            // and do NOT pretend the watermark advanced — it did not, so the
+            // very next session-start with a daemon up will ask exactly this
+            // again rather than skipping the gap silently.
+            let mut out = format!(
+                "crag: {moved} file(s) moved in {where_}; {total_selected} question(s) read \
+                 something that moved (daemon down — NOT re-checked, watermark not advanced):\n"
+            );
+            for (id, label) in labels.iter().take(12) {
+                out.push_str(&format!("  #{id} {label}\n"));
+            }
+            Ok(out)
+        }
     }
-    Ok(out)
+}
+
+/// Ask the daemon to reconcile, or `None` if it is not there.
+///
+/// Never an error: a session-start hook that cannot reach the daemon still
+/// has to let the session start.
+fn reconcile_via_daemon(request: &[(&Reconciled, Vec<i64>)]) -> Option<Vec<(i64, String)>> {
+    let repos: Vec<serde_json::Value> = request
+        .iter()
+        .map(|(repo, ids)| {
+            serde_json::json!({
+                "lane": repo.lane,
+                "repo_path": repo.root.to_string_lossy().replace('\\', "/"),
+                "head": repo.head,
+                "check_ids": ids,
+            })
+        })
+        .collect();
+    let resp = ureq::post("http://127.0.0.1:8786/reconcile")
+        // Reconciling can ask a real filesystem or git each check touches;
+        // give it room, but a session must still start within a human's
+        // patience even if the daemon is thrashing.
+        .timeout(std::time::Duration::from_secs(10))
+        .send_json(serde_json::json!({ "repos": repos }))
+        .ok()?;
+    let v: serde_json::Value = resp.into_json().ok()?;
+    if !v["ok"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    Some(
+        v["news"]
+            .as_array()?
+            .iter()
+            .filter_map(|n| {
+                Some((n["check_id"].as_i64()?, n["state"].as_str()?.to_string()))
+            })
+            .collect(),
+    )
 }
 
 /// What is worth putting in front of the agent, given what it just asked.

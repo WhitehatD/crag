@@ -233,6 +233,43 @@ impl Store {
     /// are different vantages that can be checked out at different revisions
     /// entirely, so "since when" is inherently a fact about ONE checkout. A
     /// renamed directory keeps its watermark, exactly as it keeps its lane.
+    /// Record where this checkout has now been looked at, so the same commit
+    /// range is never reported twice.
+    ///
+    /// Takes its OWN connection rather than the read-only one this type holds,
+    /// which keeps every write in crag visible at its call site instead of
+    /// hidden behind a reader. Idempotent: one row per lane, replaced.
+    ///
+    /// Advancing is the half of the trigger that makes it a trigger. Without
+    /// it, "what moved since we last looked" is answered against a watermark
+    /// that never moves, so every session re-reports the same files forever
+    /// and the report stops meaning anything.
+    pub fn set_watermark(
+        conn: &Connection,
+        lane_id: &str,
+        repo_path: &Path,
+        commit: &str,
+    ) -> Result<()> {
+        if lane_id.is_empty() || commit.is_empty() {
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT INTO git_watermarks (lane_id, repo_path, commit_sha, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(lane_id) DO UPDATE SET
+                 repo_path  = excluded.repo_path,
+                 commit_sha = excluded.commit_sha,
+                 updated_at = excluded.updated_at",
+            rusqlite::params![
+                lane_id,
+                repo_path.to_string_lossy().replace('\\', "/"),
+                commit,
+                crate::record::utcnow_iso(),
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn watermark(&self, lane_id: &str) -> Result<Option<Watermark>> {
         if lane_id.is_empty() {
             return Ok(None);
@@ -339,6 +376,99 @@ impl DeviceRoots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ledger of its own per test. Tests run in parallel THREADS of one
+    /// process, so a shared directory keyed only on the pid has every test
+    /// wiping every other test's ledger out from under it.
+    fn ledger(tag: &str) -> (std::path::PathBuf, Connection) {
+        let dir =
+            std::env::temp_dir().join(format!("crag-watermark-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        let conn = Connection::open(&db).unwrap();
+        crate::schema::ensure(&conn).unwrap();
+        (db, conn)
+    }
+
+    #[test]
+    fn a_fresh_lane_has_no_watermark() {
+        let (db, _write) = ledger("fresh");
+        let store = Store::open_readonly(&db).unwrap();
+        assert_eq!(store.watermark("some-lane").unwrap(), None);
+        assert_eq!(store.watermark("").unwrap(), None);
+    }
+
+    #[test]
+    fn setting_the_watermark_is_what_makes_it_readable() {
+        // The whole point: nothing advances a lane's watermark except this
+        // call. Without it, `changed_since` is asked against a commit that
+        // never moves and the same range is reported every session forever.
+        let (db, write) = ledger("set");
+        Store::set_watermark(&write, "lane-a", Path::new("/repo"), "abc123").unwrap();
+        let store = Store::open_readonly(&db).unwrap();
+        let w = store.watermark("lane-a").unwrap().unwrap();
+        assert_eq!(w.commit, "abc123");
+        assert_eq!(w.repo_path.as_deref(), Some("/repo"));
+    }
+
+    #[test]
+    fn setting_it_again_replaces_rather_than_accumulates() {
+        let (_db, write) = ledger("replace");
+        Store::set_watermark(&write, "lane-a", Path::new("/repo"), "commit-1").unwrap();
+        Store::set_watermark(&write, "lane-a", Path::new("/repo"), "commit-2").unwrap();
+        let n: i64 =
+            write.query_row("SELECT COUNT(*) FROM git_watermarks", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "one row per lane, not a history");
+        let commit: String = write
+            .query_row(
+                "SELECT commit_sha FROM git_watermarks WHERE lane_id = 'lane-a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(commit, "commit-2");
+    }
+
+    #[test]
+    fn two_lanes_advance_independently() {
+        // Two checkouts of one project are different vantages that can sit at
+        // different revisions entirely — advancing one must never touch the
+        // other's watermark.
+        let (_db, write) = ledger("two-lanes");
+        Store::set_watermark(&write, "lane-a", Path::new("/a"), "commit-a").unwrap();
+        Store::set_watermark(&write, "lane-b", Path::new("/b"), "commit-b").unwrap();
+        let n: i64 =
+            write.query_row("SELECT COUNT(*) FROM git_watermarks", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn a_blank_lane_or_commit_is_never_written() {
+        // A caller that could not resolve a lane or a HEAD must not be able to
+        // silently mint a watermark for an empty key — that key would then
+        // match nothing real and sit in the table forever, answering nothing.
+        let (_db, write) = ledger("blank");
+        Store::set_watermark(&write, "", Path::new("/repo"), "abc").unwrap();
+        Store::set_watermark(&write, "lane-a", Path::new("/repo"), "").unwrap();
+        let n: i64 =
+            write.query_row("SELECT COUNT(*) FROM git_watermarks", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn a_windows_repo_path_is_stored_forward_slash() {
+        let (_db, write) = ledger("winpath");
+        Store::set_watermark(&write, "lane-a", Path::new(r"D:\playground\crag"), "abc").unwrap();
+        let path: String = write
+            .query_row(
+                "SELECT repo_path FROM git_watermarks WHERE lane_id = 'lane-a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(path, "D:/playground/crag");
+    }
 
     #[test]
     fn a_root_that_is_not_a_directory_here_does_not_resolve() {

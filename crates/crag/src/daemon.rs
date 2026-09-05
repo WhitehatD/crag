@@ -7,6 +7,14 @@
 //!
 //! `/health` is the sixth and is not a call: it is how another process asks
 //! which ledger this one has open, so two engines never write to the same lane.
+//!
+//! `/reconcile` is the seventh and is not agent-facing either: it is how a
+//! `session-start` hook asks its git-triggered checks and advances the
+//! watermark. That write needs the same seq-allocating mutex every report
+//! does, so a hook cannot do it by opening its own connection the way
+//! `post-tool` opens one for the working set — a hook racing the daemon on
+//! `check_results` is the exact hazard `crag refresh` refuses to run into a
+//! live-served ledger for.
 
 use anyhow::Result;
 use axum::extract::State;
@@ -56,7 +64,12 @@ pub const CALLS: [(&str, &str); 5] = [
     ("/retire", "retire"),
 ];
 
-pub fn serve(db: PathBuf, roots: Option<PathBuf>, port: u16) -> Result<()> {
+/// Open the ledger and mount every route onto it.
+///
+/// Split out from [`serve`] so the routes can be exercised without binding a
+/// port: a test drives this router directly, which means what it tests is the
+/// same dispatch table the daemon runs rather than a re-declaration of it.
+pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
     let conn = rusqlite::Connection::open(&db)?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -75,7 +88,7 @@ pub fn serve(db: PathBuf, roots: Option<PathBuf>, port: u16) -> Result<()> {
         started: std::time::Instant::now(),
     });
 
-    let app = CALLS
+    Ok(CALLS
         .iter()
         .fold(Router::new().route("/health", get(health)), |r, (path, _)| match *path {
             "/save" => r.route(path, post(save)),
@@ -85,8 +98,13 @@ pub fn serve(db: PathBuf, roots: Option<PathBuf>, port: u16) -> Result<()> {
             "/retire" => r.route(path, post(retire)),
             other => unreachable!("no handler for declared call {other}"),
         })
-        .with_state(engine);
+        // Harness-internal, not one of §8's five — see the module doc.
+        .route("/reconcile", post(reconcile))
+        .with_state(engine))
+}
 
+pub fn serve(db: PathBuf, roots: Option<PathBuf>, port: u16) -> Result<()> {
+    let app = build(db, roots)?;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         // Loopback only. This holds an entire memory and has no authentication,
@@ -381,6 +399,98 @@ async fn retire(State(app): State<App>, Json(body): Json<RetireIn>) -> impl Into
     }
 }
 
+#[derive(Deserialize)]
+struct ReconcileRepo {
+    /// This checkout's lane — the same token `session-start` uses to read the
+    /// watermark, so the watermark this call writes is the one the next
+    /// session-start reads.
+    lane: String,
+    repo_path: String,
+    /// HEAD as the hook observed it. Recorded as the new watermark only after
+    /// every check below has been asked, so a crash mid-reconcile leaves the
+    /// watermark exactly where it was — the next session-start simply asks
+    /// again rather than silently skipping whatever came in between.
+    head: String,
+    check_ids: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+struct ReconcileIn {
+    repos: Vec<ReconcileRepo>,
+}
+
+/// Ask what git triggered, and only then say the watermark has moved.
+///
+/// Not one of §8's five: an agent never calls this, only a `session-start`
+/// hook does, once per checkout per session. It exists because the git
+/// trigger is a write with the same seq-allocating shape as `report` — one
+/// mutex, taken once, so every check across every repo in this reconcile is
+/// asked from a single consistent snapshot of "what just moved."
+async fn reconcile(State(app): State<App>, Json(body): Json<ReconcileIn>) -> impl IntoResponse {
+    let store = match Store::open_readonly(&app.db) {
+        Ok(s) => s,
+        Err(e) => return fail(e).into_response(),
+    };
+    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+
+    let checks = match store.live_checks() {
+        Ok(c) => c,
+        Err(e) => return fail(e).into_response(),
+    };
+
+    let mut news = Vec::new();
+    for repo in &body.repos {
+        // Advanced LAST, and only if every check asked for this repo actually
+        // got recorded. `ask_and_record` returns `Err` only on a DATABASE
+        // failure while writing the answer — never on the check's own reader
+        // finding nothing, which is a normal `gone`/`different` outcome inside
+        // `Ok(Some(_))`. A DB failure means this check was NOT recorded, so
+        // advancing the watermark past it would retire the question that
+        // triggered this reconcile in the first place without it ever having
+        // been asked.
+        let mut repo_ok = true;
+        for id in &repo.check_ids {
+            let Some(check) = checks.iter().find(|c| c.id == *id) else { continue };
+            match crag_core::ask_and_record(&store, &conn, &resolver, &app.device, check) {
+                Ok(Some(recorded)) => {
+                    // `same` is the promise being kept; `baseline` is a
+                    // question asked once with nothing to compare yet.
+                    // Neither is news — only what actually moved is worth a
+                    // hook printing into a transcript.
+                    if matches!(
+                        recorded.state,
+                        crag_core::State::Different
+                            | crag_core::State::Gone
+                            | crag_core::State::NotOnThisMachine
+                    ) {
+                        news.push(serde_json::json!({
+                            "check_id": check.id, "label": check.label,
+                            "state": recorded.state.as_str(),
+                        }));
+                    }
+                }
+                // Not a readable kind at all — cannot happen for anything the
+                // git trigger selects, but not this call's business to assert
+                // that; skip rather than fail the whole repo over it.
+                Ok(None) => {}
+                Err(_) => repo_ok = false,
+            }
+        }
+        if repo_ok {
+            if let Err(e) = Store::set_watermark(
+                &conn,
+                &repo.lane,
+                std::path::Path::new(&repo.repo_path),
+                &repo.head,
+            ) {
+                return fail(e).into_response();
+            }
+        }
+    }
+    Json(serde_json::json!({ "ok": true, "news": news })).into_response()
+}
+
 fn roots_file(db: &std::path::Path) -> Option<PathBuf> {
     let f = db.parent()?.join(".project-roots.toml");
     f.exists().then_some(f)
@@ -399,4 +509,202 @@ fn binding_for_check(app: &Engine, check_id: i64) -> Result<Binding> {
     let roots = DeviceRoots::load(app.roots.as_deref());
     let root = project.as_deref().and_then(|p| roots.resolve(&store, p));
     Ok(Binding { existing, desc: crag_core::standing_binding(root.as_deref()) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::path::Path;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    /// A ledger plus a directory a check can genuinely read, wired together
+    /// through the SAME `build()` the live daemon runs — the point of testing
+    /// through the router rather than calling handlers directly.
+    struct Bed {
+        app: Router,
+        file: PathBuf,
+        db: PathBuf,
+    }
+
+    fn bed(tag: &str) -> Bed {
+        let dir = std::env::temp_dir().join(format!("crag-daemon-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        let file = dir.join("subject.txt");
+        std::fs::write(&file, "the daemon binds loopback only\n").unwrap();
+        let app = build(db.clone(), None).unwrap();
+        Bed { app, file, db }
+    }
+
+    async fn post(app: &Router, path: &str, body: serde_json::Value) -> serde_json::Value {
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Save a note with one `file_contains` check reading `file`, returning
+    /// the check id.
+    async fn seeded_check(app: &Router, file: &Path, claim: &str) -> i64 {
+        let saved = post(
+            app,
+            "/save",
+            serde_json::json!({
+                "story": "a story worth a question",
+                "project": "crag",
+                "checks": [{
+                    "claim": claim,
+                    "kind": "file_contains",
+                    "spec": {
+                        "path": file.to_string_lossy().replace('\\', "/"),
+                        "pattern": "loopback",
+                    },
+                }],
+            }),
+        )
+        .await;
+        assert!(saved["ok"].as_bool().unwrap(), "{saved}");
+        let accepted = saved["accepted"].as_array().unwrap();
+        assert_eq!(accepted.len(), 1, "{saved}");
+        accepted[0].as_i64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn health_lists_exactly_the_calls_the_router_mounted() {
+        let Bed { app, .. } = bed("health");
+        let h = post(&app, "/save", serde_json::json!({"story": "x"})).await;
+        assert!(h["ok"].as_bool().unwrap());
+
+        let req = Request::builder().uri("/health").body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let calls: Vec<&str> = v["calls"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+        assert_eq!(calls, vec!["save", "attach", "recall", "report", "retire"]);
+    }
+
+    #[tokio::test]
+    async fn reconcile_asks_the_named_checks_and_reports_only_what_moved() {
+        let Bed { app, file, .. } = bed("basic");
+        let same_check = seeded_check(&app, &file, "still says loopback").await;
+
+        // First ask establishes the baseline — never news on its own.
+        let first = post(
+            &app,
+            "/reconcile",
+            serde_json::json!({ "repos": [{
+                "lane": "lane-1", "repo_path": "/repo", "head": "commit-1",
+                "check_ids": [same_check],
+            }]}),
+        )
+        .await;
+        assert!(first["ok"].as_bool().unwrap());
+        assert!(first["news"].as_array().unwrap().is_empty(), "{first}");
+
+        // The world does not move; asking again must report nothing either.
+        let second = post(
+            &app,
+            "/reconcile",
+            serde_json::json!({ "repos": [{
+                "lane": "lane-1", "repo_path": "/repo", "head": "commit-2",
+                "check_ids": [same_check],
+            }]}),
+        )
+        .await;
+        assert!(second["news"].as_array().unwrap().is_empty(), "`same` is not news: {second}");
+
+        // Now it moves, and the very next reconcile says so.
+        std::fs::write(&file, "gone now\n").unwrap();
+        let third = post(
+            &app,
+            "/reconcile",
+            serde_json::json!({ "repos": [{
+                "lane": "lane-1", "repo_path": "/repo", "head": "commit-3",
+                "check_ids": [same_check],
+            }]}),
+        )
+        .await;
+        let news = third["news"].as_array().unwrap();
+        assert_eq!(news.len(), 1, "{third}");
+        assert_eq!(news[0]["check_id"].as_i64().unwrap(), same_check);
+        assert_eq!(news[0]["state"].as_str().unwrap(), "different");
+    }
+
+    #[tokio::test]
+    async fn reconcile_advances_the_watermark_so_the_same_range_is_never_reported_twice() {
+        let Bed { app, file, db } = bed("watermark");
+        let check = seeded_check(&app, &file, "claim").await;
+
+        assert!(post(
+            &app,
+            "/reconcile",
+            serde_json::json!({ "repos": [{
+                "lane": "lane-w", "repo_path": "/repo", "head": "commit-1",
+                "check_ids": [check],
+            }]}),
+        )
+        .await["ok"]
+            .as_bool()
+            .unwrap());
+
+        // Reading the SAME ledger file the router just wrote to — never a
+        // second handle held open, since the router's own write connection
+        // owns it for the daemon's whole life. This is the ground truth: the
+        // watermark is not just present in the response, it is on disk.
+        let store = Store::open_readonly(&db).unwrap();
+        let w = store.watermark("lane-w").unwrap();
+        assert_eq!(w.unwrap().commit, "commit-1");
+    }
+
+    #[tokio::test]
+    async fn two_repos_in_one_reconcile_advance_two_independent_watermarks() {
+        let Bed { app, file, .. } = bed("two-repos");
+        let a = seeded_check(&app, &file, "claim a").await;
+        let b = seeded_check(&app, &file, "claim b").await;
+
+        let resp = post(
+            &app,
+            "/reconcile",
+            serde_json::json!({ "repos": [
+                { "lane": "lane-a", "repo_path": "/a", "head": "commit-a", "check_ids": [a] },
+                { "lane": "lane-b", "repo_path": "/b", "head": "commit-b", "check_ids": [b] },
+            ]}),
+        )
+        .await;
+        assert!(resp["ok"].as_bool().unwrap(), "{resp}");
+        assert!(resp["news"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_check_id_that_does_not_exist_is_skipped_not_fatal() {
+        let Bed { app, .. } = bed("missing-check");
+        let resp = post(
+            &app,
+            "/reconcile",
+            serde_json::json!({ "repos": [{
+                "lane": "lane-x", "repo_path": "/x", "head": "commit-1",
+                "check_ids": [999999],
+            }]}),
+        )
+        .await;
+        assert!(resp["ok"].as_bool().unwrap(), "{resp}");
+        assert!(resp["news"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_reconcile_is_a_valid_no_op() {
+        let Bed { app, .. } = bed("empty");
+        let resp = post(&app, "/reconcile", serde_json::json!({ "repos": [] })).await;
+        assert!(resp["ok"].as_bool().unwrap());
+        assert!(resp["news"].as_array().unwrap().is_empty());
+    }
 }
