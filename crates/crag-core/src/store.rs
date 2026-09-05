@@ -70,6 +70,14 @@ impl Store {
         &self.path
     }
 
+    /// The read-only handle, for callers that need to run a query this type
+    /// does not wrap. Read-only by construction — a caller that needs to write
+    /// must open its own connection, which is what keeps the single-writer
+    /// discipline visible at every call site rather than assumed.
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Every check that has not been retired. A retired check is never offered
     /// again, but every result it ever recorded stays exactly where it is —
     /// retiring is not a delete.
@@ -114,6 +122,12 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// The live checks of ONE note — what gets asked when that note is
+    /// delivered.
+    pub fn live_checks_for(&self, insight_id: i64) -> Result<Vec<Check>> {
+        Ok(self.live_checks()?.into_iter().filter(|c| c.insight_id == insight_id).collect())
     }
 
     /// Every lane bound to a check.

@@ -386,9 +386,28 @@ fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String>
         names.iter().map(|p| Some(p.as_str())).collect()
     };
 
-    let mut hits: Vec<crag_core::Hit> = Vec::new();
+    // THROUGH THE DAEMON when it is up, because the daemon is the only writer
+    // and refresh-on-delivery is a write: it asks each delivered note's local
+    // checks at the moment of delivery. Recalling straight from the file would
+    // hand over a story with whatever its checks last said, which is precisely
+    // the stale-but-looks-verified case crag exists to prevent.
+    let mut hits: Vec<Delivered> = Vec::new();
+    let mut refreshed = true;
     for scope in scopes {
-        for hit in crag_core::recall(&conn, query, scope, 3)? {
+        let batch = match recall_via_daemon(query, scope, 3) {
+            Some(b) => b,
+            None => {
+                // The daemon is down. Deliver anyway — a session without crag
+                // is worse than a session with an unrefreshed memory — and say
+                // so, so nothing here is mistaken for a fresh answer.
+                refreshed = false;
+                crag_core::recall(&conn, query, scope, 3)?
+                    .into_iter()
+                    .map(|h| Delivered { id: h.id, project: h.project, content: h.content, score: h.score, checks: Vec::new() })
+                    .collect()
+            }
+        };
+        for hit in batch {
             if !hits.iter().any(|h| h.id == hit.id) {
                 hits.push(hit);
             }
@@ -402,13 +421,67 @@ fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String>
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
     hits.truncate(4);
 
-    let mut out = String::from("crag remembers:\n");
+    let mut out = String::from(if refreshed {
+        "crag remembers:\n"
+    } else {
+        "crag remembers (daemon down — these were NOT re-checked just now):\n"
+    });
     for h in &hits {
         let head: String = h.content.chars().take(240).collect();
         let scope = h.project.as_deref().map(|p| format!("{p}/")).unwrap_or_default();
         out.push_str(&format!("  [{scope}#{}] {head}\n", h.id));
+        // Only what needs the agent's eye. `same` is the promise being kept,
+        // and `baseline` is a question asked once with nothing yet to compare
+        // — neither is news, and printing them would bury the one that is.
+        for c in h.checks.iter().filter(|c| NEWS.contains(&c.state.as_str())) {
+            let reply = c.reply.as_deref().unwrap_or("");
+            out.push_str(&format!("      ({}) {} — {}\n", c.state, c.label, reply));
+        }
     }
     Ok(out)
+}
+
+/// The states worth interrupting for. Everything else is crag working.
+const NEWS: [&str; 4] = ["different", "gone", "not_on_this_machine", "needs_the_agent"];
+
+/// One note as the daemon delivers it: the story, and what its checks last
+/// said — including anything the daemon just re-asked on the way out.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct Delivered {
+    id: i64,
+    #[serde(default)]
+    project: Option<String>,
+    content: String,
+    #[serde(default)]
+    score: f64,
+    #[serde(default)]
+    checks: Vec<DeliveredCheck>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct DeliveredCheck {
+    label: String,
+    state: String,
+    #[serde(default)]
+    reply: Option<String>,
+}
+
+/// Ask the daemon, or `None` if it is not there. Never an error: a hook whose
+/// job is to add context does not fail the session when it cannot.
+fn recall_via_daemon(query: &str, project: Option<&str>, limit: usize) -> Option<Vec<Delivered>> {
+    let body = serde_json::json!({ "query": query, "project": project, "limit": limit });
+    let resp = ureq::post("http://127.0.0.1:8786/recall")
+        // A prompt hook sits between the user pressing enter and the model
+        // seeing anything. A budget here is not an optimisation, it is the
+        // difference between help and a hang.
+        .timeout(std::time::Duration::from_secs(3))
+        .send_json(body)
+        .ok()?;
+    let v: serde_json::Value = resp.into_json().ok()?;
+    if !v["ok"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    serde_json::from_value(v["hits"].clone()).ok()
 }
 
 /// Record what the agent just touched.

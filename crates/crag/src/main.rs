@@ -293,12 +293,8 @@ fn refresh(argv: &[String]) -> Result<()> {
 
     let store = Store::open_readonly(&args.db)?;
     let roots_file = args.roots.clone().or_else(|| default_roots_file(&args.db));
-    let resolver = CachedRoots {
-        store: &store,
-        device: DeviceRoots::load(roots_file.as_deref()),
-        cache: HashMap::new().into(),
-    };
-    let ctx = ExecContext { resolve_root: &resolver };
+    let resolver =
+        crag_core::CachedRoots::new(&store, DeviceRoots::load(roots_file.as_deref()));
 
     let checks: Vec<_> = store
         .live_checks()?
@@ -316,43 +312,11 @@ fn refresh(argv: &[String]) -> Result<()> {
     let mut written = 0usize;
 
     for check in &checks {
-        let result = match check.kind {
-            Kind::FileContains => reader::file_contains(&check.spec, &ctx),
-            Kind::ConfigKey => reader::config_key(&check.spec, &ctx),
-            Kind::GitHistory => reader::git_history(&check.spec, &ctx),
-            Kind::Port => reader::port(&check.spec),
-            Kind::Http => reader::http(&check.spec),
-            Kind::CommandOutput | Kind::Judged => continue,
+        let Some(recorded) =
+            crag_core::ask_and_record(&store, &conn, &resolver, &device, check)?
+        else {
+            continue;
         };
-
-        // Land in the SAME lane the existing history is in, so the comparison
-        // stays continuous. A check with no lane yet gets one minted.
-        // THE EXISTING LANE, whatever it is called. A lane is minted once and
-        // then FOUND — its binding is whatever was recorded when this check was
-        // first bound, including the labels an older engine used ("local",
-        // "migrated from v2 assertions substrate"). Recomputing a binding from
-        // the project instead mints a second lane beside the first and restarts
-        // the comparison at baseline: measured here as 129 new lanes and 43
-        // extra baselines across 200 checks. Only a check with no lane at all
-        // gets one, bound to the checkout its project resolves to.
-        let binding = crag_core::record::Binding {
-            existing: store.lanes_for(check.id)?.first().map(|l| l.id),
-            desc: crag_core::standing_binding(
-                check.spec.project().and_then(|p| resolver.root_for(p)).as_deref(),
-            ),
-        };
-        let lane_id = crag_core::lane_for(&conn, check.id, &device, &binding)?;
-
-        let recorded = crag_core::record_result(
-            &conn,
-            check.id,
-            lane_id,
-            &result,
-            // crag read it itself. The observer grades; the claimant never does.
-            crag_core::Grade::Measured,
-            &crag_core::World::default(),
-            &crag_core::Session::default(),
-        )?;
         *counts.entry(recorded.state.as_str()).or_default() += 1;
         written += 1;
     }
@@ -752,6 +716,41 @@ fn own_exe() -> Result<String> {
     Ok(s)
 }
 
+/// Where the bridge looks for the engine. One machine, one daemon, one port.
+const DAEMON_URL: &str = "http://127.0.0.1:8786";
+
+/// Whether whatever answers on this URL can be asked crag's five calls.
+///
+/// A capability handshake, not a version check: `/health` lists the calls the
+/// daemon actually put on its router, and this asks whether the five are among
+/// them. Something else answering on the port — an older engine, another
+/// product — reports as exactly that, and the caller can decline rather than
+/// register a bridge that will 404 on every write.
+fn daemon_speaks_the_five_calls(url: &str) -> std::result::Result<(), String> {
+    let resp = ureq::get(&format!("{url}/health"))
+        .timeout(std::time::Duration::from_millis(1500))
+        .call()
+        .map_err(|_| format!("{url} is not answering — start it with `crag daemon`"))?;
+    let body: serde_json::Value =
+        resp.into_json().map_err(|_| format!("{url}/health did not return JSON"))?;
+    let spoken: Vec<&str> =
+        body["calls"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+    let missing: Vec<&str> = daemon::CALLS
+        .iter()
+        .map(|(_, name)| *name)
+        .filter(|n| !spoken.contains(n))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let who = body["engine"].as_str().unwrap_or("something else");
+    Err(format!(
+        "{url} is answering, but as {who} — it does not offer {}. \
+         Not registering the MCP bridge against it.",
+        missing.join(", ")
+    ))
+}
+
 /// Attach crag to this machine.
 ///
 /// Machine-level and idempotent: hooks install once into each harness's USER
@@ -809,6 +808,19 @@ fn init(argv: &[String]) -> Result<()> {
     }
     println!("binary      {exe}");
 
+    // An MCP registration points a harness at a bridge that will only ever
+    // reach ONE daemon. Registering without asking whether that daemon can
+    // answer the five calls is how a session ends up with working reads and
+    // silently dead writes — the registration looks attached, the bridge
+    // starts, and every save 404s. So ask first, and say so when the answer
+    // is no. Reads capability, never a version or an engine name: a future
+    // engine that answers the five calls is a fine thing to register against.
+    let speaks = daemon_speaks_the_five_calls(DAEMON_URL);
+    match &speaks {
+        Ok(()) => println!("daemon      {DAEMON_URL} answers the five calls"),
+        Err(why) => println!("daemon      {why}"),
+    }
+
     let mut attached = 0usize;
     for h in harness::Harness::ALL {
         if !h.is_present(&home) {
@@ -828,10 +840,15 @@ fn init(argv: &[String]) -> Result<()> {
             }
             Err(e) => println!("  {:<12} SKIPPED: {e}", h.name()),
         }
-        match harness::register_mcp(h, &home, &exe, "http://127.0.0.1:8786") {
-            Ok(Some(path)) => println!("  {:<12} mcp registered in {}", h.name(), path.display()),
-            Ok(None) => {}
-            Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
+        match &speaks {
+            Err(why) => println!("  {:<12} mcp SKIPPED: {why}", h.name()),
+            Ok(()) => match harness::register_mcp(h, &home, &exe, DAEMON_URL) {
+                Ok(Some(path)) => {
+                    println!("  {:<12} mcp registered in {}", h.name(), path.display())
+                }
+                Ok(None) => {}
+                Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
+            },
         }
     }
 

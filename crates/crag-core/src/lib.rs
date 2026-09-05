@@ -13,6 +13,7 @@
 //! * it never DECIDES a judgment — that is the agent's; crag owns no model
 //! * it never CONCLUDES — no verdicts, no pass/fail, no truth states
 
+pub mod ask;
 pub mod author;
 pub mod config;
 pub mod identity;
@@ -28,6 +29,7 @@ pub mod spec;
 pub mod store;
 pub mod trigger;
 
+pub use ask::{ask_and_record, deliver_checks, CachedRoots};
 pub use author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
 pub use identity::{anchor_for, changed_since, decompose, device_id, head_commit, lane_binding,
                    standing_binding};

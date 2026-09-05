@@ -40,6 +40,22 @@ pub struct Engine {
 
 type App = Arc<Engine>;
 
+/// §8's five calls: the route, and the name a caller knows it by.
+///
+/// One list, read by BOTH the router and `/health`. That is what makes the
+/// health reply a real capability handshake rather than a claim: a caller that
+/// finds a name here can call it, because the same array put the handler on
+/// the router. Another engine answering on this port and lacking these names
+/// is a different engine, and a client can say so instead of discovering it
+/// one 404 at a time.
+pub const CALLS: [(&str, &str); 5] = [
+    ("/save", "save"),
+    ("/attach", "attach"),
+    ("/recall", "recall"),
+    ("/report", "report"),
+    ("/retire", "retire"),
+];
+
 pub fn serve(db: PathBuf, roots: Option<PathBuf>, port: u16) -> Result<()> {
     let conn = rusqlite::Connection::open(&db)?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
@@ -59,13 +75,16 @@ pub fn serve(db: PathBuf, roots: Option<PathBuf>, port: u16) -> Result<()> {
         started: std::time::Instant::now(),
     });
 
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/save", post(save))
-        .route("/attach", post(attach))
-        .route("/recall", post(recall))
-        .route("/report", post(report))
-        .route("/retire", post(retire))
+    let app = CALLS
+        .iter()
+        .fold(Router::new().route("/health", get(health)), |r, (path, _)| match *path {
+            "/save" => r.route(path, post(save)),
+            "/attach" => r.route(path, post(attach)),
+            "/recall" => r.route(path, post(recall)),
+            "/report" => r.route(path, post(report)),
+            "/retire" => r.route(path, post(retire)),
+            other => unreachable!("no handler for declared call {other}"),
+        })
         .with_state(engine);
 
     let rt = tokio::runtime::Runtime::new()?;
@@ -92,6 +111,10 @@ async fn health(State(app): State<App>) -> impl IntoResponse {
         "ok": true,
         "db_path": app.db.display().to_string(),
         "engine": "rust",
+        "version": env!("CARGO_PKG_VERSION"),
+        // What this daemon can actually be asked. A client registers against
+        // capability, never against a version number or an engine name.
+        "calls": CALLS.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
         "device_id": app.device,
         "uptime_seconds": app.started.elapsed().as_secs(),
     }))
@@ -227,25 +250,54 @@ fn default_limit() -> usize {
     8
 }
 
+/// Ask what is known — and, in the same breath, ask that knowledge's checks.
+///
+/// REFRESH ON DELIVERY. A story is never handed over without its checks'
+/// latest replies, because a note delivered with a stale answer beside it is
+/// exactly the thing crag exists to prevent: it reads as verified and is not.
+/// The local reads — file, config, git — are asked NOW, at the moment of
+/// delivery, which is the only moment their answer is known to be current.
+///
+/// Network reads keep their own cadence: asking a URL on every prompt would
+/// turn recall into a load generator pointed at someone else's service.
+/// Agent-answered kinds are handed over as they last stood, named so the
+/// agent can answer them.
 async fn recall(State(app): State<App>, Json(body): Json<RecallIn>) -> impl IntoResponse {
-    let conn = match rusqlite::Connection::open_with_flags(
-        &app.db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ) {
-        Ok(c) => c,
+    let store = match Store::open_readonly(&app.db) {
+        Ok(s) => s,
         Err(e) => return fail(e).into_response(),
     };
-    match crag_core::recall(&conn, &body.query, body.project.as_deref(), body.limit) {
-        Ok(hits) => Json(serde_json::json!({
-            "ok": true,
-            "hits": hits.iter().map(|h| serde_json::json!({
-                "id": h.id, "project": h.project, "type": h.note_type,
-                "content": h.content, "tags": h.tags, "score": h.score,
-            })).collect::<Vec<_>>(),
-        }))
-        .into_response(),
-        Err(e) => fail(e).into_response(),
+    let hits = match crag_core::recall(
+        store.conn(),
+        &body.query,
+        body.project.as_deref(),
+        body.limit,
+    ) {
+        Ok(h) => h,
+        Err(e) => return fail(e).into_response(),
+    };
+
+    // One writer, as everywhere else in this daemon. Refreshing appends
+    // results, so it goes through the same mutex every other write does —
+    // two refreshes racing on one lane would interleave sequence numbers and
+    // break the only comparison that matters.
+    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
+    let write = app.write.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut out = Vec::with_capacity(hits.len());
+    for h in &hits {
+        // A refresh that fails is not a recall that fails. The story is still
+        // worth delivering; it is delivered with whatever its checks last
+        // said, which is strictly better than delivering nothing.
+        let checks = crag_core::deliver_checks(&store, &write, &resolver, &app.device, h.id)
+            .unwrap_or_default();
+        out.push(serde_json::json!({
+            "id": h.id, "project": h.project, "type": h.note_type,
+            "content": h.content, "tags": h.tags, "score": h.score,
+            "checks": checks,
+        }));
     }
+    Json(serde_json::json!({ "ok": true, "hits": out })).into_response()
 }
 
 #[derive(Deserialize)]

@@ -1,0 +1,395 @@
+//! Asking a check and recording what came back — the one loop body.
+//!
+//! `crag refresh` asks every readable check on demand. The daemon asks a
+//! note's checks the moment it delivers that note, because a story is never
+//! handed over without its checks' latest replies. Both are this function.
+//! Having it once means the lane discipline — FIND the existing lane, never
+//! mint a second one beside it — is decided in one place and cannot drift
+//! between the two callers.
+
+use crate::reader::{self, ExecContext, ResolveRoot};
+use crate::record::{lane_for, record_result, Binding, Grade, Recorded, Session, World};
+use crate::reply::State;
+use crate::store::{Check, DeviceRoots, Store};
+use crate::Kind;
+use anyhow::Result;
+use rusqlite::Connection;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+/// A resolver that caches per project — fifty checks about one repository
+/// must not cost fifty filesystem walks.
+pub struct CachedRoots<'a> {
+    store: &'a Store,
+    device: DeviceRoots,
+    cache: RefCell<HashMap<String, Option<PathBuf>>>,
+}
+
+impl<'a> CachedRoots<'a> {
+    pub fn new(store: &'a Store, device: DeviceRoots) -> Self {
+        Self { store, device, cache: RefCell::new(HashMap::new()) }
+    }
+}
+
+impl ResolveRoot for CachedRoots<'_> {
+    fn root_for(&self, project: &str) -> Option<PathBuf> {
+        if let Some(hit) = self.cache.borrow().get(project) {
+            return hit.clone();
+        }
+        let resolved = self.device.resolve(self.store, project);
+        self.cache.borrow_mut().insert(project.to_string(), resolved.clone());
+        resolved
+    }
+}
+
+/// Ask one check crag can read itself, and append the answer to its lane.
+///
+/// `None` for a kind crag cannot read — `command_output` and `judged` are the
+/// agent's to answer, through `report`. Never an error for those: a caller
+/// iterating a note's checks should not have to pre-filter.
+pub fn ask_and_record(
+    store: &Store,
+    conn: &Connection,
+    resolver: &CachedRoots<'_>,
+    device: &str,
+    check: &Check,
+) -> Result<Option<Recorded>> {
+    let ctx = ExecContext { resolve_root: resolver };
+    let result = match check.kind {
+        Kind::FileContains => reader::file_contains(&check.spec, &ctx),
+        Kind::ConfigKey => reader::config_key(&check.spec, &ctx),
+        Kind::GitHistory => reader::git_history(&check.spec, &ctx),
+        Kind::Port => reader::port(&check.spec),
+        Kind::Http => reader::http(&check.spec),
+        Kind::CommandOutput | Kind::Judged => return Ok(None),
+    };
+
+    // THE EXISTING LANE, whatever it is called. A lane is minted once and then
+    // FOUND — its binding is whatever was recorded when this check was first
+    // bound, including the labels an older engine used. Recomputing a binding
+    // from the project mints a second lane beside the first and restarts the
+    // comparison at baseline: measured once as 129 new lanes and 43 extra
+    // baselines across 200 checks. Only a check with no lane at all gets one,
+    // bound to the checkout its project resolves to.
+    let binding = Binding {
+        existing: store.lanes_for(check.id)?.first().map(|l| l.id),
+        desc: crate::standing_binding(
+            check.spec.project().and_then(|p| resolver.root_for(p)).as_deref(),
+        ),
+    };
+    let lane_id = lane_for(conn, check.id, device, &binding)?;
+
+    let recorded = record_result(
+        conn,
+        check.id,
+        lane_id,
+        &result,
+        // crag read it itself. The observer grades; the claimant never does.
+        Grade::Measured,
+        &World::default(),
+        &Session::default(),
+    )?;
+    Ok(Some(recorded))
+}
+
+/// What one check last answered, as delivered beside its note.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Standing {
+    pub check_id: i64,
+    pub label: String,
+    pub kind: &'static str,
+    /// The derived state of the latest result in this device's lane, or
+    /// `needs_the_agent` for a kind crag cannot read that has no result yet.
+    pub state: &'static str,
+    /// The latest reply's first line, so a `different` can be read without a
+    /// second round trip.
+    pub reply: Option<String>,
+    pub ran_at: Option<String>,
+}
+
+/// Every live check of one note with its latest state, freshest first for
+/// anything that reads locally.
+///
+/// This is refresh-on-delivery. Local reads — file, config, git — are asked
+/// NOW, because they cost a filesystem access and the answer is the whole
+/// point of handing the note over. Network reads keep their cadence; asking a
+/// URL on every prompt would make recall a load generator. Agent-answered
+/// kinds are reported as they last stood, and named so the agent can answer.
+pub fn deliver_checks(
+    store: &Store,
+    conn: &Connection,
+    resolver: &CachedRoots<'_>,
+    device: &str,
+    insight_id: i64,
+) -> Result<Vec<Standing>> {
+    let mut out = Vec::new();
+    for check in store.live_checks_for(insight_id)? {
+        if check.kind.is_local_read() {
+            let _ = ask_and_record(store, conn, resolver, device, &check)?;
+        }
+        out.push(standing_of(store, conn, device, &check)?);
+    }
+    Ok(out)
+}
+
+fn standing_of(
+    store: &Store,
+    conn: &Connection,
+    device: &str,
+    check: &Check,
+) -> Result<Standing> {
+    // This device's lane if it has one, else whichever lane exists: a check
+    // answered on another machine is still an answer worth showing.
+    let lanes = store.lanes_for(check.id)?;
+    let lane = lanes.iter().find(|l| l.device_id == device).or(lanes.first());
+    let latest = match lane {
+        Some(l) => latest_row(conn, l.id)?,
+        None => None,
+    };
+    let (state, reply, ran_at) = match latest {
+        Some((s, r, at)) => (s, r, Some(at)),
+        None if check.kind.is_readable() => (State::Baseline.as_str(), None, None),
+        None => ("needs_the_agent", None, None),
+    };
+    Ok(Standing {
+        check_id: check.id,
+        label: check.label.clone(),
+        kind: check.kind.as_str(),
+        state,
+        reply: reply.map(|r| r.lines().next().unwrap_or_default().chars().take(120).collect()),
+        ran_at,
+    })
+}
+
+fn latest_row(
+    conn: &Connection,
+    lane_id: i64,
+) -> Result<Option<(&'static str, Option<String>, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT state, reply, ran_at FROM check_results
+          WHERE check_lane_id = ?1 ORDER BY seq DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query([lane_id])?;
+    let Some(row) = rows.next()? else { return Ok(None) };
+    let state: String = row.get(0)?;
+    let state = State::parse(&state).map_or("unknown", State::as_str);
+    Ok(Some((state, row.get(1)?, row.get(2)?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notes::{save_note, CheckDraft};
+    use crate::spec::Spec;
+
+    struct Bed {
+        dir: std::path::PathBuf,
+        db: std::path::PathBuf,
+        file: std::path::PathBuf,
+    }
+
+    fn bed(tag: &str) -> Bed {
+        let dir = std::env::temp_dir().join(format!("crag-ask-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        let conn = Connection::open(&db).unwrap();
+        crate::schema::ensure(&conn).unwrap();
+        drop(conn);
+        let file = dir.join("subject.txt");
+        std::fs::write(&file, "the daemon binds loopback only\n").unwrap();
+        Bed { dir, db, file }
+    }
+
+    /// This bed's checks name absolute paths, so nothing needs resolving.
+    fn no_roots(_: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    fn draft(bed: &Bed, claim: &str) -> CheckDraft {
+        CheckDraft {
+            claim: claim.into(),
+            kind: Kind::FileContains,
+            spec: Spec::parse(
+                &serde_json::json!({
+                    "path": bed.file.to_string_lossy().replace('\\', "/"),
+                    "pattern": "loopback",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+            label: None,
+            reads: Vec::new(),
+        }
+    }
+
+    /// Everything a caller needs to ask: a read handle, a write handle and a
+    /// resolver. Rebuilt per call because the read handle must see writes the
+    /// previous call made.
+    fn ask_all(bed: &Bed, insight: i64) -> Vec<Standing> {
+        let store = Store::open_readonly(&bed.db).unwrap();
+        let conn = Connection::open(&bed.db).unwrap();
+        let resolver = CachedRoots::new(&store, DeviceRoots::load(None));
+        deliver_checks(&store, &conn, &resolver, "dev", insight).unwrap()
+    }
+
+    #[test]
+    fn delivering_a_story_asks_its_local_checks_right_then() {
+        // THE invariant. A note handed over with a stale answer beside it
+        // reads as verified and is not, which is the exact failure crag
+        // exists to prevent.
+        let bed = bed("delivery");
+        let conn = Connection::open(&bed.db).unwrap();
+        let id = save_note(&conn, "the daemon is loopback only", Some("crag"), "decision", None, None).unwrap();
+        crate::attach(&conn, id, &draft(&bed, "does it still say loopback"), Some("dev"), &no_roots, None).unwrap();
+        drop(conn);
+
+        // Nothing has ever been asked, so no result exists yet.
+        let n: i64 = Connection::open(&bed.db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+
+        let first = ask_all(&bed, id);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].state, "baseline", "first delivery establishes the baseline");
+        assert!(first[0].reply.as_deref().unwrap().contains("loopback"));
+
+        // Deliver again with the world unchanged: the promise is being kept.
+        assert_eq!(ask_all(&bed, id)[0].state, "same");
+
+        // Now the world moves, and the very next delivery says so — not the
+        // next scheduled sweep, not the next session.
+        std::fs::write(&bed.file, "the daemon binds 0.0.0.0\n").unwrap();
+        let after = ask_all(&bed, id);
+        // `different`, not `gone`: the file is right there and answered, it
+        // just answered nothing. `gone` is reserved for positive evidence of
+        // ABSENCE — the file itself not existing — and conflating the two
+        // would report an edit as a disappearance.
+        assert_eq!(after[0].state, "different");
+
+        std::fs::remove_file(&bed.file).unwrap();
+        assert_eq!(ask_all(&bed, id)[0].state, "gone", "now it is actually absent");
+
+        // And back: the first reply after an absence is a BASELINE, never a
+        // `same`. Comparing across the gap would assert a continuity nobody
+        // observed.
+        std::fs::write(&bed.file, "the daemon binds loopback only\n").unwrap();
+        assert_eq!(ask_all(&bed, id)[0].state, "baseline");
+    }
+
+    #[test]
+    fn every_delivery_appends_exactly_one_result_to_the_one_lane() {
+        // Refresh-on-delivery must not mint a lane per delivery: that would
+        // restart the comparison at baseline every time and the state would
+        // never leave `baseline`.
+        let bed = bed("one-lane");
+        let conn = Connection::open(&bed.db).unwrap();
+        let id = save_note(&conn, "a note", Some("crag"), "decision", None, None).unwrap();
+        crate::attach(&conn, id, &draft(&bed, "claim"), Some("dev"), &no_roots, None).unwrap();
+        drop(conn);
+
+        for _ in 0..5 {
+            ask_all(&bed, id);
+        }
+        let conn = Connection::open(&bed.db).unwrap();
+        let lanes: i64 =
+            conn.query_row("SELECT COUNT(*) FROM check_lanes", [], |r| r.get(0)).unwrap();
+        let results: i64 =
+            conn.query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0)).unwrap();
+        let seqs: i64 = conn
+            .query_row("SELECT COUNT(DISTINCT seq) FROM check_results", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(lanes, 1, "one lane, however often it is delivered");
+        assert_eq!(results, 5);
+        assert_eq!(seqs, 5, "sequence numbers are consecutive, never reused");
+    }
+
+    #[test]
+    fn a_kind_crag_cannot_read_is_named_but_never_answered_for_the_agent() {
+        // command_output and judged belong to the agent. Delivering them means
+        // saying they are outstanding, never inventing a reply.
+        let bed = bed("agent-kinds");
+        let conn = Connection::open(&bed.db).unwrap();
+        let id = save_note(&conn, "a note", Some("crag"), "decision", None, None).unwrap();
+        crate::attach(
+            &conn,
+            id,
+            &CheckDraft {
+                claim: "does the suite pass".into(),
+                kind: Kind::CommandOutput,
+                spec: Spec::parse(r#"{"argv":["cargo","test"]}"#).unwrap(),
+                label: None,
+                reads: vec!["crates/".into()],
+            },
+            Some("dev"),
+            &no_roots,
+            None,
+        )
+        .unwrap();
+        drop(conn);
+
+        let got = ask_all(&bed, id);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].kind, "command_output");
+        assert_eq!(got[0].state, "needs_the_agent");
+        assert!(got[0].reply.is_none());
+        let n: i64 = Connection::open(&bed.db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "crag answered nothing on the agent's behalf");
+    }
+
+    #[test]
+    fn a_note_with_no_checks_delivers_nothing_and_does_not_fail() {
+        let bed = bed("bare");
+        let conn = Connection::open(&bed.db).unwrap();
+        let id = save_note(&conn, "a story nobody wrote a question about", Some("crag"), "decision", None, None)
+            .unwrap();
+        drop(conn);
+        assert!(ask_all(&bed, id).is_empty());
+    }
+
+    #[test]
+    fn a_retired_check_stops_being_delivered_and_keeps_its_history() {
+        let bed = bed("retired");
+        let conn = Connection::open(&bed.db).unwrap();
+        let id = save_note(&conn, "a note", Some("crag"), "decision", None, None).unwrap();
+        let check = crate::attach(&conn, id, &draft(&bed, "claim"), Some("dev"), &no_roots, None).unwrap();
+        drop(conn);
+
+        ask_all(&bed, id);
+        let conn = Connection::open(&bed.db).unwrap();
+        crate::retire_check(&conn, check).unwrap();
+        drop(conn);
+
+        assert!(ask_all(&bed, id).is_empty(), "retired is never offered again");
+        let n: i64 = Connection::open(&bed.db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "retiring is not a delete");
+    }
+
+    #[test]
+    fn only_the_first_line_of_a_reply_rides_along() {
+        // What is delivered beside a story is a glance, not the file. A reply
+        // that pasted a whole matched region into a prompt would bury the note
+        // it was meant to qualify.
+        let bed = bed("first-line");
+        std::fs::write(&bed.file, "loopback here\n".to_string() + &"x\n".repeat(500)).unwrap();
+        let conn = Connection::open(&bed.db).unwrap();
+        let id = save_note(&conn, "a note", Some("crag"), "decision", None, None).unwrap();
+        crate::attach(&conn, id, &draft(&bed, "claim"), Some("dev"), &no_roots, None).unwrap();
+        drop(conn);
+
+        let got = ask_all(&bed, id);
+        let reply = got[0].reply.as_deref().unwrap();
+        assert!(!reply.contains('\n'));
+        assert!(reply.chars().count() <= 120);
+        let _ = &bed.dir;
+    }
+}
