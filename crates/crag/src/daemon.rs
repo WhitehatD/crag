@@ -44,6 +44,10 @@ pub fn serve(db: PathBuf, roots: Option<PathBuf>, port: u16) -> Result<()> {
     let conn = rusqlite::Connection::open(&db)?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    // The daemon may be the first thing to ever open this path. Bringing the
+    // schema up here means `crag daemon` alone is a complete install, and that
+    // a ledger restored from a backup taken before a table existed still boots.
+    crag_core::schema::ensure(&conn)?;
 
     let roots = roots.or_else(|| roots_file(&db));
     let device = crag_core::device_id(&db);

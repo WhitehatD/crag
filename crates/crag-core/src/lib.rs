@@ -21,6 +21,7 @@ pub mod occasion;
 pub mod reader;
 pub mod record;
 pub mod reply;
+pub mod schema;
 pub mod scrub;
 pub mod spec;
 pub mod store;

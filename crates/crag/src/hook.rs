@@ -186,6 +186,11 @@ fn try_run(
         .unwrap_or_else(|| detect_from_payload(&payload));
 
     let incoming = harness::normalize(harness, &payload);
+    // A hook is the first thing that runs on a machine crag was just attached
+    // to, and a read-only open of a file that does not exist yet fails. Bring
+    // the ledger into existence here so no hook depends on a daemon or an
+    // `init` having gone first: attaching is enough.
+    bootstrap(db)?;
     let store = Store::open_readonly(db)?;
     let roots = DeviceRoots::load(roots_override.or_else(|| roots_file(db)).as_deref());
 
@@ -418,7 +423,6 @@ fn post_tool(
     }
     let conn = rusqlite::Connection::open(db)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    ensure_working_set(&conn)?;
 
     let now = crag_core::record::utcnow_iso();
     let tool = incoming.tool.as_deref().unwrap_or("unknown");
@@ -454,6 +458,25 @@ fn post_tool(
     Ok(())
 }
 
+/// Make sure the ledger exists and carries the shape crag reads.
+///
+/// Called at the top of every hook event. It is one `CREATE ... IF NOT EXISTS`
+/// batch against an already-open connection, so on the overwhelmingly common
+/// path — a ledger that has existed for months — it costs a schema lookup and
+/// writes nothing. The rare path it buys is the one that matters: the very
+/// first session after `crag init`, which must not greet a new user with an
+/// error about a missing table.
+fn bootstrap(db: &Path) -> Result<()> {
+    if let Some(dir) = db.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    let conn = rusqlite::Connection::open(db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    crag_core::schema::ensure(&conn)
+}
+
 /// Every project this session has actually put its hands on.
 fn touched_projects(conn: &rusqlite::Connection, session_id: &str) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(
@@ -462,26 +485,6 @@ fn touched_projects(conn: &rusqlite::Connection, session_id: &str) -> Result<Vec
     )?;
     let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-/// The working-set table, created on demand.
-///
-/// The migration file is the canonical schema; this exists so a hook does not
-/// depend on a daemon restart having happened first.
-pub fn ensure_working_set(conn: &rusqlite::Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS working_set (
-             id          INTEGER PRIMARY KEY AUTOINCREMENT,
-             session_id  TEXT    NOT NULL,
-             project     TEXT,
-             path        TEXT    NOT NULL,
-             tool        TEXT    NOT NULL,
-             touched_at  TEXT    NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_working_set_session ON working_set (session_id, touched_at);
-         CREATE INDEX IF NOT EXISTS idx_working_set_path ON working_set (project, path);",
-    )?;
-    Ok(())
 }
 
 fn roots_file(db: &Path) -> Option<PathBuf> {
@@ -500,23 +503,6 @@ mod tests {
         assert!(same_dir(Path::new(r"D:\repo"), Path::new("D:/repo")));
         assert!(same_dir(Path::new("D:/repo/"), Path::new("D:/repo")));
         assert!(!same_dir(Path::new("D:/repo"), Path::new("D:/other")));
-    }
-
-    #[test]
-    fn the_working_set_table_can_be_created_twice() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        ensure_working_set(&conn).unwrap();
-        ensure_working_set(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO working_set (session_id, project, path, tool, touched_at)
-             VALUES ('s', 'p', 'src/a.rs', 'Edit', '2026-01-01T00:00:00+00:00')",
-            [],
-        )
-        .unwrap();
-        let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM working_set", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(n, 1);
     }
 
     #[test]

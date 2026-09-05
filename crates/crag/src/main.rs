@@ -777,10 +777,33 @@ fn init(argv: &[String]) -> Result<()> {
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // A ledger is created here or adopted here, and the difference is worth
+    // saying out loud: adopting means an existing corpus just gained a second
+    // reader, and starting means the first thing this machine remembers has
+    // not happened yet.
     let conn = rusqlite::Connection::open(&db)?;
-    hook::ensure_working_set(&conn)?;
+    let adopted = crag_core::schema::is_established(&conn);
+    crag_core::schema::ensure(&conn)?;
+    let notes: i64 = conn
+        .query_row("SELECT COUNT(*) FROM insights WHERE status = 'active'", [], |r| r.get(0))
+        .unwrap_or(0);
     drop(conn);
-    println!("ledger      {}", db.display());
+    println!(
+        "ledger      {} ({})",
+        db.display(),
+        if adopted { format!("adopted, {notes} notes") } else { "created".into() }
+    );
+    // The hooks written below carry no ledger path: every hook and the daemon
+    // resolve it the same way at run time (CRAG_DB, else ~/.crag/engine.db).
+    // A `--db` that points elsewhere therefore bootstrapped a file the hooks
+    // will not open, and saying nothing would leave the user believing the
+    // opposite.
+    if db != default_db() {
+        println!(
+            "            note: hooks and daemon read {} — set CRAG_DB to use this ledger instead",
+            default_db().display()
+        );
+    }
     println!("binary      {exe}");
 
     let mut attached = 0usize;
