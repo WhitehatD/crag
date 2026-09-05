@@ -16,6 +16,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use crag_core::store::{DeviceRoots, Store};
 use crag_core::spec::Spec;
+use crag_core::record::Binding;
 use crag_core::{CheckDraft, Grade, Kind, Session, World};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -26,6 +27,10 @@ pub struct Engine {
     /// The device-local roots override. Beside the ledger by default; explicit
     /// when the ledger is a copy sitting somewhere else.
     roots: Option<PathBuf>,
+    /// This device's minted id, read from beside the ledger — so a daemon on a
+    /// COPY is a genuinely different device and can never write into the live
+    /// device's lanes.
+    device: String,
     /// One writer. SQLite serialises writes anyway; holding the lock here makes
     /// the sequence allocation and the insert one indivisible step, so two
     /// concurrent reports can never be handed the same `seq` in a lane.
@@ -41,9 +46,11 @@ pub fn serve(db: PathBuf, roots: Option<PathBuf>, port: u16) -> Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
 
     let roots = roots.or_else(|| roots_file(&db));
+    let device = crag_core::device_id(&db);
     let engine = Arc::new(Engine {
         db,
         roots,
+        device,
         write: Mutex::new(conn),
         started: std::time::Instant::now(),
     });
@@ -81,6 +88,7 @@ async fn health(State(app): State<App>) -> impl IntoResponse {
         "ok": true,
         "db_path": app.db.display().to_string(),
         "engine": "rust",
+        "device_id": app.device,
         "uptime_seconds": app.started.elapsed().as_secs(),
     }))
 }
@@ -159,7 +167,7 @@ async fn save(State(app): State<App>, Json(body): Json<SaveIn>) -> impl IntoResp
     for item in body.checks {
         let claim = item.claim.clone();
         match item.draft().and_then(|d| {
-            crag_core::attach(&conn, id, &d, Some("local"), &resolve, None)
+            crag_core::attach(&conn, id, &d, Some(&app.device), &resolve, None)
         }) {
             Ok(check_id) => accepted.push(check_id),
             Err(e) => rejected.push(serde_json::json!({
@@ -195,7 +203,7 @@ async fn attach(State(app): State<App>, Json(body): Json<AttachIn>) -> impl Into
     match body
         .check
         .draft()
-        .and_then(|d| crag_core::attach(&conn, body.note_id, &d, Some("local"), &resolve, body.replaces))
+        .and_then(|d| crag_core::attach(&conn, body.note_id, &d, Some(&app.device), &resolve, body.replaces))
     {
         Ok(id) => Json(serde_json::json!({ "ok": true, "check_id": id })).into_response(),
         Err(e) => fail(e).into_response(),
@@ -256,7 +264,20 @@ struct ReportIn {
 async fn report(State(app): State<App>, Json(body): Json<ReportIn>) -> impl IntoResponse {
     let conn = app.write.lock().unwrap();
 
-    let lane_id = match crag_core::lane_for(&conn, body.check_id, "local", Some("local")) {
+    // The lane this check's own project resolves to on this device — the SAME
+    // one its refresh already writes into, so a reported answer and a measured
+    // one stay comparable. Landing a report in a different lane would restart
+    // the comparison at baseline every time the agent answered.
+    let binding = match binding_for_check(&app, body.check_id) {
+        Ok(b) => b,
+        Err(e) => return fail(e).into_response(),
+    };
+
+    // The askability guard runs FIRST and unconditionally. Reaching for an
+    // existing lane before it would let a report land on a retired check
+    // simply because that check had answered before — which is precisely the
+    // case retirement exists to stop.
+    let lane_id = match crag_core::lane_for(&conn, body.check_id, &app.device, &binding) {
         Ok(id) => id,
         Err(e) => return fail(e).into_response(),
     };
@@ -307,4 +328,19 @@ async fn retire(State(app): State<App>, Json(body): Json<RetireIn>) -> impl Into
 fn roots_file(db: &std::path::Path) -> Option<PathBuf> {
     let f = db.parent()?.join(".project-roots.toml");
     f.exists().then_some(f)
+}
+
+/// Where a reported answer belongs: the lane this check already answers in,
+/// or — for a brand-new lane — the checkout its project resolves to.
+fn binding_for_check(app: &Engine, check_id: i64) -> Result<Binding> {
+    let store = Store::open_readonly(&app.db)?;
+    let existing = store.lanes_for(check_id)?.first().map(|l| l.id);
+    let project: Option<String> = store
+        .live_checks()?
+        .into_iter()
+        .find(|c| c.id == check_id)
+        .and_then(|c| c.spec.project().map(str::to_string));
+    let roots = DeviceRoots::load(app.roots.as_deref());
+    let root = project.as_deref().and_then(|p| roots.resolve(&store, p));
+    Ok(Binding { existing, desc: crag_core::standing_binding(root.as_deref()) })
 }

@@ -280,6 +280,7 @@ fn refresh(argv: &[String]) -> Result<()> {
     // The reader borrows the read-only handle; the writer needs its own.
     let conn = rusqlite::Connection::open(&args.db)?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    let device = crag_core::device_id(&args.db);
 
     let mut counts: HashMap<&'static str, usize> = HashMap::new();
     let mut written = 0usize;
@@ -296,10 +297,21 @@ fn refresh(argv: &[String]) -> Result<()> {
 
         // Land in the SAME lane the existing history is in, so the comparison
         // stays continuous. A check with no lane yet gets one minted.
-        let lane_id = match store.lanes_for(check.id)?.first() {
-            Some(lane) => lane.id,
-            None => crag_core::lane_for(&conn, check.id, "local", Some("local"))?,
+        // THE EXISTING LANE, whatever it is called. A lane is minted once and
+        // then FOUND — its binding is whatever was recorded when this check was
+        // first bound, including the labels an older engine used ("local",
+        // "migrated from v2 assertions substrate"). Recomputing a binding from
+        // the project instead mints a second lane beside the first and restarts
+        // the comparison at baseline: measured here as 129 new lanes and 43
+        // extra baselines across 200 checks. Only a check with no lane at all
+        // gets one, bound to the checkout its project resolves to.
+        let binding = crag_core::record::Binding {
+            existing: store.lanes_for(check.id)?.first().map(|l| l.id),
+            desc: crag_core::standing_binding(
+                check.spec.project().and_then(|p| resolver.root_for(p)).as_deref(),
+            ),
         };
+        let lane_id = crag_core::lane_for(&conn, check.id, &device, &binding)?;
 
         let recorded = crag_core::record_result(
             &conn,

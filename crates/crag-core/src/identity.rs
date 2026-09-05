@@ -169,6 +169,47 @@ fn fresh_token() -> String {
     format!("{a:016x}{:016x}", h2.finish())
 }
 
+const DEVICE_ID_FILE: &str = "device_id";
+
+/// This device's stable id, minted and persisted beside the ledger on first
+/// use.
+///
+/// Beside the ledger, not in a home directory: a ledger copied into a scratch
+/// directory gets its OWN device id, so two throwaway daemons on two copies are
+/// genuinely distinct devices — which is exactly what a two-device simulation
+/// needs, and exactly what keeps a test from writing into the live device's
+/// lanes. A random token hashed, never hardware-derived: nothing about the
+/// machine is recoverable from it.
+pub fn device_id(db_path: &Path) -> String {
+    let dir = db_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let path = dir.join(DEVICE_ID_FILE);
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let existing = existing.trim();
+        if !existing.is_empty() {
+            return existing.to_string();
+        }
+    }
+    let token = fresh_token();
+    let _ = std::fs::write(&path, &token);
+    token
+}
+
+/// The lane a check answers in on this device: the vantage token of the
+/// checkout its project resolves to, or `"local"` when it resolves nowhere.
+///
+/// The fallback is the literal every pre-item-2 lane row already used, so an
+/// unattributed check keeps landing in the SAME lane it always has rather than
+/// scattering across fresh tokens on every call.
+pub fn standing_binding(project_root: Option<&Path>) -> String {
+    match project_root {
+        Some(root) => lane_binding(Some(root)),
+        None => "local".to_string(),
+    }
+}
+
 /// The current HEAD sha, or `None` when this machine cannot answer.
 pub fn head_commit(repo: &Path) -> Option<String> {
     if !is_git_repo(repo) {

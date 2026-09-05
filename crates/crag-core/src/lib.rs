@@ -27,10 +27,11 @@ pub mod store;
 pub mod trigger;
 
 pub use author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
-pub use identity::{anchor_for, changed_since, decompose, head_commit, lane_binding};
+pub use identity::{anchor_for, changed_since, decompose, device_id, head_commit, lane_binding,
+                   standing_binding};
 pub use notes::{attach, recall, save_note, CheckDraft, Hit};
 pub use occasion::{occasions_for_lane, run_length, Attempt, Occasion, UNSETTLED_RUN};
-pub use record::{lane_for, record_result, retire_check, Grade, Session, World};
+pub use record::{lane_for, record_result, retire_check, Binding, Grade, Session, World};
 pub use reply::{canonical, derive_state, CheckResult, Location, Outcome, PreviousResult, State};
 pub use spec::Kind;
 pub use trigger::{parse_surface, ChangeSet, Surface};
