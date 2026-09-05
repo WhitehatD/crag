@@ -23,33 +23,104 @@ use crag_core::store::{DeviceRoots, Store};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Everything one hook invocation needs to know about where it is.
-pub struct Standing {
+/// One repository, and which project it is on this device.
+#[derive(Debug, Clone)]
+pub struct RepoContext {
     pub root: PathBuf,
     pub project: Option<String>,
+}
+
+/// Everything one hook invocation needs to know about where it is.
+///
+/// Standing in a directory does not put you in A repository. It puts you in a
+/// CHAIN of them, and every link is simultaneously true: from
+/// `outer/vendor/inner/src` you are inside `inner` AND inside `outer`, and work
+/// there is work in both.
+///
+/// The two questions come apart, and answering them the same way is the
+/// mistake:
+///
+/// * WHICH REPOSITORY DOES THIS PATH BELONG TO — exactly one, the innermost.
+///   A path is not an opinion, and a file in a submodule is that submodule's
+///   file. That is what the anchor names.
+/// * WHERE IS THE AGENT STANDING — the whole chain. Its memory, its
+///   reconciliation and its recall span every link, because a fact about the
+///   outer repository is just as relevant to someone editing the inner one.
+pub struct Standing {
+    /// Innermost first, outermost last. Never empty.
+    pub chain: Vec<RepoContext>,
     pub session_id: String,
 }
 
-/// Where the agent is standing, resolved to a repository.
+impl Standing {
+    /// The repository a path here belongs to by default: the innermost.
+    pub fn root(&self) -> &Path {
+        &self.chain[0].root
+    }
+
+    /// Every project in the chain, innermost first, deduplicated.
+    pub fn projects(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for c in &self.chain {
+            if let Some(p) = c.project.as_deref() {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    fn describe(&self) -> String {
+        match self.projects().as_slice() {
+            [] => "this repository".to_string(),
+            [one] => one.to_string(),
+            many => many.join(" in "),
+        }
+    }
+}
+
+/// Where the agent is standing, resolved to a chain of repositories.
 ///
-/// `None` when the answer is "nowhere crag knows about" — no working
-/// directory, or a directory outside any git repository. crag depends on git:
-/// a repository is the only thing that gives a path an identity two machines
-/// can agree on, so without one there is no project and nothing to say.
+/// `None` when the answer is "nowhere crag knows about" — no working directory,
+/// or a directory outside any git repository. crag depends on git: a repository
+/// is the only thing that gives a path an identity two machines can agree on,
+/// so without one there is no project and nothing to say.
 pub fn standing(incoming: &Incoming, store: &Store, roots: &DeviceRoots) -> Option<Standing> {
     let cwd = incoming.cwd.as_deref()?;
-    let root = crag_core::identity::git_toplevel(cwd)?;
+    let known = known_projects(store);
 
-    // Which project this repository is, by matching its root against the
-    // device's known roots. An unregistered repository is still a repository —
-    // crag can reconcile it and answer about it — it simply has no slug yet.
-    let project = known_projects(store)
-        .into_iter()
-        .find(|p| roots.resolve(store, p).is_some_and(|r| same_dir(&r, &root)));
+    let mut chain: Vec<RepoContext> = Vec::new();
+    let mut probe = crag_core::identity::git_toplevel(cwd)?;
+    loop {
+        // Which project this repository is, by matching its root against the
+        // device's known roots. An unregistered repository is still a
+        // repository — crag reconciles it and answers about it — it simply has
+        // no slug yet.
+        let project = known
+            .iter()
+            .find(|p| roots.resolve(store, p).is_some_and(|r| same_dir(&r, &probe)))
+            .cloned();
+        let _ = &known;
+        chain.push(RepoContext { root: probe.clone(), project });
+
+        // Step outside this repository and ask again. A containing repository
+        // is found from the PARENT of the one just recorded, never from the
+        // same directory, or git answers with the same repository forever.
+        let Some(parent) = probe.parent().map(Path::to_path_buf) else { break };
+        let Some(outer) = crag_core::identity::git_toplevel(&parent) else { break };
+        if same_dir(&outer, &probe) || chain.iter().any(|c| same_dir(&c.root, &outer)) {
+            break;
+        }
+        probe = outer;
+        // A chain this deep is a filesystem loop, not a project layout.
+        if chain.len() >= 8 {
+            break;
+        }
+    }
 
     Some(Standing {
-        root,
-        project,
+        chain,
         session_id: incoming.session_id.clone().unwrap_or_else(|| "unknown".into()),
     })
 }
@@ -61,6 +132,13 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 
 fn known_projects(store: &Store) -> Vec<String> {
     store.projects().unwrap_or_default()
+}
+
+/// Which project a repository root is, on this device.
+fn project_of(store: &Store, roots: &DeviceRoots, repo: &Path) -> Option<String> {
+    known_projects(store)
+        .into_iter()
+        .find(|p| roots.resolve(store, p).is_some_and(|r| same_dir(&r, repo)))
 }
 
 /// Read the harness's payload from stdin.
@@ -77,10 +155,15 @@ fn read_payload() -> Option<serde_json::Value> {
 }
 
 /// Run one hook. Always succeeds.
-pub fn run(event: Event, harness_name: Option<&str>, db: &Path) -> Result<()> {
+pub fn run(
+    event: Event,
+    harness_name: Option<&str>,
+    db: &Path,
+    roots: Option<PathBuf>,
+) -> Result<()> {
     // Whatever goes wrong past this point, the session continues.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Err(e) = try_run(event, harness_name, db) {
+        if let Err(e) = try_run(event, harness_name, db, roots.clone()) {
             // stderr, never stdout: stdout at these moments IS the context.
             eprintln!("crag hook {}: {e}", event.as_str());
         }
@@ -88,7 +171,12 @@ pub fn run(event: Event, harness_name: Option<&str>, db: &Path) -> Result<()> {
     Ok(())
 }
 
-fn try_run(event: Event, harness_name: Option<&str>, db: &Path) -> Result<()> {
+fn try_run(
+    event: Event,
+    harness_name: Option<&str>,
+    db: &Path,
+    roots_override: Option<PathBuf>,
+) -> Result<()> {
     let Some(payload) = read_payload() else { return Ok(()) };
 
     // Which harness, from what it sent rather than from what it was told: a
@@ -99,7 +187,7 @@ fn try_run(event: Event, harness_name: Option<&str>, db: &Path) -> Result<()> {
 
     let incoming = harness::normalize(harness, &payload);
     let store = Store::open_readonly(db)?;
-    let roots = DeviceRoots::load(roots_file(db).as_deref());
+    let roots = DeviceRoots::load(roots_override.or_else(|| roots_file(db)).as_deref());
 
     let Some(here) = standing(&incoming, &store, &roots) else {
         // Not in a repository. Nothing to say, and saying so would be noise.
@@ -110,7 +198,7 @@ fn try_run(event: Event, harness_name: Option<&str>, db: &Path) -> Result<()> {
         Event::SessionStart => session_start(&store, &here)?,
         Event::Prompt => prompt(&store, &here, incoming.prompt.as_deref())?,
         Event::PostTool => {
-            post_tool(db, &here, &incoming)?;
+            post_tool(db, &store, &roots, &here, &incoming)?;
             String::new()
         }
         Event::SessionEnd => String::new(),
@@ -159,7 +247,16 @@ struct Reconciled {
 /// having moved is looked at, never a walk of the tree.
 fn repos_to_reconcile(store: &Store, here: &Standing) -> Result<Vec<Reconciled>> {
     let mut out = Vec::new();
-    let mut queue = vec![(here.root.clone(), here.project.clone())];
+    // Every repository the agent is standing in — innermost through outermost —
+    // and then, from each, any repository nested inside it that moved. Both
+    // directions, because containment is a relationship and not a ranking: a
+    // fact about the outer repository matters to someone editing the inner one,
+    // and the reverse.
+    let mut queue: Vec<(PathBuf, Option<String>)> = here
+        .chain
+        .iter()
+        .map(|c| (c.root.clone(), c.project.clone()))
+        .collect();
     let mut seen: Vec<PathBuf> = Vec::new();
 
     while let Some((root, project)) = queue.pop() {
@@ -232,7 +329,7 @@ fn session_start(store: &Store, here: &Standing) -> Result<String> {
     let where_ = if repos.len() > 1 {
         format!("{} repositories", repos.len())
     } else {
-        here.project.as_deref().unwrap_or("this repository").to_string()
+        here.describe()
     };
     let mut out = format!(
         "crag: {moved} file(s) moved in {where_} since this checkout was last looked at; \
@@ -252,14 +349,53 @@ fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String>
         store.path(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
-    let hits = crag_core::recall(&conn, query, here.project.as_deref(), 3)?;
+    // Recall spans the WHOLE chain. Someone editing a submodule is working in
+    // the outer project too, and a fact recorded against either is a fact about
+    // where they are standing. Scoping to the innermost alone hides the
+    // containing project's memory from every session held inside one of its
+    // submodules — which is most sessions, in a repository laid out that way.
+    // The chain the agent is standing in, plus any project it has actually
+    // TOUCHED this session.
+    //
+    // Upward containment is always relevant: standing in a submodule you are
+    // working in the outer project too. Downward is relevant only on EVIDENCE —
+    // an outer repository may contain fifty submodules, and recalling across
+    // all of them on every prompt would drown the answer in projects nobody
+    // opened. The working set is that evidence, and it is a fact the harness
+    // reported rather than a guess about what might matter.
+    let mut names: Vec<String> = here.projects().into_iter().map(str::to_string).collect();
+    for p in touched_projects(&conn, &here.session_id).unwrap_or_default() {
+        if !names.contains(&p) {
+            names.push(p);
+        }
+    }
+    let scopes: Vec<Option<&str>> = if names.is_empty() {
+        vec![None]
+    } else {
+        names.iter().map(|p| Some(p.as_str())).collect()
+    };
+
+    let mut hits: Vec<crag_core::Hit> = Vec::new();
+    for scope in scopes {
+        for hit in crag_core::recall(&conn, query, scope, 3)? {
+            if !hits.iter().any(|h| h.id == hit.id) {
+                hits.push(hit);
+            }
+        }
+    }
     if hits.is_empty() {
         return Ok(String::new());
     }
+    // Best first across the whole chain, then bounded. The innermost project
+    // does not automatically outrank the outer one — the query decides.
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    hits.truncate(4);
+
     let mut out = String::from("crag remembers:\n");
     for h in &hits {
         let head: String = h.content.chars().take(240).collect();
-        out.push_str(&format!("  [#{}] {head}\n", h.id));
+        let scope = h.project.as_deref().map(|p| format!("{p}/")).unwrap_or_default();
+        out.push_str(&format!("  [{scope}#{}] {head}\n", h.id));
     }
     Ok(out)
 }
@@ -270,7 +406,13 @@ fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String>
 /// the same one substrate fingerprints and the change feed use — so an
 /// intersection is an exact match rather than a guess, and a working set
 /// recorded on Windows means the same thing read on Linux.
-fn post_tool(db: &Path, here: &Standing, incoming: &Incoming) -> Result<()> {
+fn post_tool(
+    db: &Path,
+    store: &Store,
+    roots: &DeviceRoots,
+    here: &Standing,
+    incoming: &Incoming,
+) -> Result<()> {
     if incoming.touched.is_empty() {
         return Ok(());
     }
@@ -281,17 +423,45 @@ fn post_tool(db: &Path, here: &Standing, incoming: &Incoming) -> Result<()> {
     let now = crag_core::record::utcnow_iso();
     let tool = incoming.tool.as_deref().unwrap_or("unknown");
     for path in &incoming.touched {
-        let Some((_, rel)) = crag_core::decompose(path, Some(&here.root)) else { continue };
+        // Which repository this FILE belongs to — the innermost containing it,
+        // discovered from the path itself, which may be deeper in the chain
+        // than where the agent happens to be standing.
+        let Some((_, rel)) = crag_core::decompose(path, Some(here.root())) else { continue };
+        // And WHICH PROJECT that repository is. Resolved from the FILE's own
+        // repository, not from the chain: an agent standing in the outer
+        // repository can edit a file inside a submodule, and that file belongs
+        // to the submodule's project whether or not the submodule sits on the
+        // path the agent walked in through.
+        let owner = path
+            .parent()
+            .and_then(crag_core::identity::git_toplevel)
+            .and_then(|repo| {
+                here.chain
+                    .iter()
+                    .find(|c| same_dir(&c.root, &repo))
+                    .and_then(|c| c.project.clone())
+                    .or_else(|| project_of(store, roots, &repo))
+            });
         if rel.is_empty() {
             continue;
         }
         conn.execute(
             "INSERT INTO working_set (session_id, project, path, tool, touched_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![here.session_id, here.project, rel, tool, now],
+            rusqlite::params![here.session_id, owner, rel, tool, now],
         )?;
     }
     Ok(())
+}
+
+/// Every project this session has actually put its hands on.
+fn touched_projects(conn: &rusqlite::Connection, session_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT project FROM working_set
+          WHERE session_id = ?1 AND project IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// The working-set table, created on demand.

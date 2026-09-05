@@ -29,7 +29,8 @@ USAGE:
     crag daemon    --db <path> [--roots <file>] [--port N]
     crag init      [--db <path>]            Attach crag to this machine
     crag uninstall                          Detach it
-    crag hook <session-start|prompt|post-tool|session-end> [--db <path>]
+    crag hook <session-start|prompt|post-tool|session-end> [--db <path>] [--roots <file>]
+    crag standing  [--cwd <path>] [--db <path>] [--roots <file>]
 
     inbox    What crag is putting in front of you: every occasion derived
              from the results already in the ledger. Asks nothing, writes
@@ -50,13 +51,19 @@ fn main() -> Result<()> {
         Some("fingerprint") => fingerprint(&args[1..]),
         Some("init") => init(&args[1..]),
         Some("uninstall") => uninstall_all(),
+        Some("standing") => standing_cmd(&args[1..]),
         Some("hook") => {
             let Some(event) = args.get(1).and_then(|e| harness::Event::parse(e)) else {
                 eprintln!("crag hook: expected session-start|prompt|post-tool|session-end");
                 return Ok(());
             };
             let db = flag(&args[2..], "--db").map(PathBuf::from).unwrap_or_else(default_db);
-            hook::run(event, flag(&args[2..], "--harness").as_deref(), &db)
+            hook::run(
+                event,
+                flag(&args[2..], "--harness").as_deref(),
+                &db,
+                flag(&args[2..], "--roots").map(PathBuf::from),
+            )
         }
         Some("daemon") => {
             let args = parse_args(&args[1..])?;
@@ -819,6 +826,59 @@ fn uninstall_all() -> Result<()> {
         println!("nothing to remove");
     } else {
         println!("\nThe ledger is untouched.");
+    }
+    Ok(())
+}
+
+/// What crag sees from here: the chain of repositories, each one's name, its
+/// identity, and where it last looked.
+///
+/// The diagnostic for "is crag actually aware of this repo, and which project
+/// does it think it is" — asked of the same code the hooks use, never a
+/// re-implementation that could answer differently.
+fn standing_cmd(argv: &[String]) -> Result<()> {
+    let db = flag(argv, "--db").map(PathBuf::from).unwrap_or_else(default_db);
+    let cwd = flag(argv, "--cwd").map(PathBuf::from).unwrap_or(std::env::current_dir()?);
+    let store = Store::open_readonly(&db)?;
+    let roots = DeviceRoots::load(
+        flag(argv, "--roots")
+            .map(PathBuf::from)
+            .or_else(|| db.parent().map(|d| d.join(".project-roots.toml")).filter(|p| p.exists()))
+            .as_deref(),
+    );
+
+    let incoming = crate::harness::Incoming { cwd: Some(cwd.clone()), ..Default::default() };
+    let Some(here) = hook::standing(&incoming, &store, &roots) else {
+        println!("{}", cwd.display());
+        println!("  not inside a git repository — crag has nothing to say here");
+        return Ok(());
+    };
+
+    println!("standing in {}", cwd.display());
+    for (i, link) in here.chain.iter().enumerate() {
+        let indent = "  ".repeat(i + 1);
+        let name = link.project.as_deref().unwrap_or("(no project registered)");
+        println!("{indent}{} [{name}]", link.root.display());
+        if let Some(anchor) = crag_core::anchor_for(&link.root) {
+            println!("{indent}  anchor    {anchor}");
+        }
+        if let Some(head) = crag_core::head_commit(&link.root) {
+            println!("{indent}  head      {head}");
+        }
+        let lane = crag_core::lane_binding(Some(&link.root));
+        match store.watermark(&lane)? {
+            Some(w) => println!("{indent}  last seen {} at {}", &w.commit[..w.commit.len().min(12)], w.at),
+            None => println!("{indent}  last seen never — first look"),
+        }
+        let (changed, _) = crag_core::changed_since(&link.root, store.watermark(&lane)?.map(|w| w.commit).as_deref());
+        println!("{indent}  moved     {} path(s)", changed.len());
+        // Repositories nested inside this one that git says moved.
+        for path in changed.iter().filter(|p| p.ends_with('/')) {
+            let nested = link.root.join(path.trim_end_matches('/'));
+            if crag_core::identity::is_git_repo(&nested) {
+                println!("{indent}  nested    {path} (its own repository)");
+            }
+        }
     }
     Ok(())
 }
