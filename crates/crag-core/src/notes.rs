@@ -118,7 +118,36 @@ pub fn attach(
         }
     }
 
-    let reads = match derive_reads(draft.kind, &draft.spec) {
+    // A RELATIVE path is relative to a project, and the check has to say
+    // WHICH — nothing downstream can guess it later. When the author did not
+    // say, the note already did: it was saved under a project. Stamping it in
+    // here makes the spec self-contained, so the fingerprint decomposes to an
+    // anchor instead of falling back to a fused path, and every later read
+    // resolves a root instead of answering "relative path and no project root
+    // on this device" forever.
+    //
+    // Found the hard way: three checks about files in THIS repository,
+    // authored under project "crag" on the machine that holds it, reported
+    // `no_vantage` across seven attempts each — because the check said
+    // `crates/crag/src/main.rs` and nothing said relative to what.
+    let mut spec = draft.spec.clone();
+    if matches!(draft.kind, Kind::FileContains | Kind::ConfigKey)
+        && spec.project().is_none()
+        && spec.str("path").is_some_and(|p| !crate::author::is_device_path(p))
+    {
+        let note_project: Option<String> = conn
+            .query_row("SELECT project FROM insights WHERE id = ?1", params![insight_id], |r| {
+                r.get(0)
+            })
+            .ok()
+            .flatten();
+        if let (Some(project), Some(obj)) = (note_project, spec.0.as_object_mut()) {
+            if !project.trim().is_empty() {
+                obj.insert("project".into(), serde_json::Value::String(project));
+            }
+        }
+    }
+    let reads = match derive_reads(draft.kind, &spec) {
         Some(reads) => reads,
         None => {
             // The gate that decides when these are asked again has nothing else
@@ -143,21 +172,21 @@ pub fn attach(
 
     let (substrate_fp, device_specific) = match draft.kind {
         Kind::FileContains | Kind::ConfigKey => {
-            let path = draft.spec.str("path").unwrap_or_default();
+            let path = spec.str("path").unwrap_or_default();
             (
-                file_substrate_fp(path, &draft.spec, resolve_root),
+                file_substrate_fp(path, &spec, resolve_root),
                 crate::author::is_device_path(path),
             )
         }
         Kind::Port => {
-            let host = draft.spec.str("host").unwrap_or_default();
+            let host = spec.str("host").unwrap_or_default();
             (
-                format!("port:{host}:{}", draft.spec.0.get("port").and_then(|p| p.as_u64()).unwrap_or(0)),
+                format!("port:{host}:{}", spec.0.get("port").and_then(|p| p.as_u64()).unwrap_or(0)),
                 crate::author::is_device_host(host),
             )
         }
         Kind::Http => (
-            format!("http:{}", draft.spec.str("url").unwrap_or_default()),
+            format!("http:{}", spec.str("url").unwrap_or_default()),
             false,
         ),
         Kind::GitHistory => (format!("git:{}", reads[0]), false),
@@ -195,7 +224,7 @@ pub fn attach(
             draft.claim,
             proposition_fp(&draft.claim),
             draft.kind.as_str(),
-            serde_json::to_string(&draft.spec.0)?,
+            serde_json::to_string(&spec.0)?,
             serde_json::to_string(&reads)?,
             substrate_fp,
             host_scope.as_str(),
@@ -304,6 +333,7 @@ fn fts_query(query: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn a_query_becomes_quoted_literals_never_fts_syntax() {
@@ -325,5 +355,135 @@ mod tests {
     #[test]
     fn hyphens_and_underscores_survive_as_one_term() {
         assert_eq!(fts_query("read-surface gate_v2"), "\"read-surface\" OR \"gate_v2\"");
+    }
+
+    fn ledger(tag: &str) -> Connection {
+        let dir = std::env::temp_dir().join(format!("crag-notes-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open(dir.join("engine.db")).unwrap();
+        crate::schema::ensure(&conn).unwrap();
+        conn
+    }
+
+    fn file_check(path: &str, project: Option<&str>) -> CheckDraft {
+        let mut spec = serde_json::json!({ "path": path, "pattern": "x" });
+        if let Some(p) = project {
+            spec["project"] = serde_json::Value::String(p.into());
+        }
+        CheckDraft {
+            claim: "does it still say x".into(),
+            kind: Kind::FileContains,
+            spec: Spec(spec),
+            label: None,
+            reads: Vec::new(),
+        }
+    }
+
+    fn stored_spec(conn: &Connection, check_id: i64) -> serde_json::Value {
+        let raw: String = conn
+            .query_row("SELECT spec_json FROM checks WHERE id = ?1", params![check_id], |r| r.get(0))
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    /// A relative path with no project can never be resolved on ANY machine —
+    /// including the one that authored it. This is the whole point of the
+    /// stamp.
+    #[test]
+    fn a_relative_path_inherits_the_notes_project() {
+        let conn = ledger("inherit");
+        let id = save_note(&conn, "a story", Some("crag"), "decision", None, None).unwrap();
+        let check =
+            attach(&conn, id, &file_check("crates/crag/src/main.rs", None), None, &|_| None, None)
+                .unwrap();
+        assert_eq!(stored_spec(&conn, check)["project"], "crag");
+    }
+
+    #[test]
+    fn an_explicit_project_is_never_overwritten() {
+        // The author said which project. A note saved under a different one
+        // does not get to correct them — the check is about what it says it is
+        // about.
+        let conn = ledger("explicit");
+        let id = save_note(&conn, "a story", Some("crag"), "decision", None, None).unwrap();
+        let check = attach(
+            &conn,
+            id,
+            &file_check("src/lib.rs", Some("infra")),
+            None,
+            &|_| None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stored_spec(&conn, check)["project"], "infra");
+    }
+
+    #[test]
+    fn an_absolute_path_is_left_alone() {
+        // A device path names one machine and needs no project to resolve.
+        // Stamping one in would imply a portability it does not have.
+        let conn = ledger("absolute");
+        let id = save_note(&conn, "a story", Some("crag"), "decision", None, None).unwrap();
+        let check =
+            attach(&conn, id, &file_check(r"D:\playground\crag\x.txt", None), None, &|_| None, None)
+                .unwrap();
+        assert!(stored_spec(&conn, check).get("project").is_none());
+    }
+
+    #[test]
+    fn a_note_with_no_project_stamps_nothing() {
+        let conn = ledger("noproject");
+        let id = save_note(&conn, "a story", None, "decision", None, None).unwrap();
+        let check =
+            attach(&conn, id, &file_check("src/lib.rs", None), None, &|_| None, None).unwrap();
+        assert!(stored_spec(&conn, check).get("project").is_none());
+    }
+
+    #[test]
+    fn the_stamp_reaches_the_fingerprint_not_just_the_spec() {
+        // The substrate fingerprint is what the git trigger matches against.
+        // A stamp that arrived after fingerprinting would fix the reader and
+        // leave the trigger blind — the half-fix worth guarding against.
+        //
+        // Uses THIS repository, because an anchor is derived from real root
+        // commits: a bare temp directory has none, and the fingerprint would
+        // fall back to the fused form for that reason rather than for the one
+        // under test.
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")) // crates/crag-core
+            .parent()
+            .and_then(Path::parent)
+            .unwrap()
+            .to_path_buf();
+        let conn = ledger("fingerprint");
+        let id = save_note(&conn, "a story", Some("crag"), "decision", None, None).unwrap();
+        let resolve = |p: &str| (p == "crag").then(|| repo.clone());
+
+        let stamped =
+            attach(&conn, id, &file_check("crates/crag-core/src/notes.rs", None), None, &resolve, None)
+                .unwrap();
+        let fp: String = conn
+            .query_row("SELECT substrate_fp FROM checks WHERE id = ?1", params![stamped], |r| {
+                r.get(0)
+            })
+            .unwrap();
+
+        // `file:{anchor}:{relative}` — decomposed — rather than the fused
+        // `file:{path}` a project-less spec is stuck with. The anchor is this
+        // repository's own, asked of the same function the trigger uses, so
+        // the assertion cannot drift from the thing it describes.
+        let anchor = crate::anchor_for(&repo).expect("this repository has root commits");
+        assert_eq!(fp, format!("file:{anchor}:crates/crag-core/src/notes.rs"));
+
+        // And the control: the same path with no project resolvable falls
+        // back to the fused form. That is the state every one of those
+        // `no_vantage` checks was stuck in.
+        let fused =
+            attach(&conn, id, &file_check("crates/crag-core/src/reader.rs", None), None, &|_| None, None)
+                .unwrap();
+        let fp: String = conn
+            .query_row("SELECT substrate_fp FROM checks WHERE id = ?1", params![fused], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fp, "file:crates/crag-core/src/reader.rs");
     }
 }

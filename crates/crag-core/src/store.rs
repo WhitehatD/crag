@@ -371,6 +371,24 @@ impl DeviceRoots {
         }
         store.recent_cwds(project).iter().find_map(|c| normalize_root(c))
     }
+
+    /// The one project under whose root `relative` exists — or `None` if it
+    /// exists under none, or under more than one.
+    ///
+    /// A MEASUREMENT, not a guess. A check with a relative path and no
+    /// project anywhere cannot be resolved as written; but if that path is
+    /// present under exactly one configured root on this device, the project
+    /// is determined by the filesystem rather than inferred from prose.
+    /// Ambiguity (`README.md`, `Cargo.toml`) is reported as `None` and the
+    /// question stays open — placing it would be a guess dressed as a repair.
+    pub fn sole_owner_of(&self, relative: &str) -> Option<String> {
+        let mut owners = self.overrides.iter().filter_map(|(slug, root)| {
+            let root = normalize_root(root)?;
+            root.join(relative).exists().then(|| slug.clone())
+        });
+        let first = owners.next()?;
+        owners.next().is_none().then_some(first)
+    }
 }
 
 #[cfg(test)]
@@ -468,6 +486,34 @@ mod tests {
             )
             .unwrap();
         assert_eq!(path, "D:/playground/crag");
+    }
+
+    #[test]
+    fn a_path_under_exactly_one_root_names_its_project() {
+        // The rule that lets `crag repair` place an orphan check without
+        // guessing: present under one root is a measurement; present under
+        // two is not, and must stay unplaced.
+        let dir = std::env::temp_dir().join(format!("crag-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for p in ["alpha/src", "beta/src"] {
+            std::fs::create_dir_all(dir.join(p)).unwrap();
+        }
+        std::fs::write(dir.join("alpha/src/only-here.rs"), "x").unwrap();
+        std::fs::write(dir.join("alpha/README.md"), "x").unwrap();
+        std::fs::write(dir.join("beta/README.md"), "x").unwrap();
+
+        let file = dir.join(".project-roots.toml");
+        let d = dir.display().to_string().replace('\\', "/");
+        std::fs::write(
+            &file,
+            format!("[roots]\nalpha = \"{d}/alpha\"\nbeta = \"{d}/beta\"\n"),
+        )
+        .unwrap();
+        let roots = DeviceRoots::load(Some(&file));
+
+        assert_eq!(roots.sole_owner_of("src/only-here.rs").as_deref(), Some("alpha"));
+        assert_eq!(roots.sole_owner_of("README.md"), None, "ambiguous stays unplaced");
+        assert_eq!(roots.sole_owner_of("nowhere/at/all.rs"), None);
     }
 
     #[test]

@@ -26,6 +26,10 @@ USAGE:
     crag identity  --repo <path> [--since <commit>] [--json]
     crag reconcile --db <path> --project <slug> [--json]
     crag refresh   --db <path> [--roots <file>] [--kind <kind>] [--limit N]
+    crag repair    --db <path> [--roots <file>] [--write]
+                                            Give relative-path checks the
+                                            project their note was saved
+                                            under. Prints only, unless --write
     crag fingerprint --db <path>
     crag daemon    --db <path> [--roots <file>] [--port N]
     crag init      [--db <path>]            Attach crag to this machine
@@ -52,6 +56,7 @@ fn main() -> Result<()> {
         Some("identity") => identity(&args[1..]),
         Some("reconcile") => reconcile(&args[1..]),
         Some("refresh") => refresh(&args[1..]),
+        Some("repair") => repair(&args[1..]),
         Some("fingerprint") => fingerprint(&args[1..]),
         Some("init") => init(&args[1..]),
         Some("uninstall") => uninstall_all(),
@@ -119,6 +124,8 @@ fn parse_args(argv: &[String]) -> Result<Args> {
             "--limit" => {
                 it.next();
             }
+            // Parsed by `repair`, likewise.
+            "--write" => {}
             other => bail!("unknown flag {other:?}"),
         }
     }
@@ -202,6 +209,106 @@ fn identity(argv: &[String]) -> Result<()> {
 /// computed either differently, every check in the corpus would silently
 /// detach from its own history — so this is checked against the ledger rather
 /// than against itself.
+/// Give relative-path checks the project their note was saved under.
+///
+/// A one-time repair for checks authored before `attach` stamped this in. A
+/// relative path is relative to a project, and a check that never said which
+/// cannot be resolved on ANY machine — including the one that wrote it. On
+/// this ledger that was 22 live checks reporting `no_vantage` forever, several
+/// of them about files in the very repository they were authored in.
+///
+/// Re-derives `substrate_fp` through the SAME `file_substrate_fp` the
+/// authoring path uses. Stamping the spec without recomputing the fingerprint
+/// would fix the reader and leave the git trigger blind — the half-fix
+/// `the_stamp_reaches_the_fingerprint_not_just_the_spec` exists to catch.
+///
+/// Never touches `proposition_fp` or any lane: the question and everything it
+/// has ever answered are unchanged. This only says where to look.
+fn repair(argv: &[String]) -> Result<()> {
+    let args = parse_args(argv)?;
+    let write = argv.iter().any(|a| a == "--write");
+
+    let canonical = args.db.canonicalize().unwrap_or_else(|_| args.db.clone());
+    if write && is_the_live_ledger(&canonical)? {
+        bail!(
+            "{} is being served by the daemon on 127.0.0.1:8786.\n\
+             Stop it first: this rewrites check specs, and the daemon has the ledger open.",
+            canonical.display()
+        );
+    }
+
+    let store = Store::open_readonly(&args.db)?;
+    let roots_file = args.roots.clone().or_else(|| default_roots_file(&args.db));
+    let device = DeviceRoots::load(roots_file.as_deref());
+    let resolve = |p: &str| device.resolve(&store, p);
+
+    let conn = rusqlite::Connection::open(&args.db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+
+    let mut changed = 0usize;
+    for check in store.live_checks()? {
+        if !matches!(check.kind, Kind::FileContains | Kind::ConfigKey) {
+            continue;
+        }
+        let Some(path) = check.spec.str("path") else { continue };
+        if check.spec.project().is_some() || crag_core::author::is_device_path(path) {
+            continue;
+        }
+        // The note's project, which is what "relative" was relative to.
+        let project: Option<String> = conn
+            .query_row(
+                "SELECT project FROM insights WHERE id = ?1",
+                rusqlite::params![check.insight_id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten()
+            .filter(|p: &String| !p.trim().is_empty())
+            // The note had no project either. The filesystem can still settle
+            // it, but ONLY when the answer is unambiguous: a path present
+            // under exactly one configured root is a measurement. Present
+            // under two (README.md, Cargo.toml) it stays unplaced, because a
+            // guess written into the ledger would be indistinguishable from a
+            // fact later.
+            .or_else(|| device.sole_owner_of(path));
+        let Some(project) = project else { continue };
+
+        let mut spec = check.spec.clone();
+        let Some(obj) = spec.0.as_object_mut() else { continue };
+        obj.insert("project".into(), serde_json::Value::String(project.clone()));
+
+        let fp = crag_core::file_substrate_fp(path, &spec, &resolve);
+        println!(
+            "  #{:<5} {:<10} {}\n         {} -> {}",
+            check.id,
+            project,
+            path,
+            check.substrate_fp.as_deref().unwrap_or("-"),
+            fp
+        );
+        if write {
+            conn.execute(
+                "UPDATE checks SET spec_json = ?1, substrate_fp = ?2, updated_at = ?3
+                  WHERE id = ?4",
+                rusqlite::params![
+                    serde_json::to_string(&spec.0)?,
+                    fp,
+                    crag_core::record::utcnow_iso(),
+                    check.id
+                ],
+            )?;
+        }
+        changed += 1;
+    }
+
+    if write {
+        println!("\n{changed} check(s) repaired in {}", args.db.display());
+    } else {
+        println!("\n{changed} check(s) would be repaired — re-run with --write to apply");
+    }
+    Ok(())
+}
+
 fn fingerprint(argv: &[String]) -> Result<()> {
     let args = parse_args(argv)?;
     let store = Store::open_readonly(&args.db)?;
