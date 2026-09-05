@@ -43,9 +43,7 @@ fn handle(req: &Value, daemon_url: &str) -> Option<Value> {
 
     // A NOTIFICATION carries no id and gets no reply, by the JSON-RPC spec —
     // answering one is itself a protocol violation.
-    let Some(id) = id else {
-        return None;
-    };
+    let id = id?;
 
     let result = match method {
         "initialize" => Ok(initialize()),
