@@ -690,12 +690,65 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Where the ledger lives when nobody says otherwise: one per machine, under
-/// the user's own directory, on every OS.
+/// crag's own directory: the ledger, the installed binary, the one setting.
+fn crag_home() -> PathBuf {
+    home_dir().join(".crag")
+}
+
+/// The file that records which ledger this machine uses.
+fn config_file() -> PathBuf {
+    crag_home().join("config.toml")
+}
+
+/// Where the ledger lives when nobody says otherwise.
+///
+/// Three places, in order: the environment, this machine's config file, then
+/// the default beside it. The config file matters more than it looks — a hook
+/// is spawned by a harness that was started who-knows-when, and an environment
+/// variable set after that harness launched is a variable the hook will never
+/// see. A machine whose ledger lives somewhere unusual would then have its
+/// daemon writing to one file and its hooks to another, both succeeding, for
+/// as long as it took someone to notice. A file on disk is read at the moment
+/// it is needed and has no such window.
 fn default_db() -> PathBuf {
-    std::env::var_os("CRAG_DB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".crag").join("engine.db"))
+    if let Some(env) = std::env::var_os("CRAG_DB") {
+        return PathBuf::from(env);
+    }
+    if let Some(configured) = configured_db(&config_file()) {
+        return configured;
+    }
+    crag_home().join("engine.db")
+}
+
+/// The `db` key of a config file, if it has one. Never an error: an
+/// unreadable or malformed config falls through to the default rather than
+/// stopping a hook, which must not fail over a setting.
+fn configured_db(path: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: toml::Value = raw.parse().ok()?;
+    let db = parsed.get("db")?.as_str()?.trim();
+    (!db.is_empty()).then(|| PathBuf::from(db))
+}
+
+/// Record which ledger this machine uses, so every later process agrees.
+///
+/// Rewrites only the `db` key and leaves every other line as it was.
+fn remember_db(path: &Path, db: &Path) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let mut out: Vec<String> = existing
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("db "))
+        .filter(|l| !l.trim_start().starts_with("db="))
+        .map(str::to_string)
+        .collect();
+    // Forward slashes: TOML reads a backslash as an escape, so a Windows path
+    // spelled natively would either fail to parse or come back mangled.
+    out.push(format!("db = \"{}\"", db.to_string_lossy().replace('\\', "/")));
+    std::fs::write(path, out.join("\n") + "\n")?;
+    Ok(())
 }
 
 /// This executable's own absolute path.
@@ -795,16 +848,24 @@ fn init(argv: &[String]) -> Result<()> {
         db.display(),
         if adopted { format!("adopted, {notes} notes") } else { "created".into() }
     );
-    // The hooks written below carry no ledger path: every hook and the daemon
-    // resolve it the same way at run time (CRAG_DB, else ~/.crag/engine.db).
-    // A `--db` that points elsewhere therefore bootstrapped a file the hooks
-    // will not open, and saying nothing would leave the user believing the
-    // opposite.
-    if db != default_db() {
-        println!(
-            "            note: hooks and daemon read {} — set CRAG_DB to use this ledger instead",
-            default_db().display()
-        );
+    // The hooks written below carry no ledger path — they resolve it at run
+    // time — so a `--db` has to be RECORDED or it applies to this one command
+    // and nothing else. Writing it down is what makes the choice stick across
+    // every hook, on every later session, without an environment variable that
+    // a long-running harness would never see.
+    if let Err(e) = remember_db(&config_file(), &db) {
+        println!("            could not record it in {}: {e}", config_file().display());
+    } else {
+        println!("            recorded in {}", config_file().display());
+    }
+    if let Some(env) = std::env::var_os("CRAG_DB") {
+        let env = PathBuf::from(env);
+        if env != db {
+            println!(
+                "            NOTE: CRAG_DB is set to {} and overrides the file",
+                env.display()
+            );
+        }
     }
     println!("binary      {exe}");
 
@@ -840,15 +901,21 @@ fn init(argv: &[String]) -> Result<()> {
             }
             Err(e) => println!("  {:<12} SKIPPED: {e}", h.name()),
         }
-        match &speaks {
-            Err(why) => println!("  {:<12} mcp SKIPPED: {why}", h.name()),
-            Ok(()) => match harness::register_mcp(h, &home, &exe, DAEMON_URL) {
-                Ok(Some(path)) => {
-                    println!("  {:<12} mcp registered in {}", h.name(), path.display())
-                }
-                Ok(None) => {}
-                Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
-            },
+        // A harness with no established registration shape has nothing to
+        // skip, so an unreachable daemon is not news about IT. Reporting one
+        // problem three times, twice against products it does not concern,
+        // is how a useful line becomes noise.
+        if h.mcp_config_path(&home).is_some() {
+            match &speaks {
+                Err(why) => println!("  {:<12} mcp not touched: {why}", h.name()),
+                Ok(()) => match harness::register_mcp(h, &home, &exe, DAEMON_URL) {
+                    Ok(Some(path)) => {
+                        println!("  {:<12} mcp registered in {}", h.name(), path.display())
+                    }
+                    Ok(None) => {}
+                    Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
+                },
+            }
         }
     }
 
@@ -1121,4 +1188,64 @@ fn standing_cmd(argv: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("crag-cfg-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_recorded_ledger_is_read_back() {
+        let cfg = scratch("roundtrip").join("config.toml");
+        assert_eq!(configured_db(&cfg), None, "nothing recorded yet");
+        remember_db(&cfg, Path::new(r"D:\playground\crag\anchor\db\engine.db")).unwrap();
+        assert_eq!(
+            configured_db(&cfg),
+            Some(PathBuf::from("D:/playground/crag/anchor/db/engine.db")),
+            "a Windows path survives TOML, which reads a backslash as an escape"
+        );
+    }
+
+    #[test]
+    fn recording_twice_leaves_one_setting() {
+        let cfg = scratch("twice").join("config.toml");
+        remember_db(&cfg, Path::new("/one/engine.db")).unwrap();
+        remember_db(&cfg, Path::new("/two/engine.db")).unwrap();
+        assert_eq!(configured_db(&cfg), Some(PathBuf::from("/two/engine.db")));
+        let raw = std::fs::read_to_string(&cfg).unwrap();
+        assert_eq!(raw.matches("db =").count(), 1, "the old setting was replaced, not appended");
+    }
+
+    #[test]
+    fn recording_leaves_every_other_line_alone() {
+        let cfg = scratch("preserve").join("config.toml");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(&cfg, "# this machine\nport = 8786\ndb = \"/old.db\"\n").unwrap();
+        remember_db(&cfg, Path::new("/new.db")).unwrap();
+        let raw = std::fs::read_to_string(&cfg).unwrap();
+        assert!(raw.contains("# this machine"));
+        assert!(raw.contains("port = 8786"));
+        assert!(!raw.contains("/old.db"));
+        assert_eq!(configured_db(&cfg), Some(PathBuf::from("/new.db")));
+    }
+
+    #[test]
+    fn a_config_that_does_not_parse_is_ignored_never_fatal() {
+        // A hook must not fail over a setting. Falling through to the default
+        // keeps the session working; refusing to start would not.
+        let dir = scratch("broken");
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, "db = [this is not toml").unwrap();
+        assert_eq!(configured_db(&cfg), None);
+        std::fs::write(&cfg, "db = \"\"\n").unwrap();
+        assert_eq!(configured_db(&cfg), None, "an empty setting is not a setting");
+        assert_eq!(configured_db(&dir.join("absent.toml")), None);
+    }
 }

@@ -370,11 +370,21 @@ fn entry_for(harness: Harness, exe: &str, event: Event) -> Option<(String, Value
     let key = event.key_for(harness)?;
     let command = format!("{} hook {}", command_path(exe), event.as_str());
     Some(match harness.dialect().shape {
-        // Nested: matcher groups, each with a hooks array.
-        Shape::Matcher => (
+        // Nested: groups, each with a hooks array. A `matcher` names WHICH
+        // TOOL, so it belongs on the one moment that has a tool — and only
+        // there. Claude Code documents UserPromptSubmit as having no matcher
+        // support at all, and an omitted matcher as the match-everything
+        // shape for every event. Writing `"matcher": "*"` onto the three
+        // tool-less moments left them installed and never dispatched, which
+        // `crag harness` reported as NOT ARRIVING beside a PostToolUse that
+        // had fired 71 times from the same file.
+        Shape::Matcher if event == Event::PostTool => (
             key.to_string(),
             json!({ "matcher": "*", "hooks": [{ "type": "command", "command": command }] }),
         ),
+        Shape::Matcher => {
+            (key.to_string(), json!({ "hooks": [{ "type": "command", "command": command }] }))
+        }
         // Flat: the event maps straight to a list of entries.
         Shape::Flat => (key.to_string(), json!({ "command": command })),
     })
@@ -1116,6 +1126,35 @@ mod tests {
                 assert!(e.is_running_binary, "{} {}", h.name(), e.event.as_str());
                 assert!(e.command.as_ref().unwrap().contains(e.event.as_str()));
                 assert_eq!(verdict(e, None, false), Verdict::Idle);
+            }
+        }
+    }
+
+    #[test]
+    fn a_matcher_is_written_only_where_there_is_a_tool_to_match() {
+        // The bug the observability surface found, pinned. A `matcher` names
+        // WHICH TOOL; three of the four moments have no tool, and Claude Code
+        // documents UserPromptSubmit as having no matcher support at all.
+        // Installed-and-never-dispatched is the most expensive failure in this
+        // module, because everything about it looks correct.
+        let home = tmphome("matcher-placement");
+        let exe = home.join("crag.exe");
+        std::fs::write(&exe, b"binary").unwrap();
+        let exe = exe.to_string_lossy().to_string();
+        install(Harness::ClaudeCode, &home, &exe).unwrap();
+
+        let root: Value = serde_json::from_str(
+            &std::fs::read_to_string(Harness::ClaudeCode.config_path(&home)).unwrap(),
+        )
+        .unwrap();
+        for event in Event::ALL {
+            let key = event.key_for(Harness::ClaudeCode).unwrap();
+            let group = &root["hooks"][key][0];
+            assert!(group["hooks"][0]["command"].is_string(), "{key}: no command");
+            if event == Event::PostTool {
+                assert_eq!(group["matcher"], "*", "{key} matches a tool and must say which");
+            } else {
+                assert!(group.get("matcher").is_none(), "{key} has no tool to match");
             }
         }
     }
