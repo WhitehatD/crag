@@ -443,11 +443,11 @@ pub fn http(spec: &Spec) -> CheckResult {
     let mut last_err = String::new();
     for attempt in 0..2 {
         match agent.get(url).call() {
-            Ok(resp) => return http_reply(resp.status(), resp.into_reader(), receipt),
+            Ok(resp) => return http_reply(resp.status(), resp.into_reader(), spec, receipt),
             // A status response IS a response. Its body is read the same way a
             // 200's is.
             Err(ureq::Error::Status(status, resp)) => {
-                return http_reply(status, resp.into_reader(), receipt)
+                return http_reply(status, resp.into_reader(), spec, receipt)
             }
             Err(e) => {
                 let refused = e.to_string().to_lowercase().contains("refused");
@@ -464,13 +464,53 @@ pub fn http(spec: &Spec) -> CheckResult {
     CheckResult::unreachable(receipt, &format!("no response ({last_err})"))
 }
 
-fn http_reply(status: u16, body: impl std::io::Read, receipt: String) -> CheckResult {
+/// The reply is the ANSWER TO THE QUESTION THE SPEC ASKS, not the response.
+///
+/// A spec saying `expect_status: 200` is asking "does it still answer 200?".
+/// Returning the whole body for that question means the reply changes every
+/// time a byte of it does — an uptime counter, a timestamp, a request id —
+/// and the check reports `different` forever while the thing it asks about
+/// never changed. Two checks on this ledger did exactly that: both asked
+/// whether the daemon still serves /health, both answered `different` on
+/// every ask for ten and six asks running, and both were reported as
+/// `unsettled` — a question worth retiring — when the daemon had been up and
+/// answering the whole time.
+///
+/// So: a spec that names what it wants gets exactly that, and only a spec
+/// that names NOTHING gets the body, because then the body is the question.
+fn http_reply(
+    status: u16,
+    body: impl std::io::Read,
+    spec: &Spec,
+    receipt: String,
+) -> CheckResult {
     use std::io::Read;
     let mut buf = Vec::new();
     let _ = body.take(READ_CAP as u64).read_to_end(&mut buf);
     let text = String::from_utf8_lossy(&buf);
-    let head: String = text.chars().take(2000).collect();
-    CheckResult::reply(format!("{status}\n{}", scrub_capped(&head, 2000)), receipt, None)
+
+    let mut parts: Vec<String> = Vec::new();
+    if spec.0.get("expect_status").is_some() {
+        parts.push(format!("status {status}"));
+    }
+    if let Some(needle) = spec.str("body_matches") {
+        // Present or absent — a stable two-valued answer, which is what
+        // "does the body still contain X" actually is.
+        parts.push(format!(
+            "body_matches {:?}: {}",
+            needle,
+            if text.contains(needle) { "yes" } else { "no" }
+        ));
+    }
+
+    let reply = if parts.is_empty() {
+        // Nothing declared: the question IS "what does it say", so say it.
+        let head: String = text.chars().take(2000).collect();
+        format!("{status}\n{}", scrub_capped(&head, 2000))
+    } else {
+        parts.join("\n")
+    };
+    CheckResult::reply(scrub_capped(&reply, 2000), receipt, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -805,5 +845,47 @@ mod tests {
         let ctx = ExecContext { resolve_root: &roots };
         let r = file_contains(&spec(r#"{"path":"conf","pattern":"key","project":"p"}"#), &ctx);
         assert_eq!(r.reply.as_deref(), Some("[redacted: reply matched aws_access_key]"));
+    }
+
+    /// A body that changes on every request must not make a stable question
+    /// answer `different` forever.
+    fn reply_for(spec_json: &str, body: &str) -> String {
+        http_reply(200, body.as_bytes(), &spec(spec_json), "receipt".into())
+            .reply
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_status_question_is_answered_by_the_status_alone() {
+        let s = r#"{"url":"http://x","expect_status":200}"#;
+        let a = reply_for(s, r#"{"ok":true,"uptime_seconds":11}"#);
+        let b = reply_for(s, r#"{"ok":true,"uptime_seconds":9999}"#);
+        assert_eq!(a, "status 200");
+        assert_eq!(a, b, "the same daemon must not read as `different`");
+    }
+
+    #[test]
+    fn a_body_match_question_is_answered_yes_or_no() {
+        let s = r#"{"url":"http://x","body_matches":"\"ok\":true"}"#;
+        let a = reply_for(s, r#"{"ok":true,"uptime_seconds":11}"#);
+        let b = reply_for(s, r#"{"ok":true,"uptime_seconds":9999}"#);
+        assert_eq!(a, "body_matches \"\\\"ok\\\":true\": yes");
+        assert_eq!(a, b);
+        // And it still MOVES when the thing asked about actually changes.
+        assert_ne!(a, reply_for(s, r#"{"ok":false}"#));
+    }
+
+    #[test]
+    fn both_declared_answers_ride_together() {
+        let s = r#"{"url":"http://x","expect_status":200,"body_matches":"ok"}"#;
+        assert_eq!(reply_for(s, "all ok here"), "status 200\nbody_matches \"ok\": yes");
+    }
+
+    #[test]
+    fn a_spec_declaring_nothing_still_gets_the_body() {
+        // Nothing was named, so "what does it say" IS the question, and the
+        // answer has to stay the whole response.
+        let r = reply_for(r#"{"url":"http://x"}"#, "hello");
+        assert_eq!(r, "200\nhello");
     }
 }
