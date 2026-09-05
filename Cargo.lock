@@ -151,11 +151,13 @@ dependencies = [
  "anyhow",
  "axum",
  "crag-core",
+ "http-body-util",
  "rusqlite",
  "serde",
  "serde_json",
  "tokio",
  "toml",
+ "tower",
  "ureq",
 ]
 
