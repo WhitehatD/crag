@@ -52,6 +52,21 @@ impl Harness {
         }
     }
 
+    /// The user-level file this harness reads its MCP server registrations
+    /// from, if it has one distinct from its hook config.
+    ///
+    /// `None` means "not established here" rather than "none exists" — better
+    /// to register nothing than to guess a shape and write a file the harness
+    /// ignores or, worse, rejects at startup.
+    pub fn mcp_config_path(self, home: &Path) -> Option<PathBuf> {
+        match self {
+            // Claude Code keeps MCP registrations in a top-level file
+            // alongside its own settings, not inside .claude/.
+            Harness::ClaudeCode => Some(home.join(".claude.json")),
+            Harness::Codex | Harness::Cursor => None,
+        }
+    }
+
     /// Whether this harness is present, judged by the shape of what it leaves
     /// on disk rather than by asking.
     pub fn is_present(self, home: &Path) -> bool {
@@ -368,6 +383,81 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
     Ok(Installed { path, events, replaced })
 }
 
+/// Register crag as an MCP server, if this harness has an established shape
+/// for it.
+///
+/// Ground truth read back from the file after writing, never trusted from the
+/// write succeeding: a registration that silently pointed at the wrong binary
+/// is worse than no registration, because it looks attached and is not.
+pub fn register_mcp(harness: Harness, home: &Path, exe: &str, daemon_url: &str) -> Result<Option<PathBuf>> {
+    let Some(path) = harness.mcp_config_path(home) else { return Ok(None) };
+
+    let mut root: Value = if path.exists() {
+        let raw = std::fs::read_to_string(&path)?;
+        serde_json::from_str(&raw)?
+    } else {
+        json!({})
+    };
+    if !root.is_object() {
+        bail!("{} is valid JSON but not an object", path.display());
+    }
+
+    let servers = root
+        .as_object_mut()
+        .unwrap()
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}));
+    if !servers.is_object() {
+        bail!("{}: \"mcpServers\" is present but is not an object", path.display());
+    }
+    // A subprocess, not an HTTP endpoint: `crag mcp` speaks stdio MCP and is
+    // itself a thin client of the daemon's five HTTP calls — the harness
+    // launches the bridge, the bridge talks to the daemon, never the harness
+    // to the daemon directly.
+    servers.as_object_mut().unwrap().insert(
+        "crag".to_string(),
+        json!({
+            "command": exe,
+            "args": ["mcp", "--url", daemon_url],
+        }),
+    );
+
+    let tmp = path.with_extension("crag-tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&root)? + "
+")?;
+    std::fs::rename(&tmp, &path)?;
+
+    // Read it back and check it names THIS binary. The write succeeding says
+    // nothing about whether it points at what was intended — a registration
+    // that silently keeps a stale binary path is worse than none, because it
+    // looks attached and answers with someone else's version.
+    let check: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    if check["mcpServers"]["crag"]["command"].as_str() != Some(exe) {
+        bail!("wrote {} but the registration did not read back", path.display());
+    }
+    Ok(Some(path))
+}
+
+/// Remove crag's MCP registration, leaving every other server untouched.
+pub fn unregister_mcp(harness: Harness, home: &Path) -> Result<bool> {
+    let Some(path) = harness.mcp_config_path(home) else { return Ok(false) };
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut root: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut) else {
+        return Ok(false);
+    };
+    let removed = servers.remove("crag").is_some();
+    if removed {
+        let tmp = path.with_extension("crag-tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(&root)? + "
+")?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(removed)
+}
+
 /// Strip crag's hooks back out — the exact inverse, leaving every other key
 /// untouched.
 pub fn uninstall(harness: Harness, home: &Path) -> Result<usize> {
@@ -541,6 +631,53 @@ mod tests {
         assert_eq!(v["model"], "opus", "uninstall is the exact inverse");
         let ups = v["hooks"]["UserPromptSubmit"].as_array().unwrap();
         assert_eq!(ups.len(), 1, "the other tool's hook stays");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn mcp_registration_launches_the_bridge_as_a_subprocess_not_an_http_call() {
+        let home = tmphome("mcpreg");
+        let path = register_mcp(Harness::ClaudeCode, &home, "/bin/crag", "http://127.0.0.1:8786")
+            .unwrap()
+            .expect("Claude Code has an established MCP shape");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["mcpServers"]["crag"]["command"], "/bin/crag");
+        assert_eq!(v["mcpServers"]["crag"]["args"], json!(["mcp", "--url", "http://127.0.0.1:8786"]));
+        // A harness with no established shape registers nothing, cleanly.
+        assert!(register_mcp(Harness::Cursor, &home, "/bin/crag", "http://127.0.0.1:8786")
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn mcp_registration_preserves_other_servers_and_top_level_keys() {
+        let home = tmphome("mcpother");
+        let path = Harness::ClaudeCode.mcp_config_path(&home).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({
+                "someOtherKey": "kept",
+                "mcpServers": { "github": { "type": "http", "url": "https://api.githubcopilot.com/mcp/" } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        register_mcp(Harness::ClaudeCode, &home, "/bin/crag", "http://127.0.0.1:8786").unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["someOtherKey"], "kept");
+        assert_eq!(v["mcpServers"]["github"]["url"], "https://api.githubcopilot.com/mcp/");
+        assert_eq!(v["mcpServers"]["crag"]["command"], "/bin/crag");
+
+        assert!(unregister_mcp(Harness::ClaudeCode, &home).unwrap());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(v["mcpServers"].get("crag").is_none());
+        assert_eq!(v["mcpServers"]["github"]["url"], "https://api.githubcopilot.com/mcp/");
+        assert_eq!(v["someOtherKey"], "kept");
+        // Uninstalling twice is honest about having nothing left to remove.
+        assert!(!unregister_mcp(Harness::ClaudeCode, &home).unwrap());
         let _ = std::fs::remove_dir_all(&home);
     }
 

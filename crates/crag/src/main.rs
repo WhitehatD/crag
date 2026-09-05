@@ -8,6 +8,7 @@
 mod daemon;
 mod harness;
 mod hook;
+mod mcp;
 
 use anyhow::{bail, Result};
 use crag_core::reader::{self, ExecContext, ResolveRoot};
@@ -31,6 +32,7 @@ USAGE:
     crag uninstall                          Detach it
     crag hook <session-start|prompt|post-tool|session-end> [--db <path>] [--roots <file>]
     crag standing  [--cwd <path>] [--db <path>] [--roots <file>]
+    crag mcp       [--url <daemon-url>]     stdio MCP bridge, 5 tools
 
     inbox    What crag is putting in front of you: every occasion derived
              from the results already in the ledger. Asks nothing, writes
@@ -52,6 +54,9 @@ fn main() -> Result<()> {
         Some("init") => init(&args[1..]),
         Some("uninstall") => uninstall_all(),
         Some("standing") => standing_cmd(&args[1..]),
+        Some("mcp") => mcp::run(
+            &flag(&args[1..], "--url").unwrap_or_else(|| "http://127.0.0.1:8786".to_string()),
+        ),
         Some("hook") => {
             let Some(event) = args.get(1).and_then(|e| harness::Event::parse(e)) else {
                 eprintln!("crag hook: expected session-start|prompt|post-tool|session-end");
@@ -797,6 +802,11 @@ fn init(argv: &[String]) -> Result<()> {
             }
             Err(e) => println!("  {:<12} SKIPPED: {e}", h.name()),
         }
+        match harness::register_mcp(h, &home, &exe, "http://127.0.0.1:8786") {
+            Ok(Some(path)) => println!("  {:<12} mcp registered in {}", h.name(), path.display()),
+            Ok(None) => {}
+            Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
+        }
     }
 
     if attached == 0 {
@@ -820,6 +830,14 @@ fn uninstall_all() -> Result<()> {
                 println!("  {:<12} removed {n} hook(s)", h.name());
             }
             Err(e) => println!("  {:<12} SKIPPED: {e}", h.name()),
+        }
+        match harness::unregister_mcp(h, &home) {
+            Ok(true) => {
+                removed += 1;
+                println!("  {:<12} mcp unregistered", h.name());
+            }
+            Ok(false) => {}
+            Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
         }
     }
     if removed == 0 {
