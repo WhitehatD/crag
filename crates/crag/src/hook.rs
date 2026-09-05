@@ -181,9 +181,8 @@ fn try_run(
 
     // Which harness, from what it sent rather than from what it was told: a
     // fork keeps its parent's payload shape.
-    let harness = harness_name
-        .and_then(|n| Harness::ALL.into_iter().find(|h| h.name() == n))
-        .unwrap_or_else(|| detect_from_payload(&payload));
+    let harness =
+        harness_name.and_then(Harness::parse).unwrap_or_else(|| detect_from_payload(&payload));
 
     let incoming = harness::normalize(harness, &payload);
     // A hook is the first thing that runs on a machine crag was just attached
@@ -191,6 +190,13 @@ fn try_run(
     // the ledger into existence here so no hook depends on a daemon or an
     // `init` having gone first: attaching is enough.
     bootstrap(db)?;
+
+    // Leave a mark BEFORE anything can decline to continue. An event that
+    // fires outside a repository still proves the harness dispatched it, and
+    // that proof is the difference between "crag is quiet because there is
+    // nothing to say" and "crag is quiet because it is no longer being called".
+    let _ = record_sighting(db, harness, event, &incoming);
+
     let store = Store::open_readonly(db)?;
     let roots = DeviceRoots::load(roots_override.or_else(|| roots_file(db)).as_deref());
 
@@ -456,6 +462,44 @@ fn post_tool(
         )?;
     }
     Ok(())
+}
+
+/// What one event needs from a payload in order to have done its job.
+///
+/// This is the definition `understood` is measured against, and it is
+/// deliberately the MINIMUM: a prompt hook that knows where the agent is
+/// standing did everything it could, whether or not it found anything to say.
+/// Setting the bar at "produced output" would report a quiet session as a
+/// broken attachment.
+fn understood(event: Event, incoming: &harness::Incoming) -> bool {
+    match event {
+        // Everything begins with knowing where we are — a payload without it
+        // cannot be resolved to a repository, so nothing downstream can run.
+        Event::SessionStart | Event::Prompt | Event::SessionEnd => incoming.cwd.is_some(),
+        // And the one event that exists to report a path must report one.
+        Event::PostTool => incoming.cwd.is_some() && !incoming.touched.is_empty(),
+    }
+}
+
+/// Tally that this harness dispatched this event, and whether crag could read
+/// what came with it. Never fatal: a hook does not fail over its own bookkeeping.
+fn record_sighting(
+    db: &Path,
+    harness: Harness,
+    event: Event,
+    incoming: &harness::Incoming,
+) -> Result<()> {
+    let conn = rusqlite::Connection::open(db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    crag_core::sighting::record(
+        &conn,
+        harness.name(),
+        event.as_str(),
+        understood(event, incoming),
+        incoming.cwd.as_ref().map(|c| c.to_string_lossy().replace('\\', "/")).as_deref(),
+        incoming.session_id.as_deref(),
+        &crag_core::record::utcnow_iso(),
+    )
 }
 
 /// Make sure the ledger exists and carries the shape crag reads.

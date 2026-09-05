@@ -23,6 +23,7 @@ pub mod record;
 pub mod reply;
 pub mod schema;
 pub mod scrub;
+pub mod sighting;
 pub mod spec;
 pub mod store;
 pub mod trigger;

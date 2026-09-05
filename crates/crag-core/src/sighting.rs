@@ -1,0 +1,191 @@
+//! Whether the attachment is still working.
+//!
+//! crag lives inside three products it does not control. Any of them can ship
+//! an update that renames an event or moves a payload field, and neither shows
+//! up as an error: the config file still holds a well-formed entry, the binary
+//! still exists, the hook still exits zero. crag simply stops being called, or
+//! starts being called with a payload it can no longer read.
+//!
+//! So every hook leaves a mark. Two counters per (harness, event):
+//!
+//! * **seen** — the hook ran. Zero for an event that is installed means the
+//!   harness is not dispatching it, which is what a rename looks like from the
+//!   inside.
+//! * **understood** — the payload carried what that event needs. Seen climbing
+//!   while understood stays flat is what a MOVED FIELD looks like, and it is a
+//!   different repair: the declaration changes, not the event name.
+//!
+//! A tally, never a log. One row per pair, forever, so this costs a bounded
+//! dozen rows regardless of how many sessions run — and it is crag observing
+//! its own attachment, not observing the user's work, which is the line §14
+//! draws.
+
+use anyhow::Result;
+use rusqlite::{params, Connection};
+
+/// One (harness, event) pair as the ledger has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sighting {
+    pub harness: String,
+    pub event: String,
+    pub seen: i64,
+    pub understood: i64,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
+    pub last_cwd: Option<String>,
+    pub last_session: Option<String>,
+}
+
+impl Sighting {
+    /// A sighting where nothing has ever been understood, though the hook has
+    /// run. The payload contract has drifted; the event name has not.
+    pub fn is_unreadable(&self) -> bool {
+        self.seen > 0 && self.understood == 0
+    }
+}
+
+/// Record that a hook ran, and whether crag could read what it was handed.
+///
+/// Best-effort by construction: this returns `Result` so a caller MAY log a
+/// failure, but no hook should ever fail because a tally could not be written.
+pub fn record(
+    conn: &Connection,
+    harness: &str,
+    event: &str,
+    understood: bool,
+    cwd: Option<&str>,
+    session: Option<&str>,
+    now: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO harness_sightings
+             (harness, event, seen, understood, first_seen_at, last_seen_at, last_cwd, last_session)
+         VALUES (?1, ?2, 1, ?3, ?4, ?4, ?5, ?6)
+         ON CONFLICT(harness, event) DO UPDATE SET
+             seen         = seen + 1,
+             understood   = understood + ?3,
+             last_seen_at = ?4,
+             -- A cwd is only worth overwriting with another cwd: the last
+             -- place this event was seen from should not be erased by a
+             -- payload that happened to omit it.
+             last_cwd     = COALESCE(?5, last_cwd),
+             last_session = COALESCE(?6, last_session)",
+        params![harness, event, i64::from(understood), now, cwd, session],
+    )?;
+    Ok(())
+}
+
+/// Every pair the ledger has ever seen, newest activity first.
+pub fn all(conn: &Connection) -> Result<Vec<Sighting>> {
+    let mut stmt = conn.prepare(
+        "SELECT harness, event, seen, understood, first_seen_at, last_seen_at,
+                last_cwd, last_session
+           FROM harness_sightings
+          ORDER BY last_seen_at DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(Sighting {
+            harness: r.get(0)?,
+            event: r.get(1)?,
+            seen: r.get(2)?,
+            understood: r.get(3)?,
+            first_seen_at: r.get(4)?,
+            last_seen_at: r.get(5)?,
+            last_cwd: r.get(6)?,
+            last_session: r.get(7)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// One pair, or `None` if that event has never been seen from that harness.
+pub fn find<'a>(all: &'a [Sighting], harness: &str, event: &str) -> Option<&'a Sighting> {
+    all.iter().find(|s| s.harness == harness && s.event == event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ledger() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::ensure(&conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn a_first_sighting_starts_the_tally() {
+        let conn = ledger();
+        record(&conn, "cursor", "prompt", true, Some("/repo"), Some("s1"), "2026-09-05T00:00:00Z")
+            .unwrap();
+        let got = all(&conn).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].seen, 1);
+        assert_eq!(got[0].understood, 1);
+        assert_eq!(got[0].first_seen_at, "2026-09-05T00:00:00Z");
+        assert_eq!(got[0].last_cwd.as_deref(), Some("/repo"));
+    }
+
+    #[test]
+    fn a_pair_stays_one_row_however_often_it_is_seen() {
+        // A tally, not a log: a thousand sessions must not be a thousand rows.
+        let conn = ledger();
+        for i in 0..50 {
+            record(&conn, "codex", "post-tool", true, Some("/r"), None, &format!("t{i:02}"))
+                .unwrap();
+        }
+        let got = all(&conn).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].seen, 50);
+        assert_eq!(got[0].first_seen_at, "t00", "the first sighting is never overwritten");
+        assert_eq!(got[0].last_seen_at, "t49");
+    }
+
+    #[test]
+    fn a_moved_payload_field_reads_as_seen_but_never_understood() {
+        // The whole reason the second counter exists. The event still fires,
+        // so nothing about the config looks wrong — but crag has been handed
+        // something it cannot read, every single time.
+        let conn = ledger();
+        for _ in 0..7 {
+            record(&conn, "cursor", "post-tool", false, Some("/r"), None, "t").unwrap();
+        }
+        let got = all(&conn).unwrap();
+        assert_eq!((got[0].seen, got[0].understood), (7, 0));
+        assert!(got[0].is_unreadable());
+    }
+
+    #[test]
+    fn a_working_attachment_is_not_reported_as_drifted() {
+        let conn = ledger();
+        record(&conn, "claude-code", "prompt", true, None, None, "t").unwrap();
+        record(&conn, "claude-code", "prompt", false, None, None, "t").unwrap();
+        let got = all(&conn).unwrap();
+        // One unreadable payload among many is a payload, not a drift.
+        assert_eq!((got[0].seen, got[0].understood), (2, 1));
+        assert!(!got[0].is_unreadable());
+    }
+
+    #[test]
+    fn a_later_payload_without_a_cwd_does_not_erase_the_last_one() {
+        let conn = ledger();
+        record(&conn, "codex", "prompt", true, Some("/repo"), Some("s1"), "t1").unwrap();
+        record(&conn, "codex", "prompt", true, None, None, "t2").unwrap();
+        let got = all(&conn).unwrap();
+        assert_eq!(got[0].last_cwd.as_deref(), Some("/repo"));
+        assert_eq!(got[0].last_session.as_deref(), Some("s1"));
+        assert_eq!(got[0].last_seen_at, "t2");
+    }
+
+    #[test]
+    fn each_event_of_each_harness_is_tallied_apart() {
+        let conn = ledger();
+        record(&conn, "cursor", "prompt", true, None, None, "t").unwrap();
+        record(&conn, "cursor", "post-tool", true, None, None, "t").unwrap();
+        record(&conn, "codex", "prompt", true, None, None, "t").unwrap();
+        let got = all(&conn).unwrap();
+        assert_eq!(got.len(), 3);
+        assert!(find(&got, "cursor", "post-tool").is_some());
+        assert!(find(&got, "codex", "post-tool").is_none());
+    }
+}

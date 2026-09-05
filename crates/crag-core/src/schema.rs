@@ -194,6 +194,29 @@ CREATE TABLE IF NOT EXISTS working_set (
 CREATE INDEX IF NOT EXISTS idx_working_set_session
     ON working_set (session_id, touched_at);
 CREATE INDEX IF NOT EXISTS idx_working_set_path ON working_set (project, path);
+
+-- Which harness actually spoke, and whether crag understood it.
+--
+-- One row per (harness, event) forever — a tally, not a log, so it costs a
+-- bounded handful of rows no matter how many sessions run. This is not
+-- watching the world; it is crag watching its own attachment.
+--
+-- `understood` is the column that earns the table. A harness update that
+-- renames an event drops `seen` to zero, and a harness update that MOVES a
+-- payload field leaves `seen` climbing while `understood` stays put. Those are
+-- different failures with different fixes, and neither is visible from a
+-- config file, which still holds a perfectly valid-looking entry in both cases.
+CREATE TABLE IF NOT EXISTS harness_sightings (
+    harness       TEXT NOT NULL,
+    event         TEXT NOT NULL,
+    seen          INTEGER NOT NULL DEFAULT 0,
+    understood    INTEGER NOT NULL DEFAULT 0,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at  TEXT NOT NULL,
+    last_cwd      TEXT,
+    last_session  TEXT,
+    PRIMARY KEY (harness, event)
+);
 "#;
 
 #[cfg(test)]
@@ -221,6 +244,7 @@ mod tests {
                 "check_results",
                 "checks",
                 "git_watermarks",
+                "harness_sightings",
                 "insights",
                 "insights_fts",
                 "session_meta",

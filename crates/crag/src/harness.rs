@@ -2,9 +2,22 @@
 //!
 //! Three products, three config shapes, three payload dialects, one loop. This
 //! module is the whole of what differs between them; everything past
-//! [`Event::normalize`] is harness-agnostic by construction.
+//! [`normalize`] is harness-agnostic by construction.
 //!
-//! Two rules earned the hard way and encoded here:
+//! # One declaration per harness
+//!
+//! Everything that differs is written once, in [`Harness::dialect`], as a
+//! [`Dialect`] value. Nothing else in crag branches on which harness is
+//! speaking: `config_path`, `is_present`, the event names, the entry shape,
+//! the stdout rules and the payload field lookups all READ that record.
+//!
+//! That is the whole extension story. Supporting a fourth product is adding a
+//! variant and one `Dialect`; surviving a third-party update that renames an
+//! event is editing one string. `crag harness` then prints the declaration
+//! beside what is actually true on the machine, so the edit can be checked
+//! rather than believed.
+//!
+//! # Three rules earned the hard way, encoded here
 //!
 //! * **A hook command is an absolute path, never a bare name.** Writing `crag
 //!   session-start` into a config assumes the binary is on the PATH of whatever
@@ -14,12 +27,82 @@
 //! * **Detection is by config SHAPE, never by asking and never by a name
 //!   list.** A fork of a harness keeps its parent's config layout, so the shape
 //!   is what identifies it.
+//! * **An event that stops firing must be visible.** A harness update that
+//!   renames `beforeSubmitPrompt` breaks crag silently: the config still holds
+//!   a valid entry under a key nothing dispatches. Every hook therefore records
+//!   a SIGHTING, and `crag harness` reports an installed event that has never
+//!   been seen as exactly that.
 
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// Which product, and where its user-level config lives.
+/// How a harness's hook config nests its entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// `{"EventName": [{"matcher": "*", "hooks": [{"type":"command","command":…}]}]}`
+    Matcher,
+    /// `{"eventName": [{"command": …}]}`
+    Flat,
+}
+
+/// How a harness reads what a hook prints on stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reply {
+    /// Plain text, appended as context.
+    Text,
+    /// Claude Code's session-start envelope.
+    HookSpecificOutput,
+    /// A JSON object with `continue` and `additional_context`. Cursor PARSES
+    /// stdout, so plain text there surfaces as a parse error, not as context.
+    ContinueObject,
+}
+
+/// Everything that differs between one harness and another, in one record.
+///
+/// Paths are HOME-RELATIVE and forward-slash so the declaration reads the same
+/// on every OS; they are joined against the real home directory at use.
+#[derive(Debug, Clone, Copy)]
+pub struct Dialect {
+    /// crag's own name for it, used in `--harness`, in the ledger and in
+    /// `crag harness` output.
+    pub name: &'static str,
+    /// The directory whose existence means this product is installed here.
+    pub marker_dir: &'static str,
+    /// The user-level file crag writes its hooks into.
+    ///
+    /// USER level, not project: a hook installed once per machine serves every
+    /// repository on it, because every payload carries a working directory and
+    /// crag resolves the project from that. Per-project installs were the last
+    /// thing forcing a setup step per repo.
+    pub config: &'static str,
+    /// Where this harness reads MCP server registrations, if it has an
+    /// established shape distinct from its hook config.
+    ///
+    /// `None` means "not established here" rather than "none exists" — better
+    /// to register nothing than to guess a shape and write a file the harness
+    /// ignores or, worse, rejects at startup.
+    pub mcp_config: Option<&'static str>,
+    pub shape: Shape,
+    /// What this harness calls each of crag's four moments, in [`Event::ALL`]
+    /// order. `None` where a harness has no equivalent — an absence crag
+    /// records rather than papers over.
+    pub event_keys: [Option<&'static str>; 4],
+    /// How stdout is read at session-start, and everywhere else.
+    pub reply_at_start: Reply,
+    pub reply_elsewhere: Reply,
+    /// Payload fields, in priority order, dotted for one level of nesting.
+    /// These ARE the payload contract: what crag believes this harness sends.
+    pub session_id_at: &'static [&'static str],
+    pub cwd_at: &'static [&'static str],
+    /// Where the touched path rides. Any field naming an ARRAY yields its
+    /// first string element.
+    pub touched_at: &'static [&'static str],
+    pub prompt_at: &'static [&'static str],
+    pub tool_at: &'static [&'static str],
+}
+
+/// Which product.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Harness {
     ClaudeCode,
@@ -30,53 +113,106 @@ pub enum Harness {
 impl Harness {
     pub const ALL: [Harness; 3] = [Harness::ClaudeCode, Harness::Codex, Harness::Cursor];
 
+    /// THE declaration. Everything harness-specific in crag is here or is a
+    /// bug.
+    pub fn dialect(self) -> Dialect {
+        match self {
+            Harness::ClaudeCode => Dialect {
+                name: "claude-code",
+                marker_dir: ".claude",
+                config: ".claude/settings.json",
+                // Claude Code keeps MCP registrations in a top-level file
+                // alongside its own settings, not inside .claude/.
+                mcp_config: Some(".claude.json"),
+                shape: Shape::Matcher,
+                event_keys: [
+                    Some("SessionStart"),
+                    Some("UserPromptSubmit"),
+                    Some("PostToolUse"),
+                    Some("SessionEnd"),
+                ],
+                reply_at_start: Reply::HookSpecificOutput,
+                reply_elsewhere: Reply::Text,
+                session_id_at: &["session_id"],
+                cwd_at: &["cwd"],
+                touched_at: &["tool_input.file_path"],
+                prompt_at: &["prompt"],
+                tool_at: &["tool_name", "hook_event_name"],
+            },
+            Harness::Codex => Dialect {
+                name: "codex",
+                marker_dir: ".codex",
+                config: ".codex/hooks.json",
+                mcp_config: None,
+                shape: Shape::Matcher,
+                // Codex shares Claude Code's event names.
+                event_keys: [
+                    Some("SessionStart"),
+                    Some("UserPromptSubmit"),
+                    Some("PostToolUse"),
+                    Some("SessionEnd"),
+                ],
+                reply_at_start: Reply::Text,
+                reply_elsewhere: Reply::Text,
+                session_id_at: &["session_id", "conversation_id"],
+                cwd_at: &["cwd"],
+                touched_at: &["tool_input.file_path"],
+                prompt_at: &["prompt"],
+                tool_at: &["tool_name", "hook_event_name"],
+            },
+            Harness::Cursor => Dialect {
+                name: "cursor",
+                marker_dir: ".cursor",
+                config: ".cursor/hooks.json",
+                mcp_config: None,
+                shape: Shape::Flat,
+                event_keys: [
+                    Some("sessionStart"),
+                    Some("beforeSubmitPrompt"),
+                    // afterFileEdit reports the edited path directly, which is
+                    // exactly and only what the working set needs.
+                    Some("afterFileEdit"),
+                    Some("sessionEnd"),
+                ],
+                reply_at_start: Reply::ContinueObject,
+                reply_elsewhere: Reply::ContinueObject,
+                session_id_at: &["conversation_id", "session_id"],
+                // Cursor has no cwd: it reports the workspace roots instead,
+                // and the first is the one the session is anchored to.
+                cwd_at: &["cwd", "workspace_roots"],
+                touched_at: &["file_path"],
+                prompt_at: &["prompt"],
+                tool_at: &["tool_name", "hook_event_name"],
+            },
+        }
+    }
+
     pub fn name(self) -> &'static str {
-        match self {
-            Harness::ClaudeCode => "claude-code",
-            Harness::Codex => "codex",
-            Harness::Cursor => "cursor",
-        }
+        self.dialect().name
     }
 
-    /// The user-level file crag writes its hooks into.
-    ///
-    /// USER level, not project: a hook installed once per machine serves every
-    /// repository on it, because every payload carries a working directory and
-    /// crag resolves the project from that. Per-project installs were the last
-    /// thing forcing a setup step per repo.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|h| h.name() == name)
+    }
+
     pub fn config_path(self, home: &Path) -> PathBuf {
-        match self {
-            Harness::ClaudeCode => home.join(".claude").join("settings.json"),
-            Harness::Codex => home.join(".codex").join("hooks.json"),
-            Harness::Cursor => home.join(".cursor").join("hooks.json"),
-        }
+        join_rel(home, self.dialect().config)
     }
 
-    /// The user-level file this harness reads its MCP server registrations
-    /// from, if it has one distinct from its hook config.
-    ///
-    /// `None` means "not established here" rather than "none exists" — better
-    /// to register nothing than to guess a shape and write a file the harness
-    /// ignores or, worse, rejects at startup.
     pub fn mcp_config_path(self, home: &Path) -> Option<PathBuf> {
-        match self {
-            // Claude Code keeps MCP registrations in a top-level file
-            // alongside its own settings, not inside .claude/.
-            Harness::ClaudeCode => Some(home.join(".claude.json")),
-            Harness::Codex | Harness::Cursor => None,
-        }
+        self.dialect().mcp_config.map(|p| join_rel(home, p))
     }
 
     /// Whether this harness is present, judged by the shape of what it leaves
     /// on disk rather than by asking.
     pub fn is_present(self, home: &Path) -> bool {
-        let dir = match self {
-            Harness::ClaudeCode => home.join(".claude"),
-            Harness::Codex => home.join(".codex"),
-            Harness::Cursor => home.join(".cursor"),
-        };
-        dir.is_dir()
+        join_rel(home, self.dialect().marker_dir).is_dir()
     }
+}
+
+/// Join a forward-slash, home-relative declaration onto a real directory.
+fn join_rel(home: &Path, rel: &str) -> PathBuf {
+    rel.split('/').fold(home.to_path_buf(), |p, seg| p.join(seg))
 }
 
 /// The four moments crag needs, named once.
@@ -92,6 +228,11 @@ pub enum Event {
 }
 
 impl Event {
+    /// In declaration order, which is also the order `Dialect::event_keys` is
+    /// indexed by. The two must not drift, and a test pins them together.
+    pub const ALL: [Event; 4] =
+        [Event::SessionStart, Event::Prompt, Event::PostTool, Event::SessionEnd];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Event::SessionStart => "session-start",
@@ -102,32 +243,17 @@ impl Event {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        Some(match s {
-            "session-start" => Event::SessionStart,
-            "prompt" => Event::Prompt,
-            "post-tool" => Event::PostTool,
-            "session-end" => Event::SessionEnd,
-            _ => return None,
-        })
+        Self::ALL.into_iter().find(|e| e.as_str() == s)
     }
 
-    /// What each harness calls this moment. `None` where a harness has no
-    /// equivalent — an absence crag records rather than papers over.
-    fn key_for(self, harness: Harness) -> Option<&'static str> {
-        match (harness, self) {
-            // Claude Code and Codex share event names.
-            (Harness::ClaudeCode | Harness::Codex, Event::SessionStart) => Some("SessionStart"),
-            (Harness::ClaudeCode | Harness::Codex, Event::Prompt) => Some("UserPromptSubmit"),
-            (Harness::ClaudeCode | Harness::Codex, Event::PostTool) => Some("PostToolUse"),
-            (Harness::ClaudeCode | Harness::Codex, Event::SessionEnd) => Some("SessionEnd"),
-            // Cursor uses camelCase and a flat schema.
-            (Harness::Cursor, Event::SessionStart) => Some("sessionStart"),
-            (Harness::Cursor, Event::Prompt) => Some("beforeSubmitPrompt"),
-            // Cursor's afterFileEdit reports the edited path directly, which is
-            // exactly and only what the working set needs.
-            (Harness::Cursor, Event::PostTool) => Some("afterFileEdit"),
-            (Harness::Cursor, Event::SessionEnd) => Some("sessionEnd"),
-        }
+    /// This event's position in `Dialect::event_keys`.
+    fn slot(self) -> usize {
+        Self::ALL.iter().position(|e| *e == self).unwrap_or(0)
+    }
+
+    /// What one harness calls this moment, per its declaration.
+    pub fn key_for(self, harness: Harness) -> Option<&'static str> {
+        harness.dialect().event_keys[self.slot()]
     }
 }
 
@@ -144,76 +270,80 @@ pub struct Incoming {
     pub tool: Option<String>,
 }
 
-fn s(v: &Value, key: &str) -> Option<String> {
-    v.get(key)?.as_str().map(str::to_string)
+/// One declared field, resolved against a payload.
+///
+/// A field is dotted for at most one level of nesting (`tool_input.file_path`)
+/// because that is as deep as any harness puts anything crag needs. A field
+/// naming an ARRAY yields its first string element, which is how Cursor's
+/// `workspace_roots` becomes a working directory.
+fn at(v: &Value, field: &str) -> Option<String> {
+    let found = match field.split_once('.') {
+        Some((outer, inner)) => v.get(outer)?.get(inner)?,
+        None => v.get(field)?,
+    };
+    match found {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(a) => a.first()?.as_str().map(str::to_string),
+        _ => None,
+    }
+}
+
+/// The first of several declared fields that this payload actually carries.
+fn first(v: &Value, fields: &[&str]) -> Option<String> {
+    fields.iter().find_map(|f| at(v, f))
 }
 
 /// Read one harness's payload into the shape the loop actually uses.
+///
+/// Every field consulted is one this harness DECLARES, so what crag believes
+/// about a payload is written down rather than accumulated as a pile of
+/// fallbacks. When a harness changes where it puts something, the fix is the
+/// declaration.
 ///
 /// Fail-soft everywhere: a field that is missing or shaped unexpectedly yields
 /// `None`, never an error. A hook that refuses to parse is a hook that breaks
 /// the session it was supposed to help.
 pub fn normalize(harness: Harness, v: &Value) -> Incoming {
-    let mut out = Incoming {
-        session_id: s(v, "session_id").or_else(|| s(v, "conversation_id")),
-        prompt: s(v, "prompt"),
-        tool: s(v, "tool_name").or_else(|| s(v, "hook_event_name")),
-        ..Default::default()
-    };
-
-    out.cwd = s(v, "cwd").map(PathBuf::from).or_else(|| {
-        // Cursor has no cwd: it reports the workspace roots instead, and the
-        // first is the one the session is anchored to.
-        v.get("workspace_roots")?
-            .as_array()?
-            .first()?
-            .as_str()
-            .map(PathBuf::from)
-    });
-
-    // Claude Code and Codex: the path rides inside tool_input.
-    if let Some(p) = v.get("tool_input").and_then(|t| t.get("file_path")).and_then(Value::as_str) {
-        out.touched.push(PathBuf::from(p));
+    let d = harness.dialect();
+    Incoming {
+        session_id: first(v, d.session_id_at),
+        cwd: first(v, d.cwd_at).map(PathBuf::from),
+        prompt: first(v, d.prompt_at),
+        touched: first(v, d.touched_at).map(PathBuf::from).into_iter().collect(),
+        tool: first(v, d.tool_at),
     }
-    // Cursor's afterFileEdit puts it at the top level.
-    if let Some(p) = v.get("file_path").and_then(Value::as_str) {
-        out.touched.push(PathBuf::from(p));
-    }
-    let _ = harness;
-    out
 }
 
 /// What crag prints back, and how each harness wants to hear it.
 ///
 /// Only two moments can inject: the start of a session and the submission of a
 /// prompt. Everywhere else crag prints nothing at all, because stdout from a
-/// tool hook is noise in a transcript.
+/// tool hook is noise in a transcript — and `context` is empty there anyway,
+/// which is the same answer arrived at from the other side.
 pub fn render_context(harness: Harness, event: Event, context: &str) -> String {
     if context.is_empty() {
         return String::new();
     }
-    match (harness, event) {
-        (Harness::ClaudeCode, Event::SessionStart) => json!({
+    let d = harness.dialect();
+    let reply = if event == Event::SessionStart { d.reply_at_start } else { d.reply_elsewhere };
+    match reply {
+        // Plain text on stdout, appended as context. The JSON envelope is only
+        // required where the harness documents one; sending it where it is not
+        // expected prints the envelope to the user.
+        Reply::Text => context.to_string(),
+        Reply::HookSpecificOutput => json!({
             "hookSpecificOutput": {
                 "hookEventName": "SessionStart",
                 "additionalContext": context,
             }
         })
         .to_string(),
-        (Harness::ClaudeCode, Event::Prompt) | (Harness::Codex, _) => {
-            // Both accept plain text on stdout at these moments and append it
-            // as context. The JSON envelope is only required where the harness
-            // documents one; sending it where it is not expected prints the
-            // envelope to the user.
-            context.to_string()
-        }
-        (Harness::Cursor, _) => {
-            // Cursor PARSES stdout as JSON and errors on anything else, so a
-            // plain-text reply here surfaces as a parse failure rather than as
-            // context.
+        // A harness that PARSES stdout errors on anything else, so a
+        // plain-text reply there surfaces as a parse failure rather than as
+        // context.
+        Reply::ContinueObject => {
             json!({ "continue": true, "additional_context": context }).to_string()
         }
-        _ => String::new(),
     }
 }
 
@@ -239,67 +369,75 @@ fn command_path(exe: &str) -> String {
 fn entry_for(harness: Harness, exe: &str, event: Event) -> Option<(String, Value)> {
     let key = event.key_for(harness)?;
     let command = format!("{} hook {}", command_path(exe), event.as_str());
-    Some(match harness {
+    Some(match harness.dialect().shape {
         // Nested: matcher groups, each with a hooks array.
-        Harness::ClaudeCode | Harness::Codex => (
+        Shape::Matcher => (
             key.to_string(),
             json!({ "matcher": "*", "hooks": [{ "type": "command", "command": command }] }),
         ),
         // Flat: the event maps straight to a list of entries.
-        Harness::Cursor => (key.to_string(), json!({ "command": command })),
+        Shape::Flat => (key.to_string(), json!({ "command": command })),
     })
+}
+
+/// Split a hook command into the binary it spawns and the rest of the line.
+///
+/// A quoted binary — a path with a space in it — is ONE token, not two.
+fn split_command(c: &str) -> Option<(String, String)> {
+    let c = c.replace('\\', "/");
+    let c = c.trim();
+    let (binary, rest) = if let Some(after) = c.strip_prefix('"') {
+        after.split_once('"').map(|(b, r)| (b, r.trim_start()))?
+    } else {
+        c.split_once(' ')?
+    };
+    Some((binary.to_string(), rest.to_string()))
+}
+
+/// Whether one command line spawns a crag binary doing one of crag's jobs.
+fn is_crag_command(c: &str) -> bool {
+    let Some((binary, rest)) = split_command(c) else { return false };
+    // The FILE NAME of whatever is being spawned, without its extension.
+    // Matching a literal "crag hook " assumes the binary is named exactly
+    // `crag` — true on Unix, false on Windows where it is crag.exe. That
+    // mismatch made an install fail to recognise its OWN previous entry: it
+    // appended a second hook instead of replacing the first, and uninstall
+    // then removed neither.
+    let file = binary.rsplit('/').next().unwrap_or(&binary);
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    if stem != "crag" {
+        return false;
+    }
+    // The historical verbs count too: they shipped before commands became
+    // absolute, and leaving one behind would double-fire alongside the new one.
+    let verb = rest.split_whitespace().next().unwrap_or("");
+    matches!(verb, "hook" | "session-start" | "session-end" | "recall-inject")
+}
+
+/// The command string of a config entry, if the entry is one of crag's.
+///
+/// Reads both shapes — a flat `{command}` and a matcher group whose `hooks`
+/// array holds the command — because both are things an install has written.
+fn crag_command(v: &Value) -> Option<String> {
+    if let Some(c) = v.get("command").and_then(Value::as_str) {
+        return is_crag_command(c).then(|| c.to_string());
+    }
+    v.get("hooks")?
+        .as_array()?
+        .iter()
+        .filter_map(|h| h.get("command").and_then(Value::as_str))
+        .find(|c| is_crag_command(c))
+        .map(str::to_string)
 }
 
 /// Whether a config entry is one of crag's.
 ///
 /// Matched on the SHAPE of the command — any path ending in the crag binary,
-/// followed by `hook` — so an entry an older or differently-installed crag
-/// wrote is still recognised as crag's and replaced rather than duplicated.
+/// followed by one of crag's verbs — so an entry an older or
+/// differently-installed crag wrote is still recognised as crag's and replaced
+/// rather than duplicated.
 fn is_crag_entry(v: &Value) -> bool {
-    fn cmd_is_crag(c: &str) -> bool {
-        let c = c.replace('\\', "/");
-        let c = c.trim();
-        // A quoted binary (a path with a space in it) is one token, not two.
-        let (binary, rest) = if let Some(after) = c.strip_prefix('"') {
-            match after.split_once('"') {
-                Some((b, r)) => (b, r.trim_start()),
-                None => return false,
-            }
-        } else {
-            match c.split_once(' ') {
-                Some((b, r)) => (b, r),
-                None => return false,
-            }
-        };
-        // The FILE NAME of whatever is being spawned, without its extension.
-        // Matching a literal "crag hook " assumes the binary is named exactly
-        // `crag` — true on Unix, false on Windows where it is crag.exe. That
-        // mismatch made an install fail to recognise its OWN previous entry: it
-        // appended a second hook instead of replacing the first, and uninstall
-        // then removed neither.
-        let file = binary.rsplit('/').next().unwrap_or(binary);
-        let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
-        if stem != "crag" {
-            return false;
-        }
-        // A crag binary doing one of crag's hook jobs. The historical verbs
-        // count too: they shipped before commands became absolute, and leaving
-        // one behind would double-fire alongside the new one.
-        let verb = rest.split_whitespace().next().unwrap_or("");
-        matches!(verb, "hook" | "session-start" | "session-end" | "recall-inject")
-    }
-    if let Some(c) = v.get("command").and_then(Value::as_str) {
-        return cmd_is_crag(c);
-    }
-    v.get("hooks")
-        .and_then(Value::as_array)
-        .map(|hooks| {
-            hooks
-                .iter()
-                .filter_map(|h| h.get("command").and_then(Value::as_str))
-                .any(cmd_is_crag)
-        })
-        .unwrap_or(false)
+    crag_command(v).is_some()
 }
 
 #[derive(Debug)]
@@ -307,6 +445,226 @@ pub struct Installed {
     pub path: PathBuf,
     pub events: Vec<Event>,
     pub replaced: usize,
+}
+
+// ---- Looking at what is actually there ----------------------------------
+//
+// Everything above writes. Everything below only reads, and reads exactly the
+// same things `install` writes, so a disagreement between the two is a fact
+// crag can state rather than a mystery a user has to debug by hand.
+
+/// What crag can see of one harness's config on this machine.
+#[derive(Debug, Clone)]
+pub struct Report {
+    pub harness: Harness,
+    pub present: bool,
+    pub config: PathBuf,
+    pub config_state: ConfigState,
+    pub events: Vec<EventReport>,
+    pub mcp: Option<McpReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigState {
+    /// The harness is here but has never been configured.
+    Absent,
+    /// Present and parsed.
+    Read,
+    /// Present and NOT parseable. crag will not touch it — a settings file
+    /// holds permissions and other tools' hooks, and half-understanding one is
+    /// not a licence to rewrite it.
+    Unreadable(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct EventReport {
+    pub event: Event,
+    /// What this harness calls the moment, per the declaration.
+    pub key: Option<&'static str>,
+    /// How many of crag's entries sit under that key. Anything but 0 or 1 is
+    /// a bug that would fire crag twice per event.
+    pub entries: usize,
+    pub command: Option<String>,
+    /// Whether the binary that command names is still on disk. A crag that was
+    /// moved or rebuilt elsewhere leaves entries pointing at nothing, and the
+    /// harness reports that as a silent hook failure, if at all.
+    pub binary_exists: bool,
+    /// Whether it names the binary asking the question.
+    pub is_running_binary: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpReport {
+    pub path: PathBuf,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub binary_exists: bool,
+    pub is_running_binary: bool,
+}
+
+/// Read one harness's config and say what is there, without changing anything.
+///
+/// `exe` is the binary doing the asking, so the report can distinguish "an
+/// entry pointing at a crag" from "an entry pointing at THIS crag" — the
+/// difference between a working install and one left behind by a build in
+/// another directory.
+pub fn inspect(harness: Harness, home: &Path, exe: &str) -> Report {
+    let config = harness.config_path(home);
+    let (config_state, root) = match std::fs::read_to_string(&config) {
+        Err(_) => (ConfigState::Absent, Value::Null),
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(v) => (ConfigState::Read, v),
+            Err(e) => (ConfigState::Unreadable(e.to_string()), Value::Null),
+        },
+    };
+
+    let hooks = root.get("hooks").and_then(Value::as_object);
+    let events = Event::ALL
+        .into_iter()
+        .map(|event| {
+            let key = event.key_for(harness);
+            let found: Vec<String> = key
+                .and_then(|k| hooks.and_then(|h| h.get(k)))
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(crag_command).collect())
+                .unwrap_or_default();
+            let command = found.first().cloned();
+            EventReport {
+                event,
+                key,
+                entries: found.len(),
+                binary_exists: command.as_deref().is_some_and(binary_of_exists),
+                is_running_binary: command.as_deref().is_some_and(|c| names_binary(c, exe)),
+                command,
+            }
+        })
+        .collect();
+
+    let mcp = harness.mcp_config_path(home).map(|path| {
+        let root: Value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or(Value::Null);
+        let entry = &root["mcpServers"]["crag"];
+        let command = entry["command"].as_str().map(str::to_string);
+        let args = entry["args"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        McpReport {
+            binary_exists: command.as_deref().is_some_and(|c| Path::new(c).exists()),
+            is_running_binary: command.as_deref().is_some_and(|c| same_binary(c, exe)),
+            command,
+            args,
+            path,
+        }
+    });
+
+    Report { harness, present: harness.is_present(home), config, config_state, events, mcp }
+}
+
+/// Whether the binary a hook command spawns is on disk.
+fn binary_of_exists(command: &str) -> bool {
+    split_command(command).is_some_and(|(b, _)| Path::new(&b).exists())
+}
+
+/// Whether a hook command spawns this exact binary.
+fn names_binary(command: &str, exe: &str) -> bool {
+    split_command(command).is_some_and(|(b, _)| same_binary(&b, exe))
+}
+
+/// Two spellings of one binary. Slashes are normalised because a config may
+/// hold either, and case is ignored because Windows paths are.
+fn same_binary(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.trim_matches('"').replace('\\', "/").to_lowercase();
+    norm(a) == norm(b)
+}
+
+/// What one installed event is actually doing.
+///
+/// Ordered by how much it should worry someone: the first arm that applies is
+/// the answer, so a duplicated entry pointing at a missing binary reports the
+/// missing binary, which is the thing to fix first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// crag never installed here.
+    NotInstalled,
+    /// The harness has no equivalent of this moment.
+    NoSuchMoment,
+    /// Installed, pointing at a binary that is not on disk.
+    Dangling,
+    /// Installed more than once. Two entries mean two runs per event.
+    Duplicated,
+    /// Installed, but the harness has never dispatched it, though it HAS
+    /// dispatched others. That asymmetry is the tell: the harness is running,
+    /// crag is attached, and this one moment is not arriving — which is what a
+    /// renamed event looks like from the inside.
+    NeverSeen,
+    /// Installed, and nothing from this harness has ever been seen. Not a
+    /// fault: an installed product that has not been used yet looks exactly
+    /// like this, and crag has no way to tell the two apart until it runs.
+    Idle,
+    /// Dispatched, and never once carrying what crag needed to read. The
+    /// event name is right and the PAYLOAD moved.
+    Unreadable,
+    /// Installed, dispatched, understood.
+    Firing,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::NotInstalled => "not installed",
+            Verdict::NoSuchMoment => "no such moment",
+            Verdict::Dangling => "dangling binary",
+            Verdict::Duplicated => "duplicated",
+            Verdict::NeverSeen => "NOT ARRIVING",
+            Verdict::Unreadable => "PAYLOAD MOVED",
+            Verdict::Idle => "idle",
+            Verdict::Firing => "firing",
+        }
+    }
+
+    /// Whether this is something to act on.
+    ///
+    /// `NoSuchMoment` is not: a harness with no session-end is not broken, it
+    /// is smaller. Neither is `Idle`: an installed product nobody has opened
+    /// yet is indistinguishable from a working one, and reporting that as a
+    /// fault would make the surface cry wolf on every fresh machine — which is
+    /// the fastest way to teach someone to stop reading it.
+    pub fn is_trouble(self) -> bool {
+        !matches!(self, Verdict::Firing | Verdict::NoSuchMoment | Verdict::Idle)
+    }
+}
+
+/// Join what is installed with what has actually been seen.
+///
+/// `harness_ever_seen` is what separates "this moment is not arriving" from
+/// "nothing from this product ever arrives". Both look like silence at one
+/// event; only the first is a fault, and only the comparison tells them apart.
+pub fn verdict(
+    e: &EventReport,
+    seen: Option<&crag_core::sighting::Sighting>,
+    harness_ever_seen: bool,
+) -> Verdict {
+    if e.key.is_none() {
+        return Verdict::NoSuchMoment;
+    }
+    if e.entries == 0 {
+        return Verdict::NotInstalled;
+    }
+    if !e.binary_exists {
+        return Verdict::Dangling;
+    }
+    if e.entries > 1 {
+        return Verdict::Duplicated;
+    }
+    match seen {
+        None if harness_ever_seen => Verdict::NeverSeen,
+        None => Verdict::Idle,
+        Some(s) if s.is_unreadable() => Verdict::Unreadable,
+        Some(_) => Verdict::Firing,
+    }
 }
 
 /// Merge crag's hooks into one harness's user config.
@@ -492,6 +850,373 @@ pub fn uninstall(harness: Harness, home: &Path) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- The declaration holds itself to account -------------------------
+    //
+    // These tests read `Harness::ALL`, so a fourth product added tomorrow is
+    // covered by every one of them the moment its variant exists. That is the
+    // point: extending crag to a new harness should not require remembering
+    // which invariants a harness has to satisfy — the suite already knows.
+
+    #[test]
+    fn every_harness_declares_a_distinct_name_that_parses_back() {
+        let mut seen = Vec::new();
+        for h in Harness::ALL {
+            let n = h.name();
+            assert!(!n.is_empty());
+            assert!(!seen.contains(&n), "two harnesses named {n:?}");
+            seen.push(n);
+            assert_eq!(Harness::parse(n), Some(h), "{n} does not parse back to itself");
+        }
+        assert_eq!(Harness::parse("emacs"), None);
+    }
+
+    #[test]
+    fn declared_paths_are_relative_and_forward_slash() {
+        // Home-relative, so the same declaration reads correctly on every OS.
+        // An absolute path here would silently install nothing on a machine
+        // whose home is somewhere else.
+        for h in Harness::ALL {
+            let d = h.dialect();
+            for p in [Some(d.marker_dir), Some(d.config), d.mcp_config].into_iter().flatten() {
+                assert!(!p.contains('\\'), "{}: {p} uses a backslash", d.name);
+                assert!(!p.starts_with('/'), "{}: {p} is absolute", d.name);
+                assert!(!p.contains(':'), "{}: {p} looks absolute", d.name);
+            }
+            // And the config must live under the marker, or `is_present` is
+            // answering a different question than `config_path` asks.
+            let under_marker = d.config.starts_with(&format!("{}/", d.marker_dir));
+            let beside_marker = d.mcp_config.is_some_and(|m| !m.contains('/'));
+            assert!(under_marker || beside_marker, "{}: config is unrelated to marker", d.name);
+        }
+    }
+
+    #[test]
+    fn every_harness_names_all_four_moments_distinctly() {
+        for h in Harness::ALL {
+            let keys = h.dialect().event_keys;
+            let named: Vec<&str> = keys.iter().flatten().copied().collect();
+            let mut uniq = named.clone();
+            uniq.sort_unstable();
+            uniq.dedup();
+            assert_eq!(uniq.len(), named.len(), "{}: two moments share a key", h.name());
+            for e in Event::ALL {
+                // Not a requirement of the type — a harness with no equivalent
+                // declares None — but true of all three today, and a change
+                // should be a deliberate edit to this assertion.
+                assert!(e.key_for(h).is_some(), "{} has no key for {}", h.name(), e.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn an_events_slot_matches_its_position_in_the_declaration() {
+        // `event_keys` is indexed by `slot()`. If the two ever disagree, every
+        // harness silently installs its hooks under the wrong event names.
+        for (i, e) in Event::ALL.into_iter().enumerate() {
+            assert_eq!(e.slot(), i);
+            assert_eq!(Event::parse(e.as_str()), Some(e));
+        }
+        assert_eq!(Event::parse("pre-tool"), None);
+    }
+
+    #[test]
+    fn every_declared_field_is_at_most_one_level_deep() {
+        // `at` resolves exactly one dot. A two-dot field would silently never
+        // match, which reads as "the harness stopped sending it".
+        for h in Harness::ALL {
+            let d = h.dialect();
+            let all = [d.session_id_at, d.cwd_at, d.touched_at, d.prompt_at, d.tool_at];
+            for field in all.iter().flat_map(|g| g.iter()) {
+                assert!(!field.is_empty(), "{}: empty field name", d.name);
+                assert!(
+                    field.matches('.').count() <= 1,
+                    "{}: {field} is deeper than `at` can resolve",
+                    d.name
+                );
+            }
+            assert!(!d.session_id_at.is_empty(), "{}: no session id field", d.name);
+            assert!(!d.cwd_at.is_empty(), "{}: no working directory field", d.name);
+            assert!(!d.touched_at.is_empty(), "{}: no touched-path field", d.name);
+        }
+    }
+
+    #[test]
+    fn a_payload_built_from_a_declaration_is_read_back_by_it() {
+        // Derived from the declaration rather than written per harness, so a
+        // new harness gets this coverage for free and a typo'd field name is
+        // caught by the test that read the same typo.
+        for h in Harness::ALL {
+            let d = h.dialect();
+            let mut payload = json!({});
+            let put = |p: &mut Value, field: &str, val: &str| {
+                match field.split_once('.') {
+                    Some((outer, inner)) => p[outer] = json!({ inner: val }),
+                    None => p[field] = json!(val),
+                };
+            };
+            put(&mut payload, d.session_id_at[0], "sess-1");
+            put(&mut payload, d.cwd_at[0], "/repo");
+            put(&mut payload, d.touched_at[0], "/repo/src/a.rs");
+            put(&mut payload, d.prompt_at[0], "hello");
+            put(&mut payload, d.tool_at[0], "Edit");
+
+            let got = normalize(h, &payload);
+            assert_eq!(got.session_id.as_deref(), Some("sess-1"), "{}", d.name);
+            assert_eq!(got.cwd, Some(PathBuf::from("/repo")), "{}", d.name);
+            assert_eq!(got.touched, vec![PathBuf::from("/repo/src/a.rs")], "{}", d.name);
+            assert_eq!(got.prompt.as_deref(), Some("hello"), "{}", d.name);
+            assert_eq!(got.tool.as_deref(), Some("Edit"), "{}", d.name);
+        }
+    }
+
+    #[test]
+    fn a_field_declared_as_a_fallback_is_only_read_when_the_first_is_absent() {
+        // Cursor declares conversation_id first and session_id after it. The
+        // order is the contract, not an accident of which arm ran first.
+        let d = Harness::Cursor.dialect();
+        assert_eq!(d.session_id_at, &["conversation_id", "session_id"]);
+        let both = json!({ "conversation_id": "c", "session_id": "s" });
+        assert_eq!(normalize(Harness::Cursor, &both).session_id.as_deref(), Some("c"));
+        let only_fallback = json!({ "session_id": "s" });
+        assert_eq!(normalize(Harness::Cursor, &only_fallback).session_id.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn a_declared_array_field_yields_its_first_element() {
+        // Cursor sends workspace_roots, not cwd. Reading the array's head is
+        // what makes "where is the agent standing" answerable there at all.
+        let v = json!({ "workspace_roots": ["/first", "/second"] });
+        assert_eq!(normalize(Harness::Cursor, &v).cwd, Some(PathBuf::from("/first")));
+        let empty = json!({ "workspace_roots": [] });
+        assert_eq!(normalize(Harness::Cursor, &empty).cwd, None);
+        let wrong_type = json!({ "workspace_roots": 7 });
+        assert_eq!(normalize(Harness::Cursor, &wrong_type).cwd, None);
+    }
+
+    #[test]
+    fn what_crag_prints_back_is_shaped_the_way_each_harness_reads_stdout() {
+        for h in Harness::ALL {
+            let d = h.dialect();
+            for e in Event::ALL {
+                let out = render_context(h, e, "hello");
+                let reply =
+                    if e == Event::SessionStart { d.reply_at_start } else { d.reply_elsewhere };
+                match reply {
+                    Reply::Text => assert_eq!(out, "hello", "{} {}", d.name, e.as_str()),
+                    // A harness that parses stdout must never receive
+                    // anything that is not valid JSON.
+                    Reply::HookSpecificOutput | Reply::ContinueObject => {
+                        let v: Value = serde_json::from_str(&out)
+                            .unwrap_or_else(|_| panic!("{} {}: not JSON", d.name, e.as_str()));
+                        assert!(v.to_string().contains("hello"));
+                    }
+                }
+                // Nothing to say means nothing printed, in every dialect: an
+                // empty envelope is still a line in the transcript.
+                assert!(render_context(h, e, "").is_empty());
+            }
+        }
+    }
+
+    // ---- What the report says about what is there ------------------------
+
+    use crag_core::sighting::Sighting;
+
+    fn seen(n: i64, understood: i64) -> Sighting {
+        Sighting {
+            harness: "h".into(),
+            event: "e".into(),
+            seen: n,
+            understood,
+            first_seen_at: "t".into(),
+            last_seen_at: "t".into(),
+            last_cwd: None,
+            last_session: None,
+        }
+    }
+
+    fn installed(entries: usize, binary_exists: bool) -> EventReport {
+        EventReport {
+            event: Event::Prompt,
+            key: Some("UserPromptSubmit"),
+            entries,
+            command: Some("/bin/crag hook prompt".into()),
+            binary_exists,
+            is_running_binary: true,
+        }
+    }
+
+    #[test]
+    fn silence_from_a_product_in_use_is_not_the_same_as_silence_from_one_that_is_not() {
+        // THE distinction the surface exists to draw. One event quiet while
+        // its siblings fire is a rename; a whole product quiet is a product
+        // nobody opened. Reporting both as faults would make the surface cry
+        // wolf on every fresh machine.
+        let e = installed(1, true);
+        assert_eq!(verdict(&e, None, true), Verdict::NeverSeen);
+        assert_eq!(verdict(&e, None, false), Verdict::Idle);
+        assert!(verdict(&e, None, true).is_trouble());
+        assert!(!verdict(&e, None, false).is_trouble());
+    }
+
+    #[test]
+    fn an_event_that_fires_and_is_never_readable_is_a_moved_field_not_a_rename() {
+        let e = installed(1, true);
+        assert_eq!(verdict(&e, Some(&seen(40, 0)), true), Verdict::Unreadable);
+        // One readable payload among forty is a payload, not a drift.
+        assert_eq!(verdict(&e, Some(&seen(40, 1)), true), Verdict::Firing);
+    }
+
+    #[test]
+    fn the_verdict_names_the_thing_to_fix_first() {
+        // A dangling binary that is ALSO duplicated reports the binary: fixing
+        // the duplicate would leave one entry that still cannot run.
+        let mut e = installed(3, false);
+        assert_eq!(verdict(&e, Some(&seen(1, 1)), true), Verdict::Dangling);
+        e.binary_exists = true;
+        assert_eq!(verdict(&e, Some(&seen(1, 1)), true), Verdict::Duplicated);
+        e.entries = 0;
+        assert_eq!(verdict(&e, None, true), Verdict::NotInstalled);
+        e.key = None;
+        assert_eq!(verdict(&e, None, true), Verdict::NoSuchMoment);
+        assert!(!Verdict::NoSuchMoment.is_trouble());
+    }
+
+    #[test]
+    fn inspecting_a_machine_with_nothing_installed_says_so_without_failing() {
+        let home = tmphome("inspect-empty");
+        for h in Harness::ALL {
+            let r = inspect(h, &home, "/bin/crag");
+            assert!(!r.present);
+            assert_eq!(r.config_state, ConfigState::Absent);
+            assert_eq!(r.events.len(), 4);
+            assert!(r.events.iter().all(|e| e.entries == 0));
+            assert!(r.events.iter().all(|e| verdict(e, None, false) == Verdict::NotInstalled));
+        }
+    }
+
+    #[test]
+    fn inspect_reads_back_exactly_what_install_wrote() {
+        // The two halves of the module held to each other. If `install`
+        // changes shape and `inspect` does not, this fails rather than
+        // quietly reporting a working install as missing.
+        for h in Harness::ALL {
+            let home = tmphome(&format!("roundtrip-{}", h.name()));
+            let exe = home.join("crag.exe");
+            std::fs::write(&exe, b"binary").unwrap();
+            let exe = exe.to_string_lossy().to_string();
+            install(h, &home, &exe).unwrap();
+
+            let r = inspect(h, &home, &exe);
+            assert_eq!(r.config_state, ConfigState::Read, "{}", h.name());
+            for e in &r.events {
+                assert_eq!(e.entries, 1, "{} {}", h.name(), e.event.as_str());
+                assert!(e.binary_exists, "{} {}", h.name(), e.event.as_str());
+                assert!(e.is_running_binary, "{} {}", h.name(), e.event.as_str());
+                assert!(e.command.as_ref().unwrap().contains(e.event.as_str()));
+                assert_eq!(verdict(e, None, false), Verdict::Idle);
+            }
+        }
+    }
+
+    #[test]
+    fn installing_twice_still_reads_back_as_one_entry() {
+        let home = tmphome("roundtrip-twice");
+        let exe = home.join("crag.exe");
+        std::fs::write(&exe, b"binary").unwrap();
+        let exe = exe.to_string_lossy().to_string();
+        install(Harness::ClaudeCode, &home, &exe).unwrap();
+        install(Harness::ClaudeCode, &home, &exe).unwrap();
+        let r = inspect(Harness::ClaudeCode, &home, &exe);
+        assert!(r.events.iter().all(|e| e.entries == 1), "an install doubled a hook");
+    }
+
+    #[test]
+    fn a_hook_left_by_another_crag_is_reported_as_pointing_elsewhere() {
+        // A rebuild in a different directory leaves entries naming a binary
+        // that may or may not still exist. Both cases are reportable facts,
+        // and neither raises an error anywhere else in the system.
+        let home = tmphome("elsewhere");
+        // Named `crag.exe` in another directory, which is what a rebuild
+        // elsewhere actually leaves behind — an entry is recognised as crag's
+        // by the binary's NAME, so a differently-named file is not crag's at
+        // all and would not be reported here in the first place.
+        let old_dir = home.join("old-build");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let old = old_dir.join("crag.exe");
+        std::fs::write(&old, b"binary").unwrap();
+        let old = old.to_string_lossy().to_string();
+        install(Harness::ClaudeCode, &home, &old).unwrap();
+
+        let r = inspect(Harness::ClaudeCode, &home, "D:/new/crag.exe");
+        let e = &r.events[0];
+        assert!(e.binary_exists, "the old binary is still on disk");
+        assert!(!e.is_running_binary, "but it is not the one asking");
+        assert_eq!(verdict(e, None, false), Verdict::Idle);
+
+        std::fs::remove_file(&old).unwrap();
+        let r = inspect(Harness::ClaudeCode, &home, "D:/new/crag.exe");
+        assert!(!r.events[0].binary_exists);
+        assert_eq!(verdict(&r.events[0], None, false), Verdict::Dangling);
+    }
+
+    #[test]
+    fn a_config_that_does_not_parse_is_reported_not_rewritten() {
+        let home = tmphome("broken-config");
+        let path = Harness::ClaudeCode.config_path(&home);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        let r = inspect(Harness::ClaudeCode, &home, "/bin/crag");
+        assert!(matches!(r.config_state, ConfigState::Unreadable(_)));
+        // Untouched: a settings file holds permissions and other tools' hooks.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn a_second_entry_under_one_key_is_counted_as_the_double_fire_it_is() {
+        let home = tmphome("doubled");
+        let exe = home.join("crag.exe");
+        std::fs::write(&exe, b"binary").unwrap();
+        let exe = exe.to_string_lossy().to_string();
+        install(Harness::Cursor, &home, &exe).unwrap();
+
+        // Hand-add a second entry the way an older installer would have.
+        let path = Harness::Cursor.config_path(&home);
+        let mut root: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        root["hooks"]["sessionStart"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "command": format!("{} hook session-start", exe.replace('\\', "/")) }));
+        std::fs::write(&path, root.to_string()).unwrap();
+
+        let r = inspect(Harness::Cursor, &home, &exe);
+        let start = r.events.iter().find(|e| e.event == Event::SessionStart).unwrap();
+        assert_eq!(start.entries, 2);
+        assert_eq!(verdict(start, Some(&seen(9, 9)), true), Verdict::Duplicated);
+    }
+
+    #[test]
+    fn the_mcp_registration_is_reported_from_the_file_not_from_having_written_it() {
+        let home = tmphome("mcp-report");
+        let exe = home.join("crag.exe");
+        std::fs::write(&exe, b"binary").unwrap();
+        let exe = exe.to_string_lossy().to_string();
+
+        let before = inspect(Harness::ClaudeCode, &home, &exe);
+        assert!(before.mcp.as_ref().unwrap().command.is_none(), "nothing registered yet");
+
+        register_mcp(Harness::ClaudeCode, &home, &exe, "http://127.0.0.1:8786").unwrap();
+        let after = inspect(Harness::ClaudeCode, &home, &exe).mcp.unwrap();
+        assert!(after.binary_exists);
+        assert!(after.is_running_binary);
+        assert_eq!(after.args, vec!["mcp", "--url", "http://127.0.0.1:8786"]);
+
+        // A harness with no established shape reports none rather than
+        // guessing one and writing a file it would ignore.
+        assert!(inspect(Harness::Cursor, &home, &exe).mcp.is_none());
+    }
 
     fn tmphome(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("crag-h-{tag}-{}", std::process::id()));

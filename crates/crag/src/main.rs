@@ -30,6 +30,8 @@ USAGE:
     crag daemon    --db <path> [--roots <file>] [--port N]
     crag init      [--db <path>]            Attach crag to this machine
     crag uninstall                          Detach it
+    crag harness   [--db <path>] [--json]   What each harness declares, beside
+                                            what is actually true here
     crag hook <session-start|prompt|post-tool|session-end> [--db <path>] [--roots <file>]
     crag standing  [--cwd <path>] [--db <path>] [--roots <file>]
     crag mcp       [--url <daemon-url>]     stdio MCP bridge, 5 tools
@@ -53,6 +55,7 @@ fn main() -> Result<()> {
         Some("fingerprint") => fingerprint(&args[1..]),
         Some("init") => init(&args[1..]),
         Some("uninstall") => uninstall_all(),
+        Some("harness") => harness_cmd(&args[1..]),
         Some("standing") => standing_cmd(&args[1..]),
         Some("mcp") => mcp::run(
             &flag(&args[1..], "--url").unwrap_or_else(|| "http://127.0.0.1:8786".to_string()),
@@ -867,6 +870,185 @@ fn uninstall_all() -> Result<()> {
         println!("nothing to remove");
     } else {
         println!("\nThe ledger is untouched.");
+    }
+    Ok(())
+}
+
+/// What each harness DECLARES, beside what is actually true on this machine.
+///
+/// crag lives inside products it does not control, and every way that
+/// attachment can rot is silent: a renamed event leaves a valid-looking entry
+/// nothing dispatches, a moved payload field leaves a hook firing into
+/// nothing, a rebuilt binary leaves a command pointing at a path that is gone.
+/// None of those raise an error anywhere. This is the surface that makes them
+/// say so.
+fn harness_cmd(argv: &[String]) -> Result<()> {
+    let json_out = argv.iter().any(|a| a == "--json");
+    let db = flag(argv, "--db").map(PathBuf::from).unwrap_or_else(default_db);
+    let home = home_dir();
+    let exe = own_exe().unwrap_or_default();
+
+    // Sightings are the observed half. A ledger that does not exist yet means
+    // nothing has been seen, which is a fine answer and not an error.
+    let sightings = rusqlite::Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()
+    .and_then(|c| crag_core::sighting::all(&c).ok())
+    .unwrap_or_default();
+
+    let reports: Vec<harness::Report> =
+        harness::Harness::ALL.into_iter().map(|h| harness::inspect(h, &home, &exe)).collect();
+
+    if json_out {
+        let out: Vec<serde_json::Value> = reports
+            .iter()
+            .map(|r| {
+                let d = r.harness.dialect();
+                serde_json::json!({
+                    "harness": d.name,
+                    "declared": {
+                        "marker_dir": d.marker_dir,
+                        "config": d.config,
+                        "mcp_config": d.mcp_config,
+                        "shape": format!("{:?}", d.shape),
+                        "reply_at_start": format!("{:?}", d.reply_at_start),
+                        "reply_elsewhere": format!("{:?}", d.reply_elsewhere),
+                        "session_id_at": d.session_id_at,
+                        "cwd_at": d.cwd_at,
+                        "touched_at": d.touched_at,
+                        "prompt_at": d.prompt_at,
+                    },
+                    "present": r.present,
+                    "config": r.config.to_string_lossy(),
+                    "config_state": match &r.config_state {
+                        harness::ConfigState::Absent => "absent".to_string(),
+                        harness::ConfigState::Read => "read".to_string(),
+                        harness::ConfigState::Unreadable(e) => format!("unreadable: {e}"),
+                    },
+                    "events": r.events.iter().map(|e| {
+                        let seen = crag_core::sighting::find(&sightings, d.name, e.event.as_str());
+                        serde_json::json!({
+                            "moment": e.event.as_str(),
+                            "key": e.key,
+                            "entries": e.entries,
+                            "command": e.command,
+                            "binary_exists": e.binary_exists,
+                            "is_running_binary": e.is_running_binary,
+                            "seen": seen.map(|s| s.seen).unwrap_or(0),
+                            "understood": seen.map(|s| s.understood).unwrap_or(0),
+                            "last_seen_at": seen.map(|s| s.last_seen_at.clone()),
+                            "verdict": harness::verdict(e, seen, sightings.iter().any(|s| s.harness == d.name && s.seen > 0)).as_str(),
+                        })
+                    }).collect::<Vec<_>>(),
+                    "mcp": r.mcp.as_ref().map(|m| serde_json::json!({
+                        "path": m.path.to_string_lossy(),
+                        "command": m.command,
+                        "args": m.args,
+                        "binary_exists": m.binary_exists,
+                        "is_running_binary": m.is_running_binary,
+                    })),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
+    println!("crag {} at {exe}", env!("CARGO_PKG_VERSION"));
+    println!("ledger {}\n", db.display());
+
+    let mut trouble = 0usize;
+    for r in &reports {
+        let d = r.harness.dialect();
+        if !r.present {
+            println!("{}  not present ({} does not exist)\n", d.name, d.marker_dir);
+            continue;
+        }
+        println!("{}", d.name);
+        match &r.config_state {
+            harness::ConfigState::Absent => {
+                println!("  config      {} — not written yet", r.config.display());
+            }
+            harness::ConfigState::Unreadable(e) => {
+                trouble += 1;
+                println!("  config      {} — NOT VALID JSON: {e}", r.config.display());
+                println!("              crag will not rewrite it. Fix or move it, then re-run init.");
+            }
+            harness::ConfigState::Read => println!("  config      {}", r.config.display()),
+        }
+        println!("  shape       {:?}, replies {:?} at start / {:?} elsewhere",
+            d.shape, d.reply_at_start, d.reply_elsewhere);
+
+        let ever = sightings.iter().any(|s| s.harness == d.name && s.seen > 0);
+        for e in &r.events {
+            let seen = crag_core::sighting::find(&sightings, d.name, e.event.as_str());
+            let v = harness::verdict(e, seen, ever);
+            if v.is_trouble() {
+                trouble += 1;
+            }
+            // What `understood` MEANS differs by moment, so the tally says it
+            // rather than printing a bare ratio the reader has to interpret.
+            // post-tool fires for every tool, and only some tools touch a
+            // file — a fraction there is health, not drift. Zero is drift.
+            let tally = match seen {
+                None => String::new(),
+                Some(s) if e.event == harness::Event::PostTool => {
+                    format!("{} fired, {} carried a path", s.seen, s.understood)
+                }
+                Some(s) if s.seen == s.understood => format!("{} fired", s.seen),
+                Some(s) => format!("{} fired, {} located", s.seen, s.understood),
+            };
+            println!(
+                "  {:<12} {:<20} {:<14} {}",
+                e.event.as_str(),
+                e.key.unwrap_or("—"),
+                v.as_str(),
+                tally
+            );
+            if e.entries > 1 {
+                println!("               {} crag entries under this key — it will fire {} times",
+                    e.entries, e.entries);
+            }
+            if let Some(c) = &e.command {
+                if !e.binary_exists {
+                    println!("               points at a binary that is gone: {c}");
+                } else if !e.is_running_binary {
+                    println!("               points at another crag: {c}");
+                }
+            }
+        }
+
+        if let Some(m) = &r.mcp {
+            match &m.command {
+                None => println!("  mcp         not registered in {}", m.path.display()),
+                Some(c) if !m.binary_exists => {
+                    trouble += 1;
+                    println!("  mcp         registered but the binary is gone: {c}");
+                }
+                Some(c) if !m.is_running_binary => {
+                    println!("  mcp         registered, another crag: {c} {}", m.args.join(" "));
+                }
+                Some(_) => println!("  mcp         registered {}", m.args.join(" ")),
+            }
+        } else {
+            println!("  mcp         no established registration shape for this harness");
+        }
+        println!();
+    }
+
+    // The two failures worth naming, because neither looks like a failure
+    // anywhere else: the config stays valid and every hook still exits zero.
+    if trouble > 0 {
+        println!("{trouble} thing(s) to look at.\n");
+        println!("NOT ARRIVING  the harness dispatches other moments but not this one —");
+        println!("              it renamed the event out from under crag.");
+        println!("PAYLOAD MOVED the moment still fires and has never once carried what");
+        println!("              crag reads — the field moved, not the event.");
+        println!("Both are fixed in one place: Harness::dialect in harness.rs.");
+    } else {
+        println!("Nothing to look at.");
     }
     Ok(())
 }
