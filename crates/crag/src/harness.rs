@@ -100,6 +100,20 @@ pub struct Dialect {
     pub touched_at: &'static [&'static str],
     pub prompt_at: &'static [&'static str],
     pub tool_at: &'static [&'static str],
+    /// Fields whose PRESENCE identifies this harness when nothing said which
+    /// one is speaking.
+    ///
+    /// A hook is spawned with a payload and, on some products, no `--harness`
+    /// flag to go with it. Identity then has to come from the payload's own
+    /// shape. That is still a per-product fact, so it belongs here with the
+    /// rest of them rather than in a hand-written ladder somewhere else —
+    /// otherwise "adding a product is adding one `Dialect`" stops being true
+    /// the first time someone tries it.
+    ///
+    /// EMPTY means "cannot be recognised from a payload alone", which is the
+    /// honest declaration for the harness that has no distinguishing field.
+    /// Exactly one harness may declare that, and it becomes the fallback.
+    pub detect_by: &'static [&'static str],
 }
 
 /// Which product.
@@ -138,6 +152,9 @@ impl Harness {
                 touched_at: &["tool_input.file_path"],
                 prompt_at: &["prompt"],
                 tool_at: &["tool_name", "hook_event_name"],
+                // The fallback: recognised by having none of the others'
+                // distinguishing fields, never by a field of its own.
+                detect_by: &[],
             },
             Harness::Codex => Dialect {
                 name: "codex",
@@ -159,6 +176,7 @@ impl Harness {
                 touched_at: &["tool_input.file_path"],
                 prompt_at: &["prompt"],
                 tool_at: &["tool_name", "hook_event_name"],
+                detect_by: &["turn_id"],
             },
             Harness::Cursor => Dialect {
                 name: "cursor",
@@ -183,6 +201,7 @@ impl Harness {
                 touched_at: &["file_path"],
                 prompt_at: &["prompt"],
                 tool_at: &["tool_name", "hook_event_name"],
+                detect_by: &["workspace_roots", "conversation_id"],
             },
         }
     }
@@ -291,6 +310,32 @@ fn at(v: &Value, field: &str) -> Option<String> {
 /// The first of several declared fields that this payload actually carries.
 fn first(v: &Value, fields: &[&str]) -> Option<String> {
     fields.iter().find_map(|f| at(v, f))
+}
+
+/// Which harness sent this payload, judged by which of its declared
+/// `detect_by` fields are present.
+///
+/// A hook is spawned with a payload and, on some products, no `--harness`
+/// flag naming the sender. This is the same declaration discipline as
+/// everything else in [`Dialect`]: identity comes from what each harness
+/// DECLARES as its tell, never from a hand-written ladder that a fourth
+/// product would need its own edit to.
+///
+/// Exactly one harness declares an empty `detect_by` — the fallback, tried
+/// last, for the one payload shape with no distinguishing field of its own.
+pub fn detect_from_payload(v: &Value) -> Harness {
+    Harness::ALL
+        .into_iter()
+        .find(|h| {
+            let by = h.dialect().detect_by;
+            !by.is_empty() && by.iter().any(|f| v.get(*f).is_some())
+        })
+        .unwrap_or_else(|| {
+            Harness::ALL
+                .into_iter()
+                .find(|h| h.dialect().detect_by.is_empty())
+                .expect("exactly one harness declares the empty fallback")
+        })
 }
 
 /// Read one harness's payload into the shape the loop actually uses.
@@ -1126,6 +1171,39 @@ mod tests {
                 assert!(e.is_running_binary, "{} {}", h.name(), e.event.as_str());
                 assert!(e.command.as_ref().unwrap().contains(e.event.as_str()));
                 assert_eq!(verdict(e, None, false), Verdict::Idle);
+            }
+        }
+    }
+
+    #[test]
+    fn exactly_one_harness_is_the_fallback_and_the_rest_have_a_tell() {
+        // detect_from_payload needs exactly one `unwrap_or_else` target. Two
+        // empty detect_by lists would make the fallback ambiguous; zero would
+        // make the function panic on the payload shape it exists to handle —
+        // a real product's whose fields none of the others claim.
+        let fallbacks: Vec<_> =
+            Harness::ALL.iter().filter(|h| h.dialect().detect_by.is_empty()).collect();
+        assert_eq!(fallbacks.len(), 1, "{fallbacks:?}");
+    }
+
+    #[test]
+    fn a_harnesss_own_tell_is_never_claimed_by_another() {
+        // Two harnesses sharing a detect_by field would make identification
+        // depend on iteration order — the same bug class the matcher fix
+        // exists to prevent, just one layer up.
+        for h in Harness::ALL {
+            for field in h.dialect().detect_by {
+                for other in Harness::ALL {
+                    if other == h {
+                        continue;
+                    }
+                    assert!(
+                        !other.dialect().detect_by.contains(field),
+                        "{field:?} claimed by both {} and {}",
+                        h.name(),
+                        other.name()
+                    );
+                }
             }
         }
     }

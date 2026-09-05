@@ -183,7 +183,7 @@ fn try_run(
     // Which harness, from what it sent rather than from what it was told: a
     // fork keeps its parent's payload shape.
     let harness =
-        harness_name.and_then(Harness::parse).unwrap_or_else(|| detect_from_payload(&payload));
+        harness_name.and_then(Harness::parse).unwrap_or_else(|| harness::detect_from_payload(&payload));
 
     let incoming = harness::normalize(harness, &payload);
     // A hook is the first thing that runs on a machine crag was just attached
@@ -221,17 +221,6 @@ fn try_run(
         println!("{rendered}");
     }
     Ok(())
-}
-
-/// Which harness sent this, judged by the shape of the payload.
-fn detect_from_payload(v: &serde_json::Value) -> Harness {
-    if v.get("workspace_roots").is_some() || v.get("conversation_id").is_some() {
-        return Harness::Cursor;
-    }
-    if v.get("turn_id").is_some() {
-        return Harness::Codex;
-    }
-    Harness::ClaudeCode
 }
 
 /// A repository crag is reconciling, and where it sits.
@@ -707,9 +696,9 @@ mod tests {
     #[test]
     fn a_payload_shape_names_its_harness() {
         use serde_json::json;
-        assert_eq!(detect_from_payload(&json!({ "workspace_roots": ["/a"] })), Harness::Cursor);
-        assert_eq!(detect_from_payload(&json!({ "conversation_id": "c" })), Harness::Cursor);
-        assert_eq!(detect_from_payload(&json!({ "turn_id": "t" })), Harness::Codex);
-        assert_eq!(detect_from_payload(&json!({ "session_id": "s" })), Harness::ClaudeCode);
+        assert_eq!(harness::detect_from_payload(&json!({ "workspace_roots": ["/a"] })), Harness::Cursor);
+        assert_eq!(harness::detect_from_payload(&json!({ "conversation_id": "c" })), Harness::Cursor);
+        assert_eq!(harness::detect_from_payload(&json!({ "turn_id": "t" })), Harness::Codex);
+        assert_eq!(harness::detect_from_payload(&json!({ "session_id": "s" })), Harness::ClaudeCode);
     }
 }
