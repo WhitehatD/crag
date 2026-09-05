@@ -157,6 +157,17 @@ impl Store {
         )?)
     }
 
+    /// Every project slug the ledger has seen.
+    pub fn projects(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT project FROM insights WHERE project IS NOT NULL AND project != ''
+             UNION
+             SELECT DISTINCT project FROM session_meta WHERE project IS NOT NULL AND project != ''",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Every attempt recorded in a lane, NEWEST FIRST — the history the derived
     /// views read. Nothing here is a stored state: each row is what one attempt
     /// was, and the occasions are computed over the sequence at read.

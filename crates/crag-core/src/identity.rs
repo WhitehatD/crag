@@ -73,11 +73,17 @@ pub fn git_toplevel(path: &Path) -> Option<PathBuf> {
 /// fingerprint for exactly the checks whose answer is "it is not there".
 fn resolved(p: &Path) -> PathBuf {
     let c = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let s = c.to_string_lossy();
-    match s.strip_prefix(r"\\?\") {
-        Some(stripped) => PathBuf::from(stripped),
-        None => c,
-    }
+    PathBuf::from(strip_verbatim(&c.to_string_lossy()).to_string())
+}
+
+/// Drop Windows' verbatim prefix if it is there.
+///
+/// One place, because the near-miss spellings of this four-character prefix
+/// strip three characters and leave a path beginning with a stray separator —
+/// which then fails every comparison it is used in, silently. That is exactly
+/// what happened to the binary path written into harness configs.
+pub fn strip_verbatim(s: &str) -> &str {
+    s.strip_prefix(r"\\?\").unwrap_or(s)
 }
 
 /// Split a resolved path into `(anchor, relative_path)`.

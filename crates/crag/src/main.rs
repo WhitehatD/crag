@@ -6,6 +6,8 @@
 //! verdict — in front of the agent while it is standing exactly there.
 
 mod daemon;
+mod harness;
+mod hook;
 
 use anyhow::{bail, Result};
 use crag_core::reader::{self, ExecContext, ResolveRoot};
@@ -25,6 +27,9 @@ USAGE:
     crag refresh   --db <path> [--roots <file>] [--kind <kind>] [--limit N]
     crag fingerprint --db <path>
     crag daemon    --db <path> [--roots <file>] [--port N]
+    crag init      [--db <path>]            Attach crag to this machine
+    crag uninstall                          Detach it
+    crag hook <session-start|prompt|post-tool|session-end> [--db <path>]
 
     inbox    What crag is putting in front of you: every occasion derived
              from the results already in the ledger. Asks nothing, writes
@@ -43,6 +48,16 @@ fn main() -> Result<()> {
         Some("reconcile") => reconcile(&args[1..]),
         Some("refresh") => refresh(&args[1..]),
         Some("fingerprint") => fingerprint(&args[1..]),
+        Some("init") => init(&args[1..]),
+        Some("uninstall") => uninstall_all(),
+        Some("hook") => {
+            let Some(event) = args.get(1).and_then(|e| harness::Event::parse(e)) else {
+                eprintln!("crag hook: expected session-start|prompt|post-tool|session-end");
+                return Ok(());
+            };
+            let db = flag(&args[2..], "--db").map(PathBuf::from).unwrap_or_else(default_db);
+            hook::run(event, flag(&args[2..], "--harness").as_deref(), &db)
+        }
         Some("daemon") => {
             let args = parse_args(&args[1..])?;
             daemon::serve(args.db, args.roots, args.port.unwrap_or(8786))
@@ -671,6 +686,139 @@ fn parity(argv: &[String]) -> Result<()> {
             eprintln!("  {outcome:<12} {n}");
         }
         let _ = Outcome::Reply;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Attaching to the machine
+// ---------------------------------------------------------------------------
+
+fn flag(argv: &[String], name: &str) -> Option<String> {
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        if a == name {
+            return it.next().cloned();
+        }
+    }
+    None
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Where the ledger lives when nobody says otherwise: one per machine, under
+/// the user's own directory, on every OS.
+fn default_db() -> PathBuf {
+    std::env::var_os("CRAG_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".crag").join("engine.db"))
+}
+
+/// This executable's own absolute path.
+///
+/// What gets written into every harness config. A bare `crag` assumes the
+/// binary is on the PATH of whatever process the harness spawns — which is not
+/// this shell, and on a checkout that was never installed is nothing at all.
+fn own_exe() -> Result<String> {
+    let exe = std::env::current_exe()?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let s = crag_core::identity::strip_verbatim(&exe.to_string_lossy()).to_string();
+    if s.contains('%') {
+        // cmd.exe expands %VAR% in a separate pass BEFORE it parses quotes, so
+        // there is no quoting that makes such a path safe to embed in a
+        // command string. Refusing is the only correct answer.
+        bail!("crag's own path contains '%' ({s}) — cmd.exe would expand it; move the binary");
+    }
+    Ok(s)
+}
+
+/// Attach crag to this machine.
+///
+/// Machine-level and idempotent: hooks install once into each harness's USER
+/// config and serve every repository, because every payload carries a working
+/// directory and crag resolves the project from it.
+fn init(argv: &[String]) -> Result<()> {
+    let db = flag(argv, "--db").map(PathBuf::from).unwrap_or_else(default_db);
+    let home = home_dir();
+    let exe = own_exe()?;
+
+    // crag depends on git. A directory outside a repository has no identity two
+    // machines could agree on, so there is no project to attach to and init
+    // refuses rather than half-attaching.
+    let cwd = std::env::current_dir()?;
+    match crag_core::identity::git_toplevel(&cwd) {
+        Some(root) => println!("repository  {}", root.display()),
+        None => bail!(
+            "{} is not inside a git repository.\n\
+             crag identifies a project by its repository — git's root commits are the one name \
+             for it that survives a rename, a move and a clone.\n\
+             Run `git init` here, or run crag init from inside a repository.",
+            cwd.display()
+        ),
+    }
+
+    if let Some(dir) = db.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let conn = rusqlite::Connection::open(&db)?;
+    hook::ensure_working_set(&conn)?;
+    drop(conn);
+    println!("ledger      {}", db.display());
+    println!("binary      {exe}");
+
+    let mut attached = 0usize;
+    for h in harness::Harness::ALL {
+        if !h.is_present(&home) {
+            println!("  {:<12} not present", h.name());
+            continue;
+        }
+        match harness::install(h, &home, &exe) {
+            Ok(i) => {
+                attached += 1;
+                let events: Vec<&str> = i.events.iter().map(|e| e.as_str()).collect();
+                let replaced = if i.replaced > 0 {
+                    format!(" (replaced {} stale)", i.replaced)
+                } else {
+                    String::new()
+                };
+                println!("  {:<12} {} [{}]{replaced}", h.name(), i.path.display(), events.join(" "));
+            }
+            Err(e) => println!("  {:<12} SKIPPED: {e}", h.name()),
+        }
+    }
+
+    if attached == 0 {
+        println!("\nNo harness found under {}. crag is installed but nothing calls it yet.", home.display());
+    } else {
+        println!("\nAttached to {attached} harness(es). Start a new session to pick them up.");
+    }
+    Ok(())
+}
+
+/// Detach crag from every harness on this machine. Leaves the ledger alone —
+/// the memory is the asset, and uninstalling the hooks is not forgetting.
+fn uninstall_all() -> Result<()> {
+    let home = home_dir();
+    let mut removed = 0usize;
+    for h in harness::Harness::ALL {
+        match harness::uninstall(h, &home) {
+            Ok(0) => {}
+            Ok(n) => {
+                removed += n;
+                println!("  {:<12} removed {n} hook(s)", h.name());
+            }
+            Err(e) => println!("  {:<12} SKIPPED: {e}", h.name()),
+        }
+    }
+    if removed == 0 {
+        println!("nothing to remove");
+    } else {
+        println!("\nThe ledger is untouched.");
     }
     Ok(())
 }
