@@ -1,280 +1,131 @@
 # crag
 
-**Continuous integration for what your AI agent knows.**
+**Memory that has to keep proving itself.**
 
-Your code has tests that go red when someone breaks something. Your agent's memory has nothing — it rots silently, and you find out when it confidently acts on last month's reality. crag is the missing suite: every remembered fact carries **an executable check**, gets re-proved continuously against your real system, and only what's currently true and currently relevant ever reaches the model.
-
-**Never explain the same thing to your AI agent twice.**
+An agent learns something true and writes it down. Weeks later the code has
+changed and the memory hasn't — and it's still retrieved, still believed,
+still acted on. crag attaches an executable check to every fact an agent
+saves — *does this file still say that, does this config key still hold
+this value, does this commit still exist* — and asks the check again every
+time the fact is about to be handed back. What's gone stale gets caught
+before it reaches the model, not after.
 
 ```bash
-npx @whitehatd/crag
+curl -fsSL https://raw.githubusercontent.com/WhitehatD/crag/master/install.sh | sh   # macOS / Linux
+irm https://raw.githubusercontent.com/WhitehatD/crag/master/install.ps1 | iex        # Windows
 ```
-
-![crag detects your AI tools and compiles only what they need](https://raw.githubusercontent.com/WhitehatD/crag/master/assets/poster-demo.gif)
 
 [![npm version](https://img.shields.io/npm/v/%40whitehatd%2Fcrag?color=%23e8bb3a&label=npm&logo=npm)](https://www.npmjs.com/package/@whitehatd/crag)
 [![Test](https://github.com/WhitehatD/crag/actions/workflows/test.yml/badge.svg)](https://github.com/WhitehatD/crag/actions/workflows/test.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
-[![Zero dependencies](https://img.shields.io/badge/CLI%20dependencies-0-brightgreen)](./package.json)
-[![99 repos audited](https://img.shields.io/badge/benchmark-99%20repos%20%C2%B7%200%20crashes-brightgreen)](./benchmarks/leaderboard.md)
-
-**[crag.sh](https://crag.sh)** · [Audit Tool](https://crag.sh/audit) · [Leaderboard](https://crag.sh/leaderboard) · [Docs](https://crag.sh/docs)
+[![Zero dependencies](https://img.shields.io/badge/runtime%20deps-0-brightgreen)](./crates/crag/Cargo.toml)
 
 ---
+
+## What it is
+
+One static binary. One daemon. Five calls — nothing else is load-bearing.
+
+| Call | What it does |
+|---|---|
+| `save` | Write a note: a story, and optionally checks alongside it. A rejected check costs only itself; the note still saves. |
+| `attach` | Add one check to a note that already exists. |
+| `recall` | Ask what's known. Every hit's local checks are asked again, right then — a stale answer never rides along unverified. |
+| `report` | Hand back a reply obtained for a check the agent had to answer itself (a command's output, a judgment call). |
+| `retire` | Declare a question isn't worth asking again. History stays, in full, forever. |
+
+A check names something a check can actually verify: `file_contains`,
+`config_key`, `git_history`, `port`, `http`. crag reads the ones it can read
+itself, the moment a note carrying them is delivered — no fixed schedule, no
+TTL. Kinds only an agent can judge (`command_output`, a subjective call)
+wait for `report` instead of being guessed at.
 
 ## Install
 
 ```bash
-npx @whitehatd/crag     # one-shot: analyze + compile — this is the whole install
-crag up                 # dogfooders/contributors: start the full loop from a monorepo checkout
+curl -fsSL https://raw.githubusercontent.com/WhitehatD/crag/master/install.sh | sh   # macOS / Linux
+irm https://raw.githubusercontent.com/WhitehatD/crag/master/install.ps1 | iex        # Windows
+npx @whitehatd/crag                                                                  # same asset, via a download shim
+cargo binstall --git https://github.com/WhitehatD/crag crag                          # no crates.io yet
+cargo install --git https://github.com/WhitehatD/crag crag                           # build from source
 ```
 
-The compiler itself is zero-dependency, zero-network, zero-key — it never phones home. (`crag up` starts Anchor + Gate from *this* source tree; a normal `npm install` user opts into memory separately with `crag memory up`, see below.)
+Every channel fetches the same signed release asset and verifies its
+checksum; none of them contain product logic of their own — see
+[`install.sh`](./install.sh) / [`install.ps1`](./install.ps1) /
+[`npm/`](./npm) if you want to read exactly what runs before you pipe it to
+a shell.
 
-<details>
-<summary>🤖 Reading this inside an AI agent? Paste this to it.</summary>
-
-> You are working in a repository that should use **crag** to keep every AI agent's rules in sync.
->
-> 1. Run `npx @whitehatd/crag analyze` — this scans the CI and codebase and writes the quality-gate rules into `AGENTS.md` (scaffolding `AGENTS.md` if it doesn't exist). `AGENTS.md` is the single human-owned source of truth.
-> 2. Run `npx @whitehatd/crag compile` — this writes exactly `AGENTS.md`, always. Nothing else is generated (no per-tool mirrors, no CI-gate workflows).
-> 3. Run `npx @whitehatd/crag audit --env` to confirm the environment is healthy.
-> 4. Show the human the diff before committing. Edit rules in `AGENTS.md` only — everything else is generated. Re-run `crag compile` after any edit.
->
-> Do not invent rules. crag infers them from the repo. Your job is to run it and surface the result.
-
-</details>
-
----
-
-## The loop
-
-crag is one tool, always on. Five steps, closing on themselves:
-
-```mermaid
-flowchart LR
-    A["1. remember<br/>agent lessons captured"] --> B["2. verify<br/>claims + executable tests<br/>re-run against reality"]
-    B --> C["3. compile rules<br/>only proven lessons →<br/>AGENTS.md + tool files"]
-    C --> D["4. enforce<br/>rules injected into<br/>every model request"]
-    D --> E["5. learn<br/>violations flow back<br/>as memory"]
-    E --> A
-```
-
-1. **Remember** — every gotcha, root cause, and convention your agents hit gets captured.
-2. **Verify** — each lesson is decomposed into atomic claims, and each claim gets a cheap, read-only **executable test**. A background loop re-runs those tests against reality, so a lesson counts as true only while it *stays* true.
-3. **Compile rules** — proven lessons distill into rules and land in the one file every tool already reads: `AGENTS.md`. No per-tool duplication, nothing shadowed.
-4. **Enforce** — the local Gate injects your compiled rules into *every* model request. The agent can't skip a rule that rides the request it's answering.
-5. **Learn** — violations and failures flow back into memory, and the loop closes.
-
-**One product, three planes.** crag's parts are distinguished by *when and where they act*, not by packaging. Each is standalone-runnable, and they are connected only by versioned contracts — never by imports:
-
-| Plane | Path | Acts | One-liner |
-|---|---|---|---|
-| **Control** — the `crag` CLI | root (`bin/`, `src/`) | at author/compile time | The deterministic compiler + CLI + MCP gateway. Rules in, exactly-what-your-tools-read out. |
-| **Memory** — crag Anchor | `anchor/` | continuously, out of band | Unit tests for your agent's memory: claims with executable tests, grounded against reality. |
-| **Enforcement** — crag Gate | `gate/` | inline, in the request path | The rule rides the request: an OpenAI/Anthropic-compatible proxy that injects your rules into every call. |
-
-**crag has exactly one version** — the `version` in the root `package.json`. Planes are parts of that version, never separately versioned: bumping Anchor means bumping crag. Neither plane is published on its own today (`crag-anchor` on PyPI and `@whitehatd/crag-gate` on npm both 404), and both are excluded from the `@whitehatd/crag` tarball — so the source tree is the only way to run them: clone the monorepo and start both with `crag up`. If they are ever published separately, they ship crag's version rather than one of their own.
-
----
-
-## The problem
-
-An agent learns something true on Tuesday and writes it down. On Friday the fact has changed, but the memory hasn't — and it still scores as highly relevant, so it's retrieved and believed. Storage can say what you wrote; it cannot say whether it's still so. A bigger model doesn't fix this: mem0 audited ~98% junk *after* upgrading extraction to a frontier model. Memory verification is the openly unsolved problem in production agents.
-
-You also told Cursor to run the linter, told Claude Code the same thing in a different file, and then changed the rule in only one of them — a smaller, familiar version of the identical failure: a claim about reality, unchecked, quietly going stale.
-
-crag is an amplifier, not a cop. The point isn't compliance — it's relief. Nothing drifts, and nothing your agent believes goes unchecked forever.
-
----
-
-## What crag does
-
-**Governance canonicalization is the thin, honest layer underneath the real product: a memory that proves itself.** See [Verified memory](#verified-memory--unit-tests-for-your-agents-memory) below for the actual loop — capture → assertion → continuous re-verification → delivery. The compiler exists so the rules that survive verification land somewhere every tool already reads:
-
-In 2026, [AGENTS.md](https://agents.md) won: it's the Linux Foundation standard (60K+ repos) read natively by Codex, Cursor, Copilot, Gemini, Windsurf, Aider, Zed, Junie, and more. crag leans all the way in — AGENTS.md is **both** the human-edited source and the canon, and it is the *only* file crag writes:
-
-- `crag analyze` reads your CI and codebase and writes the quality-gate rules into a managed fence in **`AGENTS.md`** (scaffolding one if none exists). No LLM, no network, no keys, zero dependencies. Deterministic — byte-identical output on Linux, macOS, and Windows.
-- `crag compile` writes exactly one file: **`AGENTS.md`**. There is no `--target` flag and nothing else to opt into. Generating a per-tool mirror, a CLAUDE.md import stub, or a CI-gate workflow was the multi-format-compiler identity the product moved away from (see [What crag does](#what-crag-does)); if a mirror or a CI check was previously compiled into your repo by an older crag version, it's now an orphan you can delete.
-- **Known gap:** Claude Code does not read AGENTS.md natively — it needs a `CLAUDE.md` pointing at it, and crag no longer generates one. If you use Claude Code, hand-author a one-line `CLAUDE.md` (`@AGENTS.md`) yourself.
-
-The committed layer — `AGENTS.md` and its managed gates fence — **works for teammates with zero crag runtime.** A collaborator who never installs crag still gets a correct, readable `AGENTS.md`. That's the adoption wedge: crag is invisible infrastructure, not a dependency you force on the team.
-
----
-
-## Quick start
+Then:
 
 ```bash
-npm install -g @whitehatd/crag     # or: npx @whitehatd/crag
-
-cd your-repo
-crag analyze      # reads CI + codebase → AGENTS.md gates fence   (~1 second)
-crag compile      # writes AGENTS.md, always
-crag audit        # drift report
-crag hook install  # keep it in sync on every commit
+crag init      # detects the harness (Claude Code / Codex CLI / Cursor by
+               # config shape), starts the daemon, registers hooks + the
+               # MCP bridge, self-tests the chain end to end. Idempotent.
 ```
 
-Coming from a legacy `.claude/governance.md`? `crag migrate` folds it into the fence-model `AGENTS.md` (with a banner, never deleting your file). Want a preview first? `crag analyze --dry-run` prints the inferred governance without writing a byte.
+## What ships today
 
-Want the memory layer too? `crag init` runs the whole setup in one shot — analyze+compile, start the Anchor daemon, detect your harness (Claude Code / Codex CLI / Cursor by config shape), wire hooks and register the MCP server for real (`claude mcp add`, not just a printed hint), then self-tests the chain end-to-end. It's idempotent — re-run it any time, it reports "already configured" per step and never duplicates.
+- **The daemon** (`crag daemon`) — one SQLite ledger, one write mutex taken
+  only for the indivisible insert (not for the read that precedes it), five
+  HTTP routes plus `/health` and a harness-internal `/reconcile`.
+- **The MCP bridge** (`crag mcp`) — the five calls above, stdio, nothing
+  more. See [`docs/mcp.md`](./docs/mcp.md).
+- **Hooks** for Claude Code, Codex CLI, and Cursor — session-start,
+  prompt-submit, post-tool, session-end — declared once per product and
+  reported against what's actually observed firing, not just what was
+  installed. See [`docs/harnesses.md`](./docs/harnesses.md).
+- **The git trigger** — a check backed by a file gets asked again the
+  moment `git` says that file moved, not on a poll.
+- **Lane history that survives a rename.** A check's question is answered
+  in the same continuous history even if the label describing *where it's
+  being asked from* changes underneath it — the exact bug class that once
+  silently split answers into two disconnected timelines is now a repair
+  command (`crag repair`) and a standing invariant, not a recurring
+  incident.
 
----
+## What isn't built yet
 
-## Verified memory — unit tests for your agent's memory
-
-The compiler answers *"do all my agents have the same rules?"* The memory layer (**crag Anchor**) answers a harder question: *"is what my agent learned actually true?"*
-
-Engineers don't trust untested code. crag Anchor treats memory the same way — **untested memory is broken memory:**
-
-```
-agent failure → insight → assertions, authored in-band at save time
-  → continuous background re-run + re-verification on access (no fixed schedule)
-  → verified principle → crag distill → machine-local rules
-  → crag compile / Gate → an enforced rule, in every agent's request
-```
-
-- A lesson becomes law only after its checks have actually passed. **No TTL, ever** — a check doesn't expire because it's old; the only thing that changes its state is a run. Stale claims stop counting by omission, not by a clock.
-- Every assertion is one of four honest states: `passing` / `failing` / `unchecked` / `no-check` (story — recallable, never presented as verified). Trust is *a timestamp, not a score*: "last confirmed 20 minutes ago, by this exact command" beats any confidence number, because you can go look.
-- Every rule answers `crag why <id>` with its full evidence chain: session → insight → assertion → verification run → principle → rule.
-- A rule is never trusted on vibes: it carries assertions — executable checks authored by the agent that just proved them — and its pass rate is what re-runs against your live system, not a smoothed score that hides a failing check inside an average.
-
-**Memory rules are never committed to your repo.** They ride requests via Gate, and land machine-locally in `.crag/AGENTS.local.md` (git-ignored automatically). Your teammates never see your personal, machine-verified lessons in a diff — but your agents always do.
-
-```bash
-crag memory up        # start the Anchor backend, wire .crag/mcp.json
-crag status           # pass rate + corpus counts + red list (--json)
-crag inbox            # the few decisions that genuinely need a human
-crag why <id>         # the receipt behind any rule
-crag distill          # verified principles → .crag/AGENTS.local.md
-crag audit --memory   # add the claim-health axis to audit
-```
-
-**The trust boundary is sacred.** The compile/audit core never touches a network, an LLM, or a key — if you never run `crag memory`, crag behaves byte-for-byte like the pure compiler it is. All memory/LLM machinery lives in the separate, opt-in Anchor backend.
-
----
+`recall` is full-text search only (SQLite FTS5) — no embeddings, no cosine
+ranking. The governance compiler that generates `AGENTS.md` from CI and
+stack detection, and the request-time enforcement gateway, both existed in
+a prior JS/Python generation of this product and have not been rebuilt on
+the Rust engine. If you're looking for either, you're early — track
+[`docs/THE-LOOP.md`](./docs/THE-LOOP.md), which is the authoritative design
+doc for where this is going, not just where it's been.
 
 ## Commands
 
-Regenerated from `crag --help` (v1.0.0-alpha.1):
-
-| Command | What it does |
-|---|---|
-| `crag` | analyze + compile in one shot (auto-detects the project) |
-| `crag init` | One-shot setup: analyze+compile, start the memory daemon, detect your harness (Claude Code/Codex/Cursor), wire hooks + real MCP registration, self-test — idempotent, safe to re-run |
-| `crag analyze` | Infer gates from the repo → update the `AGENTS.md` gates fence (scaffolds one if none) |
-| `crag compile` | Always exactly `AGENTS.md` — there is no target concept anymore |
-| `crag compile --global` | Machine-global user layer → `~/.agents/AGENTS.md` |
-| `crag migrate` | Fold a legacy `.claude/governance.md` into a fence-model `AGENTS.md` |
-| `crag audit` | Inspect umbrella: gate reality, fences, environment |
-| `crag audit --json` / `--ci` | Machine output / exit non-zero on drift |
-| `crag audit --diff` / `--env` / `--strict` | Gate-vs-reality view / environment + infra + hook health / warnings-as-failures |
-| `crag audit --memory` | Also re-check distilled rules against the live backend (opt-in) |
-| `crag hook install` / `--drift-gate` | Pre-commit hook: recompile on governance change / also block on drift |
-| `crag distill` / `--check` | Verified principles → `.crag/AGENTS.local.md` / CI-safe preview |
-| `crag memory up` / `status` / `down` | Manage the opt-in Anchor backend |
-| `crag up` / `--status` / `down` | Start / probe / stop the loop (anchor + gate) from a monorepo checkout |
-| `crag status` / `inbox` / `why <id>` | Verified-memory cockpit (needs Anchor) |
-| `crag hooks install` | Wire SessionStart/SessionEnd/UserPromptSubmit into `.claude/settings.json` |
-| `crag workspace` | Monorepo map: workspace type, members, governance hierarchy |
-| `crag login` / `sync` / `team` | crag cloud: sync governance + verified-memory snapshots to [app.crag.sh](https://app.crag.sh) |
-| `crag sync push` / `crag sync pull` | Device↔cloud memory bridge: relay verified insights/principles through your org (see [memory-sync-v1](./anchor/docs/memory-sync-v1.md)) |
-
-<details>
-<summary><b>Why there's no target registry</b></summary>
-
-Every coding agent worth targeting reads `AGENTS.md` natively. A per-tool
-mirror for a tool that already reads the canonical file is duplication, not
-a feature — and a CI workflow that fails a build on governance drift is the
-enforcement/policing shape this product doesn't take (delivery, not veto,
-is the spine). With exactly one output, a `--target` selector is pure
-indirection with nothing to select between.
-
-`crag compile` writes `AGENTS.md`. That's the whole surface.
-</details>
-
----
-
-## Why teams trust it
-
-| Property | What it means for you |
-|---|---|
-| **Deterministic** | SHA-verified byte-identical output across Ubuntu, macOS, Windows. Safe to run in CI, safe to diff, safe to review. |
-| **Zero dependencies (CLI)** | `npm ls --all` shows nothing. Nothing to supply-chain-audit but crag itself. |
-| **No LLM, no network, no keys** | The compiler core never phones home. Air-gapped friendly. |
-| **Refuses to destroy work** | A hand-edited `AGENTS.md` fence is never silently overwritten; hand-written global files are never touched. |
-| **Everything answers "why"** | With Anchor: full lineage receipts per rule (`crag why`). Supersede, never delete. |
-| **Proven at scale** | [99 popular OSS repos, 0 crashes, 3,540 gates inferred](./benchmarks/leaderboard.md) · [101-repo stress test, ~4,400 invocations, 0 crashes](./benchmarks/stress-test.md) · 780+ tests · Apache-2.0 |
-
----
-
-## CI integration
-
-Gate CI on drift with a single step — no crag runtime state, no network:
-
-```yaml
-# .github/workflows/crag-drift.yml
-name: crag drift gate
-on: [pull_request]
-jobs:
-  drift:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: npx @whitehatd/crag audit    # exits non-zero on any gate-reality drift or fence error
+```
+crag init                          attach crag to this machine
+crag uninstall                     detach it
+crag daemon    --db <path>         run the engine (usually via crag init)
+crag mcp       [--url <daemon>]    stdio MCP bridge, 5 tools
+crag hook <session-start|prompt|post-tool|session-end>
+crag standing  [--cwd <path>]      what crag knows about the checkout you're in
+crag harness   [--json]            what each harness declares, vs. what's observed firing
+crag inbox     --db <path>         what needs a human — no writes, no asks
+crag parity    --db <path>         ask every readable check, for diffing implementations
+crag refresh   --db <path>         re-ask readable checks on demand
+crag repair    --db <path>         fix relative-path checks / rejoin split lane histories
+crag identity  --repo <path>       what changed in a repo since a commit
+crag reconcile --db <path>         harness-internal: ask what git woke, advance the watermark
+crag fingerprint --db <path>       the substrate fingerprint a check was authored against
 ```
 
-`crag audit` is the drift gate: it checks the `AGENTS.md` gates fence against reality (do the gate commands actually resolve?) and validates the fence itself isn't hand-tampered or malformed — failing the build on either. (`crag compile --check`, the older *file*-drift gate, is gone: it compared a compiled target against its source, and there is no derived target left to drift from AGENTS.md — see the collapsed-registry note above.)
+## Architecture
 
-Prefer a hosted report? [crag-audit-action](https://github.com/WhitehatD/crag-audit-action) posts a drift comment on every PR. Or audit any public repo in the browser at [crag.sh/audit](https://crag.sh/audit).
-
----
-
-## Benchmark: 99 repos, zero crashes
-
-We ran crag against 100 of the most popular open-source repos (1 clone timeout). 20+ languages, every major CI system, monorepos to single-file libraries.
-
-| Metric | Result |
-|---|---|
-| Repos audited | 99 |
-| Crashes | **0** |
-| Zero AI config files | 54 (55%) |
-| Repos with genuine drift | 13 (13%) |
-| Total gates inferred | 3,540 (35.8 mean per repo) |
-
-Over half of the most popular repos on GitHub have **no AI agent configuration at all** — every agent session there starts blind. That's the gap.
-
-Full results: [`benchmarks/leaderboard.md`](./benchmarks/leaderboard.md) · [Live leaderboard](https://crag.sh/leaderboard)
-
----
-
-## Roadmap (honest tense)
-
-**Shipped:**
-- Deterministic compiler — `AGENTS.md` canonical, the only target `crag compile` writes.
-- crag Anchor — verified memory: assertions (executable checks authored at save time), a red list of failing ones with receipts, continuous re-grounding against reality, memory sync.
-- crag Gate — rule-injecting, spend-capping OpenAI/Anthropic-compatible proxy.
-- **Memory Sync v1** — cross-device principle relay with **local re-verification**: a lesson proven on one machine replicates as a hypothesis and is re-tested per environment before it counts as truth there.
-
-**In flight / planned:**
-- **Console v3** — five decision-surfaces (Memory · Needs You · Browser · Rules · Systems) on the live read-model, flipped in via the nav manifest as they pass their Playwright gate.
-- **Gate v2** — proxy the OpenAI `/responses` API and true streaming tool-deny (buffer `tool_use` blocks, validate on block-stop), lifting today's non-streaming-only limit.
-- **One-binary direction** — collapse the loop into a single distributable so `crag up` is the only thing you install.
-
----
-
-## The ecosystem
-
-Beyond the three planes above: [VS Code extension](https://marketplace.visualstudio.com/items?itemName=whitehatd.vscode-crag) · [crag.nvim](https://github.com/WhitehatD/crag.nvim) · [GitHub Action](https://github.com/WhitehatD/crag-audit-action) · [app.crag.sh](https://app.crag.sh) cloud console. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the sovereignty rule (no cross-plane imports — contracts only).
-
----
+One Cargo workspace, two crates: `crag-core` (the ledger, the readers, the
+lane/state machinery — a library, never published independently) and `crag`
+(the binary: daemon, hooks, MCP bridge, CLI). No JS, no Python, no second
+implementation wearing the same name.
 
 ## Contributing
 
 Issues and PRs at [github.com/WhitehatD/crag](https://github.com/WhitehatD/crag).
-
-The most valuable bug report: a public repo where `crag analyze` misses a language, CI system, or gate pattern — file it with the repo URL and `crag analyze --dry-run` output.
-
-crag governs its own repository: the `AGENTS.md` you see here is compiled by crag itself, and CI runs `crag audit` on every PR to gate on drift. **Dogfood is law.**
+`cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D
+warnings` both have to pass clean — CI runs the same two commands on every
+push, across Windows, Linux, and macOS.
 
 ---
 
