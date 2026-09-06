@@ -295,20 +295,23 @@ async fn recall(State(app): State<App>, Json(body): Json<RecallIn>) -> impl Into
         Err(e) => return fail(e).into_response(),
     };
 
-    // One writer, as everywhere else in this daemon. Refreshing appends
-    // results, so it goes through the same mutex every other write does —
-    // two refreshes racing on one lane would interleave sequence numbers and
-    // break the only comparison that matters.
+    // Refreshing appends results, so each one still goes through the write
+    // mutex `record` uses everywhere else — two refreshes racing on one lane
+    // would interleave sequence numbers and break the only comparison that
+    // matters. What it does NOT do any more is hold that mutex across the
+    // read: `deliver_checks_locked` takes it only per check, for the record
+    // step, so a slow filesystem stat on one note's check no longer queues
+    // every other request sharing this daemon behind it.
     let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
-    let write = app.write.lock().unwrap_or_else(|e| e.into_inner());
 
     let mut out = Vec::with_capacity(hits.len());
     for h in &hits {
         // A refresh that fails is not a recall that fails. The story is still
         // worth delivering; it is delivered with whatever its checks last
         // said, which is strictly better than delivering nothing.
-        let checks = crag_core::deliver_checks(&store, &write, &resolver, &app.device, h.id)
-            .unwrap_or_default();
+        let checks =
+            crag_core::deliver_checks_locked(&store, &app.write, &resolver, &app.device, h.id)
+                .unwrap_or_default();
         out.push(serde_json::json!({
             "id": h.id, "project": h.project, "type": h.note_type,
             "content": h.content, "tags": h.tags, "score": h.score,
@@ -423,16 +426,20 @@ struct ReconcileIn {
 ///
 /// Not one of §8's five: an agent never calls this, only a `session-start`
 /// hook does, once per checkout per session. It exists because the git
-/// trigger is a write with the same seq-allocating shape as `report` — one
-/// mutex, taken once, so every check across every repo in this reconcile is
-/// asked from a single consistent snapshot of "what just moved."
+/// trigger is a write with the same seq-allocating shape as `report`. The
+/// "single consistent snapshot of what just moved" this reconciles against
+/// is `checks = store.live_checks()` below, read once before the loop — that
+/// is what fixes the question set, not how long the write mutex is held.
+/// The mutex itself is taken per check (`ask_and_record_locked`) and once
+/// more per repo for the watermark, same reasoning as `/recall`: nothing
+/// here needs the READ half of asking a check to happen under the lock, and
+/// the git trigger can wake many repos' worth of checks at once.
 async fn reconcile(State(app): State<App>, Json(body): Json<ReconcileIn>) -> impl IntoResponse {
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
     };
     let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
 
     let checks = match store.live_checks() {
         Ok(c) => c,
@@ -452,7 +459,7 @@ async fn reconcile(State(app): State<App>, Json(body): Json<ReconcileIn>) -> imp
         let mut repo_ok = true;
         for id in &repo.check_ids {
             let Some(check) = checks.iter().find(|c| c.id == *id) else { continue };
-            match crag_core::ask_and_record(&store, &conn, &resolver, &app.device, check) {
+            match crag_core::ask_and_record_locked(&store, &app.write, &resolver, &app.device, check) {
                 Ok(Some(recorded)) => {
                     // `same` is the promise being kept; `baseline` is a
                     // question asked once with nothing to compare yet.
@@ -478,6 +485,7 @@ async fn reconcile(State(app): State<App>, Json(body): Json<ReconcileIn>) -> imp
             }
         }
         if repo_ok {
+            let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(e) = Store::set_watermark(
                 &conn,
                 &repo.lane,

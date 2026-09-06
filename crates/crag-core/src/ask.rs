@@ -9,7 +9,7 @@
 
 use crate::reader::{self, ExecContext, ResolveRoot};
 use crate::record::{lane_for, record_result, Binding, Grade, Recorded, Session, World};
-use crate::reply::State;
+use crate::reply::{CheckResult, State};
 use crate::store::{Check, DeviceRoots, Store};
 use crate::Kind;
 use anyhow::Result;
@@ -43,28 +43,38 @@ impl ResolveRoot for CachedRoots<'_> {
     }
 }
 
-/// Ask one check crag can read itself, and append the answer to its lane.
+/// The read half of asking a check: touch the world, nothing else.
 ///
 /// `None` for a kind crag cannot read — `command_output` and `judged` are the
 /// agent's to answer, through `report`. Never an error for those: a caller
 /// iterating a note's checks should not have to pre-filter.
-pub fn ask_and_record(
-    store: &Store,
-    conn: &Connection,
-    resolver: &CachedRoots<'_>,
-    device: &str,
-    check: &Check,
-) -> Result<Option<Recorded>> {
+///
+/// Split out from the ledger write (see `record` below) so a caller sharing
+/// a write lock across many checks — the daemon — can do the potentially
+/// slow part (a filesystem stat, a `git log` shell-out, an HTTP round trip)
+/// OUTSIDE that lock, and take it only for the indivisible insert.
+pub fn ask(resolver: &CachedRoots<'_>, check: &Check) -> Option<CheckResult> {
     let ctx = ExecContext { resolve_root: resolver };
-    let result = match check.kind {
+    Some(match check.kind {
         Kind::FileContains => reader::file_contains(&check.spec, &ctx),
         Kind::ConfigKey => reader::config_key(&check.spec, &ctx),
         Kind::GitHistory => reader::git_history(&check.spec, &ctx),
         Kind::Port => reader::port(&check.spec),
         Kind::Http => reader::http(&check.spec),
-        Kind::CommandOutput | Kind::Judged => return Ok(None),
-    };
+        Kind::CommandOutput | Kind::Judged => return None,
+    })
+}
 
+/// The write half: find-or-mint the lane, append the result. No I/O beyond
+/// the ledger itself, so this is the only part that needs the write lock.
+pub fn record(
+    store: &Store,
+    conn: &Connection,
+    resolver: &CachedRoots<'_>,
+    device: &str,
+    check: &Check,
+    result: &CheckResult,
+) -> Result<Recorded> {
     // THE EXISTING LANE, whatever it is called. A lane is minted once and then
     // FOUND — its binding is whatever was recorded when this check was first
     // bound, including the labels an older engine used. Recomputing a binding
@@ -80,17 +90,55 @@ pub fn ask_and_record(
     };
     let lane_id = lane_for(conn, check.id, device, &binding)?;
 
-    let recorded = record_result(
+    record_result(
         conn,
         check.id,
         lane_id,
-        &result,
+        result,
         // crag read it itself. The observer grades; the claimant never does.
         Grade::Measured,
         &World::default(),
         &Session::default(),
-    )?;
-    Ok(Some(recorded))
+    )
+}
+
+/// Ask one check crag can read itself, and append the answer to its lane.
+///
+/// Composes `ask` and `record` for every caller that owns its connection
+/// exclusively (the CLI: `crag refresh`, `crag repair`) and so has no reason
+/// to split them. The daemon, which shares one connection behind a mutex
+/// across concurrent requests, uses `ask_and_record_locked` instead.
+pub fn ask_and_record(
+    store: &Store,
+    conn: &Connection,
+    resolver: &CachedRoots<'_>,
+    device: &str,
+    check: &Check,
+) -> Result<Option<Recorded>> {
+    let Some(result) = ask(resolver, check) else { return Ok(None) };
+    record(store, conn, resolver, device, check, &result).map(Some)
+}
+
+/// `ask_and_record`, but taking the write mutex only for the record step.
+///
+/// This is the fix for a real, measured symptom: `/reconcile` and `/recall`
+/// used to hold the daemon's one write mutex across every check's read,
+/// so a slow filesystem or `git log` queued every other write behind it —
+/// observed live as the prompt hook reporting "daemon down" while the
+/// daemon was in fact up. Correctness was never at risk (SQLite serializes
+/// writes regardless, and `is_local_read` already excludes network kinds
+/// from this path — the worst case is a slow disk, not a slow socket), so
+/// this narrows the critical section rather than redesigning it.
+pub fn ask_and_record_locked(
+    store: &Store,
+    write: &std::sync::Mutex<Connection>,
+    resolver: &CachedRoots<'_>,
+    device: &str,
+    check: &Check,
+) -> Result<Option<Recorded>> {
+    let Some(result) = ask(resolver, check) else { return Ok(None) };
+    let conn = write.lock().unwrap_or_else(|e| e.into_inner());
+    record(store, &conn, resolver, device, check, &result).map(Some)
 }
 
 /// What one check last answered, as delivered beside its note.
@@ -129,6 +177,29 @@ pub fn deliver_checks(
             let _ = ask_and_record(store, conn, resolver, device, &check)?;
         }
         out.push(standing_of(store, conn, device, &check)?);
+    }
+    Ok(out)
+}
+
+/// `deliver_checks`, but for a caller sharing the daemon's write mutex.
+///
+/// The standing read (`standing_of`) runs against `store`'s own read-only
+/// connection rather than the write one — it is a plain SELECT with no
+/// sequencing requirement, so it never needed the lock in the first place.
+/// Only each check's `record` step takes it, and only for that step.
+pub fn deliver_checks_locked(
+    store: &Store,
+    write: &std::sync::Mutex<Connection>,
+    resolver: &CachedRoots<'_>,
+    device: &str,
+    insight_id: i64,
+) -> Result<Vec<Standing>> {
+    let mut out = Vec::new();
+    for check in store.live_checks_for(insight_id)? {
+        if check.kind.is_local_read() {
+            let _ = ask_and_record_locked(store, write, resolver, device, &check)?;
+        }
+        out.push(standing_of(store, store.conn(), device, &check)?);
     }
     Ok(out)
 }
