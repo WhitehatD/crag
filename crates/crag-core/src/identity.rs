@@ -28,12 +28,22 @@ const LANE_DIR: &str = ".crag";
 const LANE_FILE: &str = "lane";
 
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(args).current_dir(cwd).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn nonempty_lines(text: &str) -> Vec<String> {
-    text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// The repository's anchor — its sorted, joined root commit(s).
@@ -117,8 +127,12 @@ pub fn decompose(abs_path: &Path, repo_root: Option<&Path>) -> Option<(String, S
 /// Degrading is required; collapsing into another checkout's identity is not.
 /// Never fails.
 pub fn lane_binding(project_root: Option<&Path>) -> String {
-    let Some(root) = project_root else { return fresh_token() };
-    let Ok(root) = root.canonicalize() else { return fresh_token() };
+    let Some(root) = project_root else {
+        return fresh_token();
+    };
+    let Ok(root) = root.canonicalize() else {
+        return fresh_token();
+    };
     let path = root.join(LANE_DIR).join(LANE_FILE);
 
     // Present and non-empty means this IS the identity. Present but empty or
@@ -162,7 +176,10 @@ fn fresh_token() -> String {
     use std::hash::{BuildHasher, Hasher};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     // RandomState is seeded per-process from the OS, so two processes starting
     // in the same nanosecond still diverge.
     let mut h = RandomState::new().build_hasher();
@@ -250,7 +267,10 @@ fn parse_porcelain_paths(text: &str) -> Vec<String> {
             // a significant space that must not be trimmed away before the
             // slice.
             let rest = &l[3..];
-            let rest = rest.split_once(" -> ").map_or(rest, |(_, after)| after).trim();
+            let rest = rest
+                .split_once(" -> ")
+                .map_or(rest, |(_, after)| after)
+                .trim();
             let bytes = rest.as_bytes();
             if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
                 &rest[1..rest.len() - 1]
@@ -283,7 +303,9 @@ pub fn changed_since(repo: &Path, since_commit: Option<&str>) -> (Vec<String>, O
     if !is_git_repo(repo) {
         return (Vec::new(), None);
     }
-    let Some(head) = head_commit(repo) else { return (Vec::new(), None) };
+    let Some(head) = head_commit(repo) else {
+        return (Vec::new(), None);
+    };
 
     let mut changed: std::collections::BTreeSet<String> = Default::default();
 
@@ -315,7 +337,8 @@ mod tests {
     fn porcelain_keeps_the_destination_of_a_rename() {
         // PATH2 is what exists now; a check reading PATH1 will report it gone
         // on its own, which is the correct separate observation.
-        let paths = parse_porcelain_paths("R  old/a.rs -> new/b.rs\n M src/x.rs\n?? untracked.txt\n");
+        let paths =
+            parse_porcelain_paths("R  old/a.rs -> new/b.rs\n M src/x.rs\n?? untracked.txt\n");
         assert_eq!(paths, vec!["new/b.rs", "src/x.rs", "untracked.txt"]);
     }
 
@@ -331,7 +354,10 @@ mod tests {
 
     #[test]
     fn a_quoted_path_loses_its_wrapping_but_keeps_its_interior() {
-        assert_eq!(parse_porcelain_paths("?? \"we\\303\\251ird.rs\"\n"), vec!["we\\303\\251ird.rs"]);
+        assert_eq!(
+            parse_porcelain_paths("?? \"we\\303\\251ird.rs\"\n"),
+            vec!["we\\303\\251ird.rs"]
+        );
     }
 
     #[test]
@@ -372,18 +398,26 @@ mod tests {
         std::fs::write(dir.join(LANE_DIR).join(LANE_FILE), "   \n").unwrap();
 
         let token = lane_binding(Some(&dir));
-        assert!(!token.trim().is_empty(), "an empty file mints fresh rather than binding to nothing");
+        assert!(
+            !token.trim().is_empty(),
+            "an empty file mints fresh rather than binding to nothing"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn this_repository_names_itself_by_its_root_commits() {
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let Some(anchor) = anchor_for(here) else { return }; // git absent: nothing to assert
+        let Some(anchor) = anchor_for(here) else {
+            return;
+        }; // git absent: nothing to assert
         assert!(anchor.chars().all(|c| c.is_ascii_hexdigit() || c == '+'));
         // Identical from anywhere inside the same working tree — that is what
         // makes it a name for the REPOSITORY and not for a directory.
-        assert_eq!(anchor_for(&here.join("src")).as_deref(), Some(anchor.as_str()));
+        assert_eq!(
+            anchor_for(&here.join("src")).as_deref(),
+            Some(anchor.as_str())
+        );
     }
 
     #[test]
@@ -407,9 +441,14 @@ mod tests {
     fn a_path_decomposes_into_which_repo_and_where_inside_it() {
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
         let file = here.join("src").join("identity.rs");
-        let Some((anchor, rel)) = decompose(&file, Some(here)) else { return };
+        let Some((anchor, rel)) = decompose(&file, Some(here)) else {
+            return;
+        };
         assert_eq!(anchor_for(here).as_deref(), Some(anchor.as_str()));
         assert_eq!(rel, "crates/crag-core/src/identity.rs");
-        assert!(!rel.contains('\\'), "git speaks forward slashes on every OS");
+        assert!(
+            !rel.contains('\\'),
+            "git speaks forward slashes on every OS"
+        );
     }
 }

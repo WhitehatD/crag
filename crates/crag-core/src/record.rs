@@ -80,7 +80,10 @@ pub fn utcnow_iso() -> String {
         .unwrap_or_default();
     let (secs, nanos) = (now.as_secs() as i64, now.subsec_nanos());
     let (y, mo, d, h, mi, s) = civil_from_unix(secs);
-    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{:06}+00:00", nanos / 1000)
+    format!(
+        "{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{:06}+00:00",
+        nanos / 1000
+    )
 }
 
 /// Days-from-civil, inverted — Howard Hinnant's algorithm, valid for any date
@@ -98,7 +101,14 @@ fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
+    (
+        y,
+        m,
+        d,
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+    )
 }
 
 /// Append one result to one lane and return its derived state.
@@ -177,7 +187,13 @@ pub fn record_result(
         ],
     )?;
 
-    Ok(Recorded { check_id, lane_id, seq, state, outcome: result.outcome })
+    Ok(Recorded {
+        check_id,
+        lane_id,
+        seq,
+        state,
+        outcome: result.outcome,
+    })
 }
 
 /// Find or mint the lane a check answers in on this vantage.
@@ -207,7 +223,10 @@ pub fn lane_for(
     // get-or-mint calls racing on a NULL binding would each insert a fresh
     // lane instead of sharing one — and two lanes for one vantage means the
     // comparison silently restarts at baseline.
-    let binding_desc = binding_desc.map(str::trim).filter(|b| !b.is_empty()).unwrap_or("default");
+    let binding_desc = binding_desc
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .unwrap_or("default");
 
     // A lane is a vantage ON A QUESTION. Minting one for a check that does not
     // exist creates a vantage on nothing, and since the schema carries no
@@ -342,7 +361,10 @@ mod tests {
     }
 
     fn fresh(desc: &str) -> Binding {
-        Binding { existing: None, desc: desc.into() }
+        Binding {
+            existing: None,
+            desc: desc.into(),
+        }
     }
 
     #[test]
@@ -352,7 +374,9 @@ mod tests {
         // notice.
         let conn = scratch_ledger();
         assert!(lane_for(&conn, 1, "dev", &fresh("local")).is_ok());
-        let err = lane_for(&conn, 999_999, "dev", &fresh("local")).unwrap_err().to_string();
+        let err = lane_for(&conn, 999_999, "dev", &fresh("local"))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("999999"), "{err}");
         assert!(err.contains("not found"), "{err}");
     }
@@ -367,15 +391,25 @@ mod tests {
         let conn = scratch_ledger();
         let lane = lane_for(&conn, 1, "dev", &fresh("local")).unwrap();
         assert!(retire_check(&conn, 1).unwrap());
-        let with_existing = Binding { existing: Some(lane), desc: "local".into() };
+        let with_existing = Binding {
+            existing: Some(lane),
+            desc: "local".into(),
+        };
         assert!(lane_for(&conn, 1, "dev", &with_existing).is_err());
         assert!(lane_for(&conn, 1, "dev", &fresh("local")).is_err());
         // And retiring is not a delete: the lane and its history are untouched.
         let still_there: i64 = conn
-            .query_row("SELECT COUNT(*) FROM check_lanes WHERE id = ?1", [lane], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM check_lanes WHERE id = ?1",
+                [lane],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(still_there, 1);
-        assert!(!retire_check(&conn, 1).unwrap(), "retiring twice is honest about it");
+        assert!(
+            !retire_check(&conn, 1).unwrap(),
+            "retiring twice is honest about it"
+        );
     }
 
     #[test]
@@ -392,9 +426,14 @@ mod tests {
             [],
         )
         .unwrap();
-        let b = Binding { existing: Some(77), desc: "225202b9ff0b4e7887c6eadf834e9642".into() };
+        let b = Binding {
+            existing: Some(77),
+            desc: "225202b9ff0b4e7887c6eadf834e9642".into(),
+        };
         assert_eq!(lane_for(&conn, 1, "dev", &b).unwrap(), 77);
-        let n: i64 = conn.query_row("SELECT COUNT(*) FROM check_lanes", [], |r| r.get(0)).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM check_lanes", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(n, 1, "no second lane");
     }
 
@@ -417,7 +456,10 @@ mod tests {
     #[test]
     fn canonical_json_matches_the_form_already_stored() {
         let v = serde_json::json!({"read": "x", "reason": "", "error": "e"});
-        assert_eq!(canonical_json(&v), r#"{"error": "e", "read": "x", "reason": ""}"#);
+        assert_eq!(
+            canonical_json(&v),
+            r#"{"error": "e", "read": "x", "reason": ""}"#
+        );
         let locs = serde_json::json!([{"line": 3}, {"line": 9}]);
         assert_eq!(canonical_json(&locs), r#"[{"line": 3}, {"line": 9}]"#);
     }

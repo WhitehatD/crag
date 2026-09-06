@@ -12,7 +12,10 @@ use serde_json::Value;
 pub type Document = Value;
 
 pub enum Loaded {
-    Ok { doc: Document, truncated: bool },
+    Ok {
+        doc: Document,
+        truncated: bool,
+    },
     /// The file is there but no representation of it could be obtained.
     ParseFailed(String),
     Unsupported(String),
@@ -47,16 +50,24 @@ pub fn load(path: &std::path::Path, text: &str, truncated: bool) -> Loaded {
         "toml" => match toml::from_str::<Value>(text) {
             // The whole file was handed in, so a TOML document is never
             // truncated by construction.
-            Ok(doc) => Loaded::Ok { doc, truncated: false },
+            Ok(doc) => Loaded::Ok {
+                doc,
+                truncated: false,
+            },
             Err(e) => Loaded::ParseFailed(format!("parse failed: {e}")),
         },
-        "ini" | "cfg" | "conf" | "properties" => {
-            Loaded::Ok { doc: parse_ini(text), truncated }
-        }
-        "yaml" | "yml" => Loaded::Ok { doc: parse_yaml_flat(text), truncated },
-        _ if suffix == "env" || name.starts_with(".env") => {
-            Loaded::Ok { doc: parse_env(text), truncated }
-        }
+        "ini" | "cfg" | "conf" | "properties" => Loaded::Ok {
+            doc: parse_ini(text),
+            truncated,
+        },
+        "yaml" | "yml" => Loaded::Ok {
+            doc: parse_yaml_flat(text),
+            truncated,
+        },
+        _ if suffix == "env" || name.starts_with(".env") => Loaded::Ok {
+            doc: parse_env(text),
+            truncated,
+        },
         _ => Loaded::Unsupported(format!(
             "unsupported config format '{}'",
             if suffix.is_empty() { name } else { suffix }
@@ -78,7 +89,8 @@ fn parse_ini(text: &str) -> Value {
     let mut section: Option<String> = None;
     let mut current = serde_json::Map::new();
 
-    let flush = |section: &Option<String>, current: &mut serde_json::Map<String, Value>,
+    let flush = |section: &Option<String>,
+                 current: &mut serde_json::Map<String, Value>,
                  doc: &mut serde_json::Map<String, Value>| {
         let entries = std::mem::take(current);
         match section {
@@ -136,7 +148,9 @@ fn parse_yaml_flat(text: &str) -> Value {
     let mut doc = serde_json::Map::new();
     for line in text.lines() {
         let trimmed = line.trim_start();
-        let Some((k, v)) = trimmed.split_once(':') else { continue };
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
         let k = k.trim();
         if k.is_empty()
             || !k
@@ -149,7 +163,8 @@ fn parse_yaml_flat(text: &str) -> Value {
         if v.is_empty() {
             continue;
         }
-        doc.entry(k.to_string()).or_insert_with(|| Value::String(v.to_string()));
+        doc.entry(k.to_string())
+            .or_insert_with(|| Value::String(v.to_string()));
     }
     Value::Object(doc)
 }
@@ -326,8 +341,14 @@ mod tests {
         let doc = parse_ini(
             "spring.application.name=leyoda-backend\nspring.test.context.cache.max-size=10\n",
         );
-        assert_eq!(dig(&doc, "spring.application.name"), Some(&json!("leyoda-backend")));
-        assert_eq!(dig(&doc, "spring.test.context.cache.max-size"), Some(&json!("10")));
+        assert_eq!(
+            dig(&doc, "spring.application.name"),
+            Some(&json!("leyoda-backend"))
+        );
+        assert_eq!(
+            dig(&doc, "spring.test.context.cache.max-size"),
+            Some(&json!("10"))
+        );
     }
 
     #[test]

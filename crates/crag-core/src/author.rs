@@ -67,7 +67,9 @@ pub fn proposition_fp(claim: &str) -> String {
                 norm.push(' ');
             }
             in_space = false;
-            norm.push_str(&caseless::default_case_fold_str(c.encode_utf8(&mut [0u8; 4])));
+            norm.push_str(&caseless::default_case_fold_str(
+                c.encode_utf8(&mut [0u8; 4]),
+            ));
         }
     }
     hex(&sha256(norm.as_bytes()))[..32].to_string()
@@ -99,7 +101,10 @@ pub fn is_device_host(h: &str) -> bool {
     if octets.len() != 4 || !octets.iter().all(|o| o.parse::<u8>().is_ok()) {
         return false;
     }
-    let (a, b) = (octets[0].parse::<u8>().unwrap(), octets[1].parse::<u8>().unwrap());
+    let (a, b) = (
+        octets[0].parse::<u8>().unwrap(),
+        octets[1].parse::<u8>().unwrap(),
+    );
     a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b))
 }
 
@@ -312,9 +317,18 @@ mod tests {
         // Values below come from Python's
         // sha256(re.sub(r"\s+"," ",c.strip()).casefold())[:32] — the formula
         // that stamped the corpus.
-        assert_eq!(proposition_fp("STRASSE vs STRAßE"), "c13554ab3a2d57656c017bc75f52e005");
-        assert_eq!(proposition_fp("\u{1e9e}"), "a31fe9656fc8d3a459e623dc8204e6d0");
-        assert_eq!(proposition_fp("\u{3a3}\u{3c2}\u{3c3}"), "6739219d2a10c2f3ba9965c8d6c1dad6");
+        assert_eq!(
+            proposition_fp("STRASSE vs STRAßE"),
+            "c13554ab3a2d57656c017bc75f52e005"
+        );
+        assert_eq!(
+            proposition_fp("\u{1e9e}"),
+            "a31fe9656fc8d3a459e623dc8204e6d0"
+        );
+        assert_eq!(
+            proposition_fp("\u{3a3}\u{3c2}\u{3c3}"),
+            "6739219d2a10c2f3ba9965c8d6c1dad6"
+        );
 
         // ß and ss are the SAME proposition once folded; lowercase says they
         // are not.
@@ -341,7 +355,15 @@ mod tests {
 
     #[test]
     fn a_private_host_only_means_something_here() {
-        for h in ["localhost", "127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.1", "::1", "[::1]"] {
+        for h in [
+            "localhost",
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.1.1",
+            "172.16.0.1",
+            "::1",
+            "[::1]",
+        ] {
             assert!(is_device_host(h), "{h}");
         }
         for h in ["example.com", "8.8.8.8", "172.32.0.1", "193.168.1.1", ""] {
@@ -352,10 +374,16 @@ mod tests {
     #[test]
     fn reads_are_derived_for_the_five_and_never_for_the_two() {
         let spec = Spec::parse(r#"{"path":"a.rs","pattern":"x"}"#).unwrap();
-        assert_eq!(derive_reads(Kind::FileContains, &spec), Some(vec!["a.rs".into()]));
+        assert_eq!(
+            derive_reads(Kind::FileContains, &spec),
+            Some(vec!["a.rs".into()])
+        );
 
         let port = Spec::parse(r#"{"host":"127.0.0.1","port":8786}"#).unwrap();
-        assert_eq!(derive_reads(Kind::Port, &port), Some(vec!["127.0.0.1:8786".into()]));
+        assert_eq!(
+            derive_reads(Kind::Port, &port),
+            Some(vec!["127.0.0.1:8786".into()])
+        );
 
         let git = Spec::parse(r#"{"project":"crag","matches":"x","path":"docs/a.md"}"#).unwrap();
         assert_eq!(
@@ -385,7 +413,9 @@ mod tests {
         let target = here.join("src").join("author.rs");
         let spec = Spec::parse(r#"{"path":"x"}"#).unwrap();
         let fp = file_substrate_fp(&target.to_string_lossy(), &spec, &|_| None);
-        let Some(anchor) = identity::anchor_for(here) else { return };
+        let Some(anchor) = identity::anchor_for(here) else {
+            return;
+        };
         assert_eq!(fp, format!("file:{anchor}:crates/crag-core/src/author.rs"));
     }
 

@@ -107,8 +107,19 @@ impl Store {
 
         let mut out = Vec::new();
         for row in rows {
-            let (id, insight_id, label, asks, proposition_fp, kind, spec_json, host_scope,
-                 retired_at, substrate_fp, reads_json) = row?;
+            let (
+                id,
+                insight_id,
+                label,
+                asks,
+                proposition_fp,
+                kind,
+                spec_json,
+                host_scope,
+                retired_at,
+                substrate_fp,
+                reads_json,
+            ) = row?;
             // A row whose kind or spec no longer parses is SKIPPED, not
             // guessed at. Inventing a shape for it would put a fabricated
             // question into the loop, which is worse than one fewer question.
@@ -117,8 +128,17 @@ impl Store {
             };
             let reads: Vec<String> = serde_json::from_str(&reads_json).unwrap_or_default();
             out.push(Check {
-                id, insight_id, label, asks, proposition_fp, kind, spec, host_scope,
-                retired_at, substrate_fp, reads,
+                id,
+                insight_id,
+                label,
+                asks,
+                proposition_fp,
+                kind,
+                spec,
+                host_scope,
+                retired_at,
+                substrate_fp,
+                reads,
             });
         }
         Ok(out)
@@ -127,7 +147,11 @@ impl Store {
     /// The live checks of ONE note — what gets asked when that note is
     /// delivered.
     pub fn live_checks_for(&self, insight_id: i64) -> Result<Vec<Check>> {
-        Ok(self.live_checks()?.into_iter().filter(|c| c.insight_id == insight_id).collect())
+        Ok(self
+            .live_checks()?
+            .into_iter()
+            .filter(|c| c.insight_id == insight_id)
+            .collect())
     }
 
     /// Every lane bound to a check.
@@ -156,10 +180,17 @@ impl Store {
               WHERE check_lane_id = ?1 ORDER BY seq DESC LIMIT 1",
         )?;
         let mut rows = stmt.query([lane_id])?;
-        let Some(row) = rows.next()? else { return Ok(None) };
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
         let outcome: String = row.get(0)?;
-        let Some(outcome) = Outcome::parse(&outcome) else { return Ok(None) };
-        Ok(Some(PreviousResult { outcome, reply: row.get(1)? }))
+        let Some(outcome) = Outcome::parse(&outcome) else {
+            return Ok(None);
+        };
+        Ok(Some(PreviousResult {
+            outcome,
+            reply: row.get(1)?,
+        }))
     }
 
     /// Count of every result ever recorded in a lane.
@@ -278,7 +309,9 @@ impl Store {
             "SELECT commit_sha, updated_at, repo_path FROM git_watermarks WHERE lane_id = ?1",
         )?;
         let mut rows = stmt.query([lane_id])?;
-        let Some(row) = rows.next()? else { return Ok(None) };
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
         Ok(Some(Watermark {
             commit: row.get(0)?,
             at: row.get(1)?,
@@ -369,7 +402,10 @@ impl DeviceRoots {
         if let Some(root) = self.overrides.get(project).and_then(|r| normalize_root(r)) {
             return Some(root);
         }
-        store.recent_cwds(project).iter().find_map(|c| normalize_root(c))
+        store
+            .recent_cwds(project)
+            .iter()
+            .find_map(|c| normalize_root(c))
     }
 
     /// The one project under whose root `relative` exists — or `None` if it
@@ -399,8 +435,7 @@ mod tests {
     /// process, so a shared directory keyed only on the pid has every test
     /// wiping every other test's ledger out from under it.
     fn ledger(tag: &str) -> (std::path::PathBuf, Connection) {
-        let dir =
-            std::env::temp_dir().join(format!("crag-watermark-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("crag-watermark-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("engine.db");
@@ -435,8 +470,9 @@ mod tests {
         let (_db, write) = ledger("replace");
         Store::set_watermark(&write, "lane-a", Path::new("/repo"), "commit-1").unwrap();
         Store::set_watermark(&write, "lane-a", Path::new("/repo"), "commit-2").unwrap();
-        let n: i64 =
-            write.query_row("SELECT COUNT(*) FROM git_watermarks", [], |r| r.get(0)).unwrap();
+        let n: i64 = write
+            .query_row("SELECT COUNT(*) FROM git_watermarks", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(n, 1, "one row per lane, not a history");
         let commit: String = write
             .query_row(
@@ -456,8 +492,9 @@ mod tests {
         let (_db, write) = ledger("two-lanes");
         Store::set_watermark(&write, "lane-a", Path::new("/a"), "commit-a").unwrap();
         Store::set_watermark(&write, "lane-b", Path::new("/b"), "commit-b").unwrap();
-        let n: i64 =
-            write.query_row("SELECT COUNT(*) FROM git_watermarks", [], |r| r.get(0)).unwrap();
+        let n: i64 = write
+            .query_row("SELECT COUNT(*) FROM git_watermarks", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(n, 2);
     }
 
@@ -469,8 +506,9 @@ mod tests {
         let (_db, write) = ledger("blank");
         Store::set_watermark(&write, "", Path::new("/repo"), "abc").unwrap();
         Store::set_watermark(&write, "lane-a", Path::new("/repo"), "").unwrap();
-        let n: i64 =
-            write.query_row("SELECT COUNT(*) FROM git_watermarks", [], |r| r.get(0)).unwrap();
+        let n: i64 = write
+            .query_row("SELECT COUNT(*) FROM git_watermarks", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(n, 0);
     }
 
@@ -511,8 +549,15 @@ mod tests {
         .unwrap();
         let roots = DeviceRoots::load(Some(&file));
 
-        assert_eq!(roots.sole_owner_of("src/only-here.rs").as_deref(), Some("alpha"));
-        assert_eq!(roots.sole_owner_of("README.md"), None, "ambiguous stays unplaced");
+        assert_eq!(
+            roots.sole_owner_of("src/only-here.rs").as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(
+            roots.sole_owner_of("README.md"),
+            None,
+            "ambiguous stays unplaced"
+        );
         assert_eq!(roots.sole_owner_of("nowhere/at/all.rs"), None);
     }
 

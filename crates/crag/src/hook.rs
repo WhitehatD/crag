@@ -100,16 +100,27 @@ pub fn standing(incoming: &Incoming, store: &Store, roots: &DeviceRoots) -> Opti
         // no slug yet.
         let project = known
             .iter()
-            .find(|p| roots.resolve(store, p).is_some_and(|r| same_dir(&r, &probe)))
+            .find(|p| {
+                roots
+                    .resolve(store, p)
+                    .is_some_and(|r| same_dir(&r, &probe))
+            })
             .cloned();
         let _ = &known;
-        chain.push(RepoContext { root: probe.clone(), project });
+        chain.push(RepoContext {
+            root: probe.clone(),
+            project,
+        });
 
         // Step outside this repository and ask again. A containing repository
         // is found from the PARENT of the one just recorded, never from the
         // same directory, or git answers with the same repository forever.
-        let Some(parent) = probe.parent().map(Path::to_path_buf) else { break };
-        let Some(outer) = crag_core::identity::git_toplevel(&parent) else { break };
+        let Some(parent) = probe.parent().map(Path::to_path_buf) else {
+            break;
+        };
+        let Some(outer) = crag_core::identity::git_toplevel(&parent) else {
+            break;
+        };
         if same_dir(&outer, &probe) || chain.iter().any(|c| same_dir(&c.root, &outer)) {
             break;
         }
@@ -122,12 +133,20 @@ pub fn standing(incoming: &Incoming, store: &Store, roots: &DeviceRoots) -> Opti
 
     Some(Standing {
         chain,
-        session_id: incoming.session_id.clone().unwrap_or_else(|| "unknown".into()),
+        session_id: incoming
+            .session_id
+            .clone()
+            .unwrap_or_else(|| "unknown".into()),
     })
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
-    let n = |p: &Path| p.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let n = |p: &Path| {
+        p.to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_lowercase()
+    };
     n(a) == n(b)
 }
 
@@ -178,12 +197,15 @@ fn try_run(
     db: &Path,
     roots_override: Option<PathBuf>,
 ) -> Result<()> {
-    let Some(payload) = read_payload() else { return Ok(()) };
+    let Some(payload) = read_payload() else {
+        return Ok(());
+    };
 
     // Which harness, from what it sent rather than from what it was told: a
     // fork keeps its parent's payload shape.
-    let harness =
-        harness_name.and_then(Harness::parse).unwrap_or_else(|| harness::detect_from_payload(&payload));
+    let harness = harness_name
+        .and_then(Harness::parse)
+        .unwrap_or_else(|| harness::detect_from_payload(&payload));
 
     let incoming = harness::normalize(harness, &payload);
     // A hook is the first thing that runs on a machine crag was just attached
@@ -290,7 +312,13 @@ fn repos_to_reconcile(store: &Store, here: &Standing) -> Result<Vec<Reconciled>>
 
         let anchor = crag_core::anchor_for(&root);
         let changeset = crag_core::ChangeSet::new(&root, &changed, anchor, project);
-        out.push(Reconciled { root, lane, head, changed, changeset });
+        out.push(Reconciled {
+            root,
+            lane,
+            head,
+            changed,
+            changeset,
+        });
     }
     Ok(out)
 }
@@ -329,7 +357,9 @@ fn session_start(store: &Store, here: &Standing) -> Result<String> {
             };
             if picked {
                 ids.push(check.id);
-                labels.entry(check.id).or_insert_with(|| check.label.clone());
+                labels
+                    .entry(check.id)
+                    .or_insert_with(|| check.label.clone());
             }
         }
         if !ids.is_empty() {
@@ -417,16 +447,16 @@ fn reconcile_via_daemon(request: &[(&Reconciled, Vec<i64>)]) -> Option<Vec<(i64,
         v["news"]
             .as_array()?
             .iter()
-            .filter_map(|n| {
-                Some((n["check_id"].as_i64()?, n["state"].as_str()?.to_string()))
-            })
+            .filter_map(|n| Some((n["check_id"].as_i64()?, n["state"].as_str()?.to_string())))
             .collect(),
     )
 }
 
 /// What is worth putting in front of the agent, given what it just asked.
 fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String> {
-    let Some(query) = query.filter(|q| !q.trim().is_empty()) else { return Ok(String::new()) };
+    let Some(query) = query.filter(|q| !q.trim().is_empty()) else {
+        return Ok(String::new());
+    };
     let conn = rusqlite::Connection::open_with_flags(
         store.path(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -474,7 +504,13 @@ fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String>
                 refreshed = false;
                 crag_core::recall(&conn, query, scope, 3)?
                     .into_iter()
-                    .map(|h| Delivered { id: h.id, project: h.project, content: h.content, score: h.score, checks: Vec::new() })
+                    .map(|h| Delivered {
+                        id: h.id,
+                        project: h.project,
+                        content: h.content,
+                        score: h.score,
+                        checks: Vec::new(),
+                    })
                     .collect()
             }
         };
@@ -499,7 +535,11 @@ fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String>
     });
     for h in &hits {
         let head: String = h.content.chars().take(240).collect();
-        let scope = h.project.as_deref().map(|p| format!("{p}/")).unwrap_or_default();
+        let scope = h
+            .project
+            .as_deref()
+            .map(|p| format!("{p}/"))
+            .unwrap_or_default();
         out.push_str(&format!("  [{scope}#{}] {head}\n", h.id));
         // Only what needs the agent's eye. `same` is the promise being kept,
         // and `baseline` is a question asked once with nothing yet to compare
@@ -513,7 +553,12 @@ fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String>
 }
 
 /// The states worth interrupting for. Everything else is crag working.
-const NEWS: [&str; 4] = ["different", "gone", "not_on_this_machine", "needs_the_agent"];
+const NEWS: [&str; 4] = [
+    "different",
+    "gone",
+    "not_on_this_machine",
+    "needs_the_agent",
+];
 
 /// One note as the daemon delivers it: the story, and what its checks last
 /// said — including anything the daemon just re-asked on the way out.
@@ -580,7 +625,9 @@ fn post_tool(
         // Which repository this FILE belongs to — the innermost containing it,
         // discovered from the path itself, which may be deeper in the chain
         // than where the agent happens to be standing.
-        let Some((_, rel)) = crag_core::decompose(path, Some(here.root())) else { continue };
+        let Some((_, rel)) = crag_core::decompose(path, Some(here.root())) else {
+            continue;
+        };
         // And WHICH PROJECT that repository is. Resolved from the FILE's own
         // repository, not from the chain: an agent standing in the outer
         // repository can edit a file inside a submodule, and that file belongs
@@ -640,7 +687,11 @@ fn record_sighting(
         harness.name(),
         event.as_str(),
         understood(event, incoming),
-        incoming.cwd.as_ref().map(|c| c.to_string_lossy().replace('\\', "/")).as_deref(),
+        incoming
+            .cwd
+            .as_ref()
+            .map(|c| c.to_string_lossy().replace('\\', "/"))
+            .as_deref(),
         incoming.session_id.as_deref(),
         &crag_core::record::utcnow_iso(),
     )
@@ -696,9 +747,21 @@ mod tests {
     #[test]
     fn a_payload_shape_names_its_harness() {
         use serde_json::json;
-        assert_eq!(harness::detect_from_payload(&json!({ "workspace_roots": ["/a"] })), Harness::Cursor);
-        assert_eq!(harness::detect_from_payload(&json!({ "conversation_id": "c" })), Harness::Cursor);
-        assert_eq!(harness::detect_from_payload(&json!({ "turn_id": "t" })), Harness::Codex);
-        assert_eq!(harness::detect_from_payload(&json!({ "session_id": "s" })), Harness::ClaudeCode);
+        assert_eq!(
+            harness::detect_from_payload(&json!({ "workspace_roots": ["/a"] })),
+            Harness::Cursor
+        );
+        assert_eq!(
+            harness::detect_from_payload(&json!({ "conversation_id": "c" })),
+            Harness::Cursor
+        );
+        assert_eq!(
+            harness::detect_from_payload(&json!({ "turn_id": "t" })),
+            Harness::Codex
+        );
+        assert_eq!(
+            harness::detect_from_payload(&json!({ "session_id": "s" })),
+            Harness::ClaudeCode
+        );
     }
 }

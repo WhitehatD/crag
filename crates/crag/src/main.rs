@@ -70,7 +70,9 @@ fn main() -> Result<()> {
                 eprintln!("crag hook: expected session-start|prompt|post-tool|session-end");
                 return Ok(());
             };
-            let db = flag(&args[2..], "--db").map(PathBuf::from).unwrap_or_else(default_db);
+            let db = flag(&args[2..], "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_db);
             hook::run(
                 event,
                 flag(&args[2..], "--harness").as_deref(),
@@ -116,9 +118,8 @@ fn parse_args(argv: &[String]) -> Result<Args> {
             "--port" => port = it.next().and_then(|p| p.parse().ok()),
             "--kind" => {
                 let raw = it.next().map(String::as_str).unwrap_or("");
-                kind = Some(
-                    Kind::parse(raw).ok_or_else(|| anyhow::anyhow!("unknown kind {raw:?}"))?,
-                );
+                kind =
+                    Some(Kind::parse(raw).ok_or_else(|| anyhow::anyhow!("unknown kind {raw:?}"))?);
             }
             // Parsed by `refresh`, which re-walks argv for it.
             "--limit" => {
@@ -129,8 +130,16 @@ fn parse_args(argv: &[String]) -> Result<Args> {
             other => bail!("unknown flag {other:?}"),
         }
     }
-    let Some(db) = db else { bail!("--db <path to engine.db> is required") };
-    Ok(Args { db, roots, kind, json, port })
+    let Some(db) = db else {
+        bail!("--db <path to engine.db> is required")
+    };
+    Ok(Args {
+        db,
+        roots,
+        kind,
+        json,
+        port,
+    })
 }
 
 /// A resolver that caches per project — fifty checks about one repo must not
@@ -147,7 +156,9 @@ impl ResolveRoot for CachedRoots<'_> {
             return hit.clone();
         }
         let resolved = self.device.resolve(self.store, project);
-        self.cache.borrow_mut().insert(project.to_string(), resolved.clone());
+        self.cache
+            .borrow_mut()
+            .insert(project.to_string(), resolved.clone());
         resolved
     }
 }
@@ -190,7 +201,10 @@ fn identity(argv: &[String]) -> Result<()> {
             }))?
         );
     } else {
-        println!("anchor  {}", anchor.as_deref().unwrap_or("(not a repo here)"));
+        println!(
+            "anchor  {}",
+            anchor.as_deref().unwrap_or("(not a repo here)")
+        );
         println!("head    {}", head.as_deref().unwrap_or("(unknown)"));
         println!("changed {} path(s)", changed.len());
         for p in changed.iter().take(20) {
@@ -250,7 +264,9 @@ fn repair(argv: &[String]) -> Result<()> {
         if !matches!(check.kind, Kind::FileContains | Kind::ConfigKey) {
             continue;
         }
-        let Some(path) = check.spec.str("path") else { continue };
+        let Some(path) = check.spec.str("path") else {
+            continue;
+        };
         if check.spec.project().is_some() || crag_core::author::is_device_path(path) {
             continue;
         }
@@ -274,7 +290,9 @@ fn repair(argv: &[String]) -> Result<()> {
         let Some(project) = project else { continue };
 
         let mut spec = check.spec.clone();
-        let Some(obj) = spec.0.as_object_mut() else { continue };
+        let Some(obj) = spec.0.as_object_mut() else {
+            continue;
+        };
         obj.insert("project".into(), serde_json::Value::String(project.clone()));
 
         let fp = crag_core::file_substrate_fp(path, &spec, &resolve);
@@ -363,7 +381,10 @@ fn merge_split_lanes(conn: &rusqlite::Connection, write: bool) -> Result<usize> 
         })?;
         for row in rows {
             let (lane, check, device, desc) = row?;
-            groups.entry((check, device)).or_default().push((lane, desc));
+            groups
+                .entry((check, device))
+                .or_default()
+                .push((lane, desc));
         }
     }
 
@@ -379,7 +400,11 @@ fn merge_split_lanes(conn: &rusqlite::Connection, write: bool) -> Result<usize> 
         // A checkout token is the vantage's real name; `local` and the
         // migration's label are placeholders. If the group knows the real one,
         // the survivor should carry it.
-        let token = lanes.iter().map(|(_, d)| d).find(|d| is_lane_token(d)).cloned();
+        let token = lanes
+            .iter()
+            .map(|(_, d)| d)
+            .find(|d| is_lane_token(d))
+            .cloned();
 
         // Every result across the whole group, in the order the world was
         // actually observed. `id` breaks ties so two answers recorded in the
@@ -397,10 +422,15 @@ fn merge_split_lanes(conn: &rusqlite::Connection, write: bool) -> Result<usize> 
         let mut previous: Option<crag_core::PreviousResult> = None;
         let mut plan: Vec<(i64, i64, &'static str)> = Vec::new();
         for (n, (row, outcome, reply)) in history.iter().enumerate() {
-            let Some(outcome) = crag_core::Outcome::parse(outcome) else { continue };
+            let Some(outcome) = crag_core::Outcome::parse(outcome) else {
+                continue;
+            };
             let state = crag_core::derive_state(outcome, reply.as_deref(), previous.as_ref());
             plan.push((*row, n as i64 + 1, state.as_str()));
-            previous = Some(crag_core::PreviousResult { outcome, reply: reply.clone() });
+            previous = Some(crag_core::PreviousResult {
+                outcome,
+                reply: reply.clone(),
+            });
         }
 
         if write {
@@ -451,7 +481,10 @@ fn merge_split_lanes(conn: &rusqlite::Connection, write: bool) -> Result<usize> 
 /// v2 assertions substrate`), so the test is deliberately narrow — a desc that
 /// is merely plausible is not a vantage's name.
 fn is_lane_token(desc: &str) -> bool {
-    desc.len() == 32 && desc.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    desc.len() == 32
+        && desc
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn fingerprint(argv: &[String]) -> Result<()> {
@@ -545,8 +578,7 @@ fn refresh(argv: &[String]) -> Result<()> {
 
     let store = Store::open_readonly(&args.db)?;
     let roots_file = args.roots.clone().or_else(|| default_roots_file(&args.db));
-    let resolver =
-        crag_core::CachedRoots::new(&store, DeviceRoots::load(roots_file.as_deref()));
+    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(roots_file.as_deref()));
 
     let checks: Vec<_> = store
         .live_checks()?
@@ -564,8 +596,7 @@ fn refresh(argv: &[String]) -> Result<()> {
     let mut written = 0usize;
 
     for check in &checks {
-        let Some(recorded) =
-            crag_core::ask_and_record(&store, &conn, &resolver, &device, check)?
+        let Some(recorded) = crag_core::ask_and_record(&store, &conn, &resolver, &device, check)?
         else {
             continue;
         };
@@ -594,9 +625,15 @@ fn is_the_live_ledger(db: &Path) -> Result<bool> {
     else {
         return Ok(false); // No daemon answering: nothing to collide with.
     };
-    let Ok(body) = resp.into_string() else { return Ok(false) };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else { return Ok(false) };
-    let Some(live) = v.get("db_path").and_then(|p| p.as_str()) else { return Ok(false) };
+    let Ok(body) = resp.into_string() else {
+        return Ok(false);
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return Ok(false);
+    };
+    let Some(live) = v.get("db_path").and_then(|p| p.as_str()) else {
+        return Ok(false);
+    };
     let live = std::path::Path::new(live);
     let live = live.canonicalize().unwrap_or_else(|_| live.to_path_buf());
     Ok(live == db)
@@ -628,8 +665,12 @@ fn reconcile(argv: &[String]) -> Result<()> {
             other => bail!("unknown flag {other:?}"),
         }
     }
-    let Some(db) = db else { bail!("--db <path to engine.db> is required") };
-    let Some(project) = project else { bail!("--project <slug> is required") };
+    let Some(db) = db else {
+        bail!("--db <path to engine.db> is required")
+    };
+    let Some(project) = project else {
+        bail!("--project <slug> is required")
+    };
 
     let store = Store::open_readonly(&db)?;
     let roots = DeviceRoots::load(default_roots_file(&db).as_deref());
@@ -652,7 +693,10 @@ fn reconcile(argv: &[String]) -> Result<()> {
 
     let Some(head) = head else {
         if !json {
-            println!("{project}: {} is not a reachable git repo here", root.display());
+            println!(
+                "{project}: {} is not a reachable git repo here",
+                root.display()
+            );
         }
         return Ok(());
     };
@@ -731,7 +775,9 @@ fn inbox(argv: &[String]) -> Result<()> {
         device: DeviceRoots::load(roots_file.as_deref()),
         cache: HashMap::new().into(),
     };
-    let ctx = ExecContext { resolve_root: &resolver };
+    let ctx = ExecContext {
+        resolve_root: &resolver,
+    };
 
     let mut found: Vec<(i64, String, Occasion, usize)> = Vec::new();
     for check in store.live_checks()? {
@@ -820,8 +866,7 @@ fn inbox(argv: &[String]) -> Result<()> {
     } else {
         let mut summary: Vec<_> = counts.into_iter().collect();
         summary.sort();
-        let line: Vec<String> =
-            summary.iter().map(|(k, n)| format!("{n} {k}")).collect();
+        let line: Vec<String> = summary.iter().map(|(k, n)| format!("{n} {k}")).collect();
         eprintln!("\n{}", line.join(" · "));
     }
     Ok(())
@@ -837,7 +882,9 @@ fn parity(argv: &[String]) -> Result<()> {
         device: DeviceRoots::load(roots_file.as_deref()),
         cache: HashMap::new().into(),
     };
-    let ctx = ExecContext { resolve_root: &resolver };
+    let ctx = ExecContext {
+        resolve_root: &resolver,
+    };
 
     let mut asked = 0usize;
     let mut counts: HashMap<&'static str, usize> = HashMap::new();
@@ -872,8 +919,7 @@ fn parity(argv: &[String]) -> Result<()> {
         let state = match lanes.first() {
             Some(lane) => {
                 let previous = store.latest_result(lane.id)?;
-                derive_state(result.outcome, result.reply.as_deref(), previous.as_ref())
-                    .as_str()
+                derive_state(result.outcome, result.reply.as_deref(), previous.as_ref()).as_str()
             }
             None => "unbound",
         };
@@ -998,7 +1044,10 @@ fn remember_db(path: &Path, db: &Path) -> Result<()> {
         .collect();
     // Forward slashes: TOML reads a backslash as an escape, so a Windows path
     // spelled natively would either fail to parse or come back mangled.
-    out.push(format!("db = \"{}\"", db.to_string_lossy().replace('\\', "/")));
+    out.push(format!(
+        "db = \"{}\"",
+        db.to_string_lossy().replace('\\', "/")
+    ));
     std::fs::write(path, out.join("\n") + "\n")?;
     Ok(())
 }
@@ -1036,10 +1085,13 @@ fn daemon_speaks_the_five_calls(url: &str) -> std::result::Result<(), String> {
         .timeout(std::time::Duration::from_millis(1500))
         .call()
         .map_err(|_| format!("{url} is not answering — start it with `crag daemon`"))?;
-    let body: serde_json::Value =
-        resp.into_json().map_err(|_| format!("{url}/health did not return JSON"))?;
-    let spoken: Vec<&str> =
-        body["calls"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+    let body: serde_json::Value = resp
+        .into_json()
+        .map_err(|_| format!("{url}/health did not return JSON"))?;
+    let spoken: Vec<&str> = body["calls"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
     let missing: Vec<&str> = daemon::CALLS
         .iter()
         .map(|(_, name)| *name)
@@ -1062,7 +1114,9 @@ fn daemon_speaks_the_five_calls(url: &str) -> std::result::Result<(), String> {
 /// config and serve every repository, because every payload carries a working
 /// directory and crag resolves the project from it.
 fn init(argv: &[String]) -> Result<()> {
-    let db = flag(argv, "--db").map(PathBuf::from).unwrap_or_else(default_db);
+    let db = flag(argv, "--db")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_db);
     let home = home_dir();
     let exe = own_exe()?;
 
@@ -1092,13 +1146,21 @@ fn init(argv: &[String]) -> Result<()> {
     let adopted = crag_core::schema::is_established(&conn);
     crag_core::schema::ensure(&conn)?;
     let notes: i64 = conn
-        .query_row("SELECT COUNT(*) FROM insights WHERE status = 'active'", [], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM insights WHERE status = 'active'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap_or(0);
     drop(conn);
     println!(
         "ledger      {} ({})",
         db.display(),
-        if adopted { format!("adopted, {notes} notes") } else { "created".into() }
+        if adopted {
+            format!("adopted, {notes} notes")
+        } else {
+            "created".into()
+        }
     );
     // The hooks written below carry no ledger path — they resolve it at run
     // time — so a `--db` has to be RECORDED or it applies to this one command
@@ -1106,7 +1168,10 @@ fn init(argv: &[String]) -> Result<()> {
     // every hook, on every later session, without an environment variable that
     // a long-running harness would never see.
     if let Err(e) = remember_db(&config_file(), &db) {
-        println!("            could not record it in {}: {e}", config_file().display());
+        println!(
+            "            could not record it in {}: {e}",
+            config_file().display()
+        );
     } else {
         println!("            recorded in {}", config_file().display());
     }
@@ -1149,7 +1214,12 @@ fn init(argv: &[String]) -> Result<()> {
                 } else {
                     String::new()
                 };
-                println!("  {:<12} {} [{}]{replaced}", h.name(), i.path.display(), events.join(" "));
+                println!(
+                    "  {:<12} {} [{}]{replaced}",
+                    h.name(),
+                    i.path.display(),
+                    events.join(" ")
+                );
             }
             Err(e) => println!("  {:<12} SKIPPED: {e}", h.name()),
         }
@@ -1172,7 +1242,10 @@ fn init(argv: &[String]) -> Result<()> {
     }
 
     if attached == 0 {
-        println!("\nNo harness found under {}. crag is installed but nothing calls it yet.", home.display());
+        println!(
+            "\nNo harness found under {}. crag is installed but nothing calls it yet.",
+            home.display()
+        );
     } else {
         println!("\nAttached to {attached} harness(es). Start a new session to pick them up.");
     }
@@ -1220,22 +1293,24 @@ fn uninstall_all() -> Result<()> {
 /// say so.
 fn harness_cmd(argv: &[String]) -> Result<()> {
     let json_out = argv.iter().any(|a| a == "--json");
-    let db = flag(argv, "--db").map(PathBuf::from).unwrap_or_else(default_db);
+    let db = flag(argv, "--db")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_db);
     let home = home_dir();
     let exe = own_exe().unwrap_or_default();
 
     // Sightings are the observed half. A ledger that does not exist yet means
     // nothing has been seen, which is a fine answer and not an error.
-    let sightings = rusqlite::Connection::open_with_flags(
-        &db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok()
-    .and_then(|c| crag_core::sighting::all(&c).ok())
-    .unwrap_or_default();
+    let sightings =
+        rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .and_then(|c| crag_core::sighting::all(&c).ok())
+            .unwrap_or_default();
 
-    let reports: Vec<harness::Report> =
-        harness::Harness::ALL.into_iter().map(|h| harness::inspect(h, &home, &exe)).collect();
+    let reports: Vec<harness::Report> = harness::Harness::ALL
+        .into_iter()
+        .map(|h| harness::inspect(h, &home, &exe))
+        .collect();
 
     if json_out {
         let out: Vec<serde_json::Value> = reports
@@ -1299,7 +1374,10 @@ fn harness_cmd(argv: &[String]) -> Result<()> {
     for r in &reports {
         let d = r.harness.dialect();
         if !r.present {
-            println!("{}  not present ({} does not exist)\n", d.name, d.marker_dir);
+            println!(
+                "{}  not present ({} does not exist)\n",
+                d.name, d.marker_dir
+            );
             continue;
         }
         println!("{}", d.name);
@@ -1310,12 +1388,16 @@ fn harness_cmd(argv: &[String]) -> Result<()> {
             harness::ConfigState::Unreadable(e) => {
                 trouble += 1;
                 println!("  config      {} — NOT VALID JSON: {e}", r.config.display());
-                println!("              crag will not rewrite it. Fix or move it, then re-run init.");
+                println!(
+                    "              crag will not rewrite it. Fix or move it, then re-run init."
+                );
             }
             harness::ConfigState::Read => println!("  config      {}", r.config.display()),
         }
-        println!("  shape       {:?}, replies {:?} at start / {:?} elsewhere",
-            d.shape, d.reply_at_start, d.reply_elsewhere);
+        println!(
+            "  shape       {:?}, replies {:?} at start / {:?} elsewhere",
+            d.shape, d.reply_at_start, d.reply_elsewhere
+        );
 
         let ever = sightings.iter().any(|s| s.harness == d.name && s.seen > 0);
         for e in &r.events {
@@ -1344,8 +1426,10 @@ fn harness_cmd(argv: &[String]) -> Result<()> {
                 tally
             );
             if e.entries > 1 {
-                println!("               {} crag entries under this key — it will fire {} times",
-                    e.entries, e.entries);
+                println!(
+                    "               {} crag entries under this key — it will fire {} times",
+                    e.entries, e.entries
+                );
             }
             if let Some(c) = &e.command {
                 if !e.binary_exists {
@@ -1364,7 +1448,10 @@ fn harness_cmd(argv: &[String]) -> Result<()> {
                     println!("  mcp         registered but the binary is gone: {c}");
                 }
                 Some(c) if !m.is_running_binary => {
-                    println!("  mcp         registered, another crag: {c} {}", m.args.join(" "));
+                    println!(
+                        "  mcp         registered, another crag: {c} {}",
+                        m.args.join(" ")
+                    );
                 }
                 Some(_) => println!("  mcp         registered {}", m.args.join(" ")),
             }
@@ -1396,17 +1483,28 @@ fn harness_cmd(argv: &[String]) -> Result<()> {
 /// does it think it is" — asked of the same code the hooks use, never a
 /// re-implementation that could answer differently.
 fn standing_cmd(argv: &[String]) -> Result<()> {
-    let db = flag(argv, "--db").map(PathBuf::from).unwrap_or_else(default_db);
-    let cwd = flag(argv, "--cwd").map(PathBuf::from).unwrap_or(std::env::current_dir()?);
+    let db = flag(argv, "--db")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_db);
+    let cwd = flag(argv, "--cwd")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?);
     let store = Store::open_readonly(&db)?;
     let roots = DeviceRoots::load(
         flag(argv, "--roots")
             .map(PathBuf::from)
-            .or_else(|| db.parent().map(|d| d.join(".project-roots.toml")).filter(|p| p.exists()))
+            .or_else(|| {
+                db.parent()
+                    .map(|d| d.join(".project-roots.toml"))
+                    .filter(|p| p.exists())
+            })
             .as_deref(),
     );
 
-    let incoming = crate::harness::Incoming { cwd: Some(cwd.clone()), ..Default::default() };
+    let incoming = crate::harness::Incoming {
+        cwd: Some(cwd.clone()),
+        ..Default::default()
+    };
     let Some(here) = hook::standing(&incoming, &store, &roots) else {
         println!("{}", cwd.display());
         println!("  not inside a git repository — crag has nothing to say here");
@@ -1426,10 +1524,17 @@ fn standing_cmd(argv: &[String]) -> Result<()> {
         }
         let lane = crag_core::lane_binding(Some(&link.root));
         match store.watermark(&lane)? {
-            Some(w) => println!("{indent}  last seen {} at {}", &w.commit[..w.commit.len().min(12)], w.at),
+            Some(w) => println!(
+                "{indent}  last seen {} at {}",
+                &w.commit[..w.commit.len().min(12)],
+                w.at
+            ),
             None => println!("{indent}  last seen never — first look"),
         }
-        let (changed, _) = crag_core::changed_since(&link.root, store.watermark(&lane)?.map(|w| w.commit).as_deref());
+        let (changed, _) = crag_core::changed_since(
+            &link.root,
+            store.watermark(&lane)?.map(|w| w.commit).as_deref(),
+        );
         println!("{indent}  moved     {} path(s)", changed.len());
         // Repositories nested inside this one that git says moved.
         for path in changed.iter().filter(|p| p.ends_with('/')) {
@@ -1472,7 +1577,11 @@ mod tests {
         remember_db(&cfg, Path::new("/two/engine.db")).unwrap();
         assert_eq!(configured_db(&cfg), Some(PathBuf::from("/two/engine.db")));
         let raw = std::fs::read_to_string(&cfg).unwrap();
-        assert_eq!(raw.matches("db =").count(), 1, "the old setting was replaced, not appended");
+        assert_eq!(
+            raw.matches("db =").count(),
+            1,
+            "the old setting was replaced, not appended"
+        );
     }
 
     #[test]
@@ -1497,7 +1606,11 @@ mod tests {
         std::fs::write(&cfg, "db = [this is not toml").unwrap();
         assert_eq!(configured_db(&cfg), None);
         std::fs::write(&cfg, "db = \"\"\n").unwrap();
-        assert_eq!(configured_db(&cfg), None, "an empty setting is not a setting");
+        assert_eq!(
+            configured_db(&cfg),
+            None,
+            "an empty setting is not a setting"
+        );
         assert_eq!(configured_db(&dir.join("absent.toml")), None);
     }
 
@@ -1559,7 +1672,12 @@ mod tests {
     fn a_split_history_is_rejoined_in_true_time_order() {
         let (_db, conn) = repair_ledger("split");
         let check = seed_check(&conn);
-        let old = mint_lane(&conn, check, "dev1", "migrated from v2 assertions substrate");
+        let old = mint_lane(
+            &conn,
+            check,
+            "dev1",
+            "migrated from v2 assertions substrate",
+        );
         let new = mint_lane(&conn, check, "dev1", "local");
 
         record(&conn, old, 1, "2026-08-24T20:50:58Z", "A");
@@ -1570,9 +1688,11 @@ mod tests {
         merge_split_lanes(&conn, true).unwrap();
 
         let remaining: i64 = conn
-            .query_row("SELECT COUNT(*) FROM check_lanes WHERE check_id = ?1", [check], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT COUNT(*) FROM check_lanes WHERE check_id = ?1",
+                [check],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(remaining, 1, "the split lanes become one");
 
@@ -1606,16 +1726,23 @@ mod tests {
         let (_db, conn) = repair_ledger("dry");
         let check = seed_check(&conn);
         let a = mint_lane(&conn, check, "dev1", "local");
-        let b = mint_lane(&conn, check, "dev1", "migrated from v2 assertions substrate");
+        let b = mint_lane(
+            &conn,
+            check,
+            "dev1",
+            "migrated from v2 assertions substrate",
+        );
         record(&conn, a, 1, "2026-08-25T00:00:00Z", "A");
         record(&conn, b, 1, "2026-08-24T00:00:00Z", "A");
 
         merge_split_lanes(&conn, false).unwrap();
 
         let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM check_lanes WHERE check_id = ?1", [check], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT COUNT(*) FROM check_lanes WHERE check_id = ?1",
+                [check],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(n, 2, "nothing merges without --write");
     }
@@ -1625,15 +1752,28 @@ mod tests {
         let (_db, conn) = repair_ledger("lossless");
         let check = seed_check(&conn);
         let a = mint_lane(&conn, check, "dev1", "local");
-        let b = mint_lane(&conn, check, "dev1", "migrated from v2 assertions substrate");
+        let b = mint_lane(
+            &conn,
+            check,
+            "dev1",
+            "migrated from v2 assertions substrate",
+        );
         let c = mint_lane(&conn, check, "dev1", "225202b9ff0b4e7887c6eadf834e9642");
         for (i, lane) in [a, b, c].into_iter().enumerate() {
-            record(&conn, lane, 1, &format!("2026-08-2{i}T00:00:00Z"), &format!("reply-{i}"));
+            record(
+                &conn,
+                lane,
+                1,
+                &format!("2026-08-2{i}T00:00:00Z"),
+                &format!("reply-{i}"),
+            );
         }
 
         merge_split_lanes(&conn, true).unwrap();
 
-        let n: i64 = conn.query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0)).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(n, 3, "every reply survives the merge");
 
         // The real checkout token, when the group has one, replaces the
@@ -1658,9 +1798,11 @@ mod tests {
         merge_split_lanes(&conn, true).unwrap();
 
         let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM check_lanes WHERE check_id = ?1", [check], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT COUNT(*) FROM check_lanes WHERE check_id = ?1",
+                [check],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(n, 1);
     }

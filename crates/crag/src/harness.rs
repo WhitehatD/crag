@@ -231,7 +231,8 @@ impl Harness {
 
 /// Join a forward-slash, home-relative declaration onto a real directory.
 fn join_rel(home: &Path, rel: &str) -> PathBuf {
-    rel.split('/').fold(home.to_path_buf(), |p, seg| p.join(seg))
+    rel.split('/')
+        .fold(home.to_path_buf(), |p, seg| p.join(seg))
 }
 
 /// The four moments crag needs, named once.
@@ -249,8 +250,12 @@ pub enum Event {
 impl Event {
     /// In declaration order, which is also the order `Dialect::event_keys` is
     /// indexed by. The two must not drift, and a test pins them together.
-    pub const ALL: [Event; 4] =
-        [Event::SessionStart, Event::Prompt, Event::PostTool, Event::SessionEnd];
+    pub const ALL: [Event; 4] = [
+        Event::SessionStart,
+        Event::Prompt,
+        Event::PostTool,
+        Event::SessionEnd,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -354,7 +359,10 @@ pub fn normalize(harness: Harness, v: &Value) -> Incoming {
         session_id: first(v, d.session_id_at),
         cwd: first(v, d.cwd_at).map(PathBuf::from),
         prompt: first(v, d.prompt_at),
-        touched: first(v, d.touched_at).map(PathBuf::from).into_iter().collect(),
+        touched: first(v, d.touched_at)
+            .map(PathBuf::from)
+            .into_iter()
+            .collect(),
         tool: first(v, d.tool_at),
     }
 }
@@ -370,7 +378,11 @@ pub fn render_context(harness: Harness, event: Event, context: &str) -> String {
         return String::new();
     }
     let d = harness.dialect();
-    let reply = if event == Event::SessionStart { d.reply_at_start } else { d.reply_elsewhere };
+    let reply = if event == Event::SessionStart {
+        d.reply_at_start
+    } else {
+        d.reply_elsewhere
+    };
     match reply {
         // Plain text on stdout, appended as context. The JSON envelope is only
         // required where the harness documents one; sending it where it is not
@@ -427,9 +439,10 @@ fn entry_for(harness: Harness, exe: &str, event: Event) -> Option<(String, Value
             key.to_string(),
             json!({ "matcher": "*", "hooks": [{ "type": "command", "command": command }] }),
         ),
-        Shape::Matcher => {
-            (key.to_string(), json!({ "hooks": [{ "type": "command", "command": command }] }))
-        }
+        Shape::Matcher => (
+            key.to_string(),
+            json!({ "hooks": [{ "type": "command", "command": command }] }),
+        ),
         // Flat: the event maps straight to a list of entries.
         Shape::Flat => (key.to_string(), json!({ "command": command })),
     })
@@ -451,7 +464,9 @@ fn split_command(c: &str) -> Option<(String, String)> {
 
 /// Whether one command line spawns a crag binary doing one of crag's jobs.
 fn is_crag_command(c: &str) -> bool {
-    let Some((binary, rest)) = split_command(c) else { return false };
+    let Some((binary, rest)) = split_command(c) else {
+        return false;
+    };
     // The FILE NAME of whatever is being spawned, without its extension.
     // Matching a literal "crag hook " assumes the binary is named exactly
     // `crag` — true on Unix, false on Windows where it is crag.exe. That
@@ -466,7 +481,10 @@ fn is_crag_command(c: &str) -> bool {
     // The historical verbs count too: they shipped before commands became
     // absolute, and leaving one behind would double-fire alongside the new one.
     let verb = rest.split_whitespace().next().unwrap_or("");
-    matches!(verb, "hook" | "session-start" | "session-end" | "recall-inject")
+    matches!(
+        verb,
+        "hook" | "session-start" | "session-end" | "recall-inject"
+    )
 }
 
 /// The command string of a config entry, if the entry is one of crag's.
@@ -604,7 +622,11 @@ pub fn inspect(harness: Harness, home: &Path, exe: &str) -> Report {
         let command = entry["command"].as_str().map(str::to_string);
         let args = entry["args"]
             .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default();
         McpReport {
             binary_exists: command.as_deref().is_some_and(|c| Path::new(c).exists()),
@@ -615,7 +637,14 @@ pub fn inspect(harness: Harness, home: &Path, exe: &str) -> Report {
         }
     });
 
-    Report { harness, present: harness.is_present(home), config, config_state, events, mcp }
+    Report {
+        harness,
+        present: harness.is_present(home),
+        config,
+        config_state,
+        events,
+        mcp,
+    }
 }
 
 /// Whether the binary a hook command spawns is on disk.
@@ -688,7 +717,10 @@ impl Verdict {
     /// fault would make the surface cry wolf on every fresh machine — which is
     /// the fastest way to teach someone to stop reading it.
     pub fn is_trouble(self) -> bool {
-        !matches!(self, Verdict::Firing | Verdict::NoSuchMoment | Verdict::Idle)
+        !matches!(
+            self,
+            Verdict::Firing | Verdict::NoSuchMoment | Verdict::Idle
+        )
     }
 }
 
@@ -764,16 +796,28 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
         .entry("hooks")
         .or_insert_with(|| json!({}));
     if !container.is_object() {
-        bail!("{}: \"hooks\" is present but is not an object", path.display());
+        bail!(
+            "{}: \"hooks\" is present but is not an object",
+            path.display()
+        );
     }
     let hooks = container.as_object_mut().unwrap();
 
     let mut events = Vec::new();
     let mut replaced = 0usize;
-    for event in [Event::SessionStart, Event::Prompt, Event::PostTool, Event::SessionEnd] {
-        let Some((key, entry)) = entry_for(harness, exe, event) else { continue };
+    for event in [
+        Event::SessionStart,
+        Event::Prompt,
+        Event::PostTool,
+        Event::SessionEnd,
+    ] {
+        let Some((key, entry)) = entry_for(harness, exe, event) else {
+            continue;
+        };
         let list = hooks.entry(key).or_insert_with(|| json!([]));
-        let Some(arr) = list.as_array_mut() else { continue };
+        let Some(arr) = list.as_array_mut() else {
+            continue;
+        };
         // Drop every crag entry first — including ones an older install wrote
         // under a different command shape — then add exactly one. Installing
         // twice must leave one hook, not two.
@@ -793,7 +837,11 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
     std::fs::write(&tmp, serde_json::to_string_pretty(&root)? + "\n")?;
     std::fs::rename(&tmp, &path)?;
 
-    Ok(Installed { path, events, replaced })
+    Ok(Installed {
+        path,
+        events,
+        replaced,
+    })
 }
 
 /// Register crag as an MCP server, if this harness has an established shape
@@ -802,8 +850,15 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
 /// Ground truth read back from the file after writing, never trusted from the
 /// write succeeding: a registration that silently pointed at the wrong binary
 /// is worse than no registration, because it looks attached and is not.
-pub fn register_mcp(harness: Harness, home: &Path, exe: &str, daemon_url: &str) -> Result<Option<PathBuf>> {
-    let Some(path) = harness.mcp_config_path(home) else { return Ok(None) };
+pub fn register_mcp(
+    harness: Harness,
+    home: &Path,
+    exe: &str,
+    daemon_url: &str,
+) -> Result<Option<PathBuf>> {
+    let Some(path) = harness.mcp_config_path(home) else {
+        return Ok(None);
+    };
 
     let mut root: Value = if path.exists() {
         let raw = std::fs::read_to_string(&path)?;
@@ -821,7 +876,10 @@ pub fn register_mcp(harness: Harness, home: &Path, exe: &str, daemon_url: &str) 
         .entry("mcpServers")
         .or_insert_with(|| json!({}));
     if !servers.is_object() {
-        bail!("{}: \"mcpServers\" is present but is not an object", path.display());
+        bail!(
+            "{}: \"mcpServers\" is present but is not an object",
+            path.display()
+        );
     }
     // A subprocess, not an HTTP endpoint: `crag mcp` speaks stdio MCP and is
     // itself a thin client of the daemon's five HTTP calls — the harness
@@ -836,8 +894,12 @@ pub fn register_mcp(harness: Harness, home: &Path, exe: &str, daemon_url: &str) 
     );
 
     let tmp = path.with_extension("crag-tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&root)? + "
-")?;
+    std::fs::write(
+        &tmp,
+        serde_json::to_string_pretty(&root)?
+            + "
+",
+    )?;
     std::fs::rename(&tmp, &path)?;
 
     // Read it back and check it names THIS binary. The write succeeding says
@@ -846,14 +908,19 @@ pub fn register_mcp(harness: Harness, home: &Path, exe: &str, daemon_url: &str) 
     // looks attached and answers with someone else's version.
     let check: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
     if check["mcpServers"]["crag"]["command"].as_str() != Some(exe) {
-        bail!("wrote {} but the registration did not read back", path.display());
+        bail!(
+            "wrote {} but the registration did not read back",
+            path.display()
+        );
     }
     Ok(Some(path))
 }
 
 /// Remove crag's MCP registration, leaving every other server untouched.
 pub fn unregister_mcp(harness: Harness, home: &Path) -> Result<bool> {
-    let Some(path) = harness.mcp_config_path(home) else { return Ok(false) };
+    let Some(path) = harness.mcp_config_path(home) else {
+        return Ok(false);
+    };
     if !path.exists() {
         return Ok(false);
     }
@@ -864,8 +931,12 @@ pub fn unregister_mcp(harness: Harness, home: &Path) -> Result<bool> {
     let removed = servers.remove("crag").is_some();
     if removed {
         let tmp = path.with_extension("crag-tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(&root)? + "
-")?;
+        std::fs::write(
+            &tmp,
+            serde_json::to_string_pretty(&root)?
+                + "
+",
+        )?;
         std::fs::rename(&tmp, &path)?;
     }
     Ok(removed)
@@ -921,7 +992,11 @@ mod tests {
             assert!(!n.is_empty());
             assert!(!seen.contains(&n), "two harnesses named {n:?}");
             seen.push(n);
-            assert_eq!(Harness::parse(n), Some(h), "{n} does not parse back to itself");
+            assert_eq!(
+                Harness::parse(n),
+                Some(h),
+                "{n} does not parse back to itself"
+            );
         }
         assert_eq!(Harness::parse("emacs"), None);
     }
@@ -933,7 +1008,10 @@ mod tests {
         // whose home is somewhere else.
         for h in Harness::ALL {
             let d = h.dialect();
-            for p in [Some(d.marker_dir), Some(d.config), d.mcp_config].into_iter().flatten() {
+            for p in [Some(d.marker_dir), Some(d.config), d.mcp_config]
+                .into_iter()
+                .flatten()
+            {
                 assert!(!p.contains('\\'), "{}: {p} uses a backslash", d.name);
                 assert!(!p.starts_with('/'), "{}: {p} is absolute", d.name);
                 assert!(!p.contains(':'), "{}: {p} looks absolute", d.name);
@@ -942,7 +1020,11 @@ mod tests {
             // answering a different question than `config_path` asks.
             let under_marker = d.config.starts_with(&format!("{}/", d.marker_dir));
             let beside_marker = d.mcp_config.is_some_and(|m| !m.contains('/'));
-            assert!(under_marker || beside_marker, "{}: config is unrelated to marker", d.name);
+            assert!(
+                under_marker || beside_marker,
+                "{}: config is unrelated to marker",
+                d.name
+            );
         }
     }
 
@@ -954,12 +1036,22 @@ mod tests {
             let mut uniq = named.clone();
             uniq.sort_unstable();
             uniq.dedup();
-            assert_eq!(uniq.len(), named.len(), "{}: two moments share a key", h.name());
+            assert_eq!(
+                uniq.len(),
+                named.len(),
+                "{}: two moments share a key",
+                h.name()
+            );
             for e in Event::ALL {
                 // Not a requirement of the type — a harness with no equivalent
                 // declares None — but true of all three today, and a change
                 // should be a deliberate edit to this assertion.
-                assert!(e.key_for(h).is_some(), "{} has no key for {}", h.name(), e.as_str());
+                assert!(
+                    e.key_for(h).is_some(),
+                    "{} has no key for {}",
+                    h.name(),
+                    e.as_str()
+                );
             }
         }
     }
@@ -981,7 +1073,13 @@ mod tests {
         // match, which reads as "the harness stopped sending it".
         for h in Harness::ALL {
             let d = h.dialect();
-            let all = [d.session_id_at, d.cwd_at, d.touched_at, d.prompt_at, d.tool_at];
+            let all = [
+                d.session_id_at,
+                d.cwd_at,
+                d.touched_at,
+                d.prompt_at,
+                d.tool_at,
+            ];
             for field in all.iter().flat_map(|g| g.iter()) {
                 assert!(!field.is_empty(), "{}: empty field name", d.name);
                 assert!(
@@ -990,9 +1088,21 @@ mod tests {
                     d.name
                 );
             }
-            assert!(!d.session_id_at.is_empty(), "{}: no session id field", d.name);
-            assert!(!d.cwd_at.is_empty(), "{}: no working directory field", d.name);
-            assert!(!d.touched_at.is_empty(), "{}: no touched-path field", d.name);
+            assert!(
+                !d.session_id_at.is_empty(),
+                "{}: no session id field",
+                d.name
+            );
+            assert!(
+                !d.cwd_at.is_empty(),
+                "{}: no working directory field",
+                d.name
+            );
+            assert!(
+                !d.touched_at.is_empty(),
+                "{}: no touched-path field",
+                d.name
+            );
         }
     }
 
@@ -1019,7 +1129,12 @@ mod tests {
             let got = normalize(h, &payload);
             assert_eq!(got.session_id.as_deref(), Some("sess-1"), "{}", d.name);
             assert_eq!(got.cwd, Some(PathBuf::from("/repo")), "{}", d.name);
-            assert_eq!(got.touched, vec![PathBuf::from("/repo/src/a.rs")], "{}", d.name);
+            assert_eq!(
+                got.touched,
+                vec![PathBuf::from("/repo/src/a.rs")],
+                "{}",
+                d.name
+            );
             assert_eq!(got.prompt.as_deref(), Some("hello"), "{}", d.name);
             assert_eq!(got.tool.as_deref(), Some("Edit"), "{}", d.name);
         }
@@ -1032,9 +1147,17 @@ mod tests {
         let d = Harness::Cursor.dialect();
         assert_eq!(d.session_id_at, &["conversation_id", "session_id"]);
         let both = json!({ "conversation_id": "c", "session_id": "s" });
-        assert_eq!(normalize(Harness::Cursor, &both).session_id.as_deref(), Some("c"));
+        assert_eq!(
+            normalize(Harness::Cursor, &both).session_id.as_deref(),
+            Some("c")
+        );
         let only_fallback = json!({ "session_id": "s" });
-        assert_eq!(normalize(Harness::Cursor, &only_fallback).session_id.as_deref(), Some("s"));
+        assert_eq!(
+            normalize(Harness::Cursor, &only_fallback)
+                .session_id
+                .as_deref(),
+            Some("s")
+        );
     }
 
     #[test]
@@ -1042,7 +1165,10 @@ mod tests {
         // Cursor sends workspace_roots, not cwd. Reading the array's head is
         // what makes "where is the agent standing" answerable there at all.
         let v = json!({ "workspace_roots": ["/first", "/second"] });
-        assert_eq!(normalize(Harness::Cursor, &v).cwd, Some(PathBuf::from("/first")));
+        assert_eq!(
+            normalize(Harness::Cursor, &v).cwd,
+            Some(PathBuf::from("/first"))
+        );
         let empty = json!({ "workspace_roots": [] });
         assert_eq!(normalize(Harness::Cursor, &empty).cwd, None);
         let wrong_type = json!({ "workspace_roots": 7 });
@@ -1055,8 +1181,11 @@ mod tests {
             let d = h.dialect();
             for e in Event::ALL {
                 let out = render_context(h, e, "hello");
-                let reply =
-                    if e == Event::SessionStart { d.reply_at_start } else { d.reply_elsewhere };
+                let reply = if e == Event::SessionStart {
+                    d.reply_at_start
+                } else {
+                    d.reply_elsewhere
+                };
                 match reply {
                     Reply::Text => assert_eq!(out, "hello", "{} {}", d.name, e.as_str()),
                     // A harness that parses stdout must never receive
@@ -1147,7 +1276,10 @@ mod tests {
             assert_eq!(r.config_state, ConfigState::Absent);
             assert_eq!(r.events.len(), 4);
             assert!(r.events.iter().all(|e| e.entries == 0));
-            assert!(r.events.iter().all(|e| verdict(e, None, false) == Verdict::NotInstalled));
+            assert!(r
+                .events
+                .iter()
+                .all(|e| verdict(e, None, false) == Verdict::NotInstalled));
         }
     }
 
@@ -1181,8 +1313,10 @@ mod tests {
         // empty detect_by lists would make the fallback ambiguous; zero would
         // make the function panic on the payload shape it exists to handle —
         // a real product's whose fields none of the others claim.
-        let fallbacks: Vec<_> =
-            Harness::ALL.iter().filter(|h| h.dialect().detect_by.is_empty()).collect();
+        let fallbacks: Vec<_> = Harness::ALL
+            .iter()
+            .filter(|h| h.dialect().detect_by.is_empty())
+            .collect();
         assert_eq!(fallbacks.len(), 1, "{fallbacks:?}");
     }
 
@@ -1228,9 +1362,15 @@ mod tests {
         for event in Event::ALL {
             let key = event.key_for(Harness::ClaudeCode).unwrap();
             let group = &root["hooks"][key][0];
-            assert!(group["hooks"][0]["command"].is_string(), "{key}: no command");
+            assert!(
+                group["hooks"][0]["command"].is_string(),
+                "{key}: no command"
+            );
             if event == Event::PostTool {
-                assert_eq!(group["matcher"], "*", "{key} matches a tool and must say which");
+                assert_eq!(
+                    group["matcher"], "*",
+                    "{key} matches a tool and must say which"
+                );
             } else {
                 assert!(group.get("matcher").is_none(), "{key} has no tool to match");
             }
@@ -1246,7 +1386,10 @@ mod tests {
         install(Harness::ClaudeCode, &home, &exe).unwrap();
         install(Harness::ClaudeCode, &home, &exe).unwrap();
         let r = inspect(Harness::ClaudeCode, &home, &exe);
-        assert!(r.events.iter().all(|e| e.entries == 1), "an install doubled a hook");
+        assert!(
+            r.events.iter().all(|e| e.entries == 1),
+            "an install doubled a hook"
+        );
     }
 
     #[test]
@@ -1309,7 +1452,11 @@ mod tests {
         std::fs::write(&path, root.to_string()).unwrap();
 
         let r = inspect(Harness::Cursor, &home, &exe);
-        let start = r.events.iter().find(|e| e.event == Event::SessionStart).unwrap();
+        let start = r
+            .events
+            .iter()
+            .find(|e| e.event == Event::SessionStart)
+            .unwrap();
         assert_eq!(start.entries, 2);
         assert_eq!(verdict(start, Some(&seen(9, 9)), true), Verdict::Duplicated);
     }
@@ -1322,7 +1469,10 @@ mod tests {
         let exe = exe.to_string_lossy().to_string();
 
         let before = inspect(Harness::ClaudeCode, &home, &exe);
-        assert!(before.mcp.as_ref().unwrap().command.is_none(), "nothing registered yet");
+        assert!(
+            before.mcp.as_ref().unwrap().command.is_none(),
+            "nothing registered yet"
+        );
 
         register_mcp(Harness::ClaudeCode, &home, &exe, "http://127.0.0.1:8786").unwrap();
         let after = inspect(Harness::ClaudeCode, &home, &exe).mcp.unwrap();
@@ -1380,7 +1530,10 @@ mod tests {
         assert_eq!(got, Incoming::default());
         let got = normalize(Harness::Cursor, &json!({ "workspace_roots": [] }));
         assert_eq!(got.cwd, None);
-        let got = normalize(Harness::ClaudeCode, &json!({ "tool_input": "not-an-object" }));
+        let got = normalize(
+            Harness::ClaudeCode,
+            &json!({ "tool_input": "not-an-object" }),
+        );
         assert!(got.touched.is_empty());
     }
 
@@ -1397,7 +1550,10 @@ mod tests {
         let start = render_context(Harness::ClaudeCode, Event::SessionStart, "remembered");
         let v: Value = serde_json::from_str(&start).unwrap();
         assert_eq!(v["hookSpecificOutput"]["additionalContext"], "remembered");
-        assert_eq!(render_context(Harness::ClaudeCode, Event::Prompt, "remembered"), "remembered");
+        assert_eq!(
+            render_context(Harness::ClaudeCode, Event::Prompt, "remembered"),
+            "remembered"
+        );
 
         // Nothing to say means nothing printed, in every dialect.
         for h in Harness::ALL {
@@ -1416,7 +1572,9 @@ mod tests {
         // A space needs quoting, and the quoted form still parses back as ours.
         let quoted = command_path(r"C:\Program Files\crag\crag.exe");
         assert_eq!(quoted, "\"C:/Program Files/crag/crag.exe\"");
-        assert!(is_crag_entry(&json!({ "command": format!("{quoted} hook prompt") })));
+        assert!(is_crag_entry(
+            &json!({ "command": format!("{quoted} hook prompt") })
+        ));
     }
 
     #[test]
@@ -1454,14 +1612,20 @@ mod tests {
         .unwrap();
 
         let a = install(Harness::ClaudeCode, &home, "/bin/crag").unwrap();
-        assert!(a.replaced >= 1, "the old bare-command entry must be recognised as crag's");
+        assert!(
+            a.replaced >= 1,
+            "the old bare-command entry must be recognised as crag's"
+        );
         let b = install(Harness::ClaudeCode, &home, "/bin/crag").unwrap();
         assert!(b.replaced >= 1);
 
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         let ups = v["hooks"]["UserPromptSubmit"].as_array().unwrap();
         let crag_entries = ups.iter().filter(|e| is_crag_entry(e)).count();
-        assert_eq!(crag_entries, 1, "installing twice must leave ONE hook, not two");
+        assert_eq!(
+            crag_entries, 1,
+            "installing twice must leave ONE hook, not two"
+        );
         // Everything else survives untouched.
         assert_eq!(v["model"], "opus");
         assert_eq!(v["permissions"]["defaultMode"], "auto");
@@ -1479,16 +1643,26 @@ mod tests {
     #[test]
     fn mcp_registration_launches_the_bridge_as_a_subprocess_not_an_http_call() {
         let home = tmphome("mcpreg");
-        let path = register_mcp(Harness::ClaudeCode, &home, "/bin/crag", "http://127.0.0.1:8786")
-            .unwrap()
-            .expect("Claude Code has an established MCP shape");
+        let path = register_mcp(
+            Harness::ClaudeCode,
+            &home,
+            "/bin/crag",
+            "http://127.0.0.1:8786",
+        )
+        .unwrap()
+        .expect("Claude Code has an established MCP shape");
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["mcpServers"]["crag"]["command"], "/bin/crag");
-        assert_eq!(v["mcpServers"]["crag"]["args"], json!(["mcp", "--url", "http://127.0.0.1:8786"]));
+        assert_eq!(
+            v["mcpServers"]["crag"]["args"],
+            json!(["mcp", "--url", "http://127.0.0.1:8786"])
+        );
         // A harness with no established shape registers nothing, cleanly.
-        assert!(register_mcp(Harness::Cursor, &home, "/bin/crag", "http://127.0.0.1:8786")
-            .unwrap()
-            .is_none());
+        assert!(
+            register_mcp(Harness::Cursor, &home, "/bin/crag", "http://127.0.0.1:8786")
+                .unwrap()
+                .is_none()
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1507,16 +1681,28 @@ mod tests {
         )
         .unwrap();
 
-        register_mcp(Harness::ClaudeCode, &home, "/bin/crag", "http://127.0.0.1:8786").unwrap();
+        register_mcp(
+            Harness::ClaudeCode,
+            &home,
+            "/bin/crag",
+            "http://127.0.0.1:8786",
+        )
+        .unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["someOtherKey"], "kept");
-        assert_eq!(v["mcpServers"]["github"]["url"], "https://api.githubcopilot.com/mcp/");
+        assert_eq!(
+            v["mcpServers"]["github"]["url"],
+            "https://api.githubcopilot.com/mcp/"
+        );
         assert_eq!(v["mcpServers"]["crag"]["command"], "/bin/crag");
 
         assert!(unregister_mcp(Harness::ClaudeCode, &home).unwrap());
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(v["mcpServers"].get("crag").is_none());
-        assert_eq!(v["mcpServers"]["github"]["url"], "https://api.githubcopilot.com/mcp/");
+        assert_eq!(
+            v["mcpServers"]["github"]["url"],
+            "https://api.githubcopilot.com/mcp/"
+        );
         assert_eq!(v["someOtherKey"], "kept");
         // Uninstalling twice is honest about having nothing left to remove.
         assert!(!unregister_mcp(Harness::ClaudeCode, &home).unwrap());
@@ -1548,9 +1734,10 @@ mod tests {
     fn cursor_gets_a_flat_schema_and_a_version() {
         let home = tmphome("cursor");
         install(Harness::Cursor, &home, "/bin/crag").unwrap();
-        let v: Value =
-            serde_json::from_str(&std::fs::read_to_string(Harness::Cursor.config_path(&home)).unwrap())
-                .unwrap();
+        let v: Value = serde_json::from_str(
+            &std::fs::read_to_string(Harness::Cursor.config_path(&home)).unwrap(),
+        )
+        .unwrap();
         assert_eq!(v["version"], 1);
         // Flat: command directly on the entry, no matcher group.
         let entry = &v["hooks"]["beforeSubmitPrompt"][0];

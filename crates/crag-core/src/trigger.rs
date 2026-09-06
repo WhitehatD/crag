@@ -30,11 +30,18 @@ use crate::spec::Kind;
 ///   collide on a relative path like `README.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Surface {
-    Decomposed { anchor: String, relative: String },
-    Fused { path: String },
+    Decomposed {
+        anchor: String,
+        relative: String,
+    },
+    Fused {
+        path: String,
+    },
     /// Repo-level, never path-level: `git:{anchor}` and friends. A narrowing
     /// path lives in the check's declared reads, not in its fingerprint.
-    Repo { key: String },
+    Repo {
+        key: String,
+    },
     Other(String),
 }
 
@@ -54,8 +61,8 @@ pub fn parse_surface(fp: &str) -> Surface {
         // the decomposed form is recognised by its anchor shape rather than
         // by counting separators.
         if let Some((anchor, relative)) = rest.split_once(':') {
-            let looks_like_anchor = !anchor.is_empty()
-                && anchor.chars().all(|c| c.is_ascii_hexdigit() || c == '+');
+            let looks_like_anchor =
+                !anchor.is_empty() && anchor.chars().all(|c| c.is_ascii_hexdigit() || c == '+');
             if looks_like_anchor {
                 return Surface::Decomposed {
                     anchor: anchor.to_string(),
@@ -63,10 +70,14 @@ pub fn parse_surface(fp: &str) -> Surface {
                 };
             }
         }
-        return Surface::Fused { path: norm_fp_path(rest) };
+        return Surface::Fused {
+            path: norm_fp_path(rest),
+        };
     }
     if fp.starts_with("git:") {
-        return Surface::Repo { key: fp.to_string() };
+        return Surface::Repo {
+            key: fp.to_string(),
+        };
     }
     Surface::Other(fp.to_string())
 }
@@ -100,7 +111,12 @@ impl ChangeSet {
             absolute.insert(norm_fp_path(&repo_root.join(&rel_n).to_string_lossy()));
             relative.insert(rel_n);
         }
-        Self { relative, absolute, anchor, project }
+        Self {
+            relative,
+            absolute,
+            anchor,
+            project,
+        }
     }
 
     /// Whether a check reading `surface` might care about what moved.
@@ -174,7 +190,10 @@ mod tests {
     fn a_decomposed_surface_matches_on_repo_and_path_together() {
         let cs = changeset(&["src/a.rs"]);
         let hit = parse_surface("file:aaaa:src/a.rs");
-        assert!(cs.selects(&hit, None), "no project guard needed — the anchor IS the qualifier");
+        assert!(
+            cs.selects(&hit, None),
+            "no project guard needed — the anchor IS the qualifier"
+        );
 
         // Same relative path, different repository. This is the collision the
         // anchor exists to prevent.
@@ -240,7 +259,13 @@ mod tests {
     fn the_fingerprint_is_the_surface_for_exactly_two_kinds() {
         assert!(fingerprint_is_surface(Kind::FileContains));
         assert!(fingerprint_is_surface(Kind::ConfigKey));
-        for kind in [Kind::GitHistory, Kind::Http, Kind::Port, Kind::CommandOutput, Kind::Judged] {
+        for kind in [
+            Kind::GitHistory,
+            Kind::Http,
+            Kind::Port,
+            Kind::CommandOutput,
+            Kind::Judged,
+        ] {
             assert!(!fingerprint_is_surface(kind));
         }
     }

@@ -165,7 +165,10 @@ fn tool_defs() -> Vec<Value> {
 
 fn call_tool(req: &Value, daemon_url: &str) -> Result<Value> {
     let params = req.get("params").cloned().unwrap_or(json!({}));
-    let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
 
     let route = match name {
@@ -238,12 +241,20 @@ mod tests {
         // neither is a thing an agent may call. This holds the two apart in
         // both directions: every declared tool is one of the five calls, and
         // no harness-internal route ever becomes a tool.
-        let names: Vec<String> =
-            tool_defs().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        let names: Vec<String> = tool_defs()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
         let calls: Vec<&str> = crate::daemon::CALLS.iter().map(|(_, name)| *name).collect();
-        assert_eq!(names, calls, "the agent surface drifted from the daemon's five calls");
+        assert_eq!(
+            names, calls,
+            "the agent surface drifted from the daemon's five calls"
+        );
         for internal in ["health", "reconcile"] {
-            assert!(!names.iter().any(|n| n == internal), "{internal} leaked into the tools");
+            assert!(
+                !names.iter().any(|n| n == internal),
+                "{internal} leaked into the tools"
+            );
         }
     }
 
@@ -259,7 +270,10 @@ mod tests {
         // learn that from the tool's own response, not from a broken pipe.
         assert!(resp.get("result").is_some());
         assert_eq!(resp["result"]["isError"], true);
-        assert!(resp["result"]["content"][0]["text"].as_str().unwrap().contains("unknown tool"));
+        assert!(resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown tool"));
     }
 
     #[test]
@@ -271,14 +285,19 @@ mod tests {
         // Port 1 is privileged and unbound in any normal environment.
         let resp = handle(&req, "http://127.0.0.1:1").unwrap();
         assert_eq!(resp["result"]["isError"], true);
-        assert!(resp["result"]["content"][0]["text"].as_str().unwrap().contains("crag daemon"));
+        assert!(resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("crag daemon"));
     }
 
     #[test]
     fn every_tool_declares_a_schema_with_its_required_fields() {
         for t in tool_defs() {
             assert!(t["inputSchema"]["type"] == "object");
-            assert!(t["inputSchema"]["required"].as_array().is_some_and(|r| !r.is_empty()));
+            assert!(t["inputSchema"]["required"]
+                .as_array()
+                .is_some_and(|r| !r.is_empty()));
             assert!(t["description"].as_str().is_some_and(|d| d.len() > 20));
         }
     }

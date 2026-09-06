@@ -68,9 +68,7 @@ impl Occasion {
         match self {
             Occasion::Different { .. } => "what does this change mean?",
             Occasion::Unsettled { .. } => "is this still the right question to keep asking?",
-            Occasion::NoVantage { .. } => {
-                "can this question resolve on any machine, as written?"
-            }
+            Occasion::NoVantage { .. } => "can this question resolve on any machine, as written?",
         }
     }
 }
@@ -86,7 +84,10 @@ pub struct Attempt {
 /// Read off the results already there. A run counts what the world kept
 /// answering — it is not a score, and it does not reset because anyone looked.
 pub fn run_length(history: &[Attempt]) -> usize {
-    history.iter().take_while(|a| a.state == State::Different).count()
+    history
+        .iter()
+        .take_while(|a| a.state == State::Different)
+        .count()
 }
 
 /// Every occasion this lane's history supports, in the order they should be
@@ -104,7 +105,9 @@ pub fn occasions_for_lane(history: &[Attempt]) -> Vec<Occasion> {
     // A check with no vantage, ever. Only the whole history distinguishes this
     // from a check that is merely quiet right now.
     if history.iter().all(|a| a.state == State::NotOnThisMachine) {
-        out.push(Occasion::NoVantage { attempts: history.len() });
+        out.push(Occasion::NoVantage {
+            attempts: history.len(),
+        });
         return out;
     }
 
@@ -187,7 +190,10 @@ mod tests {
         // anywhere" about a check that answers immediately. Measured on the
         // live ledger: 317 such occasions, 246 of them false.
         let stale = h(&[NotOnThisMachine; 9]);
-        assert_eq!(occasions_for_lane(&stale), vec![Occasion::NoVantage { attempts: 9 }]);
+        assert_eq!(
+            occasions_for_lane(&stale),
+            vec![Occasion::NoVantage { attempts: 9 }]
+        );
 
         let mut refreshed = vec![Attempt { state: Baseline }];
         refreshed.extend(stale);

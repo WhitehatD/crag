@@ -63,7 +63,10 @@ impl Kind {
     /// a file is not expensive. A remote one refreshes on its own published
     /// cadence — session start and an explicit recall — because it is.
     pub fn is_local_read(self) -> bool {
-        matches!(self, Kind::FileContains | Kind::ConfigKey | Kind::GitHistory)
+        matches!(
+            self,
+            Kind::FileContains | Kind::ConfigKey | Kind::GitHistory
+        )
     }
 
     /// Whether a vantage OUTSIDE this device could ever answer this kind.
@@ -175,7 +178,11 @@ mod tests {
             Kind::CommandOutput,
             Kind::Judged,
         ] {
-            assert!(!kind.is_remotely_askable(), "{} became remotely askable", kind.as_str());
+            assert!(
+                !kind.is_remotely_askable(),
+                "{} became remotely askable",
+                kind.as_str()
+            );
         }
         assert!(Kind::Http.is_remotely_askable());
     }
@@ -184,7 +191,13 @@ mod tests {
     fn crag_reads_five_kinds_and_never_the_other_two() {
         assert!(!Kind::CommandOutput.is_readable());
         assert!(!Kind::Judged.is_readable());
-        for kind in [Kind::FileContains, Kind::ConfigKey, Kind::Port, Kind::Http, Kind::GitHistory] {
+        for kind in [
+            Kind::FileContains,
+            Kind::ConfigKey,
+            Kind::Port,
+            Kind::Http,
+            Kind::GitHistory,
+        ] {
             assert!(kind.is_readable());
         }
     }
@@ -192,8 +205,13 @@ mod tests {
     #[test]
     fn kind_names_round_trip() {
         for kind in [
-            Kind::FileContains, Kind::ConfigKey, Kind::Port, Kind::Http,
-            Kind::GitHistory, Kind::CommandOutput, Kind::Judged,
+            Kind::FileContains,
+            Kind::ConfigKey,
+            Kind::Port,
+            Kind::Http,
+            Kind::GitHistory,
+            Kind::CommandOutput,
+            Kind::Judged,
         ] {
             assert_eq!(Kind::parse(kind.as_str()), Some(kind));
         }

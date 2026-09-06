@@ -142,7 +142,11 @@ fn matches_with_lineno(
             Box::new(move |line: &str| rx.is_match(line))
         }
         MatchMode::Substring => {
-            let needle = if ignore_case { pattern.to_lowercase() } else { pattern.to_string() };
+            let needle = if ignore_case {
+                pattern.to_lowercase()
+            } else {
+                pattern.to_string()
+            };
             Box::new(move |line: &str| {
                 if ignore_case {
                     line.to_lowercase().contains(&needle)
@@ -182,7 +186,11 @@ fn split_lines(text: &str) -> Vec<&str> {
         match bytes[i] {
             b'\r' => {
                 out.push(&text[start..i]);
-                i += if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+                i += if bytes.get(i + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
                 start = i;
             }
             b'\n' => {
@@ -218,7 +226,10 @@ fn split_lines(text: &str) -> Vec<&str> {
 fn line_match_reply(matches: &[(usize, String)]) -> (String, Option<Vec<Location>>) {
     let capped = &matches[..matches.len().min(MAX_MATCH_LINES)];
     let mut lines: Vec<&str> = capped.iter().map(|(_, l)| l.as_str()).collect();
-    let locations: Vec<Location> = capped.iter().map(|(ln, _)| Location { line: *ln }).collect();
+    let locations: Vec<Location> = capped
+        .iter()
+        .map(|(ln, _)| Location { line: *ln })
+        .collect();
 
     let overflow;
     if matches.len() > MAX_MATCH_LINES {
@@ -226,7 +237,11 @@ fn line_match_reply(matches: &[(usize, String)]) -> (String, Option<Vec<Location
         lines.push(&overflow);
     }
 
-    let reply = if lines.is_empty() { String::new() } else { scrub(&lines.join("\n")) };
+    let reply = if lines.is_empty() {
+        String::new()
+    } else {
+        scrub(&lines.join("\n"))
+    };
     (reply, (!locations.is_empty()).then_some(locations))
 }
 
@@ -256,7 +271,10 @@ fn read_file(path: &Path) -> FileRead {
             // Lossy, deliberately: a reader must be able to answer a question
             // about a file with one bad byte in it. Undecodable bytes become
             // U+FFFD, which is stable, so the reply stays diffable.
-            FileRead::Text { text: String::from_utf8_lossy(slice).into_owned(), truncated }
+            FileRead::Text {
+                text: String::from_utf8_lossy(slice).into_owned(),
+                truncated,
+            }
         }
     }
 }
@@ -277,7 +295,11 @@ pub fn file_contains(spec: &Spec, ctx: &ExecContext) -> CheckResult {
         "file_contains {} /{}/ ({})",
         receipt_path(&path),
         pattern,
-        if mode == MatchMode::Regex { "regex" } else { "substring" }
+        if mode == MatchMode::Regex {
+            "regex"
+        } else {
+            "substring"
+        }
     );
 
     let (text, truncated) = match read_file(&path) {
@@ -384,7 +406,11 @@ pub fn port(spec: &Spec) -> CheckResult {
     use std::net::TcpStream;
 
     let host = spec.str("host").unwrap_or_default();
-    let port_n = spec.0.get("port").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let port_n = spec
+        .0
+        .get("port")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
     let receipt = format!("port {host}:{port_n}");
     let timeout = timeout_for(spec);
 
@@ -478,12 +504,7 @@ pub fn http(spec: &Spec) -> CheckResult {
 ///
 /// So: a spec that names what it wants gets exactly that, and only a spec
 /// that names NOTHING gets the body, because then the body is the question.
-fn http_reply(
-    status: u16,
-    body: impl std::io::Read,
-    spec: &Spec,
-    receipt: String,
-) -> CheckResult {
+fn http_reply(status: u16, body: impl std::io::Read, spec: &Spec, receipt: String) -> CheckResult {
     use std::io::Read;
     let mut buf = Vec::new();
     let _ = body.take(READ_CAP as u64).read_to_end(&mut buf);
@@ -536,7 +557,9 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
         )
     };
 
-    let Some(repo) = git_repo_dir(spec, ctx) else { return not_here() };
+    let Some(repo) = git_repo_dir(spec, ctx) else {
+        return not_here();
+    };
     // "A repo you do not have can never make a claim false here."
     if !repo.exists() || !repo.join(".git").exists() {
         return not_here();
@@ -556,7 +579,12 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
             // option: git parses the whole string as one object name and a
             // flag-shaped rev just fails to resolve, never executes as an
             // option. Structurally safe regardless of validation.
-            vec!["-C".into(), repo_s.clone(), "show".into(), format!("{rev}:{path}")]
+            vec![
+                "-C".into(),
+                repo_s.clone(),
+                "show".into(),
+                format!("{rev}:{path}"),
+            ]
         }
         GitMode::Log => {
             let mut a: Vec<String> = vec![
@@ -584,9 +612,17 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
         }
     };
 
-    let receipt = format!("git_history {} @ {}", argv[2..].join(" "), receipt_path(&repo));
+    let receipt = format!(
+        "git_history {} @ {}",
+        argv[2..].join(" "),
+        receipt_path(&repo)
+    );
 
-    let out = match std::process::Command::new("git").args(&argv).current_dir(&repo).output() {
+    let out = match std::process::Command::new("git")
+        .args(&argv)
+        .current_dir(&repo)
+        .output()
+    {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return CheckResult::unreachable(receipt, "git is not installed here")
         }
@@ -617,7 +653,8 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
         GitMode::FileAtRev => {
             // `git show rev:path` returns real file content — line numbers here
             // are the same stable, meaningful thing file_contains reports.
-            let matches: Vec<(usize, String)> = split_lines(&stdout).into_iter()
+            let matches: Vec<(usize, String)> = split_lines(&stdout)
+                .into_iter()
                 .enumerate()
                 .filter(|(_, l)| rx.is_match(l))
                 .map(|(i, l)| (i + 1, l.to_string()))
@@ -632,15 +669,21 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
             // a coordinate in a list that reshuffles on its own. git log rows
             // carry no stable position at all, so the reply is the matched
             // lines with no index and NO locations to decompose.
-            let matched: Vec<&str> =
-                split_lines(&stdout).into_iter().filter(|l| rx.is_match(l)).collect();
+            let matched: Vec<&str> = split_lines(&stdout)
+                .into_iter()
+                .filter(|l| rx.is_match(l))
+                .collect();
             let mut lines: Vec<&str> = matched.iter().take(MAX_MATCH_LINES).copied().collect();
             let overflow;
             if matched.len() > MAX_MATCH_LINES {
                 overflow = format!("(+{} more)", matched.len() - MAX_MATCH_LINES);
                 lines.push(&overflow);
             }
-            let reply = if lines.is_empty() { String::new() } else { scrub(&lines.join("\n")) };
+            let reply = if lines.is_empty() {
+                String::new()
+            } else {
+                scrub(&lines.join("\n"))
+            };
             CheckResult::reply(reply, receipt, None)
         }
     }
@@ -674,8 +717,13 @@ mod tests {
         // gone" — that is how a check on a repo you do not have starts
         // manufacturing absences.
         let roots = no_roots();
-        let ctx = ExecContext { resolve_root: &roots };
-        let r = file_contains(&spec(r#"{"path":"a.rs","pattern":"x","project":"nope"}"#), &ctx);
+        let ctx = ExecContext {
+            resolve_root: &roots,
+        };
+        let r = file_contains(
+            &spec(r#"{"path":"a.rs","pattern":"x","project":"nope"}"#),
+            &ctx,
+        );
         assert_eq!(r.outcome, Outcome::Unreachable);
         assert!(r.reply.is_none());
     }
@@ -685,8 +733,13 @@ mod tests {
         let dir = tmpdir("absent");
         let d = dir.clone();
         let roots = move |_: &str| Some(d.clone());
-        let ctx = ExecContext { resolve_root: &roots };
-        let r = file_contains(&spec(r#"{"path":"nope.rs","pattern":"x","project":"p"}"#), &ctx);
+        let ctx = ExecContext {
+            resolve_root: &roots,
+        };
+        let r = file_contains(
+            &spec(r#"{"path":"nope.rs","pattern":"x","project":"p"}"#),
+            &ctx,
+        );
         assert_eq!(r.outcome, Outcome::Absent);
     }
 
@@ -697,8 +750,13 @@ mod tests {
         fs::write(dir.join("a.rs"), "fn main() {}\n").unwrap();
         let d = dir.clone();
         let roots = move |_: &str| Some(d.clone());
-        let ctx = ExecContext { resolve_root: &roots };
-        let r = file_contains(&spec(r#"{"path":"a.rs","pattern":"zzz","project":"p"}"#), &ctx);
+        let ctx = ExecContext {
+            resolve_root: &roots,
+        };
+        let r = file_contains(
+            &spec(r#"{"path":"a.rs","pattern":"zzz","project":"p"}"#),
+            &ctx,
+        );
         assert_eq!(r.outcome, Outcome::Reply);
         assert_eq!(r.reply.as_deref(), Some(""));
         assert_eq!(r.locations, None);
@@ -710,7 +768,9 @@ mod tests {
         fs::write(dir.join("a.rs"), "one\nTARGET\nthree\n").unwrap();
         let d = dir.clone();
         let roots = move |_: &str| Some(d.clone());
-        let ctx = ExecContext { resolve_root: &roots };
+        let ctx = ExecContext {
+            resolve_root: &roots,
+        };
         let s = spec(r#"{"path":"a.rs","pattern":"TARGET","project":"p"}"#);
 
         let before = file_contains(&s, &ctx);
@@ -734,8 +794,13 @@ mod tests {
         fs::write(dir.join("a.rs"), body).unwrap();
         let d = dir.clone();
         let roots = move |_: &str| Some(d.clone());
-        let ctx = ExecContext { resolve_root: &roots };
-        let r = file_contains(&spec(r#"{"path":"a.rs","pattern":"hit","project":"p"}"#), &ctx);
+        let ctx = ExecContext {
+            resolve_root: &roots,
+        };
+        let r = file_contains(
+            &spec(r#"{"path":"a.rs","pattern":"hit","project":"p"}"#),
+            &ctx,
+        );
 
         let reply = r.reply.unwrap();
         let locations = r.locations.unwrap();
@@ -752,7 +817,9 @@ mod tests {
         fs::write(dir.join("a.rs"), "x\n").unwrap();
         let d = dir.clone();
         let roots = move |_: &str| Some(d.clone());
-        let ctx = ExecContext { resolve_root: &roots };
+        let ctx = ExecContext {
+            resolve_root: &roots,
+        };
         let r = file_contains(
             &spec(r#"{"path":"a.rs","pattern":"[unclosed","mode":"regex","project":"p"}"#),
             &ctx,
@@ -784,8 +851,13 @@ mod tests {
         fs::write(dir.join("a.rs"), "one\r\ntwo\r\nTARGET\r\nfour\r\n").unwrap();
         let d = dir.clone();
         let roots = move |_: &str| Some(d.clone());
-        let ctx = ExecContext { resolve_root: &roots };
-        let r = file_contains(&spec(r#"{"path":"a.rs","pattern":"TARGET","project":"p"}"#), &ctx);
+        let ctx = ExecContext {
+            resolve_root: &roots,
+        };
+        let r = file_contains(
+            &spec(r#"{"path":"a.rs","pattern":"TARGET","project":"p"}"#),
+            &ctx,
+        );
         assert_eq!(r.locations, Some(vec![Location { line: 3 }]));
         // And the reply carries no stray carriage return.
         assert_eq!(r.reply.as_deref(), Some("TARGET"));
@@ -842,9 +914,17 @@ mod tests {
         fs::write(dir.join("conf"), "key = AKIAIOSFODNN7EXAMPLE\n").unwrap();
         let d = dir.clone();
         let roots = move |_: &str| Some(d.clone());
-        let ctx = ExecContext { resolve_root: &roots };
-        let r = file_contains(&spec(r#"{"path":"conf","pattern":"key","project":"p"}"#), &ctx);
-        assert_eq!(r.reply.as_deref(), Some("[redacted: reply matched aws_access_key]"));
+        let ctx = ExecContext {
+            resolve_root: &roots,
+        };
+        let r = file_contains(
+            &spec(r#"{"path":"conf","pattern":"key","project":"p"}"#),
+            &ctx,
+        );
+        assert_eq!(
+            r.reply.as_deref(),
+            Some("[redacted: reply matched aws_access_key]")
+        );
     }
 
     /// A body that changes on every request must not make a stable question
@@ -878,7 +958,10 @@ mod tests {
     #[test]
     fn both_declared_answers_ride_together() {
         let s = r#"{"url":"http://x","expect_status":200,"body_matches":"ok"}"#;
-        assert_eq!(reply_for(s, "all ok here"), "status 200\nbody_matches \"ok\": yes");
+        assert_eq!(
+            reply_for(s, "all ok here"),
+            "status 200\nbody_matches \"ok\": yes"
+        );
     }
 
     #[test]

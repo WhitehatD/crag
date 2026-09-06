@@ -22,9 +22,9 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use crag_core::store::{DeviceRoots, Store};
-use crag_core::spec::Spec;
 use crag_core::record::Binding;
+use crag_core::spec::Spec;
+use crag_core::store::{DeviceRoots, Store};
 use crag_core::{CheckDraft, Grade, Kind, Session, World};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -90,14 +90,17 @@ pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
 
     Ok(CALLS
         .iter()
-        .fold(Router::new().route("/health", get(health)), |r, (path, _)| match *path {
-            "/save" => r.route(path, post(save)),
-            "/attach" => r.route(path, post(attach)),
-            "/recall" => r.route(path, post(recall)),
-            "/report" => r.route(path, post(report)),
-            "/retire" => r.route(path, post(retire)),
-            other => unreachable!("no handler for declared call {other}"),
-        })
+        .fold(
+            Router::new().route("/health", get(health)),
+            |r, (path, _)| match *path {
+                "/save" => r.route(path, post(save)),
+                "/attach" => r.route(path, post(attach)),
+                "/recall" => r.route(path, post(recall)),
+                "/report" => r.route(path, post(report)),
+                "/retire" => r.route(path, post(retire)),
+                other => unreachable!("no handler for declared call {other}"),
+            },
+        )
         // Harness-internal, not one of §8's five — see the module doc.
         .route("/reconcile", post(reconcile))
         .with_state(engine))
@@ -211,9 +214,10 @@ async fn save(State(app): State<App>, Json(body): Json<SaveIn>) -> impl IntoResp
     let (mut accepted, mut rejected) = (Vec::new(), Vec::new());
     for item in body.checks {
         let claim = item.claim.clone();
-        match item.draft().and_then(|d| {
-            crag_core::attach(&conn, id, &d, Some(&app.device), &resolve, None)
-        }) {
+        match item
+            .draft()
+            .and_then(|d| crag_core::attach(&conn, id, &d, Some(&app.device), &resolve, None))
+        {
             Ok(check_id) => accepted.push(check_id),
             Err(e) => rejected.push(serde_json::json!({
                 "claim": claim, "reason": e.to_string()
@@ -245,11 +249,16 @@ async fn attach(State(app): State<App>, Json(body): Json<AttachIn>) -> impl Into
     let roots = DeviceRoots::load(app.roots.as_deref());
     let resolve = |p: &str| roots.resolve(&store, p);
 
-    match body
-        .check
-        .draft()
-        .and_then(|d| crag_core::attach(&conn, body.note_id, &d, Some(&app.device), &resolve, body.replaces))
-    {
+    match body.check.draft().and_then(|d| {
+        crag_core::attach(
+            &conn,
+            body.note_id,
+            &d,
+            Some(&app.device),
+            &resolve,
+            body.replaces,
+        )
+    }) {
         Ok(id) => Json(serde_json::json!({ "ok": true, "check_id": id })).into_response(),
         Err(e) => fail(e).into_response(),
     }
@@ -370,7 +379,11 @@ async fn report(State(app): State<App>, Json(body): Json<ReportIn>) -> impl Into
         body.check_id,
         lane_id,
         &result,
-        if body.witnessed { Grade::Witnessed } else { Grade::Reported },
+        if body.witnessed {
+            Grade::Witnessed
+        } else {
+            Grade::Reported
+        },
         &World::default(),
         &Session::default(),
     ) {
@@ -458,8 +471,16 @@ async fn reconcile(State(app): State<App>, Json(body): Json<ReconcileIn>) -> imp
         // been asked.
         let mut repo_ok = true;
         for id in &repo.check_ids {
-            let Some(check) = checks.iter().find(|c| c.id == *id) else { continue };
-            match crag_core::ask_and_record_locked(&store, &app.write, &resolver, &app.device, check) {
+            let Some(check) = checks.iter().find(|c| c.id == *id) else {
+                continue;
+            };
+            match crag_core::ask_and_record_locked(
+                &store,
+                &app.write,
+                &resolver,
+                &app.device,
+                check,
+            ) {
                 Ok(Some(recorded)) => {
                     // `same` is the promise being kept; `baseline` is a
                     // question asked once with nothing to compare yet.
@@ -516,7 +537,10 @@ fn binding_for_check(app: &Engine, check_id: i64) -> Result<Binding> {
         .and_then(|c| c.spec.project().map(str::to_string));
     let roots = DeviceRoots::load(app.roots.as_deref());
     let root = project.as_deref().and_then(|p| roots.resolve(&store, p));
-    Ok(Binding { existing, desc: crag_core::standing_binding(root.as_deref()) })
+    Ok(Binding {
+        existing,
+        desc: crag_core::standing_binding(root.as_deref()),
+    })
 }
 
 #[cfg(test)]
@@ -524,8 +548,8 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
-    use std::path::Path;
     use http_body_util::BodyExt;
+    use std::path::Path;
     use tower::ServiceExt;
 
     /// A ledger plus a directory a check can genuinely read, wired together
@@ -592,11 +616,19 @@ mod tests {
         let h = post(&app, "/save", serde_json::json!({"story": "x"})).await;
         assert!(h["ok"].as_bool().unwrap());
 
-        let req = Request::builder().uri("/health").body(Body::empty()).unwrap();
+        let req = Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let calls: Vec<&str> = v["calls"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+        let calls: Vec<&str> = v["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap())
+            .collect();
         assert_eq!(calls, vec!["save", "attach", "recall", "report", "retire"]);
     }
 
@@ -628,7 +660,10 @@ mod tests {
             }]}),
         )
         .await;
-        assert!(second["news"].as_array().unwrap().is_empty(), "`same` is not news: {second}");
+        assert!(
+            second["news"].as_array().unwrap().is_empty(),
+            "`same` is not news: {second}"
+        );
 
         // Now it moves, and the very next reconcile says so.
         std::fs::write(&file, "gone now\n").unwrap();

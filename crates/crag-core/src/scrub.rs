@@ -23,11 +23,20 @@ fn patterns() -> &'static [(&'static str, Regex)] {
             ("stripe_live_key", r"\bsk_live_[0-9a-zA-Z]{16,}\b"),
             ("stripe_live_key_alt", r"\bpk_live_[0-9a-zA-Z]{16,}\b"),
             ("github_pat", r"\bgh[pousr]_[0-9A-Za-z]{20,}\b"),
-            ("github_fine_grained_pat", r"\bgithub_pat_[0-9A-Za-z_]{20,}\b"),
+            (
+                "github_fine_grained_pat",
+                r"\bgithub_pat_[0-9A-Za-z_]{20,}\b",
+            ),
             ("private_key_block", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-            ("generic_password_assign", r"(?i)\bpassword\s*=\s*['\x22]?\S{6,}"),
+            (
+                "generic_password_assign",
+                r"(?i)\bpassword\s*=\s*['\x22]?\S{6,}",
+            ),
             ("slack_token", r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
-            ("bearer_token_inline", r"\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*\b"),
+            (
+                "bearer_token_inline",
+                r"\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*\b",
+            ),
             ("openai_key", r"\bsk-[A-Za-z0-9]{20,}\b"),
             ("anthropic_key", r"\bsk-ant-[A-Za-z0-9_-]{20,}\b"),
         ]
@@ -101,7 +110,10 @@ mod tests {
         // Multi-byte characters must not panic the slice or miscount the
         // overflow. 10 chars of 3 bytes each, capped at 4.
         let text = "日".repeat(10);
-        assert_eq!(scrub_capped(&text, 4), format!("{}… (+6 chars)", "日".repeat(4)));
+        assert_eq!(
+            scrub_capped(&text, 4),
+            format!("{}… (+6 chars)", "日".repeat(4))
+        );
     }
 
     #[test]

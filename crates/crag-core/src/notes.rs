@@ -133,12 +133,16 @@ pub fn attach(
     let mut spec = draft.spec.clone();
     if matches!(draft.kind, Kind::FileContains | Kind::ConfigKey)
         && spec.project().is_none()
-        && spec.str("path").is_some_and(|p| !crate::author::is_device_path(p))
+        && spec
+            .str("path")
+            .is_some_and(|p| !crate::author::is_device_path(p))
     {
         let note_project: Option<String> = conn
-            .query_row("SELECT project FROM insights WHERE id = ?1", params![insight_id], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT project FROM insights WHERE id = ?1",
+                params![insight_id],
+                |r| r.get(0),
+            )
             .ok()
             .flatten();
         if let (Some(project), Some(obj)) = (note_project, spec.0.as_object_mut()) {
@@ -181,7 +185,10 @@ pub fn attach(
         Kind::Port => {
             let host = spec.str("host").unwrap_or_default();
             (
-                format!("port:{host}:{}", spec.0.get("port").and_then(|p| p.as_u64()).unwrap_or(0)),
+                format!(
+                    "port:{host}:{}",
+                    spec.0.get("port").and_then(|p| p.as_u64()).unwrap_or(0)
+                ),
                 crate::author::is_device_host(host),
             )
         }
@@ -190,9 +197,7 @@ pub fn attach(
             false,
         ),
         Kind::GitHistory => (format!("git:{}", reads[0]), false),
-        Kind::CommandOutput | Kind::Judged => {
-            (format!("declared:{}", reads.join("|")), false)
-        }
+        Kind::CommandOutput | Kind::Judged => (format!("declared:{}", reads.join("|")), false),
     };
 
     // Not a rejection: a check naming a device-absolute path is exactly right
@@ -300,7 +305,11 @@ pub fn recall(
         ranks.iter().cloned().fold(f64::INFINITY, f64::min),
         ranks.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
     );
-    let span = if (hi - lo).abs() < f64::EPSILON { 1.0 } else { hi - lo };
+    let span = if (hi - lo).abs() < f64::EPSILON {
+        1.0
+    } else {
+        hi - lo
+    };
 
     Ok(raw
         .into_iter()
@@ -344,7 +353,10 @@ mod tests {
         // drop out under the same rule as any other one-letter token.
         assert_eq!(fts_query("NEAR(a b)"), "\"NEAR\"");
         assert_eq!(fts_query("foo AND bar"), "\"foo\" OR \"AND\" OR \"bar\"");
-        assert_eq!(fts_query(r#"say "hi" to me"#), "\"say\" OR \"hi\" OR \"to\" OR \"me\"");
+        assert_eq!(
+            fts_query(r#"say "hi" to me"#),
+            "\"say\" OR \"hi\" OR \"to\" OR \"me\""
+        );
         assert_eq!(fts_query("project:crag"), "\"project\" OR \"crag\"");
         assert_eq!(fts_query("a - b"), "", "single characters carry no signal");
         assert_eq!(fts_query("a - bb"), "\"bb\"");
@@ -354,7 +366,10 @@ mod tests {
 
     #[test]
     fn hyphens_and_underscores_survive_as_one_term() {
-        assert_eq!(fts_query("read-surface gate_v2"), "\"read-surface\" OR \"gate_v2\"");
+        assert_eq!(
+            fts_query("read-surface gate_v2"),
+            "\"read-surface\" OR \"gate_v2\""
+        );
     }
 
     fn ledger(tag: &str) -> Connection {
@@ -382,7 +397,11 @@ mod tests {
 
     fn stored_spec(conn: &Connection, check_id: i64) -> serde_json::Value {
         let raw: String = conn
-            .query_row("SELECT spec_json FROM checks WHERE id = ?1", params![check_id], |r| r.get(0))
+            .query_row(
+                "SELECT spec_json FROM checks WHERE id = ?1",
+                params![check_id],
+                |r| r.get(0),
+            )
             .unwrap();
         serde_json::from_str(&raw).unwrap()
     }
@@ -394,9 +413,15 @@ mod tests {
     fn a_relative_path_inherits_the_notes_project() {
         let conn = ledger("inherit");
         let id = save_note(&conn, "a story", Some("crag"), "decision", None, None).unwrap();
-        let check =
-            attach(&conn, id, &file_check("crates/crag/src/main.rs", None), None, &|_| None, None)
-                .unwrap();
+        let check = attach(
+            &conn,
+            id,
+            &file_check("crates/crag/src/main.rs", None),
+            None,
+            &|_| None,
+            None,
+        )
+        .unwrap();
         assert_eq!(stored_spec(&conn, check)["project"], "crag");
     }
 
@@ -425,9 +450,15 @@ mod tests {
         // Stamping one in would imply a portability it does not have.
         let conn = ledger("absolute");
         let id = save_note(&conn, "a story", Some("crag"), "decision", None, None).unwrap();
-        let check =
-            attach(&conn, id, &file_check(r"D:\playground\crag\x.txt", None), None, &|_| None, None)
-                .unwrap();
+        let check = attach(
+            &conn,
+            id,
+            &file_check(r"D:\playground\crag\x.txt", None),
+            None,
+            &|_| None,
+            None,
+        )
+        .unwrap();
         assert!(stored_spec(&conn, check).get("project").is_none());
     }
 
@@ -435,8 +466,15 @@ mod tests {
     fn a_note_with_no_project_stamps_nothing() {
         let conn = ledger("noproject");
         let id = save_note(&conn, "a story", None, "decision", None, None).unwrap();
-        let check =
-            attach(&conn, id, &file_check("src/lib.rs", None), None, &|_| None, None).unwrap();
+        let check = attach(
+            &conn,
+            id,
+            &file_check("src/lib.rs", None),
+            None,
+            &|_| None,
+            None,
+        )
+        .unwrap();
         assert!(stored_spec(&conn, check).get("project").is_none());
     }
 
@@ -459,13 +497,21 @@ mod tests {
         let id = save_note(&conn, "a story", Some("crag"), "decision", None, None).unwrap();
         let resolve = |p: &str| (p == "crag").then(|| repo.clone());
 
-        let stamped =
-            attach(&conn, id, &file_check("crates/crag-core/src/notes.rs", None), None, &resolve, None)
-                .unwrap();
+        let stamped = attach(
+            &conn,
+            id,
+            &file_check("crates/crag-core/src/notes.rs", None),
+            None,
+            &resolve,
+            None,
+        )
+        .unwrap();
         let fp: String = conn
-            .query_row("SELECT substrate_fp FROM checks WHERE id = ?1", params![stamped], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT substrate_fp FROM checks WHERE id = ?1",
+                params![stamped],
+                |r| r.get(0),
+            )
             .unwrap();
 
         // `file:{anchor}:{relative}` — decomposed — rather than the fused
@@ -478,11 +524,21 @@ mod tests {
         // And the control: the same path with no project resolvable falls
         // back to the fused form. That is the state every one of those
         // `no_vantage` checks was stuck in.
-        let fused =
-            attach(&conn, id, &file_check("crates/crag-core/src/reader.rs", None), None, &|_| None, None)
-                .unwrap();
+        let fused = attach(
+            &conn,
+            id,
+            &file_check("crates/crag-core/src/reader.rs", None),
+            None,
+            &|_| None,
+            None,
+        )
+        .unwrap();
         let fp: String = conn
-            .query_row("SELECT substrate_fp FROM checks WHERE id = ?1", params![fused], |r| r.get(0))
+            .query_row(
+                "SELECT substrate_fp FROM checks WHERE id = ?1",
+                params![fused],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(fp, "file:crates/crag-core/src/reader.rs");
     }

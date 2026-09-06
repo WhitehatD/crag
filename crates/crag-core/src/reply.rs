@@ -270,14 +270,26 @@ mod tests {
 
     #[test]
     fn unreachable_and_absent_never_compare() {
-        let prev = PreviousResult { outcome: Outcome::Reply, reply: Some("x".into()) };
-        assert_eq!(derive_state(Outcome::Unreachable, None, Some(&prev)), State::NotOnThisMachine);
-        assert_eq!(derive_state(Outcome::Absent, None, Some(&prev)), State::Gone);
+        let prev = PreviousResult {
+            outcome: Outcome::Reply,
+            reply: Some("x".into()),
+        };
+        assert_eq!(
+            derive_state(Outcome::Unreachable, None, Some(&prev)),
+            State::NotOnThisMachine
+        );
+        assert_eq!(
+            derive_state(Outcome::Absent, None, Some(&prev)),
+            State::Gone
+        );
     }
 
     #[test]
     fn first_answer_is_a_baseline_not_a_same() {
-        assert_eq!(derive_state(Outcome::Reply, Some("x"), None), State::Baseline);
+        assert_eq!(
+            derive_state(Outcome::Reply, Some("x"), None),
+            State::Baseline
+        );
     }
 
     #[test]
@@ -286,16 +298,31 @@ mod tests {
         // REPLY, an absence happened in between and nobody observed continuity
         // across it.
         for gap in [Outcome::Absent, Outcome::Unreachable] {
-            let prev = PreviousResult { outcome: gap, reply: None };
-            assert_eq!(derive_state(Outcome::Reply, Some("x"), Some(&prev)), State::Baseline);
+            let prev = PreviousResult {
+                outcome: gap,
+                reply: None,
+            };
+            assert_eq!(
+                derive_state(Outcome::Reply, Some("x"), Some(&prev)),
+                State::Baseline
+            );
         }
     }
 
     #[test]
     fn same_and_different_compare_canonical_forms() {
-        let prev = PreviousResult { outcome: Outcome::Reply, reply: Some("a\nb".into()) };
-        assert_eq!(derive_state(Outcome::Reply, Some("a\r\nb"), Some(&prev)), State::Same);
-        assert_eq!(derive_state(Outcome::Reply, Some("a\nc"), Some(&prev)), State::Different);
+        let prev = PreviousResult {
+            outcome: Outcome::Reply,
+            reply: Some("a\nb".into()),
+        };
+        assert_eq!(
+            derive_state(Outcome::Reply, Some("a\r\nb"), Some(&prev)),
+            State::Same
+        );
+        assert_eq!(
+            derive_state(Outcome::Reply, Some("a\nc"), Some(&prev)),
+            State::Different
+        );
     }
 
     #[test]
@@ -323,7 +350,13 @@ mod tests {
 
     #[test]
     fn an_empty_reply_is_a_reply_and_can_be_same() {
-        let prev = PreviousResult { outcome: Outcome::Reply, reply: Some(String::new()) };
-        assert_eq!(derive_state(Outcome::Reply, Some(""), Some(&prev)), State::Same);
+        let prev = PreviousResult {
+            outcome: Outcome::Reply,
+            reply: Some(String::new()),
+        };
+        assert_eq!(
+            derive_state(Outcome::Reply, Some(""), Some(&prev)),
+            State::Same
+        );
     }
 }

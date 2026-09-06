@@ -100,7 +100,8 @@ pub fn all(conn: &Connection) -> Result<Vec<Sighting>> {
 
 /// One pair, or `None` if that event has never been seen from that harness.
 pub fn find<'a>(all: &'a [Sighting], harness: &str, event: &str) -> Option<&'a Sighting> {
-    all.iter().find(|s| s.harness == harness && s.event == event)
+    all.iter()
+        .find(|s| s.harness == harness && s.event == event)
 }
 
 #[cfg(test)]
@@ -116,8 +117,16 @@ mod tests {
     #[test]
     fn a_first_sighting_starts_the_tally() {
         let conn = ledger();
-        record(&conn, "cursor", "prompt", true, Some("/repo"), Some("s1"), "2026-09-05T00:00:00Z")
-            .unwrap();
+        record(
+            &conn,
+            "cursor",
+            "prompt",
+            true,
+            Some("/repo"),
+            Some("s1"),
+            "2026-09-05T00:00:00Z",
+        )
+        .unwrap();
         let got = all(&conn).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].seen, 1);
@@ -131,13 +140,24 @@ mod tests {
         // A tally, not a log: a thousand sessions must not be a thousand rows.
         let conn = ledger();
         for i in 0..50 {
-            record(&conn, "codex", "post-tool", true, Some("/r"), None, &format!("t{i:02}"))
-                .unwrap();
+            record(
+                &conn,
+                "codex",
+                "post-tool",
+                true,
+                Some("/r"),
+                None,
+                &format!("t{i:02}"),
+            )
+            .unwrap();
         }
         let got = all(&conn).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].seen, 50);
-        assert_eq!(got[0].first_seen_at, "t00", "the first sighting is never overwritten");
+        assert_eq!(
+            got[0].first_seen_at, "t00",
+            "the first sighting is never overwritten"
+        );
         assert_eq!(got[0].last_seen_at, "t49");
     }
 
@@ -169,7 +189,16 @@ mod tests {
     #[test]
     fn a_later_payload_without_a_cwd_does_not_erase_the_last_one() {
         let conn = ledger();
-        record(&conn, "codex", "prompt", true, Some("/repo"), Some("s1"), "t1").unwrap();
+        record(
+            &conn,
+            "codex",
+            "prompt",
+            true,
+            Some("/repo"),
+            Some("s1"),
+            "t1",
+        )
+        .unwrap();
         record(&conn, "codex", "prompt", true, None, None, "t2").unwrap();
         let got = all(&conn).unwrap();
         assert_eq!(got[0].last_cwd.as_deref(), Some("/repo"));

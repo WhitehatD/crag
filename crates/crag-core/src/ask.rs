@@ -28,7 +28,11 @@ pub struct CachedRoots<'a> {
 
 impl<'a> CachedRoots<'a> {
     pub fn new(store: &'a Store, device: DeviceRoots) -> Self {
-        Self { store, device, cache: RefCell::new(HashMap::new()) }
+        Self {
+            store,
+            device,
+            cache: RefCell::new(HashMap::new()),
+        }
     }
 }
 
@@ -38,7 +42,9 @@ impl ResolveRoot for CachedRoots<'_> {
             return hit.clone();
         }
         let resolved = self.device.resolve(self.store, project);
-        self.cache.borrow_mut().insert(project.to_string(), resolved.clone());
+        self.cache
+            .borrow_mut()
+            .insert(project.to_string(), resolved.clone());
         resolved
     }
 }
@@ -54,7 +60,9 @@ impl ResolveRoot for CachedRoots<'_> {
 /// slow part (a filesystem stat, a `git log` shell-out, an HTTP round trip)
 /// OUTSIDE that lock, and take it only for the indivisible insert.
 pub fn ask(resolver: &CachedRoots<'_>, check: &Check) -> Option<CheckResult> {
-    let ctx = ExecContext { resolve_root: resolver };
+    let ctx = ExecContext {
+        resolve_root: resolver,
+    };
     Some(match check.kind {
         Kind::FileContains => reader::file_contains(&check.spec, &ctx),
         Kind::ConfigKey => reader::config_key(&check.spec, &ctx),
@@ -85,7 +93,11 @@ pub fn record(
     let binding = Binding {
         existing: store.lanes_for(check.id)?.first().map(|l| l.id),
         desc: crate::standing_binding(
-            check.spec.project().and_then(|p| resolver.root_for(p)).as_deref(),
+            check
+                .spec
+                .project()
+                .and_then(|p| resolver.root_for(p))
+                .as_deref(),
         ),
     };
     let lane_id = lane_for(conn, check.id, device, &binding)?;
@@ -115,7 +127,9 @@ pub fn ask_and_record(
     device: &str,
     check: &Check,
 ) -> Result<Option<Recorded>> {
-    let Some(result) = ask(resolver, check) else { return Ok(None) };
+    let Some(result) = ask(resolver, check) else {
+        return Ok(None);
+    };
     record(store, conn, resolver, device, check, &result).map(Some)
 }
 
@@ -136,7 +150,9 @@ pub fn ask_and_record_locked(
     device: &str,
     check: &Check,
 ) -> Result<Option<Recorded>> {
-    let Some(result) = ask(resolver, check) else { return Ok(None) };
+    let Some(result) = ask(resolver, check) else {
+        return Ok(None);
+    };
     let conn = write.lock().unwrap_or_else(|e| e.into_inner());
     record(store, &conn, resolver, device, check, &result).map(Some)
 }
@@ -204,16 +220,14 @@ pub fn deliver_checks_locked(
     Ok(out)
 }
 
-fn standing_of(
-    store: &Store,
-    conn: &Connection,
-    device: &str,
-    check: &Check,
-) -> Result<Standing> {
+fn standing_of(store: &Store, conn: &Connection, device: &str, check: &Check) -> Result<Standing> {
     // This device's lane if it has one, else whichever lane exists: a check
     // answered on another machine is still an answer worth showing.
     let lanes = store.lanes_for(check.id)?;
-    let lane = lanes.iter().find(|l| l.device_id == device).or(lanes.first());
+    let lane = lanes
+        .iter()
+        .find(|l| l.device_id == device)
+        .or(lanes.first());
     let latest = match lane {
         Some(l) => latest_row(conn, l.id)?,
         None => None,
@@ -228,7 +242,14 @@ fn standing_of(
         label: check.label.clone(),
         kind: check.kind.as_str(),
         state,
-        reply: reply.map(|r| r.lines().next().unwrap_or_default().chars().take(120).collect()),
+        reply: reply.map(|r| {
+            r.lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(120)
+                .collect()
+        }),
         ran_at,
     })
 }
@@ -242,7 +263,9 @@ fn latest_row(
           WHERE check_lane_id = ?1 ORDER BY seq DESC LIMIT 1",
     )?;
     let mut rows = stmt.query([lane_id])?;
-    let Some(row) = rows.next()? else { return Ok(None) };
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
     let state: String = row.get(0)?;
     let state = State::parse(&state).map_or("unknown", State::as_str);
     Ok(Some((state, row.get(1)?, row.get(2)?)))
@@ -312,8 +335,24 @@ mod tests {
         // exists to prevent.
         let bed = bed("delivery");
         let conn = Connection::open(&bed.db).unwrap();
-        let id = save_note(&conn, "the daemon is loopback only", Some("crag"), "decision", None, None).unwrap();
-        crate::attach(&conn, id, &draft(&bed, "does it still say loopback"), Some("dev"), &no_roots, None).unwrap();
+        let id = save_note(
+            &conn,
+            "the daemon is loopback only",
+            Some("crag"),
+            "decision",
+            None,
+            None,
+        )
+        .unwrap();
+        crate::attach(
+            &conn,
+            id,
+            &draft(&bed, "does it still say loopback"),
+            Some("dev"),
+            &no_roots,
+            None,
+        )
+        .unwrap();
         drop(conn);
 
         // Nothing has ever been asked, so no result exists yet.
@@ -325,7 +364,10 @@ mod tests {
 
         let first = ask_all(&bed, id);
         assert_eq!(first.len(), 1);
-        assert_eq!(first[0].state, "baseline", "first delivery establishes the baseline");
+        assert_eq!(
+            first[0].state, "baseline",
+            "first delivery establishes the baseline"
+        );
         assert!(first[0].reply.as_deref().unwrap().contains("loopback"));
 
         // Deliver again with the world unchanged: the promise is being kept.
@@ -342,7 +384,11 @@ mod tests {
         assert_eq!(after[0].state, "different");
 
         std::fs::remove_file(&bed.file).unwrap();
-        assert_eq!(ask_all(&bed, id)[0].state, "gone", "now it is actually absent");
+        assert_eq!(
+            ask_all(&bed, id)[0].state,
+            "gone",
+            "now it is actually absent"
+        );
 
         // And back: the first reply after an absence is a BASELINE, never a
         // `same`. Comparing across the gap would assert a continuity nobody
@@ -359,19 +405,31 @@ mod tests {
         let bed = bed("one-lane");
         let conn = Connection::open(&bed.db).unwrap();
         let id = save_note(&conn, "a note", Some("crag"), "decision", None, None).unwrap();
-        crate::attach(&conn, id, &draft(&bed, "claim"), Some("dev"), &no_roots, None).unwrap();
+        crate::attach(
+            &conn,
+            id,
+            &draft(&bed, "claim"),
+            Some("dev"),
+            &no_roots,
+            None,
+        )
+        .unwrap();
         drop(conn);
 
         for _ in 0..5 {
             ask_all(&bed, id);
         }
         let conn = Connection::open(&bed.db).unwrap();
-        let lanes: i64 =
-            conn.query_row("SELECT COUNT(*) FROM check_lanes", [], |r| r.get(0)).unwrap();
-        let results: i64 =
-            conn.query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0)).unwrap();
+        let lanes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM check_lanes", [], |r| r.get(0))
+            .unwrap();
+        let results: i64 = conn
+            .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
+            .unwrap();
         let seqs: i64 = conn
-            .query_row("SELECT COUNT(DISTINCT seq) FROM check_results", [], |r| r.get(0))
+            .query_row("SELECT COUNT(DISTINCT seq) FROM check_results", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(lanes, 1, "one lane, however often it is delivered");
         assert_eq!(results, 5);
@@ -418,8 +476,15 @@ mod tests {
     fn a_note_with_no_checks_delivers_nothing_and_does_not_fail() {
         let bed = bed("bare");
         let conn = Connection::open(&bed.db).unwrap();
-        let id = save_note(&conn, "a story nobody wrote a question about", Some("crag"), "decision", None, None)
-            .unwrap();
+        let id = save_note(
+            &conn,
+            "a story nobody wrote a question about",
+            Some("crag"),
+            "decision",
+            None,
+            None,
+        )
+        .unwrap();
         drop(conn);
         assert!(ask_all(&bed, id).is_empty());
     }
@@ -429,7 +494,15 @@ mod tests {
         let bed = bed("retired");
         let conn = Connection::open(&bed.db).unwrap();
         let id = save_note(&conn, "a note", Some("crag"), "decision", None, None).unwrap();
-        let check = crate::attach(&conn, id, &draft(&bed, "claim"), Some("dev"), &no_roots, None).unwrap();
+        let check = crate::attach(
+            &conn,
+            id,
+            &draft(&bed, "claim"),
+            Some("dev"),
+            &no_roots,
+            None,
+        )
+        .unwrap();
         drop(conn);
 
         ask_all(&bed, id);
@@ -437,7 +510,10 @@ mod tests {
         crate::retire_check(&conn, check).unwrap();
         drop(conn);
 
-        assert!(ask_all(&bed, id).is_empty(), "retired is never offered again");
+        assert!(
+            ask_all(&bed, id).is_empty(),
+            "retired is never offered again"
+        );
         let n: i64 = Connection::open(&bed.db)
             .unwrap()
             .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
@@ -451,10 +527,22 @@ mod tests {
         // that pasted a whole matched region into a prompt would bury the note
         // it was meant to qualify.
         let bed = bed("first-line");
-        std::fs::write(&bed.file, "loopback here\n".to_string() + &"x\n".repeat(500)).unwrap();
+        std::fs::write(
+            &bed.file,
+            "loopback here\n".to_string() + &"x\n".repeat(500),
+        )
+        .unwrap();
         let conn = Connection::open(&bed.db).unwrap();
         let id = save_note(&conn, "a note", Some("crag"), "decision", None, None).unwrap();
-        crate::attach(&conn, id, &draft(&bed, "claim"), Some("dev"), &no_roots, None).unwrap();
+        crate::attach(
+            &conn,
+            id,
+            &draft(&bed, "claim"),
+            Some("dev"),
+            &no_roots,
+            None,
+        )
+        .unwrap();
         drop(conn);
 
         let got = ask_all(&bed, id);

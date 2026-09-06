@@ -33,8 +33,9 @@ pub use ask::{
     ask_and_record, ask_and_record_locked, deliver_checks, deliver_checks_locked, CachedRoots,
 };
 pub use author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
-pub use identity::{anchor_for, changed_since, decompose, device_id, head_commit, lane_binding,
-                   standing_binding};
+pub use identity::{
+    anchor_for, changed_since, decompose, device_id, head_commit, lane_binding, standing_binding,
+};
 pub use notes::{attach, recall, save_note, CheckDraft, Hit};
 pub use occasion::{occasions_for_lane, run_length, Attempt, Occasion, UNSETTLED_RUN};
 pub use record::{lane_for, record_result, retire_check, Binding, Grade, Session, World};
