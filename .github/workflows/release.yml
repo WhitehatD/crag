@@ -1,452 +1,161 @@
 name: Release
 
-# Fully automated release pipeline with auto-patch-bump on every push.
+# Ships the Rust binary to GitHub Releases. Replaces the npm auto-bump-and-
+# publish pipeline this repo had before the 2026-09-06 cutover — that shape
+# fit an ecosystem where every push is a patch; a single native binary is a
+# deliberate artifact, so this triggers on a human-pushed tag, not on push.
 #
-# Trigger: every push to master (except auto-bump commits, which carry [skip ci]).
-# Behavior:
-#   1. Run all gates + test suite on Ubuntu (fast path)
-#   2. Read package.json version
-#   3. Ask the npm registry if that version is already published
-#   4a. If NEW — proceed directly to publish
-#   4b. If already published — auto-bump patch, commit with [skip ci],
-#       push back to master, then proceed to publish with the bumped version
-#   5. Publish to npm with SLSA provenance (--access=public for the scoped pkg)
-#   6. Create annotated git tag vX.Y.Z
-#   7. Create GitHub release with notes from CHANGELOG.md
+# Trigger: `git tag v25.0.0 && git push origin v25.0.0` (or workflow_dispatch
+# with an explicit tag, for a re-run).
 #
-# Result: every push that contains real code changes ships a new patch
-# version to npm. If you want a minor/major bump, run `npm run release:minor`
-# or `npm run release:major` locally before pushing — the workflow respects
-# an explicit bump and does not auto-bump on top of it.
+# Four native targets — no cross-compilation toolchain, each build runs on
+# the OS it targets:
+#   x86_64-pc-windows-msvc    windows-latest
+#   x86_64-unknown-linux-gnu  ubuntu-latest
+#   x86_64-apple-darwin       macos-13
+#   aarch64-apple-darwin      macos-14
 #
-# Secrets required:
-#   NPM_TOKEN — granular access token with bypass-2FA, published to `@whitehatd/crag`
-#
-# To opt out of auto-bump for a specific push (e.g. docs-only changes you
-# don't want shipped), put `crag:skip-release` on its own line in the
-# commit body. We use a distinctive marker (not [skip release]) because
-# commit bodies may legitimately mention the latter in prose.
+# Each asset is `crag-<tag>-<target>.{zip,tar.gz}` plus a per-target
+# `.sha256`. The release also gets one `checksums.txt` covering every asset,
+# for a single copy-paste verification step in install docs.
 
 on:
   push:
-    branches: [master, main]
+    tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
-      force_publish:
-        description: 'Force publish even if version appears already published (use carefully)'
-        required: false
-        type: boolean
-        default: false
-
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+      tag:
+        description: "Tag to build and release (must already exist)"
+        required: true
 
 permissions:
-  contents: write    # create git tags + GitHub releases
-  id-token: write    # npm provenance (SLSA attestation via GitHub OIDC)
-  packages: write    # (future: GitHub Packages publish)
+  contents: write
 
 jobs:
-  gates:
-    name: Run gates + tests
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.final_version.outputs.version }}
-      should_publish: ${{ steps.check.outputs.should_publish }}
-      skipped: ${{ steps.skip_check.outputs.skipped }}
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+          - os: macos-13
+            target: x86_64-apple-darwin
+            ext: tar.gz
+          - os: macos-14
+            target: aarch64-apple-darwin
+            ext: tar.gz
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
-          fetch-depth: 0
-          # Need write access so we can push the auto-bump commit back to master.
-          # The default GITHUB_TOKEN has this when `permissions: contents: write` is set.
-          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: ${{ inputs.tag || github.ref }}
 
-      # Opt-out marker: put `crag:skip-release` on its OWN line in the commit
-      # body to tell this workflow not to publish. We intentionally use a
-      # distinctive marker (not the common "[skip release]" string) because
-      # feature commits may legitimately mention "[skip release]" in prose
-      # when documenting the marker itself.
-      - name: Check for crag:skip-release marker
-        id: skip_check
-        shell: bash
-        run: |
-          if git log -1 --pretty=%B | grep -qxE '[[:space:]]*crag:skip-release[[:space:]]*'; then
-            echo "::notice::Commit contains 'crag:skip-release' line — skipping publish"
-            echo "skipped=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skipped=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v5
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
+          targets: ${{ matrix.target }}
 
-      - name: Run syntax checks
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }} -p crag
+
+      - name: Resolve tag
+        id: tag
+        shell: bash
+        run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Package (zip, Windows)
+        if: matrix.ext == 'zip'
         shell: bash
         run: |
-          set -e
-          for f in bin/crag.js src/cli.js src/commands/*.js src/workspace/*.js src/governance/*.js src/compile/*.js src/update/*.js src/analyze/*.js; do
-            node --check "$f"
-          done
+          set -euo pipefail
+          stage="crag-${{ steps.tag.outputs.tag }}-${{ matrix.target }}"
+          mkdir "$stage"
+          cp "target/${{ matrix.target }}/release/crag.exe" "$stage/"
+          cp README.md LICENSE NOTICE "$stage/"
+          7z a "$stage.zip" "$stage" >/dev/null
+          sha256sum "$stage.zip" > "$stage.zip.sha256"
 
-      # CLI smoke tests. Intentionally does NOT include full `crag audit` —
-      # it verifies a consumer's installed environment (.claude/hooks/,
-      # compiled AI configs) and is meaningless on a bare CI runner. CI
-      # validates *source code*; environment gates are for developer machines.
-      - name: Run CLI smoke tests
-        env:
-          CRAG_NO_UPDATE_CHECK: '1'
-        run: |
-          node bin/crag.js help > /dev/null
-          node bin/crag.js version
-          node bin/crag.js analyze --dry-run > /dev/null
-          node bin/crag.js workspace --json > /dev/null
-
-      - name: Run test suite
-        run: node test/all.js
-
-      - name: Smoke test compile
-        shell: bash
-        env:
-          CRAG_NO_UPDATE_CHECK: '1'
-        run: |
-          node bin/crag.js compile
-          # AGENTS.md is the only target (must match test.yml) — it exists
-          # and was left untouched (it's the source, not a derived
-          # artifact). There is no --target flag anymore (see
-          # src/commands/compile.js's header).
-          test -f AGENTS.md
-          echo "AGENTS.md-canonical compile shape verified."
-
-      - name: Read package.json version
-        id: pkg
+      - name: Package (tar.gz, Unix)
+        if: matrix.ext == 'tar.gz'
         shell: bash
         run: |
-          VERSION=$(node -p "require('./package.json').version")
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "package version: $VERSION"
+          set -euo pipefail
+          stage="crag-${{ steps.tag.outputs.tag }}-${{ matrix.target }}"
+          mkdir "$stage"
+          cp "target/${{ matrix.target }}/release/crag" "$stage/"
+          cp README.md LICENSE NOTICE "$stage/"
+          tar -czf "$stage.tar.gz" "$stage"
+          shasum -a 256 "$stage.tar.gz" > "$stage.tar.gz.sha256"
 
-      - name: Auto-bump patch if version already on npm
-        id: autobump
-        if: steps.skip_check.outputs.skipped != 'true'
-        shell: bash
-        run: |
-          VERSION="${{ steps.pkg.outputs.version }}"
-          PKG_NAME=$(node -p "require('./package.json').name")
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crag-${{ matrix.target }}
+          path: |
+            crag-*.zip
+            crag-*.zip.sha256
+            crag-*.tar.gz
+            crag-*.tar.gz.sha256
+          if-no-files-found: error
 
-          # Skip auto-bump if this push already IS an auto-bump commit.
-          # Without this guard, the bump commit could re-trigger the workflow
-          # (though [skip ci] should prevent it — belt and suspenders).
-          LAST_MSG=$(git log -1 --pretty=%B)
-          if echo "$LAST_MSG" | grep -qE '^chore: auto-release v' || echo "$LAST_MSG" | grep -q '\[skip ci\]'; then
-            echo "Head is already an auto-bump commit — no further action"
-            echo "bumped=false" >> "$GITHUB_OUTPUT"
-            echo "final_version=$VERSION" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          echo "Checking if $PKG_NAME@$VERSION is already on npm..."
-          if npm view "$PKG_NAME@$VERSION" version >/dev/null 2>&1; then
-            # Prerelease-aware bump: a version carrying a "-" suffix (e.g.
-            # 1.0.0-alpha.1) is in an alpha/beta/rc series. Auto-bumping
-            # `patch` on top of that would silently jump 1.0.0-alpha.1 ->
-            # 1.0.1, abandoning the prerelease line. Instead bump the
-            # prerelease's own counter (alpha.1 -> alpha.2) so the series
-            # stays a series until a maintainer explicitly runs
-            # `npm run release:minor|major` to graduate it.
-            if [[ "$VERSION" == *-* ]]; then
-              BUMP_KIND="prerelease"
-            else
-              BUMP_KIND="patch"
-            fi
-            echo "::notice::Version $VERSION is already published — auto-bumping $BUMP_KIND"
-
-            # Bump the single crag version via the existing script. It writes
-            # package.json, CHANGELOG.md, and anchor/crag_anchor/_version.py
-            # (the generated Python version for the memory plane).
-            node scripts/bump-version.js "$BUMP_KIND"
-
-            NEW_VERSION=$(node -p "require('./package.json').version")
-            echo "Bumped $VERSION → $NEW_VERSION"
-
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            # Stage exactly what the bump wrote — the script owns the list, so
-            # adding a file to the bump propagates here without a second edit.
-            # A hardcoded list here silently dropped _version.py once already.
-            node scripts/bump-version.js --list-files | xargs git add --
-            git commit -m "chore: auto-release v$NEW_VERSION [skip ci]
-
-            Auto-bumped from v$VERSION by .github/workflows/release.yml
-            because v$VERSION was already published to npm. This commit
-            is the authoritative source for the v$NEW_VERSION release."
-
-            # Push the bump back to the branch that triggered this workflow.
-            # github.ref_name is e.g. "master" on a push event.
-            git push origin "HEAD:${GITHUB_REF_NAME}"
-
-            echo "bumped=true" >> "$GITHUB_OUTPUT"
-            echo "final_version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
-          else
-            echo "Version $VERSION is new — no bump needed"
-            echo "bumped=false" >> "$GITHUB_OUTPUT"
-            echo "final_version=$VERSION" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Record final version for publish job
-        id: final_version
-        shell: bash
-        run: |
-          # Fall back to pkg.outputs.version if autobump was skipped
-          FINAL="${{ steps.autobump.outputs.final_version || steps.pkg.outputs.version }}"
-          echo "version=$FINAL" >> "$GITHUB_OUTPUT"
-
-      - name: Check if version is already published
-        id: check
-        shell: bash
-        run: |
-          # Honor the crag:skip-release marker
-          if [ "${{ steps.skip_check.outputs.skipped }}" = "true" ]; then
-            echo "Skipping publish — crag:skip-release marker present"
-            echo "should_publish=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          VERSION="${{ steps.final_version.outputs.version }}"
-          PKG_NAME=$(node -p "require('./package.json').name")
-          echo "Checking if $PKG_NAME@$VERSION is already on npm..."
-
-          # After auto-bump, this should always be NEW. But if someone manually
-          # set a version that's already published and auto-bump didn't fire
-          # (e.g. on the second run of an auto-bump commit), skip gracefully.
-          if npm view "$PKG_NAME@$VERSION" version >/dev/null 2>&1; then
-            echo "Version $VERSION is already published."
-            if [ "${{ github.event.inputs.force_publish }}" = "true" ]; then
-              echo "force_publish=true — proceeding anyway"
-              echo "should_publish=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "Skipping publish — auto-bump was suppressed (likely a [skip ci] commit)"
-              echo "should_publish=false" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "Version $VERSION is NEW — will publish."
-            echo "should_publish=true" >> "$GITHUB_OUTPUT"
-          fi
-
-  publish:
-    name: Publish to npm + create tag + GitHub release
-    needs: gates
-    if: needs.gates.outputs.should_publish == 'true' && needs.gates.outputs.skipped != 'true'
+  release:
+    name: Publish GitHub Release
+    needs: build
     runs-on: ubuntu-latest
-    environment:
-      name: npm-publish
-      url: https://www.npmjs.com/package/@whitehatd/crag
     steps:
-      - name: Checkout latest branch HEAD (includes auto-bump commit)
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+
+      - name: Resolve tag
+        id: tag
+        run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all built assets
+        uses: actions/download-artifact@v4
         with:
-          # IMPORTANT: Explicitly check out the BRANCH tip rather than the
-          # triggering SHA. If the gates job auto-bumped the patch version
-          # and pushed a new commit, that commit is on master but NOT at
-          # the SHA that triggered this workflow. Without `ref: ${{ github.ref_name }}`
-          # we'd re-publish the un-bumped version and fail with E403.
-          ref: ${{ github.ref_name }}
-          fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          path: dist
+          merge-multiple: true
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v5
-        with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
+      - name: Combined checksums
+        working-directory: dist
+        run: cat *.sha256 > checksums.txt
 
-      - name: Verify NPM_TOKEN is set
-        shell: bash
-        run: |
-          if [ -z "${NPM_TOKEN}" ]; then
-            echo "::error::NPM_TOKEN secret is not set. Add it at https://github.com/${{ github.repository }}/settings/secrets/actions"
-            echo "::error::Generate a granular token at https://www.npmjs.com/settings/whitehatd/tokens with 'bypass 2FA' enabled for @whitehatd/crag."
-            exit 1
-          fi
-          echo "NPM_TOKEN is configured."
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      - name: Inspect tarball before publishing
-        run: npm pack --dry-run
-
-      - name: Publish to npm with SLSA provenance
-        shell: bash
-        run: |
-          VERSION="${{ needs.gates.outputs.version }}"
-          if [[ "$VERSION" == *-* ]]; then
-            # Prerelease (e.g. 1.0.0-alpha.1) — publish under the `alpha`
-            # dist-tag so `npm install @whitehatd/crag` (no tag) does NOT
-            # default to it via npm's normal "latest wins" rule. Whether
-            # `latest` also gets repointed at it is a separate, explicit
-            # decision made in the next step.
-            echo "::notice::Publishing prerelease $VERSION with --tag alpha"
-            npm publish --access=public --provenance --tag alpha
-          else
-            npm publish --access=public --provenance
-          fi
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      - name: Verify publish succeeded on registry
-        shell: bash
-        run: |
-          VERSION="${{ needs.gates.outputs.version }}"
-          PKG_NAME=$(node -p "require('./package.json').name")
-          # Registry indexing can take 5–60 seconds
-          for i in 1 2 3 4 5 6; do
-            if npm view "$PKG_NAME@$VERSION" version >/dev/null 2>&1; then
-              echo "::notice::$PKG_NAME@$VERSION is live on https://www.npmjs.com/package/$PKG_NAME"
-              exit 0
-            fi
-            echo "Not indexed yet, waiting 15s..."
-            sleep 15
-          done
-          echo "::warning::Registry did not confirm within 90s. The publish likely succeeded; verify manually."
-
-      - name: Point npm 'latest' dist-tag at this prerelease
-        if: contains(needs.gates.outputs.version, '-')
-        shell: bash
-        run: |
-          VERSION="${{ needs.gates.outputs.version }}"
-          PKG_NAME=$(node -p "require('./package.json').name")
-          # Operator decision (2026-07-19): during the 1.0.0-alpha.* series
-          # we deliberately ride BOTH dist-tags — `alpha` (set by the publish
-          # step above) AND `latest` — with the same version. Rationale: the
-          # prior 0.6.x line has a near-zero install base, so there is
-          # nobody to protect from an "unstable" latest; keeping `latest`
-          # pinned at 0.6.8 would mean the plain `npm install -g
-          # @whitehatd/crag` (no tag) silently installs a stale pre-loop
-          # build while the actual product moved on. Revisit this the
-          # moment 1.0.0 GA ships (drop this step; `latest` then means
-          # exactly what it says) or if the install base grows enough that
-          # an accidental alpha install becomes a real support burden.
-          npm dist-tag add "$PKG_NAME@$VERSION" latest
-          echo "::notice::$PKG_NAME@$VERSION tagged both 'alpha' and 'latest' (operator decision, see workflow comment)"
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      - name: Configure git identity
-        shell: bash
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-      - name: Create annotated git tag
-        shell: bash
-        run: |
-          VERSION="${{ needs.gates.outputs.version }}"
-          TAG="v$VERSION"
-          if git rev-parse "$TAG" >/dev/null 2>&1; then
-            echo "Tag $TAG already exists locally — skipping tag creation."
-          else
-            git tag -a "$TAG" -m "Release $TAG
-
-          Auto-released by .github/workflows/release.yml on push to master.
-          See CHANGELOG.md for changes."
-            git push origin "$TAG"
-            echo "Tag $TAG pushed."
-          fi
-
-      - name: Extract release notes from CHANGELOG
+      - name: Extract this version's changelog section
         id: notes
-        shell: bash
         run: |
-          VERSION="${{ needs.gates.outputs.version }}"
-          # Extract the section for this version from CHANGELOG.md.
-          # Format: ## [X.Y.Z] — date ... until the next ## [ heading.
-          if [ ! -f CHANGELOG.md ]; then
-            echo "No CHANGELOG.md found — using default notes"
-            echo "notes<<EOF" >> "$GITHUB_OUTPUT"
-            echo "Release $VERSION" >> "$GITHUB_OUTPUT"
-            echo "EOF" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          NOTES=$(awk -v ver="$VERSION" '
-            /^## \[/ {
+          set -euo pipefail
+          version="${{ steps.tag.outputs.tag }}"
+          version="${version#v}"
+          # CHANGELOG.md sections are `## [X.Y.Z]` or `## X.Y.Z` — match either.
+          awk -v ver="$version" '
+            BEGIN { found=0 }
+            /^## / {
               if (found) exit
-              if ($0 ~ "\\[" ver "\\]") { found=1; next }
+              if (index($0, ver)) { found=1; next }
             }
             found { print }
-          ' CHANGELOG.md)
-
-          if [ -z "$NOTES" ]; then
-            NOTES="Release $VERSION (no CHANGELOG entry found — update CHANGELOG.md for richer release notes)"
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "No CHANGELOG.md section found for $version — release notes will be the tag name only." > release-notes.md
           fi
 
-          {
-            echo "notes<<CRAGEOF"
-            echo "$NOTES"
-            echo ""
-            echo "---"
-            echo ""
-            echo "**Install:** \`npm install -g @whitehatd/crag@$VERSION\`"
-            echo ""
-            echo "**Package:** https://www.npmjs.com/package/@whitehatd/crag/v/$VERSION"
-            echo ""
-            echo "CRAGEOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Create GitHub release
+      - name: Create release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ needs.gates.outputs.version }}
-          name: crag v${{ needs.gates.outputs.version }}
-          body: ${{ steps.notes.outputs.notes }}
-          draft: false
-          prerelease: ${{ contains(needs.gates.outputs.version, '-') }}
-          make_latest: ${{ !contains(needs.gates.outputs.version, '-') }}
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Notify crag-cloud to deploy latest CLI
-        # Fires a repository_dispatch to WhitehatD/crag-cloud, triggering its
-        # deploy workflow which resolves the latest npm version and rebuilds the
-        # API container. The VPS is running the new crag CLI within ~3 minutes.
-        #
-        # Requires: CRAG_CLOUD_DISPATCH_TOKEN secret — a fine-grained PAT with
-        # "Actions: Write" on WhitehatD/crag-cloud, or a classic PAT with `workflow` scope.
-        continue-on-error: true   # never fail the release if the notification fails
-        env:
-          DISPATCH_TOKEN: ${{ secrets.CRAG_CLOUD_DISPATCH_TOKEN }}
-        shell: bash
-        run: |
-          VERSION="${{ needs.gates.outputs.version }}"
-          if [ -z "$DISPATCH_TOKEN" ]; then
-            echo "::warning::CRAG_CLOUD_DISPATCH_TOKEN not set — crag-cloud deploy not triggered. Add the secret to enable auto-deploy."
-            exit 0
-          fi
-          HTTP_STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
-            -X POST \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer $DISPATCH_TOKEN" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/WhitehatD/crag-cloud/dispatches" \
-            -d "{\"event_type\":\"crag-released\",\"client_payload\":{\"version\":\"$VERSION\"}}")
-          if [ "$HTTP_STATUS" = "204" ]; then
-            echo "::notice::Triggered crag-cloud deploy for crag v$VERSION (VPS will run latest in ~3 min)"
-          else
-            echo "::warning::crag-cloud dispatch returned HTTP $HTTP_STATUS — VPS may need a manual deploy"
-          fi
-
-      - name: Summary
-        shell: bash
-        run: |
-          VERSION="${{ needs.gates.outputs.version }}"
-          echo "## Released crag v$VERSION" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **npm:** https://www.npmjs.com/package/@whitehatd/crag/v/$VERSION" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **GitHub release:** https://github.com/${{ github.repository }}/releases/tag/v$VERSION" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Install:** \`npm install -g @whitehatd/crag@$VERSION\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Published via fully automated pipeline on push to \`master\`." >> "$GITHUB_STEP_SUMMARY"
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: crag ${{ steps.tag.outputs.tag }}
+          body_path: release-notes.md
+          files: |
+            dist/*.zip
+            dist/*.tar.gz
+            dist/checksums.txt
+          fail_on_unmatched_files: true

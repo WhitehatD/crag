@@ -15,198 +15,45 @@ permissions:
   contents: read
 
 jobs:
-  # Detects which plane trees changed so the gate/anchor jobs below only run
-  # when their own subtree is touched. anchor/.github/workflows/ci.yml
-  # (nested, invisible to GitHub Actions, wrong branch) was deleted
-  # 2026-08-03 — full coverage (lint, byte-compile, timestamp gate, test
-  # suites, console e2e) now lives entirely in the jobs below, not split
-  # across a phantom second workflow. See the "gates" job above for the
-  # root CLI's full cross-OS/Node matrix.
-  changes:
-    name: Detect changed plane paths
-    runs-on: ubuntu-latest
-    outputs:
-      gate: ${{ steps.filter.outputs.gate }}
-      anchor: ${{ steps.filter.outputs.anchor }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dorny/paths-filter@v3
-        id: filter
-        with:
-          filters: |
-            gate:
-              - 'gate/**'
-            anchor:
-              - 'anchor/**'
-
-  gate:
-    name: gate package tests (path-filtered, ${{ matrix.os }})
-    needs: changes
-    if: needs.changes.outputs.gate == 'true'
+  # One Cargo workspace, one binary. No path filtering, no plane matrix — the
+  # JS CLI (src/, bin/, gate/) and the Python anchor engine this replaced
+  # each had their own job here; both are retired (2026-09-06 cutover), and
+  # a two-crate workspace does not need per-subtree job splitting the way
+  # three separately-versioned packages did.
+  test:
+    name: cargo test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # gate has zero runtime deps (only Node builtins: fs/path/http/https/
-        # crypto/url) and its suite is `node --test` (built into Node >=18) —
-        # cheap to run cross-OS, unlike anchor's Python/native-wheel install.
-        # One Node version is enough here; the root CLI's "gates" job above
-        # already covers the full node 18/20/22 matrix.
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    defaults:
-      run:
-        working-directory: gate
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '20'
-      - name: npm test
-        run: npm test
 
-  anchor:
-    name: anchor package tests (path-filtered)
-    needs: changes
-    if: needs.changes.outputs.anchor == 'true'
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: anchor
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: '3.12'
-      - name: Install ruff
-        run: pip install ruff
-      - name: Ruff
-        run: ruff check .
-      - name: Install package (all extras)
-        run: pip install -e '.[all]'
-      - name: Cache embedding model
-        uses: actions/cache@v4
-        with:
-          path: anchor/model-cache
-          key: model-cache-all-minilm-l6-v2
-      - name: Byte-compile everything
-        run: python -m compileall -q apps db crag_anchor packages scripts
-      - name: Timestamp convention gate
-        run: python scripts/test-timestamp-convention.py
-      - name: Bootstrap schema-only fixture DB
-        shell: bash
-        run: |
-          # Several suites use LIVE_DB = REPO_ROOT/db/engine.db as a
-          # read-only schema source for their temp fixtures. db/*.db is
-          # gitignored.
-          python - <<'BOOTSTRAP'
-          import sqlite3, pathlib
-          db = pathlib.Path("db/engine.db")
-          conn = sqlite3.connect(db)
-          conn.executescript(pathlib.Path("db/schema.sql").read_text(encoding="utf-8"))
-          for m in sorted(pathlib.Path("db/migrations").glob("*.sql")):
-              try:
-                  conn.executescript(m.read_text(encoding="utf-8"))
-              except sqlite3.OperationalError as e:
-                  print(f"migration {m.name}: skipped ({e})")
-          conn.commit(); conn.close()
-          print("bootstrap schema DB ready:", db)
-          BOOTSTRAP
-      - name: Run test suites
-        shell: bash
-        run: |
-          set -euo pipefail
-          fail=0
-          for t in apps/daemon/tests/test_*.py apps/mcp/tests/test_*.py db/tests/test_*.py; do
-            echo "=== $t ==="
-            if ! python "$t"; then
-              echo "FAILED: $t"
-              fail=1
-            fi
-          done
-          exit $fail
+          components: rustfmt, clippy
 
-  anchor-console-e2e:
-    # The browser-verification GATE: a headless Chromium loads EVERY console
-    # route at 375px and 1280px against a REAL daemon booted on a
-    # NON-default port over a TEMP fixture DB, and FAILS on any console
-    # error. Two prior consoles shipped with runtime render crashes because
-    # no browser testing existed anywhere — endpoint curls + tsc cannot
-    # catch a render crash. Migrated 2026-08-03 from the dead nested
-    # anchor/.github/workflows/ci.yml (invisible to GitHub Actions, wrong
-    # branch) — this is the first time this gate has ever actually run.
-    name: anchor console e2e (path-filtered)
-    needs: changes
-    if: needs.changes.outputs.anchor == 'true'
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: anchor/apps/console
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '20'
-          cache: npm
-          cache-dependency-path: anchor/apps/console/package-lock.json
-      # The seeder + daemon are pure-stdlib to bootstrap/seed the fixture DB,
-      # but the daemon imports fastembed at startup; install the package so
-      # the boot matches production. (The console never needs the model to
-      # render — the webServer readiness polls /console/modules, not /health.)
-      - name: Install engine package (all extras)
-        working-directory: anchor
-        run: pip install -e '.[all]'
-      - name: Cache embedding model
-        uses: actions/cache@v4
-        with:
-          path: anchor/model-cache
-          key: model-cache-all-minilm-l6-v2
-      - name: npm ci
-        run: npm ci
-      - name: Cache Playwright browsers
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('anchor/apps/console/package-lock.json') }}
-      - name: Install Chromium (+ system deps)
-        run: npx playwright install --with-deps chromium
-      - name: Run console e2e gate
-        run: npx playwright test
-      - name: Upload Playwright report + screenshots
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: playwright-report
-          path: |
-            anchor/apps/console/playwright-report
-            anchor/apps/console/test-results
-          retention-days: 14
+      - uses: Swatinem/rust-cache@v2
 
-  no-cross-imports:
-    name: Sovereignty check — no cross-plane imports
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - name: root CLI (bin/, src/) must not import anchor/ or gate/
-        shell: bash
-        run: |
-          set -e
-          if grep -rEn "require\(['\"][^'\"]*/(anchor|gate)/" bin src 2>/dev/null; then
-            echo "FAIL: root CLI (bin/ or src/) imports from anchor/ or gate/ — sovereignty violation"
-            exit 1
-          fi
-          echo "OK: root CLI has no cross-plane imports"
-      - name: gate must not import anchor/
-        shell: bash
-        run: |
-          set -e
-          if grep -rEn "require\(['\"][^'\"]*/anchor/" gate/src gate/bin 2>/dev/null; then
-            echo "FAIL: gate/ imports from anchor/ — sovereignty violation"
-            exit 1
-          fi
-          echo "OK: gate has no import of anchor/"
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build (release profile, compile-only)
+        # Full LTO release builds are what the release workflow ships; here we
+        # only need to know the release profile compiles on every OS, not
+        # pay LTO's build time on every push.
+        run: cargo build --workspace --release
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
 
   author-identity:
     name: Author identity guard
@@ -273,105 +120,3 @@ jobs:
           fi
 
           echo "OK: all commit authors/committers are allowlisted."
-
-  gates:
-    name: Governance gates + tests (Node ${{ matrix.node }} on ${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        node: ['18', '20', '22']
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-
-      - name: Setup Node.js ${{ matrix.node }}
-        uses: actions/setup-node@v5
-        with:
-          node-version: ${{ matrix.node }}
-
-      - name: Syntax check CLI entry
-        run: node --check bin/crag.js
-
-      - name: Syntax check all modules
-        shell: bash
-        run: |
-          set -e
-          for f in bin/crag.js src/cli.js src/commands/*.js src/workspace/*.js src/governance/*.js src/compile/*.js src/update/*.js src/analyze/*.js; do
-            node --check "$f"
-          done
-          echo "All modules parse successfully."
-
-      - name: crag help
-        run: node bin/crag.js help
-
-      - name: crag version
-        run: node bin/crag.js version
-
-      # 2026-08-07: added `crag audit` as its own step (below) — dogfooding
-      # gate-command-vs-reality drift and fence-integrity checks against
-      # crag's own committed AGENTS.md. This closes a real coverage gap:
-      # `--check`'s old file-drift job did NOT cover this axis (it compared
-      # a compiled target against its source; there's no derived target
-      # left, see src/commands/audit.js's removal note), so removing it
-      # left gate-reality/fence checks running nowhere in CI.
-      #
-      # `crag audit --env --ci` (below) is separate: it skips the
-      # Infrastructure/Hooks sections that need runtime infrastructure and
-      # only runs the checks that are meaningful in a bare CI (governance
-      # parses, no secrets, drift vs git, environment).
-
-      - name: crag analyze --dry-run
-        run: node bin/crag.js analyze --dry-run
-
-      - name: crag workspace --json
-        run: node bin/crag.js workspace --json
-
-      - name: crag audit (gate reality + fence integrity)
-        env:
-          CRAG_NO_UPDATE_CHECK: '1'
-        run: node bin/crag.js audit --json
-
-      - name: crag audit --env --ci
-        shell: bash
-        env:
-          CRAG_NO_UPDATE_CHECK: '1'
-        run: |
-          # audit --env --ci needs an on-disk governance.md; analyze --dry-run
-          # doesn't write one. Generate it, run the env audit, then remove the
-          # generated dir (gitignored, but keeps later steps hermetic).
-          node bin/crag.js analyze > /dev/null
-          node bin/crag.js audit --env --ci
-          rm -rf .claude
-
-      - name: Analyze determinism check (SHA-256 double run)
-        shell: bash
-        env:
-          CRAG_NO_UPDATE_CHECK: '1'
-          NO_COLOR: '1'
-        run: |
-          # Two back-to-back `analyze --dry-run` passes on the same tree must
-          # produce byte-identical output. If this ever fails, determinism is
-          # broken and the release must be blocked.
-          node bin/crag.js analyze --dry-run > "$RUNNER_TEMP/analyze-1.txt"
-          node bin/crag.js analyze --dry-run > "$RUNNER_TEMP/analyze-2.txt"
-          cmp "$RUNNER_TEMP/analyze-1.txt" "$RUNNER_TEMP/analyze-2.txt"
-          echo "analyze output is deterministic."
-
-      - name: Run test suite
-        run: node test/all.js
-
-      - name: Compile smoke test
-        shell: bash
-        env:
-          CRAG_NO_UPDATE_CHECK: '1'
-        run: |
-          node bin/crag.js compile
-          # AGENTS.md is the only target — it exists and was left untouched
-          # (it's the source, not a derived artifact). There is no --target
-          # flag anymore (see src/commands/compile.js's header).
-          test -f AGENTS.md
-          echo "AGENTS.md-canonical compile shape verified."
