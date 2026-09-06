@@ -1,0 +1,124 @@
+#!/usr/bin/env sh
+# crag installer — fetches the released binary for this machine.
+#
+#   curl -fsSL https://raw.githubusercontent.com/WhitehatD/crag/master/install.sh | sh
+#
+# Env:
+#   CRAG_VERSION  pin a tag (default: the latest release)
+#   CRAG_HOME     install root (default: ~/.crag; binary lands in $CRAG_HOME/bin)
+#
+# POSIX sh, not bash: this runs on whatever a stranger's machine has.
+
+set -eu
+
+REPO="WhitehatD/crag"
+CRAG_HOME="${CRAG_HOME:-$HOME/.crag}"
+BIN_DIR="$CRAG_HOME/bin"
+
+say()  { printf '  %s\n' "$*"; }
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+need() {
+    command -v "$1" >/dev/null 2>&1 || die "$1 is required but not installed"
+}
+need uname
+need tar
+
+# curl or wget, whichever is here.
+if command -v curl >/dev/null 2>&1; then
+    fetch()      { curl -fsSL "$1" -o "$2"; }
+    fetch_out()  { curl -fsSL "$1"; }
+elif command -v wget >/dev/null 2>&1; then
+    fetch()      { wget -qO "$2" "$1"; }
+    fetch_out()  { wget -qO- "$1"; }
+else
+    die "neither curl nor wget is available"
+fi
+
+# ── Which build is this machine's ────────────────────────────────────────
+# Only the targets the release workflow actually builds are named here. A
+# machine we do not ship for is told so plainly and pointed at `cargo
+# install` — better than resolving to an asset URL that 404s and reading as
+# a network problem.
+os="$(uname -s)"
+arch="$(uname -m)"
+case "$os-$arch" in
+    Linux-x86_64)              target="x86_64-unknown-linux-gnu" ;;
+    Darwin-x86_64)             target="x86_64-apple-darwin" ;;
+    Darwin-arm64|Darwin-aarch64) target="aarch64-apple-darwin" ;;
+    Linux-aarch64|Linux-arm64)
+        die "no prebuilt binary for linux/arm64 yet — build from source with:
+       cargo install --git https://github.com/$REPO crag" ;;
+    *)
+        die "unsupported platform: $os $arch
+       build from source with: cargo install --git https://github.com/$REPO crag" ;;
+esac
+
+# ── Which version ────────────────────────────────────────────────────────
+if [ -n "${CRAG_VERSION:-}" ]; then
+    tag="$CRAG_VERSION"
+else
+    tag="$(fetch_out "https://api.github.com/repos/$REPO/releases/latest" \
+        | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+    [ -n "$tag" ] || die "could not determine the latest release tag — set CRAG_VERSION to pin one"
+fi
+
+asset="crag-$tag-$target.tar.gz"
+base="https://github.com/$REPO/releases/download/$tag"
+
+printf '\ncrag %s (%s)\n\n' "$tag" "$target"
+
+tmp="$(mktemp -d)"
+# shellcheck disable=SC2064
+trap "rm -rf '$tmp'" EXIT INT TERM
+
+say "downloading $asset"
+fetch "$base/$asset" "$tmp/$asset" || die "download failed: $base/$asset"
+
+# ── Verify before trusting ───────────────────────────────────────────────
+# A checksum that cannot be checked is reported, not silently skipped: the
+# user should know which of the two happened.
+if fetch "$base/$asset.sha256" "$tmp/$asset.sha256" 2>/dev/null; then
+    expected="$(cut -d' ' -f1 < "$tmp/$asset.sha256")"
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "$tmp/$asset" | cut -d' ' -f1)"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 "$tmp/$asset" | cut -d' ' -f1)"
+    else
+        actual=""
+        say "no sha256 tool available — skipping verification"
+    fi
+    if [ -n "$actual" ]; then
+        [ "$expected" = "$actual" ] || die "checksum mismatch
+       expected $expected
+       actual   $actual"
+        say "checksum ok"
+    fi
+else
+    say "no published checksum for this asset — skipping verification"
+fi
+
+# ── Install ──────────────────────────────────────────────────────────────
+tar -xzf "$tmp/$asset" -C "$tmp"
+extracted="$tmp/crag-$tag-$target/crag"
+[ -f "$extracted" ] || die "archive did not contain the expected binary"
+
+mkdir -p "$BIN_DIR"
+# Replace via rename, never write-in-place: a running daemon or MCP bridge
+# holds the old inode open, and overwriting the file it is executing is how
+# you get a half-written binary on the next start.
+install -m 755 "$extracted" "$BIN_DIR/crag.new"
+mv -f "$BIN_DIR/crag.new" "$BIN_DIR/crag"
+
+say "installed $BIN_DIR/crag"
+printf '\n%s\n\n' "$("$BIN_DIR/crag" --help 2>&1 | head -n 1)"
+
+case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *)
+        say "add it to your PATH:"
+        printf '\n    export PATH="%s:$PATH"\n\n' "$BIN_DIR"
+        ;;
+esac
+
+say "next: crag init"

@@ -1,0 +1,47 @@
+{
+  "name": "@whitehatd/crag",
+  "version": "25.0.0",
+  "description": "crag — the governance engine for coding agents. This package has no logic of its own: postinstall downloads the native binary from GitHub Releases and `crag` execs it.",
+  "bin": {
+    "crag": "bin/crag.js"
+  },
+  "scripts": {
+    "postinstall": "node install.js"
+  },
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "bin",
+    "install.js",
+    "README.md"
+  ],
+  "keywords": [
+    "ai-agents",
+    "agent-memory",
+    "memory-verification",
+    "mcp",
+    "claude-code",
+    "governance"
+  ],
+  "author": "Alexandru Cioc (WhitehatD)",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/WhitehatD/crag.git",
+    "directory": "npm"
+  },
+  "homepage": "https://crag.sh",
+  "bugs": {
+    "url": "https://github.com/WhitehatD/crag/issues"
+  }
+}

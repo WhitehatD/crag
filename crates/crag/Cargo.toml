@@ -12,6 +12,21 @@ repository.workspace = true
 name = "crag"
 path = "src/main.rs"
 
+# `cargo binstall crag` without needing crates.io publication:
+# `cargo binstall --git https://github.com/WhitehatD/crag crag` reads this
+# metadata straight from the checkout. NOT YET END-TO-END TESTED — no tag has
+# been pushed through .github/workflows/release.yml yet, so this is written
+# to match that workflow's asset naming but unverified against a real
+# release. Confirm pkg-fmt = "tgz" actually maps to the ".tar.gz" suffix our
+# release produces (not ".tgz") the first time a real tag exists.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/crag-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "crag-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
 [dependencies]
 crag-core = { path = "../crag-core" }
 anyhow.workspace = true

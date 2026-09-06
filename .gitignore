@@ -16,6 +16,10 @@ ops/
 node_modules/
 package-lock.json.bak
 
+# npm/ is the download-shim package (postinstall fetches the real binary
+# from GitHub Releases into here) -- runtime state, never source.
+npm/crag-bin/
+
 # Assets — only public GIFs referenced by extension READMEs
 # Everything else (recording scripts, casts, drafts, posts) lives in crag-cloud
 assets/*
