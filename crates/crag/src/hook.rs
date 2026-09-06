@@ -542,8 +542,9 @@ fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String>
             .unwrap_or_default();
         out.push_str(&format!("  [{scope}#{}] {head}\n", h.id));
         // Only what needs the agent's eye. `same` is the promise being kept,
-        // and `baseline` is a question asked once with nothing yet to compare
-        // — neither is news, and printing them would bury the one that is.
+        // and `first_look` is a question asked once with nothing yet to
+        // compare — neither is news, and printing them would bury the one
+        // that is.
         for c in h.checks.iter().filter(|c| NEWS.contains(&c.state.as_str())) {
             let reply = c.reply.as_deref().unwrap_or("");
             out.push_str(&format!("      ({}) {} — {}\n", c.state, c.label, reply));
@@ -553,12 +554,7 @@ fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String>
 }
 
 /// The states worth interrupting for. Everything else is crag working.
-const NEWS: [&str; 4] = [
-    "different",
-    "gone",
-    "not_on_this_machine",
-    "needs_the_agent",
-];
+const NEWS: [&str; 4] = ["changed", "gone", "not_here", "unanswered"];
 
 /// One note as the daemon delivers it: the story, and what its checks last
 /// said — including anything the daemon just re-asked on the way out.

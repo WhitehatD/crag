@@ -328,12 +328,62 @@ fn repair(argv: &[String]) -> Result<()> {
     println!("\nlanes — one vantage recorded under several labels");
     merge_split_lanes(&conn, write)?;
 
+    println!("\nvocabulary — old state words surviving in stored rows");
+    rename_state_vocabulary(&conn, write)?;
+
     if write {
         println!("\nrepaired {}", args.db.display());
     } else {
         println!("\nre-run with --write to apply");
     }
     Ok(())
+}
+
+/// Rewrite every stored `state` still spelled in a retired vocabulary.
+///
+/// A LABEL rename, never a reply rewrite: `derive_state`'s verdict for a given
+/// row does not change, only the word it is spelled with — `baseline` becomes
+/// `first_look`, `different` becomes `changed`, and so on. `State::parse`
+/// already accepts both spellings (a mid-migration read, or a row synced from
+/// an unmigrated device, must never render as "unknown"), so this is a
+/// convenience that makes the ledger speak one vocabulary again, not a
+/// correctness requirement — nothing breaks if it is never run, and nothing
+/// but this UPDATE ever needs to know the old words existed.
+///
+/// Reuses `State::parse` / `State::as_str` as the ONLY mapping table. A second,
+/// hand-written old-word -> new-word list here would be the exact drift this
+/// design exists to prevent: the day someone adds a state and forgets to
+/// update a duplicate table, repair silently stops covering it.
+fn rename_state_vocabulary(conn: &rusqlite::Connection, write: bool) -> Result<usize> {
+    let mut stmt = conn.prepare("SELECT DISTINCT state FROM check_results")?;
+    let stored: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut changed = 0usize;
+    for old in stored {
+        let Some(state) = crag_core::State::parse(&old) else {
+            continue;
+        };
+        let new = state.as_str();
+        if new == old {
+            continue;
+        }
+        let n: usize = conn.query_row(
+            "SELECT COUNT(*) FROM check_results WHERE state = ?1",
+            [&old],
+            |r| r.get(0),
+        )?;
+        println!("  {old:<20} -> {new:<12} ({n} row(s))");
+        if write {
+            conn.execute(
+                "UPDATE check_results SET state = ?1 WHERE state = ?2",
+                rusqlite::params![new, old],
+            )?;
+        }
+        changed += n;
+    }
+    Ok(changed)
 }
 
 /// Rejoin the histories of lanes that are one vantage under several names.
@@ -781,7 +831,21 @@ fn inbox(argv: &[String]) -> Result<()> {
 
     let mut found: Vec<(i64, String, Occasion, usize)> = Vec::new();
     for check in store.live_checks()? {
-        for lane in store.lanes_for(check.id)? {
+        let lanes = store.lanes_for(check.id)?;
+
+        // Before the per-lane derivations, because this one is about a check
+        // that HAS no lane. A question only the agent can answer gets no lane
+        // until the agent answers it, so every per-lane view is blind to it
+        // exactly while it most needs handing over.
+        let answered_anywhere = lanes
+            .iter()
+            .map(|l| store.lane_history(l.id).map(|h| h.len()).unwrap_or(0))
+            .sum::<usize>();
+        if let Some(occasion) = crag_core::never_answered(check.kind, answered_anywhere) {
+            found.push((check.id, check.label.clone(), occasion, 0));
+        }
+
+        for lane in lanes {
             let mut history = store.lane_history(lane.id)?;
 
             if check.kind.is_local_read() {
@@ -811,8 +875,14 @@ fn inbox(argv: &[String]) -> Result<()> {
     // than trusting crag's opinion.
     found.sort_by_key(|(_, _, occasion, _)| {
         std::cmp::Reverse(match occasion {
-            Occasion::Unsettled { run_length } | Occasion::Different { run_length } => *run_length,
-            Occasion::NoVantage { attempts } => *attempts,
+            Occasion::KeepsChanging { run_length } | Occasion::Changed { run_length } => {
+                *run_length
+            }
+            Occasion::NowhereToLook { attempts } => *attempts,
+            // Nothing to count: it has never been answered even once. Ordering
+            // is by how long something has been going on, and this has no
+            // "how long" — it has a "not once".
+            Occasion::NeverAnswered => 0,
         })
     });
 
@@ -826,9 +896,9 @@ fn inbox(argv: &[String]) -> Result<()> {
                     "occasion": occasion.kind(),
                     "asks": occasion.asks(),
                     "run_length": match occasion {
-                        Occasion::Unsettled { run_length }
-                        | Occasion::Different { run_length } => Some(*run_length),
-                        Occasion::NoVantage { .. } => None,
+                        Occasion::KeepsChanging { run_length }
+                        | Occasion::Changed { run_length } => Some(*run_length),
+                        Occasion::NowhereToLook { .. } | Occasion::NeverAnswered => None,
                     },
                     "attempts": attempts,
                 })
@@ -844,16 +914,17 @@ fn inbox(argv: &[String]) -> Result<()> {
 
     for (check_id, label, occasion, attempts) in &found {
         let detail = match occasion {
-            Occasion::Unsettled { run_length } => {
-                format!("differed on each of its last {run_length} asks")
+            Occasion::KeepsChanging { run_length } => {
+                format!("answered differently on each of its last {run_length} asks")
             }
-            Occasion::Different { run_length } if *run_length > 1 => {
+            Occasion::Changed { run_length } if *run_length > 1 => {
                 format!("answers differently ({run_length} in a row)")
             }
-            Occasion::Different { .. } => "answers differently".to_string(),
-            Occasion::NoVantage { attempts } => {
-                format!("never had a vantage — {attempts} attempts, every one out of reach")
+            Occasion::Changed { .. } => "answers differently".to_string(),
+            Occasion::NowhereToLook { attempts } => {
+                format!("nowhere to look — {attempts} attempts, every one out of reach")
             }
+            Occasion::NeverAnswered => "only you can answer this, and nobody has".to_string(),
         };
         let label: String = label.chars().take(72).collect();
         println!("  #{check_id:<5} {:<10} {label}", occasion.kind());
@@ -1659,7 +1730,7 @@ mod tests {
         conn.execute(
             "INSERT INTO check_results
                 (check_lane_id, seq, outcome, reply, state, grade, ran_at)
-             VALUES (?1, ?2, 'REPLY', ?3, 'baseline', 'measured', ?4)",
+             VALUES (?1, ?2, 'REPLY', ?3, 'first_look', 'measured', ?4)",
             rusqlite::params![lane, seq, reply, ran_at],
         )
         .unwrap();
@@ -1711,12 +1782,12 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                (1, "A".into(), "baseline".into()),
+                (1, "A".into(), "first_look".into()),
                 (2, "A".into(), "same".into()),
                 (3, "A".into(), "same".into()),
                 // Compared against the THIRD answer (same day, same reply),
                 // not the FIRST (11 days earlier) -- the whole point.
-                (4, "B".into(), "different".into()),
+                (4, "B".into(), "changed".into()),
             ]
         );
     }

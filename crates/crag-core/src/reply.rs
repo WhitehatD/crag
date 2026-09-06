@@ -120,25 +120,28 @@ impl CheckResult {
 ///
 /// Three are observations — baseline, same, different — and three are the
 /// reasons no observation was produced, each naming its boundary: capability
-/// ([`NeedsTheAgent`](State::NeedsTheAgent)), vantage
-/// ([`NotOnThisMachine`](State::NotOnThisMachine)), address
+/// ([`NeedsTheAgent`](State::Unanswered)), vantage
+/// ([`NotOnThisMachine`](State::NotHere)), address
 /// ([`Gone`](State::Gone)). Every branch of the tree ends in one of the six, so
 /// there is no seventh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
-    /// This lane's first answer, or the first answer after an absence.
-    Baseline,
+    /// The first time crag looked in this lane — either ever, or the first
+    /// look after an absence broke continuity. Named for what happened rather
+    /// than for what it produced: there is no earlier reply to compare
+    /// against, so this answer is not evidence of anything staying or moving.
+    FirstLook,
     Same,
-    Different,
+    Changed,
     /// No answer, because crag may not run a command or make a judgment. This
     /// is the CAPABILITY boundary, and it clears when the agent answers.
     ///
     /// Never produced by [`derive_state`]: it is a delivery-time fact about a
     /// check that was not run, and no result row is ever written for it.
-    NeedsTheAgent,
-    /// UNREACHABLE — no vantage from here. The VANTAGE boundary; clears when
-    /// the binding is back in reach.
-    NotOnThisMachine,
+    Unanswered,
+    /// UNREACHABLE — could not look from here. The VANTAGE boundary; clears
+    /// when the binding is back in reach.
+    NotHere,
     /// ABSENT — the binding was reached and the addressed thing was absent.
     /// The ADDRESS boundary.
     ///
@@ -151,22 +154,30 @@ pub enum State {
 impl State {
     pub fn as_str(self) -> &'static str {
         match self {
-            State::Baseline => "baseline",
+            State::FirstLook => "first_look",
             State::Same => "same",
-            State::Different => "different",
-            State::NeedsTheAgent => "needs_the_agent",
-            State::NotOnThisMachine => "not_on_this_machine",
+            State::Changed => "changed",
+            State::Unanswered => "unanswered",
+            State::NotHere => "not_here",
             State::Gone => "gone",
         }
     }
 
+    /// Reads the current vocabulary AND the one it replaced.
+    ///
+    /// The migration rewrites every stored `state` in one pass, so nothing in
+    /// a migrated ledger still says `baseline`. This still accepts the old
+    /// words because a ledger is not the only place they occur: a row read
+    /// mid-migration, if it is ever interrupted, would otherwise parse as
+    /// `None` and render as "unknown" — turning a real recorded answer into a
+    /// non-answer. Cheap to accept; the alternative failure is invisible.
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
-            "baseline" => State::Baseline,
+            "first_look" | "baseline" => State::FirstLook,
             "same" => State::Same,
-            "different" => State::Different,
-            "needs_the_agent" => State::NeedsTheAgent,
-            "not_on_this_machine" => State::NotOnThisMachine,
+            "changed" | "different" => State::Changed,
+            "unanswered" | "needs_the_agent" => State::Unanswered,
+            "not_here" | "not_on_this_machine" => State::NotHere,
             "gone" => State::Gone,
             _ => return None,
         })
@@ -180,7 +191,7 @@ impl State {
     /// vantage, the other is an address that will answer again when it comes
     /// back.
     pub fn is_surfaced(self) -> bool {
-        matches!(self, State::Different | State::NeedsTheAgent)
+        matches!(self, State::Changed | State::Unanswered)
     }
 }
 
@@ -227,7 +238,7 @@ pub fn derive_state(
     previous: Option<&PreviousResult>,
 ) -> State {
     match outcome {
-        Outcome::Unreachable => return State::NotOnThisMachine,
+        Outcome::Unreachable => return State::NotHere,
         Outcome::Absent => return State::Gone,
         Outcome::Reply => {}
     }
@@ -237,16 +248,16 @@ pub fn derive_state(
     // across the gap would assert a continuity nobody observed (§5: "an epoch
     // is the stretch between absences").
     let Some(previous) = previous else {
-        return State::Baseline;
+        return State::FirstLook;
     };
     if previous.outcome != Outcome::Reply {
-        return State::Baseline;
+        return State::FirstLook;
     }
 
     if canonical(reply) == canonical(previous.reply.as_deref()) {
         State::Same
     } else {
-        State::Different
+        State::Changed
     }
 }
 
@@ -276,7 +287,7 @@ mod tests {
         };
         assert_eq!(
             derive_state(Outcome::Unreachable, None, Some(&prev)),
-            State::NotOnThisMachine
+            State::NotHere
         );
         assert_eq!(
             derive_state(Outcome::Absent, None, Some(&prev)),
@@ -288,7 +299,7 @@ mod tests {
     fn first_answer_is_a_baseline_not_a_same() {
         assert_eq!(
             derive_state(Outcome::Reply, Some("x"), None),
-            State::Baseline
+            State::FirstLook
         );
     }
 
@@ -304,7 +315,7 @@ mod tests {
             };
             assert_eq!(
                 derive_state(Outcome::Reply, Some("x"), Some(&prev)),
-                State::Baseline
+                State::FirstLook
             );
         }
     }
@@ -321,7 +332,7 @@ mod tests {
         );
         assert_eq!(
             derive_state(Outcome::Reply, Some("a\nc"), Some(&prev)),
-            State::Different
+            State::Changed
         );
     }
 
@@ -344,7 +355,7 @@ mod tests {
         );
         assert_eq!(
             derive_state(Outcome::Reply, Some("a\nb"), Some(&ends_with_newline)),
-            State::Different
+            State::Changed
         );
     }
 

@@ -234,8 +234,8 @@ fn standing_of(store: &Store, conn: &Connection, device: &str, check: &Check) ->
     };
     let (state, reply, ran_at) = match latest {
         Some((s, r, at)) => (s, r, Some(at)),
-        None if check.kind.is_readable() => (State::Baseline.as_str(), None, None),
-        None => ("needs_the_agent", None, None),
+        None if check.kind.is_readable() => (State::FirstLook.as_str(), None, None),
+        None => (State::Unanswered.as_str(), None, None),
     };
     Ok(Standing {
         check_id: check.id,
@@ -365,7 +365,7 @@ mod tests {
         let first = ask_all(&bed, id);
         assert_eq!(first.len(), 1);
         assert_eq!(
-            first[0].state, "baseline",
+            first[0].state, "first_look",
             "first delivery establishes the baseline"
         );
         assert!(first[0].reply.as_deref().unwrap().contains("loopback"));
@@ -381,7 +381,7 @@ mod tests {
         // just answered nothing. `gone` is reserved for positive evidence of
         // ABSENCE — the file itself not existing — and conflating the two
         // would report an edit as a disappearance.
-        assert_eq!(after[0].state, "different");
+        assert_eq!(after[0].state, "changed");
 
         std::fs::remove_file(&bed.file).unwrap();
         assert_eq!(
@@ -394,7 +394,7 @@ mod tests {
         // `same`. Comparing across the gap would assert a continuity nobody
         // observed.
         std::fs::write(&bed.file, "the daemon binds loopback only\n").unwrap();
-        assert_eq!(ask_all(&bed, id)[0].state, "baseline");
+        assert_eq!(ask_all(&bed, id)[0].state, "first_look");
     }
 
     #[test]
@@ -463,7 +463,7 @@ mod tests {
         let got = ask_all(&bed, id);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].kind, "command_output");
-        assert_eq!(got[0].state, "needs_the_agent");
+        assert_eq!(got[0].state, "unanswered");
         assert!(got[0].reply.is_none());
         let n: i64 = Connection::open(&bed.db)
             .unwrap()

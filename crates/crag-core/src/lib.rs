@@ -37,7 +37,9 @@ pub use identity::{
     anchor_for, changed_since, decompose, device_id, head_commit, lane_binding, standing_binding,
 };
 pub use notes::{attach, recall, save_note, CheckDraft, Hit};
-pub use occasion::{occasions_for_lane, run_length, Attempt, Occasion, UNSETTLED_RUN};
+pub use occasion::{
+    never_answered, occasions_for_lane, run_length, Attempt, Occasion, UNSETTLED_RUN,
+};
 pub use record::{lane_for, record_result, retire_check, Binding, Grade, Session, World};
 pub use reply::{canonical, derive_state, CheckResult, Location, Outcome, PreviousResult, State};
 pub use spec::Kind;

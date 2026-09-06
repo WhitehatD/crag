@@ -488,9 +488,9 @@ async fn reconcile(State(app): State<App>, Json(body): Json<ReconcileIn>) -> imp
                     // hook printing into a transcript.
                     if matches!(
                         recorded.state,
-                        crag_core::State::Different
+                        crag_core::State::Changed
                             | crag_core::State::Gone
-                            | crag_core::State::NotOnThisMachine
+                            | crag_core::State::NotHere
                     ) {
                         news.push(serde_json::json!({
                             "check_id": check.id, "label": check.label,
@@ -679,7 +679,7 @@ mod tests {
         let news = third["news"].as_array().unwrap();
         assert_eq!(news.len(), 1, "{third}");
         assert_eq!(news[0]["check_id"].as_i64().unwrap(), same_check);
-        assert_eq!(news[0]["state"].as_str().unwrap(), "different");
+        assert_eq!(news[0]["state"].as_str().unwrap(), "changed");
     }
 
     #[tokio::test]

@@ -35,42 +35,69 @@ pub const UNSETTLED_RUN: usize = 6;
 pub enum Occasion {
     /// A check you kept now answers differently. crag knows both replies; the
     /// agent reads the diff and decides what it means.
-    Different { run_length: usize },
+    Changed { run_length: usize },
 
     /// This question never settles on an answer. crag knows it differed on
     /// each of its last N asks; the agent decides whether it is still the right
     /// question to keep asking.
-    Unsettled { run_length: usize },
+    KeepsChanging { run_length: usize },
 
-    /// This check has never once had a vantage. Every result it has ever
-    /// produced, across every lane, is `not on this machine`.
+    /// crag has never once had anywhere to look. Every result this check has
+    /// ever produced, across every lane, is `not here`.
     ///
-    /// `not on this machine` is silent by design, and that is right for "that
-    /// repo is not on this laptop" — the check is simply waiting for a machine
-    /// that can see it. It is wrong for a check that can never resolve
-    /// ANYWHERE: a relative path with no project to resolve against will be
-    /// silent on every machine forever. A check with no vantage is not a quiet
-    /// check, and only the shape of its whole history tells the two apart.
-    NoVantage { attempts: usize },
+    /// `not here` is silent by design, and that is right for "that repo is not
+    /// on this laptop" — the check is simply waiting for a machine that can
+    /// see it. It is wrong for a check that can resolve NOWHERE: a relative
+    /// path with no project to resolve against is silent on every machine
+    /// forever. Those two are the same state and opposite situations, and only
+    /// the shape of a whole history tells them apart.
+    NowhereToLook { attempts: usize },
+
+    /// A question only the agent can answer, that nobody has ever answered.
+    ///
+    /// This is the CAPABILITY boundary sitting still. crag cannot run a
+    /// command or make a judgment, so it can do exactly one thing with such a
+    /// question: hand it over. Without this occasion it never does — the
+    /// check renders its `unanswered` state beside its note forever and is
+    /// never actually PUT to anyone. Measured on the live ledger the day this
+    /// was added: 16 of 23 agent-answerable checks had never been answered
+    /// once, and the whole corpus held 3,996 results crag measured itself
+    /// against 7 the agent had ever given back.
+    NeverAnswered,
 }
 
 impl Occasion {
     pub fn kind(&self) -> &'static str {
         match self {
-            Occasion::Different { .. } => "different",
-            Occasion::Unsettled { .. } => "unsettled",
-            Occasion::NoVantage { .. } => "no_vantage",
+            Occasion::Changed { .. } => "changed",
+            Occasion::KeepsChanging { .. } => "keeps_changing",
+            Occasion::NowhereToLook { .. } => "nowhere_to_look",
+            Occasion::NeverAnswered => "never_answered",
         }
     }
 
     /// The one question crag cannot answer, handed over verbatim.
     pub fn asks(&self) -> &'static str {
         match self {
-            Occasion::Different { .. } => "what does this change mean?",
-            Occasion::Unsettled { .. } => "is this still the right question to keep asking?",
-            Occasion::NoVantage { .. } => "can this question resolve on any machine, as written?",
+            Occasion::Changed { .. } => "what does this change mean?",
+            Occasion::KeepsChanging { .. } => "is this still the right question to keep asking?",
+            Occasion::NowhereToLook { .. } => {
+                "can this question resolve on any machine, as written?"
+            }
+            Occasion::NeverAnswered => "run this and report what came back",
         }
     }
+}
+
+/// The occasion for a question only the agent can answer that nobody has.
+///
+/// Not derived from a lane's history like the others, because it is defined by
+/// the ABSENCE of one: a check nobody has answered has no results, and often
+/// no lane at all, so a per-lane derivation can never see it. The caller
+/// supplies the two facts instead — what the check's kind is, and how many
+/// results it has anywhere.
+pub fn never_answered(kind: crate::Kind, results_anywhere: usize) -> Option<Occasion> {
+    (!kind.is_readable() && results_anywhere == 0).then_some(Occasion::NeverAnswered)
 }
 
 /// One recorded attempt, newest first, as the derived views read it.
@@ -86,7 +113,7 @@ pub struct Attempt {
 pub fn run_length(history: &[Attempt]) -> usize {
     history
         .iter()
-        .take_while(|a| a.state == State::Different)
+        .take_while(|a| a.state == State::Changed)
         .count()
 }
 
@@ -104,8 +131,8 @@ pub fn occasions_for_lane(history: &[Attempt]) -> Vec<Occasion> {
 
     // A check with no vantage, ever. Only the whole history distinguishes this
     // from a check that is merely quiet right now.
-    if history.iter().all(|a| a.state == State::NotOnThisMachine) {
-        out.push(Occasion::NoVantage {
+    if history.iter().all(|a| a.state == State::NotHere) {
+        out.push(Occasion::NowhereToLook {
             attempts: history.len(),
         });
         return out;
@@ -113,9 +140,9 @@ pub fn occasions_for_lane(history: &[Attempt]) -> Vec<Occasion> {
 
     let run = run_length(history);
     if run > 0 {
-        out.push(Occasion::Different { run_length: run });
+        out.push(Occasion::Changed { run_length: run });
         if run >= UNSETTLED_RUN {
-            out.push(Occasion::Unsettled { run_length: run });
+            out.push(Occasion::KeepsChanging { run_length: run });
         }
     }
     out
@@ -132,10 +159,10 @@ mod tests {
     #[test]
     fn a_run_counts_only_the_head_of_the_lane() {
         use State::*;
-        assert_eq!(run_length(&h(&[Different, Different, Same, Different])), 2);
-        assert_eq!(run_length(&h(&[Same, Different, Different])), 0);
+        assert_eq!(run_length(&h(&[Changed, Changed, Same, Changed])), 2);
+        assert_eq!(run_length(&h(&[Same, Changed, Changed])), 0);
         assert_eq!(run_length(&h(&[])), 0);
-        assert_eq!(run_length(&h(&[Different])), 1);
+        assert_eq!(run_length(&h(&[Changed])), 1);
     }
 
     #[test]
@@ -144,25 +171,25 @@ mod tests {
         // The absence is an epoch boundary. Whatever differed before it is a
         // different thing's life, and counting across would assert a
         // continuity nobody observed.
-        assert_eq!(run_length(&h(&[Different, Gone, Different, Different])), 1);
+        assert_eq!(run_length(&h(&[Changed, Gone, Changed, Changed])), 1);
     }
 
     #[test]
     fn unsettled_fires_at_six_and_not_at_five() {
         use State::*;
-        let five = h(&[Different; 5]);
+        let five = h(&[Changed; 5]);
         assert_eq!(
             occasions_for_lane(&five),
-            vec![Occasion::Different { run_length: 5 }],
+            vec![Occasion::Changed { run_length: 5 }],
             "five differents is a diff, not yet a bad question"
         );
 
-        let six = h(&[Different; 6]);
+        let six = h(&[Changed; 6]);
         assert_eq!(
             occasions_for_lane(&six),
             vec![
-                Occasion::Different { run_length: 6 },
-                Occasion::Unsettled { run_length: 6 },
+                Occasion::Changed { run_length: 6 },
+                Occasion::KeepsChanging { run_length: 6 },
             ],
             "the run travels WITH the diff — unsettled never replaces different"
         );
@@ -172,13 +199,13 @@ mod tests {
     fn a_check_that_never_had_a_vantage_is_not_a_quiet_check() {
         use State::*;
         assert_eq!(
-            occasions_for_lane(&h(&[NotOnThisMachine; 4])),
-            vec![Occasion::NoVantage { attempts: 4 }]
+            occasions_for_lane(&h(&[NotHere; 4])),
+            vec![Occasion::NowhereToLook { attempts: 4 }]
         );
         // One real answer anywhere in its life and it was never vantage-less:
         // it is a check on a repo that comes and goes, which is silent by
         // design and correctly so.
-        assert!(occasions_for_lane(&h(&[NotOnThisMachine, Same, NotOnThisMachine])).is_empty());
+        assert!(occasions_for_lane(&h(&[NotHere, Same, NotHere])).is_empty());
     }
 
     #[test]
@@ -189,13 +216,13 @@ mod tests {
         // of reach, and deriving over it alone says "this can never resolve
         // anywhere" about a check that answers immediately. Measured on the
         // live ledger: 317 such occasions, 246 of them false.
-        let stale = h(&[NotOnThisMachine; 9]);
+        let stale = h(&[NotHere; 9]);
         assert_eq!(
             occasions_for_lane(&stale),
-            vec![Occasion::NoVantage { attempts: 9 }]
+            vec![Occasion::NowhereToLook { attempts: 9 }]
         );
 
-        let mut refreshed = vec![Attempt { state: Baseline }];
+        let mut refreshed = vec![Attempt { state: FirstLook }];
         refreshed.extend(stale);
         assert!(
             occasions_for_lane(&refreshed).is_empty(),
@@ -206,8 +233,8 @@ mod tests {
     #[test]
     fn a_settled_check_is_silent() {
         use State::*;
-        assert!(occasions_for_lane(&h(&[Same, Same, Different])).is_empty());
-        assert!(occasions_for_lane(&h(&[Baseline])).is_empty());
+        assert!(occasions_for_lane(&h(&[Same, Same, Changed])).is_empty());
+        assert!(occasions_for_lane(&h(&[FirstLook])).is_empty());
         assert!(occasions_for_lane(&h(&[Gone, Same])).is_empty());
         assert!(occasions_for_lane(&[]).is_empty());
     }
@@ -219,9 +246,27 @@ mod tests {
         // single time, with the count beside it. There is no threshold above
         // which crag goes quiet — that would be crag deciding the signal is
         // not worth showing.
-        let sixty = h(&[Different; 60]);
+        let sixty = h(&[Changed; 60]);
         let occasions = occasions_for_lane(&sixty);
-        assert!(occasions.contains(&Occasion::Different { run_length: 60 }));
-        assert!(occasions.contains(&Occasion::Unsettled { run_length: 60 }));
+        assert!(occasions.contains(&Occasion::Changed { run_length: 60 }));
+        assert!(occasions.contains(&Occasion::KeepsChanging { run_length: 60 }));
+    }
+
+    #[test]
+    fn a_question_only_the_agent_can_answer_is_put_to_them_until_it_has_been() {
+        assert_eq!(
+            never_answered(crate::Kind::CommandOutput, 0),
+            Some(Occasion::NeverAnswered)
+        );
+        assert_eq!(
+            never_answered(crate::Kind::Judged, 0),
+            Some(Occasion::NeverAnswered)
+        );
+        // One answer anywhere in its life and it is no longer unasked, even if
+        // that lane's own history is what a per-lane view never sees at all.
+        assert_eq!(never_answered(crate::Kind::CommandOutput, 1), None);
+        // A kind crag can read itself is never this occasion's business, no
+        // matter how many results it has.
+        assert_eq!(never_answered(crate::Kind::FileContains, 0), None);
     }
 }
