@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+# There is one crag, not two releases: this crate is an internal library
+# split for organization within the workspace, never a second published
+# thing beside the `crag` binary. `publish = false` makes that a mechanism
+# `cargo publish` itself refuses, not a convention someone has to remember —
+# same reasoning as ops/.gitignore's exclusion of the private overlay repo.
+publish = false
 
 [dependencies]
 anyhow.workspace = true
