@@ -9,7 +9,7 @@
 # no future commit can leak it by accident. Never remove this line.
 ops/
 
-# In-repo virtualenv holding the editable install of anchor/.
+# In-repo virtualenv holding the editable install of a Python package.
 .venv/
 
 # Dependencies (none used, but guard against future additions)
