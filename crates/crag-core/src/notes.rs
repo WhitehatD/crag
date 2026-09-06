@@ -274,6 +274,14 @@ pub fn recall(
     if matchable.is_empty() {
         return Ok(Vec::new());
     }
+    // An empty string is never a project name a caller meant to scope to —
+    // it is what "no project" looks like once it has passed through a JSON
+    // body or a CLI flag with `#[serde(default)]`. The SQL below tests
+    // `?2 IS NULL` for "scoping is off"; a bare empty string is NOT NULL, so
+    // it silently scoped to notes whose own `project` column is empty/NULL
+    // instead of disabling the filter — the caller's "search everything"
+    // request became "search almost nothing" with no error anywhere.
+    let project = project.filter(|p| !p.is_empty());
 
     let sql = "SELECT i.id, i.project, i.type, i.content, i.tags, fts.rank
                  FROM insights_fts fts
