@@ -302,11 +302,156 @@ fn repair(argv: &[String]) -> Result<()> {
     }
 
     if write {
-        println!("\n{changed} check(s) repaired in {}", args.db.display());
+        println!("\n{changed} check spec(s) repaired");
     } else {
-        println!("\n{changed} check(s) would be repaired — re-run with --write to apply");
+        println!("\n{changed} check spec(s) would be repaired");
+    }
+
+    println!("\nlanes — one vantage recorded under several labels");
+    merge_split_lanes(&conn, write)?;
+
+    if write {
+        println!("\nrepaired {}", args.db.display());
+    } else {
+        println!("\nre-run with --write to apply");
     }
     Ok(())
+}
+
+/// Rejoin the histories of lanes that are one vantage under several names.
+///
+/// A lane is keyed `(check, device, binding_desc)` and the desc is what each
+/// engine generation happened to call this vantage: `migrated from v2
+/// assertions substrate`, then `local`, then the checkout's real lane token.
+/// Every rename minted a NEW lane beside the old one, so one checkout's answers
+/// to one question were split across two and three parallel histories.
+///
+/// The cost is the comparison itself. On this ledger check #1 answered at
+/// 08-24, six more times through 09-04 in the OTHER lane, then again at 09-05 —
+/// and the 09-05 answer was compared against 08-24, skipping everything
+/// between. `same` and `different` were being decided against the wrong
+/// predecessor for 254 checks.
+///
+/// New damage is already impossible: `lane_for` reuses `binding.existing`
+/// before it ever consults the desc. This is the residue.
+///
+/// LOSSLESS. Every result row survives with its reply, receipt, grade and
+/// timestamp untouched. Only two things change, and both are corrections:
+/// `seq` renumbers into true chronological order, and `state` is re-derived
+/// against the predecessor that actually preceded it — through the same
+/// `derive_state` the engine uses, so a repaired history is indistinguishable
+/// from one that was never split.
+fn merge_split_lanes(conn: &rusqlite::Connection, write: bool) -> Result<usize> {
+    // Grouped by the VANTAGE, which is the device — never by the desc, since
+    // the desc disagreeing with itself is the whole defect.
+    let mut groups: std::collections::BTreeMap<(i64, String), Vec<(i64, String)>> =
+        std::collections::BTreeMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT l.id, l.check_id, l.device_id, l.binding_desc
+               FROM check_lanes l JOIN checks c ON c.id = l.check_id
+              WHERE c.retired_at IS NULL
+              ORDER BY l.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            ))
+        })?;
+        for row in rows {
+            let (lane, check, device, desc) = row?;
+            groups.entry((check, device)).or_default().push((lane, desc));
+        }
+    }
+
+    let mut merged = 0usize;
+    let mut rows_moved = 0usize;
+    let mut restated = 0usize;
+    for ((check, _device), lanes) in groups.iter().filter(|(_, l)| l.len() > 1) {
+        // The lowest id survives: it is the one `lanes_for().first()` already
+        // hands to refresh and to delivery, so nothing has to learn a new id.
+        let keep = lanes[0].0;
+        let doomed: Vec<i64> = lanes[1..].iter().map(|(id, _)| *id).collect();
+
+        // A checkout token is the vantage's real name; `local` and the
+        // migration's label are placeholders. If the group knows the real one,
+        // the survivor should carry it.
+        let token = lanes.iter().map(|(_, d)| d).find(|d| is_lane_token(d)).cloned();
+
+        // Every result across the whole group, in the order the world was
+        // actually observed. `id` breaks ties so two answers recorded in the
+        // same instant keep the order they were written in.
+        let mut stmt = conn.prepare(
+            "SELECT id, outcome, reply FROM check_results
+              WHERE check_lane_id IN (SELECT id FROM check_lanes WHERE check_id = ?1)
+              ORDER BY ran_at, id",
+        )?;
+        let history: Vec<(i64, String, Option<String>)> = stmt
+            .query_map([check], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+
+        let mut previous: Option<crag_core::PreviousResult> = None;
+        let mut plan: Vec<(i64, i64, &'static str)> = Vec::new();
+        for (n, (row, outcome, reply)) in history.iter().enumerate() {
+            let Some(outcome) = crag_core::Outcome::parse(outcome) else { continue };
+            let state = crag_core::derive_state(outcome, reply.as_deref(), previous.as_ref());
+            plan.push((*row, n as i64 + 1, state.as_str()));
+            previous = Some(crag_core::PreviousResult { outcome, reply: reply.clone() });
+        }
+
+        if write {
+            // TWO PASSES, because `seq` is UNIQUE per lane. Both lanes number
+            // their own history from 1, so moving a row at a time collides the
+            // moment an incoming seq lands on one the survivor already has —
+            // and a half-applied merge is worse than none. The first pass
+            // parks every row on a NEGATIVE seq, which no real result can
+            // hold, so the space is guaranteed free; the second lays down the
+            // true order.
+            for (row, seq, _) in &plan {
+                conn.execute(
+                    "UPDATE check_results SET check_lane_id = ?1, seq = ?2 WHERE id = ?3",
+                    rusqlite::params![keep, -seq, row],
+                )?;
+            }
+            for (row, seq, state) in &plan {
+                conn.execute(
+                    "UPDATE check_results SET seq = ?1, state = ?2 WHERE id = ?3",
+                    rusqlite::params![seq, state, row],
+                )?;
+            }
+            for lane in &doomed {
+                conn.execute("DELETE FROM check_lanes WHERE id = ?1", [lane])?;
+            }
+            if let Some(token) = &token {
+                conn.execute(
+                    "UPDATE check_lanes SET binding_desc = ?1 WHERE id = ?2",
+                    rusqlite::params![token, keep],
+                )?;
+            }
+        }
+        merged += doomed.len();
+        rows_moved += plan.len();
+        restated += 1;
+    }
+
+    println!(
+        "  {restated} check(s) had a split history — {merged} extra lane(s) folded in, \
+         {rows_moved} result(s) re-sequenced"
+    );
+    Ok(merged)
+}
+
+/// A minted checkout token: 32 lowercase hex characters, and nothing else.
+///
+/// The labels it has to be told apart from are prose (`local`, `migrated from
+/// v2 assertions substrate`), so the test is deliberately narrow — a desc that
+/// is merely plausible is not a vantage's name.
+fn is_lane_token(desc: &str) -> bool {
+    desc.len() == 32 && desc.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn fingerprint(argv: &[String]) -> Result<()> {
@@ -1354,5 +1499,181 @@ mod tests {
         std::fs::write(&cfg, "db = \"\"\n").unwrap();
         assert_eq!(configured_db(&cfg), None, "an empty setting is not a setting");
         assert_eq!(configured_db(&dir.join("absent.toml")), None);
+    }
+
+    fn repair_ledger(tag: &str) -> (PathBuf, rusqlite::Connection) {
+        let dir = std::env::temp_dir().join(format!("crag-repair-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        crag_core::schema::ensure(&conn).unwrap();
+        (db, conn)
+    }
+
+    fn seed_check(conn: &rusqlite::Connection) -> i64 {
+        let id = crag_core::save_note(conn, "story", Some("crag"), "decision", None, None).unwrap();
+        crag_core::attach(
+            conn,
+            id,
+            &crag_core::CheckDraft {
+                claim: "does it still say x".into(),
+                kind: Kind::FileContains,
+                spec: crag_core::spec::Spec(
+                    serde_json::json!({ "path": "x.txt", "pattern": "x", "project": "p" }),
+                ),
+                label: None,
+                reads: Vec::new(),
+            },
+            None,
+            &|_| None,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn mint_lane(conn: &rusqlite::Connection, check: i64, device: &str, desc: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO check_lanes (check_id, device_id, binding_desc, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![check, device, desc, crag_core::record::utcnow_iso()],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn record(conn: &rusqlite::Connection, lane: i64, seq: i64, ran_at: &str, reply: &str) {
+        conn.execute(
+            "INSERT INTO check_results
+                (check_lane_id, seq, outcome, reply, state, grade, ran_at)
+             VALUES (?1, ?2, 'REPLY', ?3, 'baseline', 'measured', ?4)",
+            rusqlite::params![lane, seq, reply, ran_at],
+        )
+        .unwrap();
+    }
+
+    /// The exact defect measured on the live ledger: one vantage split across
+    /// two labels, with real answers interleaved in time between them, and
+    /// the newest answer compared against the wrong predecessor.
+    #[test]
+    fn a_split_history_is_rejoined_in_true_time_order() {
+        let (_db, conn) = repair_ledger("split");
+        let check = seed_check(&conn);
+        let old = mint_lane(&conn, check, "dev1", "migrated from v2 assertions substrate");
+        let new = mint_lane(&conn, check, "dev1", "local");
+
+        record(&conn, old, 1, "2026-08-24T20:50:58Z", "A");
+        record(&conn, new, 1, "2026-08-25T00:30:46Z", "A");
+        record(&conn, new, 2, "2026-08-26T00:56:43Z", "A");
+        record(&conn, old, 2, "2026-09-05T20:30:53Z", "B");
+
+        merge_split_lanes(&conn, true).unwrap();
+
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM check_lanes WHERE check_id = ?1", [check], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 1, "the split lanes become one");
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, reply, state FROM check_results
+                  WHERE check_lane_id IN (SELECT id FROM check_lanes WHERE check_id = ?1)
+                  ORDER BY seq",
+            )
+            .unwrap();
+        let rows: Vec<(i64, String, String)> = stmt
+            .query_map([check], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (1, "A".into(), "baseline".into()),
+                (2, "A".into(), "same".into()),
+                (3, "A".into(), "same".into()),
+                // Compared against the THIRD answer (same day, same reply),
+                // not the FIRST (11 days earlier) -- the whole point.
+                (4, "B".into(), "different".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dry_run_changes_nothing() {
+        let (_db, conn) = repair_ledger("dry");
+        let check = seed_check(&conn);
+        let a = mint_lane(&conn, check, "dev1", "local");
+        let b = mint_lane(&conn, check, "dev1", "migrated from v2 assertions substrate");
+        record(&conn, a, 1, "2026-08-25T00:00:00Z", "A");
+        record(&conn, b, 1, "2026-08-24T00:00:00Z", "A");
+
+        merge_split_lanes(&conn, false).unwrap();
+
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM check_lanes WHERE check_id = ?1", [check], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 2, "nothing merges without --write");
+    }
+
+    #[test]
+    fn no_reply_is_ever_dropped() {
+        let (_db, conn) = repair_ledger("lossless");
+        let check = seed_check(&conn);
+        let a = mint_lane(&conn, check, "dev1", "local");
+        let b = mint_lane(&conn, check, "dev1", "migrated from v2 assertions substrate");
+        let c = mint_lane(&conn, check, "dev1", "225202b9ff0b4e7887c6eadf834e9642");
+        for (i, lane) in [a, b, c].into_iter().enumerate() {
+            record(&conn, lane, 1, &format!("2026-08-2{i}T00:00:00Z"), &format!("reply-{i}"));
+        }
+
+        merge_split_lanes(&conn, true).unwrap();
+
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3, "every reply survives the merge");
+
+        // The real checkout token, when the group has one, replaces the
+        // placeholder labels on the survivor.
+        let desc: String = conn
+            .query_row(
+                "SELECT binding_desc FROM check_lanes WHERE check_id = ?1",
+                [check],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(desc, "225202b9ff0b4e7887c6eadf834e9642");
+    }
+
+    #[test]
+    fn an_unsplit_check_is_left_alone() {
+        let (_db, conn) = repair_ledger("single");
+        let check = seed_check(&conn);
+        let lane = mint_lane(&conn, check, "dev1", "local");
+        record(&conn, lane, 1, "2026-08-25T00:00:00Z", "A");
+
+        merge_split_lanes(&conn, true).unwrap();
+
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM check_lanes WHERE check_id = ?1", [check], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn a_lane_token_is_told_apart_from_prose() {
+        assert!(is_lane_token("225202b9ff0b4e7887c6eadf834e9642"));
+        assert!(!is_lane_token("local"));
+        assert!(!is_lane_token("migrated from v2 assertions substrate"));
+        assert!(!is_lane_token("default"));
+        // 32 hex-LOOKING characters is not enough on its own if it is a
+        // sentence; this is a length-and-alphabet check, not a semantic one,
+        // and that is fine as long as nothing crafts a lookalike label.
+        assert!(!is_lane_token(""));
     }
 }
