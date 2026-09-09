@@ -100,6 +100,13 @@ pub struct Dialect {
     pub touched_at: &'static [&'static str],
     pub prompt_at: &'static [&'static str],
     pub tool_at: &'static [&'static str],
+    /// Where an MCP tool call's own `project` argument rides, if this
+    /// harness's payload carries one. An MCP call touches no file — `crag
+    /// recall`/`save`/`attach`/`report`/`retire` argue with a project slug
+    /// instead, and that argument is the only signal a memory-only call into
+    /// another project's ledger gives about which project it reached.
+    /// EMPTY where a harness's tool-call payload is not known to carry this.
+    pub project_at: &'static [&'static str],
     /// Fields whose PRESENCE identifies this harness when nothing said which
     /// one is speaking.
     ///
@@ -152,6 +159,10 @@ impl Harness {
                 touched_at: &["tool_input.file_path"],
                 prompt_at: &["prompt"],
                 tool_at: &["tool_name", "hook_event_name"],
+                // An MCP tool call's arguments ride in `tool_input` exactly
+                // like a file-editing tool's do — `mcp__crag__recall` etc.
+                // pass `project` as a named argument, one level deep.
+                project_at: &["tool_input.project"],
                 // The fallback: recognised by having none of the others'
                 // distinguishing fields, never by a field of its own.
                 detect_by: &[],
@@ -176,6 +187,9 @@ impl Harness {
                 touched_at: &["tool_input.file_path"],
                 prompt_at: &["prompt"],
                 tool_at: &["tool_name", "hook_event_name"],
+                // Not confirmed to carry a project argument on an MCP call —
+                // empty means "not known to", not "never will".
+                project_at: &[],
                 detect_by: &["turn_id"],
             },
             Harness::Cursor => Dialect {
@@ -201,6 +215,7 @@ impl Harness {
                 touched_at: &["file_path"],
                 prompt_at: &["prompt"],
                 tool_at: &["tool_name", "hook_event_name"],
+                project_at: &[],
                 detect_by: &["workspace_roots", "conversation_id"],
             },
         }
@@ -292,6 +307,11 @@ pub struct Incoming {
     /// Absolute paths the agent just touched.
     pub touched: Vec<PathBuf>,
     pub tool: Option<String>,
+    /// The `project` argument of an MCP tool call, if this harness's payload
+    /// carries one. A memory-only call (recall/save/attach/report/retire)
+    /// touches no file, so this is the only way it can expand a session's
+    /// working set at all.
+    pub project: Option<String>,
 }
 
 /// One declared field, resolved against a payload.
@@ -364,6 +384,7 @@ pub fn normalize(harness: Harness, v: &Value) -> Incoming {
             .into_iter()
             .collect(),
         tool: first(v, d.tool_at),
+        project: first(v, d.project_at),
     }
 }
 
@@ -1116,7 +1137,16 @@ mod tests {
             let mut payload = json!({});
             let put = |p: &mut Value, field: &str, val: &str| {
                 match field.split_once('.') {
-                    Some((outer, inner)) => p[outer] = json!({ inner: val }),
+                    // MERGE into the outer object rather than replace it —
+                    // ClaudeCode's touched_at and project_at share one outer
+                    // key (`tool_input`), and a replace would let the second
+                    // `put` silently erase the first field's value.
+                    Some((outer, inner)) => {
+                        if !p[outer].is_object() {
+                            p[outer] = json!({});
+                        }
+                        p[outer][inner] = json!(val);
+                    }
                     None => p[field] = json!(val),
                 };
             };
@@ -1125,6 +1155,9 @@ mod tests {
             put(&mut payload, d.touched_at[0], "/repo/src/a.rs");
             put(&mut payload, d.prompt_at[0], "hello");
             put(&mut payload, d.tool_at[0], "Edit");
+            if !d.project_at.is_empty() {
+                put(&mut payload, d.project_at[0], "crag");
+            }
 
             let got = normalize(h, &payload);
             assert_eq!(got.session_id.as_deref(), Some("sess-1"), "{}", d.name);
@@ -1137,7 +1170,26 @@ mod tests {
             );
             assert_eq!(got.prompt.as_deref(), Some("hello"), "{}", d.name);
             assert_eq!(got.tool.as_deref(), Some("Edit"), "{}", d.name);
+            if !d.project_at.is_empty() {
+                assert_eq!(got.project.as_deref(), Some("crag"), "{}", d.name);
+            }
         }
+    }
+
+    #[test]
+    fn an_mcp_calls_project_argument_is_read_one_level_deep() {
+        // The exact shape Claude Code sends for an MCP tool call: no file
+        // path anywhere in the payload, a `project` argument nested under
+        // `tool_input` alongside the tool's other arguments.
+        let v = json!({
+            "tool_name": "mcp__crag__recall",
+            "tool_input": { "query": "session handoff", "project": "crag" }
+        });
+        assert_eq!(
+            normalize(Harness::ClaudeCode, &v).project.as_deref(),
+            Some("crag")
+        );
+        assert!(normalize(Harness::ClaudeCode, &v).touched.is_empty());
     }
 
     #[test]

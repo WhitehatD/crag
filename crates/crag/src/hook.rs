@@ -721,7 +721,7 @@ fn post_tool(
     here: &Standing,
     incoming: &Incoming,
 ) -> Result<()> {
-    if incoming.touched.is_empty() {
+    if incoming.touched.is_empty() && incoming.project.is_none() {
         return Ok(());
     }
     let conn = rusqlite::Connection::open(db)?;
@@ -729,6 +729,25 @@ fn post_tool(
 
     let now = crag_core::record::utcnow_iso();
     let tool = incoming.tool.as_deref().unwrap_or("unknown");
+
+    // An MCP call (recall/save/attach/report/retire) touches no file, so it
+    // never reaches the loop below — but Claude Code's PostToolUse payload
+    // for an MCP call carries the project it argued with directly, and that
+    // is the only signal a memory-only call into another project's ledger
+    // gives about which project it reached. No path to key on, so `path` is
+    // recorded blank; every reader of this table already keys on `project`
+    // alone (see `touched_projects`), never on path plus project together.
+    if incoming.touched.is_empty() {
+        if let Some(project) = &incoming.project {
+            conn.execute(
+                "INSERT INTO working_set (session_id, project, path, tool, touched_at)
+                 VALUES (?1, ?2, '', ?3, ?4)",
+                rusqlite::params![here.session_id, project, tool, now],
+            )?;
+        }
+        return Ok(());
+    }
+
     for path in &incoming.touched {
         // Which repository this FILE belongs to — the innermost containing it,
         // discovered from the path itself, which may be deeper in the chain
@@ -775,8 +794,12 @@ fn understood(event: Event, incoming: &harness::Incoming) -> bool {
         // Everything begins with knowing where we are — a payload without it
         // cannot be resolved to a repository, so nothing downstream can run.
         Event::SessionStart | Event::Prompt | Event::SessionEnd => incoming.cwd.is_some(),
-        // And the one event that exists to report a path must report one.
-        Event::PostTool => incoming.cwd.is_some() && !incoming.touched.is_empty(),
+        // And the one event that exists to report a path must report one —
+        // or, for a memory-only MCP call that touches no file, the project
+        // it argued with, which is the only signal that kind of call gives.
+        Event::PostTool => {
+            incoming.cwd.is_some() && (!incoming.touched.is_empty() || incoming.project.is_some())
+        }
     }
 }
 
@@ -993,5 +1016,61 @@ mod tests {
         let out = never_answered_digest(&store, &standing_for("crag")).unwrap();
         assert_eq!(out.matches("question ").count(), 3, "capped at the limit");
         assert!(out.contains("2 more"), "the overflow is named, not silent");
+    }
+
+    #[test]
+    fn an_mcp_calls_project_argument_registers_a_working_set_row() {
+        // The gap #4903 found: a memory-only MCP call touches no file, so it
+        // never expanded a session's working set at all. Claude Code's
+        // PostToolUse payload for such a call carries the project it argued
+        // with — this is the only signal that kind of call gives.
+        let db = never_answered_ledger("mcp-project");
+        let store = Store::open_readonly(&db).unwrap();
+        let roots = DeviceRoots::load(None);
+        let here = standing_for("crag");
+        let incoming = Incoming {
+            session_id: Some("s".to_string()),
+            cwd: Some(PathBuf::from("/repo")),
+            prompt: None,
+            touched: Vec::new(),
+            tool: Some("mcp__crag__recall".to_string()),
+            project: Some("leyoda".to_string()),
+        };
+        post_tool(&db, &store, &roots, &here, &incoming).unwrap();
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (project, path, tool): (String, String, String) = conn
+            .query_row(
+                "SELECT project, path, tool FROM working_set WHERE session_id = 's'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(project, "leyoda");
+        assert_eq!(path, "", "no file was touched — nothing to key a path on");
+        assert_eq!(tool, "mcp__crag__recall");
+    }
+
+    #[test]
+    fn a_post_tool_call_with_neither_a_path_nor_a_project_writes_nothing() {
+        let db = never_answered_ledger("mcp-neither");
+        let store = Store::open_readonly(&db).unwrap();
+        let roots = DeviceRoots::load(None);
+        let here = standing_for("crag");
+        let incoming = Incoming {
+            session_id: Some("s".to_string()),
+            cwd: Some(PathBuf::from("/repo")),
+            prompt: None,
+            touched: Vec::new(),
+            tool: Some("Bash".to_string()),
+            project: None,
+        };
+        post_tool(&db, &store, &roots, &here, &incoming).unwrap();
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM working_set", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 }
