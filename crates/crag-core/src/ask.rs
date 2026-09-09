@@ -175,11 +175,16 @@ pub struct Standing {
 /// Every live check of one note with its latest state, freshest first for
 /// anything that reads locally.
 ///
-/// This is refresh-on-delivery. Local reads — file, config, git — are asked
-/// NOW, because they cost a filesystem access and the answer is the whole
-/// point of handing the note over. Network reads keep their cadence; asking a
-/// URL on every prompt would make recall a load generator. Agent-answered
-/// kinds are reported as they last stood, and named so the agent can answer.
+/// This is refresh-on-delivery, and IS the remote cadence: THE-LOOP §5 names
+/// exactly two moments a network read may refresh on — session start and an
+/// explicit `recall` — and this function is the one place a recall delivers
+/// a note. Local reads (file, config, git) are asked NOW because they cost a
+/// filesystem access; remote reads (port, http) are asked NOW because this
+/// delivery IS one of the two named moments, not despite it. What this does
+/// NOT do is turn a note's checks into a poll: nothing here loops on a
+/// timer, and a note not delivered gets no ask at all — bounded by what is
+/// handed over, never a ledger-wide sweep. Agent-answered kinds are reported
+/// as they last stood, and named so the agent can answer.
 pub fn deliver_checks(
     store: &Store,
     conn: &Connection,
@@ -189,7 +194,8 @@ pub fn deliver_checks(
 ) -> Result<Vec<Standing>> {
     let mut out = Vec::new();
     for check in store.live_checks_for(insight_id)? {
-        if check.kind.is_local_read() {
+        // local-read or remote-read: together, every readable kind.
+        if check.kind.is_readable() {
             let _ = ask_and_record(store, conn, resolver, device, &check)?;
         }
         out.push(standing_of(store, conn, device, &check)?);
@@ -212,7 +218,8 @@ pub fn deliver_checks_locked(
 ) -> Result<Vec<Standing>> {
     let mut out = Vec::new();
     for check in store.live_checks_for(insight_id)? {
-        if check.kind.is_local_read() {
+        // local-read or remote-read: together, every readable kind.
+        if check.kind.is_readable() {
             let _ = ask_and_record_locked(store, write, resolver, device, &check)?;
         }
         out.push(standing_of(store, store.conn(), device, &check)?);
@@ -395,6 +402,61 @@ mod tests {
         // observed.
         std::fs::write(&bed.file, "the daemon binds loopback only\n").unwrap();
         assert_eq!(ask_all(&bed, id)[0].state, "first_look");
+    }
+
+    #[test]
+    fn a_remote_read_is_asked_on_delivery_same_as_a_local_one() {
+        // #4902: an http/port check was never asked by anything reachable
+        // from a live daemon, because every delivery site filtered to
+        // is_local_read only — the remote cadence (session start + recall)
+        // had no implementation at its one unambiguous call site. `recall`
+        // IS that call site (`deliver_checks`/`deliver_checks_locked`), so a
+        // delivered port check must be asked and recorded exactly like a
+        // delivered file check.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let bed = bed("remote-delivery");
+        let conn = Connection::open(&bed.db).unwrap();
+        let id = save_note(
+            &conn,
+            "the daemon is up",
+            Some("crag"),
+            "decision",
+            None,
+            None,
+        )
+        .unwrap();
+        let draft = CheckDraft {
+            claim: "is the daemon's port open".into(),
+            kind: Kind::Port,
+            spec: Spec::parse(
+                &serde_json::json!({ "host": "127.0.0.1", "port": port }).to_string(),
+            )
+            .unwrap(),
+            label: None,
+            reads: vec!["127.0.0.1".to_string()],
+        };
+        crate::attach(&conn, id, &draft, Some("dev"), &no_roots, None).unwrap();
+        drop(conn);
+
+        let n: i64 = Connection::open(&bed.db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "nothing has ever been asked yet");
+
+        let delivered = ask_all(&bed, id);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].state, "first_look");
+        assert_eq!(delivered[0].reply.as_deref(), Some("open"));
+
+        drop(listener);
+        let after = ask_all(&bed, id);
+        assert_eq!(
+            after[0].state, "changed",
+            "the port closed, and the very next delivery says so"
+        );
     }
 
     #[test]

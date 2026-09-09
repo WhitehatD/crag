@@ -69,6 +69,22 @@ impl Kind {
         )
     }
 
+    /// Whether reading this crosses to another host — the other half of the
+    /// `is_local_read` split, and the two together cover every readable
+    /// kind. Never a check crag cannot ask at all (`is_readable` still
+    /// excludes `command_output`/`judged` first).
+    ///
+    /// This kind refreshes on its own published cadence — session start and
+    /// an explicit `recall` — rather than on every delivery, because a
+    /// network read costs someone else's latency and rate limit and writes
+    /// noise into someone else's audit log. The cadence decides *when* an
+    /// already-selected check may refresh; it never selects, and it is not
+    /// an interval — session start and recall are themselves bounded,
+    /// human-paced events, not a poll loop.
+    pub fn is_remote_read(self) -> bool {
+        self.is_readable() && !self.is_local_read()
+    }
+
     /// Whether a vantage OUTSIDE this device could ever answer this kind.
     ///
     /// This is the whole client/cloud boundary and it is a capability fact, not
@@ -199,6 +215,36 @@ mod tests {
             Kind::GitHistory,
         ] {
             assert!(kind.is_readable());
+        }
+    }
+
+    #[test]
+    fn every_readable_kind_is_exactly_local_or_remote_never_both_never_neither() {
+        for kind in [
+            Kind::FileContains,
+            Kind::ConfigKey,
+            Kind::GitHistory,
+            Kind::Port,
+            Kind::Http,
+        ] {
+            assert_ne!(
+                kind.is_local_read(),
+                kind.is_remote_read(),
+                "{} must be exactly one of local or remote",
+                kind.as_str()
+            );
+        }
+        // The two kinds crag cannot read at all belong to neither split.
+        assert!(!Kind::CommandOutput.is_remote_read());
+        assert!(!Kind::Judged.is_remote_read());
+    }
+
+    #[test]
+    fn remote_read_is_exactly_port_and_http() {
+        assert!(Kind::Port.is_remote_read());
+        assert!(Kind::Http.is_remote_read());
+        for kind in [Kind::FileContains, Kind::ConfigKey, Kind::GitHistory] {
+            assert!(!kind.is_remote_read(), "{} is a local read", kind.as_str());
         }
     }
 

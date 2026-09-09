@@ -282,13 +282,13 @@ fn default_limit() -> usize {
 /// REFRESH ON DELIVERY. A story is never handed over without its checks'
 /// latest replies, because a note delivered with a stale answer beside it is
 /// exactly the thing crag exists to prevent: it reads as verified and is not.
-/// The local reads — file, config, git — are asked NOW, at the moment of
-/// delivery, which is the only moment their answer is known to be current.
-///
-/// Network reads keep their own cadence: asking a URL on every prompt would
-/// turn recall into a load generator pointed at someone else's service.
-/// Agent-answered kinds are handed over as they last stood, named so the
-/// agent can answer them.
+/// Local reads (file, config, git) are asked NOW because they cost a
+/// filesystem access. Remote reads (port, http) are ALSO asked now — a
+/// `recall` is one of the two moments THE-LOOP §5 names for the remote
+/// cadence to refresh on, not a bypass of it — but only for what this
+/// delivery actually selected: nothing here loops on a timer, and a note not
+/// delivered gets no ask at all. Agent-answered kinds are handed over as
+/// they last stood, named so the agent can answer them.
 async fn recall(State(app): State<App>, Json(body): Json<RecallIn>) -> impl IntoResponse {
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
