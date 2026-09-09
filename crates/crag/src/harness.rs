@@ -46,6 +46,15 @@ pub enum Shape {
     Flat,
 }
 
+/// How a harness's MCP registration file is serialized. Not implied by the
+/// hook config's own format — Codex's hooks.json is JSON, its MCP servers
+/// live in a separate, TOML config.toml.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpFormat {
+    Json,
+    Toml,
+}
+
 /// How a harness reads what a hook prints on stdout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reply {
@@ -83,6 +92,15 @@ pub struct Dialect {
     /// to register nothing than to guess a shape and write a file the harness
     /// ignores or, worse, rejects at startup.
     pub mcp_config: Option<&'static str>,
+    /// The serialization `mcp_config` is written in. Meaningless when
+    /// `mcp_config` is `None`.
+    pub mcp_format: McpFormat,
+    /// The path to crag's own entry inside the parsed document — e.g.
+    /// `["mcpServers", "crag"]` for Claude Code's JSON, `["mcp_servers",
+    /// "crag"]` for Codex's TOML. Two harnesses using the same format do not
+    /// necessarily use the same key: JSON's `mcpServers` is a convention
+    /// Claude Code chose, not something the format implies.
+    pub mcp_key: &'static [&'static str],
     pub shape: Shape,
     /// What this harness calls each of crag's four moments, in [`Event::ALL`]
     /// order. `None` where a harness has no equivalent — an absence crag
@@ -145,6 +163,8 @@ impl Harness {
                 // Claude Code keeps MCP registrations in a top-level file
                 // alongside its own settings, not inside .claude/.
                 mcp_config: Some(".claude.json"),
+                mcp_format: McpFormat::Json,
+                mcp_key: &["mcpServers", "crag"],
                 shape: Shape::Matcher,
                 event_keys: [
                     Some("SessionStart"),
@@ -171,7 +191,15 @@ impl Harness {
                 name: "codex",
                 marker_dir: ".codex",
                 config: ".codex/hooks.json",
-                mcp_config: None,
+                // Codex's MCP servers live in ~/.codex/config.toml, entirely
+                // separate from its hooks.json — a different file AND a
+                // different format, confirmed against a real installation
+                // (a live `[mcp_servers.crag]` table, TOML, sitting beside
+                // `[mcp_servers.github]` and hand-maintained sections crag
+                // must never reformat).
+                mcp_config: Some(".codex/config.toml"),
+                mcp_format: McpFormat::Toml,
+                mcp_key: &["mcp_servers", "crag"],
                 shape: Shape::Matcher,
                 // Codex shares Claude Code's SessionStart/UserPromptSubmit/
                 // PostToolUse names, checked against OpenAI's own hook docs.
@@ -209,6 +237,10 @@ impl Harness {
                 marker_dir: ".cursor",
                 config: ".cursor/hooks.json",
                 mcp_config: None,
+                // Meaningless while mcp_config is None — no established
+                // shape confirmed here yet.
+                mcp_format: McpFormat::Json,
+                mcp_key: &[],
                 shape: Shape::Flat,
                 event_keys: [
                     Some("sessionStart"),
@@ -647,11 +679,24 @@ pub fn inspect(harness: Harness, home: &Path, exe: &str) -> Report {
         .collect();
 
     let mcp = harness.mcp_config_path(home).map(|path| {
-        let root: Value = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or(Value::Null);
-        let entry = &root["mcpServers"]["crag"];
+        let raw = std::fs::read_to_string(&path).unwrap_or_default();
+        // The document's own serialization, not JSON assumed — Codex's MCP
+        // registrations are TOML, in a file its hooks.json is not. Once
+        // parsed, `toml::Value` reindexes exactly like `serde_json::Value`
+        // (it implements Serialize), so everything below this point is
+        // format-agnostic.
+        let root: Value = match harness.dialect().mcp_format {
+            McpFormat::Json => serde_json::from_str(&raw).unwrap_or(Value::Null),
+            McpFormat::Toml => raw
+                .parse::<toml::Value>()
+                .ok()
+                .and_then(|t| serde_json::to_value(t).ok())
+                .unwrap_or(Value::Null),
+        };
+        let mut entry = &root;
+        for key in harness.dialect().mcp_key {
+            entry = &entry[*key];
+        }
         let command = entry["command"].as_str().map(str::to_string);
         let args = entry["args"]
             .as_array()
@@ -1592,6 +1637,50 @@ mod tests {
         // A harness with no established shape reports none rather than
         // guessing one and writing a file it would ignore.
         assert!(inspect(Harness::Cursor, &home, &exe).mcp.is_none());
+    }
+
+    #[test]
+    fn codexs_toml_mcp_registration_reports_a_dangling_binary_same_as_claudes_json_one() {
+        // The real, live incident this guards: ~/.codex/config.toml carried
+        // `[mcp_servers.crag]` pointing at the Python bridge, deleted when
+        // the Python plane was retired. Before mcp_format/mcp_key existed,
+        // Codex's Dialect had mcp_config: None, so this reported "no
+        // established registration shape" — crag declining to know, while
+        // the actual dead entry sat unrecognised in the real file.
+        let home = tmphome("codex-mcp-toml");
+        let exe = home.join("crag.exe");
+        std::fs::write(&exe, b"binary").unwrap();
+        let exe = exe.to_string_lossy().to_string();
+
+        let cfg = Harness::Codex.mcp_config_path(&home).unwrap();
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg,
+            r#"
+[mcp_servers.node_repl]
+command = "C:/some/other/tool.exe"
+
+[mcp_servers.crag]
+command = "D:/playground/crag/.venv/Scripts/crag-anchor-mcp.exe"
+
+[mcp_servers.crag.env]
+CRAG_ANCHOR_URL = "http://127.0.0.1:8786"
+
+[mcp_servers.github]
+url = "https://api.githubcopilot.com/mcp/"
+"#,
+        )
+        .unwrap();
+
+        let r = inspect(Harness::Codex, &home, &exe).mcp.unwrap();
+        assert_eq!(
+            r.command.as_deref(),
+            Some("D:/playground/crag/.venv/Scripts/crag-anchor-mcp.exe")
+        );
+        assert!(
+            !r.binary_exists,
+            "that binary was deleted with the Python plane"
+        );
     }
 
     fn tmphome(tag: &str) -> PathBuf {
