@@ -175,16 +175,21 @@ pub struct Standing {
 /// Every live check of one note with its latest state, freshest first for
 /// anything that reads locally.
 ///
-/// This is refresh-on-delivery, and IS the remote cadence: THE-LOOP §5 names
-/// exactly two moments a network read may refresh on — session start and an
-/// explicit `recall` — and this function is the one place a recall delivers
-/// a note. Local reads (file, config, git) are asked NOW because they cost a
-/// filesystem access; remote reads (port, http) are asked NOW because this
-/// delivery IS one of the two named moments, not despite it. What this does
-/// NOT do is turn a note's checks into a poll: nothing here loops on a
-/// timer, and a note not delivered gets no ask at all — bounded by what is
-/// handed over, never a ledger-wide sweep. Agent-answered kinds are reported
-/// as they last stood, and named so the agent can answer.
+/// This is refresh-on-delivery. Local reads — file, config, git — are asked
+/// NOW, because they cost a filesystem access and the answer is the whole
+/// point of handing the note over. Network reads keep their own cadence:
+/// this function is called from the prompt hook's automatic recall on EVERY
+/// user turn, which is exactly the load-generator case THE-LOOP §5 and §12
+/// warn against — "the moment someone asks" names a deliberate, explicit
+/// recall, not an unattended per-turn one. (An earlier version of this
+/// function asked remote checks here too, reasoning that any recall was
+/// "the moment someone asks"; verification measured 60 outbound requests
+/// for 60 delivered turns, including live SSH probes and an unauthenticated
+/// GitHub API call one session would exhaust the rate limit on, plus a
+/// 6.2s block on one unreachable host that a 3s client timeout does not
+/// prevent — it aborts the client while the daemon's own request keeps
+/// running. Reverted.) Agent-answered kinds are reported as they last
+/// stood, and named so the agent can answer.
 pub fn deliver_checks(
     store: &Store,
     conn: &Connection,
@@ -194,8 +199,7 @@ pub fn deliver_checks(
 ) -> Result<Vec<Standing>> {
     let mut out = Vec::new();
     for check in store.live_checks_for(insight_id)? {
-        // local-read or remote-read: together, every readable kind.
-        if check.kind.is_readable() {
+        if check.kind.is_local_read() {
             let _ = ask_and_record(store, conn, resolver, device, &check)?;
         }
         out.push(standing_of(store, conn, device, &check)?);
@@ -218,8 +222,7 @@ pub fn deliver_checks_locked(
 ) -> Result<Vec<Standing>> {
     let mut out = Vec::new();
     for check in store.live_checks_for(insight_id)? {
-        // local-read or remote-read: together, every readable kind.
-        if check.kind.is_readable() {
+        if check.kind.is_local_read() {
             let _ = ask_and_record_locked(store, write, resolver, device, &check)?;
         }
         out.push(standing_of(store, store.conn(), device, &check)?);
@@ -405,14 +408,16 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_read_is_asked_on_delivery_same_as_a_local_one() {
-        // #4902: an http/port check was never asked by anything reachable
-        // from a live daemon, because every delivery site filtered to
-        // is_local_read only — the remote cadence (session start + recall)
-        // had no implementation at its one unambiguous call site. `recall`
-        // IS that call site (`deliver_checks`/`deliver_checks_locked`), so a
-        // delivered port check must be asked and recorded exactly like a
-        // delivered file check.
+    fn a_remote_read_is_never_asked_by_an_unattended_delivery() {
+        // A prompt hook's automatic recall fires on every user turn with no
+        // human deciding to ask — it is the load-generator case THE-LOOP §5
+        // and §12 warn against, not an instance of the "explicit recall" the
+        // remote cadence is scoped to. An earlier version of this function
+        // asked remote checks here too, reasoning that any delivery through
+        // `recall` qualified; verification measured 60 outbound requests for
+        // 60 delivered turns against the real corpus, including live SSH
+        // probes and a rate-limited GitHub API call, plus a multi-second
+        // block on one unreachable host. Reverted. This guards the revert.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
@@ -440,23 +445,22 @@ mod tests {
         crate::attach(&conn, id, &draft, Some("dev"), &no_roots, None).unwrap();
         drop(conn);
 
+        let delivered = ask_all(&bed, id);
+        assert_eq!(delivered.len(), 1);
+        // `first_look` here is the "readable, no result yet" default a
+        // never-asked readable check renders as — it does NOT mean this
+        // delivery asked it. The result-count assertion below is what
+        // actually proves that.
+        assert_eq!(delivered[0].state, "first_look");
+        assert_eq!(delivered[0].reply, None);
+
         let n: i64 = Connection::open(&bed.db)
             .unwrap()
             .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(n, 0, "nothing has ever been asked yet");
-
-        let delivered = ask_all(&bed, id);
-        assert_eq!(delivered.len(), 1);
-        assert_eq!(delivered[0].state, "first_look");
-        assert_eq!(delivered[0].reply.as_deref(), Some("open"));
+        assert_eq!(n, 0, "delivery must not have touched the network at all");
 
         drop(listener);
-        let after = ask_all(&bed, id);
-        assert_eq!(
-            after[0].state, "changed",
-            "the port closed, and the very next delivery says so"
-        );
     }
 
     #[test]

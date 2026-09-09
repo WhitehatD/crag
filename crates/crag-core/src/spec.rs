@@ -74,13 +74,17 @@ impl Kind {
     /// kind. Never a check crag cannot ask at all (`is_readable` still
     /// excludes `command_output`/`judged` first).
     ///
-    /// This kind refreshes on its own published cadence — session start and
-    /// an explicit `recall` — rather than on every delivery, because a
+    /// THE-LOOP §5 says this kind should refresh on its own published
+    /// cadence — a genuinely explicit ask, session start, never an
+    /// unattended per-turn one — rather than on every delivery, because a
     /// network read costs someone else's latency and rate limit and writes
-    /// noise into someone else's audit log. The cadence decides *when* an
-    /// already-selected check may refresh; it never selects, and it is not
-    /// an interval — session start and recall are themselves bounded,
-    /// human-paced events, not a poll loop.
+    /// noise into someone else's audit log. That cadence is NOT implemented
+    /// anywhere yet: every current ask site filters to `is_local_read`
+    /// alone, and this predicate exists so the split has a name, not because
+    /// something reads it. An attempt to wire it into the harness prompt
+    /// hook's automatic recall was reverted after verification measured 60
+    /// outbound requests for 60 delivered turns against the real corpus,
+    /// including live SSH probes.
     pub fn is_remote_read(self) -> bool {
         self.is_readable() && !self.is_local_read()
     }
