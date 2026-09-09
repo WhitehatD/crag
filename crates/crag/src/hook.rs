@@ -24,6 +24,15 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+/// Preview budget for a note whose type carries no special weight.
+const DEFAULT_PREVIEW_CHARS: usize = 240;
+
+/// Preview budget for a process correction (feedback/principle). This is the
+/// class where a stub is dangerous — the operative detail (the exact
+/// command, the flag, the precise condition) is prose, not a summary line,
+/// and is as likely to sit at char 600 as at char 60.
+const OPERATIVE_PREVIEW_CHARS: usize = 2000;
+
 /// One repository, and which project it is on this device.
 #[derive(Debug, Clone)]
 pub struct RepoContext {
@@ -453,6 +462,34 @@ fn reconcile_via_daemon(request: &[(&Reconciled, Vec<i64>)]) -> Option<Vec<(i64,
 }
 
 /// What is worth putting in front of the agent, given what it just asked.
+/// Render one delivered note as a line of the "crag remembers" preview.
+///
+/// A truncated preview is where the failure lives: the elided region is
+/// disproportionately likely to hold the operative instruction of a process
+/// note (the exact command, the flag, the precise condition), and a bare
+/// cutoff gives no signal that anything was cut — an agent then has nothing
+/// telling it the stub might not be the whole rule. Two mitigations, not
+/// one: a wider budget alone still cuts eventually, and a marker alone still
+/// shows a stub as if it were complete. Process corrections (feedback /
+/// principle) get a wider budget, AND every cut, at any budget, says so.
+fn preview_line(id: i64, project: Option<&str>, note_type: &str, content: &str) -> String {
+    let budget = match note_type {
+        "feedback" | "principle" => OPERATIVE_PREVIEW_CHARS,
+        _ => DEFAULT_PREVIEW_CHARS,
+    };
+    let total = content.chars().count();
+    let head: String = content.chars().take(budget).collect();
+    let scope = project.map(|p| format!("{p}/")).unwrap_or_default();
+    let mut line = format!("  [{scope}#{id}] {head}");
+    if total > budget {
+        line.push_str(&format!(
+            " [TRUNCATED — {total} chars total; call recall(id={id}) or get before acting or citing it]"
+        ));
+    }
+    line.push('\n');
+    line
+}
+
 fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String> {
     let Some(query) = query.filter(|q| !q.trim().is_empty()) else {
         return Ok(String::new());
@@ -507,6 +544,7 @@ fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String>
                     .map(|h| Delivered {
                         id: h.id,
                         project: h.project,
+                        note_type: h.note_type,
                         content: h.content,
                         score: h.score,
                         checks: Vec::new(),
@@ -534,13 +572,12 @@ fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String>
         "crag remembers (daemon down — these were NOT re-checked just now):\n"
     });
     for h in &hits {
-        let head: String = h.content.chars().take(240).collect();
-        let scope = h
-            .project
-            .as_deref()
-            .map(|p| format!("{p}/"))
-            .unwrap_or_default();
-        out.push_str(&format!("  [{scope}#{}] {head}\n", h.id));
+        out.push_str(&preview_line(
+            h.id,
+            h.project.as_deref(),
+            &h.note_type,
+            &h.content,
+        ));
         // Only what needs the agent's eye. `same` is the promise being kept,
         // and `first_look` is a question asked once with nothing yet to
         // compare — neither is news, and printing them would bury the one
@@ -563,6 +600,8 @@ struct Delivered {
     id: i64,
     #[serde(default)]
     project: Option<String>,
+    #[serde(rename = "type", default)]
+    note_type: String,
     content: String,
     #[serde(default)]
     score: f64,
@@ -759,5 +798,53 @@ mod tests {
             harness::detect_from_payload(&json!({ "session_id": "s" })),
             Harness::ClaudeCode
         );
+    }
+
+    #[test]
+    fn a_preview_under_budget_carries_no_truncation_marker() {
+        let line = preview_line(1, Some("crag"), "decision", "short story");
+        assert!(line.contains("short story"));
+        assert!(!line.contains("TRUNCATED"));
+    }
+
+    #[test]
+    fn an_ordinary_note_over_budget_is_cut_and_says_so() {
+        let content = "x".repeat(DEFAULT_PREVIEW_CHARS + 50);
+        let line = preview_line(2, None, "decision", &content);
+        assert!(line.contains("TRUNCATED"));
+        assert!(line.contains("recall(id=2)"));
+        // The rendered head is bounded to the ordinary budget, not the wider one.
+        let head_len = line
+            .split('[')
+            .nth(1)
+            .unwrap()
+            .split(']')
+            .nth(1)
+            .unwrap()
+            .split(" [TRUNCATED")
+            .next()
+            .unwrap()
+            .trim()
+            .chars()
+            .count();
+        assert_eq!(head_len, DEFAULT_PREVIEW_CHARS);
+    }
+
+    #[test]
+    fn a_process_correction_gets_the_wider_budget_before_it_is_marked_cut() {
+        // The exact incident this guards against: #4918 was cut at 240 chars,
+        // mid-sentence, well before its operative instruction. A feedback
+        // note of the same length must render whole, with no marker at all.
+        let content = "x".repeat(DEFAULT_PREVIEW_CHARS + 50);
+        let feedback_line = preview_line(3, None, "feedback", &content);
+        assert!(!feedback_line.contains("TRUNCATED"));
+
+        let principle_line = preview_line(4, None, "principle", &content);
+        assert!(!principle_line.contains("TRUNCATED"));
+
+        // But even a process correction is marked once it exceeds ITS budget.
+        let long_content = "x".repeat(OPERATIVE_PREVIEW_CHARS + 50);
+        let cut_feedback = preview_line(5, None, "feedback", &long_content);
+        assert!(cut_feedback.contains("TRUNCATED"));
     }
 }
