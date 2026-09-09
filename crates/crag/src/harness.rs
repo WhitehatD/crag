@@ -33,7 +33,7 @@
 //!   a SIGHTING, and `crag harness` reports an installed event that has never
 //!   been seen as exactly that.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -963,9 +963,28 @@ pub fn register_mcp(
     let Some(path) = harness.mcp_config_path(home) else {
         return Ok(None);
     };
+    let [outer, leaf] = harness.dialect().mcp_key else {
+        bail!(
+            "{}: mcp_key must name exactly a table and an entry",
+            harness.name()
+        );
+    };
+    match harness.dialect().mcp_format {
+        McpFormat::Json => register_mcp_json(&path, outer, leaf, exe, daemon_url)?,
+        McpFormat::Toml => register_mcp_toml(&path, outer, leaf, exe, daemon_url)?,
+    }
+    Ok(Some(path))
+}
 
+fn register_mcp_json(
+    path: &Path,
+    outer: &str,
+    leaf: &str,
+    exe: &str,
+    daemon_url: &str,
+) -> Result<()> {
     let mut root: Value = if path.exists() {
-        let raw = std::fs::read_to_string(&path)?;
+        let raw = std::fs::read_to_string(path)?;
         serde_json::from_str(&raw)?
     } else {
         json!({})
@@ -977,11 +996,11 @@ pub fn register_mcp(
     let servers = root
         .as_object_mut()
         .unwrap()
-        .entry("mcpServers")
+        .entry(outer)
         .or_insert_with(|| json!({}));
     if !servers.is_object() {
         bail!(
-            "{}: \"mcpServers\" is present but is not an object",
+            "{}: \"{outer}\" is present but is not an object",
             path.display()
         );
     }
@@ -989,13 +1008,28 @@ pub fn register_mcp(
     // itself a thin client of the daemon's five HTTP calls — the harness
     // launches the bridge, the bridge talks to the daemon, never the harness
     // to the daemon directly.
-    servers.as_object_mut().unwrap().insert(
-        "crag".to_string(),
-        json!({
-            "command": exe,
-            "args": ["mcp", "--url", daemon_url],
-        }),
-    );
+    //
+    // UPDATE command/args on an existing entry rather than replacing it
+    // wholesale — an older registration (or the harness's own trust store)
+    // may carry keys this function knows nothing about, and overwriting the
+    // whole object would silently drop them. Found live: a prior Python-era
+    // registration here carried an `env` table AND a per-tool
+    // `tools.recall.approval_mode = "approve"` — a TRUST setting, not
+    // incidental data — and a wholesale replace deleted it silently.
+    let entry = servers
+        .as_object_mut()
+        .unwrap()
+        .entry(leaf.to_string())
+        .or_insert_with(|| json!({}));
+    if !entry.is_object() {
+        bail!(
+            "{}: \"{outer}.{leaf}\" is present but is not an object",
+            path.display()
+        );
+    }
+    let entry = entry.as_object_mut().unwrap();
+    entry.insert("command".to_string(), json!(exe));
+    entry.insert("args".to_string(), json!(["mcp", "--url", daemon_url]));
 
     let tmp = path.with_extension("crag-tmp");
     std::fs::write(
@@ -1004,20 +1038,94 @@ pub fn register_mcp(
             + "
 ",
     )?;
-    std::fs::rename(&tmp, &path)?;
+    std::fs::rename(&tmp, path)?;
 
     // Read it back and check it names THIS binary. The write succeeding says
     // nothing about whether it points at what was intended — a registration
     // that silently keeps a stale binary path is worse than none, because it
     // looks attached and answers with someone else's version.
-    let check: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
-    if check["mcpServers"]["crag"]["command"].as_str() != Some(exe) {
+    let check: Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    if check[outer][leaf]["command"].as_str() != Some(exe) {
         bail!(
             "wrote {} but the registration did not read back",
             path.display()
         );
     }
-    Ok(Some(path))
+    Ok(())
+}
+
+/// The TOML counterpart, via `toml_edit` rather than `toml::Value`. A file
+/// like `~/.codex/config.toml` is not crag's — it holds other MCP servers,
+/// comments, hand-formatting — and re-serializing a fully-parsed
+/// `toml::Value` gives no guarantee any of that survives. `toml_edit` edits
+/// the document in place: only the table this function touches changes: every
+/// other byte, key order and comment in the file is untouched.
+fn register_mcp_toml(
+    path: &Path,
+    outer: &str,
+    leaf: &str,
+    exe: &str,
+    daemon_url: &str,
+) -> Result<()> {
+    let raw = if path.exists() {
+        std::fs::read_to_string(path)?
+    } else {
+        String::new()
+    };
+    let mut doc: toml_edit::DocumentMut = raw
+        .parse()
+        .with_context(|| format!("{} is not valid TOML", path.display()))?;
+
+    if doc.get(outer).is_none() {
+        doc[outer] = toml_edit::table();
+    }
+    let Some(servers) = doc[outer].as_table_like_mut() else {
+        bail!(
+            "{}: \"{outer}\" is present but is not a table",
+            path.display()
+        );
+    };
+
+    // UPDATE command/args on an existing entry rather than replacing it —
+    // see register_mcp_json's comment for the exact live incident this
+    // guards against (a Python-era `[mcp_servers.crag.tools.recall]
+    // approval_mode = "approve"` — a trust setting — silently deleted by a
+    // wholesale replace).
+    if servers.get(leaf).is_none() {
+        servers.insert(leaf, toml_edit::table());
+    }
+    let Some(entry) = servers.get_mut(leaf).and_then(|e| e.as_table_like_mut()) else {
+        bail!(
+            "{}: \"{outer}.{leaf}\" is present but is not a table",
+            path.display()
+        );
+    };
+    entry.insert("command", toml_edit::value(exe));
+    let mut args = toml_edit::Array::new();
+    args.push("mcp");
+    args.push("--url");
+    args.push(daemon_url);
+    entry.insert(
+        "args",
+        toml_edit::Item::Value(toml_edit::Value::Array(args)),
+    );
+
+    let tmp = path.with_extension("crag-tmp");
+    std::fs::write(&tmp, doc.to_string())?;
+    std::fs::rename(&tmp, path)?;
+
+    // Same read-back discipline as the JSON path: the write succeeding says
+    // nothing about whether it names THIS binary.
+    let check: toml_edit::DocumentMut = std::fs::read_to_string(path)?
+        .parse()
+        .with_context(|| format!("{} did not read back as TOML", path.display()))?;
+    if check[outer][leaf]["command"].as_str() != Some(exe) {
+        bail!(
+            "wrote {} but the registration did not read back",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Remove crag's MCP registration, leaving every other server untouched.
@@ -1028,11 +1136,24 @@ pub fn unregister_mcp(harness: Harness, home: &Path) -> Result<bool> {
     if !path.exists() {
         return Ok(false);
     }
-    let mut root: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
-    let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut) else {
+    let [outer, leaf] = harness.dialect().mcp_key else {
+        bail!(
+            "{}: mcp_key must name exactly a table and an entry",
+            harness.name()
+        );
+    };
+    match harness.dialect().mcp_format {
+        McpFormat::Json => unregister_mcp_json(&path, outer, leaf),
+        McpFormat::Toml => unregister_mcp_toml(&path, outer, leaf),
+    }
+}
+
+fn unregister_mcp_json(path: &Path, outer: &str, leaf: &str) -> Result<bool> {
+    let mut root: Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    let Some(servers) = root.get_mut(outer).and_then(Value::as_object_mut) else {
         return Ok(false);
     };
-    let removed = servers.remove("crag").is_some();
+    let removed = servers.remove(leaf).is_some();
     if removed {
         let tmp = path.with_extension("crag-tmp");
         std::fs::write(
@@ -1041,7 +1162,23 @@ pub fn unregister_mcp(harness: Harness, home: &Path) -> Result<bool> {
                 + "
 ",
         )?;
-        std::fs::rename(&tmp, &path)?;
+        std::fs::rename(&tmp, path)?;
+    }
+    Ok(removed)
+}
+
+fn unregister_mcp_toml(path: &Path, outer: &str, leaf: &str) -> Result<bool> {
+    let mut doc: toml_edit::DocumentMut = std::fs::read_to_string(path)?
+        .parse()
+        .with_context(|| format!("{} is not valid TOML", path.display()))?;
+    let Some(servers) = doc.get_mut(outer).and_then(|t| t.as_table_like_mut()) else {
+        return Ok(false);
+    };
+    let removed = servers.remove(leaf).is_some();
+    if removed {
+        let tmp = path.with_extension("crag-tmp");
+        std::fs::write(&tmp, doc.to_string())?;
+        std::fs::rename(&tmp, path)?;
     }
     Ok(removed)
 }
@@ -1941,6 +2078,130 @@ url = "https://api.githubcopilot.com/mcp/"
         assert_eq!(v["someOtherKey"], "kept");
         // Uninstalling twice is honest about having nothing left to remove.
         assert!(!unregister_mcp(Harness::ClaudeCode, &home).unwrap());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn re_registering_updates_commandargs_without_deleting_other_keys_on_crags_own_entry() {
+        // Same regression the TOML preserve test below guards, for the JSON
+        // path: register must UPDATE crag's own entry, not replace it, so a
+        // key this function does not know about survives re-registration.
+        let home = tmphome("mcp-json-merge");
+        let path = Harness::ClaudeCode.mcp_config_path(&home).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({
+                "mcpServers": {
+                    "crag": { "command": "/old/crag", "someUnknownKey": "kept" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        register_mcp(
+            Harness::ClaudeCode,
+            &home,
+            "/bin/crag",
+            "http://127.0.0.1:8786",
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["mcpServers"]["crag"]["command"], "/bin/crag");
+        assert_eq!(v["mcpServers"]["crag"]["someUnknownKey"], "kept");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn codexs_toml_registration_preserves_every_other_byte() {
+        // Mirrors the JSON test above, but for a file crag does NOT own —
+        // real shape of ~/.codex/config.toml: other MCP servers, an env
+        // sub-table, a comment. Only [mcp_servers.crag] may change.
+        let home = tmphome("codex-mcp-preserve");
+        let path = Harness::Codex.mcp_config_path(&home).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = r#"# hand-maintained, do not clobber
+[mcp_servers.node_repl]
+command = "C:/node_repl.exe"
+
+[mcp_servers.node_repl.env]
+NODE_REPL_NATIVE_PIPE_CONNECT_TIMEOUT_MS = "1000"
+
+[mcp_servers.crag]
+command = "D:/playground/crag/.venv/Scripts/crag-anchor-mcp.exe"
+
+[mcp_servers.crag.env]
+CRAG_ANCHOR_URL = "http://127.0.0.1:8786"
+
+[mcp_servers.crag.tools.recall]
+approval_mode = "approve"
+
+[mcp_servers.github]
+url = "https://api.githubcopilot.com/mcp/"
+bearer_token_env_var = "GH_TOKEN"
+
+[shell_environment_policy]
+inherit = "core"
+"#;
+        std::fs::write(&path, original).unwrap();
+
+        register_mcp(Harness::Codex, &home, "/bin/crag", "http://127.0.0.1:8786").unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let doc: toml_edit::DocumentMut = written.parse().unwrap();
+
+        assert_eq!(
+            doc["mcp_servers"]["crag"]["command"].as_str(),
+            Some("/bin/crag")
+        );
+        assert_eq!(
+            doc["mcp_servers"]["crag"]["args"].as_array().unwrap().len(),
+            3
+        );
+        // The exact live incident this guards: crag's OWN entry is UPDATED,
+        // not replaced — a stale command/args must not take a trust setting
+        // down with it. approval_mode governs whether Codex asks before
+        // running this tool; silently deleting it is a behavior change, not
+        // housekeeping.
+        assert_eq!(
+            doc["mcp_servers"]["crag"]["tools"]["recall"]["approval_mode"].as_str(),
+            Some("approve"),
+            "an existing trust setting under crag's own entry must survive re-registration"
+        );
+        assert_eq!(
+            doc["mcp_servers"]["crag"]["env"]["CRAG_ANCHOR_URL"].as_str(),
+            Some("http://127.0.0.1:8786")
+        );
+        // Every OTHER server's table, untouched.
+        assert_eq!(
+            doc["mcp_servers"]["node_repl"]["command"].as_str(),
+            Some("C:/node_repl.exe")
+        );
+        assert_eq!(
+            doc["mcp_servers"]["node_repl"]["env"]["NODE_REPL_NATIVE_PIPE_CONNECT_TIMEOUT_MS"]
+                .as_str(),
+            Some("1000")
+        );
+        assert_eq!(
+            doc["mcp_servers"]["github"]["bearer_token_env_var"].as_str(),
+            Some("GH_TOKEN")
+        );
+        assert_eq!(
+            doc["shell_environment_policy"]["inherit"].as_str(),
+            Some("core")
+        );
+        assert!(written.contains("# hand-maintained, do not clobber"));
+
+        assert!(unregister_mcp(Harness::Codex, &home).unwrap());
+        let after = std::fs::read_to_string(&path).unwrap();
+        let doc: toml_edit::DocumentMut = after.parse().unwrap();
+        assert!(doc["mcp_servers"].get("crag").is_none());
+        assert_eq!(
+            doc["mcp_servers"]["node_repl"]["command"].as_str(),
+            Some("C:/node_repl.exe")
+        );
+        assert!(after.contains("# hand-maintained, do not clobber"));
+        assert!(!unregister_mcp(Harness::Codex, &home).unwrap());
         let _ = std::fs::remove_dir_all(&home);
     }
 

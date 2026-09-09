@@ -21,6 +21,12 @@ serde_json = "1"
 regex = "1"
 caseless = "0.2"
 toml = "0.8"
+# For editing a TOML file crag does NOT own the rest of (Codex's
+# ~/.codex/config.toml, which also holds other MCP servers, comments and
+# hand-formatting) — edits one table in place and leaves every other byte
+# untouched. `toml::Value` round-trips through re-serialization and is
+# correct only for a file crag exclusively owns.
+toml_edit = "0.22"
 ureq = { version = "2", features = ["tls", "json"], default-features = false }
 axum = "0.7"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
