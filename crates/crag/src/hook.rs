@@ -101,7 +101,38 @@ pub fn standing(incoming: &Incoming, store: &Store, roots: &DeviceRoots) -> Opti
     let known = known_projects(store);
 
     let mut chain: Vec<RepoContext> = Vec::new();
-    let mut probe = crag_core::identity::git_toplevel(cwd)?;
+    let Some(mut probe) = crag_core::identity::git_toplevel(cwd) else {
+        // cwd is not itself a repository — but may be the parent of several
+        // real, registered ones: a workspace directory a multi-project
+        // session commonly launches from (a harness whose cwd sits one level
+        // above every actual checkout, rather than inside one). Each sibling
+        // found this way is a genuine repository with its own root, so it
+        // slots into `chain` exactly like a nested one would — reconciliation
+        // and path anchoring both keep meaning "a repository", never a
+        // directory that merely contains some. A cwd that is neither a
+        // repository nor an ancestor of any known project has nothing here,
+        // same as always.
+        let siblings: Vec<RepoContext> = known
+            .iter()
+            .filter_map(|p| {
+                let root = roots.resolve(store, p)?;
+                is_ancestor_of(cwd, &root).then_some(RepoContext {
+                    root,
+                    project: Some(p.clone()),
+                })
+            })
+            .collect();
+        if siblings.is_empty() {
+            return None;
+        }
+        return Some(Standing {
+            chain: siblings,
+            session_id: incoming
+                .session_id
+                .clone()
+                .unwrap_or_else(|| "unknown".into()),
+        });
+    };
     loop {
         // Which project this repository is, by matching its root against the
         // device's known roots. An unregistered repository is still a
@@ -149,14 +180,29 @@ pub fn standing(incoming: &Incoming, store: &Store, roots: &DeviceRoots) -> Opti
     })
 }
 
+/// Forward-slash, lower-case, no trailing slash — comparable across shells
+/// and across Windows' two spellings of the same directory.
+fn normalize_path_str(p: &Path) -> String {
+    p.to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase()
+}
+
 fn same_dir(a: &Path, b: &Path) -> bool {
-    let n = |p: &Path| {
-        p.to_string_lossy()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_lowercase()
-    };
-    n(a) == n(b)
+    normalize_path_str(a) == normalize_path_str(b)
+}
+
+/// Whether `descendant` is `ancestor` itself or sits somewhere inside it.
+/// String-normalized rather than `Path::strip_prefix`, for the same reason
+/// `same_dir` is: a raw component compare fails silently across `\` vs `/`
+/// and Windows' case-insensitive filesystem. The boundary check
+/// (`starts_with(ancestor + "/")`) exists so `D:/play` does not match
+/// `D:/playground` — a prefix of the STRING is not a prefix of the PATH.
+fn is_ancestor_of(ancestor: &Path, descendant: &Path) -> bool {
+    let a = normalize_path_str(ancestor);
+    let d = normalize_path_str(descendant);
+    d == a || d.starts_with(&format!("{a}/"))
 }
 
 fn known_projects(store: &Store) -> Vec<String> {
@@ -1072,5 +1118,92 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM working_set", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    /// Registers `project` as known, rooted at `root`, the way a real session
+    /// does: one `session_meta` row is what both `projects()` and
+    /// `recent_cwds()` read.
+    fn register_project(db: &Path, project: &str, root: &Path) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute(
+            "INSERT INTO session_meta (session_uuid, project, cwd, started_at, last_seen_at)
+             VALUES (?1, ?2, ?3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            rusqlite::params![
+                format!("s-{project}"),
+                project,
+                root.to_string_lossy().replace('\\', "/")
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_workspace_directory_stands_in_every_project_beneath_it() {
+        // Codex's real shape: the session's cwd is one level ABOVE every
+        // checkout, so cwd is not a repository and the old code returned
+        // None before consulting the roots registry at all — no recall, no
+        // digest, nothing, for the whole session.
+        let db = never_answered_ledger("workspace");
+        let workspace = db.parent().unwrap().join("workspace");
+        let alpha = workspace.join("alpha");
+        let beta = workspace.join("beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        register_project(&db, "alpha", &alpha);
+        register_project(&db, "beta", &beta);
+
+        let store = Store::open_readonly(&db).unwrap();
+        let incoming = Incoming {
+            cwd: Some(workspace.clone()),
+            session_id: Some("s".into()),
+            ..Default::default()
+        };
+        let here = standing(&incoming, &store, &DeviceRoots::load(None))
+            .expect("a workspace holding known projects is not nothing");
+
+        let mut got = here.projects();
+        got.sort_unstable();
+        assert_eq!(got, vec!["alpha", "beta"]);
+    }
+
+    #[test]
+    fn a_directory_with_no_repository_and_no_known_project_is_still_nothing() {
+        // The other half, unchanged and load-bearing: silence is still the
+        // answer where there is genuinely nothing to say. Widening the first
+        // case must not turn every scratch directory into a session.
+        let db = never_answered_ledger("nowhere");
+        let elsewhere = db.parent().unwrap().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        let store = Store::open_readonly(&db).unwrap();
+        let incoming = Incoming {
+            cwd: Some(elsewhere),
+            session_id: Some("s".into()),
+            ..Default::default()
+        };
+        assert!(standing(&incoming, &store, &DeviceRoots::load(None)).is_none());
+    }
+
+    #[test]
+    fn a_path_prefix_is_not_a_path_ancestor() {
+        // `D:/play` must not claim `D:/playground`. String-prefix comparison
+        // without a separator boundary would say it does.
+        assert!(is_ancestor_of(
+            Path::new("D:/playground"),
+            Path::new("D:/playground/crag")
+        ));
+        assert!(is_ancestor_of(
+            Path::new("D:/playground"),
+            Path::new("D:/playground")
+        ));
+        assert!(!is_ancestor_of(
+            Path::new("D:/play"),
+            Path::new("D:/playground")
+        ));
+        // And the two spellings of one directory still agree.
+        assert!(is_ancestor_of(
+            Path::new(r"D:\Playground"),
+            Path::new("d:/playground/crag")
+        ));
     }
 }
