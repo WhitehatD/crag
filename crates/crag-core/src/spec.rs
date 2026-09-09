@@ -79,9 +79,15 @@ impl Kind {
     /// unattended per-turn one — rather than on every delivery, because a
     /// network read costs someone else's latency and rate limit and writes
     /// noise into someone else's audit log. That cadence is NOT implemented
-    /// anywhere yet: every current ask site filters to `is_local_read`
-    /// alone, and this predicate exists so the split has a name, not because
-    /// something reads it. An attempt to wire it into the harness prompt
+    /// anywhere yet: every DELIVERY site (`deliver_checks`,
+    /// `deliver_checks_locked` — session-start reconcile and recall) filters
+    /// to `is_local_read` alone. The two exceptions are not delivery: `crag
+    /// refresh` is a manual command that asks any readable kind on request,
+    /// and `/reconcile` applies no kind filter at all but is unreachable for
+    /// a remote check in practice — it selects by git-diff path
+    /// intersection, and a port/http check's `reads` name a host, not a
+    /// path. This predicate exists so the split has a name, not because a
+    /// delivery site reads it. An attempt to wire it into the harness prompt
     /// hook's automatic recall was reverted after verification measured 60
     /// outbound requests for 60 delivered turns against the real corpus,
     /// including live SSH probes.
