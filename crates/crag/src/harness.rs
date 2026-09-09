@@ -173,12 +173,24 @@ impl Harness {
                 config: ".codex/hooks.json",
                 mcp_config: None,
                 shape: Shape::Matcher,
-                // Codex shares Claude Code's event names.
+                // Codex shares Claude Code's SessionStart/UserPromptSubmit/
+                // PostToolUse names, checked against OpenAI's own hook docs.
+                // The fourth is not a rename: Codex's documented lifecycle
+                // hooks are SessionStart, Stop, PreCompact/PostCompact,
+                // Interrupt — there is no whole-session-close event at all.
+                // Codex's `Stop` is turn-scoped (fires every turn, grouped
+                // with PostToolUse/UserPromptSubmit in the docs' own scope
+                // table) — the same relationship Claude Code has between its
+                // OWN separate per-turn `Stop` and whole-session `SessionEnd`
+                // hooks. Mapping crag's session-end moment onto it would not
+                // be a rename, it would change WHEN the moment fires: every
+                // turn instead of never. `None` here is `NoSuchMoment`, not
+                // a gap to fill later.
                 event_keys: [
                     Some("SessionStart"),
                     Some("UserPromptSubmit"),
                     Some("PostToolUse"),
-                    Some("SessionEnd"),
+                    None,
                 ],
                 reply_at_start: Reply::Text,
                 reply_elsewhere: Reply::Text,
@@ -824,8 +836,34 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
     }
     let hooks = container.as_object_mut().unwrap();
 
-    let mut events = Vec::new();
+    // Strip crag's own entries from every key this dialect currently does
+    // NOT map an event to, before adding anything. A moment this harness
+    // used to have a key for and no longer does (Codex's session-end,
+    // declared `None` because Codex has no whole-session-close event) would
+    // otherwise leave its old entry installed forever — `install()` only
+    // ever touched keys it was about to write to, so a Dialect narrowing its
+    // own event_keys was invisible to it. Uninstalling everything crag owns
+    // and reinstalling only what is currently declared is what makes
+    // "installing again" mean the SAME thing as "installing after the
+    // Dialect changed".
+    let current_keys: Vec<&str> = Event::ALL
+        .into_iter()
+        .filter_map(|e| e.key_for(harness))
+        .collect();
     let mut replaced = 0usize;
+    for (key, list) in hooks.iter_mut() {
+        if current_keys.contains(&key.as_str()) {
+            continue;
+        }
+        if let Some(arr) = list.as_array_mut() {
+            let before = arr.len();
+            arr.retain(|e| !is_crag_entry(e));
+            replaced += before - arr.len();
+        }
+    }
+    hooks.retain(|_, v| !v.as_array().map(|a| a.is_empty()).unwrap_or(false));
+
+    let mut events = Vec::new();
     for event in [
         Event::SessionStart,
         Event::Prompt,
@@ -1064,12 +1102,16 @@ mod tests {
                 h.name()
             );
             for e in Event::ALL {
-                // Not a requirement of the type — a harness with no equivalent
-                // declares None — but true of all three today, and a change
-                // should be a deliberate edit to this assertion.
+                // A harness declaring `None` for a moment means it has no
+                // equivalent at all (`NoSuchMoment`, checked against its own
+                // docs — see Codex's session-end) — not a gap to fill later.
+                // The ONE known exception is named explicitly, so a second
+                // one appearing anywhere is a surprise this test still
+                // catches rather than silently accepting.
+                let known_absence = h == Harness::Codex && e == Event::SessionEnd;
                 assert!(
-                    e.key_for(h).is_some(),
-                    "{} has no key for {}",
+                    e.key_for(h).is_some() || known_absence,
+                    "{} has no key for {} — if this is deliberate, name it here",
                     h.name(),
                     e.as_str()
                 );
@@ -1328,10 +1370,18 @@ mod tests {
             assert_eq!(r.config_state, ConfigState::Absent);
             assert_eq!(r.events.len(), 4);
             assert!(r.events.iter().all(|e| e.entries == 0));
-            assert!(r
-                .events
-                .iter()
-                .all(|e| verdict(e, None, false) == Verdict::NotInstalled));
+            // A moment with no key at all (Codex's session-end) verdicts
+            // NoSuchMoment regardless of what is or isn't installed — it is
+            // checked first, ahead of entries==0. Every OTHER moment, with
+            // nothing installed, verdicts NotInstalled.
+            assert!(r.events.iter().all(|e| {
+                let v = verdict(e, None, false);
+                if e.key.is_none() {
+                    v == Verdict::NoSuchMoment
+                } else {
+                    v == Verdict::NotInstalled
+                }
+            }));
         }
     }
 
@@ -1350,6 +1400,13 @@ mod tests {
             let r = inspect(h, &home, &exe);
             assert_eq!(r.config_state, ConfigState::Read, "{}", h.name());
             for e in &r.events {
+                // A moment with no key was never written by install and has
+                // nothing to read back — every OTHER moment round-trips.
+                if e.key.is_none() {
+                    assert_eq!(e.entries, 0, "{} {}", h.name(), e.event.as_str());
+                    assert_eq!(verdict(e, None, false), Verdict::NoSuchMoment);
+                    continue;
+                }
                 assert_eq!(e.entries, 1, "{} {}", h.name(), e.event.as_str());
                 assert!(e.binary_exists, "{} {}", h.name(), e.event.as_str());
                 assert!(e.is_running_binary, "{} {}", h.name(), e.event.as_str());
@@ -1690,6 +1747,43 @@ mod tests {
         let ups = v["hooks"]["UserPromptSubmit"].as_array().unwrap();
         assert_eq!(ups.len(), 1, "the other tool's hook stays");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_moment_the_dialect_no_longer_declares_is_cleaned_up_on_reinstall() {
+        // The exact real-world shape this guards: an OLDER crag installed a
+        // "SessionEnd" hook for Codex before session-end was declared
+        // `NoSuchMoment`. install() only ever touched keys it was about to
+        // write to, so a Dialect narrowing its own event_keys left the old
+        // entry installed forever with nothing to clean it. This asserts the
+        // cleanup pass fixes that.
+        let home = tmphome("stray-moment");
+        let cfg = Harness::Codex.config_path(&home);
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg,
+            json!({
+                "hooks": {
+                    "SessionEnd": [
+                        { "hooks": [{ "type": "command", "command": "/bin/crag hook session-end" }] }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let r = install(Harness::Codex, &home, "/bin/crag").unwrap();
+        assert!(
+            r.replaced >= 1,
+            "the stray session-end entry must be recognised and removed"
+        );
+
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert!(
+            v["hooks"].get("SessionEnd").is_none(),
+            "a key with nothing left under it is dropped, not left as an empty array"
+        );
     }
 
     #[test]
