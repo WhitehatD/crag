@@ -335,6 +335,13 @@ fn repos_to_reconcile(store: &Store, here: &Standing) -> Result<Vec<Reconciled>>
 /// What moved since this checkout was last looked at, and which questions might
 /// care.
 fn session_start(store: &Store, here: &Standing) -> Result<String> {
+    let mut out = reconcile_digest(store, here)?;
+    out.push_str(&never_answered_digest(store, here)?);
+    Ok(out)
+}
+
+/// The git-triggered half of session start: what moved, what was re-asked.
+fn reconcile_digest(store: &Store, here: &Standing) -> Result<String> {
     let repos = repos_to_reconcile(store, here)?;
     if repos.is_empty() {
         return Ok(String::new());
@@ -423,6 +430,72 @@ fn session_start(store: &Store, here: &Standing) -> Result<String> {
             Ok(out)
         }
     }
+}
+
+/// Questions in this session's projects that have never once been answered.
+///
+/// A question with no lane at all has no history for `occasions_for_lane` to
+/// read — it is invisible to every per-lane view exactly while it most needs
+/// handing over (see `crag_core::never_answered`). Surfaced once, at session
+/// start, not once per prompt: the earlier memory-inject hook rate-limited
+/// itself by a hard per-turn cap and went dark exactly when a long session
+/// needed it most, silently (`#4776`). This caps by COUNT instead, and says
+/// when it has, so running out is visible rather than assumed.
+fn never_answered_digest(store: &Store, here: &Standing) -> Result<String> {
+    const LIMIT: usize = 3;
+
+    let projects = here.projects();
+    let mut found: Vec<(i64, String)> = Vec::new();
+    for check in store.live_checks()? {
+        // `attach` only stamps a project into the SPEC for FileContains and
+        // ConfigKey (so a relative path resolves) — a judged or
+        // command_output check, the only two kinds this occasion ever fires
+        // for, carries none. Scope by the NOTE it was attached to instead.
+        let note_project: Option<String> = store
+            .conn()
+            .query_row(
+                "SELECT project FROM insights WHERE id = ?1",
+                rusqlite::params![check.insight_id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        let in_scope = match note_project.as_deref() {
+            Some(p) => projects.contains(&p),
+            None => true,
+        };
+        if !in_scope {
+            continue;
+        }
+        let answered_anywhere = store
+            .lanes_for(check.id)?
+            .iter()
+            .map(|l| store.lane_history(l.id).map(|h| h.len()).unwrap_or(0))
+            .sum::<usize>();
+        if crag_core::never_answered(check.kind, answered_anywhere).is_some() {
+            found.push((check.id, check.label.clone()));
+        }
+    }
+    if found.is_empty() {
+        return Ok(String::new());
+    }
+
+    // Oldest first: an id is assigned in save order, so the earliest is the
+    // question that has been waiting longest.
+    found.sort_by_key(|(id, _)| *id);
+    let total = found.len();
+    let mut out =
+        format!("crag: {total} question(s) here have never been answered — only the agent can:\n");
+    for (id, label) in found.iter().take(LIMIT) {
+        out.push_str(&format!("  #{id} {label}\n"));
+    }
+    if total > LIMIT {
+        out.push_str(&format!(
+            "  …and {} more (`crag inbox` for the rest)\n",
+            total - LIMIT
+        ));
+    }
+    Ok(out)
 }
 
 /// Ask the daemon to reconcile, or `None` if it is not there.
@@ -846,5 +919,79 @@ mod tests {
         let long_content = "x".repeat(OPERATIVE_PREVIEW_CHARS + 50);
         let cut_feedback = preview_line(5, None, "feedback", &long_content);
         assert!(cut_feedback.contains("TRUNCATED"));
+    }
+
+    /// A ledger of its own per test, same pattern as store.rs's tests: tests
+    /// run in parallel threads of one process, so a shared path lets one
+    /// test's rows leak into another's count.
+    fn never_answered_ledger(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crag-never-answered-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        crag_core::schema::ensure(&conn).unwrap();
+        db
+    }
+
+    /// Saves a note under `project` and attaches one judged (agent-only)
+    /// check to it — the only kind class `never_answered` fires for.
+    fn author_unanswered_check(db: &Path, project: Option<&str>, claim: &str) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let saved =
+            crag_core::notes::save_note(&conn, "a story", project, "decision", None, None).unwrap();
+        let draft = crag_core::notes::CheckDraft {
+            claim: claim.to_string(),
+            kind: crag_core::Kind::Judged,
+            spec: crag_core::spec::Spec(serde_json::json!({})),
+            label: None,
+            reads: vec!["the story".to_string()],
+        };
+        crag_core::notes::attach(&conn, saved, &draft, None, &|_| None, None).unwrap();
+    }
+
+    fn standing_for(project: &str) -> Standing {
+        Standing {
+            chain: vec![RepoContext {
+                root: PathBuf::from("/repo"),
+                project: Some(project.to_string()),
+            }],
+            session_id: "s".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_question_nobody_has_answered_is_handed_over() {
+        let db = never_answered_ledger("hit");
+        author_unanswered_check(&db, Some("crag"), "does the fix hold in production?");
+        let store = Store::open_readonly(&db).unwrap();
+        let out = never_answered_digest(&store, &standing_for("crag")).unwrap();
+        assert!(out.contains("never been answered"));
+        assert!(out.contains("does the fix hold in production?"));
+    }
+
+    #[test]
+    fn a_question_in_a_project_not_being_stood_in_is_not_handed_over() {
+        let db = never_answered_ledger("scoped");
+        author_unanswered_check(&db, Some("leyoda"), "is the migration safe?");
+        let store = Store::open_readonly(&db).unwrap();
+        let out = never_answered_digest(&store, &standing_for("crag")).unwrap();
+        assert_eq!(
+            out, "",
+            "a different project's question is out of scope here"
+        );
+    }
+
+    #[test]
+    fn the_digest_caps_by_count_and_says_when_it_has() {
+        let db = never_answered_ledger("cap");
+        for i in 0..5 {
+            author_unanswered_check(&db, Some("crag"), &format!("question {i}?"));
+        }
+        let store = Store::open_readonly(&db).unwrap();
+        let out = never_answered_digest(&store, &standing_for("crag")).unwrap();
+        assert_eq!(out.matches("question ").count(), 3, "capped at the limit");
+        assert!(out.contains("2 more"), "the overflow is named, not silent");
     }
 }
