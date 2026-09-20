@@ -1,0 +1,407 @@
+//! The block crag writes into the file, and the only thing it ever writes
+//! without being asked.
+//!
+//! THE-LOOP §6. Two jobs kept apart on purpose: deciding what the block SAYS
+//! is a pure function of states already derived, and putting it INTO a file
+//! is a splice that must never touch a byte outside its own markers. The
+//! second is the dangerous one — it edits a file a person wrote — so it is
+//! written to be boring: find the markers, replace between them, leave
+//! everything else exactly as it was, byte for byte.
+
+use crate::reply::Verdict;
+
+pub const START: &str = "<!-- crag:status -->";
+pub const END: &str = "<!-- crag:end -->";
+
+/// THE-LOOP §2's trust axis: whether crag has established that a check reads
+/// the line it claims to. Distinct from the verdict — a check can be
+/// perfectly true about the world and still unproven as a reading of its
+/// line — and read FIRST, because §6 puts an unproven check in the unproven
+/// group whatever its state says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    Trusted,
+    Unproven,
+}
+
+/// One check, as the block reports it.
+pub struct Entry {
+    pub line: usize,
+    pub claim: String,
+    pub verdict: Verdict,
+    pub trust: Trust,
+    /// Whether this check is answered by the agent rather than read by crag.
+    /// §6 gives those their own group regardless of verdict, because their
+    /// answer is the agent's and is reported as the agent's.
+    pub judged: bool,
+    /// What the read actually returned, for the groups that report it.
+    pub found: Option<String>,
+    /// The likely cause of a stale group, or when a judged answer is due.
+    /// Supplied by the caller: attributing a change to a commit is a git
+    /// question, and this module does not ask questions.
+    pub note: Option<String>,
+}
+
+/// The six destinations of §6's table. `Holds` is not among them — a check
+/// that holds is not shown at all, which is what makes the block short
+/// enough to read every session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Hidden,
+    Stale,
+    Violated,
+    Unproven,
+    Judged,
+    NotAnsweredHere,
+}
+
+/// §6: "Trust is read first." Then judged, then the verdict — because a
+/// judged check reports as the agent's answer whatever the verdict says, and
+/// an unproven one reports as unproven whatever it found.
+fn group_of(e: &Entry) -> Group {
+    if e.trust == Trust::Unproven {
+        return Group::Unproven;
+    }
+    if e.judged {
+        return Group::Judged;
+    }
+    match e.verdict {
+        Verdict::Holds => Group::Hidden,
+        Verdict::Changed | Verdict::Gone => Group::Stale,
+        Verdict::Violated => Group::Violated,
+        Verdict::NotHere => Group::NotAnsweredHere,
+        Verdict::Unproven => Group::Unproven,
+    }
+}
+
+/// Stale entries sharing one cause, grouped in the order their cause was
+/// first seen and with each group's lines sorted ascending. A missing cause
+/// is its own group rather than dropped, so a line never disappears from the
+/// block for lack of an attributed commit.
+fn group_by_cause<'a>(stale: &[&'a Entry]) -> Vec<(&'a str, Vec<usize>)> {
+    let mut order: Vec<&'a str> = Vec::new();
+    let mut by_cause: std::collections::HashMap<&'a str, Vec<usize>> =
+        std::collections::HashMap::new();
+    for e in stale {
+        let cause = e.note.as_deref().unwrap_or("gone, cause not attributed");
+        if !by_cause.contains_key(cause) {
+            order.push(cause);
+        }
+        by_cause.entry(cause).or_default().push(e.line);
+    }
+    order
+        .into_iter()
+        .map(|cause| {
+            let mut lines = by_cause.remove(cause).unwrap();
+            lines.sort_unstable();
+            (cause, lines)
+        })
+        .collect()
+}
+
+/// `[33,34,41,48,50,51,...,57,61,65,68,70,71,72]` -> `"33,34,41,48,50-57,61,65,68,70-72"`.
+/// A run collapses to a range only at length 3 or more — two consecutive
+/// numbers read better as `33,34` than as a range that saves nothing.
+fn compact_ranges(lines: &[usize]) -> String {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let mut j = i;
+        while j + 1 < lines.len() && lines[j + 1] == lines[j] + 1 {
+            j += 1;
+        }
+        if j - i + 1 >= 3 {
+            parts.push(format!("{}-{}", lines[i], lines[j]));
+        } else {
+            for &n in &lines[i..=j] {
+                parts.push(n.to_string());
+            }
+        }
+        i = j + 1;
+    }
+    parts.join(",")
+}
+
+/// Render the block's inner text — everything between the markers, markers
+/// excluded. `checked` and `head` are supplied rather than read, so this
+/// stays a pure function of what it is given.
+pub fn render(entries: &[Entry], checked: &str, head: &str) -> String {
+    let mut stale = Vec::new();
+    let mut violated = Vec::new();
+    let mut unproven = Vec::new();
+    let mut judged = Vec::new();
+    let mut elsewhere = 0usize;
+    let mut holds = 0usize;
+
+    for e in entries {
+        match group_of(e) {
+            Group::Hidden => holds += 1,
+            Group::Stale => stale.push(e),
+            Group::Violated => violated.push(e),
+            Group::Unproven => unproven.push(e),
+            Group::Judged => judged.push(e),
+            Group::NotAnsweredHere => elsewhere += 1,
+        }
+    }
+
+    let mut out = format!(
+        "crag · {} rules · {holds} hold · {} stale · {} violated · {} unproven · {} judged · checked {checked} · HEAD {head}\n",
+        entries.len(),
+        stale.len(),
+        violated.len(),
+        unproven.len(),
+        judged.len(),
+    );
+
+    // §6: "When everything holds the block is one line."
+    if stale.is_empty() && violated.is_empty() && unproven.is_empty() && judged.is_empty() {
+        if elsewhere > 0 {
+            out.push_str(&format!(
+                "\nNOT ANSWERED HERE — {elsewhere} rule(s) about another machine.\n"
+            ));
+        }
+        return out;
+    }
+
+    if !stale.is_empty() {
+        out.push_str("\nSTALE — no longer true. Fix the file.\n");
+        for (cause, lines) in group_by_cause(&stale) {
+            out.push_str(&format!("  {} {cause}\n", lines.len()));
+            out.push_str(&format!(
+                "     lines {} — do not rely on these\n",
+                compact_ranges(&lines)
+            ));
+        }
+    }
+    if !violated.is_empty() {
+        out.push_str("\nVIOLATED — the rule stands; the repository or this session breaks it.\n");
+        for e in &violated {
+            let found = e.found.as_deref().unwrap_or("it does not hold");
+            out.push_str(&format!("  line {:<4} {} — {found}\n", e.line, e.claim));
+        }
+    }
+    if !unproven.is_empty() {
+        out.push_str("\nUNPROVEN — crag cannot yet confirm these read their lines.\n");
+        for e in &unproven {
+            out.push_str(&format!("  line {:<4} {}\n", e.line, e.claim));
+            if let Some(found) = &e.found {
+                out.push_str(&format!("           {found}\n"));
+            }
+        }
+    }
+    if !judged.is_empty() {
+        out.push_str("\nJUDGED — last answered by the agent.\n");
+        for e in &judged {
+            let note = e.note.as_deref().unwrap_or("never answered");
+            out.push_str(&format!("  line {:<4} {} — {note}\n", e.line, e.claim));
+        }
+    }
+    if elsewhere > 0 {
+        out.push_str(&format!(
+            "\nNOT ANSWERED HERE — {elsewhere} rule(s) about another machine.\n"
+        ));
+    }
+    out
+}
+
+/// Put `block` into `file` between the markers, appending the markers once if
+/// they are not there.
+///
+/// Everything outside the markers is returned byte for byte, including the
+/// file's original line endings, because this edits a file a person wrote and
+/// the only defensible diff is the one inside crag's own fence. An
+/// unterminated start marker is left completely alone and the block is
+/// appended instead — rewriting from a marker to EOF on the guess that the
+/// end marker "should" be there would eat whatever a person put after it.
+pub fn upsert(file: &str, block: &str) -> String {
+    let newline = if file.contains("\r\n") { "\r\n" } else { "\n" };
+    let fenced = {
+        let body = block.trim_end_matches(['\n', '\r']).replace('\n', newline);
+        format!("{START}{newline}{body}{newline}{END}")
+    };
+
+    if let (Some(s), Some(e)) = (file.find(START), file.find(END)) {
+        if s < e {
+            let after = e + END.len();
+            return format!("{}{fenced}{}", &file[..s], &file[after..]);
+        }
+    }
+
+    if file.is_empty() {
+        return fenced;
+    }
+    let sep = if file.ends_with('\n') { "" } else { newline };
+    format!("{file}{sep}{newline}{fenced}{newline}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(line: usize, verdict: Verdict, trust: Trust) -> Entry {
+        Entry {
+            line,
+            claim: format!("claim about line {line}"),
+            verdict,
+            trust,
+            judged: false,
+            found: None,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn a_file_where_everything_holds_gets_one_line() {
+        let entries = vec![
+            entry(1, Verdict::Holds, Trust::Trusted),
+            entry(2, Verdict::Holds, Trust::Trusted),
+        ];
+        let out = render(&entries, "20:52", "abc1234");
+        assert_eq!(out.lines().count(), 1);
+        assert!(out.contains("2 rules · 2 hold"));
+    }
+
+    #[test]
+    fn trust_is_read_before_the_verdict() {
+        // An unproven check appears in the unproven group even though its
+        // verdict alone would file it as stale.
+        let entries = vec![entry(9, Verdict::Gone, Trust::Unproven)];
+        let out = render(&entries, "20:52", "abc1234");
+        assert!(out.contains("UNPROVEN"));
+        assert!(!out.contains("STALE"), "trust outranks the verdict");
+    }
+
+    #[test]
+    fn a_judged_check_is_never_filed_as_stale() {
+        let mut e = entry(46, Verdict::Changed, Trust::Trusted);
+        e.judged = true;
+        e.note = Some("held, 6 days ago".into());
+        let out = render(&[e], "20:52", "abc1234");
+        assert!(out.contains("JUDGED"));
+        assert!(!out.contains("STALE"));
+    }
+
+    #[test]
+    fn the_groups_are_never_merged() {
+        let mut violated = entry(70, Verdict::Violated, Trust::Trusted);
+        violated.found = Some("it exists".into());
+        let entries = vec![entry(33, Verdict::Gone, Trust::Trusted), violated];
+        let out = render(&entries, "20:52", "abc1234");
+        assert!(out.contains("STALE"));
+        assert!(out.contains("VIOLATED"));
+        // A violated prohibition must never be described with the stale
+        // group's instruction, which would tell an agent to ignore the rule
+        // it is currently breaking.
+        let stale_at = out.find("STALE").unwrap();
+        let violated_at = out.find("VIOLATED").unwrap();
+        assert!(stale_at < violated_at);
+    }
+
+    #[test]
+    fn stale_entries_group_by_cause_with_a_compact_line_list() {
+        let cause = "gone, likely 3778ae6 \"retire the Python anchor and JS CLI planes\"";
+        let lines = [
+            33, 34, 41, 48, 50, 51, 52, 53, 54, 55, 56, 57, 61, 65, 68, 70, 71, 72,
+        ];
+        let entries: Vec<Entry> = lines
+            .iter()
+            .map(|&l| {
+                let mut e = entry(l, Verdict::Gone, Trust::Trusted);
+                e.note = Some(cause.to_string());
+                e
+            })
+            .collect();
+        let out = render(&entries, "20:52", "abc1234");
+        assert!(out.contains(&format!("{} {cause}", lines.len())));
+        assert!(out.contains("lines 33,34,41,48,50-57,61,65,68,70-72 — do not rely on these"));
+    }
+
+    #[test]
+    fn two_causes_produce_two_stale_groups() {
+        let mut a = entry(10, Verdict::Gone, Trust::Trusted);
+        a.note = Some("cause A".into());
+        let mut b = entry(20, Verdict::Changed, Trust::Trusted);
+        b.note = Some("cause B".into());
+        let out = render(&[a, b], "20:52", "abc1234");
+        assert!(out.contains("1 cause A"));
+        assert!(out.contains("1 cause B"));
+        assert!(out.contains("lines 10"));
+        assert!(out.contains("lines 20"));
+    }
+
+    #[test]
+    fn compact_ranges_only_collapses_runs_of_three_or_more() {
+        assert_eq!(compact_ranges(&[1, 2]), "1,2");
+        assert_eq!(compact_ranges(&[1, 2, 3]), "1-3");
+        assert_eq!(compact_ranges(&[1, 2, 3, 4, 5]), "1-5");
+        assert_eq!(compact_ranges(&[1, 3, 5]), "1,3,5");
+        assert_eq!(compact_ranges(&[]), "");
+    }
+
+    #[test]
+    fn not_here_is_counted_but_never_reported_as_a_fault() {
+        let entries = vec![entry(5, Verdict::NotHere, Trust::Trusted)];
+        let out = render(&entries, "20:52", "abc1234");
+        assert!(out.contains("NOT ANSWERED HERE"));
+        assert!(!out.contains("STALE"));
+        assert!(!out.contains("VIOLATED"));
+    }
+
+    #[test]
+    fn the_block_is_appended_when_no_markers_exist() {
+        let out = upsert("# Title\nbody\n", "crag · 0 rules");
+        assert!(out.starts_with("# Title\nbody\n"));
+        assert!(out.contains(START));
+        assert!(out.contains(END));
+        assert!(out.contains("crag · 0 rules"));
+    }
+
+    #[test]
+    fn writing_twice_does_not_stack_two_blocks() {
+        let once = upsert("# Title\n", "first");
+        let twice = upsert(&once, "second");
+        assert_eq!(twice.matches(START).count(), 1);
+        assert_eq!(twice.matches(END).count(), 1);
+        assert!(twice.contains("second"));
+        assert!(!twice.contains("first"));
+    }
+
+    #[test]
+    fn nothing_outside_the_markers_is_touched() {
+        let before =
+            "# Title\nkeep me\n<!-- crag:status -->\nold\n<!-- crag:end -->\nkeep me too\n";
+        let after = upsert(before, "new");
+        assert!(after.contains("keep me\n"));
+        assert!(after.contains("keep me too\n"));
+        assert!(after.contains("new"));
+        assert!(!after.contains("old"));
+    }
+
+    #[test]
+    fn an_unterminated_marker_is_left_alone_rather_than_eating_the_file() {
+        // Rewriting from a lone start marker to EOF would delete whatever a
+        // person wrote after it.
+        let before = "# Title\n<!-- crag:status -->\nhalf a block\nimportant human text\n";
+        let after = upsert(before, "new");
+        assert!(after.contains("important human text"));
+        assert!(after.contains("half a block"));
+    }
+
+    #[test]
+    fn a_crlf_file_stays_crlf() {
+        let before = "# Title\r\nbody\r\n";
+        let after = upsert(before, "line one\nline two");
+        assert!(
+            !after.contains("\n\n"),
+            "no bare LF sneaks into a CRLF file"
+        );
+        assert!(after.contains("\r\n"));
+    }
+
+    #[test]
+    fn an_empty_file_gets_just_the_block() {
+        let out = upsert("", "only this");
+        assert!(out.starts_with(START));
+        assert!(out.ends_with(END));
+    }
+}

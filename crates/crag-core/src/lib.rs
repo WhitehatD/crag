@@ -33,6 +33,7 @@ pub mod scrub;
 pub mod section;
 pub mod sighting;
 pub mod spec;
+pub mod status;
 pub mod store;
 pub mod trigger;
 
