@@ -13,9 +13,10 @@ use std::collections::{BTreeMap, HashSet};
 /// THE-LOOP §2: "id = hash(claim + kind + spec + expect) — content, never
 /// position." Two checks are the same check when these four agree, however
 /// differently their lines are numbered later — which is the whole reason
-/// identity is not the line number: this session's own extraction-precision
-/// study measured a line number drifting by hundreds of lines in a file
-/// nothing else about the extraction got wrong.
+/// identity is not the line number: an extraction can misjudge a line's
+/// number by hundreds of lines in a file it read correctly in every other
+/// respect, because the count, not the content, is what an agent estimates
+/// rather than reads.
 ///
 /// `spec`'s JSON serializes with sorted keys — crag-core takes no
 /// `preserve_order` feature, so `serde_json::Value::Object` is a `BTreeMap`

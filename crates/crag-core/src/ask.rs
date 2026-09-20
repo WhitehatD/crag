@@ -135,14 +135,13 @@ pub fn ask_and_record(
 
 /// `ask_and_record`, but taking the write mutex only for the record step.
 ///
-/// This is the fix for a real, measured symptom: `/reconcile` and `/recall`
-/// used to hold the daemon's one write mutex across every check's read,
-/// so a slow filesystem or `git log` queued every other write behind it —
-/// observed live as the prompt hook reporting "daemon down" while the
-/// daemon was in fact up. Correctness was never at risk (SQLite serializes
-/// writes regardless, and `is_local_read` already excludes network kinds
-/// from this path — the worst case is a slow disk, not a slow socket), so
-/// this narrows the critical section rather than redesigning it.
+/// The read (`ask`) never needs the write lock: SQLite serializes writes on
+/// its own, and `is_local_read` already keeps a network kind off this path,
+/// so the only cost a read can impose here is a slow disk or a slow `git
+/// log`, never a slow socket. Holding the mutex across that read anyway
+/// would queue every other write in the daemon behind one slow filesystem
+/// call for no correctness reason — the lock exists to serialize the write,
+/// not to protect the read, so it is taken only around the write.
 pub fn ask_and_record_locked(
     store: &Store,
     write: &std::sync::Mutex<Connection>,
