@@ -160,6 +160,15 @@ fn tool_defs() -> Vec<Value> {
                 "required": ["check_id"]
             }
         }),
+        json!({
+            "name": "scan",
+            "description": "Find the instruction files (AGENTS.md, CLAUDE.md, .cursorrules, copilot-instructions.md) in a project's repository and return each file's sections, line ranges, and content hashes — never the file text itself, which you already have a Read tool for. Use this before proposing checks for an instruction file, to know which sections exist and where they start and end.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "project": { "type": "string" } },
+                "required": ["project"]
+            }
+        }),
     ]
 }
 
@@ -177,6 +186,7 @@ fn call_tool(req: &Value, daemon_url: &str) -> Result<Value> {
         "recall" => "/recall",
         "report" => "/report",
         "retire" => "/retire",
+        "scan" => "/scan",
         other => {
             return Ok(tool_error(format!("unknown tool {other:?}")));
         }
@@ -230,26 +240,32 @@ mod tests {
         let resp = handle(&req, "http://127.0.0.1:1").unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["save", "attach", "recall", "report", "retire"]);
+        assert_eq!(
+            names,
+            vec!["save", "attach", "recall", "report", "retire", "scan"]
+        );
     }
 
     #[test]
-    fn the_agent_surface_is_exactly_the_daemons_five_calls() {
-        // §8 is the AGENT's vocabulary, not the daemon's route table. The
-        // daemon also serves /health and /reconcile — one asks which ledger is
-        // open, the other is how a session-start hook asks what git woke — and
-        // neither is a thing an agent may call. This holds the two apart in
-        // both directions: every declared tool is one of the five calls, and
-        // no harness-internal route ever becomes a tool.
+    fn the_agent_surface_contains_the_daemons_five_calls_and_nothing_harness_internal() {
+        // §8 is the AGENT's vocabulary, not the daemon's whole route table.
+        // The daemon also serves /health and /reconcile — one asks which
+        // ledger is open, the other is how a session-start hook asks what
+        // git woke — and neither is a thing an agent may call. §9 adds a
+        // newer, agent-facing interface (`scan` and what follows it) that is
+        // real tool surface without being one of §8's five, so the guard is
+        // no longer exact equality: every one of the five calls must still
+        // be a tool, and no harness-internal route may ever become one.
         let names: Vec<String> = tool_defs()
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        let calls: Vec<&str> = crate::daemon::CALLS.iter().map(|(_, name)| *name).collect();
-        assert_eq!(
-            names, calls,
-            "the agent surface drifted from the daemon's five calls"
-        );
+        for (_, call) in crate::daemon::CALLS {
+            assert!(
+                names.iter().any(|n| n == call),
+                "{call} is one of the daemon's five calls and must stay a tool"
+            );
+        }
         for internal in ["health", "reconcile"] {
             assert!(
                 !names.iter().any(|n| n == internal),

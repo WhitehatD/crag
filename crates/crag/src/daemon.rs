@@ -103,6 +103,12 @@ pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
         )
         // Harness-internal, not one of §8's five — see the module doc.
         .route("/reconcile", post(reconcile))
+        // §9's newer interface, agent-facing but not one of §8's five either:
+        // those five serve the note product, this serves instruction-file
+        // checking. Not in CALLS/`/health`'s handshake yet — that array is
+        // §8's own closed enumeration, and widening its meaning to cover a
+        // second interface is a separate decision from adding the route.
+        .route("/scan", post(scan))
         .with_state(engine))
 }
 
@@ -522,6 +528,61 @@ async fn reconcile(State(app): State<App>, Json(body): Json<ReconcileIn>) -> imp
     Json(serde_json::json!({ "ok": true, "news": news })).into_response()
 }
 
+#[derive(Deserialize)]
+struct ScanIn {
+    project: String,
+}
+
+/// THE-LOOP §9's `scan`: the instruction files in `project`'s repository, and
+/// each file's sections and hashes.
+///
+/// Content is never returned here. The caller is an agent with its own Read
+/// tool and its own vantage on the same filesystem — sending file text over
+/// the wire a second time would duplicate what the agent already has, and
+/// §11 already excludes crag deciding what a paragraph means, which reading
+/// content itself has no reason to do. `heading`, `start_line` and
+/// `end_line` are enough for the caller to read exactly the right lines.
+///
+/// "Which need extraction" is not answered here — that is a comparison
+/// against hashes from a previous scan, and nothing yet holds that history
+/// to compare against. Every call reports every section; a caller wanting
+/// to skip unchanged ones keeps last-seen hashes on its own side for now.
+async fn scan(State(app): State<App>, Json(body): Json<ScanIn>) -> impl IntoResponse {
+    let store = match Store::open_readonly(&app.db) {
+        Ok(s) => s,
+        Err(e) => return fail(e).into_response(),
+    };
+    let roots = DeviceRoots::load(app.roots.as_deref());
+    let Some(root) = roots.resolve(&store, &body.project) else {
+        return fail(format!(
+            "project {:?} has no known root on this device",
+            body.project
+        ))
+        .into_response();
+    };
+
+    let files: Vec<serde_json::Value> = crag_core::scan::scan(&root)
+        .into_iter()
+        .map(|f| {
+            let sections: Vec<serde_json::Value> = f
+                .sections
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "heading": s.heading,
+                        "start_line": s.start_line,
+                        "end_line": s.end_line,
+                        "hash": s.hash,
+                    })
+                })
+                .collect();
+            serde_json::json!({ "path": f.path, "sections": sections })
+        })
+        .collect();
+
+    Json(serde_json::json!({ "ok": true, "files": files })).into_response()
+}
+
 fn roots_file(db: &std::path::Path) -> Option<PathBuf> {
     let f = db.parent()?.join(".project-roots.toml");
     f.exists().then_some(f)
@@ -751,5 +812,57 @@ mod tests {
         let resp = post(&app, "/reconcile", serde_json::json!({ "repos": [] })).await;
         assert!(resp["ok"].as_bool().unwrap());
         assert!(resp["news"].as_array().unwrap().is_empty());
+    }
+
+    /// A project's root, the way a real device learns one: a session was once
+    /// seen standing in it. `DeviceRoots::resolve` reads exactly this table.
+    fn register_project(db: &Path, project: &str, root: &Path) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute(
+            "INSERT INTO session_meta (session_uuid, project, cwd, started_at, last_seen_at)
+             VALUES (?1, ?2, ?3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            rusqlite::params![
+                format!("s-{project}"),
+                project,
+                root.to_string_lossy().replace('\\', "/")
+            ],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn scan_finds_an_instruction_files_sections_by_project() {
+        let Bed { app, db, .. } = bed("scan");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "# One\nbody\n\n## Two\nmore").unwrap();
+        register_project(&db, "widget", &repo);
+
+        let resp = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        assert!(resp["ok"].as_bool().unwrap());
+        let files = resp["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["path"], "AGENTS.md");
+        let sections = files[0]["sections"].as_array().unwrap();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[1]["heading"], "## Two");
+        assert_eq!(sections[1]["start_line"], 4);
+        // Content never crosses the wire — only what a caller needs to Read
+        // the right lines itself.
+        assert!(files[0].get("content").is_none());
+        assert!(sections[0].get("content").is_none());
+    }
+
+    #[tokio::test]
+    async fn scan_of_an_unknown_project_fails_named_not_silent() {
+        let Bed { app, .. } = bed("scan-unknown");
+        let resp = post(
+            &app,
+            "/scan",
+            serde_json::json!({ "project": "never-registered" }),
+        )
+        .await;
+        assert_eq!(resp["ok"].as_bool(), Some(false));
+        assert!(resp["error"].as_str().unwrap().contains("never-registered"));
     }
 }
