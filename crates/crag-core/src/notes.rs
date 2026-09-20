@@ -75,6 +75,43 @@ pub fn save_note(
     Ok(id)
 }
 
+/// The note type standing for one instruction file.
+pub const INSTRUCTION_FILE: &str = "instruction_file";
+
+/// The note that stands for one instruction file, created once and found
+/// forever after.
+///
+/// An instruction file is a SOURCE of checks, not a second kind of thing:
+/// every check in this ledger hangs off a note, so the file gets one and its
+/// claims attach to it exactly as an agent's own would. Nothing about
+/// verification, lanes, states or occasions has to learn that a file exists.
+///
+/// The story is the file's repo-relative path and nothing else. Copying the
+/// file's text in would create a second thing to keep true — a copy that
+/// rots the moment someone edits the file — when the file itself is on disk,
+/// already being read by every agent that opens the repository. The path is
+/// also the identity: scanning the same file twice finds the note it made
+/// the first time rather than growing one note per scan.
+pub fn note_for_instruction_file(conn: &Connection, project: &str, path: &str) -> Result<i64> {
+    let path = path.replace('\\', "/");
+    if path.trim().is_empty() {
+        bail!("an instruction file with no path is not a file");
+    }
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM insights
+              WHERE type = ?1 AND project = ?2 AND content = ?3 AND status = 'active'
+              ORDER BY id LIMIT 1",
+            params![INSTRUCTION_FILE, project, path],
+            |r| r.get(0),
+        )
+        .ok();
+    match existing {
+        Some(id) => Ok(id),
+        None => save_note(conn, &path, Some(project), INSTRUCTION_FILE, None, None),
+    }
+}
+
 /// Attach one check to a note that already exists.
 ///
 /// `attach` exists because decomposition is not an event. A note is written
@@ -387,6 +424,67 @@ mod tests {
         let conn = Connection::open(dir.join("engine.db")).unwrap();
         crate::schema::ensure(&conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn scanning_the_same_file_twice_finds_one_note_not_two() {
+        let conn = ledger("instr-dedup");
+        let first = note_for_instruction_file(&conn, "crag", "AGENTS.md").unwrap();
+        let second = note_for_instruction_file(&conn, "crag", "AGENTS.md").unwrap();
+        assert_eq!(first, second);
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM insights WHERE type = 'instruction_file'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a_different_path_or_a_different_project_is_a_different_note() {
+        let conn = ledger("instr-distinct");
+        let a = note_for_instruction_file(&conn, "crag", "AGENTS.md").unwrap();
+        let b = note_for_instruction_file(&conn, "crag", "CLAUDE.md").unwrap();
+        let c = note_for_instruction_file(&conn, "leyoda", "AGENTS.md").unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn backslashes_do_not_split_one_file_into_two_identities() {
+        let conn = ledger("instr-backslash");
+        let a = note_for_instruction_file(&conn, "crag", "docs/AGENTS.md").unwrap();
+        let b = note_for_instruction_file(&conn, "crag", r"docs\AGENTS.md").unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn an_empty_path_is_not_a_file() {
+        let conn = ledger("instr-empty");
+        assert!(note_for_instruction_file(&conn, "crag", "").is_err());
+    }
+
+    #[test]
+    fn a_superseded_instruction_note_is_never_reused() {
+        // A file's note being superseded (e.g. the file was renamed and
+        // re-scanned under the OLD path once more) must start a fresh note,
+        // not resurrect one already marked replaced.
+        let conn = ledger("instr-superseded");
+        let old = note_for_instruction_file(&conn, "crag", "AGENTS.md").unwrap();
+        let replacement = save_note(
+            &conn,
+            "AGENTS.md",
+            Some("crag"),
+            INSTRUCTION_FILE,
+            None,
+            Some(old),
+        )
+        .unwrap();
+        let found = note_for_instruction_file(&conn, "crag", "AGENTS.md").unwrap();
+        assert_eq!(found, replacement);
+        assert_ne!(found, old);
     }
 
     fn file_check(path: &str, project: Option<&str>) -> CheckDraft {
