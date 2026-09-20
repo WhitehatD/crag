@@ -1,0 +1,153 @@
+//! Finding the instruction files in a repository, and what is in them.
+//!
+//! THE-LOOP §9's `scan`: "the instruction files here; each file's sections,
+//! hashes, and which need extraction." Finding and splitting are here;
+//! deciding which need extraction is a comparison against hashes already
+//! stored, which belongs to whoever holds them.
+//!
+//! The list of filenames is CLOSED and short on purpose. A glob for anything
+//! markdown would pull in a README, a changelog and every design document in
+//! the tree — files nobody writes as instructions to an agent, whose prose
+//! would extract into hundreds of checks nobody asked for. These four are the
+//! files the harnesses themselves load.
+
+use crate::section::{self, Section};
+use std::path::{Path, PathBuf};
+
+/// The files an agent is handed before it does anything, in the spelling each
+/// harness uses. Repo-relative, forward-slash.
+pub const INSTRUCTION_FILES: [&str; 4] = [
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".cursorrules",
+    ".github/copilot-instructions.md",
+];
+
+/// One instruction file as `scan` reports it.
+pub struct Scanned {
+    /// Repo-relative, forward-slash — the same spelling
+    /// [`crate::notes::note_for_instruction_file`] keys a file's note on, so
+    /// a scan and a note agree about what one file is.
+    pub path: String,
+    pub sections: Vec<Section>,
+}
+
+impl Scanned {
+    /// Every line in the file that a verdict is owed for, across all its
+    /// sections. Status-block lines are already excluded by the split.
+    pub fn lines(&self) -> usize {
+        self.sections.iter().map(|s| s.lines.len()).sum()
+    }
+}
+
+/// Which of the known instruction files exist in this repository.
+///
+/// Silent about the ones that do not: a repository with no `CLAUDE.md` is not
+/// missing anything, it simply does not use that harness.
+pub fn find(root: &Path) -> Vec<PathBuf> {
+    INSTRUCTION_FILES
+        .iter()
+        .map(|name| root.join(name))
+        .filter(|p| p.is_file())
+        .collect()
+}
+
+/// Find and split every instruction file in `root`.
+///
+/// A file that cannot be read is skipped rather than failing the scan — one
+/// unreadable file must not cost the answer about every other file beside it.
+pub fn scan(root: &Path) -> Vec<Scanned> {
+    let mut out = Vec::new();
+    for name in INSTRUCTION_FILES {
+        let full = root.join(name);
+        let Ok(text) = std::fs::read_to_string(&full) else {
+            continue;
+        };
+        let sections = section::split(&text);
+        if sections.is_empty() {
+            continue;
+        }
+        out.push(Scanned {
+            path: name.to_string(),
+            sections,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("crag-scan-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_repository_with_none_of_them_scans_to_nothing() {
+        let dir = repo("empty");
+        assert!(find(&dir).is_empty());
+        assert!(scan(&dir).is_empty());
+    }
+
+    #[test]
+    fn every_known_instruction_file_is_found_including_the_nested_one() {
+        let dir = repo("all");
+        std::fs::write(dir.join("AGENTS.md"), "# A\nbody").unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), "# C\nbody").unwrap();
+        std::fs::write(dir.join(".cursorrules"), "# R\nbody").unwrap();
+        std::fs::create_dir_all(dir.join(".github")).unwrap();
+        std::fs::write(dir.join(".github/copilot-instructions.md"), "# G\nbody").unwrap();
+
+        let scanned = scan(&dir);
+        let paths: Vec<&str> = scanned.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "AGENTS.md",
+                "CLAUDE.md",
+                ".cursorrules",
+                ".github/copilot-instructions.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_readme_is_never_an_instruction_file() {
+        // The closed list is the point: prose nobody wrote as instructions
+        // must not become hundreds of checks.
+        let dir = repo("readme");
+        std::fs::write(dir.join("README.md"), "# Readme\nlots of prose").unwrap();
+        std::fs::write(dir.join("CHANGELOG.md"), "# Changelog").unwrap();
+        assert!(scan(&dir).is_empty());
+    }
+
+    #[test]
+    fn a_scanned_file_carries_its_sections_and_line_count() {
+        let dir = repo("sections");
+        std::fs::write(dir.join("AGENTS.md"), "# One\nbody\n\n## Two\nmore").unwrap();
+        let scanned = scan(&dir);
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].sections.len(), 2);
+        assert_eq!(scanned[0].lines(), 5);
+    }
+
+    #[test]
+    fn a_status_block_does_not_count_as_a_line_owed_a_verdict() {
+        let dir = repo("status");
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "# One\nreal line\n<!-- crag:status -->\ncrag: 0 rules\n<!-- crag:end -->",
+        )
+        .unwrap();
+        let scanned = scan(&dir);
+        assert_eq!(
+            scanned[0].lines(),
+            2,
+            "only the heading and the real line are owed verdicts"
+        );
+    }
+}

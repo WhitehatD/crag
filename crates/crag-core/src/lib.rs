@@ -28,6 +28,7 @@ pub mod propose;
 pub mod reader;
 pub mod record;
 pub mod reply;
+pub mod scan;
 pub mod schema;
 pub mod scrub;
 pub mod section;
