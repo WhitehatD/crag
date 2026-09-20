@@ -261,6 +261,59 @@ pub fn derive_state(
     }
 }
 
+/// THE-LOOP §3's table: what a [`State`] means once its [`crate::spec::Expect`]
+/// is known.
+///
+/// `State` never asks whether the world SHOULD look this way — only whether it
+/// looks the same as last time. A prohibition inverts that entirely: for
+/// `expect: absent`, `Same` (the forbidden thing is unchanged) is the fault,
+/// and `Gone` (it isn't there) is the promise kept. Conflating the two would
+/// mean a check for "`pages/api/` must not exist" reports HOLDS the moment
+/// someone creates it and it stops changing.
+///
+/// `FirstLook` and `Unanswered` sit outside THE-LOOP's four rows on purpose:
+/// both answer "has this ever been compared to anything", never "does the
+/// claim hold" — there is no reply yet to judge, so nothing here is entitled
+/// to call it HOLDS, VIOLATED, or GONE. Forcing a verdict onto a check that
+/// has not yet answered even once would assert something nobody observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Holds,
+    Violated,
+    Changed,
+    Gone,
+    NotHere,
+    /// No comparison exists yet for this lane to have an opinion about.
+    Unproven,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Holds => "holds",
+            Verdict::Violated => "violated",
+            Verdict::Changed => "changed",
+            Verdict::Gone => "gone",
+            Verdict::NotHere => "not_here",
+            Verdict::Unproven => "unproven",
+        }
+    }
+}
+
+pub fn verdict(state: State, expect: crate::spec::Expect) -> Verdict {
+    use crate::spec::Expect;
+    match (state, expect) {
+        (State::Same, Expect::Present) => Verdict::Holds,
+        (State::Same, Expect::Absent) => Verdict::Violated,
+        (State::Changed, Expect::Present) => Verdict::Changed,
+        (State::Changed, Expect::Absent) => Verdict::Violated,
+        (State::Gone, Expect::Present) => Verdict::Gone,
+        (State::Gone, Expect::Absent) => Verdict::Holds,
+        (State::NotHere, _) => Verdict::NotHere,
+        (State::FirstLook, _) | (State::Unanswered, _) => Verdict::Unproven,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,6 +421,50 @@ mod tests {
         assert_eq!(
             derive_state(Outcome::Reply, Some(""), Some(&prev)),
             State::Same
+        );
+    }
+
+    #[test]
+    fn a_prohibition_holds_when_the_forbidden_thing_stays_gone() {
+        use crate::spec::Expect;
+        assert_eq!(verdict(State::Gone, Expect::Absent), Verdict::Holds);
+        assert_eq!(verdict(State::Gone, Expect::Present), Verdict::Gone);
+    }
+
+    #[test]
+    fn a_prohibition_is_violated_the_moment_the_thing_appears() {
+        use crate::spec::Expect;
+        // Unchanged since last time is normally the promise being kept.
+        // Inverted here: the forbidden thing sitting there, stable, is the
+        // fault — this is the whole reason `Verdict` exists rather than
+        // reading `State` directly.
+        assert_eq!(verdict(State::Same, Expect::Absent), Verdict::Violated);
+        assert_eq!(verdict(State::Changed, Expect::Absent), Verdict::Violated);
+        assert_eq!(verdict(State::Same, Expect::Present), Verdict::Holds);
+        assert_eq!(verdict(State::Changed, Expect::Present), Verdict::Changed);
+    }
+
+    #[test]
+    fn no_vantage_outranks_polarity() {
+        use crate::spec::Expect;
+        // A check that cannot be read here says so regardless of what it
+        // would mean if it could be — NOT HERE is not a verdict about the
+        // claim, it is a verdict about the vantage.
+        assert_eq!(verdict(State::NotHere, Expect::Present), Verdict::NotHere);
+        assert_eq!(verdict(State::NotHere, Expect::Absent), Verdict::NotHere);
+    }
+
+    #[test]
+    fn nothing_to_compare_against_is_unproven_not_a_guess() {
+        use crate::spec::Expect;
+        assert_eq!(
+            verdict(State::FirstLook, Expect::Present),
+            Verdict::Unproven
+        );
+        assert_eq!(verdict(State::FirstLook, Expect::Absent), Verdict::Unproven);
+        assert_eq!(
+            verdict(State::Unanswered, Expect::Present),
+            Verdict::Unproven
         );
     }
 }

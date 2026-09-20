@@ -106,6 +106,40 @@ impl Kind {
     }
 }
 
+/// Whether a claim says the thing IS there, or says it must NOT be.
+///
+/// A prohibition — "never create `pages/api/`", "no `console.log` in committed
+/// code" — is a check that goes red when the thing APPEARS, and without this
+/// it cannot be written down at all: the reader would find the forbidden
+/// directory, report that it is unchanged since last time, and crag would call
+/// that the promise being kept.
+///
+/// `Present` is the default because the overwhelming majority of claims assert
+/// that something exists. A spec that omits the field is asking `present`,
+/// which is a stated default rather than a guess — the same reason an
+/// unrecognised match mode never becomes a regex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    Present,
+    Absent,
+}
+
+impl Expect {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Expect::Present => "present",
+            Expect::Absent => "absent",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "absent" => Expect::Absent,
+            _ => Expect::Present,
+        }
+    }
+}
+
 /// How a `file_contains` pattern is matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchMode {
@@ -184,6 +218,10 @@ impl Spec {
 
     pub fn git_mode(&self) -> GitMode {
         GitMode::parse(self.str("mode").unwrap_or("log"))
+    }
+
+    pub fn expect(&self) -> Expect {
+        Expect::parse(self.str("expect").unwrap_or("present"))
     }
 }
 
@@ -280,6 +318,28 @@ mod tests {
         // could match far more than the author intended.
         assert_eq!(MatchMode::parse("wat"), MatchMode::Substring);
         assert_eq!(MatchMode::parse("regex"), MatchMode::Regex);
+    }
+
+    #[test]
+    fn a_spec_with_no_expect_asks_present() {
+        // The overwhelming majority of claims assert something exists. Silence
+        // on this field is a stated default, not a guess about a prohibition
+        // nobody wrote.
+        let spec = Spec::parse(r#"{"path": "a.rs"}"#).unwrap();
+        assert_eq!(spec.expect(), Expect::Present);
+    }
+
+    #[test]
+    fn only_the_word_absent_asks_absent() {
+        assert_eq!(
+            Spec::parse(r#"{"expect": "absent"}"#).unwrap().expect(),
+            Expect::Absent
+        );
+        assert_eq!(
+            Spec::parse(r#"{"expect": "gone"}"#).unwrap().expect(),
+            Expect::Present,
+            "an unrecognised value is not entitled to invert the claim's polarity"
+        );
     }
 
     #[test]
