@@ -1,0 +1,239 @@
+//! Splitting an instruction file into the units extraction operates on.
+//!
+//! THE-LOOP §5: "The unit is the section — everything under one heading; a
+//! file with no headings is one. When any line in a section changes, the
+//! whole section re-extracts, because a line's meaning depends on its
+//! surroundings." This is the mechanical half of that: finding the
+//! boundaries and hashing each one. Nothing here reads a claim or asks
+//! whether a line changed meaning — that is `propose`'s job, over what this
+//! produces.
+//!
+//! §6: "crag's own status block is excluded from the hash and from
+//! extraction." A status block inside a section would otherwise hash itself
+//! into its own trigger — every time crag wrote an answer, the next scan
+//! would see the section as changed and re-extract it, forever.
+
+use crate::author::{hex, sha256};
+
+const STATUS_START: &str = "<!-- crag:status -->";
+const STATUS_END: &str = "<!-- crag:end -->";
+
+/// Everything under one heading, or the whole file when it has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    /// `None` for text that precedes the first heading in a file that has
+    /// one, and for the single section of a file that has none at all —
+    /// both are real content and neither has a heading to report.
+    pub heading: Option<String>,
+    /// 1-based, inclusive, in the ORIGINAL file's line numbering. A status
+    /// block sitting inside this range is excluded from `content` but does
+    /// not shift these — a citation into this section still points at the
+    /// line a person looking at the file would count.
+    pub start_line: usize,
+    pub end_line: usize,
+    /// The section's text with any status-block lines removed. What
+    /// `propose` reads and what `hash` is taken over.
+    pub content: String,
+    pub hash: String,
+}
+
+fn is_heading(line: &str) -> bool {
+    let t = line.trim_start();
+    let hashes = t.chars().take_while(|&c| c == '#').count();
+    (1..=6).contains(&hashes) && t[hashes..].starts_with(char::is_whitespace)
+}
+
+/// The 1-based line range of the status block, inclusive of both markers, or
+/// `None` if absent or unterminated. An unterminated block (a start marker
+/// crag never wrote an end for — hand-edited, or a write interrupted) is not
+/// this function's problem to repair: its lines simply fall into whichever
+/// section physically contains them, same as any other content, rather than
+/// being guessed away.
+fn status_block_range(lines: &[&str]) -> Option<(usize, usize)> {
+    let start = lines.iter().position(|l| l.trim() == STATUS_START)?;
+    let end = lines[start..]
+        .iter()
+        .position(|l| l.trim() == STATUS_END)
+        .map(|offset| start + offset)?;
+    Some((start + 1, end + 1))
+}
+
+/// Split `text` into sections. Deterministic, no reader involved: this is
+/// pure text structure, computed identically whether or not a daemon or a
+/// model is anywhere nearby.
+pub fn split(text: &str) -> Vec<Section> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let status_range = status_block_range(&lines);
+    let in_status = |line_no: usize| status_range.is_some_and(|(s, e)| (s..=e).contains(&line_no));
+
+    // Boundaries are heading lines plus the implicit start of the file.
+    let mut starts: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| is_heading(l))
+        .map(|(i, _)| i + 1)
+        .collect();
+    if starts.first() != Some(&1) {
+        starts.insert(0, 1);
+    }
+
+    let mut out = Vec::new();
+    for (idx, &start) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).map_or(lines.len(), |next| next - 1);
+        let heading = is_heading(lines[start - 1]).then(|| lines[start - 1].trim().to_string());
+
+        let kept: Vec<&str> = (start..=end)
+            .filter(|&n| !in_status(n))
+            .map(|n| lines[n - 1])
+            .collect();
+        if kept.is_empty() {
+            // Wholly consumed by the status block — nothing here for
+            // extraction to see, and an empty section asking for a verdict
+            // on zero lines would be asking nothing.
+            continue;
+        }
+        let content = kept.join("\n");
+        let hash = hex(&sha256(content.as_bytes()));
+        // Reported range stays anchored to lines that actually survived
+        // exclusion, so a section that is ONLY a status block plus one real
+        // line still points at that one line, not at the block around it.
+        let real_lines: Vec<usize> = (start..=end).filter(|&n| !in_status(n)).collect();
+        out.push(Section {
+            heading,
+            start_line: *real_lines.first().unwrap(),
+            end_line: *real_lines.last().unwrap(),
+            content,
+            hash,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_with_no_headings_is_one_section() {
+        let out = split("first line\nsecond line\nthird line");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].heading, None);
+        assert_eq!(out[0].start_line, 1);
+        assert_eq!(out[0].end_line, 3);
+    }
+
+    #[test]
+    fn an_empty_file_has_no_sections() {
+        assert!(split("").is_empty());
+    }
+
+    #[test]
+    fn each_heading_starts_a_new_section() {
+        let out = split("# Title\nintro\n\n## One\nbody one\n\n## Two\nbody two");
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].heading.as_deref(), Some("# Title"));
+        assert_eq!(out[1].heading.as_deref(), Some("## One"));
+        assert_eq!(out[2].heading.as_deref(), Some("## Two"));
+        assert_eq!(out[2].content, "## Two\nbody two");
+    }
+
+    #[test]
+    fn text_before_the_first_heading_is_its_own_section() {
+        let out = split("preamble line\n\n# Title\nbody");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].heading, None);
+        assert_eq!(out[0].content, "preamble line\n");
+        assert_eq!(out[1].heading.as_deref(), Some("# Title"));
+    }
+
+    #[test]
+    fn heading_levels_are_not_nested_every_one_is_a_boundary() {
+        // THE-LOOP names no nesting rule -- "everything under one heading" is
+        // read flat, so a level-3 heading closes its level-2 parent's section
+        // rather than living inside it.
+        let out = split("## Parent\ntext\n### Child\nmore text");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].content, "## Parent\ntext");
+        assert_eq!(out[1].content, "### Child\nmore text");
+    }
+
+    #[test]
+    fn the_status_block_is_excluded_from_content_and_hash() {
+        let with_block =
+            "# Title\n<!-- crag:status -->\ncrag: 3 rules\n<!-- crag:end -->\nreal line";
+        let without_block = "# Title\nreal line";
+        let a = split(with_block);
+        let b = split(without_block);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].content, b[0].content);
+        assert_eq!(a[0].hash, b[0].hash);
+    }
+
+    #[test]
+    fn a_heading_immediately_followed_by_the_status_block_keeps_only_the_heading() {
+        // The block's markers start on the line AFTER the heading, so the
+        // heading itself is never part of the block — it survives as a
+        // section with nothing under it, same as any other bare heading.
+        let text = "# Title\nbody\n\n## Status\n<!-- crag:status -->\ncrag: ok\n<!-- crag:end -->";
+        let out = split(text);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].heading.as_deref(), Some("## Status"));
+        assert_eq!(out[1].content, "## Status");
+    }
+
+    #[test]
+    fn a_section_wholly_inside_the_status_block_is_not_emitted() {
+        // Here the heading line itself sits inside the marked range, so
+        // nothing of this section survives at all.
+        let text = "# Title\nbody\n\n<!-- crag:status -->\n## Status\ncrag: ok\n<!-- crag:end -->";
+        let out = split(text);
+        assert_eq!(
+            out.len(),
+            1,
+            "the whole second section was inside the block"
+        );
+        assert_eq!(out[0].heading.as_deref(), Some("# Title"));
+    }
+
+    #[test]
+    fn line_numbers_stay_anchored_to_the_original_file_not_the_excised_text() {
+        let text = "# Title\n<!-- crag:status -->\nx\n<!-- crag:end -->\nline five";
+        let out = split(text);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].start_line, 1);
+        assert_eq!(
+            out[0].end_line, 5,
+            "line five is really on line 5, block or no block"
+        );
+    }
+
+    #[test]
+    fn an_unterminated_status_block_is_not_guessed_away() {
+        // No matching end marker: nothing is excluded, and the start marker's
+        // own line sits in its section like any other line would.
+        let text = "# Title\n<!-- crag:status -->\nno end marker here";
+        let out = split(text);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].content.contains(STATUS_START));
+    }
+
+    #[test]
+    fn identical_content_hashes_identically_and_a_changed_line_does_not() {
+        let a = split("## Rule\nthe entry point is `bin/x.js`");
+        let b = split("## Rule\nthe entry point is `bin/x.js`");
+        let c = split("## Rule\nthe entry point is `bin/y.js`");
+        assert_eq!(a[0].hash, b[0].hash);
+        assert_ne!(a[0].hash, c[0].hash);
+    }
+
+    #[test]
+    fn a_heading_needs_a_space_after_the_hashes() {
+        // `#!/usr/bin/env` or a markdown reference like `#anchor` in prose
+        // must never be mistaken for a section boundary.
+        let out = split("intro\n#!shebang-like-thing\nmore text");
+        assert_eq!(out.len(), 1, "no real heading anywhere in this file");
+    }
+}

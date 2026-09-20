@@ -11,7 +11,12 @@
 //!
 //! * it never RUNS a command a note supplied — that is the agent's
 //! * it never DECIDES a judgment — that is the agent's; crag owns no model
-//! * it never CONCLUDES — no verdicts, no pass/fail, no truth states
+//! * it never CONCLUDES BY OPINION — [`reply::Verdict`] exists, and reads as
+//!   pass/fail, but it is a pure function of a reply already recorded against
+//!   a polarity already declared ([`spec::Expect`]), computed the same way
+//!   for every check with no exception crag decided on its own. The
+//!   distinction is not the word "verdict" — it is whether anything here ever
+//!   WEIGHED something, and nothing does.
 
 pub mod ask;
 pub mod author;
@@ -24,6 +29,7 @@ pub mod record;
 pub mod reply;
 pub mod schema;
 pub mod scrub;
+pub mod section;
 pub mod sighting;
 pub mod spec;
 pub mod store;
