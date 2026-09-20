@@ -1,0 +1,314 @@
+//! Reconciling what one extraction pass proposes against what already exists.
+//!
+//! THE-LOOP §2's identity and §5's Admit, as pure functions over already-known
+//! facts. Nothing here reads a file, runs a check, or decides a schema for
+//! where a check lives — that is a storage decision nobody has made yet, and
+//! this module does not need it: reconciliation is a diff between two lists,
+//! keyed by content, regardless of what holds either list.
+
+use crate::author::{hex, sha256};
+use crate::spec::{Expect, Kind, Spec};
+use std::collections::{BTreeMap, HashSet};
+
+/// THE-LOOP §2: "id = hash(claim + kind + spec + expect) — content, never
+/// position." Two checks are the same check when these four agree, however
+/// differently their lines are numbered later — which is the whole reason
+/// identity is not the line number: this session's own extraction-precision
+/// study measured a line number drifting by hundreds of lines in a file
+/// nothing else about the extraction got wrong.
+///
+/// `spec`'s JSON serializes with sorted keys — crag-core takes no
+/// `preserve_order` feature, so `serde_json::Value::Object` is a `BTreeMap`
+/// underneath — so two specs built with the same fields in a different order
+/// still hash identically. Construction order was never part of what a check
+/// means.
+///
+/// Deliberately separate from [`crate::author::proposition_fp`], which hashes
+/// only the claim text for the note product's existing `checks.proposition_fp`
+/// column. Folding `expect`/`kind`/`spec` into THAT fingerprint would be a
+/// second, independent decision — its hash is pinned by tests against a
+/// live schema, and this function exists so the new identity is correct from
+/// its first line rather than approximated by reusing the old one.
+pub fn check_id(claim: &str, kind: Kind, spec: &Spec, expect: Expect) -> String {
+    let canon = format!(
+        "{}\u{1}{}\u{1}{}\u{1}{}",
+        claim.trim(),
+        kind.as_str(),
+        serde_json::to_string(&spec.0).unwrap_or_default(),
+        expect.as_str(),
+    );
+    hex(&sha256(canon.as_bytes()))
+}
+
+/// One check as a proposal describes it.
+pub struct Proposed {
+    pub claim: String,
+    pub kind: Kind,
+    pub spec: Spec,
+    pub expect: Expect,
+    /// The line this proposal came from, for `site` — never for identity.
+    pub line: usize,
+}
+
+/// One check as it already exists, from whichever store holds it. `content_id`
+/// is [`check_id`] computed at the time it was admitted; `handle` is whatever
+/// the caller's storage uses to refer to it and is returned unexamined.
+pub struct Existing<H> {
+    pub content_id: String,
+    pub handle: H,
+}
+
+/// The three outcomes THE-LOOP §5's Admit names, and nothing else — there is
+/// no fourth bucket, because every proposed check is either a question
+/// already being asked (kept) or a new one (admitted), and every existing
+/// check either survived this pass or did not (retired).
+pub struct Reconciled<H> {
+    /// Existing checks a proposal matched by content. History and lane state
+    /// are untouched by this; only `site` (the line) moves to the proposal's.
+    pub kept: Vec<(H, Proposed)>,
+    /// Proposals matching no existing check. Callers run these once (THE-LOOP
+    /// §5: "every new check runs once... stored unproven") before treating
+    /// them as live — reconciliation only decides identity, it does not ask.
+    pub admitted: Vec<Proposed>,
+    /// Existing checks no proposal in this pass matched. "No longer answered
+    /// or shown, history kept" — never deleted here or anywhere else.
+    pub retired: Vec<H>,
+}
+
+/// Diff `proposed` against `existing`, matched on [`check_id`].
+///
+/// A proposal naming an id more than once collapses to the first — the same
+/// claim about the same thing proposed twice in one pass is one check, not
+/// two competing for the same history.
+pub fn reconcile<H>(existing: Vec<Existing<H>>, proposed: Vec<Proposed>) -> Reconciled<H> {
+    let mut by_id: BTreeMap<String, H> = BTreeMap::new();
+    for e in existing {
+        by_id.insert(e.content_id, e.handle);
+    }
+
+    let mut kept = Vec::new();
+    let mut admitted = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for p in proposed {
+        let id = check_id(&p.claim, p.kind, &p.spec, p.expect);
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        match by_id.remove(&id) {
+            Some(handle) => kept.push((handle, p)),
+            None => admitted.push(p),
+        }
+    }
+
+    // Every match above REMOVED its entry from by_id, so whatever remains
+    // was never proposed again this pass — that is the retired set, with no
+    // second filter needed to find it.
+    let retired = by_id.into_values().collect();
+
+    Reconciled {
+        kept,
+        admitted,
+        retired,
+    }
+}
+
+/// One line's answer, per THE-LOOP §5's Extract: "checks (one or more), skip
+/// (structural only), or ambiguous — a proposal to rewrite the line."
+pub enum LineVerdict {
+    Checks(usize),
+    Skip,
+    Ambiguous,
+}
+
+/// THE-LOOP §5: "crag counts; a section of forty lines needs forty verdicts
+/// or it is returned incomplete." The lines named come from
+/// [`crate::section::Section::lines`] — the lines an agent was actually
+/// shown after the status block was excised — never from `start_line..
+/// end_line`, which would demand a verdict on a line nobody was asked about.
+pub fn missing_lines(
+    section_lines: &[usize],
+    answered: &BTreeMap<usize, LineVerdict>,
+) -> Vec<usize> {
+    section_lines
+        .iter()
+        .copied()
+        .filter(|l| !answered.contains_key(l))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::Spec;
+
+    fn spec(json: &str) -> Spec {
+        Spec::parse(json).unwrap()
+    }
+
+    #[test]
+    fn identity_ignores_key_order_in_the_spec() {
+        let a = check_id(
+            "the entry is bin/x.js",
+            Kind::FileContains,
+            &spec(r#"{"path":"bin/x.js","pattern":"x"}"#),
+            Expect::Present,
+        );
+        let b = check_id(
+            "the entry is bin/x.js",
+            Kind::FileContains,
+            &spec(r#"{"pattern":"x","path":"bin/x.js"}"#),
+            Expect::Present,
+        );
+        assert_eq!(a, b, "construction order is not part of what a check means");
+    }
+
+    #[test]
+    fn identity_changes_with_polarity() {
+        let s = spec(r#"{"path":"pages/api/"}"#);
+        let present = check_id("pages/api/ exists", Kind::FileContains, &s, Expect::Present);
+        let absent = check_id("pages/api/ exists", Kind::FileContains, &s, Expect::Absent);
+        assert_ne!(
+            present, absent,
+            "asserting a thing and forbidding it are different questions"
+        );
+    }
+
+    #[test]
+    fn a_matched_proposal_is_kept_and_carries_its_new_line() {
+        let s = spec(r#"{"path":"bin/x.js"}"#);
+        let id = check_id(
+            "the entry is bin/x.js",
+            Kind::FileContains,
+            &s,
+            Expect::Present,
+        );
+        let existing = vec![Existing {
+            content_id: id,
+            handle: 42i64,
+        }];
+        let proposed = vec![Proposed {
+            claim: "the entry is bin/x.js".into(),
+            kind: Kind::FileContains,
+            spec: s,
+            expect: Expect::Present,
+            line: 90,
+        }];
+        let out = reconcile(existing, proposed);
+        assert_eq!(out.kept.len(), 1);
+        assert_eq!(out.kept[0].0, 42);
+        assert_eq!(out.kept[0].1.line, 90);
+        assert!(out.admitted.is_empty());
+        assert!(out.retired.is_empty());
+    }
+
+    #[test]
+    fn an_unmatched_proposal_is_admitted() {
+        let out: Reconciled<i64> = reconcile(
+            vec![],
+            vec![Proposed {
+                claim: "new claim".into(),
+                kind: Kind::FileContains,
+                spec: spec(r#"{"path":"x"}"#),
+                expect: Expect::Present,
+                line: 5,
+            }],
+        );
+        assert_eq!(out.admitted.len(), 1);
+        assert!(out.kept.is_empty());
+    }
+
+    #[test]
+    fn an_existing_check_nobody_proposed_again_is_retired() {
+        let out: Reconciled<i64> = reconcile(
+            vec![Existing {
+                content_id: "stale-id".into(),
+                handle: 7,
+            }],
+            vec![],
+        );
+        assert_eq!(out.retired, vec![7]);
+        assert!(out.kept.is_empty());
+        assert!(out.admitted.is_empty());
+    }
+
+    #[test]
+    fn a_line_moving_within_its_own_section_is_a_site_update_not_a_retirement() {
+        // The exact case THE-LOOP §2 exists to prevent: inserting a
+        // paragraph above a claim must not look like the claim disappeared.
+        let s = spec(r#"{"path":"bin/x.js"}"#);
+        let id = check_id(
+            "the entry is bin/x.js",
+            Kind::FileContains,
+            &s,
+            Expect::Present,
+        );
+        let out = reconcile(
+            vec![Existing {
+                content_id: id,
+                handle: 1i64,
+            }],
+            vec![Proposed {
+                claim: "the entry is bin/x.js".into(),
+                kind: Kind::FileContains,
+                spec: s,
+                expect: Expect::Present,
+                line: 200, // far from wherever it used to be
+            }],
+        );
+        assert_eq!(out.kept.len(), 1);
+        assert!(out.retired.is_empty(), "moving is not disappearing");
+    }
+
+    #[test]
+    fn duplicate_proposals_for_the_same_claim_collapse_to_one() {
+        let s = spec(r#"{"path":"x"}"#);
+        let out: Reconciled<i64> = reconcile(
+            vec![],
+            vec![
+                Proposed {
+                    claim: "x exists".into(),
+                    kind: Kind::FileContains,
+                    spec: s.clone(),
+                    expect: Expect::Present,
+                    line: 1,
+                },
+                Proposed {
+                    claim: "x exists".into(),
+                    kind: Kind::FileContains,
+                    spec: s,
+                    expect: Expect::Present,
+                    line: 40,
+                },
+            ],
+        );
+        assert_eq!(out.admitted.len(), 1);
+    }
+
+    #[test]
+    fn a_full_section_has_no_missing_lines() {
+        let mut answered = BTreeMap::new();
+        answered.insert(1, LineVerdict::Skip);
+        answered.insert(2, LineVerdict::Checks(1));
+        answered.insert(3, LineVerdict::Ambiguous);
+        assert!(missing_lines(&[1, 2, 3], &answered).is_empty());
+    }
+
+    #[test]
+    fn a_partial_section_names_exactly_what_it_is_missing() {
+        let mut answered = BTreeMap::new();
+        answered.insert(1, LineVerdict::Skip);
+        // line 2 never answered
+        answered.insert(3, LineVerdict::Skip);
+        assert_eq!(missing_lines(&[1, 2, 3], &answered), vec![2]);
+    }
+
+    #[test]
+    fn a_line_the_section_excised_is_never_demanded() {
+        // The status block's own lines are not in `section.lines` at all —
+        // asking for a verdict on them would be asking about a line the
+        // agent was never shown.
+        let answered = BTreeMap::new();
+        assert!(missing_lines(&[], &answered).is_empty());
+    }
+}

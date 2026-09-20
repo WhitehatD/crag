@@ -35,6 +35,12 @@ pub struct Section {
     /// `propose` reads and what `hash` is taken over.
     pub content: String,
     pub hash: String,
+    /// The absolute line numbers `content` is made of, in order. Not derivable
+    /// from the range alone once a status block has been excised out of the
+    /// middle of it, and extraction is counted against exactly these: §5's
+    /// "a section of forty lines needs forty verdicts" is a statement about
+    /// the lines an agent was actually shown.
+    pub lines: Vec<usize>,
 }
 
 fn is_heading(line: &str) -> bool {
@@ -85,28 +91,29 @@ pub fn split(text: &str) -> Vec<Section> {
         let end = starts.get(idx + 1).map_or(lines.len(), |next| next - 1);
         let heading = is_heading(lines[start - 1]).then(|| lines[start - 1].trim().to_string());
 
-        let kept: Vec<&str> = (start..=end)
-            .filter(|&n| !in_status(n))
-            .map(|n| lines[n - 1])
-            .collect();
-        if kept.is_empty() {
+        let real_lines: Vec<usize> = (start..=end).filter(|&n| !in_status(n)).collect();
+        if real_lines.is_empty() {
             // Wholly consumed by the status block — nothing here for
             // extraction to see, and an empty section asking for a verdict
             // on zero lines would be asking nothing.
             continue;
         }
-        let content = kept.join("\n");
+        let content = real_lines
+            .iter()
+            .map(|&n| lines[n - 1])
+            .collect::<Vec<_>>()
+            .join("\n");
         let hash = hex(&sha256(content.as_bytes()));
-        // Reported range stays anchored to lines that actually survived
-        // exclusion, so a section that is ONLY a status block plus one real
-        // line still points at that one line, not at the block around it.
-        let real_lines: Vec<usize> = (start..=end).filter(|&n| !in_status(n)).collect();
         out.push(Section {
             heading,
+            // Anchored to lines that actually survived exclusion, so a
+            // section that is ONLY a status block plus one real line still
+            // points at that one line, not at the block around it.
             start_line: *real_lines.first().unwrap(),
             end_line: *real_lines.last().unwrap(),
             content,
             hash,
+            lines: real_lines,
         });
     }
     out

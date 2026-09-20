@@ -24,6 +24,7 @@ pub mod config;
 pub mod identity;
 pub mod notes;
 pub mod occasion;
+pub mod propose;
 pub mod reader;
 pub mod record;
 pub mod reply;
