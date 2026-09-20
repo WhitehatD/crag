@@ -109,6 +109,7 @@ pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
         // §8's own closed enumeration, and widening its meaning to cover a
         // second interface is a separate decision from adding the route.
         .route("/scan", post(scan))
+        .route("/propose", post(propose))
         .with_state(engine))
 }
 
@@ -529,6 +530,223 @@ async fn reconcile(State(app): State<App>, Json(body): Json<ReconcileIn>) -> imp
 }
 
 #[derive(Deserialize)]
+struct ProposeIn {
+    project: String,
+    path: String,
+    /// The hash `scan` reported for the section these verdicts answer. A
+    /// section that has changed since then hashes differently and this call
+    /// is refused — verdicts about text nobody is looking at any more would
+    /// admit checks for lines that no longer say what the agent read.
+    section: String,
+    #[serde(default)]
+    verdicts: Vec<VerdictIn>,
+}
+
+/// One line's answer. `checks` empty means the line yields none — THE-LOOP
+/// §5's `skip` and `ambiguous` both reach reconciliation the same way, as a
+/// line that produced no check; `ambiguous` additionally carries the rewrite
+/// the agent proposes, which is reported back untouched and never applied.
+#[derive(Deserialize)]
+struct VerdictIn {
+    line: usize,
+    #[serde(default)]
+    checks: Vec<CheckIn>,
+    #[serde(default)]
+    ambiguous: Option<String>,
+}
+
+/// THE-LOOP §9's `propose`: reconcile one section's extraction against what
+/// that file's note already carries.
+///
+/// crag counts, not the caller (§5): the section is re-split from the file on
+/// disk and every line it actually contains must appear among the verdicts,
+/// or nothing is admitted and the missing lines are named. A caller cannot
+/// buy a partial admission by answering only the lines it found interesting.
+async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl IntoResponse {
+    let store = match Store::open_readonly(&app.db) {
+        Ok(s) => s,
+        Err(e) => return fail(e).into_response(),
+    };
+    let roots = DeviceRoots::load(app.roots.as_deref());
+    let Some(root) = roots.resolve(&store, &body.project) else {
+        return fail(format!(
+            "project {:?} has no known root on this device",
+            body.project
+        ))
+        .into_response();
+    };
+
+    let full = root.join(&body.path);
+    let Ok(text) = std::fs::read_to_string(&full) else {
+        return fail(format!("cannot read {}", body.path)).into_response();
+    };
+    let Some(section) = crag_core::section::split(&text)
+        .into_iter()
+        .find(|s| s.hash == body.section)
+    else {
+        return fail(format!(
+            "no section in {} hashes to {} — it changed since the scan; scan again",
+            body.path, body.section
+        ))
+        .into_response();
+    };
+
+    let answered: std::collections::BTreeMap<usize, crag_core::propose::LineVerdict> = body
+        .verdicts
+        .iter()
+        .map(|v| {
+            let verdict = if !v.checks.is_empty() {
+                crag_core::propose::LineVerdict::Checks(v.checks.len())
+            } else if v.ambiguous.is_some() {
+                crag_core::propose::LineVerdict::Ambiguous
+            } else {
+                crag_core::propose::LineVerdict::Skip
+            };
+            (v.line, verdict)
+        })
+        .collect();
+
+    let missing = crag_core::propose::missing_lines(&section.lines, &answered);
+    if !missing.is_empty() {
+        return Json(serde_json::json!({
+            "ok": false,
+            "error": "incomplete: every line of the section needs a verdict",
+            "missing_lines": missing,
+        }))
+        .into_response();
+    }
+
+    // stamp_project applied HERE, before check_id is ever computed, because
+    // attach() applies the identical stamp before storing — two proposals of
+    // the same unqualified path must compute the same identity on both
+    // sides, or the second proposal of an already-admitted check would
+    // silently fail to match it and get admitted again as a duplicate.
+    let mut proposed = Vec::new();
+    for v in body.verdicts {
+        for c in v.checks {
+            let draft = match c.draft() {
+                Ok(d) => d,
+                Err(e) => return fail(e).into_response(),
+            };
+            let spec = crag_core::notes::stamp_project(draft.kind, draft.spec, Some(&body.project));
+            proposed.push(crag_core::propose::Proposed {
+                expect: spec.expect(),
+                claim: draft.claim,
+                kind: draft.kind,
+                spec,
+                line: v.line,
+            });
+        }
+    }
+
+    // The write lock is held only for the inserts and retirements below —
+    // fast, synchronous SQLite operations — and dropped before the birth
+    // test runs, because ask_and_record_locked takes the same mutex itself
+    // for its own record step and a std::sync::Mutex is not reentrant.
+    let (note_id, admit_results, kept, retired) = {
+        let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+        let note_id =
+            match crag_core::notes::note_for_instruction_file(&conn, &body.project, &body.path) {
+                Ok(id) => id,
+                Err(e) => return fail(e).into_response(),
+            };
+
+        let existing: Vec<crag_core::propose::Existing<i64>> = match store.live_checks_for(note_id)
+        {
+            Ok(checks) => checks
+                .into_iter()
+                .map(|c| crag_core::propose::Existing {
+                    content_id: crag_core::propose::check_id(
+                        &c.asks,
+                        c.kind,
+                        &c.spec,
+                        c.spec.expect(),
+                    ),
+                    handle: c.id,
+                })
+                .collect(),
+            Err(e) => return fail(e).into_response(),
+        };
+
+        let outcome = crag_core::propose::reconcile(existing, proposed);
+        let resolve = |p: &str| roots.resolve(&store, p);
+
+        let mut admit_results = Vec::new();
+        for p in outcome.admitted {
+            let draft = CheckDraft {
+                claim: p.claim,
+                kind: p.kind,
+                spec: p.spec,
+                label: None,
+                reads: Vec::new(),
+            };
+            match crag_core::attach(&conn, note_id, &draft, Some(&app.device), &resolve, None) {
+                Ok(id) => admit_results.push(Ok((id, p.line))),
+                // A draft crag cannot even store — an undeclarable read
+                // surface, a malformed spec — is rejected with the reason
+                // and costs only itself. The rest of the section still
+                // admits.
+                Err(e) => admit_results.push(Err((p.line, e.to_string()))),
+            }
+        }
+
+        let mut retired = Vec::new();
+        for id in outcome.retired {
+            if crag_core::record::retire_check(&conn, id).unwrap_or(false) {
+                retired.push(id);
+            }
+        }
+
+        (note_id, admit_results, outcome.kept, retired)
+    };
+
+    // THE-LOOP §5: "every new check runs once... one that evaluates is
+    // stored, unproven." Run now, lock released: `ask` needs no lock at all,
+    // and the one record write below takes it only for that step.
+    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
+    let mut admitted = Vec::new();
+    for result in admit_results {
+        match result {
+            Err((line, reason)) => {
+                admitted.push(serde_json::json!({ "line": line, "rejected": reason }))
+            }
+            Ok((id, line)) => {
+                let checks = store.live_checks_for(note_id).unwrap_or_default();
+                let Some(check) = checks.iter().find(|c| c.id == id) else {
+                    admitted.push(serde_json::json!({ "check_id": id, "line": line }));
+                    continue;
+                };
+                let state = crag_core::ask_and_record_locked(
+                    &store,
+                    &app.write,
+                    &resolver,
+                    &app.device,
+                    check,
+                )
+                .ok()
+                .flatten()
+                .map(|r| r.state.as_str());
+                admitted.push(serde_json::json!({
+                    "check_id": id, "line": line, "first_look": state,
+                }));
+            }
+        }
+    }
+
+    Json(serde_json::json!({
+        "ok": true,
+        "note_id": note_id,
+        "section": body.section,
+        "admitted": admitted,
+        "kept": kept.iter().map(|(id, p)| {
+            serde_json::json!({ "check_id": id, "line": p.line })
+        }).collect::<Vec<_>>(),
+        "retired": retired,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
 struct ScanIn {
     project: String,
 }
@@ -864,5 +1082,161 @@ mod tests {
         .await;
         assert_eq!(resp["ok"].as_bool(), Some(false));
         assert!(resp["error"].as_str().unwrap().contains("never-registered"));
+    }
+
+    /// A repo with one instruction file, registered as `widget`, plus the
+    /// section hash for its first heading — everything a `/propose` test
+    /// needs, gathered the way a real caller would: by actually calling
+    /// `/scan` first.
+    struct ProposeBed {
+        app: Router,
+        section_hash: String,
+    }
+
+    async fn propose_bed(tag: &str, agents_md: &str) -> ProposeBed {
+        let Bed { app, db, .. } = bed(tag);
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("AGENTS.md"), agents_md).unwrap();
+        register_project(&db, "widget", &repo);
+
+        let scanned = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let section_hash = scanned["files"][0]["sections"][0]["hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        ProposeBed { app, section_hash }
+    }
+
+    fn agents_md_fixture() -> &'static str {
+        "# One\nthe file AGENTS.md contains \"# One\"\n\n## Two\nmore"
+    }
+
+    #[tokio::test]
+    async fn a_new_check_is_admitted_and_run_once_immediately() {
+        let ProposeBed { app, section_hash } =
+            propose_bed("propose-new", agents_md_fixture()).await;
+
+        let resp = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [
+                    { "line": 1 },
+                    { "line": 2, "checks": [{
+                        "claim": "AGENTS.md contains the heading # One",
+                        "kind": "file_contains",
+                        "spec": { "path": "AGENTS.md", "pattern": "# One" }
+                    }]},
+                    { "line": 3 }
+                ]
+            }),
+        )
+        .await;
+
+        assert!(resp["ok"].as_bool().unwrap(), "{resp}");
+        let admitted = resp["admitted"].as_array().unwrap();
+        assert_eq!(admitted.len(), 1);
+        assert!(admitted[0]["check_id"].as_i64().is_some());
+        // The birth test ran: a check that reads a file that really does
+        // contain the pattern gets its first answer immediately, not on
+        // some later cadence.
+        assert_eq!(admitted[0]["first_look"], "first_look");
+        assert!(resp["kept"].as_array().unwrap().is_empty());
+        assert!(resp["retired"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_section_is_refused_and_names_what_is_missing() {
+        let ProposeBed { app, section_hash } =
+            propose_bed("propose-incomplete", agents_md_fixture()).await;
+
+        let resp = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [ { "line": 1 } ]
+            }),
+        )
+        .await;
+
+        assert_eq!(resp["ok"].as_bool(), Some(false));
+        assert_eq!(resp["missing_lines"], serde_json::json!([2, 3]));
+    }
+
+    #[tokio::test]
+    async fn a_stale_section_hash_is_refused_not_silently_applied() {
+        let ProposeBed { app, .. } = propose_bed("propose-stale", agents_md_fixture()).await;
+
+        let resp = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": "not-a-real-hash",
+                "verdicts": [ { "line": 1 }, { "line": 2 }, { "line": 3 } ]
+            }),
+        )
+        .await;
+
+        assert_eq!(resp["ok"].as_bool(), Some(false));
+        assert!(resp["error"].as_str().unwrap().contains("scan again"));
+    }
+
+    #[tokio::test]
+    async fn proposing_the_same_claim_twice_keeps_it_rather_than_duplicating() {
+        let ProposeBed { app, section_hash } =
+            propose_bed("propose-idempotent", agents_md_fixture()).await;
+        let verdicts = serde_json::json!([
+            { "line": 1 },
+            { "line": 2, "checks": [{
+                "claim": "AGENTS.md contains the heading # One",
+                "kind": "file_contains",
+                "spec": { "path": "AGENTS.md", "pattern": "# One" }
+            }]},
+            { "line": 3 }
+        ]);
+        let body = serde_json::json!({
+            "project": "widget", "path": "AGENTS.md", "section": section_hash,
+            "verdicts": verdicts
+        });
+
+        let first = post(&app, "/propose", body.clone()).await;
+        let id = first["admitted"][0]["check_id"].as_i64().unwrap();
+
+        let second = post(&app, "/propose", body).await;
+        assert!(second["admitted"].as_array().unwrap().is_empty());
+        let kept = second["kept"].as_array().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["check_id"], id, "the same claim is the same check");
+        assert_eq!(kept[0]["line"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_claim_dropped_from_the_next_proposal_is_retired() {
+        let ProposeBed { app, section_hash } =
+            propose_bed("propose-retire", agents_md_fixture()).await;
+        let with_check = serde_json::json!({
+            "project": "widget", "path": "AGENTS.md", "section": section_hash,
+            "verdicts": [
+                { "line": 1 },
+                { "line": 2, "checks": [{
+                    "claim": "AGENTS.md contains the heading # One",
+                    "kind": "file_contains",
+                    "spec": { "path": "AGENTS.md", "pattern": "# One" }
+                }]},
+                { "line": 3 }
+            ]
+        });
+        let first = post(&app, "/propose", with_check).await;
+        let id = first["admitted"][0]["check_id"].as_i64().unwrap();
+
+        let without_check = serde_json::json!({
+            "project": "widget", "path": "AGENTS.md", "section": section_hash,
+            "verdicts": [ { "line": 1 }, { "line": 2 }, { "line": 3 } ]
+        });
+        let second = post(&app, "/propose", without_check).await;
+        assert_eq!(second["retired"], serde_json::json!([id]));
     }
 }

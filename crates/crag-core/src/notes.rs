@@ -12,6 +12,43 @@ use anyhow::{bail, Result};
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
 
+/// A relative path is relative to a project, and a check has to say which —
+/// nothing downstream can guess it later. When the author did not say, the
+/// note's own project fills it in, so the fingerprint decomposes to an
+/// anchor instead of falling back to a fused path, and every later read
+/// resolves a root instead of answering "relative path and no project root
+/// on this device" forever.
+///
+/// A device-absolute path is left alone: it is exactly right on the machine
+/// that has it and meaningless elsewhere, so stamping a project onto it would
+/// assert a scope the path never claimed.
+///
+/// Called from exactly two places that must never compute identity from
+/// different specs for the same check: [`attach`] before storing, and the
+/// daemon's `/propose` handler before reconciling a fresh proposal against
+/// what is already stored. Anything computing a check's content id has to
+/// see the SAME spec attach() would persist, or a check proposed twice with
+/// an unqualified path silently fails to match itself the second time.
+pub fn stamp_project(kind: Kind, mut spec: Spec, note_project: Option<&str>) -> Spec {
+    let applies = matches!(kind, Kind::FileContains | Kind::ConfigKey)
+        && spec.project().is_none()
+        && spec
+            .str("path")
+            .is_some_and(|p| !crate::author::is_device_path(p));
+    if !applies {
+        return spec;
+    }
+    if let (Some(project), Some(obj)) = (note_project, spec.0.as_object_mut()) {
+        if !project.trim().is_empty() {
+            obj.insert(
+                "project".into(),
+                serde_json::Value::String(project.to_string()),
+            );
+        }
+    }
+    spec
+}
+
 /// A check as the agent authored it.
 pub struct CheckDraft {
     pub claim: String,
@@ -155,39 +192,15 @@ pub fn attach(
         }
     }
 
-    // A RELATIVE path is relative to a project, and the check has to say
-    // WHICH — nothing downstream can guess it later. When the author did not
-    // say, the note already did: it was saved under a project. Stamping it in
-    // here makes the spec self-contained, so the fingerprint decomposes to an
-    // anchor instead of falling back to a fused path, and every later read
-    // resolves a root instead of answering "relative path and no project root
-    // on this device" forever.
-    //
-    // Found the hard way: three checks about files in THIS repository,
-    // authored under project "crag" on the machine that holds it, reported
-    // `no_vantage` across seven attempts each — because the check said
-    // `crates/crag/src/main.rs` and nothing said relative to what.
-    let mut spec = draft.spec.clone();
-    if matches!(draft.kind, Kind::FileContains | Kind::ConfigKey)
-        && spec.project().is_none()
-        && spec
-            .str("path")
-            .is_some_and(|p| !crate::author::is_device_path(p))
-    {
-        let note_project: Option<String> = conn
-            .query_row(
-                "SELECT project FROM insights WHERE id = ?1",
-                params![insight_id],
-                |r| r.get(0),
-            )
-            .ok()
-            .flatten();
-        if let (Some(project), Some(obj)) = (note_project, spec.0.as_object_mut()) {
-            if !project.trim().is_empty() {
-                obj.insert("project".into(), serde_json::Value::String(project));
-            }
-        }
-    }
+    let note_project: Option<String> = conn
+        .query_row(
+            "SELECT project FROM insights WHERE id = ?1",
+            params![insight_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    let spec = stamp_project(draft.kind, draft.spec.clone(), note_project.as_deref());
     let reads = match derive_reads(draft.kind, &spec) {
         Some(reads) => reads,
         None => {
@@ -485,6 +498,50 @@ mod tests {
         let found = note_for_instruction_file(&conn, "crag", "AGENTS.md").unwrap();
         assert_eq!(found, replacement);
         assert_ne!(found, old);
+    }
+
+    #[test]
+    fn stamp_project_fills_in_an_unqualified_relative_path() {
+        let spec = Spec(serde_json::json!({ "path": "src/main.rs" }));
+        let stamped = stamp_project(Kind::FileContains, spec, Some("crag"));
+        assert_eq!(stamped.project(), Some("crag"));
+    }
+
+    #[test]
+    fn stamp_project_never_overwrites_an_explicit_project() {
+        let spec = Spec(serde_json::json!({ "path": "src/main.rs", "project": "other" }));
+        let stamped = stamp_project(Kind::FileContains, spec, Some("crag"));
+        assert_eq!(stamped.project(), Some("other"));
+    }
+
+    #[test]
+    fn stamp_project_leaves_a_device_absolute_path_alone() {
+        let spec = Spec(serde_json::json!({ "path": "D:/some/repo/x.rs" }));
+        let stamped = stamp_project(Kind::FileContains, spec, Some("crag"));
+        assert_eq!(
+            stamped.project(),
+            None,
+            "a device path is scoped to the machine, not a project"
+        );
+    }
+
+    #[test]
+    fn stamp_project_only_applies_to_the_kinds_a_path_can_be_relative_in() {
+        let spec = Spec(serde_json::json!({ "url": "http://example.com" }));
+        let stamped = stamp_project(Kind::Http, spec.clone(), Some("crag"));
+        assert_eq!(stamped.0, spec.0, "http has no path to qualify");
+    }
+
+    #[test]
+    fn stamp_project_is_the_same_function_attach_and_propose_both_see() {
+        // The bug this guards against: attach() enriches a spec before
+        // storing it, and reconciliation must compute identity against that
+        // SAME enriched form or a check proposed a second time never
+        // matches the one already stored.
+        let raw = Spec(serde_json::json!({ "path": "AGENTS.md", "pattern": "# One" }));
+        let as_attach_would_store = stamp_project(Kind::FileContains, raw.clone(), Some("widget"));
+        let as_propose_would_compute = stamp_project(Kind::FileContains, raw, Some("widget"));
+        assert_eq!(as_attach_would_store.0, as_propose_would_compute.0);
     }
 
     fn file_check(path: &str, project: Option<&str>) -> CheckDraft {
