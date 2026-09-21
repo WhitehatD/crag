@@ -194,6 +194,15 @@ fn tool_defs() -> Vec<Value> {
                 "required": ["project", "path", "section", "verdicts"]
             }
         }),
+        json!({
+            "name": "explain",
+            "description": "One check's full story: its group (holds/stale/violated/unproven/judged/not_answered_here), claim, site, what its latest read found, and — for a file_contains check — the corroboration result (whether it held at the commit its rule was written, and that commit).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "check_id": { "type": "integer" } },
+                "required": ["check_id"]
+            }
+        }),
     ]
 }
 
@@ -213,6 +222,7 @@ fn call_tool(req: &Value, daemon_url: &str) -> Result<Value> {
         "retire" => "/retire",
         "scan" => "/scan",
         "propose" => "/propose",
+        "explain" => "/explain",
         other => {
             return Ok(tool_error(format!("unknown tool {other:?}")));
         }

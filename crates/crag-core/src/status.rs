@@ -42,11 +42,12 @@ pub struct Entry {
     pub note: Option<String>,
 }
 
-/// The six destinations of §6's table. `Holds` is not among them — a check
-/// that holds is not shown at all, which is what makes the block short
-/// enough to read every session.
+/// The six destinations of §6's table. `Hidden` is not shown in the block —
+/// a check that holds is silent, which is what keeps the block short enough
+/// to read every session — but `explain` reports it like any other group,
+/// since asking about one specific check is never asking for the summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Group {
+pub enum Group {
     Hidden,
     Stale,
     Violated,
@@ -55,10 +56,23 @@ enum Group {
     NotAnsweredHere,
 }
 
+impl Group {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Group::Hidden => "holds",
+            Group::Stale => "stale",
+            Group::Violated => "violated",
+            Group::Unproven => "unproven",
+            Group::Judged => "judged",
+            Group::NotAnsweredHere => "not_answered_here",
+        }
+    }
+}
+
 /// §6: "Trust is read first." Then judged, then the verdict — because a
 /// judged check reports as the agent's answer whatever the verdict says, and
 /// an unproven one reports as unproven whatever it found.
-fn group_of(e: &Entry) -> Group {
+pub fn group_of(e: &Entry) -> Group {
     if e.trust == Trust::Unproven {
         return Group::Unproven;
     }
@@ -219,37 +233,62 @@ pub fn entries_for(
     note_id: i64,
     device: &str,
 ) -> anyhow::Result<Vec<Entry>> {
-    let mut out = Vec::new();
-    for check in store.live_checks_for(note_id)? {
-        let state = store
-            .lanes_for(check.id)?
-            .into_iter()
-            .find(|l| l.device_id == device)
-            .and_then(|lane| store.lane_history(lane.id).ok())
-            .and_then(|history| history.first().map(|a| a.state));
+    store
+        .live_checks_for(note_id)?
+        .iter()
+        .map(|check| entry_for(store, check, device))
+        .collect()
+}
 
-        let verdict = match state {
-            Some(s) => crate::reply::verdict(s, check.spec.expect()),
-            // Never asked anywhere on this device. Not an absence of truth,
-            // an absence of asking.
-            None => Verdict::Unproven,
-        };
-        let trust = if check.trust == "trusted" {
-            Trust::Trusted
-        } else {
-            Trust::Unproven
-        };
-        out.push(Entry {
-            line: check.site_line.unwrap_or(0) as usize,
-            claim: check.asks.clone(),
-            verdict,
-            trust,
-            judged: !check.kind.is_readable(),
-            found: None,
-            note: None,
-        });
-    }
-    Ok(out)
+/// One check's entry — the unit [`entries_for`] repeats and [`explain`]
+/// looks up on its own, so a single check's report and its place in the
+/// whole file's block are never computed two different ways.
+pub fn entry_for(
+    store: &crate::store::Store,
+    check: &crate::store::Check,
+    device: &str,
+) -> anyhow::Result<Entry> {
+    let lane = store
+        .lanes_for(check.id)?
+        .into_iter()
+        .find(|l| l.device_id == device);
+    let (state, found) = match &lane {
+        Some(l) => {
+            let state = store
+                .lane_history(l.id)
+                .unwrap_or_default()
+                .first()
+                .map(|a| a.state);
+            let found = store
+                .latest_result(l.id)
+                .ok()
+                .flatten()
+                .and_then(|r| r.reply);
+            (state, found)
+        }
+        // Never asked anywhere on this device. Not an absence of truth, an
+        // absence of asking.
+        None => (None, None),
+    };
+
+    let verdict = match state {
+        Some(s) => crate::reply::verdict(s, check.spec.expect()),
+        None => Verdict::Unproven,
+    };
+    let trust = if check.trust == "trusted" {
+        Trust::Trusted
+    } else {
+        Trust::Unproven
+    };
+    Ok(Entry {
+        line: check.site_line.unwrap_or(0) as usize,
+        claim: check.asks.clone(),
+        verdict,
+        trust,
+        judged: !check.kind.is_readable(),
+        found,
+        note: None,
+    })
 }
 
 /// Put `block` into `file` between the markers, appending the markers once if

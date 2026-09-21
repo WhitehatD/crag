@@ -110,6 +110,7 @@ pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
         // second interface is a separate decision from adding the route.
         .route("/scan", post(scan))
         .route("/propose", post(propose))
+        .route("/explain", post(explain))
         .with_state(engine))
 }
 
@@ -824,6 +825,86 @@ struct ScanIn {
 /// against hashes from a previous scan, and nothing yet holds that history
 /// to compare against. Every call reports every section; a caller wanting
 /// to skip unchanged ones keeps last-seen hashes on its own side for now.
+#[derive(Deserialize)]
+struct ExplainIn {
+    check_id: i64,
+}
+
+/// THE-LOOP §9's `explain`: one check's group, claim, site, what was found,
+/// and the corroboration result.
+///
+/// Corroboration is run fresh here rather than read from a stored outcome —
+/// nothing persists a corroboration's commit or its "found" text, only the
+/// trust it earned, so re-deriving it against the file and target as they
+/// stand now costs one more `git log`/`git show` pair and is never stale.
+async fn explain(State(app): State<App>, Json(body): Json<ExplainIn>) -> impl IntoResponse {
+    let store = match Store::open_readonly(&app.db) {
+        Ok(s) => s,
+        Err(e) => return fail(e).into_response(),
+    };
+    let checks = match store.live_checks() {
+        Ok(c) => c,
+        Err(e) => return fail(e).into_response(),
+    };
+    let Some(check) = checks.iter().find(|c| c.id == body.check_id) else {
+        return fail(format!("check {} not found or retired", body.check_id)).into_response();
+    };
+    let (project, path): (Option<String>, String) = match store.conn().query_row(
+        "SELECT project, content FROM insights WHERE id = ?1",
+        [check.insight_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ) {
+        Ok(row) => row,
+        Err(e) => return fail(e).into_response(),
+    };
+
+    let entry = match crag_core::status::entry_for(&store, check, &app.device) {
+        Ok(e) => e,
+        Err(e) => return fail(e).into_response(),
+    };
+    let group = crag_core::status::group_of(&entry);
+
+    let mut out = serde_json::json!({
+        "ok": true,
+        "check_id": check.id,
+        "claim": check.asks,
+        "kind": check.kind.as_str(),
+        "group": group.as_str(),
+        "site": { "path": path, "line": check.site_line },
+        "found": entry.found,
+        "trust": check.trust,
+    });
+
+    // Corroboration is only meaningful for a repo check with somewhere to
+    // read a rule's line from, same gate /propose applies before ever
+    // calling it — see the comment there for why config_key is excluded.
+    if check.kind == Kind::FileContains {
+        let roots = DeviceRoots::load(app.roots.as_deref());
+        if let Some(root) = project.as_deref().and_then(|p| roots.resolve(&store, p)) {
+            if let Ok(text) = std::fs::read_to_string(root.join(&path)) {
+                if let Some(line) = check
+                    .site_line
+                    .and_then(|n| text.lines().nth((n as usize).saturating_sub(1)))
+                {
+                    let c = crag_core::corroborate::corroborate(&root, &path, line, &check.spec);
+                    out["corroboration"] = serde_json::json!(match c {
+                        crag_core::corroborate::Corroboration::HeldThen { commit } =>
+                            serde_json::json!({ "outcome": "held_then", "commit": commit }),
+                        crag_core::corroborate::Corroboration::DidNotHoldThen { commit, found } =>
+                            serde_json::json!({
+                                "outcome": "did_not_hold_then", "commit": commit, "found": found
+                            }),
+                        crag_core::corroborate::Corroboration::NoEvidence { why } =>
+                            serde_json::json!({ "outcome": "no_evidence", "why": why }),
+                    });
+                }
+            }
+        }
+    }
+
+    Json(out).into_response()
+}
+
 async fn scan(State(app): State<App>, Json(body): Json<ScanIn>) -> impl IntoResponse {
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
@@ -1496,5 +1577,177 @@ mod tests {
 
         let text = std::fs::read_to_string(&agents_md).unwrap();
         assert_eq!(text.matches("<!-- crag:status -->").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn explain_reports_a_freshly_admitted_checks_corroboration() {
+        // A check whose target is still fine reads FirstLook, not Same or
+        // Changed -- there is nothing yet to compare it against -- so its
+        // GROUP is correctly unproven even once corroboration has earned it
+        // trust. Trust answers "did this rule ever hold"; group answers
+        // "does the live read agree with something", and a first-ever read
+        // has nothing to agree or disagree WITH yet. Corroboration itself,
+        // which looks at history rather than at comparison, still reports.
+        let Bed { app, db, .. } = bed("explain-corroborated");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(repo.join("bin")).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("bin/tool.js"), "console.log('hi');\n").unwrap();
+        std::fs::write(
+            repo.join("AGENTS.md"),
+            "# One\nthe entry point is bin/tool.js\n\n## Two\nmore",
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "-m",
+                "the rule and the thing it describes",
+            ],
+        );
+        register_project(&db, "widget", &repo);
+
+        let scanned = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let section_hash = scanned["files"][0]["sections"][0]["hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let proposed = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [
+                    { "line": 1 },
+                    { "line": 2, "checks": [{
+                        "claim": "the entry point is bin/tool.js",
+                        "kind": "file_contains",
+                        "spec": { "path": "bin/tool.js", "pattern": "console.log" }
+                    }]},
+                    { "line": 3 }
+                ]
+            }),
+        )
+        .await;
+        let check_id = proposed["admitted"][0]["check_id"].as_i64().unwrap();
+
+        let resp = post(
+            &app,
+            "/explain",
+            serde_json::json!({ "check_id": check_id }),
+        )
+        .await;
+        assert!(resp["ok"].as_bool().unwrap(), "{resp}");
+        assert_eq!(resp["claim"], "the entry point is bin/tool.js");
+        assert_eq!(
+            resp["group"], "unproven",
+            "no baseline exists yet to compare against"
+        );
+        assert_eq!(resp["site"]["path"], "AGENTS.md");
+        assert_eq!(resp["site"]["line"], 2);
+        assert_eq!(resp["corroboration"]["outcome"], "held_then");
+        assert!(resp["corroboration"]["commit"].as_str().unwrap().len() >= 7);
+    }
+
+    #[tokio::test]
+    async fn explain_reports_stale_for_a_corroborated_rule_whose_target_rotted() {
+        // The real product moment: a rule that was true when written, and
+        // is now provably not -- the target is gone in the SAME snapshot
+        // /propose reads, so Outcome::Absent needs no prior comparison at
+        // all (unlike a match, Gone is unconditional) and the check is
+        // simultaneously trusted (it held at the commit) and stale (it does
+        // not hold now).
+        let Bed { app, db, .. } = bed("explain-rotted");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(repo.join("bin")).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("bin/tool.js"), "console.log('hi');\n").unwrap();
+        std::fs::write(
+            repo.join("AGENTS.md"),
+            "# One\nthe entry point is bin/tool.js\n\n## Two\nmore",
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "-m",
+                "the rule and the thing it describes",
+            ],
+        );
+        std::fs::remove_file(repo.join("bin/tool.js")).unwrap();
+        git(&repo, &["add", "-A"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "-m",
+                "delete the tool, leave the rule",
+            ],
+        );
+        register_project(&db, "widget", &repo);
+
+        let scanned = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let section_hash = scanned["files"][0]["sections"][0]["hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let proposed = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [
+                    { "line": 1 },
+                    { "line": 2, "checks": [{
+                        "claim": "the entry point is bin/tool.js",
+                        "kind": "file_contains",
+                        "spec": { "path": "bin/tool.js", "pattern": "console.log" }
+                    }]},
+                    { "line": 3 }
+                ]
+            }),
+        )
+        .await;
+        let check_id = proposed["admitted"][0]["check_id"].as_i64().unwrap();
+
+        let resp = post(
+            &app,
+            "/explain",
+            serde_json::json!({ "check_id": check_id }),
+        )
+        .await;
+        assert!(resp["ok"].as_bool().unwrap(), "{resp}");
+        assert_eq!(
+            resp["group"], "stale",
+            "trusted and Gone together read as stale"
+        );
+        assert_eq!(resp["corroboration"]["outcome"], "held_then");
+    }
+
+    #[tokio::test]
+    async fn explain_of_an_unknown_check_fails_named_not_silent() {
+        let Bed { app, .. } = bed("explain-unknown");
+        let resp = post(&app, "/explain", serde_json::json!({ "check_id": 999_999 })).await;
+        assert_eq!(resp["ok"].as_bool(), Some(false));
+        assert!(resp["error"].as_str().unwrap().contains("999999"));
     }
 }
