@@ -64,6 +64,15 @@ pub fn anchor_for(repo_path: &Path) -> Option<String> {
 }
 
 /// The working tree's top-level directory containing `path`.
+/// This checkout's current commit, abbreviated. `None` outside a repository
+/// or on a history with no commits yet — a status block written at either
+/// simply names no HEAD rather than inventing one.
+pub fn head_short(repo: &Path) -> Option<String> {
+    let out = git(repo, &["rev-parse", "--short", "HEAD"])?;
+    let head = out.lines().next()?.trim().to_string();
+    (!head.is_empty()).then_some(head)
+}
+
 pub fn git_toplevel(path: &Path) -> Option<PathBuf> {
     if !path.exists() {
         return None;
@@ -418,6 +427,21 @@ mod tests {
             anchor_for(&here.join("src")).as_deref(),
             Some(anchor.as_str())
         );
+    }
+
+    #[test]
+    fn head_short_names_this_repositorys_current_commit() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let Some(head) = head_short(here) else {
+            return; // git absent: nothing to assert
+        };
+        assert_eq!(head.len(), 7);
+        assert!(head.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn head_short_is_none_outside_any_repository() {
+        assert_eq!(head_short(&std::env::temp_dir()), None);
     }
 
     #[test]

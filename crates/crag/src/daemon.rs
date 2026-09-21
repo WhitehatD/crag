@@ -773,6 +773,24 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
         }
     }
 
+    // THE-LOOP §6: crag writes the block between its own markers and
+    // "nowhere else... the only thing it ever writes without asking." The
+    // file is re-read fresh here rather than reusing `text` from the top of
+    // this call, to keep the window between reading and writing as narrow
+    // as this handler can make it — someone editing the file while this
+    // request was in flight loses to whoever writes last either way, but
+    // the stale-read window shrinks to the width of this one call instead
+    // of the whole round trip.
+    let block_written = (|| -> Option<()> {
+        let entries = crag_core::status::entries_for(&store, note_id, &app.device).ok()?;
+        let checked = crag_core::record::utcnow_iso();
+        let head = crag_core::identity::head_short(&root).unwrap_or_default();
+        let block = crag_core::status::render(&entries, &checked, &head);
+        let current = std::fs::read_to_string(&full).ok()?;
+        std::fs::write(&full, crag_core::status::upsert(&current, &block)).ok()
+    })()
+    .is_some();
+
     Json(serde_json::json!({
         "ok": true,
         "note_id": note_id,
@@ -782,6 +800,7 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
             serde_json::json!({ "check_id": id, "line": p.line })
         }).collect::<Vec<_>>(),
         "retired": retired,
+        "status_block_written": block_written,
     }))
     .into_response()
 }
@@ -1405,5 +1424,77 @@ mod tests {
             })
             .unwrap();
         assert_ne!(trust, "trusted");
+    }
+
+    #[tokio::test]
+    async fn propose_writes_the_status_block_into_the_real_file() {
+        let ProposeBed {
+            app,
+            db,
+            section_hash,
+        } = propose_bed("write-block", agents_md_fixture()).await;
+        let agents_md = db.parent().unwrap().join("repo").join("AGENTS.md");
+        let before = std::fs::read_to_string(&agents_md).unwrap();
+        assert!(!before.contains("crag:status"));
+
+        let resp = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [
+                    { "line": 1 },
+                    { "line": 2, "checks": [{
+                        "claim": "AGENTS.md contains the heading # One",
+                        "kind": "file_contains",
+                        "spec": { "path": "AGENTS.md", "pattern": "# One" }
+                    }]},
+                    { "line": 3 }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(resp["status_block_written"], true);
+
+        let after = std::fs::read_to_string(&agents_md).unwrap();
+        assert!(after.contains("<!-- crag:status -->"));
+        assert!(after.contains("<!-- crag:end -->"));
+        assert!(
+            after.starts_with("# One\n"),
+            "the original content survives; the block only appends"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_propose_on_the_same_section_does_not_stack_status_blocks() {
+        // The status block's own exclusion from hashing is what makes this
+        // safe: writing the block changes the file's bytes, but never the
+        // hash of a real section, so the same section_hash still matches on
+        // the next call.
+        let ProposeBed {
+            app,
+            db,
+            section_hash,
+        } = propose_bed("write-block-twice", agents_md_fixture()).await;
+        let agents_md = db.parent().unwrap().join("repo").join("AGENTS.md");
+        let body = serde_json::json!({
+            "project": "widget", "path": "AGENTS.md", "section": section_hash,
+            "verdicts": [
+                { "line": 1 },
+                { "line": 2, "checks": [{
+                    "claim": "AGENTS.md contains the heading # One",
+                    "kind": "file_contains",
+                    "spec": { "path": "AGENTS.md", "pattern": "# One" }
+                }]},
+                { "line": 3 }
+            ]
+        });
+        let first = post(&app, "/propose", body.clone()).await;
+        assert!(first["ok"].as_bool().unwrap(), "{first}");
+        let second = post(&app, "/propose", body).await;
+        assert!(second["ok"].as_bool().unwrap(), "{second}");
+
+        let text = std::fs::read_to_string(&agents_md).unwrap();
+        assert_eq!(text.matches("<!-- crag:status -->").count(), 1);
     }
 }
