@@ -470,6 +470,14 @@ async fn reconcile(State(app): State<App>, Json(body): Json<ReconcileIn>) -> imp
     };
 
     let mut news = Vec::new();
+    // Every note with at least one newsworthy answer this call, so its
+    // status block gets rewritten once reconcile is done — the fast loop's
+    // half of THE-LOOP §5's promise that a verdict lands in the file, not
+    // just in the ledger. Not every note reconcile touches: a quiet
+    // check that came back `same` produces no reason to write, and writing
+    // anyway would put a changed "checked at" timestamp in the file on
+    // every session-start that found nothing, which is a diff nobody made.
+    let mut notes_to_refresh: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
     for repo in &body.repos {
         // Advanced LAST, and only if every check asked for this repo actually
         // got recorded. `ask_and_record` returns `Err` only on a DATABASE
@@ -507,6 +515,23 @@ async fn reconcile(State(app): State<App>, Json(body): Json<ReconcileIn>) -> imp
                             "state": recorded.state.as_str(),
                         }));
                     }
+                    // The file is refreshed on a wider set than the
+                    // transcript is: `reply.rs`'s epoch rule records a
+                    // returning address as `FirstLook`, not `Changed`, so a
+                    // target that was `Gone` (and rendered STALE) coming
+                    // back is silent in `news` but still has to clear STALE
+                    // from the file — otherwise the block can assert rot and
+                    // never retract it, waiting on a `/propose` that nothing
+                    // here would ever trigger.
+                    if matches!(
+                        recorded.state,
+                        crag_core::State::Changed
+                            | crag_core::State::Gone
+                            | crag_core::State::NotHere
+                            | crag_core::State::FirstLook
+                    ) {
+                        notes_to_refresh.insert(check.insight_id);
+                    }
                 }
                 // Not a readable kind at all — cannot happen for anything the
                 // git trigger selects, but not this call's business to assert
@@ -527,7 +552,45 @@ async fn reconcile(State(app): State<App>, Json(body): Json<ReconcileIn>) -> imp
             }
         }
     }
+    let roots = DeviceRoots::load(app.roots.as_deref());
+    for note_id in notes_to_refresh {
+        write_status_block(&store, &roots, &app.device, note_id);
+    }
     Json(serde_json::json!({ "ok": true, "news": news })).into_response()
+}
+
+/// THE-LOOP §6: write the status block for one instruction-file note between
+/// its own markers, and nowhere else.
+///
+/// Shared between `/propose`, which calls this every time it admits, and
+/// `/reconcile`, which calls it only for a note whose fast-loop answer
+/// actually moved this call — see the comment at that call site for why
+/// "every reconcile" would be wrong. `note_id` is trusted to belong to an
+/// instruction file; a note of any other type has no path in `content` to
+/// write to and is skipped rather than corrupted.
+fn write_status_block(store: &Store, roots: &DeviceRoots, device: &str, note_id: i64) -> bool {
+    (|| -> Option<()> {
+        let (project, path, kind): (Option<String>, String, String) = store
+            .conn()
+            .query_row(
+                "SELECT project, content, type FROM insights WHERE id = ?1",
+                [note_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok()?;
+        if kind != crag_core::notes::INSTRUCTION_FILE {
+            return None;
+        }
+        let root = roots.resolve(store, project.as_deref()?)?;
+        let full = root.join(&path);
+        let entries = crag_core::status::entries_for(store, note_id, device).ok()?;
+        let checked = crag_core::record::utcnow_iso();
+        let head = crag_core::identity::head_short(&root).unwrap_or_default();
+        let block = crag_core::status::render(&entries, &checked, &head);
+        let current = std::fs::read_to_string(&full).ok()?;
+        std::fs::write(&full, crag_core::status::upsert(&current, &block)).ok()
+    })()
+    .is_some()
 }
 
 #[derive(Deserialize)]
@@ -775,22 +838,10 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
     }
 
     // THE-LOOP §6: crag writes the block between its own markers and
-    // "nowhere else... the only thing it ever writes without asking." The
-    // file is re-read fresh here rather than reusing `text` from the top of
-    // this call, to keep the window between reading and writing as narrow
-    // as this handler can make it — someone editing the file while this
-    // request was in flight loses to whoever writes last either way, but
-    // the stale-read window shrinks to the width of this one call instead
-    // of the whole round trip.
-    let block_written = (|| -> Option<()> {
-        let entries = crag_core::status::entries_for(&store, note_id, &app.device).ok()?;
-        let checked = crag_core::record::utcnow_iso();
-        let head = crag_core::identity::head_short(&root).unwrap_or_default();
-        let block = crag_core::status::render(&entries, &checked, &head);
-        let current = std::fs::read_to_string(&full).ok()?;
-        std::fs::write(&full, crag_core::status::upsert(&current, &block)).ok()
-    })()
-    .is_some();
+    // "nowhere else... the only thing it ever writes without asking." Goes
+    // through `write_status_block` rather than reusing `root`/`full` from
+    // above, so `propose` and `reconcile` write the file the exact same way.
+    let block_written = write_status_block(&store, &roots, &app.device, note_id);
 
     Json(serde_json::json!({
         "ok": true,
@@ -1101,6 +1152,121 @@ mod tests {
         assert_eq!(news.len(), 1, "{third}");
         assert_eq!(news[0]["check_id"].as_i64().unwrap(), same_check);
         assert_eq!(news[0]["state"].as_str().unwrap(), "changed");
+    }
+
+    #[tokio::test]
+    async fn reconcile_alone_rewrites_a_stale_status_block_with_no_second_propose() {
+        // `/propose` writing the block covers the SLOW loop. This is the
+        // FAST loop, THE-LOOP §5's other half: a rule that held when it was
+        // admitted rots between two session-starts, nobody re-runs `/propose`
+        // on it, and `/reconcile` alone is what has to put STALE in the file.
+        let Bed { app, db, .. } = bed("reconcile-writes-block");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(repo.join("bin")).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("bin/tool.js"), "console.log('hi');\n").unwrap();
+        std::fs::write(
+            repo.join("AGENTS.md"),
+            "# One\nthe entry point is bin/tool.js\n\n## Two\nmore",
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "-m",
+                "the rule and the thing it describes",
+            ],
+        );
+        register_project(&db, "widget", &repo);
+
+        let scanned = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let section_hash = scanned["files"][0]["sections"][0]["hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let proposed = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [
+                    { "line": 1 },
+                    { "line": 2, "checks": [{
+                        "claim": "the entry point is bin/tool.js",
+                        "kind": "file_contains",
+                        "spec": { "path": "bin/tool.js", "pattern": "console.log" }
+                    }]},
+                    { "line": 3 }
+                ]
+            }),
+        )
+        .await;
+        let check_id = proposed["admitted"][0]["check_id"].as_i64().unwrap();
+
+        let agents_md = repo.join("AGENTS.md");
+        let after_propose = std::fs::read_to_string(&agents_md).unwrap();
+        assert!(
+            !after_propose.contains("STALE"),
+            "the target still exists at admission: {after_propose}"
+        );
+
+        // The rot: the tool disappears, and nobody touches AGENTS.md or
+        // calls /propose again.
+        std::fs::remove_file(repo.join("bin/tool.js")).unwrap();
+
+        let reconciled = post(
+            &app,
+            "/reconcile",
+            serde_json::json!({ "repos": [{
+                "lane": "lane-1", "repo_path": repo.to_string_lossy(), "head": "commit-2",
+                "check_ids": [check_id],
+            }]}),
+        )
+        .await;
+        let news = reconciled["news"].as_array().unwrap();
+        assert_eq!(news.len(), 1, "{reconciled}");
+        assert_eq!(news[0]["state"].as_str().unwrap(), "gone");
+
+        let after_reconcile = std::fs::read_to_string(&agents_md).unwrap();
+        assert!(
+            after_reconcile.contains("STALE"),
+            "reconcile alone should have rewritten the block: {after_reconcile}"
+        );
+
+        // The tool comes back — a branch switch, a revert, anything that
+        // makes the address answer again. `reply.rs`'s epoch rule records
+        // this as `FirstLook`, not `Changed`, because nothing was observed
+        // across the gap. `news` stays quiet (this is not a fact worth a
+        // transcript line), but the file must still stop asserting rot that
+        // is no longer true — a block frozen on STALE forever, waiting on a
+        // `/propose` nothing here triggers, is worse than not writing at all.
+        std::fs::write(repo.join("bin/tool.js"), "console.log('hi again');\n").unwrap();
+        let recovered = post(
+            &app,
+            "/reconcile",
+            serde_json::json!({ "repos": [{
+                "lane": "lane-1", "repo_path": repo.to_string_lossy(), "head": "commit-3",
+                "check_ids": [check_id],
+            }]}),
+        )
+        .await;
+        assert_eq!(
+            recovered["news"].as_array().unwrap().len(),
+            0,
+            "a returning address is not transcript news: {recovered}"
+        );
+        let after_recovery = std::fs::read_to_string(&agents_md).unwrap();
+        assert!(
+            !after_recovery.contains("STALE"),
+            "the block must clear once crag has re-read the target and found it fine: {after_recovery}"
+        );
     }
 
     #[tokio::test]
