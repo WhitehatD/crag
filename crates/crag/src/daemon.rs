@@ -1744,6 +1744,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_judged_check_is_answered_through_report_and_explain_shows_it() {
+        // THE-LOOP §9 names `answer` as its own operation. In this codebase
+        // it is not one: `report` already takes an agent-supplied reply for
+        // ANY kind, judged included, stamping the lane and grade itself,
+        // and the session-start digest already surfaces judged checks
+        // nobody has answered. A third path would be a second way to do one
+        // thing. This test is what makes that claim checkable rather than
+        // asserted — the whole judged round trip, through the ops that
+        // exist.
+        let Bed { app, .. } = bed("judged-answer");
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "error messages should read like a person wrote them",
+                "project": "widget",
+                "checks": [{
+                    "claim": "are the error messages user-friendly",
+                    "kind": "judged",
+                    "spec": {},
+                    "reads": ["src/errors/"]
+                }]
+            }),
+        )
+        .await;
+        assert!(saved["ok"].as_bool().unwrap(), "{saved}");
+        let check_id = saved["accepted"][0].as_i64().unwrap();
+
+        let before = post(
+            &app,
+            "/explain",
+            serde_json::json!({ "check_id": check_id }),
+        )
+        .await;
+        assert_eq!(before["group"], "judged");
+        assert!(
+            before["found"].is_null(),
+            "nobody has answered it yet: {before}"
+        );
+
+        let reported = post(
+            &app,
+            "/report",
+            serde_json::json!({ "check_id": check_id, "reply": "yes — checked src/errors/, all phrased plainly" }),
+        )
+        .await;
+        assert!(reported["ok"].as_bool().unwrap(), "{reported}");
+
+        let after = post(
+            &app,
+            "/explain",
+            serde_json::json!({ "check_id": check_id }),
+        )
+        .await;
+        assert_eq!(after["group"], "judged", "still the agent's to answer");
+        assert!(
+            after["found"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("phrased plainly"),
+            "the agent's own answer is what explain reports back: {after}"
+        );
+    }
+
+    #[tokio::test]
     async fn explain_of_an_unknown_check_fails_named_not_silent() {
         let Bed { app, .. } = bed("explain-unknown");
         let resp = post(&app, "/explain", serde_json::json!({ "check_id": 999_999 })).await;

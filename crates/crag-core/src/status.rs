@@ -69,15 +69,29 @@ impl Group {
     }
 }
 
-/// §6: "Trust is read first." Then judged, then the verdict — because a
-/// judged check reports as the agent's answer whatever the verdict says, and
-/// an unproven one reports as unproven whatever it found.
+/// Judged is read first, then trust, then the verdict.
+///
+/// THE-LOOP §5: "`session` and `judged` checks cannot be corroborated and
+/// are trusted only by acceptance" — a mechanism this codebase does not
+/// build yet, so `trust` on a judged check is always whatever it was
+/// admitted with, forever. Reading trust before judged, as an earlier
+/// version of this function did, made the judged group permanently
+/// unreachable: no judged check has ever been marked trusted, corroboration
+/// is scoped to `file_contains` alone, so every judged check — answered or
+/// not — would read as unproven and never once show as judged. Found by a
+/// test that actually answered one and checked what came back, not by
+/// re-reading the code.
+///
+/// For every OTHER kind, trust is read before the verdict: an unproven
+/// check appears only in the unproven group, because a stale or violated
+/// verdict computed from a reading crag has not yet established is not a
+/// verdict crag is entitled to assert.
 pub fn group_of(e: &Entry) -> Group {
-    if e.trust == Trust::Unproven {
-        return Group::Unproven;
-    }
     if e.judged {
         return Group::Judged;
+    }
+    if e.trust == Trust::Unproven {
+        return Group::Unproven;
     }
     match e.verdict {
         Verdict::Holds => Group::Hidden,
@@ -366,6 +380,21 @@ mod tests {
         let out = render(&[e], "20:52", "abc1234");
         assert!(out.contains("JUDGED"));
         assert!(!out.contains("STALE"));
+    }
+
+    #[test]
+    fn a_judged_check_reaches_its_own_group_with_the_default_untrusted_state() {
+        // The realistic case, not the convenient one: nothing marks a
+        // judged check trusted (corroboration is scoped to file_contains
+        // alone), so every judged check is admitted with Trust::Unproven
+        // and stays there forever. Reading trust before judged made this
+        // group unreachable in practice — every judged check, answered or
+        // not, would read as unproven.
+        let e = entry(46, Verdict::Unproven, Trust::Unproven);
+        assert!(matches!(
+            group_of(&Entry { judged: true, ..e }),
+            Group::Judged
+        ));
     }
 
     #[test]
