@@ -19,6 +19,27 @@ use rusqlite::Connection;
 /// Bring a connection's ledger up to the shape crag reads. Idempotent.
 pub fn ensure(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)?;
+    add_column_if_missing(conn, "checks", "site_line", "INTEGER")?;
+    Ok(())
+}
+
+/// `CREATE TABLE IF NOT EXISTS` only ever runs the CREATE — a ledger that
+/// already has `checks` from before a new column existed gets nothing from
+/// the statement above, forever. A column added to a live table needs its
+/// own step, run every time `ensure` is, checked first so it costs one
+/// `PRAGMA` read on the overwhelmingly common case where it already ran.
+fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(std::result::Result::ok)
+        .any(|c| c == column);
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -104,6 +125,12 @@ CREATE TABLE IF NOT EXISTS checks (
     host_scope        TEXT    NOT NULL DEFAULT 'portable',
     authored_by       TEXT    NOT NULL DEFAULT 'agent',
     trust             TEXT    NOT NULL DEFAULT 'local',
+    -- Where this check last read its claim, for display only. THE-LOOP
+    -- treats `site` as a pointer re-resolved on every extraction, never as
+    -- identity — this column is exactly that: overwritten every time
+    -- `propose` reconciles the check, absent for one nothing has proposed
+    -- yet, and never consulted to decide whether two checks are the same.
+    site_line         INTEGER,
     replaces_check_id INTEGER,
     retired_at        TEXT,
     created_at        TEXT    NOT NULL,
@@ -287,6 +314,36 @@ mod tests {
             .unwrap();
         assert!(sql.contains("embedding BLOB"), "adopted, not replaced");
         assert!(sql.contains("sync_content_hash"));
+    }
+
+    #[test]
+    fn a_checks_table_from_before_site_line_gets_it_added() {
+        // The exact shape `CREATE TABLE IF NOT EXISTS` cannot help: a real
+        // ledger that already has `checks` gets NOTHING from a new column
+        // named in that statement, forever, because the CREATE never runs
+        // again. This is the live case the migration step exists for.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE checks (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, insight_id INTEGER NOT NULL,
+                 label TEXT NOT NULL, asks TEXT NOT NULL, proposition_fp TEXT NOT NULL,
+                 kind TEXT NOT NULL, spec_json TEXT NOT NULL, reads_json TEXT NOT NULL,
+                 substrate_fp TEXT, host_scope TEXT NOT NULL DEFAULT 'portable',
+                 authored_by TEXT NOT NULL DEFAULT 'agent', trust TEXT NOT NULL DEFAULT 'local',
+                 replaces_check_id INTEGER, retired_at TEXT,
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
+        )
+        .unwrap();
+        ensure(&conn).unwrap();
+        conn.execute("UPDATE checks SET site_line = 42 WHERE id = 0", [])
+            .expect("site_line exists and accepts a value after ensure() runs");
+    }
+
+    #[test]
+    fn running_the_migration_twice_is_a_no_op_not_a_duplicate_column_error() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure(&conn).unwrap();
+        ensure(&conn).unwrap();
     }
 
     #[test]

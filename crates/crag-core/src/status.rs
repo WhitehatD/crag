@@ -204,6 +204,50 @@ pub fn render(entries: &[Entry], checked: &str, head: &str) -> String {
     out
 }
 
+/// Gather one note's live checks into the entries the block reports, reading
+/// each check's latest state in THIS device's lane.
+///
+/// Trust is [`Trust::Unproven`] for every entry, and that is not a
+/// placeholder: THE-LOOP §5 makes a check `trusted` only by corroboration —
+/// running it at the commit its line entered the file and finding it held
+/// then — or by a person accepting it. Neither path exists yet, so no check
+/// in this ledger has earned `trusted`, and reporting one as stale or
+/// violated would assert crag has established something it has not. Until
+/// corroboration lands, the block honestly says so: every check lands in
+/// the unproven group, whatever its state.
+pub fn entries_for(
+    store: &crate::store::Store,
+    note_id: i64,
+    device: &str,
+) -> anyhow::Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    for check in store.live_checks_for(note_id)? {
+        let state = store
+            .lanes_for(check.id)?
+            .into_iter()
+            .find(|l| l.device_id == device)
+            .and_then(|lane| store.lane_history(lane.id).ok())
+            .and_then(|history| history.first().map(|a| a.state));
+
+        let verdict = match state {
+            Some(s) => crate::reply::verdict(s, check.spec.expect()),
+            // Never asked anywhere on this device. Not an absence of truth,
+            // an absence of asking.
+            None => Verdict::Unproven,
+        };
+        out.push(Entry {
+            line: check.site_line.unwrap_or(0) as usize,
+            claim: check.asks.clone(),
+            verdict,
+            trust: Trust::Unproven,
+            judged: !check.kind.is_readable(),
+            found: None,
+            note: None,
+        });
+    }
+    Ok(out)
+}
+
 /// Put `block` into `file` between the markers, appending the markers once if
 /// they are not there.
 ///
@@ -403,5 +447,80 @@ mod tests {
         let out = upsert("", "only this");
         assert!(out.starts_with(START));
         assert!(out.ends_with(END));
+    }
+
+    /// A ledger holding one instruction-file note with one answered check
+    /// reading a file that really exists — the shape `entries_for` reads.
+    fn answered_ledger(tag: &str) -> (std::path::PathBuf, i64) {
+        use rusqlite::Connection;
+        let dir = std::env::temp_dir().join(format!("crag-status-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        let subject = dir.join("AGENTS.md");
+        std::fs::write(&subject, "# One\nthe daemon binds loopback only\n").unwrap();
+
+        let conn = Connection::open(&db).unwrap();
+        crate::schema::ensure(&conn).unwrap();
+        let note = crate::notes::note_for_instruction_file(&conn, "widget", "AGENTS.md").unwrap();
+        let draft = crate::notes::CheckDraft {
+            claim: "AGENTS.md still says loopback".into(),
+            kind: crate::Kind::FileContains,
+            spec: crate::spec::Spec(serde_json::json!({
+                "path": subject.to_string_lossy().replace('\\', "/"),
+                "pattern": "loopback",
+            })),
+            label: None,
+            reads: Vec::new(),
+        };
+        let check =
+            crate::notes::attach(&conn, note, &draft, Some("dev"), &|_| None, None).unwrap();
+        crate::record::update_site_line(&conn, check, 2).unwrap();
+
+        let store = crate::store::Store::open_readonly(&db).unwrap();
+        let resolver = crate::CachedRoots::new(&store, crate::store::DeviceRoots::load(None));
+        let live = store.live_checks_for(note).unwrap();
+        crate::ask_and_record(&store, &conn, &resolver, "dev", &live[0]).unwrap();
+        (db, note)
+    }
+
+    #[test]
+    fn entries_read_each_checks_latest_state_and_its_recorded_line() {
+        let (db, note) = answered_ledger("entries");
+        let store = crate::store::Store::open_readonly(&db).unwrap();
+        let entries = entries_for(&store, note, "dev").unwrap();
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].line, 2, "the line propose last recorded");
+        assert_eq!(entries[0].claim, "AGENTS.md still says loopback");
+        // Asked once and never since: a baseline, which is not yet a
+        // statement about whether the claim holds.
+        assert_eq!(entries[0].verdict, Verdict::Unproven);
+    }
+
+    #[test]
+    fn every_entry_is_unproven_until_corroboration_exists() {
+        // Not a placeholder: no check in this ledger has been run at the
+        // commit its line was written, so none has earned `trusted`, and
+        // reporting one as stale would assert something unestablished.
+        let (db, note) = answered_ledger("trust");
+        let store = crate::store::Store::open_readonly(&db).unwrap();
+        let entries = entries_for(&store, note, "dev").unwrap();
+        assert!(entries.iter().all(|e| e.trust == Trust::Unproven));
+
+        let block = render(&entries, "20:52", "abc1234");
+        assert!(block.contains("UNPROVEN"));
+        assert!(!block.contains("STALE"));
+    }
+
+    #[test]
+    fn a_check_never_asked_on_this_device_is_unproven_not_gone() {
+        // Absence of asking is not evidence of absence. Reading another
+        // device's lane must never be reported as the claim failing here.
+        let (db, note) = answered_ledger("other-device");
+        let store = crate::store::Store::open_readonly(&db).unwrap();
+        let entries = entries_for(&store, note, "a-different-device").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].verdict, Verdict::Unproven);
     }
 }

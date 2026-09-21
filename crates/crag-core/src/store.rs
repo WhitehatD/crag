@@ -28,6 +28,10 @@ pub struct Check {
     /// What the answer depends on. `reads[0]` is the repository or project
     /// reference for a repo-level check; the tail is its narrowing.
     pub reads: Vec<String>,
+    /// Where this check last read its claim. Display only, absent until
+    /// `propose` has reconciled it at least once — see `site_line`'s own
+    /// comment in the schema for why this is never identity.
+    pub site_line: Option<i64>,
 }
 
 impl Check {
@@ -84,7 +88,7 @@ impl Store {
     pub fn live_checks(&self) -> Result<Vec<Check>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, insight_id, label, asks, proposition_fp, kind, spec_json, host_scope,
-                    retired_at, substrate_fp, reads_json
+                    retired_at, substrate_fp, reads_json, site_line
                FROM checks
               WHERE retired_at IS NULL
               ORDER BY id",
@@ -102,6 +106,7 @@ impl Store {
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
                 r.get::<_, String>(10)?,
+                r.get::<_, Option<i64>>(11)?,
             ))
         })?;
 
@@ -119,6 +124,7 @@ impl Store {
                 retired_at,
                 substrate_fp,
                 reads_json,
+                site_line,
             ) = row?;
             // A row whose kind or spec no longer parses is SKIPPED, not
             // guessed at. Inventing a shape for it would put a fabricated
@@ -139,6 +145,7 @@ impl Store {
                 retired_at,
                 substrate_fp,
                 reads,
+                site_line,
             });
         }
         Ok(out)

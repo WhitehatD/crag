@@ -681,13 +681,23 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
                 reads: Vec::new(),
             };
             match crag_core::attach(&conn, note_id, &draft, Some(&app.device), &resolve, None) {
-                Ok(id) => admit_results.push(Ok((id, p.line))),
+                Ok(id) => {
+                    let _ = crag_core::record::update_site_line(&conn, id, p.line);
+                    admit_results.push(Ok((id, p.line)));
+                }
                 // A draft crag cannot even store — an undeclarable read
                 // surface, a malformed spec — is rejected with the reason
                 // and costs only itself. The rest of the section still
                 // admits.
                 Err(e) => admit_results.push(Err((p.line, e.to_string()))),
             }
+        }
+
+        // A kept check's line moves with the proposal that matched it —
+        // this is `site` being "re-resolved on every extraction" in code,
+        // not just in the doc's own words.
+        for (id, p) in &outcome.kept {
+            let _ = crag_core::record::update_site_line(&conn, *id, p.line);
         }
 
         let mut retired = Vec::new();
