@@ -715,24 +715,43 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
                 Err(e) => return fail(e).into_response(),
             };
 
-        let existing: Vec<crag_core::propose::Existing<i64>> = match store.live_checks_for(note_id)
-        {
-            Ok(checks) => checks
-                .into_iter()
-                .map(|c| crag_core::propose::Existing {
-                    content_id: crag_core::propose::check_id(
-                        &c.asks,
-                        c.kind,
-                        &c.spec,
-                        c.spec.expect(),
-                    ),
-                    handle: c.id,
-                })
-                .collect(),
+        let all_checks = match store.live_checks_for(note_id) {
+            Ok(c) => c,
             Err(e) => return fail(e).into_response(),
         };
+        // Retirement is scoped to THIS section's lines; matching is not.
+        // `live_checks_for` returns every live check the whole file has,
+        // across every section it has ever been proposed for. Reconciling
+        // the unfiltered list would read every OTHER section's checks as
+        // "not proposed again this time" and retire them — the bug this
+        // scoping exists to close. But matching a proposal against ONLY the
+        // checks already sitting in this section would miss a check
+        // `/attach` just created (no `site_line` yet, so it belongs to no
+        // section) or one whose `site_line` has drifted out of range since
+        // it was last reconciled — and a proposal that fails to match an
+        // identical existing check is not a new question, it is the same
+        // one admitted a second time. So identity is matched against the
+        // WHOLE file, the same as `check_id` itself is content — never
+        // position — and only the RESULT is filtered down to what this
+        // section is allowed to retire.
+        let scoped_ids: std::collections::HashSet<i64> = all_checks
+            .iter()
+            .filter(|c| {
+                c.site_line
+                    .is_some_and(|l| section.lines.contains(&(l as usize)))
+            })
+            .map(|c| c.id)
+            .collect();
+        let existing: Vec<crag_core::propose::Existing<i64>> = all_checks
+            .into_iter()
+            .map(|c| crag_core::propose::Existing {
+                content_id: crag_core::propose::check_id(&c.asks, c.kind, &c.spec, c.spec.expect()),
+                handle: c.id,
+            })
+            .collect();
 
-        let outcome = crag_core::propose::reconcile(existing, proposed);
+        let mut outcome = crag_core::propose::reconcile(existing, proposed);
+        outcome.retired.retain(|id| scoped_ids.contains(id));
         let resolve = |p: &str| roots.resolve(&store, p);
 
         let mut admit_results = Vec::new();
@@ -1460,6 +1479,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proposing_one_section_never_retires_another_sections_checks() {
+        // The reconcile set for one `/propose` call must be scoped to the
+        // section just answered. `agents_md_fixture()` has two: admitting a
+        // check in `# One`, then proposing `## Two` on its own, must leave
+        // One's check live — proposing Two says nothing about whether One's
+        // claim is still being made, only that Two's lines were just read.
+        let ProposeBed {
+            app, section_hash, ..
+        } = propose_bed("propose-cross-section", agents_md_fixture()).await;
+
+        let one = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [
+                    { "line": 1 },
+                    { "line": 2, "checks": [{
+                        "claim": "AGENTS.md contains the heading # One",
+                        "kind": "file_contains",
+                        "spec": { "path": "AGENTS.md", "pattern": "# One" }
+                    }]},
+                    { "line": 3 }
+                ]
+            }),
+        )
+        .await;
+        let one_check_id = one["admitted"][0]["check_id"].as_i64().unwrap();
+
+        // Admitting One's check already wrote a status block into the file,
+        // so re-scan rather than trust the line numbers from before — the
+        // whole point of content-addressed identity is that this is safe to
+        // do.
+        let scanned = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let two = &scanned["files"][0]["sections"][1];
+        let two_hash = two["hash"].as_str().unwrap().to_string();
+        let start = two["start_line"].as_u64().unwrap();
+        let end = two["end_line"].as_u64().unwrap();
+        let verdicts: Vec<_> = (start..=end)
+            .map(|l| serde_json::json!({ "line": l }))
+            .collect();
+
+        // Section Two answered with no checks at all — the sharpest form of
+        // the bug: a section that proposes NOTHING must still not read as
+        // "One's check was not proposed again."
+        let two = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": two_hash,
+                "verdicts": verdicts
+            }),
+        )
+        .await;
+
+        assert!(two["ok"].as_bool().unwrap(), "{two}");
+        assert!(
+            two["retired"].as_array().unwrap().is_empty(),
+            "proposing Two must not retire anything from One: {two}"
+        );
+
+        // `/explain` only ever finds a LIVE check (`store.live_checks()`) —
+        // a retired one fails named, "not found or retired". Succeeding
+        // here is the proof that proposing Two left One's check alone.
+        let explained = post(
+            &app,
+            "/explain",
+            serde_json::json!({ "check_id": one_check_id }),
+        )
+        .await;
+        assert_eq!(
+            explained["ok"].as_bool(),
+            Some(true),
+            "One's check must still be live: {explained}"
+        );
+    }
+
+    #[tokio::test]
     async fn an_incomplete_section_is_refused_and_names_what_is_missing() {
         let ProposeBed {
             app, section_hash, ..
@@ -1525,6 +1622,85 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0]["check_id"], id, "the same claim is the same check");
         assert_eq!(kept[0]["line"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_check_attached_directly_is_kept_not_duplicated_when_propose_reaches_its_section() {
+        // `/attach` never sets `site_line` — a check it creates belongs to
+        // no section yet. Scoping the RETIRE side of reconciliation to the
+        // section just proposed (the previous test) must not also scope the
+        // MATCH side: a proposal whose claim is identical to something
+        // `/attach` already put on this note is the same question, however
+        // it got there, and must come back `kept`, never a second admission.
+        let ProposeBed {
+            app, section_hash, ..
+        } = propose_bed("propose-attach-then-match", agents_md_fixture()).await;
+        let admitted_one = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [
+                    { "line": 1 },
+                    { "line": 2, "checks": [{
+                        "claim": "AGENTS.md contains the heading # One",
+                        "kind": "file_contains",
+                        "spec": { "path": "AGENTS.md", "pattern": "# One" }
+                    }]},
+                    { "line": 3 }
+                ]
+            }),
+        )
+        .await;
+        let note_id = admitted_one["note_id"].as_i64().unwrap();
+
+        let attached = post(
+            &app,
+            "/attach",
+            serde_json::json!({
+                "note_id": note_id,
+                "claim": "AGENTS.md contains the word more",
+                "kind": "file_contains",
+                "spec": { "path": "AGENTS.md", "pattern": "more" }
+            }),
+        )
+        .await;
+        let attached_id = attached["check_id"].as_i64().unwrap();
+
+        let scanned = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let two = &scanned["files"][0]["sections"][1];
+        let two_hash = two["hash"].as_str().unwrap().to_string();
+        let start = two["start_line"].as_u64().unwrap();
+        let end = two["end_line"].as_u64().unwrap();
+        let mut verdicts: Vec<serde_json::Value> = (start..end)
+            .map(|l| serde_json::json!({ "line": l }))
+            .collect();
+        verdicts.push(serde_json::json!({ "line": end, "checks": [{
+            "claim": "AGENTS.md contains the word more",
+            "kind": "file_contains",
+            "spec": { "path": "AGENTS.md", "pattern": "more" }
+        }]}));
+
+        let two = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": two_hash,
+                "verdicts": verdicts
+            }),
+        )
+        .await;
+
+        assert!(
+            two["admitted"].as_array().unwrap().is_empty(),
+            "the attached claim already exists on this note: {two}"
+        );
+        let kept = two["kept"].as_array().unwrap();
+        assert_eq!(kept.len(), 1, "{two}");
+        assert_eq!(
+            kept[0]["check_id"], attached_id,
+            "propose must match the check /attach already created, not duplicate it: {two}"
+        );
     }
 
     #[tokio::test]
