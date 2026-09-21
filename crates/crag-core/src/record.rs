@@ -288,6 +288,18 @@ pub fn update_site_line(conn: &Connection, check_id: i64, line: usize) -> Result
     Ok(())
 }
 
+/// The only way a check becomes `trusted`: Corroborate found it held at the
+/// commit its rule was written, or a person accepted it. Never set by
+/// default, never set by anything else — a check `propose` cannot
+/// corroborate (no evidence either way) stays exactly as it was.
+pub fn mark_trusted(conn: &Connection, check_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE checks SET trust = 'trusted', updated_at = ?1 WHERE id = ?2",
+        params![utcnow_iso(), check_id],
+    )?;
+    Ok(())
+}
+
 /// `json.dumps(..., sort_keys=True)` — the exact form already stored.
 fn canonical_json(v: &serde_json::Value) -> String {
     let mut out = String::new();

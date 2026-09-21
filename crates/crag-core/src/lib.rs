@@ -21,6 +21,7 @@
 pub mod ask;
 pub mod author;
 pub mod config;
+pub mod corroborate;
 pub mod identity;
 pub mod notes;
 pub mod occasion;

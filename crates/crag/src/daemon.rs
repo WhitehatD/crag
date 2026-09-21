@@ -673,6 +673,7 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
 
         let mut admit_results = Vec::new();
         for p in outcome.admitted {
+            let corroboration_spec = (p.kind == Kind::FileContains).then(|| p.spec.clone());
             let draft = CheckDraft {
                 claim: p.claim,
                 kind: p.kind,
@@ -683,7 +684,7 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
             match crag_core::attach(&conn, note_id, &draft, Some(&app.device), &resolve, None) {
                 Ok(id) => {
                     let _ = crag_core::record::update_site_line(&conn, id, p.line);
-                    admit_results.push(Ok((id, p.line)));
+                    admit_results.push(Ok((id, p.line, corroboration_spec)));
                 }
                 // A draft crag cannot even store — an undeclarable read
                 // surface, a malformed spec — is rejected with the reason
@@ -715,12 +716,16 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
     // and the one record write below takes it only for that step.
     let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
     let mut admitted = Vec::new();
+    // (check_id, line, spec) for every check corroboration should attempt —
+    // admitted and kept both, since a kept check may never have been
+    // corroborated before this call.
+    let mut to_corroborate: Vec<(i64, usize, Spec)> = Vec::new();
     for result in admit_results {
         match result {
             Err((line, reason)) => {
                 admitted.push(serde_json::json!({ "line": line, "rejected": reason }))
             }
-            Ok((id, line)) => {
+            Ok((id, line, corroboration_spec)) => {
                 let checks = store.live_checks_for(note_id).unwrap_or_default();
                 let Some(check) = checks.iter().find(|c| c.id == id) else {
                     admitted.push(serde_json::json!({ "check_id": id, "line": line }));
@@ -739,7 +744,32 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
                 admitted.push(serde_json::json!({
                     "check_id": id, "line": line, "first_look": state,
                 }));
+                if let Some(spec) = corroboration_spec {
+                    to_corroborate.push((id, line, spec));
+                }
             }
+        }
+    }
+    for (id, p) in &kept {
+        if p.kind == Kind::FileContains {
+            to_corroborate.push((*id, p.line, p.spec.clone()));
+        }
+    }
+
+    // THE-LOOP §5's Corroborate: "finds when the line's text entered the
+    // file and runs the check at that commit." Shells out to git, an
+    // external process — same reason the birth test above waits until the
+    // write lock is released, and the lock here is retaken only for the one
+    // row this actually earns trust for.
+    for (id, line, spec) in to_corroborate {
+        let Some(rule_line) = text.lines().nth(line.saturating_sub(1)) else {
+            continue;
+        };
+        if let crag_core::corroborate::Corroboration::HeldThen { .. } =
+            crag_core::corroborate::corroborate(&root, &body.path, rule_line, &spec)
+        {
+            let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = crag_core::record::mark_trusted(&conn, id);
         }
     }
 
@@ -1100,6 +1130,7 @@ mod tests {
     /// `/scan` first.
     struct ProposeBed {
         app: Router,
+        db: PathBuf,
         section_hash: String,
     }
 
@@ -1115,7 +1146,11 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        ProposeBed { app, section_hash }
+        ProposeBed {
+            app,
+            db,
+            section_hash,
+        }
     }
 
     fn agents_md_fixture() -> &'static str {
@@ -1124,8 +1159,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_check_is_admitted_and_run_once_immediately() {
-        let ProposeBed { app, section_hash } =
-            propose_bed("propose-new", agents_md_fixture()).await;
+        let ProposeBed {
+            app, section_hash, ..
+        } = propose_bed("propose-new", agents_md_fixture()).await;
 
         let resp = post(
             &app,
@@ -1159,8 +1195,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_incomplete_section_is_refused_and_names_what_is_missing() {
-        let ProposeBed { app, section_hash } =
-            propose_bed("propose-incomplete", agents_md_fixture()).await;
+        let ProposeBed {
+            app, section_hash, ..
+        } = propose_bed("propose-incomplete", agents_md_fixture()).await;
 
         let resp = post(
             &app,
@@ -1196,8 +1233,9 @@ mod tests {
 
     #[tokio::test]
     async fn proposing_the_same_claim_twice_keeps_it_rather_than_duplicating() {
-        let ProposeBed { app, section_hash } =
-            propose_bed("propose-idempotent", agents_md_fixture()).await;
+        let ProposeBed {
+            app, section_hash, ..
+        } = propose_bed("propose-idempotent", agents_md_fixture()).await;
         let verdicts = serde_json::json!([
             { "line": 1 },
             { "line": 2, "checks": [{
@@ -1225,8 +1263,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_claim_dropped_from_the_next_proposal_is_retired() {
-        let ProposeBed { app, section_hash } =
-            propose_bed("propose-retire", agents_md_fixture()).await;
+        let ProposeBed {
+            app, section_hash, ..
+        } = propose_bed("propose-retire", agents_md_fixture()).await;
         let with_check = serde_json::json!({
             "project": "widget", "path": "AGENTS.md", "section": section_hash,
             "verdicts": [
@@ -1248,5 +1287,123 @@ mod tests {
         });
         let second = post(&app, "/propose", without_check).await;
         assert_eq!(second["retired"], serde_json::json!([id]));
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git runs")
+            .status
+            .success();
+        assert!(ok, "git {args:?} failed in {dir:?}");
+    }
+
+    #[tokio::test]
+    async fn an_admitted_check_that_held_when_written_is_corroborated_trusted() {
+        // The one thing that makes the status block able to say STALE or
+        // VIOLATED at all: a check with real commit history behind it earns
+        // trust the moment it is admitted, not on some later pass.
+        let Bed { app, db, .. } = bed("corroborate");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(repo.join("bin")).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("bin/tool.js"), "console.log('hi');\n").unwrap();
+        std::fs::write(
+            repo.join("AGENTS.md"),
+            "# One\nthe entry point is bin/tool.js\n\n## Two\nmore",
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "-m",
+                "the rule and the thing it describes",
+            ],
+        );
+        register_project(&db, "widget", &repo);
+
+        let scanned = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let section_hash = scanned["files"][0]["sections"][0]["hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let resp = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [
+                    { "line": 1 },
+                    { "line": 2, "checks": [{
+                        "claim": "the entry point is bin/tool.js",
+                        "kind": "file_contains",
+                        "spec": { "path": "bin/tool.js", "pattern": "console.log" }
+                    }]},
+                    { "line": 3 }
+                ]
+            }),
+        )
+        .await;
+        assert!(resp["ok"].as_bool().unwrap(), "{resp}");
+        let check_id = resp["admitted"][0]["check_id"].as_i64().unwrap();
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let trust: String = conn
+            .query_row("SELECT trust FROM checks WHERE id = ?1", [check_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(trust, "trusted");
+    }
+
+    #[tokio::test]
+    async fn a_check_with_no_commit_history_stays_unproven() {
+        // No git repo behind the fixture at all -- corroborate() must decline
+        // rather than guess, and the default `local` trust must never be
+        // read as `trusted` by anything downstream.
+        let ProposeBed {
+            app,
+            db,
+            section_hash,
+        } = propose_bed("corroborate-none", agents_md_fixture()).await;
+        let resp = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [
+                    { "line": 1 },
+                    { "line": 2, "checks": [{
+                        "claim": "AGENTS.md contains the heading # One",
+                        "kind": "file_contains",
+                        "spec": { "path": "AGENTS.md", "pattern": "# One" }
+                    }]},
+                    { "line": 3 }
+                ]
+            }),
+        )
+        .await;
+        let check_id = resp["admitted"][0]["check_id"].as_i64().unwrap();
+
+        // propose_bed's fixture directory is never git-initialised, so there
+        // is no history to corroborate against -- this is the graceful
+        // decline path, not a bug in the test's own setup.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let trust: String = conn
+            .query_row("SELECT trust FROM checks WHERE id = ?1", [check_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_ne!(trust, "trusted");
     }
 }

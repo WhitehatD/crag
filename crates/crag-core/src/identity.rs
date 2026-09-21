@@ -27,7 +27,7 @@ const ANCHOR_SEP: &str = "+";
 const LANE_DIR: &str = ".crag";
 const LANE_FILE: &str = "lane";
 
-fn git(cwd: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
         .args(args)
         .current_dir(cwd)

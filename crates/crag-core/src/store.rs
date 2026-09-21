@@ -32,6 +32,12 @@ pub struct Check {
     /// `propose` has reconciled it at least once — see `site_line`'s own
     /// comment in the schema for why this is never identity.
     pub site_line: Option<i64>,
+    /// `"trusted"` once Corroborate has found this check held when its rule
+    /// was written, or a person has accepted it. Every other value —
+    /// including whatever this row started life with before corroboration
+    /// existed — means unproven. There is no third state: trust is earned,
+    /// never assigned by default.
+    pub trust: String,
 }
 
 impl Check {
@@ -88,7 +94,7 @@ impl Store {
     pub fn live_checks(&self) -> Result<Vec<Check>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, insight_id, label, asks, proposition_fp, kind, spec_json, host_scope,
-                    retired_at, substrate_fp, reads_json, site_line
+                    retired_at, substrate_fp, reads_json, site_line, trust
                FROM checks
               WHERE retired_at IS NULL
               ORDER BY id",
@@ -107,6 +113,7 @@ impl Store {
                 r.get::<_, Option<String>>(9)?,
                 r.get::<_, String>(10)?,
                 r.get::<_, Option<i64>>(11)?,
+                r.get::<_, String>(12)?,
             ))
         })?;
 
@@ -125,6 +132,7 @@ impl Store {
                 substrate_fp,
                 reads_json,
                 site_line,
+                trust,
             ) = row?;
             // A row whose kind or spec no longer parses is SKIPPED, not
             // guessed at. Inventing a shape for it would put a fabricated
@@ -146,6 +154,7 @@ impl Store {
                 substrate_fp,
                 reads,
                 site_line,
+                trust,
             });
         }
         Ok(out)

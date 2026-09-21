@@ -207,14 +207,13 @@ pub fn render(entries: &[Entry], checked: &str, head: &str) -> String {
 /// Gather one note's live checks into the entries the block reports, reading
 /// each check's latest state in THIS device's lane.
 ///
-/// Trust is [`Trust::Unproven`] for every entry, and that is not a
-/// placeholder: THE-LOOP §5 makes a check `trusted` only by corroboration —
-/// running it at the commit its line entered the file and finding it held
-/// then — or by a person accepting it. Neither path exists yet, so no check
-/// in this ledger has earned `trusted`, and reporting one as stale or
-/// violated would assert crag has established something it has not. Until
-/// corroboration lands, the block honestly says so: every check lands in
-/// the unproven group, whatever its state.
+/// Trust comes straight from the stored `trust` column — `Trust::Trusted`
+/// only for the literal value `"trusted"`, which nothing sets except
+/// [`crate::record::mark_trusted`] after Corroborate finds a check held when
+/// its rule was written. Everything else, including whatever a row started
+/// life with before corroboration existed, reads as unproven. There is no
+/// default that grants trust; it is earned once, per check, and stays until
+/// corroboration is asked again.
 pub fn entries_for(
     store: &crate::store::Store,
     note_id: i64,
@@ -235,11 +234,16 @@ pub fn entries_for(
             // an absence of asking.
             None => Verdict::Unproven,
         };
+        let trust = if check.trust == "trusted" {
+            Trust::Trusted
+        } else {
+            Trust::Unproven
+        };
         out.push(Entry {
             line: check.site_line.unwrap_or(0) as usize,
             claim: check.asks.clone(),
             verdict,
-            trust: Trust::Unproven,
+            trust,
             judged: !check.kind.is_readable(),
             found: None,
             note: None,
