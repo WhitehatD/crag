@@ -94,28 +94,15 @@ impl Kind {
     }
 
     /// Whether reading this crosses to another host — the other half of the
-    /// `is_local_read` split, and the two together cover every readable kind
-    /// that reads the world. `session` is neither: it reads crag's own tool
-    /// log, and is answered at session start rather than on delivery. Never a
-    /// check crag cannot ask at all (`command_output`/`judged`).
+    /// `is_local_read` split; the two together cover every kind that reads the
+    /// world. `session` is neither: it reads crag's own tool log and is
+    /// answered at session start.
     ///
-    /// THE-LOOP §5 says this kind should refresh on its own published
-    /// cadence — a genuinely explicit ask, session start, never an
-    /// unattended per-turn one — rather than on every delivery, because a
-    /// network read costs someone else's latency and rate limit and writes
-    /// noise into someone else's audit log. That cadence is NOT implemented
-    /// anywhere yet: every DELIVERY site (`deliver_checks`,
-    /// `deliver_checks_locked` — session-start reconcile and recall) filters
-    /// to `is_local_read` alone. The two exceptions are not delivery: `crag
-    /// refresh` is a manual command that asks any readable kind on request,
-    /// and `/reconcile` applies no kind filter at all but is unreachable for
-    /// a remote check in practice — it selects by git-diff path
-    /// intersection, and a port/http check's `reads` name a host, not a
-    /// path. This predicate exists so the split has a name, not because a
-    /// delivery site reads it. An attempt to wire it into the harness prompt
-    /// hook's automatic recall was reverted after verification measured 60
-    /// outbound requests for 60 delivered turns against the real corpus,
-    /// including live SSH probes.
+    /// A remote read is never asked on delivery. Delivery runs on every user
+    /// turn, and a network read on every turn costs someone else's latency and
+    /// rate limit and writes into someone else's audit log; delivery sites
+    /// filter to `is_local_read`. A remote check is asked by `crag refresh`,
+    /// on request.
     pub fn is_remote_read(self) -> bool {
         matches!(self, Kind::Port | Kind::Http)
     }

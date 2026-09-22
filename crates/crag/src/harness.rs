@@ -1073,13 +1073,10 @@ fn register_mcp_json(
     // launches the bridge, the bridge talks to the daemon, never the harness
     // to the daemon directly.
     //
-    // UPDATE command/args on an existing entry rather than replacing it
-    // wholesale — an older registration (or the harness's own trust store)
-    // may carry keys this function knows nothing about, and overwriting the
-    // whole object would silently drop them. Found live: a prior Python-era
-    // registration here carried an `env` table AND a per-tool
-    // `tools.recall.approval_mode = "approve"` — a TRUST setting, not
-    // incidental data — and a wholesale replace deleted it silently.
+    // Update command/args on an existing entry rather than replacing it: an
+    // existing registration may carry keys this function knows nothing
+    // about — an `env` table, a per-tool `approval_mode`, which is a trust
+    // setting — and replacing the whole object would drop them silently.
     let entry = servers
         .as_object_mut()
         .unwrap()
@@ -1150,11 +1147,9 @@ fn register_mcp_toml(
         );
     };
 
-    // UPDATE command/args on an existing entry rather than replacing it —
-    // see register_mcp_json's comment for the exact live incident this
-    // guards against (a Python-era `[mcp_servers.crag.tools.recall]
-    // approval_mode = "approve"` — a trust setting — silently deleted by a
-    // wholesale replace).
+    // Update command/args on an existing entry rather than replacing it, for
+    // the reason register_mcp_json gives: keys this function does not know,
+    // trust settings among them, survive.
     if servers.get(leaf).is_none() {
         servers.insert(leaf, toml_edit::table());
     }
@@ -1844,12 +1839,8 @@ mod tests {
 
     #[test]
     fn codexs_toml_mcp_registration_reports_a_dangling_binary_same_as_claudes_json_one() {
-        // The real, live incident this guards: ~/.codex/config.toml carried
-        // `[mcp_servers.crag]` pointing at the Python bridge, deleted when
-        // the Python plane was retired. Before mcp_format/mcp_key existed,
-        // Codex's Dialect had mcp_config: None, so this reported "no
-        // established registration shape" — crag declining to know, while
-        // the actual dead entry sat unrecognised in the real file.
+        // A TOML registration pointing at a binary that no longer exists is
+        // reported as dangling, exactly as a JSON one is.
         let home = tmphome("codex-mcp-toml");
         let exe = home.join("crag.exe");
         std::fs::write(&exe, b"binary").unwrap();

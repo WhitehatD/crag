@@ -1,20 +1,17 @@
-//! The daemon — five calls.
+//! The daemon — the one process that writes the ledger.
 //!
-//! The Python engine this replaces serves 69 routes. §8 defines five, and the
-//! difference is not an optimisation: everything else was built to serve a
-//! model the design retired — verdicts, confidence, promotion, decay, triage
-//! queues. None of it is ported. The funeral happens by omission.
+//! The agent-facing calls are §8's five (`save`, `attach`, `recall`, `report`,
+//! `retire`) and §9's instruction-file operations (`scan`, `propose`,
+//! `explain`). Every write goes through one connection behind one mutex, which
+//! is what keeps each lane's sequence numbers contiguous.
 //!
-//! `/health` is the sixth and is not a call: it is how another process asks
-//! which ledger this one has open, so two engines never write to the same lane.
+//! `/health` is not a call: it is how another process asks which ledger this
+//! one has open, so two engines never write to the same lane.
 //!
-//! `/reconcile` is the seventh and is not agent-facing either: it is how a
-//! `session-start` hook asks its git-triggered checks and advances the
-//! watermark. That write needs the same seq-allocating mutex every report
-//! does, so a hook cannot do it by opening its own connection the way
-//! `post-tool` opens one for the working set — a hook racing the daemon on
-//! `check_results` is the exact hazard `crag refresh` refuses to run into a
-//! live-served ledger for.
+//! `/reconcile` is not agent-facing either: it is how a `session-start` hook
+//! asks its git-triggered checks, answers the previous session's `session`
+//! checks, and advances the watermark. Those writes need the same mutex every
+//! report does, so a hook cannot make them through a connection of its own.
 
 use anyhow::Result;
 use axum::extract::State;

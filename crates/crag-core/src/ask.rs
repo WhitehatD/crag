@@ -81,13 +81,10 @@ pub fn record(
     result: &CheckResult,
     session: &Session,
 ) -> Result<Recorded> {
-    // THE EXISTING LANE, whatever it is called. A lane is minted once and then
-    // FOUND — its binding is whatever was recorded when this check was first
-    // bound, including the labels an older engine used. Recomputing a binding
-    // from the project mints a second lane beside the first and restarts the
-    // comparison at baseline: measured once as 129 new lanes and 43 extra
-    // baselines across 200 checks. Only a check with no lane at all gets one,
-    // bound to the checkout its project resolves to.
+    // The existing lane, whatever its binding is called. A lane is minted once
+    // and then found: recomputing a binding would mint a second lane beside
+    // the first and restart the comparison at a first look. Only a check with
+    // no lane at all gets one, bound to the checkout its project resolves to.
     let binding = Binding {
         existing: store.lanes_for(check.id)?.first().map(|l| l.id),
         desc: crate::standing_binding(

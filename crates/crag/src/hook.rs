@@ -1235,9 +1235,8 @@ mod tests {
 
     #[test]
     fn a_process_correction_gets_the_wider_budget_before_it_is_marked_cut() {
-        // The exact incident this guards against: #4918 was cut at 240 chars,
-        // mid-sentence, well before its operative instruction. A feedback
-        // note of the same length must render whole, with no marker at all.
+        // A correction's operative instruction is often past the default
+        // budget. A feedback note of this length renders whole, unmarked.
         let content = "x".repeat(DEFAULT_PREVIEW_CHARS + 50);
         let feedback_line = preview_line(3, None, "feedback", &content);
         assert!(!feedback_line.contains("TRUNCATED"));
@@ -1445,10 +1444,9 @@ mod tests {
 
     #[test]
     fn an_mcp_calls_project_argument_registers_a_working_set_row() {
-        // The gap #4903 found: a memory-only MCP call touches no file, so it
-        // never expanded a session's working set at all. Claude Code's
-        // PostToolUse payload for such a call carries the project it argued
-        // with — this is the only signal that kind of call gives.
+        // A memory-only MCP call touches no file. Claude Code's PostToolUse
+        // payload for it carries the project it argued with — the only
+        // signal that kind of call gives about where it reached.
         let db = never_answered_ledger("mcp-project");
         let store = Store::open_readonly(&db).unwrap();
         let roots = DeviceRoots::load(None);
@@ -1549,10 +1547,9 @@ mod tests {
 
     #[test]
     fn a_workspace_directory_stands_in_every_project_beneath_it() {
-        // Codex's real shape: the session's cwd is one level ABOVE every
-        // checkout, so cwd is not a repository and the old code returned
-        // None before consulting the roots registry at all — no recall, no
-        // digest, nothing, for the whole session.
+        // Codex's shape: the session's cwd is one level above every
+        // checkout, so cwd is not itself a repository, and every known
+        // project beneath it is where the session stands.
         let db = never_answered_ledger("workspace");
         let workspace = db.parent().unwrap().join("workspace");
         let alpha = workspace.join("alpha");

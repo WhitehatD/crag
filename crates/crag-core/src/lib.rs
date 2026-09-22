@@ -1,22 +1,18 @@
 //! crag-core — the ledger of questions asked about the world, the readers that
 //! ask them again, and the replies that came back.
 //!
-//! A check never proves or refutes anything. It reads the world, records the
-//! reply verbatim, and diffs it against the previous reply next time it is
-//! asked. crag reads, or the agent answers and crag keeps the answer; there is
-//! no third outcome and no verdict anywhere.
+//! A check reads the world and records the reply verbatim. Two things are
+//! derived from what it recorded, and nothing else: whether the world looks as
+//! it did last time ([`reply::State`]), and whether the claim holds
+//! ([`reply::Verdict`]) — a pure function of the latest reading, the check's
+//! kind and its declared polarity ([`spec::Expect`]), the same for every check.
+//! crag reads, or the agent answers and crag keeps the answer.
 //!
-//! Three capabilities this crate deliberately does NOT have, and their absence
-//! is the design (THE-LOOP §4, §14):
+//! Three capabilities this crate deliberately does not have (THE-LOOP §4):
 //!
-//! * it never RUNS a command a note supplied — that is the agent's
-//! * it never DECIDES a judgment — that is the agent's; crag owns no model
-//! * it never CONCLUDES BY OPINION — [`reply::Verdict`] exists, and reads as
-//!   pass/fail, but it is a pure function of a reply already recorded against
-//!   a polarity already declared ([`spec::Expect`]), computed the same way
-//!   for every check with no exception crag decided on its own. The
-//!   distinction is not the word "verdict" — it is whether anything here ever
-//!   WEIGHED something, and nothing does.
+//! * it never runs a command a note supplied — that is the agent's
+//! * it never decides a judgment — that is the agent's; crag owns no model
+//! * it never weighs anything: every verdict is the table in THE-LOOP §3
 
 pub mod ask;
 pub mod author;

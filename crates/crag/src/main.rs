@@ -2,8 +2,8 @@
 //!
 //! The device is a place to stand. Standing there, crag can ask a file what it
 //! says, a repo what it recorded, a port whether anything answers. It asks
-//! again when the ground moves under a question, and puts the diff — never a
-//! verdict — in front of the agent while it is standing exactly there.
+//! again when the ground moves under a question, and writes whether each rule
+//! still holds into the instruction file the agent reads while standing there.
 
 mod check;
 mod daemon;
@@ -224,15 +224,6 @@ fn identity(argv: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Recompute every stored fingerprint and report where the two authorings
-/// disagree.
-///
-/// `proposition_fp` names the question and `substrate_fp` names what the answer
-/// rests on. Both were stamped by the Python authoring path, and the gate that
-/// decides when a check is asked again compares against them. If this engine
-/// computed either differently, every check in the corpus would silently
-/// detach from its own history — so this is checked against the ledger rather
-/// than against itself.
 /// Give relative-path checks the project their note was saved under.
 ///
 /// A one-time repair for checks authored before `attach` stamped this in. A
@@ -704,6 +695,14 @@ fn is_lane_token(desc: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Recompute every stored fingerprint and report where it disagrees with the
+/// one the ledger holds.
+///
+/// `proposition_fp` names the question and `substrate_fp` names what the answer
+/// rests on, and the gate that decides when a check is asked again compares
+/// against the stored values. A fingerprint computed differently from the one
+/// stored detaches a check from its own history, so this compares against the
+/// ledger rather than against itself.
 fn fingerprint(argv: &[String]) -> Result<()> {
     let args = parse_args(argv)?;
     let store = Store::open_readonly(&args.db)?;
@@ -771,7 +770,7 @@ fn fingerprint(argv: &[String]) -> Result<()> {
 /// two engines appending to one lane would interleave sequence numbers from
 /// two different ideas of what the previous reply was, and the comparison
 /// that makes this whole system work is `reply[n]` against `reply[n-1]` in
-/// one lane. Point it at a copy until the Python daemon is retired.
+/// one lane. With a daemon running, it is the daemon that asks.
 fn refresh(argv: &[String]) -> Result<()> {
     let args = parse_args(argv)?;
     let mut limit = usize::MAX;
@@ -870,11 +869,9 @@ fn is_the_live_ledger(db: &Path) -> Result<bool> {
 /// checked out at different revisions and each has its own "since when". A
 /// renamed directory keeps its watermark exactly as it keeps its lane.
 ///
-/// This reads and reports; it does not advance the watermark, because advancing
-/// it is a write and the Python daemon still owns the write path. When this
-/// binary takes that path over, the advance happens here — on every
-/// reconciliation that observed a real HEAD, whether or not anything
-/// intersected a check, so the comparison window never silently grows.
+/// This reads and reports and never advances the watermark: advancing it is
+/// the daemon's, through `/reconcile`, which a session-start hook drives. This
+/// command shows what that reconciliation would select.
 fn reconcile(argv: &[String]) -> Result<()> {
     let mut db = None;
     let mut project = None;
@@ -1146,8 +1143,8 @@ fn parity(argv: &[String]) -> Result<()> {
         asked += 1;
         *counts.entry(result.outcome.as_str()).or_default() += 1;
 
-        // The state each lane WOULD record. Read-only: the Python daemon owns
-        // the write path until this one passes parity.
+        // The state each lane WOULD record. Read-only: parity asks and
+        // compares, it never writes.
         let lanes = store.lanes_for(check.id)?;
         let state = match lanes.first() {
             Some(lane) => {
