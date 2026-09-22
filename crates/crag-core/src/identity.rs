@@ -164,15 +164,23 @@ pub fn lane_binding(project_root: Option<&Path>) -> String {
     token
 }
 
-/// Make `.crag/` self-ignoring regardless of what the host project's own
-/// `.gitignore` covers. Never overwrites an existing file — a project may
-/// already manage this directory's ignore rules its own way — and never touches
-/// the project's top-level `.gitignore`.
-fn ensure_self_ignoring(crag_dir: &Path) {
+/// Keep this checkout's lane token out of git, whatever the host project's own
+/// `.gitignore` covers. Only the token is ignored: `.crag/` also holds
+/// `checks.json`, which is committed (see [`crate::manifest`]). A `.gitignore`
+/// already naming the token is left alone; one that does not gains the line,
+/// and nothing else in it changes except an ignore-everything `*`, which would
+/// hide `checks.json` too. The project's top-level `.gitignore` is never
+/// touched.
+pub(crate) fn ensure_self_ignoring(crag_dir: &Path) {
     let ignore = crag_dir.join(".gitignore");
-    if !ignore.exists() {
-        let _ = std::fs::write(ignore, "*\n");
+    let current = std::fs::read_to_string(&ignore).unwrap_or_default();
+    let kept: Vec<&str> = current.lines().filter(|l| l.trim() != "*").collect();
+    if kept.iter().any(|l| l.trim() == LANE_FILE) && kept.len() == current.lines().count() {
+        return;
     }
+    let mut next: Vec<&str> = kept.into_iter().filter(|l| l.trim() != LANE_FILE).collect();
+    next.push(LANE_FILE);
+    let _ = std::fs::write(ignore, next.join("\n") + "\n");
 }
 
 /// A random, path-agnostic vantage token.
@@ -393,9 +401,29 @@ mod tests {
         let second = lane_binding(Some(&dir));
         assert_eq!(first, second, "the persisted token IS the identity");
 
-        // And the directory hides itself from the host repository.
+        // The token hides itself from the host repository; checks.json,
+        // beside it, does not.
         let ignore = dir.join(LANE_DIR).join(".gitignore");
-        assert_eq!(std::fs::read_to_string(ignore).unwrap(), "*\n");
+        assert_eq!(std::fs::read_to_string(ignore).unwrap(), "lane\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_ignore_everything_rule_is_narrowed_to_the_lane_token() {
+        let dir = std::env::temp_dir().join(format!("crag-lane-narrow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(LANE_DIR)).unwrap();
+        let ignore = dir.join(LANE_DIR).join(".gitignore");
+        std::fs::write(&ignore, "*\n").unwrap();
+        ensure_self_ignoring(&dir.join(LANE_DIR));
+        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), "lane\n");
+        std::fs::write(&ignore, "scratch/\n").unwrap();
+        ensure_self_ignoring(&dir.join(LANE_DIR));
+        assert_eq!(
+            std::fs::read_to_string(&ignore).unwrap(),
+            "scratch/\nlane\n",
+            "a project's own lines are kept"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

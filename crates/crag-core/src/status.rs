@@ -24,7 +24,8 @@ pub enum Trust {
     Unproven,
 }
 
-/// One check, as the block reports it.
+/// One check at one line it is stated on, as the block reports it.
+#[derive(Debug, Clone)]
 pub struct Entry {
     pub line: usize,
     pub claim: String,
@@ -121,6 +122,7 @@ fn group_by_cause<'a>(stale: &[&'a Entry]) -> Vec<(&'a str, Vec<usize>)> {
         .map(|cause| {
             let mut lines = by_cause.remove(cause).unwrap();
             lines.sort_unstable();
+            lines.dedup();
             (cause, lines)
         })
         .collect()
@@ -157,27 +159,37 @@ pub fn render(entries: &[Entry], checked: &str, head: &str) -> String {
     let mut violated = Vec::new();
     let mut unproven = Vec::new();
     let mut judged = Vec::new();
-    let mut elsewhere = 0usize;
-    let mut holds = 0usize;
+    let mut hidden = Vec::new();
+    let mut away = Vec::new();
 
     for e in entries {
         match group_of(e) {
-            Group::Hidden => holds += 1,
+            Group::Hidden => hidden.push(e),
             Group::Stale => stale.push(e),
             Group::Violated => violated.push(e),
             Group::Unproven => unproven.push(e),
             Group::Judged => judged.push(e),
-            Group::NotAnsweredHere => elsewhere += 1,
+            Group::NotAnsweredHere => away.push(e),
         }
     }
 
+    // Counts are of LINES: a rule is a line of the file, so a line stating two
+    // checks is one rule and a check stated on three lines is three.
+    let lines_in = |es: &[&Entry]| {
+        let mut l: Vec<usize> = es.iter().map(|e| e.line).collect();
+        l.sort_unstable();
+        l.dedup();
+        l.len()
+    };
+    let rules = lines_in(&entries.iter().collect::<Vec<_>>());
+    let holds = lines_in(&hidden);
+    let elsewhere = lines_in(&away);
     let mut out = format!(
-        "crag · {} rules · {holds} hold · {} stale · {} violated · {} unproven · {} judged · checked {checked} · HEAD {head}\n",
-        entries.len(),
-        stale.len(),
-        violated.len(),
-        unproven.len(),
-        judged.len(),
+        "crag · {rules} rules · {holds} hold · {} stale · {} violated · {} unproven · {} judged · checked {checked} · HEAD {head}\n",
+        lines_in(&stale),
+        lines_in(&violated),
+        lines_in(&unproven),
+        lines_in(&judged),
     );
 
     // §6: "When everything holds the block is one line."
@@ -253,21 +265,29 @@ pub fn entries_for(
     let lines = current_lines(store, note_id, file.text)?;
     let mut out = Vec::new();
     for check in store.live_checks_for(note_id)? {
-        let Some(&line) = lines.get(&check.id) else {
+        let Some(at) = lines.get(&check.id) else {
             continue;
         };
-        out.push(entry_for(store, &check, device, line, Some(file.root))?);
+        // One entry per line the claim is stated on: the verdict is the
+        // check's, and every line stating it is read by the agent.
+        let entry = entry_for(store, &check, device, at[0], Some(file.root))?;
+        for &line in at {
+            out.push(Entry {
+                line,
+                ..entry.clone()
+            });
+        }
     }
-    out.sort_by_key(|e| e.line);
+    out.sort_by(|a, b| (a.line, &a.claim).cmp(&(b.line, &b.claim)));
     Ok(out)
 }
 
-/// Each live check's current line in `text`, the file `note_id` stands for.
+/// Every line each live check is stated on in `text`, the file `note_id` stands for.
 pub fn current_lines(
     store: &crate::store::Store,
     note_id: i64,
     text: &str,
-) -> anyhow::Result<std::collections::HashMap<i64, usize>> {
+) -> anyhow::Result<std::collections::HashMap<i64, Vec<usize>>> {
     let sites = crate::site::sites_for_note(store.conn(), note_id)?;
     let sections = crate::section::split(text);
     Ok(crate::site::current_lines(&sites, &sections, text))
@@ -329,12 +349,13 @@ pub fn entry_for(
         } else {
             "changed"
         };
-        let cause = match (root, check.spec.str("path")) {
-            (Some(root), Some(target)) if check.kind.reads_a_path() => {
+        let cause = match root {
+            Some(root) if check.kind.reads_a_path() => {
                 let held_after = store.last_held_on_device(check, device)?;
                 crate::cause::attribute(
                     root,
-                    target,
+                    check.kind,
+                    &check.spec,
                     corroboration.as_ref().and_then(|c| c.commit()),
                     held_after.as_deref(),
                 )

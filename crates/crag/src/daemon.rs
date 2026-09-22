@@ -736,6 +736,8 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
                 kind: draft.kind,
                 spec,
                 line: v.line,
+                reads: draft.reads,
+                label: draft.label,
             });
         }
     }
@@ -794,8 +796,8 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
                 claim: p.claim,
                 kind: p.kind,
                 spec: p.spec,
-                label: None,
-                reads: Vec::new(),
+                label: p.label,
+                reads: p.reads,
             };
             match crag_core::attach(&conn, note_id, &draft, Some(&app.device), &resolve, None) {
                 Ok(id) => {
@@ -965,8 +967,7 @@ async fn explain(State(app): State<App>, Json(body): Json<ExplainIn>) -> impl In
             .and_then(|text| {
                 crag_core::status::current_lines(&store, check.insight_id, &text)
                     .ok()?
-                    .get(&check.id)
-                    .copied()
+                    .remove(&check.id)
             }),
         _ => None,
     };
@@ -975,7 +976,7 @@ async fn explain(State(app): State<App>, Json(body): Json<ExplainIn>) -> impl In
         &store,
         check,
         &app.device,
-        line.unwrap_or(0),
+        line.as_ref().and_then(|l| l.first().copied()).unwrap_or(0),
         root.as_deref(),
     ) {
         Ok(e) => e,
@@ -983,7 +984,7 @@ async fn explain(State(app): State<App>, Json(body): Json<ExplainIn>) -> impl In
     };
     let group = crag_core::status::group_of(&entry);
     let site = if from_file {
-        serde_json::json!({ "path": path, "line": line })
+        serde_json::json!({ "path": path, "lines": line.unwrap_or_default() })
     } else {
         serde_json::json!({ "note": check.insight_id })
     };
@@ -2082,7 +2083,7 @@ mod tests {
             "corroborated, and the target contains the pattern on its first reading"
         );
         assert_eq!(resp["site"]["path"], "AGENTS.md");
-        assert_eq!(resp["site"]["line"], 2);
+        assert_eq!(resp["site"]["lines"], serde_json::json!([2]));
         assert_eq!(resp["corroboration"]["outcome"], "held_then");
         assert!(resp["corroboration"]["commit"].as_str().unwrap().len() >= 7);
     }

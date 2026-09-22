@@ -1,18 +1,57 @@
-//! Which commit likely made a claim stop holding.
+//! Which commit made a claim stop holding.
 //!
-//! THE-LOOP §5: "When a state changes, crag records the commits that touched
-//! the target since the last HOLDS — candidates, not the cause. It names a
-//! cause only when exactly one commit touched the target and the state
-//! flipped across it."
+//! THE-LOOP §5: crag records the commits that touched the target since the
+//! claim last held — candidates, not the cause — and names a cause only when
+//! the state flipped across exactly one of them: the claim held at that
+//! commit's parent and does not at the commit. For a kind that can read the
+//! past that is asked directly, so a directory touched by thirty commits
+//! still names the one that deleted it.
 //!
-//! "Since" is the most recent evidence that the claim held: the last reading
-//! on this device whose verdict was HOLDS, bounded below by the commit
-//! Corroborate found the rule held at. Candidates are the commits after that
-//! point whose diff touches the check's target.
+//! "Since" is the most recent evidence that the claim held: the commit
+//! Corroborate found the rule held at, narrowed by the last reading on this
+//! device that held.
 
 use crate::identity::git;
-use crate::past::short;
+use crate::past::{read_at, short};
+use crate::reply::{verdict, PreviousResult, Verdict};
+use crate::spec::{Kind, Spec};
 use std::path::Path;
+
+/// How many candidate commits are examined for the flip, newest first.
+const FLIP_SEARCH_LIMIT: usize = 64;
+
+/// Whether the claim holds at `commit`, when that can be read.
+fn holds_at(repo: &Path, commit: &str, kind: Kind, spec: &Spec) -> Option<bool> {
+    let r = read_at(repo, commit, kind, spec)?;
+    let reading = PreviousResult {
+        outcome: r.outcome,
+        reply: r.reply,
+    };
+    match verdict(kind, spec, Some(&reading), None) {
+        Verdict::Holds => Some(true),
+        Verdict::NotHere | Verdict::Unproven => None,
+        _ => Some(false),
+    }
+}
+
+/// The newest commit among `candidates` (newest first) at which the claim
+/// does not hold while it held at the commit's first parent.
+fn flip_among(
+    repo: &Path,
+    candidates: &[(String, String)],
+    kind: Kind,
+    spec: &Spec,
+) -> Option<(String, String)> {
+    for (commit, subject) in candidates.iter().take(FLIP_SEARCH_LIMIT) {
+        if holds_at(repo, commit, kind, spec) != Some(false) {
+            continue;
+        }
+        if holds_at(repo, &format!("{commit}^"), kind, spec) == Some(true) {
+            return Some((commit.clone(), subject.clone()));
+        }
+    }
+    None
+}
 
 /// One stale check's attribution, as §6's STALE group prints it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,16 +81,17 @@ impl Cause {
     }
 }
 
-/// Attribute a change in `target` (repo-relative) inside the repository at
-/// `repo`, after the commit `held_at` and — when known — after the instant
-/// `held_after` (an ISO timestamp of the last reading that held).
+/// Attribute the check's current failure to a commit in the repository at
+/// `repo`, searching after the commit `held_at` and — when known — after the
+/// instant `held_after` (an ISO timestamp of the last reading that held).
 pub fn attribute(
     repo: &Path,
-    target: &str,
+    kind: Kind,
+    spec: &Spec,
     held_at: Option<&str>,
     held_after: Option<&str>,
 ) -> Cause {
-    let Some(since) = held_at else {
+    let (Some(since), Some(target)) = (held_at, spec.str("path")) else {
         return Cause::Unknown;
     };
     let target = target.trim_start_matches("./").trim_end_matches('/');
@@ -69,20 +109,27 @@ pub fn attribute(
     let Some(out) = git(repo, &argv) else {
         return Cause::Unknown;
     };
-    let commits: Vec<(&str, &str)> = out.lines().filter_map(|l| l.split_once('\t')).collect();
+    let commits: Vec<(String, String)> = out
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(c, s)| (c.to_string(), s.to_string()))
+        .collect();
+    if commits.is_empty() {
+        let dirty = git(repo, &["status", "--porcelain", "--", target])
+            .is_some_and(|s| !s.trim().is_empty());
+        return if dirty {
+            Cause::Uncommitted
+        } else {
+            Cause::Unknown
+        };
+    }
+    if let Some((commit, subject)) = flip_among(repo, &commits, kind, spec) {
+        return Cause::Likely { commit, subject };
+    }
     match commits.as_slice() {
-        [] => {
-            let dirty = git(repo, &["status", "--porcelain", "--", target])
-                .is_some_and(|s| !s.trim().is_empty());
-            if dirty {
-                Cause::Uncommitted
-            } else {
-                Cause::Unknown
-            }
-        }
         [(commit, subject)] => Cause::Likely {
-            commit: (*commit).to_string(),
-            subject: (*subject).to_string(),
+            commit: commit.clone(),
+            subject: subject.clone(),
         },
         many => Cause::Candidates {
             count: many.len(),
@@ -125,6 +172,10 @@ mod tests {
         run(dir, &["rev-parse", "HEAD"])
     }
 
+    fn path(p: &str) -> Spec {
+        Spec(serde_json::json!({ "path": p }))
+    }
+
     fn repo(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("crag-cause-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -144,7 +195,7 @@ mod tests {
         std::fs::remove_file(dir.join("bin/tool.js")).unwrap();
         commit(&dir, "retire the tool");
 
-        let cause = attribute(&dir, "bin/tool.js", Some(&held), None);
+        let cause = attribute(&dir, Kind::Path, &path("bin/tool.js"), Some(&held), None);
         match &cause {
             Cause::Likely { subject, .. } => assert_eq!(subject, "retire the tool"),
             other => panic!("{other:?}"),
@@ -153,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn several_commits_are_candidates_not_a_cause() {
+    fn among_several_commits_the_one_the_claim_flipped_across_is_named() {
         let dir = repo("many");
         std::fs::write(dir.join("bin/tool.js"), "a").unwrap();
         let held = commit(&dir, "add");
@@ -161,8 +212,41 @@ mod tests {
         commit(&dir, "edit");
         std::fs::remove_file(dir.join("bin/tool.js")).unwrap();
         commit(&dir, "delete");
+        match attribute(&dir, Kind::Path, &path("bin/tool.js"), Some(&held), None) {
+            Cause::Likely { subject, .. } => assert_eq!(subject, "delete"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pattern_removed_among_other_edits_is_attributed_to_its_removal() {
+        let dir = repo("pattern");
+        std::fs::write(dir.join("ci.yml"), "jobs:\n  no-cross-imports:\n  test:\n").unwrap();
+        let held = commit(&dir, "add ci");
+        std::fs::write(dir.join("ci.yml"), "jobs:\n  test:\n").unwrap();
+        commit(&dir, "drop the import guard");
+        std::fs::write(dir.join("ci.yml"), "jobs:\n  test:\n  lint:\n").unwrap();
+        commit(&dir, "add lint");
+        let spec = Spec(serde_json::json!({"path": "ci.yml", "pattern": "no-cross-imports"}));
+        match attribute(&dir, Kind::FileContains, &spec, Some(&held), None) {
+            Cause::Likely { subject, .. } => assert_eq!(subject, "drop the import guard"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn edits_that_never_flipped_the_claim_are_only_candidates() {
+        let dir = repo("noflip");
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        let held = commit(&dir, "add");
+        std::fs::write(dir.join("a.txt"), "y").unwrap();
+        commit(&dir, "edit one");
+        std::fs::write(dir.join("a.txt"), "z").unwrap();
+        commit(&dir, "edit two");
+        // The claim reads `pattern: q`, which never matched at any commit.
+        let spec = Spec(serde_json::json!({"path": "a.txt", "pattern": "q"}));
         assert!(matches!(
-            attribute(&dir, "bin/tool.js", Some(&held), None),
+            attribute(&dir, Kind::FileContains, &spec, Some(&held), None),
             Cause::Candidates { count: 2, .. }
         ));
     }
@@ -174,7 +258,7 @@ mod tests {
         let held = commit(&dir, "add");
         std::fs::remove_file(dir.join("bin/tool.js")).unwrap();
         assert_eq!(
-            attribute(&dir, "bin/tool.js", Some(&held), None),
+            attribute(&dir, Kind::Path, &path("bin/tool.js"), Some(&held), None),
             Cause::Uncommitted
         );
     }
@@ -182,7 +266,10 @@ mod tests {
     #[test]
     fn without_a_point_it_held_there_is_no_attribution() {
         let dir = repo("unknown");
-        assert_eq!(attribute(&dir, "bin/tool.js", None, None), Cause::Unknown);
+        assert_eq!(
+            attribute(&dir, Kind::Path, &path("bin/tool.js"), None, None),
+            Cause::Unknown
+        );
     }
 
     #[test]
@@ -195,7 +282,7 @@ mod tests {
         std::fs::write(dir.join("keep"), "k").unwrap();
         commit(&dir, "retire bin/");
         assert!(matches!(
-            attribute(&dir, "bin/", Some(&held), None),
+            attribute(&dir, Kind::Path, &path("bin/"), Some(&held), None),
             Cause::Likely { .. }
         ));
     }

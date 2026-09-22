@@ -49,6 +49,10 @@ pub struct Proposed {
     pub expect: Expect,
     /// The line this proposal came from, for `site` — never for identity.
     pub line: usize,
+    /// What a check crag cannot read itself depends on; carried to `attach`
+    /// unchanged and never part of identity.
+    pub reads: Vec<String>,
+    pub label: Option<String>,
 }
 
 /// One check as it already exists, from whichever store holds it. `content_id`
@@ -194,6 +198,8 @@ mod tests {
             spec: s,
             expect: Expect::Present,
             line: 90,
+            reads: Vec::new(),
+            label: None,
         }];
         let out = reconcile(existing, proposed);
         assert_eq!(out.kept.len(), 1);
@@ -213,6 +219,8 @@ mod tests {
                 spec: spec(r#"{"path":"x"}"#),
                 expect: Expect::Present,
                 line: 5,
+                reads: Vec::new(),
+                label: None,
             }],
         );
         assert_eq!(out.admitted.len(), 1);
@@ -255,6 +263,8 @@ mod tests {
                 spec: s,
                 expect: Expect::Present,
                 line: 200, // far from wherever it used to be
+                reads: Vec::new(),
+                label: None,
             }],
         );
         assert_eq!(out.kept.len(), 1);
@@ -273,6 +283,8 @@ mod tests {
                     spec: s.clone(),
                     expect: Expect::Present,
                     line: 1,
+                    reads: Vec::new(),
+                    label: None,
                 },
                 Proposed {
                     claim: "x exists".into(),
@@ -280,6 +292,8 @@ mod tests {
                     spec: s,
                     expect: Expect::Present,
                     line: 40,
+                    reads: Vec::new(),
+                    label: None,
                 },
             ],
         );

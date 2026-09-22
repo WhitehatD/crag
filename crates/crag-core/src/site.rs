@@ -45,15 +45,16 @@ pub fn sites_for_note(conn: &Connection, note_id: i64) -> Result<Vec<Site>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// The line each check is stated on in the file as it stands, 1-based.
+/// Every line each check is stated on in the file as it stands, 1-based,
+/// ascending.
 ///
 /// A site whose section still hashes the same resolves exactly. A site whose
-/// section has changed since it was extracted falls back to the first line
-/// whose text is identical to the text it was extracted from — an edit
-/// elsewhere in that section leaves the line itself findable. A check none
-/// of whose sites resolve either way is absent from the map: its line is no
-/// longer in the file.
-pub fn current_lines(sites: &[Site], sections: &[Section], text: &str) -> HashMap<i64, usize> {
+/// section has changed since it was extracted falls back to the line whose
+/// text is identical to the text it was extracted from — an edit elsewhere in
+/// that section leaves the line itself findable. A check none of whose sites
+/// resolve either way is absent from the map: its line is no longer in the
+/// file.
+pub fn current_lines(sites: &[Site], sections: &[Section], text: &str) -> HashMap<i64, Vec<usize>> {
     let by_hash: HashMap<&str, &Section> = sections.iter().map(|s| (s.hash.as_str(), s)).collect();
     let owned: HashSet<usize> = sections
         .iter()
@@ -61,33 +62,29 @@ pub fn current_lines(sites: &[Site], sections: &[Section], text: &str) -> HashMa
         .collect();
     let file_lines: Vec<&str> = text.lines().collect();
 
-    let mut out: HashMap<i64, usize> = HashMap::new();
-    let mut by_text: Vec<&Site> = Vec::new();
+    let mut out: HashMap<i64, Vec<usize>> = HashMap::new();
     for site in sites {
-        match by_hash
+        let exact = by_hash
             .get(site.section_hash.as_str())
             .and_then(|s| s.lines.get(site.line_offset))
-        {
-            Some(&line) => {
-                out.entry(site.check_id)
-                    .and_modify(|l| *l = (*l).min(line))
-                    .or_insert(line);
+            .copied();
+        let line = exact.or_else(|| {
+            if site.line_text.trim().is_empty() {
+                return None;
             }
-            None => by_text.push(site),
+            file_lines
+                .iter()
+                .enumerate()
+                .find(|(i, l)| owned.contains(&(i + 1)) && l.trim() == site.line_text.trim())
+                .map(|(i, _)| i + 1)
+        });
+        if let Some(line) = line {
+            out.entry(site.check_id).or_default().push(line);
         }
     }
-    for site in by_text {
-        if out.contains_key(&site.check_id) || site.line_text.trim().is_empty() {
-            continue;
-        }
-        if let Some(i) = file_lines
-            .iter()
-            .enumerate()
-            .find(|(i, l)| owned.contains(&(i + 1)) && l.trim() == site.line_text.trim())
-            .map(|(i, _)| i + 1)
-        {
-            out.insert(site.check_id, i);
-        }
+    for lines in out.values_mut() {
+        lines.sort_unstable();
+        lines.dedup();
     }
     out
 }
@@ -224,7 +221,7 @@ mod tests {
         let after = "# A\nalpha\nmore\nand more\n\n# B\nthe entry is bin/x.js\n";
         let now = split(after);
         assert_eq!(now[1].hash, sections[1].hash, "B did not change");
-        assert_eq!(current_lines(&[s], &now, after).get(&1), Some(&7));
+        assert_eq!(current_lines(&[s], &now, after).get(&1), Some(&vec![7]));
     }
 
     #[test]
@@ -235,7 +232,7 @@ mod tests {
         let after = "# B\nnew first line\nthe entry is bin/x.js\nother\n";
         let now = split(after);
         assert_ne!(now[0].hash, sections[0].hash);
-        assert_eq!(current_lines(&[s], &now, after).get(&1), Some(&3));
+        assert_eq!(current_lines(&[s], &now, after).get(&1), Some(&vec![3]));
     }
 
     #[test]
@@ -247,13 +244,16 @@ mod tests {
     }
 
     #[test]
-    fn a_check_stated_twice_reports_its_first_line() {
+    fn a_check_stated_twice_reports_both_lines() {
         let text = "# A\nuse bin/x.js\n\n# B\nuse bin/x.js\n";
         let sections = split(text);
         let sites = vec![
             site(1, &sections[1], 1, "use bin/x.js"),
             site(1, &sections[0], 1, "use bin/x.js"),
         ];
-        assert_eq!(current_lines(&sites, &sections, text).get(&1), Some(&2));
+        assert_eq!(
+            current_lines(&sites, &sections, text).get(&1),
+            Some(&vec![2, 5])
+        );
     }
 }

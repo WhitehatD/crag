@@ -156,19 +156,23 @@ pub fn write(
     let mut entries: Vec<Entry> = store
         .live_checks_for(note_id)?
         .into_iter()
-        .filter_map(|c| {
-            let line = *lines.get(&c.id)?;
+        .flat_map(|c| {
             let mut spec = c.spec.0.clone();
             if let Some(obj) = spec.as_object_mut() {
                 obj.remove("project");
             }
-            Some(Entry {
-                line,
-                claim: c.asks,
-                kind: c.kind.as_str().to_string(),
-                spec,
-                trusted: c.trust == "trusted",
-            })
+            lines
+                .get(&c.id)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |line| Entry {
+                    line,
+                    claim: c.asks.clone(),
+                    kind: c.kind.as_str().to_string(),
+                    spec: spec.clone(),
+                    trusted: c.trust == "trusted",
+                })
         })
         .collect();
     entries.sort_by(|a, b| (a.line, &a.claim).cmp(&(b.line, &b.claim)));
@@ -191,7 +195,9 @@ pub fn write(
     if manifest.files.is_empty() && !full.exists() {
         return Ok(());
     }
-    std::fs::create_dir_all(full.parent().expect("PATH has a parent"))?;
+    let dir = full.parent().expect("PATH has a parent");
+    std::fs::create_dir_all(dir)?;
+    crate::identity::ensure_self_ignoring(dir);
     std::fs::write(full, next)?;
     Ok(())
 }
