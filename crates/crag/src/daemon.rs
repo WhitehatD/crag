@@ -334,6 +334,7 @@ async fn recall(State(app): State<App>, Json(body): Json<RecallIn>) -> impl Into
         out.push(serde_json::json!({
             "id": h.id, "project": h.project, "type": h.note_type,
             "content": h.content, "tags": h.tags, "score": h.score,
+            "matched": h.matched, "terms": h.terms,
             "checks": checks,
         }));
     }

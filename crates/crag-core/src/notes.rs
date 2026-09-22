@@ -367,24 +367,44 @@ pub struct Hit {
     pub note_type: String,
     pub content: String,
     pub tags: Option<String>,
+    /// Coverage: `matched / terms`, in `0..=1`. An absolute measure of how
+    /// much of the query this note answers, comparable across calls — never
+    /// relative to the other hits in the same result set.
     pub score: f64,
+    /// Distinct query terms present in the note's content or tags.
+    pub matched: usize,
+    /// Distinct query terms searched for, after stopword filtering.
+    pub terms: usize,
 }
+
+/// The widest candidate pool drawn from the index before re-ranking by
+/// coverage. Bounds the cost of a large `limit` on a large ledger.
+const RECALL_POOL_CAP: usize = 200;
 
 /// Ask what is known about something.
 ///
 /// Full-text only. The cosine half needs an embedding model, and the whole
 /// point of the free tier is that it works with no model linked — so lexical
 /// ranking is the floor, not a degraded mode.
+///
+/// Results are ordered by coverage (see [`Hit::score`]), then by bm25 rank.
+/// A pool several times `limit` is drawn from the index first, so the hits
+/// returned are the best by coverage rather than the first page by bm25.
+/// Every hit is returned, however low its coverage: deciding what is too weak
+/// to show belongs to the caller.
 pub fn recall(
     conn: &Connection,
     query: &str,
     project: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Hit>> {
-    let matchable = fts_query(query);
-    if matchable.is_empty() {
+    let terms = query_terms(query);
+    if terms.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
+    let matchable = fts_query(query);
+    let needles: Vec<Vec<String>> = terms.iter().map(|t| tokens(t)).collect();
+    let pool = limit.saturating_mul(4).min(RECALL_POOL_CAP).max(limit);
     // An empty string is never a project name a caller meant to scope to —
     // it is what "no project" looks like once it has passed through a JSON
     // body or a CLI flag with `#[serde(default)]`. The SQL below tests
@@ -405,7 +425,7 @@ pub fn recall(
                 LIMIT ?3";
 
     let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map(params![matchable, project, limit as i64], |r| {
+    let rows = stmt.query_map(params![matchable, project, pool as i64], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, Option<String>>(1)?,
@@ -417,45 +437,126 @@ pub fn recall(
     })?;
 
     let raw: Vec<_> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    // bm25 returns a NEGATIVE score where more-negative is better. Normalised
-    // to 0..1 so the number a caller sees rises with relevance.
-    let ranks: Vec<f64> = raw.iter().map(|r| r.5).collect();
-    let (lo, hi) = (
-        ranks.iter().cloned().fold(f64::INFINITY, f64::min),
-        ranks.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
-    );
-    let span = if (hi - lo).abs() < f64::EPSILON {
-        1.0
-    } else {
-        hi - lo
-    };
-
-    Ok(raw
+    let total = terms.len();
+    let mut scored: Vec<(Hit, f64)> = raw
         .into_iter()
-        .map(|(id, project, note_type, content, tags, rank)| Hit {
-            id,
-            project,
-            note_type,
-            content,
-            tags,
-            score: 1.0 - (rank - lo) / span,
+        .map(|(id, project, note_type, content, tags, rank)| {
+            let matched = coverage(&needles, &content, tags.as_deref());
+            let hit = Hit {
+                id,
+                project,
+                note_type,
+                content,
+                tags,
+                score: matched as f64 / total as f64,
+                matched,
+                terms: total,
+            };
+            (hit, rank)
         })
-        .collect())
+        .collect();
+    // bm25 is NEGATIVE, more-negative is better: ascending breaks ties.
+    scored.sort_by(|(a, ra), (b, rb)| b.score.total_cmp(&a.score).then(ra.total_cmp(rb)));
+    scored.truncate(limit);
+    Ok(scored.into_iter().map(|(hit, _)| hit).collect())
+}
+
+/// Words that carry no signal about what a query is looking for. Compared
+/// lowercase against whole query terms.
+///
+/// Articles, conjunctions and prepositions; pronouns and determiners;
+/// auxiliaries, including the stems an apostrophe splits a contraction into
+/// (`don't` is typed as `don` and `t`); question words; conversational filler.
+/// A word that also names a tool or language (`go`, `make`) is not here.
+#[rustfmt::skip]
+const STOPWORDS: &[&str] = &[
+    "a", "an", "the", "and", "or", "but", "if", "then", "than", "so", "of", "to", "in", "on",
+    "at", "by", "for", "with", "from", "as", "into", "onto", "about", "up", "out", "off", "over",
+    "not", "no",
+    "i", "me", "my", "mine", "we", "us", "our", "ours", "you", "your", "yours", "he", "him",
+    "his", "she", "her", "hers", "it", "its", "they", "them", "their", "theirs", "this", "that",
+    "these", "those", "there", "here", "some", "any", "all", "each", "every",
+    "is", "am", "are", "was", "were", "be", "been", "being", "do", "does", "did", "done", "have",
+    "has", "had", "will", "would", "shall", "should", "can", "could", "may", "might", "must",
+    "don", "doesn", "didn", "isn", "aren", "wasn", "weren", "won", "wouldn", "couldn", "shouldn",
+    "ll", "ve", "re",
+    "what", "which", "who", "whom", "whose", "when", "where", "why", "how",
+    "lets", "let", "want", "wanna", "just", "like", "please", "ok", "okay", "yes", "yeah", "also",
+    "now", "get", "got", "see", "look", "need", "think", "know", "really", "very", "too", "sure",
+    "thanks", "thank", "hey", "hi", "hello",
+];
+
+/// The distinct terms a query searches for.
+///
+/// Words are split the way the query is typed — a hyphen or underscore keeps
+/// `read-surface` or `gate_v2` one term — and a term with no letter or digit
+/// in it is dropped, as is any single-byte term. Stopwords are dropped unless
+/// that would leave nothing, in which case the unfiltered terms stand so a
+/// query made only of stopwords still searches. Distinct by lowercase form,
+/// first spelling kept.
+fn query_terms(query: &str) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for t in query
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|t| t.len() > 1 && t.chars().any(char::is_alphanumeric))
+    {
+        if !all
+            .iter()
+            .any(|seen| seen.to_lowercase() == t.to_lowercase())
+        {
+            all.push(t.to_string());
+        }
+    }
+    let kept: Vec<String> = all
+        .iter()
+        .filter(|t| !STOPWORDS.contains(&t.to_lowercase().as_str()))
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        all
+    } else {
+        kept
+    }
 }
 
 /// Turn a natural-language query into something FTS5 will accept.
 ///
 /// A raw query goes straight into MATCH, where a stray quote, colon or `NEAR`
 /// is a syntax error that takes the whole recall down rather than returning
-/// fewer results. Each word is quoted as a literal and joined with OR, so the
+/// fewer results. Each term is quoted as a literal and joined with OR, so the
 /// worst case is a broad match instead of an exception.
 fn fts_query(query: &str) -> String {
-    let terms: Vec<String> = query
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-        .filter(|t| t.len() > 1)
-        .map(|t| format!("\"{}\"", t.replace('"', "")))
-        .collect();
-    terms.join(" OR ")
+    query_terms(query)
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+/// Text as FTS5's default `unicode61` tokenizer sees it: maximal runs of
+/// letters and digits, case-folded. Everything else — including `-` and `_` —
+/// separates tokens.
+fn tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// How many of the query's terms appear in a note's content or tags. A term
+/// of several tokens (`read-surface`) is present only where its tokens occur
+/// consecutively within one field, as an FTS5 phrase is.
+fn coverage(needles: &[Vec<String>], content: &str, tags: Option<&str>) -> usize {
+    let fields = [tokens(content), tokens(tags.unwrap_or(""))];
+    needles
+        .iter()
+        .filter(|needle| {
+            !needle.is_empty()
+                && fields
+                    .iter()
+                    .any(|hay| hay.windows(needle.len()).any(|w| w == needle.as_slice()))
+        })
+        .count()
 }
 
 #[cfg(test)]
@@ -471,10 +572,12 @@ mod tests {
         // The operator arrives as a literal; its single-character arguments
         // drop out under the same rule as any other one-letter token.
         assert_eq!(fts_query("NEAR(a b)"), "\"NEAR\"");
-        assert_eq!(fts_query("foo AND bar"), "\"foo\" OR \"AND\" OR \"bar\"");
+        // Boolean operators are also stopwords; alone, they fall back to
+        // being searched — and still as literals.
+        assert_eq!(fts_query("AND OR NOT"), "\"AND\" OR \"OR\" OR \"NOT\"");
         assert_eq!(
-            fts_query(r#"say "hi" to me"#),
-            "\"say\" OR \"hi\" OR \"to\" OR \"me\""
+            fts_query(r#"quote "daemon" port"#),
+            "\"quote\" OR \"daemon\" OR \"port\""
         );
         assert_eq!(fts_query("project:crag"), "\"project\" OR \"crag\"");
         assert_eq!(fts_query("a - b"), "", "single characters carry no signal");
@@ -491,6 +594,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stopwords_are_dropped_from_the_query() {
+        assert_eq!(
+            fts_query("lets see what we can do about the daemon port please"),
+            "\"daemon\" OR \"port\""
+        );
+        assert_eq!(fts_query("The DAEMON"), "\"DAEMON\"", "compared lowercase");
+        assert_eq!(fts_query("don't restart it"), "\"restart\"");
+    }
+
+    #[test]
+    fn a_query_of_only_stopwords_still_searches_its_own_words() {
+        assert_eq!(fts_query("what is this"), "\"what\" OR \"is\" OR \"this\"");
+    }
+
+    #[test]
+    fn a_repeated_word_is_one_term() {
+        assert_eq!(fts_query("port Port PORT daemon"), "\"port\" OR \"daemon\"");
+    }
+
     fn ledger(tag: &str) -> Connection {
         let dir = std::env::temp_dir().join(format!("crag-notes-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -498,6 +621,135 @@ mod tests {
         let conn = Connection::open(dir.join("engine.db")).unwrap();
         crate::schema::ensure(&conn).unwrap();
         conn
+    }
+
+    fn note(conn: &Connection, story: &str, tags: Option<&str>) -> i64 {
+        save_note(conn, story, Some("crag"), "decision", tags, None).unwrap()
+    }
+
+    #[test]
+    fn a_query_sharing_one_word_with_a_note_scores_low() {
+        let conn = ledger("recall-one-word");
+        let id = note(
+            &conn,
+            "The daemon binds loopback port 8786 at startup.",
+            None,
+        );
+        let hits = recall(
+            &conn,
+            "purple elephant daemon orchestra banana",
+            Some("crag"),
+            8,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, id);
+        assert_eq!((hits[0].matched, hits[0].terms), (1, 5));
+        assert!((hits[0].score - 0.2).abs() < 1e-9, "{}", hits[0].score);
+    }
+
+    #[test]
+    fn a_query_whose_every_term_is_in_the_note_scores_one() {
+        let conn = ledger("recall-full");
+        let id = note(
+            &conn,
+            "The daemon binds loopback port 8786 at startup.",
+            Some("network"),
+        );
+        let hits = recall(&conn, "which PORT does the daemon use network", None, 8).unwrap();
+        assert_eq!(hits[0].id, id);
+        // "use" is not in the note; every other surviving term is.
+        assert_eq!((hits[0].matched, hits[0].terms), (3, 4));
+
+        let hits = recall(&conn, "daemon port network", None, 8).unwrap();
+        assert_eq!(hits[0].score, 1.0);
+    }
+
+    #[test]
+    fn a_hyphenated_term_is_present_only_where_its_tokens_are_consecutive() {
+        let conn = ledger("recall-phrase");
+        let together = note(&conn, "The read-surface of a check.", None);
+        let apart = note(&conn, "Read the surface of a check.", None);
+        let hits = recall(&conn, "read-surface check", None, 8).unwrap();
+        let score_of = |id| hits.iter().find(|h| h.id == id).map(|h| h.score);
+        assert_eq!(score_of(together), Some(1.0));
+        assert_eq!(score_of(apart), Some(0.5));
+    }
+
+    #[test]
+    fn overlap_on_stopwords_alone_is_no_hit() {
+        let conn = ledger("recall-stopwords");
+        note(
+            &conn,
+            "We want to see what you can do with the thing and how it is.",
+            None,
+        );
+        let hits = recall(&conn, "lets see what we can do about gardening", None, 8).unwrap();
+        assert!(
+            hits.is_empty(),
+            "{:?}",
+            hits.iter().map(|h| h.id).collect::<Vec<_>>()
+        );
+    }
+
+    /// A ledger where bm25 and coverage disagree. "ledger" is in nearly every
+    /// note, so its weight is negligible; "daemon" is rare, so the two short
+    /// notes saturated with it outrank the one long note that carries both
+    /// terms. Returns `(dense, broad)`.
+    fn bm25_prefers_the_narrower_note(conn: &Connection) -> (Vec<i64>, i64) {
+        for _ in 0..10 {
+            note(
+                conn,
+                "A long note about the ledger, and about other unrelated matters at length.",
+                None,
+            );
+        }
+        let dense = vec![
+            note(conn, "daemon daemon daemon", None),
+            note(conn, "daemon daemon daemon", None),
+        ];
+        let broad = note(
+            conn,
+            "A long note that mentions the daemon once, then goes on at length about \
+             unrelated matters, and only near the end mentions the ledger.",
+            None,
+        );
+        let by_bm25: Vec<i64> = conn
+            .prepare(
+                "SELECT rowid FROM insights_fts WHERE insights_fts MATCH '\"daemon\" OR \"ledger\"'
+                  ORDER BY rank LIMIT 3",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            by_bm25[..2].iter().all(|id| dense.contains(id)) && by_bm25[2] == broad,
+            "fixture no longer makes bm25 prefer the narrower notes: {by_bm25:?}"
+        );
+        (dense, broad)
+    }
+
+    #[test]
+    fn higher_coverage_outranks_a_better_bm25_rank() {
+        let conn = ledger("recall-order");
+        let (dense, broad) = bm25_prefers_the_narrower_note(&conn);
+        let hits = recall(&conn, "daemon ledger", None, 3).unwrap();
+        assert_eq!(hits[0].id, broad);
+        assert_eq!(hits[0].score, 1.0);
+        assert!(hits[1..]
+            .iter()
+            .all(|h| dense.contains(&h.id) && h.score == 0.5));
+    }
+
+    #[test]
+    fn the_best_by_coverage_is_found_beyond_the_first_bm25_page() {
+        let conn = ledger("recall-pool");
+        let (_, broad) = bm25_prefers_the_narrower_note(&conn);
+        let hits = recall(&conn, "daemon ledger", None, 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, broad);
     }
 
     #[test]

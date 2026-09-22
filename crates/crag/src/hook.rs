@@ -745,12 +745,14 @@ fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String>
                         note_type: h.note_type,
                         content: h.content,
                         score: h.score,
+                        matched: h.matched,
+                        terms: h.terms,
                         checks: Vec::new(),
                     })
                     .collect()
             }
         };
-        for hit in batch {
+        for hit in batch.into_iter().filter(worth_delivering) {
             if !hits.iter().any(|h| h.id == hit.id) {
                 hits.push(hit);
             }
@@ -791,6 +793,21 @@ fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String>
 /// The states worth interrupting for. Everything else is crag working.
 const NEWS: [&str; 4] = ["changed", "gone", "not_here", "unanswered"];
 
+/// The least coverage an unasked-for note needs to be put in front of the
+/// agent: roughly a third of the prompt's terms.
+const PROMPT_MIN_COVERAGE: f64 = 0.34;
+
+/// Whether a recalled note clears the floor for unattended delivery.
+///
+/// Every user turn triggers a recall the user never asked for, so a weak hit
+/// here is noise in front of the model rather than an answer. The floor
+/// belongs to this delivery alone — an explicit recall returns everything it
+/// ranked. A note must cover at least [`PROMPT_MIN_COVERAGE`] of the prompt's
+/// terms and, when the prompt has two or more terms, share at least two.
+fn worth_delivering(hit: &Delivered) -> bool {
+    hit.score >= PROMPT_MIN_COVERAGE && (hit.terms < 2 || hit.matched >= 2)
+}
+
 /// One note as the daemon delivers it: the story, and what its checks last
 /// said — including anything the daemon just re-asked on the way out.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -803,6 +820,10 @@ struct Delivered {
     content: String,
     #[serde(default)]
     score: f64,
+    #[serde(default)]
+    matched: usize,
+    #[serde(default)]
+    terms: usize,
     #[serde(default)]
     checks: Vec<DeliveredCheck>,
 }
@@ -1107,6 +1128,67 @@ mod tests {
             }],
             session_id: "s".to_string(),
         }
+    }
+
+    fn delivered(matched: usize, terms: usize) -> Delivered {
+        Delivered {
+            id: 1,
+            project: None,
+            note_type: "decision".to_string(),
+            content: "c".to_string(),
+            score: matched as f64 / terms as f64,
+            matched,
+            terms,
+            checks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_prompt_sharing_one_word_with_a_note_does_not_deliver_it() {
+        assert!(!worth_delivering(&delivered(1, 2)), "half, but one word");
+        assert!(!worth_delivering(&delivered(1, 12)));
+    }
+
+    #[test]
+    fn a_prompt_covered_by_under_a_third_does_not_deliver_it() {
+        assert!(!worth_delivering(&delivered(2, 7)));
+        assert!(!worth_delivering(&delivered(3, 10)));
+    }
+
+    #[test]
+    fn a_prompt_covered_by_a_third_and_two_words_delivers_it() {
+        assert!(worth_delivering(&delivered(2, 2)));
+        assert!(worth_delivering(&delivered(2, 5)));
+        assert!(worth_delivering(&delivered(3, 3)));
+    }
+
+    #[test]
+    fn a_one_word_prompt_delivers_the_note_that_has_the_word() {
+        assert!(worth_delivering(&delivered(1, 1)));
+    }
+
+    #[test]
+    fn the_floor_is_applied_to_hits_from_the_local_ledger() {
+        let dir = std::env::temp_dir().join(format!("crag-hook-floor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = rusqlite::Connection::open(dir.join("engine.db")).unwrap();
+        crag_core::schema::ensure(&conn).unwrap();
+        crag_core::save_note(
+            &conn,
+            "The daemon binds loopback port 8786.",
+            None,
+            "decision",
+            None,
+            None,
+        )
+        .unwrap();
+        let score = |q: &str| {
+            let h = crag_core::recall(&conn, q, None, 3).unwrap().remove(0);
+            worth_delivering(&delivered(h.matched, h.terms))
+        };
+        assert!(!score("lets refactor the daemon onboarding copy"));
+        assert!(score("which port does the daemon bind"));
     }
 
     #[test]
