@@ -5,6 +5,7 @@
 //! again when the ground moves under a question, and puts the diff — never a
 //! verdict — in front of the agent while it is standing exactly there.
 
+mod check;
 mod daemon;
 mod harness;
 mod hook;
@@ -38,7 +39,11 @@ USAGE:
                                             what is actually true here
     crag hook <session-start|prompt|post-tool|session-end> [--db <path>] [--roots <file>]
     crag standing  [--cwd <path>] [--db <path>] [--roots <file>]
-    crag mcp       [--url <daemon-url>]     stdio MCP bridge, 5 tools
+    crag mcp       [--url <daemon-url>]     stdio MCP bridge
+    crag check     [--root <dir>] [--json]  Answer .crag/checks.json against
+                                            this checkout, for CI. Exits 1 when
+                                            a trusted repo check is stale or
+                                            violated
 
     inbox    What crag is putting in front of you: every occasion derived
              from the results already in the ledger. Asks nothing, writes
@@ -51,6 +56,7 @@ USAGE:
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("check") => std::process::exit(check::run(&args[1..])?),
         Some("inbox") => inbox(&args[1..]),
         Some("parity") => parity(&args[1..]),
         Some("identity") => identity(&args[1..]),
@@ -874,10 +880,8 @@ fn inbox(argv: &[String]) -> Result<()> {
                 *run_length
             }
             Occasion::NowhereToLook { attempts } => *attempts,
-            // Nothing to count: it has never been answered even once. Ordering
-            // is by how long something has been going on, and this has no
-            // "how long" — it has a "not once".
-            Occasion::NeverAnswered => 0,
+            // Nothing to count: never answered, or answered and due again.
+            Occasion::NeverAnswered | Occasion::Due { .. } => 0,
         })
     });
 
@@ -893,7 +897,9 @@ fn inbox(argv: &[String]) -> Result<()> {
                     "run_length": match occasion {
                         Occasion::KeepsChanging { run_length }
                         | Occasion::Changed { run_length } => Some(*run_length),
-                        Occasion::NowhereToLook { .. } | Occasion::NeverAnswered => None,
+                        Occasion::NowhereToLook { .. }
+                        | Occasion::NeverAnswered
+                        | Occasion::Due { .. } => None,
                     },
                     "attempts": attempts,
                 })
@@ -920,6 +926,7 @@ fn inbox(argv: &[String]) -> Result<()> {
                 format!("nowhere to look — {attempts} attempts, every one out of reach")
             }
             Occasion::NeverAnswered => "only you can answer this, and nobody has".to_string(),
+            Occasion::Due { .. } => "only you can answer this, and it is due again".to_string(),
         };
         let label: String = label.chars().take(72).collect();
         println!("  #{check_id:<5} {:<10} {label}", occasion.kind());

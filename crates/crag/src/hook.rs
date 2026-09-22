@@ -382,7 +382,7 @@ fn repos_to_reconcile(store: &Store, here: &Standing) -> Result<Vec<Reconciled>>
 /// care.
 fn session_start(store: &Store, here: &Standing) -> Result<String> {
     let mut out = reconcile_digest(store, here)?;
-    out.push_str(&never_answered_digest(store, here)?);
+    out.push_str(&questions_digest(store, here)?);
     Ok(out)
 }
 
@@ -478,25 +478,27 @@ fn reconcile_digest(store: &Store, here: &Standing) -> Result<String> {
     }
 }
 
-/// Questions in this session's projects that have never once been answered.
+/// Questions in this session's projects that only the agent can answer and
+/// that are owed an answer now: never answered, or answered before and due
+/// again because what they read changed or their cadence elapsed.
 ///
-/// A question with no lane at all has no history for `occasions_for_lane` to
-/// read — it is invisible to every per-lane view exactly while it most needs
-/// handing over (see `crag_core::never_answered`). Surfaced once, at session
-/// start, not once per prompt: the earlier memory-inject hook rate-limited
-/// itself by a hard per-turn cap and went dark exactly when a long session
-/// needed it most, silently (`#4776`). This caps by COUNT instead, and says
-/// when it has, so running out is visible rather than assumed.
-fn never_answered_digest(store: &Store, here: &Standing) -> Result<String> {
+/// Delivered at session start and never per prompt (THE-LOOP §4), capped by
+/// count with the remainder stated, so running out is visible rather than
+/// assumed. Never-answered questions come first, oldest first.
+fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
+    use crag_core::occasion::{due, DueBecause, Occasion, DEFAULT_CADENCE_DAYS};
     const LIMIT: usize = 3;
 
     let projects = here.projects();
-    let mut found: Vec<(i64, String)> = Vec::new();
+    let now = std::time::SystemTime::now();
+    let mut never: Vec<(i64, String)> = Vec::new();
+    let mut owed: Vec<(i64, String, String)> = Vec::new();
     for check in store.live_checks()? {
-        // `attach` only stamps a project into the SPEC for FileContains and
-        // ConfigKey (so a relative path resolves) — a judged or
-        // command_output check, the only two kinds this occasion ever fires
-        // for, carries none. Scope by the NOTE it was attached to instead.
+        if check.kind.is_readable() {
+            continue;
+        }
+        // A judged or command_output check carries no project in its spec;
+        // it is scoped by the note it hangs off.
         let note_project: Option<String> = store
             .conn()
             .query_row(
@@ -506,34 +508,60 @@ fn never_answered_digest(store: &Store, here: &Standing) -> Result<String> {
             )
             .ok()
             .flatten();
-        let in_scope = match note_project.as_deref() {
-            Some(p) => projects.contains(&p),
-            None => true,
-        };
-        if !in_scope {
+        if note_project
+            .as_deref()
+            .is_some_and(|p| !projects.contains(&p))
+        {
             continue;
         }
-        let answered_anywhere = store
-            .lanes_for(check.id)?
-            .iter()
-            .map(|l| store.lane_history(l.id).map(|h| h.len()).unwrap_or(0))
-            .sum::<usize>();
-        if crag_core::never_answered(check.kind, answered_anywhere).is_some() {
-            found.push((check.id, check.label.clone()));
+        let Some(answered_at) = store.latest_answer_at(check.id)? else {
+            never.push((check.id, check.label.clone()));
+            continue;
+        };
+        let age_days = parse_iso(&answered_at)
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_secs() / 86_400);
+        let root = note_project.as_deref().and_then(|p| {
+            here.chain
+                .iter()
+                .find(|c| c.project.as_deref() == Some(p))
+                .map(|c| c.root.clone())
+        });
+        let target_changed =
+            root.is_some_and(|r| reads_changed_since(&r, &check.reads, &answered_at));
+        let cadence = check
+            .spec
+            .0
+            .get("every_days")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(DEFAULT_CADENCE_DAYS);
+        if let Some(Occasion::Due { why }) = due(check.kind, age_days, target_changed, cadence) {
+            let why = match why {
+                DueBecause::TargetChanged => "what it reads changed since the last answer".into(),
+                DueBecause::Cadence { days } => format!("last answered {days} days ago"),
+            };
+            owed.push((check.id, check.label.clone(), why));
         }
     }
-    if found.is_empty() {
+    if never.is_empty() && owed.is_empty() {
         return Ok(String::new());
     }
 
-    // Oldest first: an id is assigned in save order, so the earliest is the
-    // question that has been waiting longest.
-    found.sort_by_key(|(id, _)| *id);
-    let total = found.len();
-    let mut out =
-        format!("crag: {total} question(s) here have never been answered — only the agent can:\n");
-    for (id, label) in found.iter().take(LIMIT) {
-        out.push_str(&format!("  #{id} {label}\n"));
+    never.sort_by_key(|(id, _)| *id);
+    let total = never.len() + owed.len();
+    let mut out = format!(
+        "crag: {total} question(s) here only the agent can answer are owed one — \
+         answer with report(check_id, reply):\n"
+    );
+    let lines = never
+        .iter()
+        .map(|(id, label)| format!("  #{id} {label} — never answered\n"))
+        .chain(
+            owed.iter()
+                .map(|(id, label, why)| format!("  #{id} {label} — due: {why}\n")),
+        );
+    for line in lines.take(LIMIT) {
+        out.push_str(&line);
     }
     if total > LIMIT {
         out.push_str(&format!(
@@ -542,6 +570,57 @@ fn never_answered_digest(store: &Store, here: &Standing) -> Result<String> {
         ));
     }
     Ok(out)
+}
+
+/// Whether any declared read under `root` has a commit after `since`, or an
+/// uncommitted change. Reads that are not repository paths are ignored.
+fn reads_changed_since(root: &Path, reads: &[String], since: &str) -> bool {
+    let paths: Vec<&str> = reads
+        .iter()
+        .map(String::as_str)
+        .filter(|r| !r.contains("://") && !r.starts_with("project:") && !r.is_empty())
+        .collect();
+    if paths.is_empty() {
+        return false;
+    }
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| !o.stdout.is_empty())
+            .unwrap_or(false)
+    };
+    let since_arg = format!("--since={since}");
+    let mut log = vec!["log", "-1", "--format=%H", since_arg.as_str(), "--"];
+    log.extend(&paths);
+    let mut status = vec!["status", "--porcelain", "--"];
+    status.extend(&paths);
+    git(&log) || git(&status)
+}
+
+/// An ISO-8601 UTC timestamp as crag writes them (`2026-09-22T21:33:28…`).
+fn parse_iso(s: &str) -> Option<std::time::SystemTime> {
+    let date = s.get(0..10)?;
+    let time = s.get(11..19)?;
+    let mut d = date.split('-').map(|p| p.parse::<i64>());
+    let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
+    let mut t = time.split(':').map(|p| p.parse::<i64>());
+    let (hh, mm, ss) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hh * 3600 + mm * 60 + ss;
+    u64::try_from(secs)
+        .ok()
+        .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
 }
 
 /// Ask the daemon to reconcile, or `None` if it is not there.
@@ -1035,8 +1114,8 @@ mod tests {
         let db = never_answered_ledger("hit");
         author_unanswered_check(&db, Some("crag"), "does the fix hold in production?");
         let store = Store::open_readonly(&db).unwrap();
-        let out = never_answered_digest(&store, &standing_for("crag")).unwrap();
-        assert!(out.contains("never been answered"));
+        let out = questions_digest(&store, &standing_for("crag")).unwrap();
+        assert!(out.contains("never answered"));
         assert!(out.contains("does the fix hold in production?"));
     }
 
@@ -1045,7 +1124,7 @@ mod tests {
         let db = never_answered_ledger("scoped");
         author_unanswered_check(&db, Some("leyoda"), "is the migration safe?");
         let store = Store::open_readonly(&db).unwrap();
-        let out = never_answered_digest(&store, &standing_for("crag")).unwrap();
+        let out = questions_digest(&store, &standing_for("crag")).unwrap();
         assert_eq!(
             out, "",
             "a different project's question is out of scope here"
@@ -1059,9 +1138,66 @@ mod tests {
             author_unanswered_check(&db, Some("crag"), &format!("question {i}?"));
         }
         let store = Store::open_readonly(&db).unwrap();
-        let out = never_answered_digest(&store, &standing_for("crag")).unwrap();
+        let out = questions_digest(&store, &standing_for("crag")).unwrap();
         assert_eq!(out.matches("question ").count(), 3, "capped at the limit");
         assert!(out.contains("2 more"), "the overflow is named, not silent");
+    }
+
+    /// Record an answer to every live check in `db`, `days_ago` days back.
+    fn answer_all(db: &Path, days_ago: i64) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let ids: Vec<i64> = conn
+            .prepare("SELECT id FROM checks")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let iso: String = conn
+            .query_row(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%S.000000+00:00', 'now', ?1)",
+                [format!("-{days_ago} days")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(parse_iso(&iso).is_some(), "{iso}");
+        for id in ids {
+            let lane = crag_core::lane_for(
+                &conn,
+                id,
+                "dev",
+                &crag_core::Binding {
+                    existing: None,
+                    desc: "test".into(),
+                },
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)
+                 VALUES (?1, 1, 'REPLY', 'yes', 'first_look', 'reported', ?2)",
+                rusqlite::params![lane, iso],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn an_answered_question_is_not_asked_again_before_its_cadence() {
+        let db = never_answered_ledger("fresh");
+        author_unanswered_check(&db, Some("crag"), "is the error copy friendly?");
+        answer_all(&db, 1);
+        let store = Store::open_readonly(&db).unwrap();
+        assert_eq!(questions_digest(&store, &standing_for("crag")).unwrap(), "");
+    }
+
+    #[test]
+    fn an_answered_question_is_asked_again_once_its_cadence_elapses() {
+        let db = never_answered_ledger("cadence");
+        author_unanswered_check(&db, Some("crag"), "is the error copy friendly?");
+        answer_all(&db, 8);
+        let store = Store::open_readonly(&db).unwrap();
+        let out = questions_digest(&store, &standing_for("crag")).unwrap();
+        assert!(out.contains("due: last answered 8 days ago"), "{out}");
     }
 
     #[test]

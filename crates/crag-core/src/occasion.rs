@@ -64,6 +64,49 @@ pub enum Occasion {
     /// once, and the whole corpus held 3,996 results crag measured itself
     /// against 7 the agent had ever given back.
     NeverAnswered,
+
+    /// A question only the agent can answer, answered before, whose answer
+    /// is due again: what it reads changed since, or its cadence elapsed.
+    /// THE-LOOP §4: delivered "when its target changes or on a cadence, never
+    /// per prompt".
+    Due { why: DueBecause },
+}
+
+/// Why an answered question is due again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DueBecause {
+    /// Something it reads changed since it was last answered.
+    TargetChanged,
+    /// It was last answered this many whole days ago, at or past its cadence.
+    Cadence { days: u64 },
+}
+
+/// The default number of days after which an answered question is asked
+/// again, when its spec names no `every_days`.
+pub const DEFAULT_CADENCE_DAYS: u64 = 7;
+
+/// Whether an agent-answered question is due again. `age_days` is how long
+/// ago it was last answered; `target_changed` whether anything it reads moved
+/// since then. `None` for a kind crag reads itself, and for one never
+/// answered — that is [`never_answered`]'s occasion.
+pub fn due(
+    kind: crate::Kind,
+    age_days: Option<u64>,
+    target_changed: bool,
+    cadence_days: u64,
+) -> Option<Occasion> {
+    if kind.is_readable() {
+        return None;
+    }
+    let days = age_days?;
+    if target_changed {
+        return Some(Occasion::Due {
+            why: DueBecause::TargetChanged,
+        });
+    }
+    (days >= cadence_days).then_some(Occasion::Due {
+        why: DueBecause::Cadence { days },
+    })
 }
 
 impl Occasion {
@@ -73,6 +116,7 @@ impl Occasion {
             Occasion::KeepsChanging { .. } => "keeps_changing",
             Occasion::NowhereToLook { .. } => "nowhere_to_look",
             Occasion::NeverAnswered => "never_answered",
+            Occasion::Due { .. } => "due",
         }
     }
 
@@ -84,7 +128,7 @@ impl Occasion {
             Occasion::NowhereToLook { .. } => {
                 "can this question resolve on any machine, as written?"
             }
-            Occasion::NeverAnswered => "run this and report what came back",
+            Occasion::NeverAnswered | Occasion::Due { .. } => "run this and report what came back",
         }
     }
 }
@@ -250,6 +294,34 @@ mod tests {
         let occasions = occasions_for_lane(&sixty);
         assert!(occasions.contains(&Occasion::Changed { run_length: 60 }));
         assert!(occasions.contains(&Occasion::KeepsChanging { run_length: 60 }));
+    }
+
+    #[test]
+    fn an_answered_question_is_due_when_its_target_moves_or_its_cadence_elapses() {
+        use crate::Kind;
+        assert_eq!(
+            due(Kind::Judged, Some(1), true, 7),
+            Some(Occasion::Due {
+                why: DueBecause::TargetChanged
+            })
+        );
+        assert_eq!(
+            due(Kind::Judged, Some(7), false, 7),
+            Some(Occasion::Due {
+                why: DueBecause::Cadence { days: 7 }
+            })
+        );
+        assert_eq!(due(Kind::Judged, Some(6), false, 7), None);
+        assert_eq!(
+            due(Kind::Judged, None, true, 7),
+            None,
+            "never answered is its own occasion"
+        );
+        assert_eq!(
+            due(Kind::Path, Some(30), true, 7),
+            None,
+            "crag reads that itself"
+        );
     }
 
     #[test]

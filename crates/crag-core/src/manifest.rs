@@ -74,6 +74,69 @@ fn is_repo_relative(p: &str) -> bool {
     !absolute && !p.split(['/', '\\']).any(|c| c == "..") && !p.trim().is_empty()
 }
 
+/// One repo check answered against a checkout.
+#[derive(Debug, Clone, Serialize)]
+pub struct Finding {
+    pub file: String,
+    pub line: usize,
+    pub claim: String,
+    pub kind: String,
+    pub verdict: &'static str,
+    pub trusted: bool,
+    /// Whether this finding fails the gate: a trusted check that is stale
+    /// or violated. An unproven check is never a finding (THE-LOOP §3), and
+    /// NOT HERE is a statement about the vantage, not the repository.
+    pub fails: bool,
+    pub found: Option<String>,
+}
+
+/// Answer every `repo` check in `manifest` against the checkout at `root`.
+/// Relative paths resolve against `root`; nothing else is read.
+pub fn evaluate(root: &Path, manifest: &Manifest) -> Vec<Finding> {
+    use crate::reader::{read, ExecContext};
+    use crate::reply::{verdict, PreviousResult, Verdict};
+
+    const PROJECT: &str = "checkout";
+    let resolve = |_: &str| Some(root.to_path_buf());
+    let ctx = ExecContext {
+        resolve_root: &resolve,
+    };
+    let mut out = Vec::new();
+    for (file, entries) in &manifest.files {
+        for e in entries.iter().filter(|e| e.is_repo()) {
+            let Some(kind) = e.kind() else { continue };
+            let mut spec = e.spec();
+            if let Some(obj) = spec.0.as_object_mut() {
+                obj.insert("project".into(), PROJECT.into());
+            }
+            let Some(result) = read(kind, &spec, &ctx) else {
+                continue;
+            };
+            let reading = PreviousResult {
+                outcome: result.outcome,
+                reply: result.reply.clone(),
+            };
+            let v = verdict(kind, &spec, Some(&reading), None);
+            let fails =
+                e.trusted && matches!(v, Verdict::Gone | Verdict::Changed | Verdict::Violated);
+            out.push(Finding {
+                file: file.clone(),
+                line: e.line,
+                claim: e.claim.clone(),
+                kind: e.kind.clone(),
+                verdict: v.as_str(),
+                trusted: e.trusted,
+                fails,
+                found: result
+                    .reply
+                    .or(Some(result.reason))
+                    .filter(|s| !s.is_empty()),
+            });
+        }
+    }
+    out
+}
+
 pub fn read(root: &Path) -> Result<Manifest> {
     let text = std::fs::read_to_string(root.join(PATH))?;
     Ok(serde_json::from_str(&text)?)
@@ -161,6 +224,74 @@ mod tests {
         assert!(!entry("port", serde_json::json!({"host": "127.0.0.1", "port": 1})).is_repo());
         assert!(!entry("http", serde_json::json!({"url": "https://x"})).is_repo());
         assert!(!entry("judged", serde_json::json!({})).is_repo());
+    }
+
+    fn checkout(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("crag-manifest-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/app.js"), "export const x = 1;\n").unwrap();
+        dir
+    }
+
+    fn manifest(entries: Vec<Entry>) -> Manifest {
+        let mut files = BTreeMap::new();
+        files.insert("AGENTS.md".to_string(), entries);
+        Manifest { version: 1, files }
+    }
+
+    #[test]
+    fn a_trusted_check_whose_target_is_gone_fails_the_gate() {
+        let root = checkout("gone");
+        let m = manifest(vec![
+            entry("path", serde_json::json!({"path": "src/"})),
+            entry("path", serde_json::json!({"path": "bin/crag.js"})),
+        ]);
+        let found = evaluate(&root, &m);
+        assert_eq!(found.len(), 2);
+        assert!(!found[0].fails, "src/ holds");
+        assert_eq!(found[1].verdict, "gone");
+        assert!(found[1].fails);
+    }
+
+    #[test]
+    fn an_unproven_check_never_fails_the_gate() {
+        let root = checkout("unproven");
+        let mut e = entry("path", serde_json::json!({"path": "bin/crag.js"}));
+        e.trusted = false;
+        let found = evaluate(&root, &manifest(vec![e]));
+        assert_eq!(found[0].verdict, "gone");
+        assert!(!found[0].fails);
+    }
+
+    #[test]
+    fn a_violated_prohibition_fails_and_a_kept_one_passes() {
+        let root = checkout("prohibition");
+        let m = manifest(vec![
+            entry(
+                "file_contains",
+                serde_json::json!({"path": "src/app.js", "pattern": "console.log", "expect": "absent"}),
+            ),
+            entry(
+                "file_contains",
+                serde_json::json!({"path": "src/app.js", "pattern": "export", "expect": "absent"}),
+            ),
+        ]);
+        let found = evaluate(&root, &m);
+        assert_eq!(found[0].verdict, "holds");
+        assert!(!found[0].fails);
+        assert_eq!(found[1].verdict, "violated");
+        assert!(found[1].fails);
+    }
+
+    #[test]
+    fn a_machine_check_is_not_answered_in_ci() {
+        let root = checkout("machine");
+        let m = manifest(vec![entry(
+            "port",
+            serde_json::json!({"host": "127.0.0.1", "port": 1}),
+        )]);
+        assert!(evaluate(&root, &m).is_empty());
     }
 
     #[test]

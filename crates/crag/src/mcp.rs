@@ -96,7 +96,7 @@ fn tool_defs() -> Vec<Value> {
                             "type": "object",
                             "properties": {
                                 "claim": { "type": "string", "description": "The question, self-contained — names its evidence and its criterion." },
-                                "kind": { "type": "string", "description": "file_contains | config_key | port | http | git_history | command_output | judged" },
+                                "kind": { "type": "string", "description": "path | file_contains | config_key | port | http | git_history | command_output | judged" },
                                 "spec": { "type": "object", "description": "Typed fields for the kind, e.g. {path, pattern} for file_contains." },
                                 "label": { "type": "string", "description": "Short display name (optional)." },
                                 "reads": { "type": "array", "items": { "type": "string" }, "description": "REQUIRED for command_output and judged: what the answer depends on." }
@@ -162,7 +162,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "scan",
-            "description": "Find the instruction files (AGENTS.md, CLAUDE.md, .cursorrules, copilot-instructions.md) in a project's repository and return each file's sections, line ranges, and content hashes — never the file text itself, which you already have a Read tool for. Use this before proposing checks for an instruction file, to know which sections exist and where they start and end.",
+            "description": "Find the instruction files (AGENTS.md, CLAUDE.md, .cursorrules, .github/copilot-instructions.md) in a project's repository. For each file, returns its sections: heading, the exact `lines` a verdict is owed for (crag's own status block excluded), a content `hash`, and `needs_extraction` — true when that section's current text has not been proposed yet. Never returns file text; read the lines yourself. Call before `propose`, and propose every section with needs_extraction.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "project": { "type": "string" } },
@@ -171,7 +171,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "propose",
-            "description": "Report one verdict per line for a section `scan` returned. Every line the section contains must appear, or the call fails and names what's missing. Each check is {claim, kind, spec, label?, reads?} exactly like `attach`'s check shape; a line with no check is simply absent from `checks`. crag reconciles against what that file's note already carries — matched checks are kept (their line updates), new ones are admitted and run once immediately, checks nothing proposed again are retired. The section hash must match what `scan` reported; if the file changed, scan it again first.",
+            "description": "Answer one section `scan` returned: one verdict per line in its `lines`, or the call is refused and names what is missing. A verdict is {line, checks?, ambiguous?}. Give `checks` for every line that says something checkable; omit it for headings and blanks; set `ambiguous` to a proposed rewrite when a line says more than one thing. Each check is {claim, kind, spec}: `claim` restates the check in plain words; `spec.expect` is \"absent\" for a prohibition (\"never create pages/api/\"), otherwise omitted. Kinds and specs: path {path} — a file or directory exists (paths repo-relative); file_contains {path, pattern, regex?}; config_key {path, key, equals?}; git_history {path?, rev?}; judged {…, reads: [what it depends on]} for anything needing judgment. crag reconciles by content, admits new checks and reads each once, corroborates each against the commit its line was written in, retires checks the file no longer states, and rewrites the status block. `section` is the hash from scan; if the file changed, scan again.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -196,7 +196,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "explain",
-            "description": "One check's full story: its group (holds/stale/violated/unproven/judged/not_answered_here), claim, site, what its latest read found, and — for a file_contains check — the corroboration result (whether it held at the commit its rule was written, and that commit).",
+            "description": "One check's full story: its group (holds/stale/violated/unproven/judged/not_answered_here) and verdict, claim, spec, site (file and current line), what its latest read found, the likely cause when it is stale, and the corroboration result — whether it held at the commit its line was written in, and that commit.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "check_id": { "type": "integer" } },
