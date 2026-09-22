@@ -25,6 +25,7 @@ pub mod config;
 pub mod corroborate;
 pub mod identity;
 pub mod manifest;
+pub mod markup;
 pub mod notes;
 pub mod occasion;
 pub mod past;

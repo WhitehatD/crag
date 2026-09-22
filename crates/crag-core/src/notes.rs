@@ -81,6 +81,27 @@ pub fn save_note(
     if story.trim().is_empty() {
         bail!("a note with no story is not a note");
     }
+    if let Some((_, leaked)) = crate::markup::split(story) {
+        let named: Vec<&str> = [
+            leaked.project.as_ref().map(|_| "project"),
+            leaked.note_type.as_ref().map(|_| "type"),
+            leaked.tags.as_ref().map(|_| "tags"),
+            leaked.supersedes.as_ref().map(|_| "supersedes"),
+            leaked.checks.as_ref().map(|_| "checks"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        bail!(
+            "the story ends in tool-call markup ({}) — those are arguments of their own; \
+             pass them as arguments and end the story at its last sentence",
+            if named.is_empty() {
+                "a closing tag".to_string()
+            } else {
+                named.join(", ")
+            }
+        );
+    }
     let now = utcnow_iso();
     conn.execute(
         "INSERT INTO insights (project, type, content, tags, status, created_at, updated_at,
@@ -737,5 +758,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fp, "file:crates/crag-core/src/reader.rs");
+    }
+
+    #[test]
+    fn a_story_ending_in_tool_call_markup_is_refused_and_names_what_leaked() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::ensure(&conn).unwrap();
+        let err = save_note(
+            &conn,
+            "the daemon binds loopback.</story>\n<parameter name=\"project\">crag",
+            None,
+            "decision",
+            None,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("project"), "{err}");
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM insights", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "nothing was saved");
     }
 }
