@@ -30,7 +30,11 @@ USAGE:
     crag repair    --db <path> [--roots <file>] [--write]
                                             Give relative-path checks the
                                             project their note was saved
-                                            under. Prints only, unless --write
+                                            under, fold split lanes, rename
+                                            old state words, and drop schema
+                                            no part of crag reads (tables,
+                                            columns, indexes, triggers), then
+                                            VACUUM. Prints only, unless --write
     crag fingerprint --db <path>
     crag daemon    --db <path> [--roots <file>] [--port N]
     crag init      [--db <path>]            Attach crag to this machine
@@ -252,18 +256,63 @@ fn repair(argv: &[String]) -> Result<()> {
     if write && is_the_live_ledger(&canonical)? {
         bail!(
             "{} is being served by the daemon on 127.0.0.1:8786.\n\
-             Stop it first: this rewrites check specs, and the daemon has the ledger open.",
+             Stop it first: this rewrites check specs and drops schema, and the daemon \
+             has the ledger open.",
             canonical.display()
         );
     }
 
+    let conn = rusqlite::Connection::open(&args.db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+
+    // Every later step reads through the shape `ensure` builds, so a ledger
+    // short of it is brought up first. A dry run writes nothing, so it says
+    // what is short and skips only the step that cannot read without it.
+    println!("shape — columns crag reads that this ledger lacks");
+    let short = crag_core::prune::find(&conn)?.incomplete;
+    for i in &short {
+        println!("  {}: {}", i.table, i.missing.join(", "));
+    }
+    if write {
+        crag_core::schema::ensure(&conn)?;
+    }
+    if short.is_empty() {
+        println!("  none");
+    } else if write {
+        println!("  added");
+    } else {
+        println!("  --write adds them before anything else runs\n");
+        println!("check specs — skipped until the columns above exist");
+    }
+    println!();
+
+    if write || short.is_empty() {
+        respecify_relative_checks(&args, &conn, write)?;
+    }
+
+    println!("\nlanes — one vantage recorded under several labels");
+    merge_split_lanes(&conn, write)?;
+
+    println!("\nvocabulary — old state words surviving in stored rows");
+    rename_state_vocabulary(&conn, write)?;
+
+    println!("\ndead schema — tables, columns, indexes and triggers no part of crag reads");
+    prune_dead_schema(&conn, write)?;
+
+    if write {
+        println!("\nrepaired {}", args.db.display());
+    } else {
+        println!("\nre-run with --write to apply");
+    }
+    Ok(())
+}
+
+/// The check-spec step of `repair`; see there.
+fn respecify_relative_checks(args: &Args, conn: &rusqlite::Connection, write: bool) -> Result<()> {
     let store = Store::open_readonly(&args.db)?;
     let roots_file = args.roots.clone().or_else(|| default_roots_file(&args.db));
     let device = DeviceRoots::load(roots_file.as_deref());
     let resolve = |p: &str| device.resolve(&store, p);
-
-    let conn = rusqlite::Connection::open(&args.db)?;
-    conn.busy_timeout(std::time::Duration::from_secs(30))?;
 
     let mut changed = 0usize;
     for check in store.live_checks()? {
@@ -329,18 +378,6 @@ fn repair(argv: &[String]) -> Result<()> {
         println!("\n{changed} check spec(s) repaired");
     } else {
         println!("\n{changed} check spec(s) would be repaired");
-    }
-
-    println!("\nlanes — one vantage recorded under several labels");
-    merge_split_lanes(&conn, write)?;
-
-    println!("\nvocabulary — old state words surviving in stored rows");
-    rename_state_vocabulary(&conn, write)?;
-
-    if write {
-        println!("\nrepaired {}", args.db.display());
-    } else {
-        println!("\nre-run with --write to apply");
     }
     Ok(())
 }
@@ -529,6 +566,62 @@ fn merge_split_lanes(conn: &rusqlite::Connection, write: bool) -> Result<usize> 
          {rows_moved} result(s) re-sequenced"
     );
     Ok(merged)
+}
+
+/// Print, and with `write` drop, everything the ledger carries that a ledger
+/// fresh from `schema::ensure` does not.
+///
+/// The keep set is derived by `crag_core::prune`, never listed here. The drop
+/// is one transaction; `VACUUM` and `integrity_check` follow it, so the space
+/// actually comes back and the operator sees the file is sound.
+fn prune_dead_schema(conn: &rusqlite::Connection, write: bool) -> Result<()> {
+    let dead = crag_core::prune::find(conn)?;
+    let count = |n: Option<i64>| n.map_or_else(|| "?".to_string(), |n| n.to_string());
+
+    for t in &dead.tables {
+        println!("  table   {:<40} {:>8} row(s)", t.name, count(t.rows));
+    }
+    for c in &dead.columns {
+        let name = format!("{}.{}", c.table, c.column);
+        println!("  column  {:<40} {:>8} filled", name, count(c.filled));
+    }
+    for (kind, list) in [
+        ("index", &dead.indexes),
+        ("trigger", &dead.triggers),
+        ("view", &dead.views),
+    ] {
+        for o in list {
+            println!("  {kind:<7} {:<40} on {}", o.name, o.table);
+        }
+    }
+    for i in &dead.incomplete {
+        println!(
+            "  left alone: {} lacks {} — `ensure` adds it; nothing on it is pruned until then",
+            i.table,
+            i.missing.join(", ")
+        );
+    }
+
+    let rows: i64 = dead.tables.iter().filter_map(|t| t.rows).sum();
+    println!(
+        "  {} table(s) holding {rows} row(s), {} column(s), {} index(es), {} trigger(s), {} view(s)",
+        dead.tables.len(),
+        dead.columns.len(),
+        dead.indexes.len(),
+        dead.triggers.len(),
+        dead.views.len()
+    );
+
+    if write && !dead.is_empty() {
+        crag_core::prune::apply(conn, &dead)?;
+        println!("  dropped; compacting");
+        let integrity = crag_core::prune::compact(conn)?;
+        println!("  integrity_check: {integrity}");
+        if integrity != "ok" {
+            bail!("integrity_check did not return ok after pruning: {integrity}");
+        }
+    }
+    Ok(())
 }
 
 /// A minted checkout token: 32 lowercase hex characters, and nothing else.

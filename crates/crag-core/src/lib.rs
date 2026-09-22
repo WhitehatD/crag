@@ -30,6 +30,7 @@ pub mod notes;
 pub mod occasion;
 pub mod past;
 pub mod propose;
+pub mod prune;
 pub mod reader;
 pub mod record;
 pub mod reply;
