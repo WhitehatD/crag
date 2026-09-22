@@ -285,7 +285,9 @@ fn try_run(
 
     let caller = caller_of(harness, &incoming);
     let context = match event {
-        Event::SessionStart => session_start(&store, &here, &caller)?,
+        Event::SessionStart => {
+            session_start(&store, &here, &caller, incoming.session_id.is_some())?
+        }
         Event::Prompt => prompt(&store, &here, &caller, incoming.prompt.as_deref())?,
         Event::PostTool => {
             post_tool(db, &store, &roots, &here, &incoming)?;
@@ -379,22 +381,49 @@ fn repos_to_reconcile(store: &Store, here: &Standing) -> Result<Vec<Reconciled>>
     Ok(out)
 }
 
-/// What moved since this checkout was last looked at, and which questions might
-/// care.
-fn session_start(store: &Store, here: &Standing, caller: &crag_core::Session) -> Result<String> {
-    let mut out = reconcile_digest(store, here, caller)?;
+/// What moved since this checkout was last looked at, which questions might
+/// care, and how the previous session kept its rules.
+fn session_start(
+    store: &Store,
+    here: &Standing,
+    caller: &crag_core::Session,
+    identified: bool,
+) -> Result<String> {
+    // THE-LOOP §5: every `session` check is answered at the next session's
+    // start. Only a session that knows its own id can say which session is
+    // the previous one.
+    let projects: Vec<String> = here.projects().into_iter().map(str::to_string).collect();
+    let session = (identified && !projects.is_empty()).then(|| SessionAsk {
+        id: here.session_id.clone(),
+        projects,
+    });
+    let mut out = reconcile_digest(store, here, caller, session.as_ref())?;
     out.push_str(&questions_digest(store, here)?);
     Ok(out)
 }
 
-/// The git-triggered half of session start: what moved, what was re-asked.
-fn reconcile_digest(store: &Store, here: &Standing, caller: &crag_core::Session) -> Result<String> {
+/// The session a session-start reconcile answers `session` checks for.
+struct SessionAsk {
+    id: String,
+    projects: Vec<String>,
+}
+
+/// The daemon-driven half of session start: what moved and what was
+/// re-asked, and the previous session's rules answered.
+fn reconcile_digest(
+    store: &Store,
+    here: &Standing,
+    caller: &crag_core::Session,
+    session: Option<&SessionAsk>,
+) -> Result<String> {
+    let checks = store.live_checks()?;
+    // No `session` check anywhere: nothing for the daemon to answer.
+    let session = session.filter(|_| checks.iter().any(|c| c.kind == crag_core::Kind::Session));
     let repos = repos_to_reconcile(store, here)?;
-    if repos.is_empty() {
+    if repos.is_empty() && session.is_none() {
         return Ok(String::new());
     }
 
-    let checks = store.live_checks()?;
     // Grouped BY REPO, because the ask and the watermark advance are a unit
     // per repository: a repo whose checks were not all asked must not have
     // its watermark moved, or the file that caused a check to error would
@@ -430,7 +459,7 @@ fn reconcile_digest(store: &Store, here: &Standing, caller: &crag_core::Session)
         }
     }
 
-    if request.is_empty() {
+    if request.is_empty() && session.is_none() {
         return Ok(String::new());
     }
     let total_selected: usize = request.iter().map(|(_, ids)| ids.len()).sum();
@@ -440,7 +469,15 @@ fn reconcile_digest(store: &Store, here: &Standing, caller: &crag_core::Session)
         here.describe()
     };
 
-    match reconcile_via_daemon(&request, caller) {
+    let reply = reconcile_via_daemon(&request, caller, session);
+    let broken = reply
+        .as_ref()
+        .map(|r| broken_rules_digest(&r.broken))
+        .unwrap_or_default();
+    if request.is_empty() {
+        return Ok(broken);
+    }
+    let digest = match reply.map(|r| r.news) {
         Some(news) if news.is_empty() => {
             // Everything asked came back `same` or `baseline` — the ordinary
             // case, and worth exactly one quiet line: the watermark moved,
@@ -474,9 +511,27 @@ fn reconcile_digest(store: &Store, here: &Standing, caller: &crag_core::Session)
             for (id, label) in labels.iter().take(12) {
                 out.push_str(&format!("  #{id} {label}\n"));
             }
-            Ok(out)
+            Ok::<_, anyhow::Error>(out)
         }
+    }?;
+    Ok(digest + &broken)
+}
+
+/// The previous session's broken rules, as the daemon reported them. The
+/// daemon reports only trusted checks: an unproven one is never a finding
+/// (THE-LOOP §3).
+fn broken_rules_digest(broken: &[(i64, String, String)]) -> String {
+    if broken.is_empty() {
+        return String::new();
     }
+    let mut out = format!(
+        "crag: the previous session broke {} rule(s):\n",
+        broken.len()
+    );
+    for (id, label, reason) in broken.iter().take(12) {
+        out.push_str(&format!("  #{id} {label} — {reason}\n"));
+    }
+    out
 }
 
 /// Questions in this session's projects that only the agent can answer and
@@ -624,6 +679,15 @@ fn parse_iso(s: &str) -> Option<std::time::SystemTime> {
         .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
 }
 
+/// What `/reconcile` answered.
+struct ReconcileReply {
+    /// Git-selected checks whose answer moved: `(check_id, state)`.
+    news: Vec<(i64, String)>,
+    /// Trusted `session` checks the previous session broke:
+    /// `(check_id, label, reason)`.
+    broken: Vec<(i64, String, String)>,
+}
+
 /// Ask the daemon to reconcile, or `None` if it is not there.
 ///
 /// Never an error: a session-start hook that cannot reach the daemon still
@@ -631,7 +695,8 @@ fn parse_iso(s: &str) -> Option<std::time::SystemTime> {
 fn reconcile_via_daemon(
     request: &[(&Reconciled, Vec<i64>)],
     caller: &crag_core::Session,
-) -> Option<Vec<(i64, String)>> {
+    session: Option<&SessionAsk>,
+) -> Option<ReconcileReply> {
     let repos: Vec<serde_json::Value> = request
         .iter()
         .map(|(repo, ids)| {
@@ -648,19 +713,34 @@ fn reconcile_via_daemon(
         // give it room, but a session must still start within a human's
         // patience even if the daemon is thrashing.
         .timeout(std::time::Duration::from_secs(10))
-        .send_json(serde_json::json!({ "repos": repos }))
+        .send_json(serde_json::json!({
+            "repos": repos,
+            "session": session.map(|s| serde_json::json!({ "id": s.id, "projects": s.projects })),
+        }))
         .ok()?;
     let v: serde_json::Value = resp.into_json().ok()?;
     if !v["ok"].as_bool().unwrap_or(false) {
         return None;
     }
-    Some(
-        v["news"]
+    Some(ReconcileReply {
+        news: v["news"]
             .as_array()?
             .iter()
             .filter_map(|n| Some((n["check_id"].as_i64()?, n["state"].as_str()?.to_string())))
             .collect(),
-    )
+        broken: v["broken"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| {
+                Some((
+                    n["check_id"].as_i64()?,
+                    n["label"].as_str()?.to_string(),
+                    n["reason"].as_str().unwrap_or_default().to_string(),
+                ))
+            })
+            .collect(),
+    })
 }
 
 /// What is worth putting in front of the agent, given what it just asked.
@@ -896,7 +976,14 @@ fn declared(req: ureq::Request, caller: &crag_core::Session) -> ureq::Request {
     }
 }
 
-/// Record what the agent just touched.
+/// Append the call to the session's tool log, and record what the agent just
+/// touched.
+///
+/// Every call the harness reports is logged, whether or not it touched a file
+/// — a `session` rule is as much about a shell command as about an edit. The
+/// log is keyed by the innermost project the agent is standing in. A session
+/// with no id of its own logs nothing: its calls could not be told apart
+/// from another's.
 ///
 /// Paths are stored REPO-RELATIVE and forward-slash — git's own spelling, and
 /// the same one substrate fingerprints and the change feed use — so an
@@ -909,11 +996,28 @@ fn post_tool(
     here: &Standing,
     incoming: &Incoming,
 ) -> Result<()> {
-    if incoming.touched.is_empty() && incoming.project.is_none() {
+    let logged = incoming
+        .call
+        .as_ref()
+        .filter(|_| incoming.session_id.is_some());
+    if logged.is_none() && incoming.touched.is_empty() && incoming.project.is_none() {
         return Ok(());
     }
     let conn = rusqlite::Connection::open(db)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
+
+    if let Some(call) = logged {
+        crag_core::session::record_call(
+            &conn,
+            &here.session_id,
+            here.projects().first().copied(),
+            &call.tool,
+            call.subject.as_deref(),
+        )?;
+    }
+    if incoming.touched.is_empty() && incoming.project.is_none() {
+        return Ok(());
+    }
 
     let now = crag_core::record::utcnow_iso();
     let tool = incoming.tool.as_deref().unwrap_or("unknown");
@@ -982,11 +1086,14 @@ fn understood(event: Event, incoming: &harness::Incoming) -> bool {
         // Everything begins with knowing where we are — a payload without it
         // cannot be resolved to a repository, so nothing downstream can run.
         Event::SessionStart | Event::Prompt | Event::SessionEnd => incoming.cwd.is_some(),
-        // And the one event that exists to report a path must report one —
-        // or, for a memory-only MCP call that touches no file, the project
-        // it argued with, which is the only signal that kind of call gives.
+        // And the one event that exists to report a call must report one: a
+        // path, the project a memory-only MCP call argued with, or — for a
+        // harness that declares where a call's arguments ride — the call.
         Event::PostTool => {
-            incoming.cwd.is_some() && (!incoming.touched.is_empty() || incoming.project.is_some())
+            incoming.cwd.is_some()
+                && (!incoming.touched.is_empty()
+                    || incoming.project.is_some()
+                    || incoming.call.is_some())
         }
     }
 }
@@ -1341,6 +1448,7 @@ mod tests {
             touched: Vec::new(),
             tool: Some("mcp__crag__recall".to_string()),
             project: Some("leyoda".to_string()),
+            call: None,
         };
         post_tool(&db, &store, &roots, &here, &incoming).unwrap();
 
@@ -1370,6 +1478,7 @@ mod tests {
             touched: Vec::new(),
             tool: Some("Bash".to_string()),
             project: None,
+            call: None,
         };
         post_tool(&db, &store, &roots, &here, &incoming).unwrap();
 
@@ -1378,6 +1487,35 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM working_set", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn every_tool_call_lands_in_the_tool_log_touching_a_file_or_not() {
+        // A `session` rule is as much about a shell command as an edit: a
+        // Bash call touches no file and still has to be in the log, or "run
+        // tests before every commit" could never be answered.
+        let db = never_answered_ledger("tool-log");
+        let store = Store::open_readonly(&db).unwrap();
+        let roots = DeviceRoots::load(None);
+        let here = standing_for("crag");
+        let payload = serde_json::json!({
+            "session_id": "s", "cwd": "/repo", "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "cargo test --workspace" }
+        });
+        let incoming = harness::normalize(Harness::ClaudeCode, &payload);
+        assert!(understood(Event::PostTool, &incoming));
+        post_tool(&db, &store, &roots, &here, &incoming).unwrap();
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let got = crag_core::session::calls_of(&conn, "crag", "s").unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].tool, "Bash");
+        assert_eq!(got[0].subject.as_deref(), Some("cargo test --workspace"));
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM working_set", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "logging a call is not touching a file");
     }
 
     /// Registers `project` as known, rooted at `root`, the way a real session

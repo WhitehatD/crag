@@ -303,8 +303,9 @@ impl Verdict {
 ///   means the file or history was read and nothing in it matched.
 /// * `port` — `open`.
 /// * `http` — every declared expectation in the reply is met.
-/// * `command_output`, `judged`, `session` — the reply is an answer, not a
-///   reading, so it matches unless it differs from the one before (`drift`).
+/// * `session` — the reply's first line is `holds`.
+/// * `command_output`, `judged` — the reply is an answer, not a reading, so
+///   it matches unless it differs from the one before (`drift`).
 pub fn matches(
     kind: crate::spec::Kind,
     spec: &crate::spec::Spec,
@@ -330,6 +331,7 @@ pub fn matches(
                     .any(|l| l.starts_with("body_matches") && l.trim_end().ends_with(": yes"));
             status_ok && body_ok
         }
+        Kind::Session => crate::session::holds(reply),
         Kind::CommandOutput | Kind::Judged => drift != Some(State::Changed),
     }
 }
@@ -346,6 +348,10 @@ pub fn matches(
 ///
 /// `None` — nothing read on this device yet — is `Unproven`: no reading, no
 /// verdict.
+///
+/// A `session` rule that did not hold is VIOLATED, never CHANGED: its reply
+/// is about what an agent did, not about a target that may have been
+/// reworded, so a miss is a broken rule and never a stale line.
 pub fn verdict(
     kind: crate::spec::Kind,
     spec: &crate::spec::Spec,
@@ -366,6 +372,7 @@ pub fn verdict(
             match (hit, present) {
                 (true, true) => Verdict::Holds,
                 (true, false) => Verdict::Violated,
+                (false, true) if kind == crate::spec::Kind::Session => Verdict::Violated,
                 (false, true) => Verdict::Changed,
                 (false, false) => Verdict::Holds,
             }
@@ -629,6 +636,37 @@ mod tests {
                 ),
                 Verdict::Changed
             );
+        }
+
+        #[test]
+        fn a_session_rule_holds_or_is_violated_never_stale() {
+            // A broken behavioural rule is a fault in the session, not rot in
+            // the file. Reporting it as CHANGED would route it to STALE and
+            // tell the reader to fix the instruction file for an agent's
+            // lapse — laundering a defect into policy.
+            let s = spec(serde_json::json!({
+                "rule": "never", "call": {"tool": "Bash", "matches": "push --force"}
+            }));
+            let k = Kind::Session;
+            assert_eq!(
+                verdict(
+                    k,
+                    &s,
+                    Some(&found("holds\nno calls matching push --force")),
+                    None
+                ),
+                Verdict::Holds
+            );
+            assert_eq!(
+                verdict(
+                    k,
+                    &s,
+                    Some(&found("violated\n1 call(s) matching push --force")),
+                    None
+                ),
+                Verdict::Violated
+            );
+            assert_eq!(verdict(k, &s, Some(&unreachable()), None), Verdict::NotHere);
         }
 
         #[test]

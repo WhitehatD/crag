@@ -127,8 +127,8 @@ fn tool_defs() -> Vec<Value> {
                             "type": "object",
                             "properties": {
                                 "claim": { "type": "string", "description": "The question, self-contained — names its evidence and its criterion." },
-                                "kind": { "type": "string", "description": "path | file_contains | config_key | port | http | git_history | command_output | judged" },
-                                "spec": { "type": "object", "description": "Typed fields for the kind, e.g. {path, pattern} for file_contains." },
+                                "kind": { "type": "string", "description": "path | file_contains | config_key | port | http | git_history | session | command_output | judged" },
+                                "spec": { "type": "object", "description": "Typed fields for the kind, e.g. {path, pattern} for file_contains. For session — a rule about what the agent did, answered from the previous session's tool log — {rule: precedes|before_any, first: CALL, then: CALL} or {rule: never, call: CALL}, where CALL is {tool: regex over the tool name, matches?: regex over its command or path}." },
                                 "label": { "type": "string", "description": "Short display name (optional)." },
                                 "reads": { "type": "array", "items": { "type": "string" }, "description": "REQUIRED for command_output and judged: what the answer depends on." }
                             },

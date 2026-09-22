@@ -125,6 +125,15 @@ pub struct Dialect {
     /// another project's ledger gives about which project it reached.
     /// EMPTY where a harness's tool-call payload is not known to carry this.
     pub project_at: &'static [&'static str],
+    /// Where a shell call's command line rides — the subject a `session`
+    /// check matches for a shell tool. EMPTY where not known.
+    pub command_at: &'static [&'static str],
+    /// Where a tool call's whole argument object rides. Declaring it is
+    /// declaring that this harness reports EVERY tool call through its
+    /// post-tool moment, so each one is appended to the tool log. EMPTY where
+    /// that is not known: a partial log would make every `never` rule hold
+    /// over the calls it happened to miss, so such a harness logs nothing.
+    pub arguments_at: &'static [&'static str],
     /// Fields whose PRESENCE identifies this harness when nothing said which
     /// one is speaking.
     ///
@@ -188,6 +197,10 @@ impl Harness {
                 // like a file-editing tool's do — `mcp__crag__recall` etc.
                 // pass `project` as a named argument, one level deep.
                 project_at: &["tool_input.project"],
+                // Bash's command line is `tool_input.command`; every tool's
+                // arguments are the `tool_input` object itself.
+                command_at: &["tool_input.command"],
+                arguments_at: &["tool_input"],
                 // The fallback: recognised by having none of the others'
                 // distinguishing fields, never by a field of its own.
                 detect_by: &[],
@@ -235,6 +248,10 @@ impl Harness {
                 // Not confirmed to carry a project argument on an MCP call —
                 // empty means "not known to", not "never will".
                 project_at: &[],
+                // Codex's post-tool payload is not understood yet: nothing
+                // is logged rather than a shape being guessed.
+                command_at: &[],
+                arguments_at: &[],
                 detect_by: &["turn_id"],
             },
             Harness::Cursor => Dialect {
@@ -265,6 +282,10 @@ impl Harness {
                 prompt_at: &["prompt"],
                 tool_at: &["tool_name", "hook_event_name"],
                 project_at: &[],
+                // afterFileEdit reports edits alone — never shell calls or
+                // reads — so it is not a tool log.
+                command_at: &[],
+                arguments_at: &[],
                 detect_by: &["workspace_roots", "conversation_id"],
             },
         }
@@ -361,6 +382,19 @@ pub struct Incoming {
     /// touches no file, so this is the only way it can expand a session's
     /// working set at all.
     pub project: Option<String>,
+    /// This call, as the tool log records it — `Some` only when the harness
+    /// declares where a call's arguments ride and this payload carries them.
+    pub call: Option<LoggedCall>,
+}
+
+/// One tool call as the tool log records it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoggedCall {
+    pub tool: String,
+    /// The command for a shell call, else the file path for a file tool,
+    /// else the call's arguments as compact JSON. Unscrubbed: the log
+    /// scrubs on write.
+    pub subject: Option<String>,
 }
 
 /// One declared field, resolved against a payload.
@@ -424,16 +458,41 @@ pub fn detect_from_payload(v: &Value) -> Harness {
 /// the session it was supposed to help.
 pub fn normalize(harness: Harness, v: &Value) -> Incoming {
     let d = harness.dialect();
+    let touched: Vec<PathBuf> = first(v, d.touched_at)
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
+    let tool = first(v, d.tool_at);
+    let call = match (d.arguments_at.iter().find_map(|f| raw_at(v, f)), &tool) {
+        (Some(arguments), Some(tool)) => Some(LoggedCall {
+            tool: tool.clone(),
+            subject: first(v, d.command_at)
+                .or_else(|| {
+                    touched
+                        .first()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                })
+                .or_else(|| serde_json::to_string(arguments).ok()),
+        }),
+        _ => None,
+    };
     Incoming {
         session_id: first(v, d.session_id_at),
         cwd: first(v, d.cwd_at).map(PathBuf::from),
         prompt: first(v, d.prompt_at),
-        touched: first(v, d.touched_at)
-            .map(PathBuf::from)
-            .into_iter()
-            .collect(),
-        tool: first(v, d.tool_at),
+        touched,
+        tool,
         project: first(v, d.project_at),
+        call,
+    }
+}
+
+/// One declared field as the raw JSON it is, at most one level deep — for a
+/// field whose value is an object rather than a string.
+fn raw_at<'a>(v: &'a Value, field: &str) -> Option<&'a Value> {
+    match field.split_once('.') {
+        Some((outer, inner)) => v.get(outer)?.get(inner),
+        None => v.get(field),
     }
 }
 
@@ -1329,6 +1388,8 @@ mod tests {
                 d.touched_at,
                 d.prompt_at,
                 d.tool_at,
+                d.command_at,
+                d.arguments_at,
             ];
             for field in all.iter().flat_map(|g| g.iter()) {
                 assert!(!field.is_empty(), "{}: empty field name", d.name);
@@ -1844,6 +1905,42 @@ url = "https://api.githubcopilot.com/mcp/"
         assert_eq!(got.cwd, Some(PathBuf::from("/repo")));
         assert_eq!(got.touched, vec![PathBuf::from("/repo/src/a.rs")]);
         assert_eq!(got.tool.as_deref(), Some("Edit"));
+    }
+
+    #[test]
+    fn claude_code_logs_every_call_by_its_command_path_or_arguments() {
+        let call = |v: Value| normalize(Harness::ClaudeCode, &v).call.unwrap();
+        let bash = call(json!({
+            "session_id": "s1", "cwd": "/repo", "tool_name": "Bash",
+            "tool_input": { "command": "cargo test --workspace", "description": "tests" }
+        }));
+        assert_eq!(bash.tool, "Bash");
+        assert_eq!(bash.subject.as_deref(), Some("cargo test --workspace"));
+
+        let read = call(json!({
+            "session_id": "s1", "cwd": "/repo", "tool_name": "Read",
+            "tool_input": { "file_path": "/repo/governance.md" }
+        }));
+        assert_eq!(read.subject.as_deref(), Some("/repo/governance.md"));
+
+        // A call with neither a command nor a path is still a call: a rule
+        // about it matches its arguments.
+        let grep = call(json!({
+            "session_id": "s1", "cwd": "/repo", "tool_name": "Grep",
+            "tool_input": { "pattern": "todo" }
+        }));
+        assert_eq!(grep.subject.as_deref(), Some(r#"{"pattern":"todo"}"#));
+    }
+
+    #[test]
+    fn a_harness_that_does_not_declare_its_arguments_logs_no_call() {
+        // A log that caught only some calls would make every `never` rule
+        // hold over the calls it missed.
+        let v = json!({
+            "turn_id": "t", "cwd": "/repo", "tool_name": "shell",
+            "tool_input": { "command": "git push --force" }
+        });
+        assert!(normalize(Harness::Codex, &v).call.is_none());
     }
 
     #[test]

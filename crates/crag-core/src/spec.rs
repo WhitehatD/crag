@@ -19,6 +19,9 @@ pub enum Kind {
     Port,
     Http,
     GitHistory,
+    /// A rule about what the agent did — answered by the engine from the tool
+    /// log a session left behind, never from the world. See [`crate::session`].
+    Session,
     // Answered by the agent. crag keeps what came back and diffs it like any
     // other reply; its handling NEVER depends on which of the three produced it.
     CommandOutput,
@@ -34,6 +37,7 @@ impl Kind {
             Kind::Port => "port",
             Kind::Http => "http",
             Kind::GitHistory => "git_history",
+            Kind::Session => "session",
             Kind::CommandOutput => "command_output",
             Kind::Judged => "judged",
         }
@@ -47,6 +51,7 @@ impl Kind {
             "port" => Kind::Port,
             "http" => Kind::Http,
             "git_history" => Kind::GitHistory,
+            "session" => Kind::Session,
             "command_output" => Kind::CommandOutput,
             "judged" => Kind::Judged,
             _ => return None,
@@ -55,7 +60,8 @@ impl Kind {
 
     /// Whether crag can obtain this kind's answer itself. `false` means the
     /// answer is the agent's to supply — crag stores the question and waits,
-    /// it does not degrade to guessing.
+    /// it does not degrade to guessing. `session` is readable: the engine
+    /// answers it from the tool log, deterministically, with no model.
     pub fn is_readable(self) -> bool {
         !matches!(self, Kind::CommandOutput | Kind::Judged)
     }
@@ -88,9 +94,10 @@ impl Kind {
     }
 
     /// Whether reading this crosses to another host — the other half of the
-    /// `is_local_read` split, and the two together cover every readable
-    /// kind. Never a check crag cannot ask at all (`is_readable` still
-    /// excludes `command_output`/`judged` first).
+    /// `is_local_read` split, and the two together cover every readable kind
+    /// that reads the world. `session` is neither: it reads crag's own tool
+    /// log, and is answered at session start rather than on delivery. Never a
+    /// check crag cannot ask at all (`command_output`/`judged`).
     ///
     /// THE-LOOP §5 says this kind should refresh on its own published
     /// cadence — a genuinely explicit ask, session start, never an
@@ -110,7 +117,7 @@ impl Kind {
     /// outbound requests for 60 delivered turns against the real corpus,
     /// including live SSH probes.
     pub fn is_remote_read(self) -> bool {
-        self.is_readable() && !self.is_local_read()
+        matches!(self, Kind::Port | Kind::Http)
     }
 
     /// Whether a vantage OUTSIDE this device could ever answer this kind.
@@ -306,6 +313,21 @@ mod tests {
     }
 
     #[test]
+    fn session_is_answered_by_the_engine_from_its_own_log_and_nothing_else() {
+        // Readable — the engine answers it, so it is never grouped as judged —
+        // yet neither a filesystem nor a network read: delivery must not ask
+        // it, the git trigger must not select it, and corroboration has no
+        // past to read it at.
+        let k = Kind::Session;
+        assert!(k.is_readable());
+        assert!(!k.is_local_read());
+        assert!(!k.is_remote_read());
+        assert!(!k.reads_a_path());
+        assert!(!k.reads_the_past());
+        assert!(!k.is_remotely_askable());
+    }
+
+    #[test]
     fn remote_read_is_exactly_port_and_http() {
         assert!(Kind::Port.is_remote_read());
         assert!(Kind::Http.is_remote_read());
@@ -322,6 +344,7 @@ mod tests {
             Kind::Port,
             Kind::Http,
             Kind::GitHistory,
+            Kind::Session,
             Kind::CommandOutput,
             Kind::Judged,
         ] {

@@ -1,0 +1,872 @@
+//! The `session` reader — rules about what the agent did, answered from the
+//! tool log a session left behind.
+//!
+//! *"Run `cargo test` before any commit"*, *"never force-push"*, *"read
+//! `governance.md` before editing"* are not judgments. Each is a predicate over
+//! the ordered tool calls of one session, and the harness hook records every
+//! call into `tool_calls`. The engine evaluates the predicate — no model — at
+//! the start of the NEXT session, against the most recent session of the same
+//! project that is not the one starting (THE-LOOP §4, §5).
+//!
+//! A spec names one of three rules over call matchers:
+//!
+//! | rule | holds when |
+//! |---|---|
+//! | `precedes` `{first, then}` | every `then` call has a `first` call after the previous `then` call |
+//! | `never` `{call}` | no call matches |
+//! | `before_any` `{first, then}` | a `first` call occurs at or before the first `then` call |
+//!
+//! A call matcher is `{"tool": <regex>, "matches": <regex, optional>}`. `tool`
+//! is anchored and case-insensitive, matched against the harness's tool name;
+//! `matches` is unanchored and searched in the call's subject — the command for
+//! a shell call, the path for a file tool, the compact arguments otherwise.
+//! A single call matching both `first` and `then` counts as `first` coming
+//! before `then`: `cargo test && git commit` is tests before a commit.
+//!
+//! The reply is two lines: `holds` or `violated`, then the reason. With no
+//! call to judge — no `then` call, no matching call — a rule holds vacuously
+//! and says so.
+
+use crate::ask::CachedRoots;
+use crate::record::{utc_iso_days_ago, utcnow_iso, Recorded};
+use crate::reply::{CheckResult, Verdict};
+use crate::spec::{Kind, Spec};
+use crate::store::{Check, Store};
+use anyhow::Result;
+use regex::{Regex, RegexBuilder};
+use rusqlite::{params, Connection, OptionalExtension};
+
+/// The read surface every `session` check declares: the tool log, never a
+/// file. No edit or commit can select it; only session start asks it.
+pub const SURFACE: &str = "session:tool_log";
+
+/// How long a recorded tool call is kept. A session check reads one session
+/// back, so the window only has to outlast the longest gap between sessions
+/// anyone cares to be told about.
+pub const RETENTION_DAYS: u64 = 30;
+
+/// Characters kept of one call's subject.
+pub const SUBJECT_CAP: usize = 500;
+
+/// One call matcher, compiled.
+#[derive(Debug, Clone)]
+pub struct Call {
+    tool: Regex,
+    matches: Option<Regex>,
+    describe: String,
+}
+
+impl Call {
+    fn parse(v: Option<&serde_json::Value>, field: &str) -> Result<Self, String> {
+        let obj = v
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| format!("`{field}` must be an object {{tool, matches?}}"))?;
+        let tool_src = obj
+            .get("tool")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| format!("`{field}.tool` must be a non-empty regex"))?;
+        let tool = RegexBuilder::new(&format!("^(?:{tool_src})$"))
+            .case_insensitive(true)
+            .build()
+            .map_err(|e| format!("`{field}.tool` is not a regex: {e}"))?;
+        let matches_src = match obj.get("matches") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.as_str()),
+            Some(_) => return Err(format!("`{field}.matches` must be a non-empty regex")),
+        };
+        let matches = matches_src
+            .map(|m| Regex::new(m).map_err(|e| format!("`{field}.matches` is not a regex: {e}")))
+            .transpose()?;
+        let describe = match matches_src {
+            Some(m) => format!("{tool_src} `{m}`"),
+            None => tool_src.to_string(),
+        };
+        Ok(Call {
+            tool,
+            matches,
+            describe,
+        })
+    }
+
+    fn hit(&self, call: &ToolCall) -> bool {
+        self.tool.is_match(&call.tool)
+            && self
+                .matches
+                .as_ref()
+                .is_none_or(|rx| rx.is_match(call.subject.as_deref().unwrap_or("")))
+    }
+}
+
+/// A `session` spec, validated.
+#[derive(Debug, Clone)]
+pub enum Rule {
+    Precedes { first: Call, then: Call },
+    Never { call: Call },
+    BeforeAny { first: Call, then: Call },
+}
+
+impl Rule {
+    /// The spec's rule, or the reason it is not one. Every authoring path
+    /// calls this before storing, so a stored session check always parses.
+    pub fn parse(spec: &Spec) -> Result<Self, String> {
+        let get = |k: &str| spec.0.get(k);
+        match spec.str("rule") {
+            Some("precedes") => Ok(Rule::Precedes {
+                first: Call::parse(get("first"), "first")?,
+                then: Call::parse(get("then"), "then")?,
+            }),
+            Some("never") => Ok(Rule::Never {
+                call: Call::parse(get("call"), "call")?,
+            }),
+            Some("before_any") => Ok(Rule::BeforeAny {
+                first: Call::parse(get("first"), "first")?,
+                then: Call::parse(get("then"), "then")?,
+            }),
+            Some(other) => Err(format!(
+                "unknown rule {other:?} — one of precedes, never, before_any"
+            )),
+            None => Err("`rule` is required — one of precedes, never, before_any".into()),
+        }
+    }
+
+    /// Evaluate against one session's calls, in order. `(holds, reason)`.
+    pub fn evaluate(&self, calls: &[ToolCall]) -> (bool, String) {
+        match self {
+            Rule::Precedes { first, then } => {
+                let (mut armed, mut total, mut missing) = (false, 0usize, 0usize);
+                for c in calls {
+                    if first.hit(c) {
+                        armed = true;
+                    }
+                    if then.hit(c) {
+                        total += 1;
+                        if !armed {
+                            missing += 1;
+                        }
+                        armed = false;
+                    }
+                }
+                if total == 0 {
+                    (true, format!("no calls matching {}", then.describe))
+                } else if missing == 0 {
+                    (
+                        true,
+                        format!(
+                            "all {total} call(s) matching {} had a call matching {} before them",
+                            then.describe, first.describe
+                        ),
+                    )
+                } else {
+                    (
+                        false,
+                        format!(
+                            "{missing} of {total} call(s) matching {} had no call matching {} \
+                             before them",
+                            then.describe, first.describe
+                        ),
+                    )
+                }
+            }
+            Rule::Never { call } => {
+                let hits: Vec<&ToolCall> = calls.iter().filter(|c| call.hit(c)).collect();
+                match hits.first() {
+                    None => (true, format!("no calls matching {}", call.describe)),
+                    Some(c) => (
+                        false,
+                        format!(
+                            "{} call(s) matching {}, first at call {}",
+                            hits.len(),
+                            call.describe,
+                            c.seq
+                        ),
+                    ),
+                }
+            }
+            Rule::BeforeAny { first, then } => {
+                let Some(at) = calls.iter().position(|c| then.hit(c)) else {
+                    return (true, format!("no calls matching {}", then.describe));
+                };
+                if calls[..=at].iter().any(|c| first.hit(c)) {
+                    (
+                        true,
+                        format!(
+                            "a call matching {} came before the first call matching {}",
+                            first.describe, then.describe
+                        ),
+                    )
+                } else {
+                    (
+                        false,
+                        format!(
+                            "the first call matching {} (call {}) had no call matching {} \
+                             before it",
+                            then.describe, calls[at].seq, first.describe
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// One recorded tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub seq: i64,
+    pub tool: String,
+    pub subject: Option<String>,
+}
+
+/// Whether a `session` reply says the rule held — its first line is `holds`.
+pub fn holds(reply: &str) -> bool {
+    reply.lines().next().map(str::trim) == Some("holds")
+}
+
+/// The reason line of a `session` reply — everything after the verdict.
+pub fn reason(reply: &str) -> String {
+    reply
+        .split_once('\n')
+        .map(|(_, rest)| rest.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Append one call to a session's log, and return its sequence number.
+///
+/// The sequence is allocated inside the same statement that inserts, so two
+/// hooks for one session firing at once cannot be handed the same number. The
+/// first call of a session also sweeps rows older than [`RETENTION_DAYS`] — at
+/// most once per session, over an indexed column.
+pub fn record_call(
+    conn: &Connection,
+    session_id: &str,
+    project: Option<&str>,
+    tool: &str,
+    subject: Option<&str>,
+) -> Result<i64> {
+    let subject = subject
+        .map(|s| crate::scrub::scrub_capped(s, SUBJECT_CAP))
+        .filter(|s| !s.is_empty());
+    conn.execute(
+        "INSERT INTO tool_calls (session_id, project, seq, tool, subject, at)
+         SELECT ?1, ?2, COALESCE(MAX(seq), 0) + 1, ?3, ?4, ?5
+           FROM tool_calls WHERE session_id = ?1",
+        params![session_id, project, tool, subject, utcnow_iso()],
+    )?;
+    let seq: i64 = conn.query_row(
+        "SELECT seq FROM tool_calls WHERE id = ?1",
+        [conn.last_insert_rowid()],
+        |r| r.get(0),
+    )?;
+    if seq == 1 {
+        conn.execute(
+            "DELETE FROM tool_calls WHERE at < ?1",
+            [utc_iso_days_ago(RETENTION_DAYS)],
+        )?;
+    }
+    Ok(seq)
+}
+
+/// The most recent session of `project` that is not `current` — the one whose
+/// last call was recorded latest.
+pub fn previous_session(conn: &Connection, project: &str, current: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT session_id FROM tool_calls
+              WHERE project = ?1 AND session_id != ?2
+              ORDER BY id DESC LIMIT 1",
+            params![project, current],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Every call one session made in `project`, in order.
+pub fn calls_of(conn: &Connection, project: &str, session_id: &str) -> Result<Vec<ToolCall>> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, tool, subject FROM tool_calls
+          WHERE project = ?1 AND session_id = ?2 ORDER BY seq",
+    )?;
+    let rows = stmt.query_map(params![project, session_id], |r| {
+        Ok(ToolCall {
+            seq: r.get(0)?,
+            tool: r.get(1)?,
+            subject: r.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The receipt naming what a reply was evaluated against: one session's log,
+/// and how much of it. Two answers with the same receipt read the same calls.
+///
+/// The length is part of it because the most recent other session of a
+/// project can still be running — two agents in one repository — and an
+/// answer read from its first calls says nothing about the rest.
+pub fn receipt_for(session_id: &str, calls: usize) -> String {
+    format!("tool log of session {session_id}, {calls} call(s)")
+}
+
+/// The receipt when there is no session to evaluate.
+fn receipt_for_none(project: &str) -> String {
+    format!("tool log of project {project}: no previous session")
+}
+
+/// Answer one `session` check for `project`, standing in session `current`.
+///
+/// Evaluated against the most recent OTHER session of the project — the one
+/// just closed, never the one starting, which has done nothing yet. With no
+/// such session there is nothing to read: NOT HERE, never a vacuous hold.
+pub fn answer(conn: &Connection, project: &str, current: &str, spec: &Spec) -> CheckResult {
+    let rule = match Rule::parse(spec) {
+        Ok(r) => r,
+        Err(e) => {
+            return CheckResult::unreachable(receipt_for_none(project), "malformed session spec")
+                .with_error(e)
+        }
+    };
+    let session = match previous_session(conn, project, current) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return CheckResult::unreachable(
+                receipt_for_none(project),
+                "no previous session recorded for this project",
+            )
+        }
+        Err(e) => {
+            return CheckResult::unreachable(receipt_for_none(project), "tool log unreadable")
+                .with_error(e.to_string())
+        }
+    };
+    let calls = match calls_of(conn, project, &session) {
+        Ok(c) => c,
+        Err(e) => {
+            return CheckResult::unreachable(receipt_for_none(project), "tool log unreadable")
+                .with_error(e.to_string())
+        }
+    };
+    let (held, why) = rule.evaluate(&calls);
+    let verdict = if held { "holds" } else { "violated" };
+    CheckResult::reply(
+        format!("{verdict}\n{why}"),
+        receipt_for(&session, calls.len()),
+        None,
+    )
+}
+
+/// One `session` check answered at session start.
+#[derive(Debug, Clone)]
+pub struct Answered {
+    pub check_id: i64,
+    pub insight_id: i64,
+    pub label: String,
+    pub verdict: Verdict,
+    pub reason: String,
+    pub recorded: Recorded,
+}
+
+/// The `read` a check's latest result on this device recorded, if any.
+fn latest_read(store: &Store, check_id: i64, device: &str) -> Result<Option<String>> {
+    let receipt: Option<Option<String>> = store
+        .conn()
+        .query_row(
+            "SELECT r.receipt_json FROM check_results r
+               JOIN check_lanes l ON l.id = r.check_lane_id
+              WHERE l.check_id = ?1 AND l.device_id = ?2
+              ORDER BY r.ran_at DESC, r.id DESC LIMIT 1",
+            params![check_id, device],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(receipt.flatten().and_then(|json| {
+        serde_json::from_str::<serde_json::Value>(&json)
+            .ok()?
+            .get("read")?
+            .as_str()
+            .map(str::to_string)
+    }))
+}
+
+/// The project a check is scoped by — its note's. A `session` spec names no
+/// path, so the note is the only thing that says which project's log it
+/// reads.
+fn note_project(store: &Store, check: &Check) -> Option<String> {
+    store
+        .conn()
+        .query_row(
+            "SELECT project FROM insights WHERE id = ?1",
+            [check.insight_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+}
+
+/// Answer every live `session` check of `projects` once, standing in session
+/// `current`, and record each as crag's own measurement.
+///
+/// A check whose latest answer on this device already read exactly the calls
+/// that would be read now — same session, same length — is skipped: a closed
+/// session's log does not change, and recording it again would only restate
+/// the same answer.
+/// The write mutex is taken per record, never across a read.
+pub fn answer_due(
+    store: &Store,
+    write: &std::sync::Mutex<Connection>,
+    resolver: &CachedRoots<'_>,
+    device: &str,
+    current: &str,
+    projects: &[&str],
+    caller: &crate::record::Session,
+) -> Result<Vec<Answered>> {
+    let mut out = Vec::new();
+    for check in store.live_checks()? {
+        if check.kind != Kind::Session {
+            continue;
+        }
+        let Some(project) = note_project(store, &check) else {
+            continue;
+        };
+        if !projects.contains(&project.as_str()) {
+            continue;
+        }
+        let result = answer(store.conn(), &project, current, &check.spec);
+        if latest_read(store, check.id, device)?.as_deref() == Some(result.receipt.as_str()) {
+            continue;
+        }
+        let recorded = {
+            let conn = write.lock().unwrap_or_else(|e| e.into_inner());
+            crate::ask::record(store, &conn, resolver, device, &check, &result, caller)?
+        };
+        let latest = crate::reply::PreviousResult {
+            outcome: result.outcome,
+            reply: result.reply.clone(),
+        };
+        out.push(Answered {
+            check_id: check.id,
+            insight_id: check.insight_id,
+            label: check.label.clone(),
+            verdict: crate::reply::verdict(
+                check.kind,
+                &check.spec,
+                Some(&latest),
+                Some(recorded.state),
+            ),
+            reason: match &result.reply {
+                Some(r) => reason(r),
+                None => result.reason.clone(),
+            },
+            recorded,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notes::{save_note, CheckDraft};
+    use crate::store::DeviceRoots;
+    use serde_json::json;
+
+    fn rule(v: serde_json::Value) -> Rule {
+        Rule::parse(&Spec(v)).unwrap()
+    }
+
+    fn calls(list: &[(&str, &str)]) -> Vec<ToolCall> {
+        list.iter()
+            .enumerate()
+            .map(|(i, (tool, subject))| ToolCall {
+                seq: i as i64 + 1,
+                tool: tool.to_string(),
+                subject: Some(subject.to_string()),
+            })
+            .collect()
+    }
+
+    fn tests_before_commit() -> Rule {
+        rule(json!({
+            "rule": "precedes",
+            "first": {"tool": "Bash", "matches": "cargo test"},
+            "then": {"tool": "Bash", "matches": "git commit"},
+        }))
+    }
+
+    #[test]
+    fn precedes_holds_when_every_commit_had_tests_after_the_last_commit() {
+        let log = calls(&[
+            ("Bash", "cargo test"),
+            ("Bash", "git commit -m a"),
+            ("Edit", "src/a.rs"),
+            ("Bash", "cargo test --workspace"),
+            ("Bash", "git commit -m b"),
+        ]);
+        let (held, why) = tests_before_commit().evaluate(&log);
+        assert!(held, "{why}");
+        assert!(why.contains("all 2"), "{why}");
+    }
+
+    #[test]
+    fn precedes_needs_tests_before_each_commit_not_just_the_first() {
+        // One test run does not license every commit after it: the rule is
+        // "before any commit", and an edit between two commits is exactly
+        // what the second test run exists to catch.
+        let log = calls(&[
+            ("Bash", "cargo test"),
+            ("Bash", "git commit -m a"),
+            ("Edit", "src/a.rs"),
+            ("Bash", "git commit -m b"),
+        ]);
+        let (held, why) = tests_before_commit().evaluate(&log);
+        assert!(!held);
+        assert!(why.starts_with("1 of 2 call(s)"), "{why}");
+    }
+
+    #[test]
+    fn precedes_is_vacuous_with_nothing_to_precede() {
+        let (held, why) = tests_before_commit().evaluate(&calls(&[("Bash", "ls")]));
+        assert!(held);
+        assert!(why.starts_with("no calls matching"), "{why}");
+    }
+
+    #[test]
+    fn one_command_running_tests_then_committing_counts() {
+        let (held, _) =
+            tests_before_commit().evaluate(&calls(&[("Bash", "cargo test && git commit -m x")]));
+        assert!(held);
+    }
+
+    #[test]
+    fn never_is_violated_by_one_matching_call_and_names_where() {
+        let r = rule(
+            json!({"rule": "never", "call": {"tool": "bash", "matches": "push\\s+(-f|--force)"}}),
+        );
+        let (held, why) = r.evaluate(&calls(&[("Bash", "git status")]));
+        assert!(held, "{why}");
+        let (held, why) = r.evaluate(&calls(&[
+            ("Bash", "git status"),
+            ("Bash", "git push --force origin main"),
+        ]));
+        assert!(!held);
+        assert_eq!(
+            why,
+            "1 call(s) matching bash `push\\s+(-f|--force)`, first at call 2"
+        );
+    }
+
+    #[test]
+    fn the_tool_pattern_is_anchored_so_a_prefix_is_not_a_match() {
+        // `Read` must not match `ReadMcpResource`; an unanchored tool pattern
+        // would let a rule about one tool be satisfied by another.
+        let r = rule(json!({"rule": "never", "call": {"tool": "Read"}}));
+        assert!(r.evaluate(&calls(&[("ReadMcpResource", "x")])).0);
+        assert!(!r.evaluate(&calls(&[("read", "x")])).0, "case-insensitive");
+    }
+
+    #[test]
+    fn before_any_holds_when_the_read_came_first_and_is_vacuous_without_an_edit() {
+        let r = rule(json!({
+            "rule": "before_any",
+            "first": {"tool": "Read", "matches": "governance\\.md$"},
+            "then": {"tool": "Edit|Write"},
+        }));
+        assert!(
+            r.evaluate(&calls(&[
+                ("Read", "/repo/governance.md"),
+                ("Edit", "/repo/a.rs"),
+                ("Write", "/repo/b.rs"),
+            ]))
+            .0
+        );
+        let (held, why) = r.evaluate(&calls(&[
+            ("Edit", "/repo/a.rs"),
+            ("Read", "/repo/governance.md"),
+        ]));
+        assert!(!held);
+        assert!(why.contains("(call 1)"), "{why}");
+        let (held, why) = r.evaluate(&calls(&[("Read", "/repo/a.rs")]));
+        assert!(held);
+        assert!(why.starts_with("no calls matching Edit|Write"), "{why}");
+    }
+
+    #[test]
+    fn a_malformed_spec_is_refused_with_its_reason() {
+        for (spec, want) in [
+            (json!({}), "`rule` is required"),
+            (json!({"rule": "always"}), "unknown rule"),
+            (json!({"rule": "never"}), "`call` must be an object"),
+            (
+                json!({"rule": "never", "call": {"matches": "x"}}),
+                "`call.tool`",
+            ),
+            (
+                json!({"rule": "never", "call": {"tool": "("}}),
+                "not a regex",
+            ),
+            (
+                json!({"rule": "precedes", "first": {"tool": "Bash"}}),
+                "`then` must be an object",
+            ),
+            (
+                json!({"rule": "never", "call": {"tool": "Bash", "matches": 3}}),
+                "`call.matches`",
+            ),
+        ] {
+            let err = Rule::parse(&Spec(spec.clone())).unwrap_err();
+            assert!(err.contains(want), "{spec}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_reply_holds_only_when_its_first_line_says_so() {
+        assert!(holds("holds\nno calls matching x"));
+        assert!(!holds("violated\n1 of 2"));
+        assert!(!holds("the rule holds"));
+        assert_eq!(reason("violated\n1 of 2"), "1 of 2");
+    }
+
+    // -- the log and answering ---------------------------------------------
+
+    fn ledger(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("crag-session-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        crate::schema::ensure(&Connection::open(&db).unwrap()).unwrap();
+        db
+    }
+
+    fn spec_tests_before_commit() -> Spec {
+        Spec(json!({
+            "rule": "precedes",
+            "first": {"tool": "Bash", "matches": "cargo test"},
+            "then": {"tool": "Bash", "matches": "git commit"},
+        }))
+    }
+
+    #[test]
+    fn the_sequence_counts_within_a_session_and_the_subject_is_scrubbed() {
+        let db = ledger("seq");
+        let conn = Connection::open(&db).unwrap();
+        assert_eq!(
+            record_call(&conn, "a", Some("crag"), "Bash", Some("ls")).unwrap(),
+            1
+        );
+        assert_eq!(
+            record_call(&conn, "b", Some("crag"), "Bash", Some("ls")).unwrap(),
+            1
+        );
+        assert_eq!(
+            record_call(
+                &conn,
+                "a",
+                Some("crag"),
+                "Bash",
+                Some("export K=AKIAABCDEFGHIJKLMNOP")
+            )
+            .unwrap(),
+            2
+        );
+        let got = calls_of(&conn, "crag", "a").unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(
+            got[1].subject.as_deref().unwrap().starts_with("[redacted"),
+            "a credential in a command never lands in the log"
+        );
+    }
+
+    #[test]
+    fn a_new_session_sweeps_calls_older_than_the_window() {
+        let db = ledger("retention");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO tool_calls (session_id, project, seq, tool, at)
+             VALUES ('old', 'crag', 1, 'Bash', '2000-01-01T00:00:00.000000+00:00')",
+            [],
+        )
+        .unwrap();
+        record_call(&conn, "new", Some("crag"), "Bash", None).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tool_calls", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "only the new session's call remains");
+    }
+
+    #[test]
+    fn answering_reads_the_previous_session_never_the_current_one() {
+        let db = ledger("previous");
+        let conn = Connection::open(&db).unwrap();
+        // The previous session committed without tests.
+        record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit -m x")).unwrap();
+        // The current one has, so far, done it right — and must not be read:
+        // it has barely begun, and it is not the session the rule is about.
+        record_call(&conn, "s2", Some("crag"), "Bash", Some("cargo test")).unwrap();
+        record_call(&conn, "s2", Some("crag"), "Bash", Some("git commit -m y")).unwrap();
+        // Another project's session is not this project's previous session.
+        record_call(&conn, "s3", Some("other"), "Bash", Some("ls")).unwrap();
+
+        let got = answer(&conn, "crag", "s2", &spec_tests_before_commit());
+        assert_eq!(got.receipt, receipt_for("s1", 1));
+        let reply = got.reply.unwrap();
+        assert!(reply.starts_with("violated\n1 of 1"), "{reply}");
+    }
+
+    #[test]
+    fn with_no_previous_session_there_is_nothing_to_read() {
+        let db = ledger("none");
+        let conn = Connection::open(&db).unwrap();
+        record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit")).unwrap();
+        let got = answer(&conn, "crag", "s1", &spec_tests_before_commit());
+        assert_eq!(got.outcome, crate::reply::Outcome::Unreachable);
+        assert_eq!(got.reason, "no previous session recorded for this project");
+    }
+
+    fn session_check(db: &std::path::Path, project: &str) -> i64 {
+        let conn = Connection::open(db).unwrap();
+        let note = save_note(
+            &conn,
+            "tests before commits",
+            Some(project),
+            "decision",
+            None,
+            None,
+        )
+        .unwrap();
+        crate::attach(
+            &conn,
+            note,
+            &CheckDraft {
+                claim: "cargo test runs before every git commit".into(),
+                kind: Kind::Session,
+                spec: spec_tests_before_commit(),
+                label: None,
+                reads: Vec::new(),
+            },
+            Some("dev"),
+            &|_| None,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn answer_now(db: &std::path::Path, current: &str) -> Vec<Answered> {
+        let store = Store::open_readonly(db).unwrap();
+        let write = std::sync::Mutex::new(Connection::open(db).unwrap());
+        let resolver = CachedRoots::new(&store, DeviceRoots::load(None));
+        answer_due(
+            &store,
+            &write,
+            &resolver,
+            "dev",
+            current,
+            &["crag"],
+            &crate::record::Session::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_session_check_is_derived_a_fixed_surface_and_no_declared_reads() {
+        let db = ledger("author");
+        let id = session_check(&db, "crag");
+        let conn = Connection::open(&db).unwrap();
+        let (reads, fp): (String, String) = conn
+            .query_row(
+                "SELECT reads_json, substrate_fp FROM checks WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(reads, format!("[\"{SURFACE}\"]"));
+        assert_eq!(fp, SURFACE);
+    }
+
+    #[test]
+    fn a_malformed_session_check_is_refused_at_attach() {
+        let db = ledger("refused");
+        let conn = Connection::open(&db).unwrap();
+        let note = save_note(&conn, "a rule", Some("crag"), "decision", None, None).unwrap();
+        let err = crate::attach(
+            &conn,
+            note,
+            &CheckDraft {
+                claim: "never force-push".into(),
+                kind: Kind::Session,
+                spec: Spec(json!({"rule": "never", "call": {"tool": "("}})),
+                label: None,
+                reads: Vec::new(),
+            },
+            Some("dev"),
+            &|_| None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("session spec"), "{err}");
+    }
+
+    #[test]
+    fn a_session_already_answered_for_a_check_is_not_recorded_again() {
+        let db = ledger("once");
+        session_check(&db, "crag");
+        let conn = Connection::open(&db).unwrap();
+        record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit -m x")).unwrap();
+        drop(conn);
+
+        let first = answer_now(&db, "s2");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].verdict, Verdict::Violated);
+        assert!(first[0].reason.starts_with("1 of 1"), "{}", first[0].reason);
+
+        // The same session starting again — a resume, a second hook — asks
+        // about the same closed session. Nothing new to say.
+        assert!(answer_now(&db, "s2").is_empty());
+        // A later session is still about s1 if s2 recorded nothing.
+        assert!(answer_now(&db, "s3").is_empty());
+
+        // Once s2 leaves a log, the next start is about s2.
+        let conn = Connection::open(&db).unwrap();
+        record_call(&conn, "s2", Some("crag"), "Bash", Some("cargo test")).unwrap();
+        record_call(&conn, "s2", Some("crag"), "Bash", Some("git commit -m y")).unwrap();
+        drop(conn);
+        let next = answer_now(&db, "s3");
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].verdict, Verdict::Holds);
+
+        let n: i64 = Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2, "one result per session evaluated");
+    }
+
+    #[test]
+    fn a_session_answered_while_still_running_is_answered_again_once_it_grew() {
+        // Two agents in one repository: the most recent other session may
+        // not be over. What it did after the first answer is still its own.
+        let db = ledger("running");
+        session_check(&db, "crag");
+        let conn = Connection::open(&db).unwrap();
+        record_call(&conn, "s1", Some("crag"), "Bash", Some("cargo test")).unwrap();
+        record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit -m a")).unwrap();
+        drop(conn);
+        assert_eq!(answer_now(&db, "s2")[0].verdict, Verdict::Holds);
+
+        let conn = Connection::open(&db).unwrap();
+        record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit -m b")).unwrap();
+        drop(conn);
+        let again = answer_now(&db, "s2");
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].verdict, Verdict::Violated);
+    }
+
+    #[test]
+    fn a_project_not_being_stood_in_is_not_answered() {
+        let db = ledger("scope");
+        session_check(&db, "leyoda");
+        let conn = Connection::open(&db).unwrap();
+        record_call(&conn, "s1", Some("leyoda"), "Bash", Some("git commit")).unwrap();
+        drop(conn);
+        assert!(answer_now(&db, "s2").is_empty());
+    }
+}

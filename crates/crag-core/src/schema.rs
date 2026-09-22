@@ -229,6 +229,25 @@ CREATE INDEX IF NOT EXISTS idx_working_set_session
     ON working_set (session_id, touched_at);
 CREATE INDEX IF NOT EXISTS idx_working_set_path ON working_set (project, path);
 
+-- Every tool call a session made, in order — what a `session` check is
+-- answered against at the next session's start. `seq` counts within one
+-- session; `subject` is the command, the file path, or the call's compact
+-- arguments, scrubbed. Rows older than the retention window are deleted when
+-- a new session writes its first call.
+CREATE TABLE IF NOT EXISTS tool_calls (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT    NOT NULL,
+    project    TEXT,
+    seq        INTEGER NOT NULL,
+    tool       TEXT    NOT NULL,
+    subject    TEXT,
+    at         TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_project
+    ON tool_calls (project, session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_session ON tool_calls (session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_at ON tool_calls (at);
+
 -- Which harness actually spoke, and whether crag understood it.
 --
 -- One row per (harness, event) forever — a tally, not a log, so it costs a
@@ -285,6 +304,7 @@ mod tests {
                 "insights",
                 "insights_fts",
                 "session_meta",
+                "tool_calls",
                 "working_set",
             ]
         );

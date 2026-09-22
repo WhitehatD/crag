@@ -38,6 +38,7 @@ pub mod scan;
 pub mod schema;
 pub mod scrub;
 pub mod section;
+pub mod session;
 pub mod sighting;
 pub mod site;
 pub mod spec;

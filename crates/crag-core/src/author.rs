@@ -115,6 +115,10 @@ fn norm_path(p: &str) -> String {
 /// The read surface for the five kinds crag reads itself, derived from the
 /// spec — exactly what the reader will open.
 ///
+/// `session` reads the tool log and nothing else: its surface is the fixed
+/// name [`crate::session::SURFACE`], never a file, so no edit and no commit
+/// selects it — it is asked only at session start.
+///
 /// `None` for `command_output` and `judged`: crag cannot ask either, so there
 /// is nothing to derive a surface FROM and it must be declared. The gate that
 /// decides when those are asked again has nothing else to compare.
@@ -137,6 +141,7 @@ pub fn derive_reads(kind: Kind, spec: &Spec) -> Option<Vec<String>> {
             }
             reads
         }
+        Kind::Session => vec![crate::session::SURFACE.to_string()],
         Kind::CommandOutput | Kind::Judged => return None,
     })
 }

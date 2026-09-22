@@ -262,6 +262,13 @@ pub fn attach(
         }
     }
 
+    // A session rule is checked for shape here, at the one door every
+    // authoring path (save, attach, propose) goes through, so a malformed
+    // one is refused with its reason instead of answering `not here` forever.
+    if draft.kind == Kind::Session {
+        crate::session::Rule::parse(&spec).map_err(|e| anyhow::anyhow!("session spec: {e}"))?;
+    }
+
     let reads = match derive_reads(draft.kind, &spec) {
         Some(reads) => reads,
         None => {
@@ -308,6 +315,7 @@ pub fn attach(
             false,
         ),
         Kind::GitHistory => (format!("git:{}", reads[0]), false),
+        Kind::Session => (crate::session::SURFACE.to_string(), false),
         Kind::CommandOutput | Kind::Judged => (format!("declared:{}", reads.join("|")), false),
     };
 

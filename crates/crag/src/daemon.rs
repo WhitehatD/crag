@@ -510,9 +510,22 @@ struct ReconcileRepo {
     check_ids: Vec<i64>,
 }
 
+/// The session starting, for answering `session` checks about the one before.
+#[derive(Deserialize)]
+struct ReconcileSession {
+    /// The session that is starting — never the one evaluated.
+    id: String,
+    /// The projects the agent is standing in; their `session` checks are
+    /// answered.
+    projects: Vec<String>,
+}
+
 #[derive(Deserialize)]
 struct ReconcileIn {
+    #[serde(default)]
     repos: Vec<ReconcileRepo>,
+    #[serde(default)]
+    session: Option<ReconcileSession>,
 }
 
 /// Ask what git triggered, and only then say the watermark has moved.
@@ -628,11 +641,44 @@ async fn reconcile(
             }
         }
     }
+    // THE-LOOP §5: at a session's start, every `session` check of the
+    // projects it stands in is answered against the session before it. Each
+    // newly recorded answer is a verdict that belongs in its file.
+    let mut broken = Vec::new();
+    if let Some(asked) = &body.session {
+        let projects: Vec<&str> = asked.projects.iter().map(String::as_str).collect();
+        let answered = match crag_core::session::answer_due(
+            &store,
+            &app.write,
+            &resolver,
+            &app.device,
+            &asked.id,
+            &projects,
+            &session,
+        ) {
+            Ok(a) => a,
+            Err(e) => return fail(e).into_response(),
+        };
+        for a in answered {
+            notes_to_refresh.insert(a.insight_id);
+            // A broken rule is news only when crag trusts the check reads
+            // its line — an unproven check is never a finding (§3).
+            let trusted = checks
+                .iter()
+                .any(|c| c.id == a.check_id && c.trust == "trusted");
+            if trusted && a.verdict == crag_core::reply::Verdict::Violated {
+                broken.push(serde_json::json!({
+                    "check_id": a.check_id, "label": a.label, "reason": a.reason,
+                }));
+            }
+        }
+    }
+
     let roots = DeviceRoots::load(app.roots.as_deref());
     for note_id in notes_to_refresh {
         write_status_block(&store, &roots, &app.device, note_id);
     }
-    Json(serde_json::json!({ "ok": true, "news": news })).into_response()
+    Json(serde_json::json!({ "ok": true, "news": news, "broken": broken })).into_response()
 }
 
 /// THE-LOOP §6: write the status block for one instruction-file note between
@@ -2532,6 +2578,96 @@ mod tests {
             sanitise_provenance("\u{e9}diteur").as_deref(),
             Some("?diteur")
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_answers_the_previous_sessions_rules_once_and_reports_a_trusted_break() {
+        // THE-LOOP §5: a `session` check is answered at the NEXT session's
+        // start, against the log the one before left behind — and only once
+        // per closed session, however many times a session starts.
+        let Bed { app, db, .. } = bed("session-rules");
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "tests run before every commit",
+                "project": "crag",
+                "checks": [{
+                    "claim": "cargo test runs before every git commit",
+                    "kind": "session",
+                    "spec": {
+                        "rule": "precedes",
+                        "first": {"tool": "Bash", "matches": "cargo test"},
+                        "then": {"tool": "Bash", "matches": "git commit"},
+                    },
+                }],
+            }),
+        )
+        .await;
+        let check_id = saved["accepted"][0]
+            .as_i64()
+            .expect("session check admitted");
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        crag_core::session::record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit -m x"))
+            .unwrap();
+        // Unproven until a person accepts it — session rules cannot be
+        // corroborated. Accepted here, so its break is a finding.
+        conn.execute(
+            "UPDATE checks SET trust = 'trusted' WHERE id = ?1",
+            [check_id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let start = serde_json::json!({ "session": { "id": "s2", "projects": ["crag"] } });
+        let got = post(&app, "/reconcile", start.clone()).await;
+        assert!(got["ok"].as_bool().unwrap(), "{got}");
+        assert_eq!(got["broken"].as_array().unwrap().len(), 1, "{got}");
+        assert_eq!(got["broken"][0]["check_id"], check_id);
+        assert!(got["broken"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("1 of 1"));
+
+        let explained = post(
+            &app,
+            "/explain",
+            serde_json::json!({ "check_id": check_id }),
+        )
+        .await;
+        assert_eq!(explained["group"], "violated", "{explained}");
+
+        // The same session starting again has nothing new to say about s1.
+        let again = post(&app, "/reconcile", start).await;
+        assert!(again["broken"].as_array().unwrap().is_empty(), "{again}");
+        let n: i64 = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "one answer per closed session");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_session_rule_is_rejected_and_the_note_still_saves() {
+        let Bed { app, .. } = bed("session-malformed");
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "never force-push",
+                "project": "crag",
+                "checks": [{
+                    "claim": "no force push",
+                    "kind": "session",
+                    "spec": { "rule": "never" },
+                }],
+            }),
+        )
+        .await;
+        assert!(saved["ok"].as_bool().unwrap(), "{saved}");
+        assert!(saved["accepted"].as_array().unwrap().is_empty(), "{saved}");
+        assert!(saved.to_string().contains("session spec"), "{saved}");
     }
 
     #[tokio::test]

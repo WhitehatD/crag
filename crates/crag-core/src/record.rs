@@ -86,6 +86,17 @@ pub fn utcnow_iso() -> String {
     )
 }
 
+/// The [`utcnow_iso`] form of the instant `days` before now — a cutoff that
+/// compares lexically against stored timestamps.
+pub fn utc_iso_days_ago(days: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs().saturating_sub(days * 86_400) as i64;
+    let (y, mo, d, h, mi, s) = civil_from_unix(secs);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.000000+00:00")
+}
+
 /// Days-from-civil, inverted — Howard Hinnant's algorithm, valid for any date
 /// this will ever see and free of a date-library dependency.
 fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
