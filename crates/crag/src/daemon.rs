@@ -452,6 +452,28 @@ async fn report(
     let session = session_of(&headers);
     let conn = app.write.lock().unwrap();
 
+    // A reply is the agent's to give only for a question crag cannot read
+    // itself. For a kind crag reads, the reading is the answer: a reported
+    // "no such file" recorded as a reading of a `path` check would read as the
+    // path being there.
+    let kind: Option<String> = conn
+        .query_row(
+            "SELECT kind FROM checks WHERE id = ?1",
+            [body.check_id],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(kind) = kind.as_deref().and_then(Kind::parse) {
+        if kind.is_readable() {
+            return fail(format!(
+                "check {} is a `{}` check, which crag reads itself — its answer is                  the reading, not a report",
+                body.check_id,
+                kind.as_str()
+            ))
+            .into_response();
+        }
+    }
+
     // The lane this check's own project resolves to on this device — the SAME
     // one its refresh already writes into, so a reported answer and a measured
     // one stay comparable. Landing a report in a different lane would restart
@@ -727,20 +749,27 @@ fn write_status_block(store: &Store, roots: &DeviceRoots, device: &str, note_id:
         }
         let root = roots.resolve(store, project.as_deref()?)?;
         let full = root.join(&path);
-        let current = std::fs::read_to_string(&full).ok()?;
+        let read = std::fs::read_to_string(&full).ok()?;
         let view = crag_core::status::FileView {
             root: &root,
-            text: &current,
+            text: &read,
         };
+        // The slow part — reading every check, attributing stale ones to a
+        // commit — runs against the file as read.
         let entries = crag_core::status::entries_for(store, note_id, device, &view).ok()?;
         let checked = crag_core::record::utcnow_iso();
         let head = crag_core::identity::head_short(&root).unwrap_or_default();
-        let block = crag_core::status::render(&entries, &checked[..16], &head);
-        let next = crag_core::status::upsert(&current, &block);
+        // The block goes into the file as it is NOW: a person may have edited
+        // it while the entries were computed, and nothing outside the markers
+        // is crag's to write.
+        let current = std::fs::read_to_string(&full).ok()?;
+        let next =
+            crag_core::status::place(store, note_id, &current, &entries, &checked[..16], &head)
+                .ok()?;
         if next != current {
-            std::fs::write(&full, next).ok()?;
+            std::fs::write(&full, &next).ok()?;
         }
-        crag_core::manifest::write(store, &root, note_id, &path, &current).ok()
+        crag_core::manifest::write(store, &root, note_id, &path, &next).ok()
     })()
     .is_some()
 }
@@ -2439,6 +2468,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_block_above_its_rules_names_the_lines_they_are_really_on() {
+        // A block that sits mid-file and changes size moves every line below
+        // it; the numbers it prints are counted in the file it is written to.
+        let text = concat!(
+            "# Top
+<!-- crag:status -->
+crag · 0 rules
+<!-- crag:end -->
+
+",
+            "# Layout
+- The entry is `bin/tool.js`.
+"
+        );
+        let ProposeBed { app, db, .. } = propose_bed("mid-file", text).await;
+        let repo = db.parent().unwrap().join("repo");
+        propose_all(&app, "widget", 0, |l| {
+            if l == 7 {
+                vec![path_check("bin/tool.js")]
+            } else {
+                Vec::new()
+            }
+        })
+        .await;
+
+        let written = std::fs::read_to_string(repo.join("AGENTS.md")).unwrap();
+        let rule_line = written
+            .lines()
+            .position(|l| l.contains("The entry is"))
+            .unwrap()
+            + 1;
+        assert!(
+            rule_line > 7,
+            "the block grew above the rule:
+{written}"
+        );
+        assert!(
+            written.contains(&format!("line {rule_line:<4} bin/tool.js exists")),
+            "{written}"
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(repo.join(".crag/checks.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["files"]["AGENTS.md"][0]["line"], rule_line);
+    }
+
+    #[tokio::test]
     async fn scan_reports_lines_and_which_sections_await_extraction() {
         let ProposeBed { app, .. } = propose_bed("scan-lines", agents_md_fixture()).await;
         let before = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
@@ -2592,12 +2668,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reply_to_a_check_crag_reads_itself_is_refused() {
+        let Bed { app, file, db } = bed("report-readable");
+        let check_id = seeded_check(&app, &file, "still says loopback").await;
+        let resp = post(
+            &app,
+            "/report",
+            serde_json::json!({ "check_id": check_id, "reply": "no such file" }),
+        )
+        .await;
+        assert_eq!(resp["ok"], false, "{resp}");
+        let n: i64 = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM check_results WHERE reply = 'no such file'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "nothing was recorded");
+    }
+
+    #[tokio::test]
     async fn a_report_is_stamped_with_the_harness_and_session_its_caller_declared() {
         // The harness column is what shows a harness going dark. It carries
         // exactly what the request declared: both headers when sent, and
         // NULL — never a default harness — when not.
-        let Bed { app, file, db } = bed("provenance");
-        let check_id = seeded_check(&app, &file, "still says loopback").await;
+        let Bed { app, db, .. } = bed("provenance");
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "a question only the agent can answer",
+                "project": "crag",
+                "checks": [{
+                    "claim": "are the error messages user-friendly",
+                    "kind": "judged", "spec": {}, "reads": ["src/errors/"]
+                }],
+            }),
+        )
+        .await;
+        let check_id = saved["accepted"][0].as_i64().unwrap();
 
         let req = Request::builder()
             .method("POST")

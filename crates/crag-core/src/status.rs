@@ -27,6 +27,7 @@ pub enum Trust {
 /// One check at one line it is stated on, as the block reports it.
 #[derive(Debug, Clone)]
 pub struct Entry {
+    pub check_id: i64,
     pub line: usize,
     pub claim: String,
     pub verdict: Verdict,
@@ -368,6 +369,7 @@ pub fn entry_for(
     };
 
     Ok(Entry {
+        check_id: check.id,
         line,
         claim: check.asks.clone(),
         verdict,
@@ -376,6 +378,48 @@ pub fn entry_for(
         found,
         note,
     })
+}
+
+/// `file` with the block for `entries` in it, every line number in the block
+/// counted in the text returned.
+///
+/// Entries are computed against the file as it was read. Writing the block
+/// can change the file's length above the lines it names — a block that sits
+/// mid-file and grows or shrinks moves everything beneath it — so each
+/// check's lines are resolved again against the text the block is placed in,
+/// until the text no longer changes. Rendering depends on lines only through
+/// their numbers, so this settles on the second pass.
+pub fn place(
+    store: &crate::store::Store,
+    note_id: i64,
+    file: &str,
+    entries: &[Entry],
+    checked: &str,
+    head: &str,
+) -> anyhow::Result<String> {
+    let mut placed = upsert(file, &render(entries, checked, head));
+    for _ in 0..3 {
+        let lines = current_lines(store, note_id, &placed)?;
+        let mut templates: Vec<&Entry> = Vec::new();
+        for e in entries {
+            if !templates.iter().any(|t| t.check_id == e.check_id) {
+                templates.push(e);
+            }
+        }
+        let mut relined: Vec<Entry> = Vec::new();
+        for t in templates {
+            for &line in lines.get(&t.check_id).into_iter().flatten() {
+                relined.push(Entry { line, ..t.clone() });
+            }
+        }
+        relined.sort_by(|a, b| (a.line, &a.claim).cmp(&(b.line, &b.claim)));
+        let next = upsert(file, &render(&relined, checked, head));
+        if next == placed {
+            break;
+        }
+        placed = next;
+    }
+    Ok(placed)
 }
 
 /// Put `block` into `file` between the markers, appending the markers once if
@@ -414,6 +458,7 @@ mod tests {
 
     fn entry(line: usize, verdict: Verdict, trust: Trust) -> Entry {
         Entry {
+            check_id: line as i64,
             line,
             claim: format!("claim about line {line}"),
             verdict,
@@ -657,6 +702,26 @@ mod tests {
         assert_eq!(entries[0].line, 2, "the line the claim is stated on");
         assert_eq!(entries[0].claim, "AGENTS.md still says loopback");
         assert_eq!(entries[0].verdict, Verdict::Holds);
+    }
+
+    #[test]
+    fn placing_the_block_keeps_an_edit_made_after_the_entries_were_computed() {
+        let (db, note) = answered_ledger("place-edit");
+        let store = crate::store::Store::open_readonly(&db).unwrap();
+        let entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
+        // A person edits the file while the entries were being computed.
+        let edited = "# Intro
+a person's new line
+
+# One
+the daemon binds loopback only
+";
+        let placed = place(&store, note, edited, &entries, "t", "h").unwrap();
+        assert!(placed.starts_with(edited), "{placed}");
+        assert!(
+            placed.contains("line 5    AGENTS.md still says loopback"),
+            "{placed}"
+        );
     }
 
     #[test]
