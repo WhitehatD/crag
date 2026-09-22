@@ -169,7 +169,7 @@ impl ChangeSet {
 /// `git_history` the fingerprint is repo-level and the narrowing lives in the
 /// declared reads.
 pub fn fingerprint_is_surface(kind: Kind) -> bool {
-    matches!(kind, Kind::FileContains | Kind::ConfigKey)
+    kind.reads_a_path()
 }
 
 #[cfg(test)]

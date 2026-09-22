@@ -36,9 +36,8 @@ pub struct Entry {
     pub judged: bool,
     /// What the read actually returned, for the groups that report it.
     pub found: Option<String>,
-    /// The likely cause of a stale group, or when a judged answer is due.
-    /// Supplied by the caller: attributing a change to a commit is a git
-    /// question, and this module does not ask questions.
+    /// The line printed beside the claim: a stale check's likely cause, an
+    /// unproven check's corroboration finding, a judged check's last answer.
     pub note: Option<String>,
 }
 
@@ -212,8 +211,8 @@ pub fn render(entries: &[Entry], checked: &str, head: &str) -> String {
         out.push_str("\nUNPROVEN — crag cannot yet confirm these read their lines.\n");
         for e in &unproven {
             out.push_str(&format!("  line {:<4} {}\n", e.line, e.claim));
-            if let Some(found) = &e.found {
-                out.push_str(&format!("           {found}\n"));
+            if let Some(note) = &e.note {
+                out.push_str(&format!("            {note}\n"));
             }
         }
     }
@@ -232,76 +231,129 @@ pub fn render(entries: &[Entry], checked: &str, head: &str) -> String {
     out
 }
 
-/// Gather one note's live checks into the entries the block reports, reading
-/// each check's latest state in THIS device's lane.
+/// The instruction file a block is written into, as it stands on disk.
+pub struct FileView<'a> {
+    /// The project root the file's path is relative to.
+    pub root: &'a std::path::Path,
+    pub text: &'a str,
+}
+
+/// Gather one note's live checks into the entries the block reports.
 ///
-/// Trust comes straight from the stored `trust` column — `Trust::Trusted`
-/// only for the literal value `"trusted"`, which nothing sets except
-/// [`crate::record::mark_trusted`] after Corroborate finds a check held when
-/// its rule was written. Everything else, including whatever a row started
-/// life with before corroboration existed, reads as unproven. There is no
-/// default that grants trust; it is earned once, per check, and stays until
-/// corroboration is asked again.
+/// Only checks the file states as it stands are reported: each check's line
+/// is re-resolved from its sites ([`crate::site::current_lines`]), and a
+/// check whose line is no longer in the file is left out — it points at
+/// nothing a reader could find, and retires at the next complete extraction.
 pub fn entries_for(
     store: &crate::store::Store,
     note_id: i64,
     device: &str,
+    file: &FileView,
 ) -> anyhow::Result<Vec<Entry>> {
-    store
-        .live_checks_for(note_id)?
-        .iter()
-        .map(|check| entry_for(store, check, device))
-        .collect()
+    let lines = current_lines(store, note_id, file.text)?;
+    let mut out = Vec::new();
+    for check in store.live_checks_for(note_id)? {
+        let Some(&line) = lines.get(&check.id) else {
+            continue;
+        };
+        out.push(entry_for(store, &check, device, line, Some(file.root))?);
+    }
+    out.sort_by_key(|e| e.line);
+    Ok(out)
 }
 
-/// One check's entry — the unit [`entries_for`] repeats and [`explain`]
-/// looks up on its own, so a single check's report and its place in the
-/// whole file's block are never computed two different ways.
+/// Each live check's current line in `text`, the file `note_id` stands for.
+pub fn current_lines(
+    store: &crate::store::Store,
+    note_id: i64,
+    text: &str,
+) -> anyhow::Result<std::collections::HashMap<i64, usize>> {
+    let sites = crate::site::sites_for_note(store.conn(), note_id)?;
+    let sections = crate::section::split(text);
+    Ok(crate::site::current_lines(&sites, &sections, text))
+}
+
+/// One check's entry — the unit [`entries_for`] repeats and `explain` looks
+/// up on its own, so a single check's report and its place in the whole
+/// file's block are never computed two different ways.
+///
+/// Trust is the stored `trust` column: `Trust::Trusted` only for the literal
+/// `"trusted"`, which only Corroborate and a person accepting ever write.
+/// `root`, when given, is the repository a stale check's cause is attributed
+/// in; without it a stale check is reported without a cause.
 pub fn entry_for(
     store: &crate::store::Store,
     check: &crate::store::Check,
     device: &str,
+    line: usize,
+    root: Option<&std::path::Path>,
 ) -> anyhow::Result<Entry> {
-    let lane = store
-        .lanes_for(check.id)?
-        .into_iter()
-        .find(|l| l.device_id == device);
-    let (state, found) = match &lane {
-        Some(l) => {
-            let state = store
-                .lane_history(l.id)
-                .unwrap_or_default()
-                .first()
-                .map(|a| a.state);
-            let found = store
-                .latest_result(l.id)
-                .ok()
-                .flatten()
-                .and_then(|r| r.reply);
-            (state, found)
-        }
-        // Never asked anywhere on this device. Not an absence of truth, an
-        // absence of asking.
+    // The lane on this device that answered most recently. A check can hold
+    // more than one lane here (one per checkout it was asked from); the
+    // current answer is whichever of them spoke last, never whichever was
+    // minted first.
+    let latest = store.latest_on_device(check.id, device)?;
+    let (latest, drift) = match &latest {
+        Some((result, state)) => (Some(result), Some(*state)),
+        // Never asked anywhere on this device: an absence of asking, not of
+        // truth.
         None => (None, None),
     };
-
-    let verdict = match state {
-        Some(s) => crate::reply::verdict(s, check.spec.expect()),
-        None => Verdict::Unproven,
-    };
+    let verdict = crate::reply::verdict(check.kind, &check.spec, latest, drift);
+    let found = latest.and_then(|r| r.reply.clone());
     let trust = if check.trust == "trusted" {
         Trust::Trusted
     } else {
         Trust::Unproven
     };
+    let judged = !check.kind.is_readable();
+    let corroboration = crate::corroborate::stored(store.conn(), check.id);
+
+    let note = if judged {
+        Some(match store.latest_answer_at(check.id)? {
+            Some(at) => format!("{}, answered {}", verdict.as_str(), &at[..at.len().min(10)]),
+            None => "never answered".to_string(),
+        })
+    } else if trust == Trust::Unproven {
+        // §6: an unproven line says what Corroborate found when the rule was
+        // written, when it found the rule did not hold then.
+        match &corroboration {
+            Some(crate::corroborate::Corroboration::DidNotHoldThen { found: then, .. }) => {
+                Some(format!("did not hold when the line was written: {then}"))
+            }
+            _ => None,
+        }
+    } else if matches!(verdict, Verdict::Gone | Verdict::Changed) {
+        let what = if verdict == Verdict::Gone {
+            "gone"
+        } else {
+            "changed"
+        };
+        let cause = match (root, check.spec.str("path")) {
+            (Some(root), Some(target)) if check.kind.reads_a_path() => {
+                let held_after = store.last_held_on_device(check, device)?;
+                crate::cause::attribute(
+                    root,
+                    target,
+                    corroboration.as_ref().and_then(|c| c.commit()),
+                    held_after.as_deref(),
+                )
+            }
+            _ => crate::cause::Cause::Unknown,
+        };
+        Some(cause.label(what))
+    } else {
+        None
+    };
+
     Ok(Entry {
-        line: check.site_line.unwrap_or(0) as usize,
+        line,
         claim: check.asks.clone(),
         verdict,
         trust,
-        judged: !check.kind.is_readable(),
+        judged,
         found,
-        note: None,
+        note,
     })
 }
 
@@ -521,8 +573,10 @@ mod tests {
         assert!(out.ends_with(END));
     }
 
-    /// A ledger holding one instruction-file note with one answered check
-    /// reading a file that really exists — the shape `entries_for` reads.
+    const FILE: &str = "# One\nthe daemon binds loopback only\n";
+
+    /// A ledger holding one instruction-file note with one answered check,
+    /// stated on line 2, reading a file that really exists.
     fn answered_ledger(tag: &str) -> (std::path::PathBuf, i64) {
         use rusqlite::Connection;
         let dir = std::env::temp_dir().join(format!("crag-status-{tag}-{}", std::process::id()));
@@ -530,7 +584,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("engine.db");
         let subject = dir.join("AGENTS.md");
-        std::fs::write(&subject, "# One\nthe daemon binds loopback only\n").unwrap();
+        std::fs::write(&subject, FILE).unwrap();
 
         let conn = Connection::open(&db).unwrap();
         crate::schema::ensure(&conn).unwrap();
@@ -547,7 +601,8 @@ mod tests {
         };
         let check =
             crate::notes::attach(&conn, note, &draft, Some("dev"), &|_| None, None).unwrap();
-        crate::record::update_site_line(&conn, check, 2).unwrap();
+        let section = &crate::section::split(FILE)[0];
+        crate::site::restate(&conn, note, section, FILE, &[(check, 2)]).unwrap();
 
         let store = crate::store::Store::open_readonly(&db).unwrap();
         let resolver = crate::CachedRoots::new(&store, crate::store::DeviceRoots::load(None));
@@ -556,28 +611,70 @@ mod tests {
         (db, note)
     }
 
-    #[test]
-    fn entries_read_each_checks_latest_state_and_its_recorded_line() {
-        let (db, note) = answered_ledger("entries");
-        let store = crate::store::Store::open_readonly(&db).unwrap();
-        let entries = entries_for(&store, note, "dev").unwrap();
-
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].line, 2, "the line propose last recorded");
-        assert_eq!(entries[0].claim, "AGENTS.md still says loopback");
-        // Asked once and never since: a baseline, which is not yet a
-        // statement about whether the claim holds.
-        assert_eq!(entries[0].verdict, Verdict::Unproven);
+    fn view(db: &std::path::Path) -> FileView<'_> {
+        FileView {
+            root: db.parent().unwrap(),
+            text: FILE,
+        }
     }
 
     #[test]
-    fn every_entry_is_unproven_until_corroboration_exists() {
-        // Not a placeholder: no check in this ledger has been run at the
-        // commit its line was written, so none has earned `trusted`, and
-        // reporting one as stale would assert something unestablished.
+    fn entries_read_each_checks_latest_reading_and_its_current_line() {
+        let (db, note) = answered_ledger("entries");
+        let store = crate::store::Store::open_readonly(&db).unwrap();
+        let entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].line, 2, "the line the claim is stated on");
+        assert_eq!(entries[0].claim, "AGENTS.md still says loopback");
+        assert_eq!(entries[0].verdict, Verdict::Holds);
+    }
+
+    #[test]
+    fn a_line_moved_by_an_edit_above_it_is_reported_where_it_now_is() {
+        let (db, note) = answered_ledger("moved");
+        let store = crate::store::Store::open_readonly(&db).unwrap();
+        let edited = "# Intro\nnew\n\n# One\nthe daemon binds loopback only\n";
+        let v = FileView {
+            root: db.parent().unwrap(),
+            text: edited,
+        };
+        let entries = entries_for(&store, note, "dev", &v).unwrap();
+        assert_eq!(entries[0].line, 5);
+    }
+
+    #[test]
+    fn a_check_whose_line_left_the_file_is_not_reported() {
+        let (db, note) = answered_ledger("removed");
+        let store = crate::store::Store::open_readonly(&db).unwrap();
+        let v = FileView {
+            root: db.parent().unwrap(),
+            text: "# One\nsomething else\n",
+        };
+        assert!(entries_for(&store, note, "dev", &v).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_target_deleted_after_the_last_reading_reads_gone_not_unproven() {
+        use rusqlite::Connection;
+        let (db, note) = answered_ledger("gone");
+        let subject = db.parent().unwrap().join("AGENTS.md");
+        std::fs::remove_file(&subject).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        let store = crate::store::Store::open_readonly(&db).unwrap();
+        let resolver = crate::CachedRoots::new(&store, crate::store::DeviceRoots::load(None));
+        let live = store.live_checks_for(note).unwrap();
+        crate::ask_and_record(&store, &conn, &resolver, "dev", &live[0]).unwrap();
+
+        let entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
+        assert_eq!(entries[0].verdict, Verdict::Gone);
+    }
+
+    #[test]
+    fn an_uncorroborated_entry_is_unproven_and_never_stale() {
         let (db, note) = answered_ledger("trust");
         let store = crate::store::Store::open_readonly(&db).unwrap();
-        let entries = entries_for(&store, note, "dev").unwrap();
+        let entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
         assert!(entries.iter().all(|e| e.trust == Trust::Unproven));
 
         let block = render(&entries, "20:52", "abc1234");
@@ -587,11 +684,10 @@ mod tests {
 
     #[test]
     fn a_check_never_asked_on_this_device_is_unproven_not_gone() {
-        // Absence of asking is not evidence of absence. Reading another
-        // device's lane must never be reported as the claim failing here.
+        // Absence of asking is not evidence of absence.
         let (db, note) = answered_ledger("other-device");
         let store = crate::store::Store::open_readonly(&db).unwrap();
-        let entries = entries_for(&store, note, "a-different-device").unwrap();
+        let entries = entries_for(&store, note, "a-different-device", &view(&db)).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].verdict, Verdict::Unproven);
     }

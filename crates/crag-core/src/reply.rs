@@ -261,29 +261,20 @@ pub fn derive_state(
     }
 }
 
-/// THE-LOOP §3's table: what a [`State`] means once its [`crate::spec::Expect`]
-/// is known.
-///
-/// `State` never asks whether the world SHOULD look this way — only whether it
-/// looks the same as last time. A prohibition inverts that entirely: for
-/// `expect: absent`, `Same` (the forbidden thing is unchanged) is the fault,
-/// and `Gone` (it isn't there) is the promise kept. Conflating the two would
-/// mean a check for "`pages/api/` must not exist" reports HOLDS the moment
-/// someone creates it and it stops changing.
-///
-/// `FirstLook` and `Unanswered` sit outside THE-LOOP's four rows on purpose:
-/// both answer "has this ever been compared to anything", never "does the
-/// claim hold" — there is no reply yet to judge, so nothing here is entitled
-/// to call it HOLDS, VIOLATED, or GONE. Forcing a verdict onto a check that
-/// has not yet answered even once would assert something nobody observed.
+/// Whether the claim holds — THE-LOOP §3's first question, as opposed to
+/// [`State`], which answers only whether the world looks the same as the last
+/// time it was read. The two are independent: a file whose matching line was
+/// reworded is `Changed` as a state and still `Holds` as a verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Holds,
     Violated,
+    /// Found, but not what the claim says — the file exists without the
+    /// pattern, the key has a different value, the port is closed.
     Changed,
     Gone,
     NotHere,
-    /// No comparison exists yet for this lane to have an opinion about.
+    /// Nothing has been read yet on this device.
     Unproven,
 }
 
@@ -300,17 +291,85 @@ impl Verdict {
     }
 }
 
-pub fn verdict(state: State, expect: crate::spec::Expect) -> Verdict {
+/// Whether a reply that came back is the thing the claim names — the
+/// "matches" column of THE-LOOP §3.
+///
+/// A spec's `equals` is an explicit answer and wins for every kind. Without
+/// one, each kind's reply already says it:
+///
+/// * `path`, `config_key` — the reply exists only when the address does, so
+///   found IS matched.
+/// * `file_contains`, `git_history` — the reply is the matching lines; empty
+///   means the file or history was read and nothing in it matched.
+/// * `port` — `open`.
+/// * `http` — every declared expectation in the reply is met.
+/// * `command_output`, `judged`, `session` — the reply is an answer, not a
+///   reading, so it matches unless it differs from the one before (`drift`).
+pub fn matches(
+    kind: crate::spec::Kind,
+    spec: &crate::spec::Spec,
+    reply: &str,
+    drift: Option<State>,
+) -> bool {
+    use crate::spec::Kind;
+    if let Some(want) = spec.str("equals") {
+        return canonical(Some(reply)).trim() == want.trim();
+    }
+    match kind {
+        Kind::Path | Kind::ConfigKey => true,
+        Kind::FileContains | Kind::GitHistory => !reply.trim().is_empty(),
+        Kind::Port => reply.trim() == "open",
+        Kind::Http => {
+            let status_ok = match spec.0.get("expect_status").and_then(|v| v.as_u64()) {
+                Some(want) => reply.lines().any(|l| l.trim() == format!("status {want}")),
+                None => true,
+            };
+            let body_ok = spec.str("body_matches").is_none()
+                || reply
+                    .lines()
+                    .any(|l| l.starts_with("body_matches") && l.trim_end().ends_with(": yes"));
+            status_ok && body_ok
+        }
+        Kind::CommandOutput | Kind::Judged => drift != Some(State::Changed),
+    }
+}
+
+/// THE-LOOP §3's table, a pure function of the latest reading and the
+/// claim's polarity:
+///
+/// | reader returned | `present` | `absent` |
+/// |---|---|---|
+/// | found, matches    | HOLDS   | VIOLATED |
+/// | found, no match   | CHANGED | HOLDS    |
+/// | missing           | GONE    | HOLDS    |
+/// | unreachable       | NOT HERE | NOT HERE |
+///
+/// `None` — nothing read on this device yet — is `Unproven`: no reading, no
+/// verdict.
+pub fn verdict(
+    kind: crate::spec::Kind,
+    spec: &crate::spec::Spec,
+    latest: Option<&PreviousResult>,
+    drift: Option<State>,
+) -> Verdict {
     use crate::spec::Expect;
-    match (state, expect) {
-        (State::Same, Expect::Present) => Verdict::Holds,
-        (State::Same, Expect::Absent) => Verdict::Violated,
-        (State::Changed, Expect::Present) => Verdict::Changed,
-        (State::Changed, Expect::Absent) => Verdict::Violated,
-        (State::Gone, Expect::Present) => Verdict::Gone,
-        (State::Gone, Expect::Absent) => Verdict::Holds,
-        (State::NotHere, _) => Verdict::NotHere,
-        (State::FirstLook, _) | (State::Unanswered, _) => Verdict::Unproven,
+    let Some(latest) = latest else {
+        return Verdict::Unproven;
+    };
+    let present = spec.expect() == Expect::Present;
+    match latest.outcome {
+        Outcome::Unreachable => Verdict::NotHere,
+        Outcome::Absent if present => Verdict::Gone,
+        Outcome::Absent => Verdict::Holds,
+        Outcome::Reply => {
+            let hit = matches(kind, spec, latest.reply.as_deref().unwrap_or(""), drift);
+            match (hit, present) {
+                (true, true) => Verdict::Holds,
+                (true, false) => Verdict::Violated,
+                (false, true) => Verdict::Changed,
+                (false, false) => Verdict::Holds,
+            }
+        }
     }
 }
 
@@ -424,47 +483,168 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_prohibition_holds_when_the_forbidden_thing_stays_gone() {
-        use crate::spec::Expect;
-        assert_eq!(verdict(State::Gone, Expect::Absent), Verdict::Holds);
-        assert_eq!(verdict(State::Gone, Expect::Present), Verdict::Gone);
-    }
+    mod verdicts {
+        use super::super::*;
+        use crate::spec::{Kind, Spec};
 
-    #[test]
-    fn a_prohibition_is_violated_the_moment_the_thing_appears() {
-        use crate::spec::Expect;
-        // Unchanged since last time is normally the promise being kept.
-        // Inverted here: the forbidden thing sitting there, stable, is the
-        // fault — this is the whole reason `Verdict` exists rather than
-        // reading `State` directly.
-        assert_eq!(verdict(State::Same, Expect::Absent), Verdict::Violated);
-        assert_eq!(verdict(State::Changed, Expect::Absent), Verdict::Violated);
-        assert_eq!(verdict(State::Same, Expect::Present), Verdict::Holds);
-        assert_eq!(verdict(State::Changed, Expect::Present), Verdict::Changed);
-    }
+        fn spec(v: serde_json::Value) -> Spec {
+            Spec(v)
+        }
+        fn found(reply: &str) -> PreviousResult {
+            PreviousResult {
+                outcome: Outcome::Reply,
+                reply: Some(reply.into()),
+            }
+        }
+        fn missing() -> PreviousResult {
+            PreviousResult {
+                outcome: Outcome::Absent,
+                reply: None,
+            }
+        }
+        fn unreachable() -> PreviousResult {
+            PreviousResult {
+                outcome: Outcome::Unreachable,
+                reply: None,
+            }
+        }
 
-    #[test]
-    fn no_vantage_outranks_polarity() {
-        use crate::spec::Expect;
-        // A check that cannot be read here says so regardless of what it
-        // would mean if it could be — NOT HERE is not a verdict about the
-        // claim, it is a verdict about the vantage.
-        assert_eq!(verdict(State::NotHere, Expect::Present), Verdict::NotHere);
-        assert_eq!(verdict(State::NotHere, Expect::Absent), Verdict::NotHere);
-    }
+        #[test]
+        fn the_first_reading_is_already_a_verdict() {
+            // A claim that holds the first time it is read holds. Waiting for
+            // a second identical reading would show every healthy rule as
+            // unproven until the next session.
+            let s = spec(serde_json::json!({"path": "src/"}));
+            assert_eq!(
+                verdict(
+                    Kind::Path,
+                    &s,
+                    Some(&found("directory")),
+                    Some(State::FirstLook)
+                ),
+                Verdict::Holds
+            );
+        }
 
-    #[test]
-    fn nothing_to_compare_against_is_unproven_not_a_guess() {
-        use crate::spec::Expect;
-        assert_eq!(
-            verdict(State::FirstLook, Expect::Present),
-            Verdict::Unproven
-        );
-        assert_eq!(verdict(State::FirstLook, Expect::Absent), Verdict::Unproven);
-        assert_eq!(
-            verdict(State::Unanswered, Expect::Present),
-            Verdict::Unproven
-        );
+        #[test]
+        fn the_table_for_a_claim_that_something_is_there() {
+            let s = spec(serde_json::json!({"path": "a.md", "pattern": "x"}));
+            let k = Kind::FileContains;
+            assert_eq!(verdict(k, &s, Some(&found("x here")), None), Verdict::Holds);
+            assert_eq!(verdict(k, &s, Some(&found("")), None), Verdict::Changed);
+            assert_eq!(verdict(k, &s, Some(&missing()), None), Verdict::Gone);
+            assert_eq!(verdict(k, &s, Some(&unreachable()), None), Verdict::NotHere);
+            assert_eq!(verdict(k, &s, None, None), Verdict::Unproven);
+        }
+
+        #[test]
+        fn the_table_for_a_prohibition() {
+            let s = spec(serde_json::json!({
+                "path": "src/app.js", "pattern": "console.log", "expect": "absent"
+            }));
+            let k = Kind::FileContains;
+            // The forbidden thing is there: violated, however long it has
+            // been there.
+            assert_eq!(
+                verdict(k, &s, Some(&found("console.log(1)")), None),
+                Verdict::Violated
+            );
+            // The file is there and clean: the prohibition is kept.
+            assert_eq!(verdict(k, &s, Some(&found("")), None), Verdict::Holds);
+            assert_eq!(verdict(k, &s, Some(&missing()), None), Verdict::Holds);
+            assert_eq!(verdict(k, &s, Some(&unreachable()), None), Verdict::NotHere);
+        }
+
+        #[test]
+        fn a_forbidden_directory_existing_is_violated() {
+            let s = spec(serde_json::json!({"path": "pages/api/", "expect": "absent"}));
+            assert_eq!(
+                verdict(Kind::Path, &s, Some(&found("directory")), None),
+                Verdict::Violated
+            );
+            assert_eq!(
+                verdict(Kind::Path, &s, Some(&missing()), None),
+                Verdict::Holds
+            );
+        }
+
+        #[test]
+        fn equals_is_an_explicit_answer_for_any_kind() {
+            let s = spec(
+                serde_json::json!({"path": "package.json", "key": "type", "equals": "module"}),
+            );
+            assert_eq!(
+                verdict(Kind::ConfigKey, &s, Some(&found("module")), None),
+                Verdict::Holds
+            );
+            assert_eq!(
+                verdict(Kind::ConfigKey, &s, Some(&found("commonjs")), None),
+                Verdict::Changed
+            );
+        }
+
+        #[test]
+        fn a_closed_port_does_not_hold_a_listening_claim() {
+            let s = spec(serde_json::json!({"host": "127.0.0.1", "port": 8786}));
+            assert_eq!(
+                verdict(Kind::Port, &s, Some(&found("open")), None),
+                Verdict::Holds
+            );
+            assert_eq!(
+                verdict(Kind::Port, &s, Some(&found("closed")), None),
+                Verdict::Changed
+            );
+        }
+
+        #[test]
+        fn http_holds_only_when_every_declared_expectation_is_met() {
+            let s = spec(serde_json::json!({
+                "url": "http://x/health", "expect_status": 200, "body_matches": "ok"
+            }));
+            let k = Kind::Http;
+            assert_eq!(
+                verdict(
+                    k,
+                    &s,
+                    Some(&found("status 200\nbody_matches \"ok\": yes")),
+                    None
+                ),
+                Verdict::Holds
+            );
+            assert_eq!(
+                verdict(
+                    k,
+                    &s,
+                    Some(&found("status 503\nbody_matches \"ok\": yes")),
+                    None
+                ),
+                Verdict::Changed
+            );
+            assert_eq!(
+                verdict(
+                    k,
+                    &s,
+                    Some(&found("status 200\nbody_matches \"ok\": no")),
+                    None
+                ),
+                Verdict::Changed
+            );
+        }
+
+        #[test]
+        fn an_answered_question_holds_until_its_answer_moves() {
+            let s = spec(serde_json::json!({"command": "cargo test"}));
+            let k = Kind::CommandOutput;
+            let r = found("ok. 57 passed");
+            assert_eq!(
+                verdict(k, &s, Some(&r), Some(State::FirstLook)),
+                Verdict::Holds
+            );
+            assert_eq!(verdict(k, &s, Some(&r), Some(State::Same)), Verdict::Holds);
+            assert_eq!(
+                verdict(k, &s, Some(&r), Some(State::Changed)),
+                Verdict::Changed
+            );
+        }
     }
 }

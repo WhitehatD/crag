@@ -96,15 +96,55 @@ impl ExecContext<'_> {
     }
 }
 
-/// Absolute paths are used as-is; relative ones resolve against the spec's
-/// project root on this device. `None` when a relative path has no root here —
-/// the caller yields UNREACHABLE.
-fn resolve_path(raw: &str, spec: &Spec, ctx: &ExecContext) -> Option<PathBuf> {
+/// Where a spec's `path` points on this device.
+enum Located {
+    /// Absolute, or relative and present under its root with this exact
+    /// spelling. The file may still be missing when it is absolute — the
+    /// reader decides that, as it always has.
+    At(PathBuf),
+    /// Relative, and no entry with this exact spelling exists under the root.
+    Missing(PathBuf),
+    /// Relative, and no root for the spec's project on this device.
+    NoRoot,
+    /// Relative, and a directory on the way could not be listed.
+    Unlisted(PathBuf),
+}
+
+/// Ask one check's reader. The single dispatch from a kind to the function
+/// that reads it; `None` for the kinds crag does not read itself
+/// (`command_output`, `judged`, `session`), which the agent or the session
+/// log answers instead.
+pub fn read(kind: crate::spec::Kind, spec: &Spec, ctx: &ExecContext) -> Option<CheckResult> {
+    use crate::spec::Kind;
+    Some(match kind {
+        Kind::Path => path(spec, ctx),
+        Kind::FileContains => file_contains(spec, ctx),
+        Kind::ConfigKey => config_key(spec, ctx),
+        Kind::GitHistory => git_history(spec, ctx),
+        Kind::Port => port(spec),
+        Kind::Http => http(spec),
+        Kind::CommandOutput | Kind::Judged => return None,
+    })
+}
+
+/// Absolute paths are used as-is. Relative ones resolve against the spec's
+/// project root on this device AND must match the real spelling of every
+/// component under it (see [`exists_exact`]), so a check answers the same way
+/// on a case-insensitive laptop as on a case-sensitive CI runner.
+fn locate(raw: &str, spec: &Spec, ctx: &ExecContext) -> Located {
     let p = Path::new(raw);
     if p.is_absolute() || is_drive_absolute(raw) {
-        return Some(p.to_path_buf());
+        return Located::At(p.to_path_buf());
     }
-    Some(ctx.root_for(spec.project())?.join(raw))
+    let Some(root) = ctx.root_for(spec.project()) else {
+        return Located::NoRoot;
+    };
+    let full = root.join(raw);
+    match exists_exact(&root, raw) {
+        Some(true) => Located::At(full),
+        Some(false) => Located::Missing(full),
+        None => Located::Unlisted(full),
+    }
 }
 
 /// How a path is written into a receipt.
@@ -246,6 +286,72 @@ fn line_match_reply(matches: &[(usize, String)]) -> (String, Option<Vec<Location
 }
 
 // ---------------------------------------------------------------------------
+// path
+// ---------------------------------------------------------------------------
+
+/// Whether `rel` exists under `base` with EXACTLY this spelling.
+///
+/// `Path::exists` is case-insensitive on Windows and macOS. A claim naming
+/// `readme.md` for a file called `README.md` would hold on the author's laptop
+/// and go GONE in a Linux CI run — the same check answering two ways depending
+/// on where it is asked. So every component of the relative part is compared
+/// against its parent's real listing. `.` and `..` are resolved lexically and
+/// never compared; the base itself is trusted as given.
+fn exists_exact(base: &Path, rel: &str) -> Option<bool> {
+    let mut at = base.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                at.pop();
+            }
+            std::path::Component::Normal(name) => {
+                let listing = match std::fs::read_dir(&at) {
+                    Ok(l) => l,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+                    // The base is not a directory: nothing lives beneath it.
+                    Err(_) if at.is_file() => return Some(false),
+                    Err(_) => return None,
+                };
+                if !listing
+                    .filter_map(std::result::Result::ok)
+                    .any(|entry| entry.file_name() == name)
+                {
+                    return Some(false);
+                }
+                at.push(name);
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(true)
+}
+
+/// A file or directory exists. The reply is which of the two it is — the one
+/// fact about an existing path that can change without it disappearing.
+pub fn path(spec: &Spec, ctx: &ExecContext) -> CheckResult {
+    let Some(raw) = spec.non_empty("path") else {
+        return CheckResult::unreachable("path".into(), "spec has no path");
+    };
+    let receipt_for = |p: &Path| format!("path {}", receipt_path(p));
+    match locate(raw, spec, ctx) {
+        Located::NoRoot => CheckResult::unreachable(
+            format!("path {raw}"),
+            "relative path and no project root on this device",
+        ),
+        Located::Unlisted(p) => {
+            CheckResult::unreachable(receipt_for(&p), "a parent directory is unreadable")
+        }
+        Located::Missing(p) => CheckResult::absent(receipt_for(&p), "no such file or directory"),
+        Located::At(p) if p.is_dir() => {
+            CheckResult::reply("directory".into(), receipt_for(&p), None)
+        }
+        Located::At(p) if p.exists() => CheckResult::reply("file".into(), receipt_for(&p), None),
+        Located::At(p) => CheckResult::absent(receipt_for(&p), "no such file or directory"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // file_contains
 // ---------------------------------------------------------------------------
 
@@ -283,37 +389,57 @@ pub fn file_contains(spec: &Spec, ctx: &ExecContext) -> CheckResult {
     let Some(raw) = spec.str("path") else {
         return CheckResult::unreachable("file_contains".into(), "spec has no path");
     };
-    let Some(path) = resolve_path(raw, spec, ctx) else {
-        return CheckResult::unreachable(
-            format!("file_contains {raw}"),
-            "relative path and no project root on this device",
-        );
+    let receipt_for = |p: &Path| {
+        format!(
+            "file_contains {} /{}/ ({})",
+            receipt_path(p),
+            spec.str("pattern").unwrap_or_default(),
+            if spec.match_mode() == MatchMode::Regex {
+                "regex"
+            } else {
+                "substring"
+            }
+        )
     };
-    let pattern = spec.str("pattern").unwrap_or_default();
-    let mode = spec.match_mode();
-    let receipt = format!(
-        "file_contains {} /{}/ ({})",
-        receipt_path(&path),
-        pattern,
-        if mode == MatchMode::Regex {
-            "regex"
-        } else {
-            "substring"
+    let path = match locate(raw, spec, ctx) {
+        Located::NoRoot => {
+            return CheckResult::unreachable(
+                format!("file_contains {raw}"),
+                "relative path and no project root on this device",
+            )
         }
-    );
+        Located::Unlisted(p) => {
+            return CheckResult::unreachable(receipt_for(&p), "a parent directory is unreadable")
+        }
+        Located::Missing(p) => {
+            return CheckResult::absent(receipt_for(&p), "target file does not exist")
+        }
+        Located::At(p) => p,
+    };
+    let receipt = receipt_for(&path);
 
-    let (text, truncated) = match read_file(&path) {
+    match read_file(&path) {
         // Positive evidence of absence: the binding was reachable, the file
         // simply is not there.
-        FileRead::Missing => return CheckResult::absent(receipt, "target file does not exist"),
-        FileRead::IsDir => return CheckResult::unreachable(receipt, "target is a directory"),
-        FileRead::Unreadable(e) => {
-            return CheckResult::unreachable(receipt, "unreadable").with_error(e)
-        }
-        FileRead::Text { text, truncated } => (text, truncated),
-    };
+        FileRead::Missing => CheckResult::absent(receipt, "target file does not exist"),
+        FileRead::IsDir => CheckResult::unreachable(receipt, "target is a directory"),
+        FileRead::Unreadable(e) => CheckResult::unreachable(receipt, "unreadable").with_error(e),
+        FileRead::Text { text, truncated } => contains_in(&text, truncated, spec, receipt),
+    }
+}
 
-    let matches = match matches_with_lineno(&text, pattern, mode, spec.bool("ignore_case")) {
+/// The `file_contains` answer for text already in hand — read from disk now,
+/// or from a commit by [`crate::past`]. One function, so the present and the
+/// past can never disagree about what "contains" means.
+pub(crate) fn contains_in(
+    text: &str,
+    truncated: bool,
+    spec: &Spec,
+    receipt: String,
+) -> CheckResult {
+    let pattern = spec.str("pattern").unwrap_or_default();
+    let mode = spec.match_mode();
+    let matches = match matches_with_lineno(text, pattern, mode, spec.bool("ignore_case")) {
         Ok(m) => m,
         Err(e) => return CheckResult::unreachable(receipt, "bad pattern").with_error(e),
     };
@@ -343,26 +469,44 @@ pub fn file_contains(spec: &Spec, ctx: &ExecContext) -> CheckResult {
 pub fn config_key(spec: &Spec, ctx: &ExecContext) -> CheckResult {
     let raw = spec.str("path").unwrap_or_default();
     let key = spec.str("key").unwrap_or_default();
-    let Some(path) = resolve_path(raw, spec, ctx) else {
-        return CheckResult::unreachable(
-            format!("config_key {raw}:{key}"),
-            "relative path and no project root on this device",
-        );
+    let receipt_for = |p: &Path| format!("config_key {}:{}", receipt_path(p), key);
+    let path = match locate(raw, spec, ctx) {
+        Located::NoRoot => {
+            return CheckResult::unreachable(
+                format!("config_key {raw}:{key}"),
+                "relative path and no project root on this device",
+            )
+        }
+        Located::Unlisted(p) => {
+            return CheckResult::unreachable(receipt_for(&p), "a parent directory is unreadable")
+        }
+        Located::Missing(p) => {
+            return CheckResult::absent(receipt_for(&p), "target file does not exist")
+        }
+        Located::At(p) => p,
     };
-    let receipt = format!("config_key {}:{}", receipt_path(&path), key);
+    let receipt = receipt_for(&path);
 
     // A missing file collapses into the same ABSENT as a missing key: both mean
     // "this address has nothing at it right now".
-    let (text, truncated) = match read_file(&path) {
-        FileRead::Missing => return CheckResult::absent(receipt, "target file does not exist"),
-        FileRead::IsDir => return CheckResult::unreachable(receipt, "target is a directory"),
-        FileRead::Unreadable(e) => {
-            return CheckResult::unreachable(receipt, "unreadable").with_error(e)
-        }
-        FileRead::Text { text, truncated } => (text, truncated),
-    };
+    match read_file(&path) {
+        FileRead::Missing => CheckResult::absent(receipt, "target file does not exist"),
+        FileRead::IsDir => CheckResult::unreachable(receipt, "target is a directory"),
+        FileRead::Unreadable(e) => CheckResult::unreachable(receipt, "unreadable").with_error(e),
+        FileRead::Text { text, truncated } => config_in(&path, &text, truncated, key, receipt),
+    }
+}
 
-    let (doc, truncated) = match config::load(&path, &text, truncated) {
+/// The `config_key` answer for text already in hand. Shared with
+/// [`crate::past`] for the same reason [`contains_in`] is.
+pub(crate) fn config_in(
+    path: &Path,
+    text: &str,
+    truncated: bool,
+    key: &str,
+    receipt: String,
+) -> CheckResult {
+    let (doc, truncated) = match config::load(path, text, truncated) {
         config::Loaded::Ok { doc, truncated } => (doc, truncated),
         // The file is there but could not be read AS a document: no
         // representation was obtained, so this is UNREACHABLE, not ABSENT.
@@ -540,7 +684,8 @@ fn http_reply(status: u16, body: impl std::io::Read, spec: &Spec, receipt: Strin
 
 fn git_repo_dir(spec: &Spec, ctx: &ExecContext) -> Option<PathBuf> {
     match spec.non_empty("repo") {
-        Some(raw) => resolve_path(raw, spec, ctx),
+        Some(raw) if Path::new(raw).is_absolute() || is_drive_absolute(raw) => Some(raw.into()),
+        Some(raw) => Some(ctx.root_for(spec.project())?.join(raw)),
         None => ctx.root_for(spec.project()),
     }
 }

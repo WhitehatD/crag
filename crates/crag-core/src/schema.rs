@@ -19,27 +19,6 @@ use rusqlite::Connection;
 /// Bring a connection's ledger up to the shape crag reads. Idempotent.
 pub fn ensure(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)?;
-    add_column_if_missing(conn, "checks", "site_line", "INTEGER")?;
-    Ok(())
-}
-
-/// `CREATE TABLE IF NOT EXISTS` only ever runs the CREATE — a ledger that
-/// already has `checks` from before a new column existed gets nothing from
-/// the statement above, forever. A column added to a live table needs its
-/// own step, run every time `ensure` is, checked first so it costs one
-/// `PRAGMA` read on the overwhelmingly common case where it already ran.
-fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let exists = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .filter_map(std::result::Result::ok)
-        .any(|c| c == column);
-    if !exists {
-        conn.execute(
-            &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
-            [],
-        )?;
-    }
     Ok(())
 }
 
@@ -125,12 +104,6 @@ CREATE TABLE IF NOT EXISTS checks (
     host_scope        TEXT    NOT NULL DEFAULT 'portable',
     authored_by       TEXT    NOT NULL DEFAULT 'agent',
     trust             TEXT    NOT NULL DEFAULT 'local',
-    -- Where this check last read its claim, for display only. THE-LOOP
-    -- treats `site` as a pointer re-resolved on every extraction, never as
-    -- identity — this column is exactly that: overwritten every time
-    -- `propose` reconciles the check, absent for one nothing has proposed
-    -- yet, and never consulted to decide whether two checks are the same.
-    site_line         INTEGER,
     replaces_check_id INTEGER,
     retired_at        TEXT,
     created_at        TEXT    NOT NULL,
@@ -142,6 +115,40 @@ CREATE INDEX IF NOT EXISTS idx_checks_substrate
 CREATE INDEX IF NOT EXISTS idx_checks_proposition ON checks (proposition_fp);
 CREATE INDEX IF NOT EXISTS idx_checks_live
     ON checks (insight_id) WHERE retired_at IS NULL;
+
+-- Where an instruction file states a check's claim. A site is anchored to the
+-- CONTENT of the section it was extracted from (its hash) and the claim's
+-- position among that section's lines, never to an absolute line number:
+-- editing one section shifts every line below it without changing what the
+-- sections beneath say, and those sites must keep resolving. One check can
+-- be stated in several places; it stays live while any of them remains.
+CREATE TABLE IF NOT EXISTS check_sites (
+    check_id     INTEGER NOT NULL,
+    section_hash TEXT    NOT NULL,
+    line_offset  INTEGER NOT NULL,
+    line_text    TEXT    NOT NULL,
+    PRIMARY KEY (check_id, section_hash, line_offset)
+);
+CREATE INDEX IF NOT EXISTS idx_check_sites_section ON check_sites (section_hash);
+
+-- Which sections of an instruction file have been extracted, by content. A
+-- section whose hash is absent here needs extraction.
+CREATE TABLE IF NOT EXISTS extractions (
+    note_id      INTEGER NOT NULL,
+    section_hash TEXT    NOT NULL,
+    extracted_at TEXT    NOT NULL,
+    PRIMARY KEY (note_id, section_hash)
+);
+
+-- What Corroborate found for a check: whether it held at the commit its rule
+-- was written in. One row per check, replaced each time it is corroborated.
+CREATE TABLE IF NOT EXISTS corroborations (
+    check_id   INTEGER PRIMARY KEY,
+    outcome    TEXT    NOT NULL,
+    commit_sha TEXT,
+    found      TEXT,
+    at         TEXT    NOT NULL
+);
 
 -- One question, asked from one place. The UNIQUE is the whole mechanism: a
 -- lane is minted once for a binding and FOUND every time after, which is what
@@ -269,7 +276,10 @@ mod tests {
             vec![
                 "check_lanes",
                 "check_results",
+                "check_sites",
                 "checks",
+                "corroborations",
+                "extractions",
                 "git_watermarks",
                 "harness_sightings",
                 "insights",
@@ -314,29 +324,6 @@ mod tests {
             .unwrap();
         assert!(sql.contains("embedding BLOB"), "adopted, not replaced");
         assert!(sql.contains("sync_content_hash"));
-    }
-
-    #[test]
-    fn a_checks_table_from_before_site_line_gets_it_added() {
-        // The exact shape `CREATE TABLE IF NOT EXISTS` cannot help: a real
-        // ledger that already has `checks` gets NOTHING from a new column
-        // named in that statement, forever, because the CREATE never runs
-        // again. This is the live case the migration step exists for.
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE checks (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT, insight_id INTEGER NOT NULL,
-                 label TEXT NOT NULL, asks TEXT NOT NULL, proposition_fp TEXT NOT NULL,
-                 kind TEXT NOT NULL, spec_json TEXT NOT NULL, reads_json TEXT NOT NULL,
-                 substrate_fp TEXT, host_scope TEXT NOT NULL DEFAULT 'portable',
-                 authored_by TEXT NOT NULL DEFAULT 'agent', trust TEXT NOT NULL DEFAULT 'local',
-                 replaces_check_id INTEGER, retired_at TEXT,
-                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
-        )
-        .unwrap();
-        ensure(&conn).unwrap();
-        conn.execute("UPDATE checks SET site_line = 42 WHERE id = 0", [])
-            .expect("site_line exists and accepts a value after ensure() runs");
     }
 
     #[test]

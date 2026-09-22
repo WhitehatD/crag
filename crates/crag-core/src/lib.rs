@@ -20,11 +20,14 @@
 
 pub mod ask;
 pub mod author;
+pub mod cause;
 pub mod config;
 pub mod corroborate;
 pub mod identity;
+pub mod manifest;
 pub mod notes;
 pub mod occasion;
+pub mod past;
 pub mod propose;
 pub mod reader;
 pub mod record;
@@ -34,6 +37,7 @@ pub mod schema;
 pub mod scrub;
 pub mod section;
 pub mod sighting;
+pub mod site;
 pub mod spec;
 pub mod status;
 pub mod store;

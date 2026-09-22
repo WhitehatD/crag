@@ -583,12 +583,20 @@ fn write_status_block(store: &Store, roots: &DeviceRoots, device: &str, note_id:
         }
         let root = roots.resolve(store, project.as_deref()?)?;
         let full = root.join(&path);
-        let entries = crag_core::status::entries_for(store, note_id, device).ok()?;
+        let current = std::fs::read_to_string(&full).ok()?;
+        let view = crag_core::status::FileView {
+            root: &root,
+            text: &current,
+        };
+        let entries = crag_core::status::entries_for(store, note_id, device, &view).ok()?;
         let checked = crag_core::record::utcnow_iso();
         let head = crag_core::identity::head_short(&root).unwrap_or_default();
-        let block = crag_core::status::render(&entries, &checked, &head);
-        let current = std::fs::read_to_string(&full).ok()?;
-        std::fs::write(&full, crag_core::status::upsert(&current, &block)).ok()
+        let block = crag_core::status::render(&entries, &checked[..16], &head);
+        let next = crag_core::status::upsert(&current, &block);
+        if next != current {
+            std::fs::write(&full, next).ok()?;
+        }
+        crag_core::manifest::write(store, &root, note_id, &path, &current).ok()
     })()
     .is_some()
 }
@@ -702,11 +710,18 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
         .into_response();
     }
 
-    // stamp_project applied HERE, before check_id is ever computed, because
-    // attach() applies the identical stamp before storing — two proposals of
-    // the same unqualified path must compute the same identity on both
-    // sides, or the second proposal of an already-admitted check would
-    // silently fail to match it and get admitted again as a duplicate.
+    // The project is stamped before identity is computed, exactly as
+    // `attach` stamps it before storing, so a proposal and the check it
+    // restates compute the same id.
+    let ambiguous: Vec<serde_json::Value> = body
+        .verdicts
+        .iter()
+        .filter_map(|v| {
+            v.ambiguous
+                .as_ref()
+                .map(|rewrite| serde_json::json!({ "line": v.line, "rewrite": rewrite }))
+        })
+        .collect();
     let mut proposed = Vec::new();
     for v in body.verdicts {
         for c in v.checks {
@@ -725,60 +740,56 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
         }
     }
 
-    // The write lock is held only for the inserts and retirements below —
-    // fast, synchronous SQLite operations — and dropped before the birth
-    // test runs, because ask_and_record_locked takes the same mutex itself
-    // for its own record step and a std::sync::Mutex is not reentrant.
-    let (note_id, admit_results, kept, retired) = {
+    // Admission. Identity is matched against every live check the file has
+    // (THE-LOOP §2: content, never position), so a claim restated in a
+    // second section, or attached directly, is kept rather than admitted
+    // twice. What this section stated replaces the sites it held; a check is
+    // retired only when no section of the file states it any more
+    // (`site::settle`). The write lock is released before any check is
+    // read, because reading takes it again for its own record step.
+    let all_sections = crag_core::section::split(&text);
+    let (note_id, admit_results, kept, retired, rejected_lines) = {
         let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
         let note_id =
             match crag_core::notes::note_for_instruction_file(&conn, &body.project, &body.path) {
                 Ok(id) => id,
                 Err(e) => return fail(e).into_response(),
             };
-
-        let all_checks = match store.live_checks_for(note_id) {
-            Ok(c) => c,
+        let existing: Vec<crag_core::propose::Existing<i64>> = match store.live_checks_for(note_id)
+        {
+            Ok(c) => c
+                .into_iter()
+                .map(|c| crag_core::propose::Existing {
+                    content_id: crag_core::propose::check_id(
+                        &c.asks,
+                        c.kind,
+                        &c.spec,
+                        c.spec.expect(),
+                    ),
+                    handle: c.id,
+                })
+                .collect(),
             Err(e) => return fail(e).into_response(),
         };
-        // Retirement is scoped to THIS section's lines; matching is not.
-        // `live_checks_for` returns every live check the whole file has,
-        // across every section it has ever been proposed for. Reconciling
-        // the unfiltered list would read every OTHER section's checks as
-        // "not proposed again this time" and retire them — the bug this
-        // scoping exists to close. But matching a proposal against ONLY the
-        // checks already sitting in this section would miss a check
-        // `/attach` just created (no `site_line` yet, so it belongs to no
-        // section) or one whose `site_line` has drifted out of range since
-        // it was last reconciled — and a proposal that fails to match an
-        // identical existing check is not a new question, it is the same
-        // one admitted a second time. So identity is matched against the
-        // WHOLE file, the same as `check_id` itself is content — never
-        // position — and only the RESULT is filtered down to what this
-        // section is allowed to retire.
-        let scoped_ids: std::collections::HashSet<i64> = all_checks
+        let lines_of: std::collections::HashMap<String, Vec<usize>> = proposed
             .iter()
-            .filter(|c| {
-                c.site_line
-                    .is_some_and(|l| section.lines.contains(&(l as usize)))
+            .map(|p| {
+                let id = crag_core::propose::check_id(&p.claim, p.kind, &p.spec, p.expect);
+                (id, p.line)
             })
-            .map(|c| c.id)
-            .collect();
-        let existing: Vec<crag_core::propose::Existing<i64>> = all_checks
-            .into_iter()
-            .map(|c| crag_core::propose::Existing {
-                content_id: crag_core::propose::check_id(&c.asks, c.kind, &c.spec, c.spec.expect()),
-                handle: c.id,
-            })
-            .collect();
-
-        let mut outcome = crag_core::propose::reconcile(existing, proposed);
-        outcome.retired.retain(|id| scoped_ids.contains(id));
+            .fold(Default::default(), |mut m, (id, line)| {
+                m.entry(id).or_default().push(line);
+                m
+            });
+        let outcome = crag_core::propose::reconcile(existing, proposed);
         let resolve = |p: &str| roots.resolve(&store, p);
 
+        let mut stated: Vec<(i64, usize)> = Vec::new();
         let mut admit_results = Vec::new();
+        let mut rejected_lines = Vec::new();
         for p in outcome.admitted {
-            let corroboration_spec = (p.kind == Kind::FileContains).then(|| p.spec.clone());
+            let id_key = crag_core::propose::check_id(&p.claim, p.kind, &p.spec, p.expect);
+            let (kind, spec, line) = (p.kind, p.spec.clone(), p.line);
             let draft = CheckDraft {
                 claim: p.claim,
                 kind: p.kind,
@@ -788,101 +799,110 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
             };
             match crag_core::attach(&conn, note_id, &draft, Some(&app.device), &resolve, None) {
                 Ok(id) => {
-                    let _ = crag_core::record::update_site_line(&conn, id, p.line);
-                    admit_results.push(Ok((id, p.line, corroboration_spec)));
+                    for &l in lines_of.get(&id_key).into_iter().flatten() {
+                        stated.push((id, l));
+                    }
+                    admit_results.push((id, line, kind, spec));
                 }
-                // A draft crag cannot even store — an undeclarable read
-                // surface, a malformed spec — is rejected with the reason
-                // and costs only itself. The rest of the section still
-                // admits.
-                Err(e) => admit_results.push(Err((p.line, e.to_string()))),
+                // A draft crag cannot store — an undeclarable read surface,
+                // a malformed spec — is rejected with its reason and costs
+                // only itself.
+                Err(e) => rejected_lines.push(serde_json::json!({
+                    "line": line, "rejected": e.to_string()
+                })),
             }
         }
-
-        // A kept check's line moves with the proposal that matched it —
-        // this is `site` being "re-resolved on every extraction" in code,
-        // not just in the doc's own words.
         for (id, p) in &outcome.kept {
-            let _ = crag_core::record::update_site_line(&conn, *id, p.line);
-        }
-
-        let mut retired = Vec::new();
-        for id in outcome.retired {
-            if crag_core::record::retire_check(&conn, id).unwrap_or(false) {
-                retired.push(id);
+            let id_key = crag_core::propose::check_id(&p.claim, p.kind, &p.spec, p.expect);
+            for &l in lines_of.get(&id_key).into_iter().flatten() {
+                stated.push((*id, l));
             }
         }
 
-        (note_id, admit_results, outcome.kept, retired)
+        let result = (|| -> anyhow::Result<Vec<i64>> {
+            let touched = crag_core::site::stated_in(&conn, note_id, &section.hash)?;
+            crag_core::site::restate(&conn, note_id, &section, &text, &stated)?;
+            let gone = crag_core::site::settle(&conn, note_id, &all_sections, &touched)?;
+            let mut retired = Vec::new();
+            for id in gone {
+                if crag_core::record::retire_check(&conn, id)? {
+                    retired.push(id);
+                }
+            }
+            Ok(retired)
+        })();
+        let retired = match result {
+            Ok(r) => r,
+            Err(e) => return fail(e).into_response(),
+        };
+        (
+            note_id,
+            admit_results,
+            outcome.kept,
+            retired,
+            rejected_lines,
+        )
     };
 
-    // THE-LOOP §5: "every new check runs once... one that evaluates is
-    // stored, unproven." Run now, lock released: `ask` needs no lock at all,
-    // and the one record write below takes it only for that step.
+    // THE-LOOP §5: every new check runs once, now. The read happens outside
+    // the lock; the record step takes it.
     let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
-    let mut admitted = Vec::new();
-    // (check_id, line, spec) for every check corroboration should attempt —
-    // admitted and kept both, since a kept check may never have been
-    // corroborated before this call.
-    let mut to_corroborate: Vec<(i64, usize, Spec)> = Vec::new();
-    for result in admit_results {
-        match result {
-            Err((line, reason)) => {
-                admitted.push(serde_json::json!({ "line": line, "rejected": reason }))
-            }
-            Ok((id, line, corroboration_spec)) => {
-                let checks = store.live_checks_for(note_id).unwrap_or_default();
-                let Some(check) = checks.iter().find(|c| c.id == id) else {
-                    admitted.push(serde_json::json!({ "check_id": id, "line": line }));
-                    continue;
-                };
-                let state = crag_core::ask_and_record_locked(
-                    &store,
-                    &app.write,
-                    &resolver,
-                    &app.device,
-                    check,
-                )
-                .ok()
-                .flatten()
-                .map(|r| r.state.as_str());
-                admitted.push(serde_json::json!({
-                    "check_id": id, "line": line, "first_look": state,
-                }));
-                if let Some(spec) = corroboration_spec {
-                    to_corroborate.push((id, line, spec));
-                }
-            }
-        }
+    let live = store.live_checks_for(note_id).unwrap_or_default();
+    let mut admitted = rejected_lines;
+    let mut to_corroborate: Vec<(i64, usize, Kind, Spec)> = Vec::new();
+    for (id, line, kind, spec) in admit_results {
+        let Some(check) = live.iter().find(|c| c.id == id) else {
+            continue;
+        };
+        let reading = crag_core::ask::ask(&resolver, check);
+        let verdict = reading.as_ref().map(|r| {
+            let recorded = {
+                let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+                crag_core::ask::record(&store, &conn, &resolver, &app.device, check, r).ok()
+            };
+            let latest = crag_core::PreviousResult {
+                outcome: r.outcome,
+                reply: r.reply.clone(),
+            };
+            crag_core::reply::verdict(kind, &spec, Some(&latest), recorded.map(|x| x.state))
+                .as_str()
+        });
+        admitted.push(serde_json::json!({
+            "check_id": id,
+            "line": line,
+            "verdict": verdict,
+        }));
+        to_corroborate.push((id, line, kind, spec));
     }
     for (id, p) in &kept {
-        if p.kind == Kind::FileContains {
-            to_corroborate.push((*id, p.line, p.spec.clone()));
-        }
+        to_corroborate.push((*id, p.line, p.kind, p.spec.clone()));
     }
 
-    // THE-LOOP §5's Corroborate: "finds when the line's text entered the
-    // file and runs the check at that commit." Shells out to git, an
-    // external process — same reason the birth test above waits until the
-    // write lock is released, and the lock here is retaken only for the one
-    // row this actually earns trust for.
-    for (id, line, spec) in to_corroborate {
+    // THE-LOOP §5's Corroborate: find when the rule's line entered the file
+    // and read the check at that commit. Shells out to git, so it runs with
+    // no lock held; each finding is stored under the lock.
+    let mut uncorroborated = Vec::new();
+    for (id, line, kind, spec) in to_corroborate {
         let Some(rule_line) = text.lines().nth(line.saturating_sub(1)) else {
             continue;
         };
-        if let crag_core::corroborate::Corroboration::HeldThen { .. } =
-            crag_core::corroborate::corroborate(&root, &body.path, rule_line, &spec)
-        {
-            let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = crag_core::record::mark_trusted(&conn, id);
+        let finding =
+            crag_core::corroborate::corroborate(&root, &body.path, rule_line, kind, &spec);
+        if let crag_core::corroborate::Corroboration::DidNotHoldThen { found, .. } = &finding {
+            uncorroborated
+                .push(serde_json::json!({ "check_id": id, "line": line, "found": found }));
         }
+        let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = crag_core::corroborate::record(&conn, id, &finding);
     }
 
-    // THE-LOOP §6: crag writes the block between its own markers and
-    // "nowhere else... the only thing it ever writes without asking." Goes
-    // through `write_status_block` rather than reusing `root`/`full` from
-    // above, so `propose` and `reconcile` write the file the exact same way.
     let block_written = write_status_block(&store, &roots, &app.device, note_id);
+    let extracted = crag_core::site::extracted(store.conn(), note_id).unwrap_or_default();
+    let remaining: Vec<&str> = all_sections
+        .iter()
+        .filter(|s| !extracted.contains(&s.hash))
+        .map(|s| s.hash.as_str())
+        .collect();
 
     Json(serde_json::json!({
         "ok": true,
@@ -893,6 +913,9 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
             serde_json::json!({ "check_id": id, "line": p.line })
         }).collect::<Vec<_>>(),
         "retired": retired,
+        "uncorroborated": uncorroborated,
+        "ambiguous": ambiguous,
+        "sections_awaiting_extraction": remaining,
         "status_block_written": block_written,
     }))
     .into_response()
@@ -903,32 +926,13 @@ struct ScanIn {
     project: String,
 }
 
-/// THE-LOOP §9's `scan`: the instruction files in `project`'s repository, and
-/// each file's sections and hashes.
-///
-/// Content is never returned here. The caller is an agent with its own Read
-/// tool and its own vantage on the same filesystem — sending file text over
-/// the wire a second time would duplicate what the agent already has, and
-/// §11 already excludes crag deciding what a paragraph means, which reading
-/// content itself has no reason to do. `heading`, `start_line` and
-/// `end_line` are enough for the caller to read exactly the right lines.
-///
-/// "Which need extraction" is not answered here — that is a comparison
-/// against hashes from a previous scan, and nothing yet holds that history
-/// to compare against. Every call reports every section; a caller wanting
-/// to skip unchanged ones keeps last-seen hashes on its own side for now.
 #[derive(Deserialize)]
 struct ExplainIn {
     check_id: i64,
 }
 
 /// THE-LOOP §9's `explain`: one check's group, claim, site, what was found,
-/// and the corroboration result.
-///
-/// Corroboration is run fresh here rather than read from a stored outcome —
-/// nothing persists a corroboration's commit or its "found" text, only the
-/// trust it earned, so re-deriving it against the file and target as they
-/// stand now costs one more `git log`/`git show` pair and is never stale.
+/// and either the candidate cause or the corroboration result.
 async fn explain(State(app): State<App>, Json(body): Json<ExplainIn>) -> impl IntoResponse {
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
@@ -941,62 +945,79 @@ async fn explain(State(app): State<App>, Json(body): Json<ExplainIn>) -> impl In
     let Some(check) = checks.iter().find(|c| c.id == body.check_id) else {
         return fail(format!("check {} not found or retired", body.check_id)).into_response();
     };
-    let (project, path): (Option<String>, String) = match store.conn().query_row(
-        "SELECT project, content FROM insights WHERE id = ?1",
+    let (project, path, note_type): (Option<String>, String, String) = match store.conn().query_row(
+        "SELECT project, content, type FROM insights WHERE id = ?1",
         [check.insight_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     ) {
         Ok(row) => row,
         Err(e) => return fail(e).into_response(),
     };
 
-    let entry = match crag_core::status::entry_for(&store, check, &app.device) {
+    // An instruction-file check has a site in its file; a note's check is
+    // sited by its note alone.
+    let roots = DeviceRoots::load(app.roots.as_deref());
+    let root = project.as_deref().and_then(|p| roots.resolve(&store, p));
+    let from_file = note_type == crag_core::notes::INSTRUCTION_FILE;
+    let line = match (&root, from_file) {
+        (Some(root), true) => std::fs::read_to_string(root.join(&path))
+            .ok()
+            .and_then(|text| {
+                crag_core::status::current_lines(&store, check.insight_id, &text)
+                    .ok()?
+                    .get(&check.id)
+                    .copied()
+            }),
+        _ => None,
+    };
+
+    let entry = match crag_core::status::entry_for(
+        &store,
+        check,
+        &app.device,
+        line.unwrap_or(0),
+        root.as_deref(),
+    ) {
         Ok(e) => e,
         Err(e) => return fail(e).into_response(),
     };
     let group = crag_core::status::group_of(&entry);
+    let site = if from_file {
+        serde_json::json!({ "path": path, "line": line })
+    } else {
+        serde_json::json!({ "note": check.insight_id })
+    };
 
     let mut out = serde_json::json!({
         "ok": true,
         "check_id": check.id,
         "claim": check.asks,
         "kind": check.kind.as_str(),
+        "spec": check.spec.0,
         "group": group.as_str(),
-        "site": { "path": path, "line": check.site_line },
+        "verdict": entry.verdict.as_str(),
+        "site": site,
         "found": entry.found,
+        "note": entry.note,
         "trust": check.trust,
     });
-
-    // Corroboration is only meaningful for a repo check with somewhere to
-    // read a rule's line from, same gate /propose applies before ever
-    // calling it — see the comment there for why config_key is excluded.
-    if check.kind == Kind::FileContains {
-        let roots = DeviceRoots::load(app.roots.as_deref());
-        if let Some(root) = project.as_deref().and_then(|p| roots.resolve(&store, p)) {
-            if let Ok(text) = std::fs::read_to_string(root.join(&path)) {
-                if let Some(line) = check
-                    .site_line
-                    .and_then(|n| text.lines().nth((n as usize).saturating_sub(1)))
-                {
-                    let c = crag_core::corroborate::corroborate(&root, &path, line, &check.spec);
-                    out["corroboration"] = serde_json::json!(match c {
-                        crag_core::corroborate::Corroboration::HeldThen { commit } =>
-                            serde_json::json!({ "outcome": "held_then", "commit": commit }),
-                        crag_core::corroborate::Corroboration::DidNotHoldThen { commit, found } =>
-                            serde_json::json!({
-                                "outcome": "did_not_hold_then", "commit": commit, "found": found
-                            }),
-                        crag_core::corroborate::Corroboration::NoEvidence { why } =>
-                            serde_json::json!({ "outcome": "no_evidence", "why": why }),
-                    });
-                }
-            }
-        }
+    if let Some(c) = crag_core::corroborate::stored(store.conn(), check.id) {
+        out["corroboration"] = serde_json::json!({
+            "outcome": c.outcome(),
+            "commit": c.commit(),
+            "found": c.found(),
+        });
     }
-
     Json(out).into_response()
 }
 
+/// THE-LOOP §9's `scan`: the instruction files in `project`'s repository,
+/// each file's sections with their hashes and the lines a verdict is owed
+/// for, and which sections need extraction — those whose current hash has
+/// not been extracted.
+///
+/// File content is never returned: the caller is an agent with its own Read
+/// tool on the same filesystem.
 async fn scan(State(app): State<App>, Json(body): Json<ScanIn>) -> impl IntoResponse {
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
@@ -1014,6 +1035,10 @@ async fn scan(State(app): State<App>, Json(body): Json<ScanIn>) -> impl IntoResp
     let files: Vec<serde_json::Value> = crag_core::scan::scan(&root)
         .into_iter()
         .map(|f| {
+            let extracted =
+                crag_core::notes::find_instruction_file(store.conn(), &body.project, &f.path)
+                    .and_then(|note| crag_core::site::extracted(store.conn(), note).ok())
+                    .unwrap_or_default();
             let sections: Vec<serde_json::Value> = f
                 .sections
                 .iter()
@@ -1022,7 +1047,9 @@ async fn scan(State(app): State<App>, Json(body): Json<ScanIn>) -> impl IntoResp
                         "heading": s.heading,
                         "start_line": s.start_line,
                         "end_line": s.end_line,
+                        "lines": s.lines,
                         "hash": s.hash,
+                        "needs_extraction": !extracted.contains(&s.hash),
                     })
                 })
                 .collect();
@@ -1492,10 +1519,9 @@ mod tests {
         let admitted = resp["admitted"].as_array().unwrap();
         assert_eq!(admitted.len(), 1);
         assert!(admitted[0]["check_id"].as_i64().is_some());
-        // The birth test ran: a check that reads a file that really does
-        // contain the pattern gets its first answer immediately, not on
-        // some later cadence.
-        assert_eq!(admitted[0]["first_look"], "first_look");
+        // The birth test ran: the check read its target immediately, and
+        // the file does contain the pattern.
+        assert_eq!(admitted[0]["verdict"], "holds");
         assert!(resp["kept"].as_array().unwrap().is_empty());
         assert!(resp["retired"].as_array().unwrap().is_empty());
     }
@@ -2052,8 +2078,8 @@ mod tests {
         assert!(resp["ok"].as_bool().unwrap(), "{resp}");
         assert_eq!(resp["claim"], "the entry point is bin/tool.js");
         assert_eq!(
-            resp["group"], "unproven",
-            "no baseline exists yet to compare against"
+            resp["group"], "holds",
+            "corroborated, and the target contains the pattern on its first reading"
         );
         assert_eq!(resp["site"]["path"], "AGENTS.md");
         assert_eq!(resp["site"]["line"], 2);
@@ -2146,6 +2172,151 @@ mod tests {
             "trusted and Gone together read as stale"
         );
         assert_eq!(resp["corroboration"]["outcome"], "held_then");
+        let note = resp["note"].as_str().unwrap();
+        assert!(
+            note.starts_with("gone, likely ") && note.contains("delete the tool, leave the rule"),
+            "the one commit that touched the target is named: {note}"
+        );
+        let block = std::fs::read_to_string(repo.join("AGENTS.md")).unwrap();
+        assert!(block.contains("delete the tool, leave the rule"), "{block}");
+        assert!(block.contains("lines 2 — do not rely on these"), "{block}");
+
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(repo.join(".crag/checks.json")).unwrap())
+                .unwrap();
+        let entry = &manifest["files"]["AGENTS.md"][0];
+        assert_eq!(entry["line"], 2);
+        assert_eq!(entry["trusted"], true);
+        assert!(entry["spec"].get("project").is_none(), "{entry}");
+    }
+
+    async fn propose_all(
+        app: &Router,
+        project: &str,
+        file_index: usize,
+        mut checks_for: impl FnMut(usize) -> Vec<serde_json::Value>,
+    ) -> Vec<serde_json::Value> {
+        let scanned = post(app, "/scan", serde_json::json!({ "project": project })).await;
+        let file = &scanned["files"][file_index];
+        let path = file["path"].as_str().unwrap().to_string();
+        let mut out = Vec::new();
+        for section in file["sections"].as_array().unwrap() {
+            let verdicts: Vec<_> = section["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| {
+                    let l = l.as_u64().unwrap() as usize;
+                    serde_json::json!({ "line": l, "checks": checks_for(l) })
+                })
+                .collect();
+            out.push(
+                post(
+                    app,
+                    "/propose",
+                    serde_json::json!({
+                        "project": project, "path": path,
+                        "section": section["hash"], "verdicts": verdicts,
+                    }),
+                )
+                .await,
+            );
+        }
+        out
+    }
+
+    fn path_check(path: &str) -> serde_json::Value {
+        serde_json::json!({
+            "claim": format!("{path} exists"), "kind": "path", "spec": { "path": path }
+        })
+    }
+
+    #[tokio::test]
+    async fn scan_reports_lines_and_which_sections_await_extraction() {
+        let ProposeBed { app, .. } = propose_bed("scan-lines", agents_md_fixture()).await;
+        let before = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let sections = before["files"][0]["sections"].as_array().unwrap();
+        assert_eq!(sections[0]["lines"], serde_json::json!([1, 2, 3]));
+        assert!(sections.iter().all(|s| s["needs_extraction"] == true));
+
+        let results = propose_all(&app, "widget", 0, |_| Vec::new()).await;
+        assert!(results.iter().all(|r| r["ok"] == true), "{results:?}");
+        let after = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        assert!(after["files"][0]["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["needs_extraction"] == false));
+    }
+
+    #[tokio::test]
+    async fn a_claim_stated_in_two_sections_survives_one_of_them_dropping_it() {
+        let ProposeBed { app, db, .. } = propose_bed(
+            "two-sections",
+            "# One\nuses AGENTS.md\n\n## Two\nuses AGENTS.md\n",
+        )
+        .await;
+        let repo = db.parent().unwrap().join("repo");
+        let lines_with_claim = [2usize, 5];
+        propose_all(&app, "widget", 0, |l| {
+            if lines_with_claim.contains(&l) {
+                vec![path_check("AGENTS.md")]
+            } else {
+                Vec::new()
+            }
+        })
+        .await;
+
+        // Section Two stops stating it; section One still does.
+        std::fs::write(
+            repo.join("AGENTS.md"),
+            "# One\nuses AGENTS.md\n\n## Two\nsomething else\n",
+        )
+        .unwrap();
+        let results = propose_all(&app, "widget", 0, |l| {
+            if l == 2 {
+                vec![path_check("AGENTS.md")]
+            } else {
+                Vec::new()
+            }
+        })
+        .await;
+        assert!(
+            results
+                .iter()
+                .all(|r| r["retired"].as_array().unwrap().is_empty()),
+            "section One still states it: {results:?}"
+        );
+
+        // And now One drops it too: nothing states it, so it retires.
+        std::fs::write(
+            repo.join("AGENTS.md"),
+            "# One\nnothing\n\n## Two\nsomething else\n",
+        )
+        .unwrap();
+        let results = propose_all(&app, "widget", 0, |_| Vec::new()).await;
+        let retired: usize = results
+            .iter()
+            .map(|r| r["retired"].as_array().unwrap().len())
+            .sum();
+        assert_eq!(retired, 1, "{results:?}");
+    }
+
+    #[tokio::test]
+    async fn a_directory_claim_holds_through_the_path_kind() {
+        let ProposeBed { app, db, .. } =
+            propose_bed("path-kind", "# Layout\nsource lives in `src/`\n").await;
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let results = propose_all(&app, "widget", 0, |l| {
+            if l == 2 {
+                vec![path_check("src/")]
+            } else {
+                Vec::new()
+            }
+        })
+        .await;
+        assert_eq!(results[0]["admitted"][0]["verdict"], "holds", "{results:?}");
     }
 
     #[tokio::test]

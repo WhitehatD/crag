@@ -1,0 +1,259 @@
+//! Where an instruction file states a check's claim, and which of its
+//! sections have been extracted.
+//!
+//! THE-LOOP §2: `site` is "a pointer, re-resolved on every extraction" — never
+//! identity. A site is stored against the CONTENT of its section (the
+//! section's hash) plus the claim's offset among that section's lines, and
+//! the text of that line. Editing one section shifts every absolute line
+//! number below it, but the sections below still hash the same, so their
+//! sites keep resolving without anything being re-extracted.
+//!
+//! A check can be stated in more than one section. It stays live while any of
+//! its sites remains, and retires only when a complete extraction of the file
+//! as it stands no longer states it anywhere.
+
+use crate::section::Section;
+use anyhow::Result;
+use rusqlite::{params, Connection};
+use std::collections::{HashMap, HashSet};
+
+/// One place a check's claim is stated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Site {
+    pub check_id: i64,
+    pub section_hash: String,
+    pub line_offset: usize,
+    pub line_text: String,
+}
+
+/// Every site of every live check on one note.
+pub fn sites_for_note(conn: &Connection, note_id: i64) -> Result<Vec<Site>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.check_id, s.section_hash, s.line_offset, s.line_text
+           FROM check_sites s JOIN checks c ON c.id = s.check_id
+          WHERE c.insight_id = ?1 AND c.retired_at IS NULL
+          ORDER BY s.check_id, s.section_hash, s.line_offset",
+    )?;
+    let rows = stmt.query_map([note_id], |r| {
+        Ok(Site {
+            check_id: r.get(0)?,
+            section_hash: r.get(1)?,
+            line_offset: r.get::<_, i64>(2)? as usize,
+            line_text: r.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The line each check is stated on in the file as it stands, 1-based.
+///
+/// A site whose section still hashes the same resolves exactly. A site whose
+/// section has changed since it was extracted falls back to the first line
+/// whose text is identical to the text it was extracted from — an edit
+/// elsewhere in that section leaves the line itself findable. A check none
+/// of whose sites resolve either way is absent from the map: its line is no
+/// longer in the file.
+pub fn current_lines(sites: &[Site], sections: &[Section], text: &str) -> HashMap<i64, usize> {
+    let by_hash: HashMap<&str, &Section> = sections.iter().map(|s| (s.hash.as_str(), s)).collect();
+    let owned: HashSet<usize> = sections
+        .iter()
+        .flat_map(|s| s.lines.iter().copied())
+        .collect();
+    let file_lines: Vec<&str> = text.lines().collect();
+
+    let mut out: HashMap<i64, usize> = HashMap::new();
+    let mut by_text: Vec<&Site> = Vec::new();
+    for site in sites {
+        match by_hash
+            .get(site.section_hash.as_str())
+            .and_then(|s| s.lines.get(site.line_offset))
+        {
+            Some(&line) => {
+                out.entry(site.check_id)
+                    .and_modify(|l| *l = (*l).min(line))
+                    .or_insert(line);
+            }
+            None => by_text.push(site),
+        }
+    }
+    for site in by_text {
+        if out.contains_key(&site.check_id) || site.line_text.trim().is_empty() {
+            continue;
+        }
+        if let Some(i) = file_lines
+            .iter()
+            .enumerate()
+            .find(|(i, l)| owned.contains(&(i + 1)) && l.trim() == site.line_text.trim())
+            .map(|(i, _)| i + 1)
+        {
+            out.insert(site.check_id, i);
+        }
+    }
+    out
+}
+
+/// Replace every site the note's checks hold in `section` with `stated` —
+/// the (check, absolute line) pairs this extraction of the section produced —
+/// and record the section as extracted.
+pub fn restate(
+    conn: &Connection,
+    note_id: i64,
+    section: &Section,
+    text: &str,
+    stated: &[(i64, usize)],
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM check_sites
+          WHERE section_hash = ?1
+            AND check_id IN (SELECT id FROM checks WHERE insight_id = ?2)",
+        params![section.hash, note_id],
+    )?;
+    let file_lines: Vec<&str> = text.lines().collect();
+    for &(check_id, line) in stated {
+        let Some(offset) = section.lines.iter().position(|&l| l == line) else {
+            continue;
+        };
+        let line_text = file_lines.get(line - 1).copied().unwrap_or_default();
+        conn.execute(
+            "INSERT OR IGNORE INTO check_sites (check_id, section_hash, line_offset, line_text)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![check_id, section.hash, offset as i64, line_text],
+        )?;
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO extractions (note_id, section_hash, extracted_at)
+         VALUES (?1, ?2, ?3)",
+        params![note_id, section.hash, crate::record::utcnow_iso()],
+    )?;
+    Ok(())
+}
+
+/// The hashes of `note_id`'s sections that have been extracted.
+pub fn extracted(conn: &Connection, note_id: i64) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT section_hash FROM extractions WHERE note_id = ?1")?;
+    let rows = stmt.query_map([note_id], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
+}
+
+/// Checks on `note_id` that no longer state their claim anywhere.
+///
+/// While any section of the file as it stands awaits extraction, a site on a
+/// section that has since changed may be the only record that a claim is
+/// still there — the edited section has simply not been re-read yet — so
+/// those sites are kept and nothing they hold is retired. Once every current
+/// section is extracted, such sites describe text the file no longer has:
+/// they are dropped, along with extraction records for sections that no
+/// longer exist.
+///
+/// `touched` are the checks that held a site in the section just restated.
+/// While the file is incomplete, only those of them left with no site are
+/// known to be gone; once it is complete, every check without a site is.
+/// Returned checks are for the caller to retire.
+pub fn settle(
+    conn: &Connection,
+    note_id: i64,
+    sections: &[Section],
+    touched: &HashSet<i64>,
+) -> Result<Vec<i64>> {
+    let current: HashSet<&str> = sections.iter().map(|s| s.hash.as_str()).collect();
+    let done = extracted(conn, note_id)?;
+    let complete = current.iter().all(|h| done.contains(*h));
+    if complete {
+        let stale: Vec<String> = done
+            .iter()
+            .filter(|h| !current.contains(h.as_str()))
+            .cloned()
+            .collect();
+        for hash in &stale {
+            conn.execute(
+                "DELETE FROM check_sites
+                  WHERE section_hash = ?1
+                    AND check_id IN (SELECT id FROM checks WHERE insight_id = ?2)",
+                params![hash, note_id],
+            )?;
+            conn.execute(
+                "DELETE FROM extractions WHERE note_id = ?1 AND section_hash = ?2",
+                params![note_id, hash],
+            )?;
+        }
+    }
+    let mut stmt = conn.prepare(
+        "SELECT c.id FROM checks c
+          WHERE c.insight_id = ?1 AND c.retired_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM check_sites s WHERE s.check_id = c.id)",
+    )?;
+    let siteless = stmt
+        .query_map([note_id], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(siteless
+        .into_iter()
+        .filter(|id| complete || touched.contains(id))
+        .collect())
+}
+
+/// The checks of `note_id` holding a site in the section hashed `hash`.
+pub fn stated_in(conn: &Connection, note_id: i64, hash: &str) -> Result<HashSet<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT s.check_id FROM check_sites s JOIN checks c ON c.id = s.check_id
+          WHERE s.section_hash = ?1 AND c.insight_id = ?2",
+    )?;
+    let rows = stmt.query_map(params![hash, note_id], |r| r.get::<_, i64>(0))?;
+    Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::section::split;
+
+    fn site(check_id: i64, section: &Section, offset: usize, text: &str) -> Site {
+        Site {
+            check_id,
+            section_hash: section.hash.clone(),
+            line_offset: offset,
+            line_text: text.into(),
+        }
+    }
+
+    #[test]
+    fn an_unchanged_section_resolves_by_hash_after_lines_above_it_move() {
+        let before = "# A\nalpha\n\n# B\nthe entry is bin/x.js\n";
+        let sections = split(before);
+        let s = site(1, &sections[1], 1, "the entry is bin/x.js");
+        // Two lines inserted into section A shift section B down.
+        let after = "# A\nalpha\nmore\nand more\n\n# B\nthe entry is bin/x.js\n";
+        let now = split(after);
+        assert_eq!(now[1].hash, sections[1].hash, "B did not change");
+        assert_eq!(current_lines(&[s], &now, after).get(&1), Some(&7));
+    }
+
+    #[test]
+    fn a_changed_section_falls_back_to_the_lines_own_text() {
+        let before = "# B\nthe entry is bin/x.js\nother\n";
+        let sections = split(before);
+        let s = site(1, &sections[0], 1, "the entry is bin/x.js");
+        let after = "# B\nnew first line\nthe entry is bin/x.js\nother\n";
+        let now = split(after);
+        assert_ne!(now[0].hash, sections[0].hash);
+        assert_eq!(current_lines(&[s], &now, after).get(&1), Some(&3));
+    }
+
+    #[test]
+    fn a_deleted_line_does_not_resolve() {
+        let before = "# B\nthe entry is bin/x.js\n";
+        let s = site(1, &split(before)[0], 1, "the entry is bin/x.js");
+        let after = "# B\nsomething else entirely\n";
+        assert!(current_lines(&[s], &split(after), after).is_empty());
+    }
+
+    #[test]
+    fn a_check_stated_twice_reports_its_first_line() {
+        let text = "# A\nuse bin/x.js\n\n# B\nuse bin/x.js\n";
+        let sections = split(text);
+        let sites = vec![
+            site(1, &sections[1], 1, "use bin/x.js"),
+            site(1, &sections[0], 1, "use bin/x.js"),
+        ];
+        assert_eq!(current_lines(&sites, &sections, text).get(&1), Some(&2));
+    }
+}

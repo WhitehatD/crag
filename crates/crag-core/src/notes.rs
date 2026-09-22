@@ -30,7 +30,7 @@ use std::path::PathBuf;
 /// see the SAME spec attach() would persist, or a check proposed twice with
 /// an unqualified path silently fails to match itself the second time.
 pub fn stamp_project(kind: Kind, mut spec: Spec, note_project: Option<&str>) -> Spec {
-    let applies = matches!(kind, Kind::FileContains | Kind::ConfigKey)
+    let applies = kind.reads_a_path()
         && spec.project().is_none()
         && spec
             .str("path")
@@ -134,19 +134,22 @@ pub fn note_for_instruction_file(conn: &Connection, project: &str, path: &str) -
     if path.trim().is_empty() {
         bail!("an instruction file with no path is not a file");
     }
-    let existing: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM insights
-              WHERE type = ?1 AND project = ?2 AND content = ?3 AND status = 'active'
-              ORDER BY id LIMIT 1",
-            params![INSTRUCTION_FILE, project, path],
-            |r| r.get(0),
-        )
-        .ok();
-    match existing {
+    match find_instruction_file(conn, project, &path) {
         Some(id) => Ok(id),
         None => save_note(conn, &path, Some(project), INSTRUCTION_FILE, None, None),
     }
+}
+
+/// The note standing for one instruction file, if one exists. Never creates.
+pub fn find_instruction_file(conn: &Connection, project: &str, path: &str) -> Option<i64> {
+    conn.query_row(
+        "SELECT id FROM insights
+          WHERE type = ?1 AND project = ?2 AND content = ?3 AND status = 'active'
+          ORDER BY id LIMIT 1",
+        params![INSTRUCTION_FILE, project, path.replace('\\', "/")],
+        |r| r.get(0),
+    )
+    .ok()
 }
 
 /// Attach one check to a note that already exists.
@@ -201,6 +204,36 @@ pub fn attach(
         .ok()
         .flatten();
     let spec = stamp_project(draft.kind, draft.spec.clone(), note_project.as_deref());
+
+    // The same question attached twice to one note is one check. Identity is
+    // content (THE-LOOP §2), so a second attach of an identical claim, kind,
+    // spec and polarity returns the live check that already asks it — and
+    // keeps its history — instead of starting a parallel one. A replacement
+    // is always a new check: it retires the one it names.
+    if replaces.is_none() {
+        let id = crate::propose::check_id(&draft.claim, draft.kind, &spec, spec.expect());
+        let mut stmt = conn.prepare(
+            "SELECT id, asks, kind, spec_json FROM checks
+              WHERE insight_id = ?1 AND retired_at IS NULL AND kind = ?2",
+        )?;
+        let existing = stmt
+            .query_map(params![insight_id, draft.kind.as_str()], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .filter_map(std::result::Result::ok)
+            .find(|(_, asks, spec_json)| {
+                crate::spec::Spec::parse(spec_json)
+                    .is_ok_and(|s| crate::propose::check_id(asks, draft.kind, &s, s.expect()) == id)
+            });
+        if let Some((existing_id, _, _)) = existing {
+            return Ok(existing_id);
+        }
+    }
+
     let reads = match derive_reads(draft.kind, &spec) {
         Some(reads) => reads,
         None => {
@@ -225,7 +258,7 @@ pub fn attach(
     };
 
     let (substrate_fp, device_specific) = match draft.kind {
-        Kind::FileContains | Kind::ConfigKey => {
+        Kind::Path | Kind::FileContains | Kind::ConfigKey => {
             let path = spec.str("path").unwrap_or_default();
             (
                 file_substrate_fp(path, &spec, resolve_root),

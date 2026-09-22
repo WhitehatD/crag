@@ -49,19 +49,27 @@ fn is_heading(line: &str) -> bool {
     (1..=6).contains(&hashes) && t[hashes..].starts_with(char::is_whitespace)
 }
 
-/// The 1-based line range of the status block, inclusive of both markers, or
-/// `None` if absent or unterminated. An unterminated block (a start marker
-/// crag never wrote an end for — hand-edited, or a write interrupted) is not
-/// this function's problem to repair: its lines simply fall into whichever
-/// section physically contains them, same as any other content, rather than
-/// being guessed away.
+/// The 1-based line range of the status block, inclusive of both markers and
+/// of the one blank line crag writes before the start marker, or `None` if
+/// absent or unterminated. The separator belongs to the block because crag
+/// wrote it: counting it as the preceding section's would let crag's own
+/// write change the hash of the section it was answering.
+///
+/// An unterminated block (a start marker with no end — hand-edited, or a
+/// write interrupted) is not repaired here: its lines fall into whichever
+/// section contains them, like any other content.
 fn status_block_range(lines: &[&str]) -> Option<(usize, usize)> {
     let start = lines.iter().position(|l| l.trim() == STATUS_START)?;
     let end = lines[start..]
         .iter()
         .position(|l| l.trim() == STATUS_END)
         .map(|offset| start + offset)?;
-    Some((start + 1, end + 1))
+    let first = if start > 0 && lines[start - 1].trim().is_empty() {
+        start - 1
+    } else {
+        start
+    };
+    Some((first + 1, end + 1))
 }
 
 /// Split `text` into sections. Deterministic, no reader involved: this is
@@ -94,8 +102,7 @@ pub fn split(text: &str) -> Vec<Section> {
         let real_lines: Vec<usize> = (start..=end).filter(|&n| !in_status(n)).collect();
         if real_lines.is_empty() {
             // Wholly consumed by the status block — nothing here for
-            // extraction to see, and an empty section asking for a verdict
-            // on zero lines would be asking nothing.
+            // extraction to see.
             continue;
         }
         let content = real_lines
@@ -234,6 +241,18 @@ mod tests {
         let c = split("## Rule\nthe entry point is `bin/y.js`");
         assert_eq!(a[0].hash, b[0].hash);
         assert_ne!(a[0].hash, c[0].hash);
+    }
+
+    #[test]
+    fn appending_the_status_block_leaves_every_sections_hash_unchanged() {
+        let before = "# One\nalpha\n\n## Two\nbeta";
+        let after = crate::status::upsert(before, "crag · 0 rules");
+        let (a, b) = (split(before), split(&after));
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.hash, y.hash, "{:?}", x.heading);
+            assert_eq!(x.lines, y.lines, "{:?}", x.heading);
+        }
     }
 
     #[test]

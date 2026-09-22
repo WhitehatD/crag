@@ -2,48 +2,69 @@
 //!
 //! THE-LOOP §5: "A rule was probably true when written. For any check whose
 //! reader can read the past, crag finds when the line's text entered the file
-//! and runs the check at that commit." This is the only thing that turns a
-//! check `trusted` — nothing else in the ledger grants it — and the whole
-//! status block depends on it, because §6 reads trust before state and an
-//! unproven check can never be reported as stale or violated however
-//! certainly its reader answered.
+//! and runs the check at that commit." A check that held then earns
+//! `trusted`; nothing else in the ledger grants it except a person accepting.
 //!
-//! Two searches, not one. The commit comes from the INSTRUCTION file's own
+//! Two searches, kept apart. The commit comes from the INSTRUCTION file's own
 //! history (when did this rule's line appear in `AGENTS.md`), and the check
-//! then runs against its TARGET at that commit (did `bin/crag.js` contain
-//! what the rule says, back then). Conflating them would date the rule by
-//! the thing it talks about, which moves for its own reasons.
+//! then runs against its TARGET at that commit (did `bin/crag.js` exist, back
+//! then). Dating the rule by its target would date it by something that moves
+//! for its own reasons.
 //!
-//! The line is found by its TEXT, never by its number: a line number is the
-//! one field an extraction estimates rather than reads, and a rule that has
-//! shifted down twenty lines since it was written is the ordinary case, not
-//! the exception.
+//! The line is found by its text, never its number: line numbers drift with
+//! every edit above them, and the text is what the author actually wrote.
 
 use crate::identity::git;
-use crate::spec::{Expect, MatchMode, Spec};
-use regex::Regex;
+use crate::past::{read_at, short};
+use crate::reply::{verdict, PreviousResult, Verdict};
+use crate::spec::{Kind, Spec};
+use rusqlite::{params, Connection};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Corroboration {
-    /// The check held at the commit its rule was written in. This is the one
-    /// outcome that earns `trusted`.
+    /// The check held at the commit its rule was written in.
     HeldThen { commit: String },
     /// The rule's line is datable and the check did NOT hold then. Stays
-    /// unproven and is reported with what was found — THE-LOOP names several
-    /// causes (a misread, an aspirational rule, a copied file, a line that
-    /// was always false) and crag does not choose between them.
+    /// unproven and is reported with what was found — a misread, an
+    /// aspirational rule, a copied file and a line that was always false all
+    /// look like this, and crag does not choose between them.
     DidNotHoldThen { commit: String, found: String },
-    /// Nothing to corroborate against: an untracked file, a bulk import, a
-    /// reformat that rewrote every line, or a reader that cannot read the
-    /// past. Stays unproven and is NOT reported as a fault — none of these
-    /// says the claim is false.
+    /// Nothing to corroborate against: an untracked file, a line no commit
+    /// introduced, a target outside the repository, or a reader that cannot
+    /// read the past. Stays unproven and is not a fault.
     NoEvidence { why: &'static str },
 }
 
+impl Corroboration {
+    pub fn outcome(&self) -> &'static str {
+        match self {
+            Corroboration::HeldThen { .. } => "held_then",
+            Corroboration::DidNotHoldThen { .. } => "did_not_hold_then",
+            Corroboration::NoEvidence { .. } => "no_evidence",
+        }
+    }
+
+    pub fn commit(&self) -> Option<&str> {
+        match self {
+            Corroboration::HeldThen { commit } | Corroboration::DidNotHoldThen { commit, .. } => {
+                Some(commit)
+            }
+            Corroboration::NoEvidence { .. } => None,
+        }
+    }
+
+    pub fn found(&self) -> Option<&str> {
+        match self {
+            Corroboration::DidNotHoldThen { found, .. } => Some(found),
+            Corroboration::NoEvidence { why } => Some(why),
+            Corroboration::HeldThen { .. } => None,
+        }
+    }
+}
+
 /// The oldest commit whose diff changed the number of occurrences of
-/// `needle` in `path` — git's pickaxe, asked for the beginning of the
-/// history rather than the end.
+/// `needle` in `path` — git's pickaxe, asked for the beginning of history.
 fn first_commit_introducing(repo: &Path, path: &str, needle: &str) -> Option<String> {
     let out = git(
         repo,
@@ -63,78 +84,115 @@ fn first_commit_introducing(repo: &Path, path: &str, needle: &str) -> Option<Str
         .map(str::to_string)
 }
 
-/// A file's contents at one commit, or `None` when the path did not exist
-/// there. Absence is a real answer here, not a failure to look.
-fn content_at(repo: &Path, commit: &str, path: &str) -> Option<String> {
-    git(repo, &["show", &format!("{commit}:{path}")])
-}
-
-fn matches(pattern: &str, mode: MatchMode, text: &str) -> bool {
-    match mode {
-        MatchMode::Substring => text.contains(pattern),
-        MatchMode::Regex => Regex::new(pattern).is_ok_and(|rx| rx.is_match(text)),
-    }
-}
-
-/// Corroborate one `file_contains` check.
+/// Corroborate one check.
 ///
 /// `rule_line` is the current text of the line the check was extracted from,
-/// and `instruction_path` the file it sits in, both repo-relative. `spec` is
-/// the check's own — its `path` names the target, which may be a different
-/// file entirely.
+/// and `instruction_path` the file it sits in, repo-relative. `spec` names the
+/// target, which may be any file in the repository.
 pub fn corroborate(
     repo: &Path,
     instruction_path: &str,
     rule_line: &str,
+    kind: Kind,
     spec: &Spec,
 ) -> Corroboration {
-    if rule_line.trim().is_empty() {
+    if !kind.reads_the_past() {
+        return Corroboration::NoEvidence {
+            why: "this kind of check cannot read the past",
+        };
+    }
+    let needle = rule_line.trim();
+    if needle.is_empty() {
         return Corroboration::NoEvidence {
             why: "the rule's line is blank, so nothing dates it",
         };
     }
-    let Some(target) = spec.str("path") else {
-        return Corroboration::NoEvidence {
-            why: "the check names no path to read at that commit",
-        };
-    };
-    let Some(commit) = first_commit_introducing(repo, instruction_path, rule_line) else {
+    let Some(commit) = first_commit_introducing(repo, instruction_path, needle) else {
         return Corroboration::NoEvidence {
             why: "no commit in this file's history introduced that line",
         };
     };
-
-    let target_rel = target.trim_start_matches("./");
-    let pattern = spec.str("pattern").unwrap_or_default();
-    let expect = spec.expect();
-
-    let (held, found) = match content_at(repo, &commit, target_rel) {
-        None => (
-            expect == Expect::Absent,
-            format!("{target_rel} did not exist at {}", short(&commit)),
-        ),
-        Some(text) => {
-            let hit = pattern.is_empty() || matches(pattern, spec.match_mode(), &text);
-            (
-                hit == (expect == Expect::Present),
-                if hit {
-                    format!("{target_rel} contained it at {}", short(&commit))
-                } else {
-                    format!("{target_rel} did not contain it at {}", short(&commit))
-                },
-            )
-        }
+    let Some(then) = read_at(repo, &commit, kind, spec) else {
+        return Corroboration::NoEvidence {
+            why: "the target cannot be read at that commit",
+        };
     };
-
-    if held {
-        Corroboration::HeldThen { commit }
-    } else {
-        Corroboration::DidNotHoldThen { commit, found }
+    let reading = PreviousResult {
+        outcome: then.outcome,
+        reply: then.reply.clone(),
+    };
+    match verdict(kind, spec, Some(&reading), None) {
+        Verdict::Holds => Corroboration::HeldThen { commit },
+        Verdict::NotHere | Verdict::Unproven => Corroboration::NoEvidence {
+            why: "the target cannot be read at that commit",
+        },
+        other => {
+            let found = match other {
+                Verdict::Gone => format!("{} did not exist at {}", target(spec), short(&commit)),
+                Verdict::Violated => {
+                    format!("{} already broke it at {}", target(spec), short(&commit))
+                }
+                _ => format!("{} did not match at {}", target(spec), short(&commit)),
+            };
+            Corroboration::DidNotHoldThen { commit, found }
+        }
     }
 }
 
-fn short(commit: &str) -> String {
-    commit.chars().take(7).collect()
+fn target(spec: &Spec) -> &str {
+    spec.str("path").unwrap_or("the target")
+}
+
+/// Store what Corroborate found for `check_id`, and grant trust when it held.
+/// A later corroboration replaces the earlier one; trust once granted is
+/// lowered only by a correction, never by a re-run that finds less evidence.
+pub fn record(conn: &Connection, check_id: i64, c: &Corroboration) -> anyhow::Result<()> {
+    conn.execute(
+        "INSERT INTO corroborations (check_id, outcome, commit_sha, found, at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(check_id) DO UPDATE SET
+           outcome = excluded.outcome, commit_sha = excluded.commit_sha,
+           found = excluded.found, at = excluded.at",
+        params![
+            check_id,
+            c.outcome(),
+            c.commit(),
+            c.found(),
+            crate::record::utcnow_iso()
+        ],
+    )?;
+    if matches!(c, Corroboration::HeldThen { .. }) {
+        crate::record::mark_trusted(conn, check_id)?;
+    }
+    Ok(())
+}
+
+/// The stored corroboration for a check, if one ran.
+pub fn stored(conn: &Connection, check_id: i64) -> Option<Corroboration> {
+    conn.query_row(
+        "SELECT outcome, commit_sha, found FROM corroborations WHERE check_id = ?1",
+        [check_id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        },
+    )
+    .ok()
+    .map(
+        |(outcome, commit, found)| match (outcome.as_str(), commit) {
+            ("held_then", Some(commit)) => Corroboration::HeldThen { commit },
+            ("did_not_hold_then", Some(commit)) => Corroboration::DidNotHoldThen {
+                commit,
+                found: found.unwrap_or_default(),
+            },
+            _ => Corroboration::NoEvidence {
+                why: "no evidence was found when this check was corroborated",
+            },
+        },
+    )
 }
 
 #[cfg(test)]
@@ -164,21 +222,20 @@ mod tests {
                 "-c",
                 "user.name=t",
                 "commit",
+                "-q",
                 "-m",
                 message,
             ],
         );
     }
 
-    /// A repository whose history has two commits: one where `bin/tool.js`
-    /// exists and AGENTS.md says so, and a later one deleting the tool and
-    /// leaving the rule behind — the exact shape of real instruction rot.
+    /// Two commits: one where `bin/tool.js` exists and AGENTS.md says so, and
+    /// a later one deleting the tool and leaving the rule behind.
     fn rotted_repo(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("crag-corr-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         run(&dir, &["init", "-q"]);
-
         std::fs::write(dir.join("bin/tool.js"), "console.log('hi');\n").unwrap();
         std::fs::write(
             dir.join("AGENTS.md"),
@@ -186,46 +243,37 @@ mod tests {
         )
         .unwrap();
         commit_all(&dir, "the rule and the thing it describes");
-
         std::fs::remove_file(dir.join("bin/tool.js")).unwrap();
         commit_all(&dir, "delete the tool, leave the rule");
         dir
     }
 
-    fn spec_for(path: &str, pattern: &str) -> Spec {
+    fn contains(path: &str, pattern: &str) -> Spec {
         Spec(serde_json::json!({ "path": path, "pattern": pattern }))
     }
 
+    const RULE: &str = "the entry point is bin/tool.js";
+
     #[test]
-    fn a_rule_true_when_written_is_corroborated() {
+    fn a_rule_true_when_written_is_corroborated_by_its_own_date_not_the_targets() {
         let dir = rotted_repo("held");
         let out = corroborate(
             &dir,
             "AGENTS.md",
-            "the entry point is bin/tool.js",
-            &spec_for("bin/tool.js", "console.log"),
+            RULE,
+            Kind::FileContains,
+            &contains("bin/tool.js", "console.log"),
         );
-        assert!(
-            matches!(out, Corroboration::HeldThen { .. }),
-            "the file existed and contained it when the rule was written: {out:?}"
-        );
+        assert!(matches!(out, Corroboration::HeldThen { .. }), "{out:?}");
+        assert!(!dir.join("bin/tool.js").exists(), "and it is gone today");
     }
 
     #[test]
-    fn corroboration_dates_the_rule_by_its_own_line_not_by_the_target() {
-        // The target was deleted in a LATER commit. Corroboration must read
-        // the state at the commit the RULE entered, not the state now, or
-        // every rotted rule would look like it was never true.
-        let dir = rotted_repo("dating");
-        let out = corroborate(
-            &dir,
-            "AGENTS.md",
-            "the entry point is bin/tool.js",
-            &spec_for("bin/tool.js", "console.log"),
-        );
-        assert!(matches!(out, Corroboration::HeldThen { .. }));
-        // And the thing really is gone today, which is what makes this rot.
-        assert!(!dir.join("bin/tool.js").exists());
+    fn a_path_claim_is_corroborated() {
+        let dir = rotted_repo("path");
+        let spec = Spec(serde_json::json!({"path": "bin/tool.js"}));
+        let out = corroborate(&dir, "AGENTS.md", RULE, Kind::Path, &spec);
+        assert!(matches!(out, Corroboration::HeldThen { .. }), "{out:?}");
     }
 
     #[test]
@@ -234,13 +282,16 @@ mod tests {
         let out = corroborate(
             &dir,
             "AGENTS.md",
-            "the entry point is bin/tool.js",
-            &spec_for("bin/nonexistent.js", "anything"),
+            RULE,
+            Kind::Path,
+            &Spec(serde_json::json!({"path": "bin/nonexistent.js"})),
         );
         match out {
             Corroboration::DidNotHoldThen { found, .. } => {
-                assert!(found.contains("bin/nonexistent.js"));
-                assert!(found.contains("did not exist"));
+                assert!(
+                    found.contains("bin/nonexistent.js did not exist"),
+                    "{found}"
+                );
             }
             other => panic!("expected DidNotHoldThen, got {other:?}"),
         }
@@ -253,7 +304,8 @@ mod tests {
             &dir,
             "AGENTS.md",
             "a line nobody ever wrote into this file",
-            &spec_for("bin/tool.js", "console.log"),
+            Kind::FileContains,
+            &contains("bin/tool.js", "console.log"),
         );
         assert!(matches!(out, Corroboration::NoEvidence { .. }), "{out:?}");
     }
@@ -261,15 +313,39 @@ mod tests {
     #[test]
     fn a_prohibition_holds_when_the_forbidden_thing_was_absent_then() {
         let dir = rotted_repo("prohibition");
-        let mut spec = spec_for("bin/forbidden.js", "anything");
-        spec.0
-            .as_object_mut()
-            .unwrap()
-            .insert("expect".into(), serde_json::Value::String("absent".into()));
-        let out = corroborate(&dir, "AGENTS.md", "the entry point is bin/tool.js", &spec);
+        let spec = Spec(serde_json::json!({"path": "bin/forbidden.js", "expect": "absent"}));
+        let out = corroborate(&dir, "AGENTS.md", RULE, Kind::Path, &spec);
+        assert!(matches!(out, Corroboration::HeldThen { .. }), "{out:?}");
+    }
+
+    #[test]
+    fn a_config_key_without_an_expected_value_holds_when_the_key_existed() {
+        let dir = rotted_repo("config");
+        std::fs::write(dir.join("package.json"), r#"{"type":"commonjs"}"#).unwrap();
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "# Rules\nthe entry point is bin/tool.js\nmodules are CommonJS\n",
+        )
+        .unwrap();
+        commit_all(&dir, "config rule");
+        let held = corroborate(
+            &dir,
+            "AGENTS.md",
+            "modules are CommonJS",
+            Kind::ConfigKey,
+            &Spec(serde_json::json!({"path": "package.json", "key": "type", "equals": "commonjs"})),
+        );
+        assert!(matches!(held, Corroboration::HeldThen { .. }), "{held:?}");
+        let wrong = corroborate(
+            &dir,
+            "AGENTS.md",
+            "modules are CommonJS",
+            Kind::ConfigKey,
+            &Spec(serde_json::json!({"path": "package.json", "key": "type", "equals": "module"})),
+        );
         assert!(
-            matches!(out, Corroboration::HeldThen { .. }),
-            "a forbidden file that was absent then is a prohibition that held: {out:?}"
+            matches!(wrong, Corroboration::DidNotHoldThen { .. }),
+            "{wrong:?}"
         );
     }
 
@@ -282,8 +358,64 @@ mod tests {
             &dir,
             "AGENTS.md",
             "some rule",
-            &spec_for("whatever", "thing"),
+            Kind::Path,
+            &contains("x", ""),
         );
         assert!(matches!(out, Corroboration::NoEvidence { .. }));
+    }
+
+    #[test]
+    fn a_kind_without_a_past_is_no_evidence() {
+        let dir = rotted_repo("port");
+        let spec = Spec(serde_json::json!({"host": "127.0.0.1", "port": 1}));
+        let out = corroborate(&dir, "AGENTS.md", RULE, Kind::Port, &spec);
+        assert!(matches!(out, Corroboration::NoEvidence { .. }));
+    }
+
+    #[test]
+    fn a_stored_corroboration_reads_back_and_grants_trust_only_when_it_held() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::ensure(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
+                                 reads_json, created_at, updated_at)
+             VALUES (1, 1, 'l', 'a', 'fp', 'path', '{}', '[]', 'now', 'now'),
+                    (2, 1, 'l', 'b', 'fp2', 'path', '{}', '[]', 'now', 'now')",
+            [],
+        )
+        .unwrap();
+        record(
+            &conn,
+            1,
+            &Corroboration::HeldThen {
+                commit: "abc".into(),
+            },
+        )
+        .unwrap();
+        record(
+            &conn,
+            2,
+            &Corroboration::DidNotHoldThen {
+                commit: "def".into(),
+                found: "x".into(),
+            },
+        )
+        .unwrap();
+        let trust = |id: i64| -> String {
+            conn.query_row("SELECT trust FROM checks WHERE id = ?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(trust(1), "trusted");
+        assert_ne!(trust(2), "trusted");
+        assert_eq!(
+            stored(&conn, 1),
+            Some(Corroboration::HeldThen {
+                commit: "abc".into()
+            })
+        );
+        assert!(matches!(
+            stored(&conn, 2),
+            Some(Corroboration::DidNotHoldThen { .. })
+        ));
     }
 }

@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     // Readable — crag opens it and looks. Asking is not executing.
+    /// A file or directory exists. The most common claim an instruction file
+    /// makes — "the entry is `bin/x.js`", "adapters live in `src/adapters/`".
+    Path,
     FileContains,
     ConfigKey,
     Port,
@@ -25,6 +28,7 @@ pub enum Kind {
 impl Kind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Kind::Path => "path",
             Kind::FileContains => "file_contains",
             Kind::ConfigKey => "config_key",
             Kind::Port => "port",
@@ -37,6 +41,7 @@ impl Kind {
 
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
+            "path" => Kind::Path,
             "file_contains" => Kind::FileContains,
             "config_key" => Kind::ConfigKey,
             "port" => Kind::Port,
@@ -65,8 +70,21 @@ impl Kind {
     pub fn is_local_read(self) -> bool {
         matches!(
             self,
-            Kind::FileContains | Kind::ConfigKey | Kind::GitHistory
+            Kind::Path | Kind::FileContains | Kind::ConfigKey | Kind::GitHistory
         )
+    }
+
+    /// Whether this kind addresses one file-system path through `spec.path` —
+    /// the kinds a relative path is stamped with a project for, fingerprinted
+    /// by that path, and selected by the git trigger when that path moves.
+    pub fn reads_a_path(self) -> bool {
+        matches!(self, Kind::Path | Kind::FileContains | Kind::ConfigKey)
+    }
+
+    /// Whether this kind's reader can be asked about a past commit — THE-LOOP
+    /// §4's "can read the past" column, and the gate on corroboration.
+    pub fn reads_the_past(self) -> bool {
+        matches!(self, Kind::Path | Kind::FileContains | Kind::ConfigKey)
     }
 
     /// Whether reading this crosses to another host — the other half of the

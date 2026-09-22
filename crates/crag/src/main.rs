@@ -849,19 +849,14 @@ fn inbox(argv: &[String]) -> Result<()> {
             let mut history = store.lane_history(lane.id)?;
 
             if check.kind.is_local_read() {
-                let result = match check.kind {
-                    Kind::FileContains => reader::file_contains(&check.spec, &ctx),
-                    Kind::ConfigKey => reader::config_key(&check.spec, &ctx),
-                    Kind::GitHistory => reader::git_history(&check.spec, &ctx),
-                    _ => unreachable!("is_local_read covers exactly these three"),
-                };
-                let previous = store.latest_result(lane.id)?;
-                let state =
-                    derive_state(result.outcome, result.reply.as_deref(), previous.as_ref());
-                // Newest first, and NOT written: the Python daemon owns the
-                // write path until this binary passes the whole suite. The
-                // derivation is identical either way.
-                history.insert(0, crag_core::Attempt { state });
+                if let Some(result) = reader::read(check.kind, &check.spec, &ctx) {
+                    let previous = store.latest_result(lane.id)?;
+                    let state =
+                        derive_state(result.outcome, result.reply.as_deref(), previous.as_ref());
+                    // Newest first, and not written: `inbox` asks nothing it
+                    // records. The derivation is the one `record` applies.
+                    history.insert(0, crag_core::Attempt { state });
+                }
             }
 
             for occasion in crag_core::occasions_for_lane(&history) {
@@ -970,15 +965,8 @@ fn parity(argv: &[String]) -> Result<()> {
             continue;
         }
 
-        let result = match check.kind {
-            Kind::FileContains => reader::file_contains(&check.spec, &ctx),
-            Kind::GitHistory => reader::git_history(&check.spec, &ctx),
-            Kind::ConfigKey => reader::config_key(&check.spec, &ctx),
-            Kind::Port => reader::port(&check.spec),
-            Kind::Http => reader::http(&check.spec),
-            // command_output and judged are the agent's to answer — filtered
-            // above by is_readable(), so this arm is unreachable.
-            Kind::CommandOutput | Kind::Judged => continue,
+        let Some(result) = reader::read(check.kind, &check.spec, &ctx) else {
+            continue;
         };
 
         asked += 1;

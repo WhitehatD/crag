@@ -277,21 +277,8 @@ pub fn retire_check(conn: &Connection, check_id: i64) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// Record where `propose` just found this check's claim. Overwritten every
-/// reconciliation, never read to decide whether two checks are the same —
-/// display only, per `site_line`'s own comment in the schema.
-pub fn update_site_line(conn: &Connection, check_id: i64, line: usize) -> Result<()> {
-    conn.execute(
-        "UPDATE checks SET site_line = ?1, updated_at = ?2 WHERE id = ?3",
-        params![line as i64, utcnow_iso(), check_id],
-    )?;
-    Ok(())
-}
-
 /// The only way a check becomes `trusted`: Corroborate found it held at the
-/// commit its rule was written, or a person accepted it. Never set by
-/// default, never set by anything else — a check `propose` cannot
-/// corroborate (no evidence either way) stays exactly as it was.
+/// commit its rule was written, or a person accepted it.
 pub fn mark_trusted(conn: &Connection, check_id: i64) -> Result<()> {
     conn.execute(
         "UPDATE checks SET trust = 'trusted', updated_at = ?1 WHERE id = ?2",

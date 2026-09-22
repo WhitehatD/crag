@@ -1,8 +1,8 @@
 //! Reading the ledger.
 //!
-//! The ledger is the SQLite file the Python engine already writes. This crate
-//! opens it as-is — same schema, same rows, same history. The corpus does not
-//! move for a rewrite.
+//! Every query here runs on a read-only connection. Writes go through the
+//! connection the caller owns (the daemon's single writer, or a CLI's own),
+//! which keeps the single-writer discipline visible at each call site.
 
 use crate::occasion::Attempt;
 use crate::reply::{Outcome, PreviousResult, State};
@@ -28,15 +28,9 @@ pub struct Check {
     /// What the answer depends on. `reads[0]` is the repository or project
     /// reference for a repo-level check; the tail is its narrowing.
     pub reads: Vec<String>,
-    /// Where this check last read its claim. Display only, absent until
-    /// `propose` has reconciled it at least once — see `site_line`'s own
-    /// comment in the schema for why this is never identity.
-    pub site_line: Option<i64>,
     /// `"trusted"` once Corroborate has found this check held when its rule
-    /// was written, or a person has accepted it. Every other value —
-    /// including whatever this row started life with before corroboration
-    /// existed — means unproven. There is no third state: trust is earned,
-    /// never assigned by default.
+    /// was written, or a person has accepted it. Every other value means
+    /// unproven: trust is earned, never assigned by default.
     pub trust: String,
 }
 
@@ -63,9 +57,7 @@ pub struct Store {
 }
 
 impl Store {
-    /// Open the ledger READ-ONLY. Nothing in the foundation writes: the Python
-    /// daemon owns this file until the Rust one passes parity, and two writers
-    /// on one WAL is not a thing to be casual about.
+    /// Open the ledger read-only.
     pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let conn = Connection::open_with_flags(
@@ -94,7 +86,7 @@ impl Store {
     pub fn live_checks(&self) -> Result<Vec<Check>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, insight_id, label, asks, proposition_fp, kind, spec_json, host_scope,
-                    retired_at, substrate_fp, reads_json, site_line, trust
+                    retired_at, substrate_fp, reads_json, trust
                FROM checks
               WHERE retired_at IS NULL
               ORDER BY id",
@@ -112,8 +104,7 @@ impl Store {
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
                 r.get::<_, String>(10)?,
-                r.get::<_, Option<i64>>(11)?,
-                r.get::<_, String>(12)?,
+                r.get::<_, String>(11)?,
             ))
         })?;
 
@@ -131,7 +122,6 @@ impl Store {
                 retired_at,
                 substrate_fp,
                 reads_json,
-                site_line,
                 trust,
             ) = row?;
             // A row whose kind or spec no longer parses is SKIPPED, not
@@ -153,7 +143,6 @@ impl Store {
                 retired_at,
                 substrate_fp,
                 reads,
-                site_line,
                 trust,
             });
         }
@@ -207,6 +196,81 @@ impl Store {
             outcome,
             reply: row.get(1)?,
         }))
+    }
+
+    /// The newest result for a check across every lane this device holds for
+    /// it, with the drift state recorded beside it. `None` when this device
+    /// has never asked. Ordered by when the answer was obtained, because
+    /// `seq` is only comparable within one lane.
+    pub fn latest_on_device(
+        &self,
+        check_id: i64,
+        device: &str,
+    ) -> Result<Option<(PreviousResult, State)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.outcome, r.reply, r.state
+               FROM check_results r JOIN check_lanes l ON l.id = r.check_lane_id
+              WHERE l.check_id = ?1 AND l.device_id = ?2
+              ORDER BY r.ran_at DESC, r.id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![check_id, device])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let (outcome, reply, state): (String, Option<String>, String) =
+            (row.get(0)?, row.get(1)?, row.get(2)?);
+        let (Some(outcome), Some(state)) = (Outcome::parse(&outcome), State::parse(&state)) else {
+            return Ok(None);
+        };
+        Ok(Some((PreviousResult { outcome, reply }, state)))
+    }
+
+    /// When a check was last answered, on any device — for a check only the
+    /// agent answers, the answer is the agent's wherever it was given.
+    pub fn latest_answer_at(&self, check_id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT MAX(r.ran_at) FROM check_results r
+                   JOIN check_lanes l ON l.id = r.check_lane_id
+                  WHERE l.check_id = ?1",
+                [check_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap_or(None))
+    }
+
+    /// When this device last read the check and the claim held, if it ever
+    /// did. Walks readings newest first and stops at the first that holds.
+    pub fn last_held_on_device(&self, check: &Check, device: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.outcome, r.reply, r.state, r.ran_at
+               FROM check_results r JOIN check_lanes l ON l.id = r.check_lane_id
+              WHERE l.check_id = ?1 AND l.device_id = ?2
+              ORDER BY r.ran_at DESC, r.id DESC LIMIT 200",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![check.id, device], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (outcome, reply, state, ran_at) = row?;
+            let (Some(outcome), Some(state)) = (Outcome::parse(&outcome), State::parse(&state))
+            else {
+                continue;
+            };
+            let reading = PreviousResult { outcome, reply };
+            if crate::reply::verdict(check.kind, &check.spec, Some(&reading), Some(state))
+                == crate::reply::Verdict::Holds
+            {
+                return Ok(Some(ran_at));
+            }
+        }
+        Ok(None)
     }
 
     /// Count of every result ever recorded in a lane.

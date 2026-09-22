@@ -11,7 +11,6 @@ use crate::reader::{self, ExecContext, ResolveRoot};
 use crate::record::{lane_for, record_result, Binding, Grade, Recorded, Session, World};
 use crate::reply::{CheckResult, State};
 use crate::store::{Check, DeviceRoots, Store};
-use crate::Kind;
 use anyhow::Result;
 use rusqlite::Connection;
 use std::cell::RefCell;
@@ -63,14 +62,7 @@ pub fn ask(resolver: &CachedRoots<'_>, check: &Check) -> Option<CheckResult> {
     let ctx = ExecContext {
         resolve_root: resolver,
     };
-    Some(match check.kind {
-        Kind::FileContains => reader::file_contains(&check.spec, &ctx),
-        Kind::ConfigKey => reader::config_key(&check.spec, &ctx),
-        Kind::GitHistory => reader::git_history(&check.spec, &ctx),
-        Kind::Port => reader::port(&check.spec),
-        Kind::Http => reader::http(&check.spec),
-        Kind::CommandOutput | Kind::Judged => return None,
-    })
+    reader::read(check.kind, &check.spec, &ctx)
 }
 
 /// The write half: find-or-mint the lane, append the result. No I/O beyond
@@ -285,6 +277,7 @@ mod tests {
     use super::*;
     use crate::notes::{save_note, CheckDraft};
     use crate::spec::Spec;
+    use crate::Kind;
 
     struct Bed {
         dir: std::path::PathBuf,

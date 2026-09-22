@@ -120,7 +120,7 @@ fn norm_path(p: &str) -> String {
 /// decides when those are asked again has nothing else to compare.
 pub fn derive_reads(kind: Kind, spec: &Spec) -> Option<Vec<String>> {
     Some(match kind {
-        Kind::FileContains | Kind::ConfigKey => vec![spec.str("path")?.to_string()],
+        Kind::Path | Kind::FileContains | Kind::ConfigKey => vec![spec.str("path")?.to_string()],
         Kind::Port => vec![format!(
             "{}:{}",
             spec.str("host")?,
