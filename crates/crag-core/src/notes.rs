@@ -112,25 +112,32 @@ pub fn save_note(
     let id = conn.last_insert_rowid();
 
     if let Some(old) = supersedes {
-        // The old note stays readable and linked, and STOPS being delivered on
-        // its own — the agent declared it replaced, so handing it over beside
-        // its replacement would be delivering a story already withdrawn.
-        conn.execute(
-            "UPDATE insights SET superseded_by = ?1, superseded_at = ?2, status = 'superseded'
-              WHERE id = ?3",
-            params![id, now, old],
-        )?;
-        // Its live checks MOVE to the new note, identity and lane history
-        // intact: they are the same questions about the same world, and a
-        // corrected story is no reason to lose what they have answered.
-        // Supersession never retires a check.
-        conn.execute(
-            "UPDATE checks SET insight_id = ?1, updated_at = ?2
-              WHERE insight_id = ?3 AND retired_at IS NULL",
-            params![id, now, old],
-        )?;
+        supersede(conn, id, old)?;
     }
     Ok(id)
+}
+
+/// Mark `old` replaced by `new`.
+///
+/// The old note stays readable and linked, and stops being delivered on its
+/// own: handing it over beside its replacement would deliver a story already
+/// withdrawn. Its live checks move to the new note with identity and lane
+/// history intact — they are the same questions about the same world, and a
+/// corrected story is no reason to lose what they have answered. Supersession
+/// never retires a check.
+pub fn supersede(conn: &Connection, new: i64, old: i64) -> Result<()> {
+    let now = utcnow_iso();
+    conn.execute(
+        "UPDATE insights SET superseded_by = ?1, superseded_at = ?2, status = 'superseded'
+          WHERE id = ?3",
+        params![new, now, old],
+    )?;
+    conn.execute(
+        "UPDATE checks SET insight_id = ?1, updated_at = ?2
+          WHERE insight_id = ?3 AND retired_at IS NULL",
+        params![new, now, old],
+    )?;
+    Ok(())
 }
 
 /// The note type standing for one instruction file.

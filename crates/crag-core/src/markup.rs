@@ -58,6 +58,171 @@ pub fn split(text: &str) -> Option<(String, Leaked)> {
     Some((story, leaked))
 }
 
+/// What repairing one note changed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Repaired {
+    pub note_id: i64,
+    pub project: Option<String>,
+    pub note_type: Option<String>,
+    pub tags: bool,
+    pub superseded: Option<i64>,
+    pub checks_attached: usize,
+    /// Leaked fields not applied, and why — a stored value that disagrees,
+    /// a supersede target that is not an active note, a check that would not
+    /// attach.
+    pub skipped: Vec<String>,
+}
+
+/// Every active note whose story ends in a leaked tail.
+pub fn leaked_notes(conn: &rusqlite::Connection) -> anyhow::Result<Vec<(i64, Leaked)>> {
+    let mut stmt =
+        conn.prepare("SELECT id, content FROM insights WHERE status = 'active' ORDER BY id")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, content) = row?;
+        if let Some((_, leaked)) = split(&content) {
+            out.push((id, leaked));
+        }
+    }
+    Ok(out)
+}
+
+/// Apply what a note's leaked tail carried, and strip the tail.
+///
+/// The tail is what the author passed; the stored columns are what arrived.
+/// A stored value is kept wherever it is not the default a missing argument
+/// produces: `project` and `tags` are filled only when empty, `type` only when
+/// it is the save default `decision`. A supersede is applied when its target
+/// is an active note. Leaked checks are attached, which is idempotent: an
+/// identical live check is found, not duplicated. Returns `None` when the
+/// note has no tail.
+pub fn repair_note(
+    conn: &rusqlite::Connection,
+    note_id: i64,
+    device: Option<&str>,
+    resolve_root: &dyn Fn(&str) -> Option<std::path::PathBuf>,
+) -> anyhow::Result<Option<Repaired>> {
+    use rusqlite::params;
+    let (content, project, note_type, tags): (String, Option<String>, String, Option<String>) =
+        conn.query_row(
+            "SELECT content, project, type, tags FROM insights WHERE id = ?1",
+            [note_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+    let Some((story, leaked)) = split(&content) else {
+        return Ok(None);
+    };
+    let mut out = Repaired {
+        note_id,
+        project: None,
+        note_type: None,
+        tags: false,
+        superseded: None,
+        checks_attached: 0,
+        skipped: Vec::new(),
+    };
+
+    let project = match (project, leaked.project) {
+        (None, Some(p)) => {
+            out.project = Some(p.clone());
+            Some(p)
+        }
+        (Some(stored), Some(p)) if stored != p => {
+            out.skipped
+                .push(format!("project {p:?}: stored as {stored:?}"));
+            Some(stored)
+        }
+        (stored, _) => stored,
+    };
+    let note_type = match leaked.note_type {
+        Some(t) if note_type == "decision" && t != note_type => {
+            out.note_type = Some(t.clone());
+            t
+        }
+        Some(t) if t != note_type => {
+            out.skipped
+                .push(format!("type {t:?}: stored as {note_type:?}"));
+            note_type
+        }
+        _ => note_type,
+    };
+    let tags = match (tags.filter(|t| !t.trim().is_empty()), leaked.tags) {
+        (None, Some(t)) => {
+            out.tags = true;
+            Some(t)
+        }
+        (stored, _) => stored,
+    };
+    conn.execute(
+        "UPDATE insights SET content = ?1, project = ?2, type = ?3, tags = ?4, updated_at = ?5
+          WHERE id = ?6",
+        params![
+            story,
+            project,
+            note_type,
+            tags,
+            crate::record::utcnow_iso(),
+            note_id
+        ],
+    )?;
+
+    if let Some(old) = leaked.supersedes {
+        let active: bool = conn
+            .query_row(
+                "SELECT status = 'active' FROM insights WHERE id = ?1",
+                [old],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if active && old != note_id {
+            crate::notes::supersede(conn, note_id, old)?;
+            out.superseded = Some(old);
+        } else {
+            out.skipped
+                .push(format!("supersedes {old}: not an active note"));
+        }
+    }
+
+    for check in leaked.checks.unwrap_or_default() {
+        let draft = serde_json::from_value::<LeakedCheck>(check)
+            .map_err(anyhow::Error::from)
+            .and_then(LeakedCheck::draft);
+        match draft
+            .and_then(|d| crate::notes::attach(conn, note_id, &d, device, resolve_root, None))
+        {
+            Ok(_) => out.checks_attached += 1,
+            Err(e) => out.skipped.push(format!("check: {e}")),
+        }
+    }
+    Ok(Some(out))
+}
+
+#[derive(serde::Deserialize)]
+struct LeakedCheck {
+    claim: String,
+    kind: String,
+    spec: Value,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    reads: Vec<String>,
+}
+
+impl LeakedCheck {
+    fn draft(self) -> anyhow::Result<crate::notes::CheckDraft> {
+        let kind = crate::Kind::parse(&self.kind)
+            .ok_or_else(|| anyhow::anyhow!("unknown kind {:?}", self.kind))?;
+        Ok(crate::notes::CheckDraft {
+            claim: self.claim,
+            kind,
+            spec: crate::spec::Spec(self.spec),
+            label: self.label,
+            reads: self.reads,
+        })
+    }
+}
+
 /// Where a leaked tail begins, if the text ends in one.
 fn tail_start(text: &str) -> Option<usize> {
     for closer in ["</story>", "</content>"] {
@@ -218,6 +383,136 @@ mod tests {
         assert!(split(text).is_none());
         let mid = "notes:\n<parameter name=\"problems\">\nthen more prose after it";
         assert!(split(mid).is_none());
+    }
+
+    fn ledger() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::schema::ensure(&conn).unwrap();
+        conn
+    }
+
+    /// Insert a note directly, as a ledger written before `save` refused
+    /// leaked markup would hold it.
+    fn raw_note(
+        conn: &rusqlite::Connection,
+        content: &str,
+        project: Option<&str>,
+        ty: &str,
+    ) -> i64 {
+        conn.execute(
+            "INSERT INTO insights (project, type, content, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'active', 'now', 'now')",
+            rusqlite::params![project, ty, content],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn repair_strips_the_tail_and_fills_only_what_arrived_empty() {
+        let conn = ledger();
+        let old = raw_note(&conn, "the earlier session", Some("crag"), "decision");
+        let id = raw_note(
+            &conn,
+            &format!(
+                "prose\n</story>\n<project>crag</project>\n<tags>a,b</tags>\n\
+                 <type>architecture</type>\n<supersedes>{old}</supersedes>\n</invoke>\n"
+            ),
+            None,
+            "decision",
+        );
+        let r = repair_note(&conn, id, None, &|_| None).unwrap().unwrap();
+        assert_eq!(r.project.as_deref(), Some("crag"));
+        assert_eq!(r.note_type.as_deref(), Some("architecture"));
+        assert!(r.tags);
+        assert_eq!(r.superseded, Some(old));
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+
+        let (content, project, ty): (String, String, String) = conn
+            .query_row(
+                "SELECT content, project, type FROM insights WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (content.as_str(), project.as_str(), ty.as_str()),
+            ("prose", "crag", "architecture")
+        );
+        let status: String = conn
+            .query_row("SELECT status FROM insights WHERE id = ?1", [old], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, "superseded");
+        assert!(
+            repair_note(&conn, id, None, &|_| None).unwrap().is_none(),
+            "idempotent"
+        );
+    }
+
+    #[test]
+    fn repair_keeps_a_stored_value_that_is_not_a_default() {
+        let conn = ledger();
+        let id = raw_note(
+            &conn,
+            "prose</content>\n<parameter name=\"type\">architecture",
+            Some("leyoda-dev"),
+            "gotcha",
+        );
+        let r = repair_note(&conn, id, None, &|_| None).unwrap().unwrap();
+        assert_eq!(r.note_type, None);
+        assert_eq!(r.skipped.len(), 1, "{:?}", r.skipped);
+        let ty: String = conn
+            .query_row("SELECT type FROM insights WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(ty, "gotcha");
+    }
+
+    #[test]
+    fn repair_attaches_leaked_checks() {
+        let conn = ledger();
+        let id = raw_note(
+            &conn,
+            "prose</story>\n<checks>[{\"claim\": \"README exists\", \"kind\": \"path\", \
+             \"spec\": {\"path\": \"/tmp/README.md\"}}]",
+            Some("crag"),
+            "reference",
+        );
+        let r = repair_note(&conn, id, Some("dev"), &|_| None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.checks_attached, 1, "{:?}", r.skipped);
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM checks WHERE insight_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn repaired_prose_is_what_search_finds() {
+        let conn = ledger();
+        let id = raw_note(
+            &conn,
+            "loopback daemon</story>\n<parameter name=\"project\">crag",
+            None,
+            "decision",
+        );
+        repair_note(&conn, id, None, &|_| None).unwrap();
+        let hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM insights_fts WHERE insights_fts MATCH 'parameter'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 0, "the markup is gone from the index too");
     }
 
     #[test]
