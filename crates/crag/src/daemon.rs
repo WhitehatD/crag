@@ -135,6 +135,25 @@ pub const HARNESS_HEADER: &str = "x-crag-harness";
 /// The header carrying the harness's own session id, when the caller has one.
 pub const SESSION_HEADER: &str = "x-crag-session";
 
+/// Where the caller is working. A call that names no project is scoped to the
+/// repository at this directory, when crag knows one there.
+pub const CWD_HEADER: &str = "x-crag-cwd";
+
+/// The project a call names, or — when it names none — the project of the
+/// repository the caller declared it is standing in.
+fn project_or_standing(
+    named: Option<&str>,
+    headers: &HeaderMap,
+    store: &Store,
+    roots: &DeviceRoots,
+) -> Option<String> {
+    if let Some(p) = named.filter(|p| !p.trim().is_empty()) {
+        return Some(p.to_string());
+    }
+    let cwd = headers.get(CWD_HEADER)?.to_str().ok()?;
+    crate::hook::project_at(std::path::Path::new(cwd), store, roots)
+}
+
 /// Longest a caller-declared harness or session value is stored at. Anything
 /// longer is cut here rather than refused: the value is provenance, and a
 /// clipped provenance is still more than none.
@@ -248,7 +267,11 @@ fn default_type() -> String {
     "decision".into()
 }
 
-async fn save(State(app): State<App>, Json(body): Json<SaveIn>) -> impl IntoResponse {
+async fn save(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<SaveIn>,
+) -> impl IntoResponse {
     let conn = app.write.lock().unwrap();
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
@@ -256,11 +279,12 @@ async fn save(State(app): State<App>, Json(body): Json<SaveIn>) -> impl IntoResp
     };
     let roots = DeviceRoots::load(app.roots.as_deref());
     let resolve = |p: &str| roots.resolve(&store, p);
+    let project = project_or_standing(body.project.as_deref(), &headers, &store, &roots);
 
     let id = match crag_core::save_note(
         &conn,
         &body.story,
-        body.project.as_deref(),
+        project.as_deref(),
         &body.r#type,
         body.tags.as_deref(),
         body.supersedes,
@@ -362,12 +386,13 @@ async fn recall(
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
     };
-    let hits = match crag_core::recall(
-        store.conn(),
-        &body.query,
+    let project = project_or_standing(
         body.project.as_deref(),
-        body.limit,
-    ) {
+        &headers,
+        &store,
+        &DeviceRoots::load(app.roots.as_deref()),
+    );
+    let hits = match crag_core::recall(store.conn(), &body.query, project.as_deref(), body.limit) {
         Ok(h) => h,
         Err(e) => return fail(e).into_response(),
     };
@@ -2358,6 +2383,62 @@ mod tests {
         serde_json::json!({
             "claim": format!("{path} exists"), "kind": "path", "spec": { "path": path }
         })
+    }
+
+    #[tokio::test]
+    async fn a_save_naming_no_project_is_scoped_to_where_the_caller_stands() {
+        let Bed { app, db, .. } = bed("cwd-scope");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        register_project(&db, "widget", &repo);
+
+        let post_from = |cwd: String| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/save")
+                    .header("content-type", "application/json")
+                    .header(CWD_HEADER, cwd)
+                    .body(Body::from(
+                        serde_json::json!({ "story": "a note saved from inside the repo" })
+                            .to_string(),
+                    ))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+        let inside = post_from(repo.join("src").to_string_lossy().into_owned()).await;
+        // Not a repository, and not a workspace directory above one either.
+        let elsewhere =
+            std::env::temp_dir().join(format!("crag-cwd-elsewhere-{}", std::process::id()));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let outside = post_from(elsewhere.to_string_lossy().into_owned()).await;
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let project = |id: &serde_json::Value| -> Option<String> {
+            conn.query_row(
+                "SELECT project FROM insights WHERE id = ?1",
+                [id.as_i64().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            project(&inside["insight_id"]).as_deref(),
+            Some("widget"),
+            "{inside}"
+        );
+        assert_eq!(project(&outside["insight_id"]), None, "{outside}");
     }
 
     #[tokio::test]

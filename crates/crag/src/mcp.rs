@@ -279,8 +279,20 @@ fn tool_error(message: String) -> Value {
 fn forward(daemon_url: &str, path: &str, harness: Option<&str>) -> ureq::Request {
     let req =
         ureq::post(&format!("{daemon_url}{path}")).timeout(std::time::Duration::from_secs(30));
-    match harness {
+    let req = match harness {
         Some(h) => req.set(crate::daemon::HARNESS_HEADER, h),
+        None => req,
+    };
+    // A harness starts this bridge where the agent is working. Sending that
+    // directory lets the daemon default a call's project to the repository
+    // the agent is standing in — which is what `save` and `recall` promise.
+    // A path a header cannot carry is not sent; the call is then unscoped.
+    match std::env::current_dir()
+        .ok()
+        .and_then(|d| d.to_str().map(str::to_string))
+        .filter(|d| d.is_ascii() && !d.chars().any(char::is_control))
+    {
+        Some(cwd) => req.set(crate::daemon::CWD_HEADER, &cwd),
         None => req,
     }
 }

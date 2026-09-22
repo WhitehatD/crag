@@ -96,6 +96,18 @@ impl Standing {
 /// or a directory outside any git repository. crag depends on git: a repository
 /// is the only thing that gives a path an identity two machines can agree on,
 /// so without one there is no project and nothing to say.
+/// The project of the innermost known repository at `cwd`, if any.
+pub fn project_at(cwd: &Path, store: &Store, roots: &DeviceRoots) -> Option<String> {
+    let incoming = Incoming {
+        cwd: Some(cwd.to_path_buf()),
+        ..Incoming::default()
+    };
+    standing(&incoming, store, roots)?
+        .chain
+        .into_iter()
+        .find_map(|c| c.project)
+}
+
 pub fn standing(incoming: &Incoming, store: &Store, roots: &DeviceRoots) -> Option<Standing> {
     let cwd = incoming.cwd.as_deref()?;
     let known = known_projects(store);
