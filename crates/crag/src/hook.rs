@@ -283,9 +283,10 @@ fn try_run(
         return Ok(());
     };
 
+    let caller = caller_of(harness, &incoming);
     let context = match event {
-        Event::SessionStart => session_start(&store, &here)?,
-        Event::Prompt => prompt(&store, &here, incoming.prompt.as_deref())?,
+        Event::SessionStart => session_start(&store, &here, &caller)?,
+        Event::Prompt => prompt(&store, &here, &caller, incoming.prompt.as_deref())?,
         Event::PostTool => {
             post_tool(db, &store, &roots, &here, &incoming)?;
             String::new()
@@ -380,14 +381,14 @@ fn repos_to_reconcile(store: &Store, here: &Standing) -> Result<Vec<Reconciled>>
 
 /// What moved since this checkout was last looked at, and which questions might
 /// care.
-fn session_start(store: &Store, here: &Standing) -> Result<String> {
-    let mut out = reconcile_digest(store, here)?;
+fn session_start(store: &Store, here: &Standing, caller: &crag_core::Session) -> Result<String> {
+    let mut out = reconcile_digest(store, here, caller)?;
     out.push_str(&questions_digest(store, here)?);
     Ok(out)
 }
 
 /// The git-triggered half of session start: what moved, what was re-asked.
-fn reconcile_digest(store: &Store, here: &Standing) -> Result<String> {
+fn reconcile_digest(store: &Store, here: &Standing, caller: &crag_core::Session) -> Result<String> {
     let repos = repos_to_reconcile(store, here)?;
     if repos.is_empty() {
         return Ok(String::new());
@@ -439,7 +440,7 @@ fn reconcile_digest(store: &Store, here: &Standing) -> Result<String> {
         here.describe()
     };
 
-    match reconcile_via_daemon(&request) {
+    match reconcile_via_daemon(&request, caller) {
         Some(news) if news.is_empty() => {
             // Everything asked came back `same` or `baseline` — the ordinary
             // case, and worth exactly one quiet line: the watermark moved,
@@ -627,7 +628,10 @@ fn parse_iso(s: &str) -> Option<std::time::SystemTime> {
 ///
 /// Never an error: a session-start hook that cannot reach the daemon still
 /// has to let the session start.
-fn reconcile_via_daemon(request: &[(&Reconciled, Vec<i64>)]) -> Option<Vec<(i64, String)>> {
+fn reconcile_via_daemon(
+    request: &[(&Reconciled, Vec<i64>)],
+    caller: &crag_core::Session,
+) -> Option<Vec<(i64, String)>> {
     let repos: Vec<serde_json::Value> = request
         .iter()
         .map(|(repo, ids)| {
@@ -639,7 +643,7 @@ fn reconcile_via_daemon(request: &[(&Reconciled, Vec<i64>)]) -> Option<Vec<(i64,
             })
         })
         .collect();
-    let resp = ureq::post("http://127.0.0.1:8786/reconcile")
+    let resp = declared(ureq::post("http://127.0.0.1:8786/reconcile"), caller)
         // Reconciling can ask a real filesystem or git each check touches;
         // give it room, but a session must still start within a human's
         // patience even if the daemon is thrashing.
@@ -688,7 +692,12 @@ fn preview_line(id: i64, project: Option<&str>, note_type: &str, content: &str) 
     line
 }
 
-fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String> {
+fn prompt(
+    store: &Store,
+    here: &Standing,
+    caller: &crag_core::Session,
+    query: Option<&str>,
+) -> Result<String> {
     let Some(query) = query.filter(|q| !q.trim().is_empty()) else {
         return Ok(String::new());
     };
@@ -730,7 +739,7 @@ fn prompt(store: &Store, here: &Standing, query: Option<&str>) -> Result<String>
     let mut hits: Vec<Delivered> = Vec::new();
     let mut refreshed = true;
     for scope in scopes {
-        let batch = match recall_via_daemon(query, scope, 3) {
+        let batch = match recall_via_daemon(query, scope, 3, caller) {
             Some(b) => b,
             None => {
                 // The daemon is down. Deliver anyway — a session without crag
@@ -838,9 +847,14 @@ struct DeliveredCheck {
 
 /// Ask the daemon, or `None` if it is not there. Never an error: a hook whose
 /// job is to add context does not fail the session when it cannot.
-fn recall_via_daemon(query: &str, project: Option<&str>, limit: usize) -> Option<Vec<Delivered>> {
+fn recall_via_daemon(
+    query: &str,
+    project: Option<&str>,
+    limit: usize,
+    caller: &crag_core::Session,
+) -> Option<Vec<Delivered>> {
     let body = serde_json::json!({ "query": query, "project": project, "limit": limit });
-    let resp = ureq::post("http://127.0.0.1:8786/recall")
+    let resp = declared(ureq::post("http://127.0.0.1:8786/recall"), caller)
         // A prompt hook sits between the user pressing enter and the model
         // seeing anything. A budget here is not an optimisation, it is the
         // difference between help and a hang.
@@ -852,6 +866,34 @@ fn recall_via_daemon(query: &str, project: Option<&str>, limit: usize) -> Option
         return None;
     }
     serde_json::from_value(v["hits"].clone()).ok()
+}
+
+/// Who this hook is speaking for: the harness that fired it, and the
+/// session id its payload carried — `None` when the payload carried none,
+/// never a placeholder.
+fn caller_of(harness: Harness, incoming: &Incoming) -> crag_core::Session {
+    crag_core::Session {
+        harness: Some(harness.name().to_string()),
+        session_id: incoming
+            .session_id
+            .as_deref()
+            .and_then(crate::daemon::sanitise_provenance),
+        answering_model: None,
+    }
+}
+
+/// Declare `caller` on a request to the daemon, which stamps it onto every
+/// result the request records. A field the caller does not know is left off
+/// the wire rather than sent empty.
+fn declared(req: ureq::Request, caller: &crag_core::Session) -> ureq::Request {
+    let req = match caller.harness.as_deref() {
+        Some(h) => req.set(crate::daemon::HARNESS_HEADER, h),
+        None => req,
+    };
+    match caller.session_id.as_deref() {
+        Some(s) => req.set(crate::daemon::SESSION_HEADER, s),
+        None => req,
+    }
 }
 
 /// Record what the agent just touched.

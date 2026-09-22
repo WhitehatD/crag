@@ -18,7 +18,7 @@
 
 use anyhow::Result;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -126,6 +126,59 @@ pub fn serve(db: PathBuf, roots: Option<PathBuf>, port: u16) -> Result<()> {
         axum::serve(listener, app).await?;
         Ok::<_, anyhow::Error>(())
     })
+}
+
+/// The header naming which harness is speaking — `claude-code`, `codex`,
+/// `cursor`, `cli`, or an MCP client's own name verbatim when crag has no
+/// canonical name for it.
+pub const HARNESS_HEADER: &str = "x-crag-harness";
+/// The header carrying the harness's own session id, when the caller has one.
+pub const SESSION_HEADER: &str = "x-crag-session";
+
+/// Longest a caller-declared harness or session value is stored at. Anything
+/// longer is cut here rather than refused: the value is provenance, and a
+/// clipped provenance is still more than none.
+pub const PROVENANCE_MAX_CHARS: usize = 64;
+
+/// A caller-declared provenance value: trimmed, at most
+/// [`PROVENANCE_MAX_CHARS`] characters, and every character outside printable
+/// ASCII replaced by `?` so the value survives as an HTTP header. Empty is
+/// absent.
+pub fn sanitise_provenance(raw: &str) -> Option<String> {
+    let v: String = raw
+        .trim()
+        .chars()
+        .take(PROVENANCE_MAX_CHARS)
+        .map(|c| {
+            if c == ' ' || c.is_ascii_graphic() {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    let v = v.trim_end().to_string();
+    (!v.is_empty()).then_some(v)
+}
+
+/// Who is asking, as the caller's transport declared it.
+///
+/// Read from [`HARNESS_HEADER`] and [`SESSION_HEADER`] and nothing else. A
+/// request carrying neither is recorded as carrying nothing — `Session`'s
+/// fields stay `None`, and no harness is ever assumed on a caller's behalf.
+/// `answering_model` has no header: no caller reports one.
+fn session_of(headers: &HeaderMap) -> Session {
+    let read = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(sanitise_provenance)
+    };
+    Session {
+        session_id: read(SESSION_HEADER),
+        harness: read(HARNESS_HEADER),
+        answering_model: None,
+    }
 }
 
 fn fail(e: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
@@ -299,7 +352,12 @@ fn default_limit() -> usize {
 /// a deliberate ask, in contrast with exactly this kind of automatic one.
 /// Agent-answered kinds are handed over as they last stood, named so the
 /// agent can answer them.
-async fn recall(State(app): State<App>, Json(body): Json<RecallIn>) -> impl IntoResponse {
+async fn recall(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<RecallIn>,
+) -> impl IntoResponse {
+    let session = session_of(&headers);
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
@@ -328,9 +386,15 @@ async fn recall(State(app): State<App>, Json(body): Json<RecallIn>) -> impl Into
         // A refresh that fails is not a recall that fails. The story is still
         // worth delivering; it is delivered with whatever its checks last
         // said, which is strictly better than delivering nothing.
-        let checks =
-            crag_core::deliver_checks_locked(&store, &app.write, &resolver, &app.device, h.id)
-                .unwrap_or_default();
+        let checks = crag_core::deliver_checks_locked(
+            &store,
+            &app.write,
+            &resolver,
+            &app.device,
+            h.id,
+            &session,
+        )
+        .unwrap_or_default();
         out.push(serde_json::json!({
             "id": h.id, "project": h.project, "type": h.note_type,
             "content": h.content, "tags": h.tags, "score": h.score,
@@ -358,7 +422,12 @@ struct ReportIn {
 /// from, the receipt would be the agent's word for it — so crag stamps the
 /// lane, the world, the session and the grade itself, and the agent supplies
 /// exactly one thing.
-async fn report(State(app): State<App>, Json(body): Json<ReportIn>) -> impl IntoResponse {
+async fn report(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<ReportIn>,
+) -> impl IntoResponse {
+    let session = session_of(&headers);
     let conn = app.write.lock().unwrap();
 
     // The lane this check's own project resolves to on this device — the SAME
@@ -396,7 +465,7 @@ async fn report(State(app): State<App>, Json(body): Json<ReportIn>) -> impl Into
             Grade::Reported
         },
         &World::default(),
-        &Session::default(),
+        &session,
     ) {
         Ok(r) => Json(serde_json::json!({
             "ok": true, "check_id": r.check_id, "lane_id": r.lane_id,
@@ -458,7 +527,12 @@ struct ReconcileIn {
 /// more per repo for the watermark, same reasoning as `/recall`: nothing
 /// here needs the READ half of asking a check to happen under the lock, and
 /// the git trigger can wake many repos' worth of checks at once.
-async fn reconcile(State(app): State<App>, Json(body): Json<ReconcileIn>) -> impl IntoResponse {
+async fn reconcile(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<ReconcileIn>,
+) -> impl IntoResponse {
+    let session = session_of(&headers);
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
@@ -499,6 +573,7 @@ async fn reconcile(State(app): State<App>, Json(body): Json<ReconcileIn>) -> imp
                 &resolver,
                 &app.device,
                 check,
+                &session,
             ) {
                 Ok(Some(recorded)) => {
                     // `same` is the promise being kept; `baseline` is a
@@ -635,7 +710,12 @@ struct VerdictIn {
 /// disk and every line it actually contains must appear among the verdicts,
 /// or nothing is admitted and the missing lines are named. A caller cannot
 /// buy a partial admission by answering only the lines it found interesting.
-async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl IntoResponse {
+async fn propose(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<ProposeIn>,
+) -> impl IntoResponse {
+    let session = session_of(&headers);
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
@@ -861,7 +941,8 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
         let verdict = reading.as_ref().map(|r| {
             let recorded = {
                 let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-                crag_core::ask::record(&store, &conn, &resolver, &app.device, check, r).ok()
+                crag_core::ask::record(&store, &conn, &resolver, &app.device, check, r, &session)
+                    .ok()
             };
             let latest = crag_core::PreviousResult {
                 outcome: r.outcome,
@@ -2383,6 +2464,73 @@ mod tests {
                 .unwrap_or_default()
                 .contains("phrased plainly"),
             "the agent's own answer is what explain reports back: {after}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_report_is_stamped_with_the_harness_and_session_its_caller_declared() {
+        // The harness column is what shows a harness going dark. It carries
+        // exactly what the request declared: both headers when sent, and
+        // NULL — never a default harness — when not.
+        let Bed { app, file, db } = bed("provenance");
+        let check_id = seeded_check(&app, &file, "still says loopback").await;
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/report")
+            .header("content-type", "application/json")
+            .header(HARNESS_HEADER, "claude-code")
+            .header(SESSION_HEADER, "s1")
+            .body(Body::from(
+                serde_json::json!({ "check_id": check_id, "reply": "declared" }).to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let silent = post(
+            &app,
+            "/report",
+            serde_json::json!({ "check_id": check_id, "reply": "undeclared" }),
+        )
+        .await;
+        assert!(silent["ok"].as_bool().unwrap(), "{silent}");
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let rows: Vec<(String, Option<String>, Option<String>)> = conn
+            .prepare(
+                "SELECT reply, harness, session_id FROM check_results
+                  WHERE reply IN ('declared', 'undeclared') ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "declared".to_string(),
+                    Some("claude-code".to_string()),
+                    Some("s1".to_string())
+                ),
+                ("undeclared".to_string(), None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_declared_value_is_trimmed_bounded_and_header_safe() {
+        assert_eq!(sanitise_provenance("  codex \t").as_deref(), Some("codex"));
+        assert_eq!(sanitise_provenance("   "), None);
+        assert_eq!(
+            sanitise_provenance(&"y".repeat(300)).map(|v| v.len()),
+            Some(PROVENANCE_MAX_CHARS)
+        );
+        assert_eq!(
+            sanitise_provenance("\u{e9}diteur").as_deref(),
+            Some("?diteur")
         );
     }
 

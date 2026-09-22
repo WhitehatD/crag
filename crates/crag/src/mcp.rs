@@ -17,6 +17,7 @@ use std::io::{BufRead, Write};
 pub fn run(daemon_url: &str) -> Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
+    let mut harness: Option<String> = None;
 
     for line in stdin.lock().lines() {
         let line = line?;
@@ -29,7 +30,7 @@ pub fn run(daemon_url: &str) -> Result<()> {
             // guessed at.
             continue;
         };
-        if let Some(resp) = handle(&req, daemon_url) {
+        if let Some(resp) = handle(&req, daemon_url, &mut harness) {
             writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
             stdout.flush()?;
         }
@@ -37,9 +38,19 @@ pub fn run(daemon_url: &str) -> Result<()> {
     Ok(())
 }
 
-fn handle(req: &Value, daemon_url: &str) -> Option<Value> {
+/// Answer one JSON-RPC message.
+///
+/// `harness` is the name the client gave at `initialize`, held for the life
+/// of the connection and declared to the daemon on every forwarded call, so
+/// every result a tool call records says which client asked. `None` until the
+/// client names itself, and forwarded as nothing while it is.
+fn handle(req: &Value, daemon_url: &str, harness: &mut Option<String>) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method")?.as_str()?;
+
+    if method == "initialize" {
+        *harness = client_harness(req);
+    }
 
     // A NOTIFICATION carries no id and gets no reply, by the JSON-RPC spec —
     // answering one is itself a protocol violation.
@@ -48,7 +59,7 @@ fn handle(req: &Value, daemon_url: &str) -> Option<Value> {
     let result = match method {
         "initialize" => Ok(initialize()),
         "tools/list" => Ok(json!({ "tools": tool_defs() })),
-        "tools/call" => call_tool(req, daemon_url),
+        "tools/call" => call_tool(req, daemon_url, harness.as_deref()),
         // ping and anything else this bridge does not special-case: an empty
         // success rather than a protocol error, since a client checking
         // liveness should not have to know this bridge's tool list.
@@ -62,6 +73,26 @@ fn handle(req: &Value, daemon_url: &str) -> Option<Value> {
             "error": { "code": -32000, "message": e.to_string() }
         }),
     })
+}
+
+/// The harness an `initialize` request names, from the protocol's own
+/// `params.clientInfo.name`.
+///
+/// A name in crag's harness table is recorded as that harness's canonical
+/// name. Any other name is recorded as the client gave it, sanitised by
+/// [`crate::daemon::sanitise_provenance`] — an unrecognised client is
+/// reported, never mapped onto a harness it might be.
+fn client_harness(req: &Value) -> Option<String> {
+    let raw = req
+        .pointer("/params/clientInfo/name")
+        .and_then(Value::as_str)?;
+    let name = crate::daemon::sanitise_provenance(raw)?;
+    Some(
+        crate::harness::Harness::ALL
+            .into_iter()
+            .find(|h| h.name().eq_ignore_ascii_case(&name))
+            .map_or(name, |h| h.name().to_string()),
+    )
 }
 
 fn initialize() -> Value {
@@ -206,7 +237,7 @@ fn tool_defs() -> Vec<Value> {
     ]
 }
 
-fn call_tool(req: &Value, daemon_url: &str) -> Result<Value> {
+fn call_tool(req: &Value, daemon_url: &str, harness: Option<&str>) -> Result<Value> {
     let params = req.get("params").cloned().unwrap_or(json!({}));
     let name = params
         .get("name")
@@ -228,7 +259,7 @@ fn call_tool(req: &Value, daemon_url: &str) -> Result<Value> {
         }
     };
 
-    match post(daemon_url, route, &args) {
+    match post(daemon_url, route, &args, harness) {
         Ok(body) => Ok(json!({
             "content": [{ "type": "text", "text": serde_json::to_string_pretty(&body)? }],
             "isError": !body.get("ok").and_then(Value::as_bool).unwrap_or(true),
@@ -243,10 +274,19 @@ fn tool_error(message: String) -> Value {
     json!({ "content": [{ "type": "text", "text": message }], "isError": true })
 }
 
-fn post(daemon_url: &str, path: &str, body: &Value) -> Result<Value> {
-    let resp = ureq::post(&format!("{daemon_url}{path}"))
-        .timeout(std::time::Duration::from_secs(30))
-        .send_json(body.clone());
+/// The request one tool call is forwarded as: the route, and the client's
+/// harness name when it gave one.
+fn forward(daemon_url: &str, path: &str, harness: Option<&str>) -> ureq::Request {
+    let req =
+        ureq::post(&format!("{daemon_url}{path}")).timeout(std::time::Duration::from_secs(30));
+    match harness {
+        Some(h) => req.set(crate::daemon::HARNESS_HEADER, h),
+        None => req,
+    }
+}
+
+fn post(daemon_url: &str, path: &str, body: &Value, harness: Option<&str>) -> Result<Value> {
+    let resp = forward(daemon_url, path, harness).send_json(body.clone());
     match resp {
         Ok(r) => Ok(r.into_json()?),
         Err(ureq::Error::Status(_, r)) => Ok(r.into_json()?),
@@ -263,17 +303,17 @@ mod tests {
         // No "id" field at all means the caller does not want one — replying
         // would itself be a protocol violation.
         let req = json!({ "jsonrpc": "2.0", "method": "tools/list" });
-        assert!(handle(&req, "http://x").is_none());
+        assert!(handle(&req, "http://x", &mut None).is_none());
     }
 
     #[test]
     fn initialize_and_list_need_no_daemon() {
         let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" });
-        let resp = handle(&req, "http://127.0.0.1:1").unwrap();
+        let resp = handle(&req, "http://127.0.0.1:1", &mut None).unwrap();
         assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
 
         let req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
-        let resp = handle(&req, "http://127.0.0.1:1").unwrap();
+        let resp = handle(&req, "http://127.0.0.1:1", &mut None).unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         // The exact list is guarded once, by
@@ -318,7 +358,7 @@ mod tests {
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
             "params": { "name": "promote_insight", "arguments": {} }
         });
-        let resp = handle(&req, "http://127.0.0.1:1").unwrap();
+        let resp = handle(&req, "http://127.0.0.1:1", &mut None).unwrap();
         // A protocol-level error would have no "result" at all. This tool
         // existed in the 21-tool surface THE-LOOP retired; the model should
         // learn that from the tool's own response, not from a broken pipe.
@@ -337,12 +377,67 @@ mod tests {
             "params": { "name": "recall", "arguments": { "query": "x" } }
         });
         // Port 1 is privileged and unbound in any normal environment.
-        let resp = handle(&req, "http://127.0.0.1:1").unwrap();
+        let resp = handle(&req, "http://127.0.0.1:1", &mut None).unwrap();
         assert_eq!(resp["result"]["isError"], true);
         assert!(resp["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("crag daemon"));
+    }
+
+    /// Initialize as a client naming itself `client` (or not naming itself),
+    /// then return the harness header the next forwarded call would carry.
+    fn declared_after_initialize(client: Option<&str>) -> Option<String> {
+        let mut harness = None;
+        let mut init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        if let Some(name) = client {
+            init["params"]["clientInfo"] = json!({ "name": name, "version": "9.9.9" });
+        }
+        let resp = handle(&init, "http://127.0.0.1:1", &mut harness).unwrap();
+        assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
+        forward("http://127.0.0.1:1", "/report", harness.as_deref())
+            .header(crate::daemon::HARNESS_HEADER)
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn the_client_named_at_initialize_is_declared_on_every_forwarded_call() {
+        // A name in crag's harness table arrives as that harness's own name.
+        assert_eq!(
+            declared_after_initialize(Some("claude-code")).as_deref(),
+            Some("claude-code")
+        );
+        assert_eq!(
+            declared_after_initialize(Some("Claude-Code")).as_deref(),
+            Some("claude-code")
+        );
+        // Any other name is reported as given, trimmed and bounded — never
+        // mapped onto a harness it might be.
+        assert_eq!(
+            declared_after_initialize(Some("  some-editor  ")).as_deref(),
+            Some("some-editor")
+        );
+        let long = "x".repeat(200);
+        assert_eq!(
+            declared_after_initialize(Some(&long)).map(|h| h.len()),
+            Some(crate::daemon::PROVENANCE_MAX_CHARS)
+        );
+        // A client that never named itself declares nothing.
+        assert_eq!(declared_after_initialize(None), None);
+    }
+
+    #[test]
+    fn a_later_tools_call_still_carries_the_name_given_at_initialize() {
+        // The name is connection state: given once, held for every call.
+        let mut harness = None;
+        let init = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "clientInfo": { "name": "codex", "version": "1" } }
+        });
+        handle(&init, "http://127.0.0.1:1", &mut harness).unwrap();
+        let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
+        handle(&list, "http://127.0.0.1:1", &mut harness).unwrap();
+        assert_eq!(harness.as_deref(), Some("codex"));
     }
 
     #[test]

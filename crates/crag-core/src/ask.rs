@@ -67,6 +67,11 @@ pub fn ask(resolver: &CachedRoots<'_>, check: &Check) -> Option<CheckResult> {
 
 /// The write half: find-or-mint the lane, append the result. No I/O beyond
 /// the ledger itself, so this is the only part that needs the write lock.
+///
+/// `session` is who asked — the harness and session the caller's transport
+/// declared — and is stamped onto the result exactly as given. A caller that
+/// declared nothing passes `Session::default()` and the result carries
+/// nothing; no harness is ever filled in on a caller's behalf.
 pub fn record(
     store: &Store,
     conn: &Connection,
@@ -74,6 +79,7 @@ pub fn record(
     device: &str,
     check: &Check,
     result: &CheckResult,
+    session: &Session,
 ) -> Result<Recorded> {
     // THE EXISTING LANE, whatever it is called. A lane is minted once and then
     // FOUND — its binding is whatever was recorded when this check was first
@@ -102,7 +108,7 @@ pub fn record(
         // crag read it itself. The observer grades; the claimant never does.
         Grade::Measured,
         &World::default(),
-        &Session::default(),
+        session,
     )
 }
 
@@ -118,11 +124,12 @@ pub fn ask_and_record(
     resolver: &CachedRoots<'_>,
     device: &str,
     check: &Check,
+    session: &Session,
 ) -> Result<Option<Recorded>> {
     let Some(result) = ask(resolver, check) else {
         return Ok(None);
     };
-    record(store, conn, resolver, device, check, &result).map(Some)
+    record(store, conn, resolver, device, check, &result, session).map(Some)
 }
 
 /// `ask_and_record`, but taking the write mutex only for the record step.
@@ -140,12 +147,13 @@ pub fn ask_and_record_locked(
     resolver: &CachedRoots<'_>,
     device: &str,
     check: &Check,
+    session: &Session,
 ) -> Result<Option<Recorded>> {
     let Some(result) = ask(resolver, check) else {
         return Ok(None);
     };
     let conn = write.lock().unwrap_or_else(|e| e.into_inner());
-    record(store, &conn, resolver, device, check, &result).map(Some)
+    record(store, &conn, resolver, device, check, &result, session).map(Some)
 }
 
 /// What one check last answered, as delivered beside its note.
@@ -187,11 +195,12 @@ pub fn deliver_checks(
     resolver: &CachedRoots<'_>,
     device: &str,
     insight_id: i64,
+    session: &Session,
 ) -> Result<Vec<Standing>> {
     let mut out = Vec::new();
     for check in store.live_checks_for(insight_id)? {
         if check.kind.is_local_read() {
-            let _ = ask_and_record(store, conn, resolver, device, &check)?;
+            let _ = ask_and_record(store, conn, resolver, device, &check, session)?;
         }
         out.push(standing_of(store, conn, device, &check)?);
     }
@@ -210,11 +219,12 @@ pub fn deliver_checks_locked(
     resolver: &CachedRoots<'_>,
     device: &str,
     insight_id: i64,
+    session: &Session,
 ) -> Result<Vec<Standing>> {
     let mut out = Vec::new();
     for check in store.live_checks_for(insight_id)? {
         if check.kind.is_local_read() {
-            let _ = ask_and_record_locked(store, write, resolver, device, &check)?;
+            let _ = ask_and_record_locked(store, write, resolver, device, &check, session)?;
         }
         out.push(standing_of(store, store.conn(), device, &check)?);
     }
@@ -327,7 +337,15 @@ mod tests {
         let store = Store::open_readonly(&bed.db).unwrap();
         let conn = Connection::open(&bed.db).unwrap();
         let resolver = CachedRoots::new(&store, DeviceRoots::load(None));
-        deliver_checks(&store, &conn, &resolver, "dev", insight).unwrap()
+        deliver_checks(
+            &store,
+            &conn,
+            &resolver,
+            "dev",
+            insight,
+            &Session::default(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -528,6 +546,58 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0, "crag answered nothing on the agent's behalf");
+    }
+
+    #[test]
+    fn the_callers_session_is_stamped_on_the_result_and_silence_stays_silent() {
+        // The harness column is what shows a harness going dark: a result
+        // row that says who asked. It carries what the caller declared and
+        // nothing more — a caller that declared nothing is recorded as NULL,
+        // never as a default harness.
+        let bed = bed("session");
+        let conn = Connection::open(&bed.db).unwrap();
+        let id = save_note(&conn, "a note", Some("crag"), "decision", None, None).unwrap();
+        crate::attach(
+            &conn,
+            id,
+            &draft(&bed, "claim"),
+            Some("dev"),
+            &no_roots,
+            None,
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open_readonly(&bed.db).unwrap();
+        let conn = Connection::open(&bed.db).unwrap();
+        let resolver = CachedRoots::new(&store, DeviceRoots::load(None));
+        let check = store.live_checks_for(id).unwrap().remove(0);
+        let declared = Session {
+            session_id: Some("s1".into()),
+            harness: Some("claude-code".into()),
+            answering_model: None,
+        };
+        ask_and_record(&store, &conn, &resolver, "dev", &check, &declared)
+            .unwrap()
+            .unwrap();
+        ask_and_record(&store, &conn, &resolver, "dev", &check, &Session::default())
+            .unwrap()
+            .unwrap();
+
+        let rows: Vec<(Option<String>, Option<String>)> = conn
+            .prepare("SELECT harness, session_id FROM check_results ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (Some("claude-code".into()), Some("s1".into())),
+                (None, None),
+            ]
+        );
     }
 
     #[test]

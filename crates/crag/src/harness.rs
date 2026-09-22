@@ -141,6 +141,11 @@ pub struct Dialect {
     pub detect_by: &'static [&'static str],
 }
 
+/// The harness name an operator command records under. Not a [`Harness`]:
+/// nothing about a terminal has a dialect, a payload or a hook moment — it is
+/// only a name for "a person ran `crag` directly".
+pub const CLI: &str = "cli";
+
 /// Which product.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Harness {

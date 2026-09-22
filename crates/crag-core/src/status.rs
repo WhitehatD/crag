@@ -628,7 +628,15 @@ mod tests {
         let store = crate::store::Store::open_readonly(&db).unwrap();
         let resolver = crate::CachedRoots::new(&store, crate::store::DeviceRoots::load(None));
         let live = store.live_checks_for(note).unwrap();
-        crate::ask_and_record(&store, &conn, &resolver, "dev", &live[0]).unwrap();
+        crate::ask_and_record(
+            &store,
+            &conn,
+            &resolver,
+            "dev",
+            &live[0],
+            &crate::Session::default(),
+        )
+        .unwrap();
         (db, note)
     }
 
@@ -685,7 +693,15 @@ mod tests {
         let store = crate::store::Store::open_readonly(&db).unwrap();
         let resolver = crate::CachedRoots::new(&store, crate::store::DeviceRoots::load(None));
         let live = store.live_checks_for(note).unwrap();
-        crate::ask_and_record(&store, &conn, &resolver, "dev", &live[0]).unwrap();
+        crate::ask_and_record(
+            &store,
+            &conn,
+            &resolver,
+            "dev",
+            &live[0],
+            &crate::Session::default(),
+        )
+        .unwrap();
 
         let entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
         assert_eq!(entries[0].verdict, Verdict::Gone);

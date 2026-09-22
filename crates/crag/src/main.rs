@@ -650,9 +650,15 @@ fn refresh(argv: &[String]) -> Result<()> {
 
     let mut counts: HashMap<&'static str, usize> = HashMap::new();
     let mut written = 0usize;
+    // An operator at a terminal: a harness name and no session.
+    let session = crag_core::Session {
+        harness: Some(harness::CLI.to_string()),
+        ..Default::default()
+    };
 
     for check in &checks {
-        let Some(recorded) = crag_core::ask_and_record(&store, &conn, &resolver, &device, check)?
+        let Some(recorded) =
+            crag_core::ask_and_record(&store, &conn, &resolver, &device, check, &session)?
         else {
             continue;
         };
