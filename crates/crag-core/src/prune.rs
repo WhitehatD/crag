@@ -510,7 +510,7 @@ mod tests {
                  kind TEXT NOT NULL, spec_json TEXT NOT NULL, reads_json TEXT NOT NULL,
                  substrate_fp TEXT, host_scope TEXT NOT NULL DEFAULT 'portable',
                  authored_by TEXT NOT NULL DEFAULT 'agent', trust TEXT NOT NULL DEFAULT 'local',
-                 replaces_check_id INTEGER, retired_at TEXT,
+                 retired_at TEXT,
                  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
                  legacy_verdict TEXT);
              CREATE INDEX idx_checks_legacy ON checks (legacy_verdict);",
@@ -523,7 +523,7 @@ mod tests {
             dead.incomplete,
             vec![Incomplete {
                 table: "checks".into(),
-                missing: vec!["site_line".into()]
+                missing: vec!["replaces_check_id".into()]
             }]
         );
         assert!(

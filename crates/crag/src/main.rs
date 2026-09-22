@@ -296,6 +296,9 @@ fn repair(argv: &[String]) -> Result<()> {
     println!("\nvocabulary — old state words surviving in stored rows");
     rename_state_vocabulary(&conn, write)?;
 
+    println!("\nleaked arguments — notes whose story swallowed its own save arguments");
+    repair_leaked_markup(&args, &conn, write)?;
+
     println!("\ndead schema — tables, columns, indexes and triggers no part of crag reads");
     prune_dead_schema(&conn, write)?;
 
@@ -304,6 +307,71 @@ fn repair(argv: &[String]) -> Result<()> {
     } else {
         println!("\nre-run with --write to apply");
     }
+    Ok(())
+}
+
+/// The leaked-arguments step of `repair`: every active note whose story ends
+/// in tool-call markup gets the markup stripped and its fields applied (see
+/// [`crag_core::markup::repair_note`]). A dry run lists what each would change.
+fn repair_leaked_markup(args: &Args, conn: &rusqlite::Connection, write: bool) -> Result<()> {
+    let leaked = crag_core::markup::leaked_notes(conn)?;
+    if leaked.is_empty() {
+        println!("  none");
+        return Ok(());
+    }
+    for (id, l) in &leaked {
+        let mut parts = Vec::new();
+        if let Some(p) = &l.project {
+            parts.push(format!("project={p}"));
+        }
+        if let Some(t) = &l.note_type {
+            parts.push(format!("type={t}"));
+        }
+        if l.tags.is_some() {
+            parts.push("tags".to_string());
+        }
+        if let Some(s) = l.supersedes {
+            parts.push(format!("supersedes={s}"));
+        }
+        if let Some(c) = &l.checks {
+            parts.push(format!("{} check(s)", c.len()));
+        }
+        println!(
+            "  #{id:<5} {}",
+            if parts.is_empty() {
+                "closing tag only".into()
+            } else {
+                parts.join(" ")
+            }
+        );
+    }
+    if !write {
+        println!(
+            "
+{} note(s) would be repaired",
+            leaked.len()
+        );
+        return Ok(());
+    }
+    let store = Store::open_readonly(&args.db)?;
+    let roots_file = args.roots.clone().or_else(|| default_roots_file(&args.db));
+    let device_roots = DeviceRoots::load(roots_file.as_deref());
+    let resolve = |p: &str| device_roots.resolve(&store, p);
+    let device = crag_core::device_id(&args.db);
+    let tx = conn.unchecked_transaction()?;
+    for (id, _) in &leaked {
+        if let Some(r) = crag_core::markup::repair_note(&tx, *id, Some(&device), &resolve)? {
+            for why in &r.skipped {
+                println!("  #{id:<5} kept as stored — {why}");
+            }
+        }
+    }
+    tx.commit()?;
+    println!(
+        "
+{} note(s) repaired",
+        leaked.len()
+    );
     Ok(())
 }
 
@@ -316,7 +384,7 @@ fn respecify_relative_checks(args: &Args, conn: &rusqlite::Connection, write: bo
 
     let mut changed = 0usize;
     for check in store.live_checks()? {
-        if !matches!(check.kind, Kind::FileContains | Kind::ConfigKey) {
+        if !check.kind.reads_a_path() {
             continue;
         }
         let Some(path) = check.spec.str("path") else {
