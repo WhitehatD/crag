@@ -17,9 +17,6 @@ use crate::reply::{verdict, PreviousResult, Verdict};
 use crate::spec::{Kind, Spec};
 use std::path::Path;
 
-/// How many candidate commits are examined for the flip, newest first.
-const FLIP_SEARCH_LIMIT: usize = 64;
-
 /// Whether the claim holds at `commit`, when that can be read.
 fn holds_at(repo: &Path, commit: &str, kind: Kind, spec: &Spec) -> Option<bool> {
     let r = read_at(repo, commit, kind, spec)?;
@@ -34,23 +31,59 @@ fn holds_at(repo: &Path, commit: &str, kind: Kind, spec: &Spec) -> Option<bool> 
     }
 }
 
-/// The newest commit among `candidates` (newest first) at which the claim
-/// does not hold while it held at the commit's first parent.
+/// The commit among `candidates` (oldest first) across which the claim
+/// stopped holding: it holds at the commit's first parent and not at the
+/// commit.
+///
+/// The claim held before the first candidate and fails after the last, and
+/// the target is unchanged between consecutive candidates, so bisection over
+/// them finds a flip in about log2(n) reads. The one it lands on is then read
+/// at its parent as well: a history that merged the target back and forth can
+/// defeat bisection, and a cause is named only when the flip is confirmed.
 fn flip_among(
     repo: &Path,
     candidates: &[(String, String)],
     kind: Kind,
     spec: &Spec,
 ) -> Option<(String, String)> {
-    for (commit, subject) in candidates.iter().take(FLIP_SEARCH_LIMIT) {
-        if holds_at(repo, commit, kind, spec) != Some(false) {
-            continue;
-        }
-        if holds_at(repo, &format!("{commit}^"), kind, spec) == Some(true) {
-            return Some((commit.clone(), subject.clone()));
+    let (mut lo, mut hi) = (0usize, candidates.len().checked_sub(1)?);
+    if holds_at(repo, &candidates[hi].0, kind, spec) != Some(false) {
+        return None;
+    }
+    // Invariant: the claim fails at candidates[hi].
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match holds_at(repo, &candidates[mid].0, kind, spec) {
+            Some(false) => hi = mid,
+            Some(true) => lo = mid + 1,
+            None => return None,
         }
     }
-    None
+    let (commit, subject) = &candidates[hi];
+    (holds_at(repo, &format!("{commit}^"), kind, spec) == Some(true))
+        .then(|| (commit.clone(), subject.clone()))
+}
+
+/// Attributions already made, keyed by everything they depend on: the
+/// repository, HEAD, the check, and the points it is searched after. A block
+/// is rewritten at every session start; while HEAD has not moved, nothing a
+/// committed cause is computed from has either.
+fn cached(key: String, compute: impl FnOnce() -> Cause) -> Cause {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Cause>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+        return hit;
+    }
+    let cause = compute();
+    if let Ok(mut c) = cache.lock() {
+        if c.len() > 4096 {
+            c.clear();
+        }
+        c.insert(key, cause.clone());
+    }
+    cause
 }
 
 /// One stale check's attribution, as §6's STALE group prints it.
@@ -91,7 +124,31 @@ pub fn attribute(
     held_at: Option<&str>,
     held_after: Option<&str>,
 ) -> Cause {
-    let (Some(since), Some(target)) = (held_at, spec.str("path")) else {
+    let (Some(since), Some(_)) = (held_at, spec.str("path")) else {
+        return Cause::Unknown;
+    };
+    let Some(head) = crate::identity::head_commit(repo) else {
+        return Cause::Unknown;
+    };
+    let key = [
+        repo.display().to_string(),
+        head,
+        kind.as_str().to_string(),
+        serde_json::to_string(&spec.0).unwrap_or_default(),
+        since.to_string(),
+        held_after.unwrap_or("").to_string(),
+    ]
+    .join("\n");
+    // Only a committed cause is remembered: a working-tree change is not part
+    // of HEAD, and the answer for it can change without HEAD moving.
+    match cached(key, || search(repo, kind, spec, since, held_after)) {
+        Cause::Uncommitted | Cause::Unknown => search(repo, kind, spec, since, held_after),
+        committed => committed,
+    }
+}
+
+fn search(repo: &Path, kind: Kind, spec: &Spec, since: &str, held_after: Option<&str>) -> Cause {
+    let Some(target) = spec.str("path") else {
         return Cause::Unknown;
     };
     let target = target.trim_start_matches("./").trim_end_matches('/');
@@ -109,7 +166,7 @@ pub fn attribute(
     let Some(out) = git(repo, &argv) else {
         return Cause::Unknown;
     };
-    let commits: Vec<(String, String)> = out
+    let mut commits: Vec<(String, String)> = out
         .lines()
         .filter_map(|l| l.split_once('\t'))
         .map(|(c, s)| (c.to_string(), s.to_string()))
@@ -123,6 +180,8 @@ pub fn attribute(
             Cause::Unknown
         };
     }
+    // `git log` lists newest first; the search runs oldest first.
+    commits.reverse();
     if let Some((commit, subject)) = flip_among(repo, &commits, kind, spec) {
         return Cause::Likely { commit, subject };
     }
@@ -232,6 +291,60 @@ mod tests {
             Cause::Likely { subject, .. } => assert_eq!(subject, "drop the import guard"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_flip_deep_in_a_long_history_is_found_by_bisection() {
+        let dir = repo("deep");
+        std::fs::write(
+            dir.join("ci.yml"),
+            "guard: on
+rev: 0
+",
+        )
+        .unwrap();
+        let held = commit(&dir, "add");
+        for i in 1..=60 {
+            std::fs::write(
+                dir.join("ci.yml"),
+                format!(
+                    "guard: on
+rev: {i}
+"
+                ),
+            )
+            .unwrap();
+            commit(&dir, &format!("edit {i}"));
+        }
+        std::fs::write(
+            dir.join("ci.yml"),
+            "rev: 61
+",
+        )
+        .unwrap();
+        commit(&dir, "drop the guard");
+        for i in 62..=100 {
+            std::fs::write(
+                dir.join("ci.yml"),
+                format!(
+                    "rev: {i}
+"
+                ),
+            )
+            .unwrap();
+            commit(&dir, &format!("edit {i}"));
+        }
+        let spec = Spec(serde_json::json!({"path": "ci.yml", "pattern": "guard: on"}));
+        let started = std::time::Instant::now();
+        match attribute(&dir, Kind::FileContains, &spec, Some(&held), None) {
+            Cause::Likely { subject, .. } => assert_eq!(subject, "drop the guard"),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

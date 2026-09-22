@@ -331,6 +331,25 @@ async fn attach(State(app): State<App>, Json(body): Json<AttachIn>) -> impl Into
     let roots = DeviceRoots::load(app.roots.as_deref());
     let resolve = |p: &str| roots.resolve(&store, p);
 
+    // An instruction file's checks are what its lines say, and only `propose`
+    // reads its lines. A check attached beside them would be stated by no
+    // line, and the next complete extraction would retire it.
+    let note_type: Option<String> = conn
+        .query_row(
+            "SELECT type FROM insights WHERE id = ?1",
+            [body.note_id],
+            |r| r.get(0),
+        )
+        .ok();
+    if note_type.as_deref() == Some(crag_core::notes::INSTRUCTION_FILE) {
+        return fail(format!(
+            "note {} is an instruction file; its checks come from its lines — \
+             propose the section instead",
+            body.note_id
+        ))
+        .into_response();
+    }
+
     match body.check.draft().and_then(|d| {
         crag_core::attach(
             &conn,
@@ -466,7 +485,8 @@ async fn report(
     if let Some(kind) = kind.as_deref().and_then(Kind::parse) {
         if kind.is_readable() {
             return fail(format!(
-                "check {} is a `{}` check, which crag reads itself — its answer is                  the reading, not a report",
+                "check {} is a `{}` check, which crag reads itself — its answer is \
+                 the reading, not a report",
                 body.check_id,
                 kind.as_str()
             ))
@@ -825,6 +845,18 @@ async fn propose(
         ))
         .into_response();
     };
+    // Only the files `scan` finds are instruction files, and crag writes a
+    // block into what it proposes: any other path is refused before a byte
+    // is read or written.
+    let path = body.path.replace('\\', "/");
+    if !crag_core::scan::INSTRUCTION_FILES.contains(&path.as_str()) {
+        return fail(format!(
+            "{:?} is not an instruction file; propose one of {}",
+            body.path,
+            crag_core::scan::INSTRUCTION_FILES.join(", ")
+        ))
+        .into_response();
+    }
 
     let full = root.join(&body.path);
     let Ok(text) = std::fs::read_to_string(&full) else {
@@ -1894,35 +1926,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_check_attached_directly_is_kept_not_duplicated_when_propose_reaches_its_section() {
-        // `/attach` never sets `site_line` — a check it creates belongs to
-        // no section yet. Scoping the RETIRE side of reconciliation to the
-        // section just proposed (the previous test) must not also scope the
-        // MATCH side: a proposal whose claim is identical to something
-        // `/attach` already put on this note is the same question, however
-        // it got there, and must come back `kept`, never a second admission.
+    async fn a_check_is_never_attached_directly_to_an_instruction_file() {
         let ProposeBed {
             app, section_hash, ..
-        } = propose_bed("propose-attach-then-match", agents_md_fixture()).await;
-        let admitted_one = post(
+        } = propose_bed("attach-to-file", agents_md_fixture()).await;
+        let proposed = post(
             &app,
             "/propose",
             serde_json::json!({
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
-                "verdicts": [
-                    { "line": 1 },
-                    { "line": 2, "checks": [{
-                        "claim": "AGENTS.md contains the heading # One",
-                        "kind": "file_contains",
-                        "spec": { "path": "AGENTS.md", "pattern": "# One" }
-                    }]},
-                    { "line": 3 }
-                ]
+                "verdicts": [ { "line": 1 }, { "line": 2 }, { "line": 3 } ]
             }),
         )
         .await;
-        let note_id = admitted_one["note_id"].as_i64().unwrap();
-
+        let note_id = proposed["note_id"].as_i64().unwrap();
         let attached = post(
             &app,
             "/attach",
@@ -1934,41 +1951,35 @@ mod tests {
             }),
         )
         .await;
-        let attached_id = attached["check_id"].as_i64().unwrap();
+        assert_eq!(attached["ok"], false, "{attached}");
+    }
 
-        let scanned = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
-        let two = &scanned["files"][0]["sections"][1];
-        let two_hash = two["hash"].as_str().unwrap().to_string();
-        let start = two["start_line"].as_u64().unwrap();
-        let end = two["end_line"].as_u64().unwrap();
-        let mut verdicts: Vec<serde_json::Value> = (start..end)
-            .map(|l| serde_json::json!({ "line": l }))
-            .collect();
-        verdicts.push(serde_json::json!({ "line": end, "checks": [{
-            "claim": "AGENTS.md contains the word more",
-            "kind": "file_contains",
-            "spec": { "path": "AGENTS.md", "pattern": "more" }
-        }]}));
-
-        let two = post(
-            &app,
-            "/propose",
-            serde_json::json!({
-                "project": "widget", "path": "AGENTS.md", "section": two_hash,
-                "verdicts": verdicts
-            }),
-        )
-        .await;
-
-        assert!(
-            two["admitted"].as_array().unwrap().is_empty(),
-            "the attached claim already exists on this note: {two}"
-        );
-        let kept = two["kept"].as_array().unwrap();
-        assert_eq!(kept.len(), 1, "{two}");
+    #[tokio::test]
+    async fn propose_refuses_a_path_that_is_not_an_instruction_file() {
+        let ProposeBed {
+            app,
+            db,
+            section_hash,
+            ..
+        } = propose_bed("propose-outside", agents_md_fixture()).await;
+        let outside = db.parent().unwrap().join("outside.md");
+        std::fs::write(&outside, "# One\nx\n").unwrap();
+        for path in ["../outside.md", "README.md", "docs/AGENTS.md"] {
+            let resp = post(
+                &app,
+                "/propose",
+                serde_json::json!({
+                    "project": "widget", "path": path, "section": section_hash,
+                    "verdicts": [ { "line": 1 }, { "line": 2 } ]
+                }),
+            )
+            .await;
+            assert_eq!(resp["ok"], false, "{path}: {resp}");
+        }
         assert_eq!(
-            kept[0]["check_id"], attached_id,
-            "propose must match the check /attach already created, not duplicate it: {two}"
+            std::fs::read_to_string(&outside).unwrap(),
+            "# One\nx\n",
+            "nothing outside the project was written"
         );
     }
 

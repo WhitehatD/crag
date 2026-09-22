@@ -271,23 +271,34 @@ fn is_markup(rest: &str) -> bool {
     true
 }
 
+/// The argument names a leaked tail carries — `save`'s own, plus the wrapper
+/// a tool call closes with. An ordinary tag at the end of a story (`<br>`,
+/// `</details>`, `<kbd>C</kbd>`) is prose, not a leaked argument.
+const ARGUMENTS: [&str; 10] = [
+    "project",
+    "type",
+    "tags",
+    "supersedes",
+    "checks",
+    "story",
+    "content",
+    "source_file",
+    "parameter",
+    "invoke",
+];
+
 fn is_markup_line(line: &str) -> bool {
     let t = line.trim();
-    if t.starts_with("<parameter name=\"") || t == "</invoke>" || t == "</parameter>" {
+    if t.starts_with("<parameter name=\"") {
         return true;
     }
-    // `<key>value</key>` or `<key>value` with a plain lowercase key.
     let Some(rest) = t.strip_prefix('<') else {
         return false;
     };
     let Some(end) = rest.find('>') else {
         return false;
     };
-    let key = &rest[..end];
-    !key.is_empty()
-        && key
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c == '_' || c == '/')
+    ARGUMENTS.contains(&rest[..end].trim_start_matches('/'))
 }
 
 /// `(key, value)` pairs from a tail, in order.
@@ -513,6 +524,23 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hits, 0, "the markup is gone from the index too");
+    }
+
+    #[test]
+    fn a_story_ending_in_an_ordinary_tag_is_prose() {
+        for story in [
+            "the fix is below
+<details>
+long log
+</details>",
+            "press it twice<br>",
+            "then press <kbd>ctrl</kbd>+C",
+            "run <code>cargo test</code>",
+            "the handler fires on
+<event>",
+        ] {
+            assert!(split(story).is_none(), "{story:?}");
+        }
     }
 
     #[test]

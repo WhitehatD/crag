@@ -56,8 +56,14 @@ pub fn sites_for_note(conn: &Connection, note_id: i64) -> Result<Vec<Site>> {
 /// file.
 pub fn current_lines(sites: &[Site], sections: &[Section], text: &str) -> HashMap<i64, Vec<usize>> {
     let by_hash: HashMap<&str, &Section> = sections.iter().map(|s| (s.hash.as_str(), s)).collect();
+    // A site whose section changed can only have moved into a section that
+    // is itself new or changed. A section still hashing as it did when it was
+    // extracted states exactly what its own sites say, so an identical line
+    // there belongs to its own checks, never to one looking for its text.
+    let known: HashSet<&str> = sites.iter().map(|s| s.section_hash.as_str()).collect();
     let owned: HashSet<usize> = sections
         .iter()
+        .filter(|s| !known.contains(s.hash.as_str()))
         .flat_map(|s| s.lines.iter().copied())
         .collect();
     let file_lines: Vec<&str> = text.lines().collect();
@@ -233,6 +239,32 @@ mod tests {
         let now = split(after);
         assert_ne!(now[0].hash, sections[0].hash);
         assert_eq!(current_lines(&[s], &now, after).get(&1), Some(&vec![3]));
+    }
+
+    #[test]
+    fn a_changed_sections_line_is_never_found_in_an_unchanged_section() {
+        let before = "# A
+use bin/x.js
+
+# B
+use bin/x.js
+";
+        let sections = split(before);
+        let sites = vec![
+            site(10, &sections[0], 1, "use bin/x.js"),
+            site(20, &sections[1], 1, "use bin/x.js"),
+        ];
+        // A loses its line; B, unchanged, still states the same text.
+        let after = "# A
+something else
+
+# B
+use bin/x.js
+";
+        let now = split(after);
+        let lines = current_lines(&sites, &now, after);
+        assert_eq!(lines.get(&20), Some(&vec![5]));
+        assert_eq!(lines.get(&10), None, "check 10's line is gone, not B's");
     }
 
     #[test]

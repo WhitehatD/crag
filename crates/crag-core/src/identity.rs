@@ -164,23 +164,34 @@ pub fn lane_binding(project_root: Option<&Path>) -> String {
     token
 }
 
-/// Keep this checkout's lane token out of git, whatever the host project's own
-/// `.gitignore` covers. Only the token is ignored: `.crag/` also holds
-/// `checks.json`, which is committed (see [`crate::manifest`]). A `.gitignore`
-/// already naming the token is left alone; one that does not gains the line,
-/// and nothing else in it changes except an ignore-everything `*`, which would
-/// hide `checks.json` too. The project's top-level `.gitignore` is never
-/// touched.
+/// Keep this checkout's lane token out of git, and `checks.json` in it,
+/// whatever else `.crag/.gitignore` says.
+///
+/// The lane token is per checkout and never committed; `checks.json` is what
+/// CI reads (see [`crate::manifest`]) and must be. A project's own lines are
+/// kept, in its own line endings, except an ignore-everything `*`, which
+/// would hide `checks.json`. The two lines crag needs are kept last, so the
+/// negation outranks any broader rule above it. The project's top-level
+/// `.gitignore` is never touched.
 pub(crate) fn ensure_self_ignoring(crag_dir: &Path) {
+    const CHECKS: &str = "!checks.json";
     let ignore = crag_dir.join(".gitignore");
     let current = std::fs::read_to_string(&ignore).unwrap_or_default();
-    let kept: Vec<&str> = current.lines().filter(|l| l.trim() != "*").collect();
-    if kept.iter().any(|l| l.trim() == LANE_FILE) && kept.len() == current.lines().count() {
-        return;
+    let newline = if current.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines: Vec<&str> = current
+        .lines()
+        .filter(|l| !matches!(l.trim(), "*" | LANE_FILE | CHECKS))
+        .collect();
+    lines.push(LANE_FILE);
+    lines.push(CHECKS);
+    let next = lines.join(newline) + newline;
+    if next != current {
+        let _ = std::fs::write(ignore, next);
     }
-    let mut next: Vec<&str> = kept.into_iter().filter(|l| l.trim() != LANE_FILE).collect();
-    next.push(LANE_FILE);
-    let _ = std::fs::write(ignore, next.join("\n") + "\n");
 }
 
 /// A random, path-agnostic vantage token.
@@ -404,26 +415,44 @@ mod tests {
         // The token hides itself from the host repository; checks.json,
         // beside it, does not.
         let ignore = dir.join(LANE_DIR).join(".gitignore");
-        assert_eq!(std::fs::read_to_string(ignore).unwrap(), "lane\n");
+        assert_eq!(
+            std::fs::read_to_string(ignore).unwrap(),
+            "lane\n!checks.json\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn an_ignore_everything_rule_is_narrowed_to_the_lane_token() {
+    fn the_checks_file_is_never_ignored_whatever_the_rules_above_it() {
         let dir = std::env::temp_dir().join(format!("crag-lane-narrow-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(LANE_DIR)).unwrap();
-        let ignore = dir.join(LANE_DIR).join(".gitignore");
+        let crag = dir.join(LANE_DIR);
+        let ignore = crag.join(".gitignore");
+        let read = || std::fs::read_to_string(&ignore).unwrap();
+
         std::fs::write(&ignore, "*\n").unwrap();
-        ensure_self_ignoring(&dir.join(LANE_DIR));
-        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), "lane\n");
-        std::fs::write(&ignore, "scratch/\n").unwrap();
-        ensure_self_ignoring(&dir.join(LANE_DIR));
+        ensure_self_ignoring(&crag);
+        assert_eq!(read(), "lane\n!checks.json\n");
+
+        std::fs::write(&ignore, "/*\n").unwrap();
+        ensure_self_ignoring(&crag);
         assert_eq!(
-            std::fs::read_to_string(&ignore).unwrap(),
-            "scratch/\nlane\n",
-            "a project's own lines are kept"
+            read(),
+            "/*\nlane\n!checks.json\n",
+            "the negation comes last"
         );
+
+        std::fs::write(&ignore, "scratch/\r\n").unwrap();
+        ensure_self_ignoring(&crag);
+        assert_eq!(
+            read(),
+            "scratch/\r\nlane\r\n!checks.json\r\n",
+            "line endings kept"
+        );
+
+        ensure_self_ignoring(&crag);
+        assert_eq!(read(), "scratch/\r\nlane\r\n!checks.json\r\n", "idempotent");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
