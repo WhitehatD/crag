@@ -680,6 +680,28 @@ async fn propose(State(app): State<App>, Json(body): Json<ProposeIn>) -> impl In
         .into_response();
     }
 
+    // The converse of "incomplete": a verdict naming a line this section
+    // does not have. Accepting it would store a check whose `site_line`
+    // sits outside every section's range — `/propose`'s own reconciliation
+    // scopes retirement to a section's lines, so a check admitted at a line
+    // no section owns could never be retired by anything short of `/retire`
+    // itself, however many times the section it was mistakenly attributed
+    // to gets re-proposed without it.
+    let section_lines: std::collections::HashSet<usize> = section.lines.iter().copied().collect();
+    let out_of_section: Vec<usize> = answered
+        .keys()
+        .copied()
+        .filter(|l| !section_lines.contains(l))
+        .collect();
+    if !out_of_section.is_empty() {
+        return Json(serde_json::json!({
+            "ok": false,
+            "error": "a verdict named a line this section does not have",
+            "unknown_lines": out_of_section,
+        }))
+        .into_response();
+    }
+
     // stamp_project applied HERE, before check_id is ever computed, because
     // attach() applies the identical stamp before storing — two proposals of
     // the same unqualified path must compute the same identity on both
@@ -1553,6 +1575,47 @@ mod tests {
             explained["ok"].as_bool(),
             Some(true),
             "One's check must still be live: {explained}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_verdict_naming_a_line_outside_the_section_is_refused() {
+        // The converse of "incomplete". A check admitted at a line no
+        // section owns would sit outside every section's line range, and
+        // `/propose`'s retirement is scoped to a section's lines — such a
+        // check could then never be retired short of calling `/retire`
+        // directly, however many times the section it was wrongly
+        // attributed to gets re-proposed without it.
+        let ProposeBed {
+            app, section_hash, ..
+        } = propose_bed("propose-out-of-section", agents_md_fixture()).await;
+
+        // Line 999 carries an actual check, not just an empty verdict — the
+        // real harm this guard exists to prevent is a check landing at a
+        // `site_line` no section will ever claim, not merely an unused line
+        // number being named.
+        let resp = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [
+                    { "line": 1 }, { "line": 2 }, { "line": 3 },
+                    { "line": 999, "checks": [{
+                        "claim": "AGENTS.md contains the heading # One",
+                        "kind": "file_contains",
+                        "spec": { "path": "AGENTS.md", "pattern": "# One" }
+                    }]}
+                ]
+            }),
+        )
+        .await;
+
+        assert_eq!(resp["ok"].as_bool(), Some(false), "{resp}");
+        assert_eq!(resp["unknown_lines"], serde_json::json!([999]));
+        assert!(
+            resp["admitted"].is_null(),
+            "a refused proposal must admit nothing at all: {resp}"
         );
     }
 
