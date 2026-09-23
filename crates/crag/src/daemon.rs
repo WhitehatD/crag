@@ -277,6 +277,15 @@ async fn save(
     let roots = DeviceRoots::load(app.roots.as_deref());
     let resolve = |p: &str| roots.resolve(&store, p);
     let project = project_or_standing(body.project.as_deref(), &headers, &store, &roots);
+    // An instruction file's note is made by `propose`, which reads the file
+    // it stands for; a story saved under that type stands for nothing.
+    if body.r#type == crag_core::notes::INSTRUCTION_FILE {
+        return fail(format!(
+            "`{}` notes are made by propose, never saved",
+            crag_core::notes::INSTRUCTION_FILE
+        ))
+        .into_response();
+    }
 
     let id = match crag_core::save_note(
         &conn,
@@ -2668,6 +2677,18 @@ crag · 0 rules
                 .contains("phrased plainly"),
             "the agent's own answer is what explain reports back: {after}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_instruction_file_note_is_never_saved_directly() {
+        let Bed { app, .. } = bed("save-instruction-type");
+        let resp = post(
+            &app,
+            "/save",
+            serde_json::json!({ "story": "AGENTS.md", "project": "crag", "type": "instruction_file" }),
+        )
+        .await;
+        assert_eq!(resp["ok"], false, "{resp}");
     }
 
     #[tokio::test]

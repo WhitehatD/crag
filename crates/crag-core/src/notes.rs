@@ -103,7 +103,7 @@ pub fn save_note(
         );
     }
     if let Some(old) = supersedes {
-        refuse_instruction_file_note(conn, old, "superseded", Some((note_type, story)))?;
+        refuse_instruction_file_note(conn, old, "superseded", Some((note_type, project, story)))?;
     }
     let now = utcnow_iso();
     conn.execute(
@@ -129,16 +129,20 @@ pub fn save_note(
 /// corrected story is no reason to lose what they have answered. Supersession
 /// never retires a check.
 pub fn supersede(conn: &Connection, new: i64, old: i64) -> Result<()> {
-    let (new_type, new_content): (String, String) = conn.query_row(
-        "SELECT type, content FROM insights WHERE id = ?1",
+    let (new_type, new_project, new_content): (String, Option<String>, String) = conn.query_row(
+        "SELECT type, project, content FROM insights WHERE id = ?1",
         params![new],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     refuse_instruction_file_note(
         conn,
         old,
         "superseded",
-        Some((new_type.as_str(), new_content.as_str())),
+        Some((
+            new_type.as_str(),
+            new_project.as_deref(),
+            new_content.as_str(),
+        )),
     )?;
     let now = utcnow_iso();
     conn.execute(
@@ -163,25 +167,26 @@ pub const INSTRUCTION_FILE: &str = "instruction_file";
 /// extraction ever reconciles, and replacing one of its checks from outside
 /// would retire a claim the file still states.
 ///
-/// `replacement` is the `(type, content)` of the note taking this one's
-/// place, when there is one.
+/// `replacement` is the `(type, project, content)` of the note taking this
+/// one's place, when there is one. A file is its project and its path: the
+/// same path in another project is another file.
 fn refuse_instruction_file_note(
     conn: &Connection,
     note_id: i64,
     verb: &str,
-    replacement: Option<(&str, &str)>,
+    replacement: Option<(&str, Option<&str>, &str)>,
 ) -> Result<()> {
-    let note: Option<(String, String)> = conn
+    let note: Option<(String, Option<String>, String)> = conn
         .query_row(
-            "SELECT type, content FROM insights WHERE id = ?1",
+            "SELECT type, project, content FROM insights WHERE id = ?1",
             params![note_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .ok();
-    let Some((note_type, content)) = note else {
+    let Some((note_type, project, content)) = note else {
         return Ok(());
     };
-    let same_file = replacement == Some((INSTRUCTION_FILE, content.as_str()));
+    let same_file = replacement == Some((INSTRUCTION_FILE, project.as_deref(), content.as_str()));
     if note_type == INSTRUCTION_FILE && !same_file {
         bail!(
             "note {note_id} stands for an instruction file and cannot be {verb}; \
@@ -1124,6 +1129,34 @@ mod tests {
             })
             .unwrap();
         assert_eq!(status, "active");
+    }
+
+    #[test]
+    fn the_same_path_in_another_project_does_not_supersede_an_instruction_file() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::ensure(&conn).unwrap();
+        let mine = note_for_instruction_file(&conn, "mine", "AGENTS.md").unwrap();
+        let theirs = save_note(
+            &conn,
+            "AGENTS.md",
+            Some("theirs"),
+            INSTRUCTION_FILE,
+            None,
+            Some(mine),
+        );
+        assert!(
+            theirs.is_err(),
+            "another project's AGENTS.md is another file"
+        );
+        let same = save_note(
+            &conn,
+            "AGENTS.md",
+            Some("mine"),
+            INSTRUCTION_FILE,
+            None,
+            Some(mine),
+        );
+        assert!(same.is_ok(), "the same file may replace its own note");
     }
 
     #[test]

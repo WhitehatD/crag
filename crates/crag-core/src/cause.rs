@@ -3,119 +3,72 @@
 //! THE-LOOP §5: crag records the commits that touched the target since the
 //! claim last held — candidates, not the cause — and names a cause only when
 //! the state flipped across one of them: the claim held at that commit's
-//! parent and does not at the commit. For a kind that can read the past that
-//! is asked directly, so a directory touched by thirty commits still names
-//! the one that deleted it, and a removal reverted and made again names the
-//! second removal.
+//! first parent and does not at the commit.
+//!
+//! History is walked along first parents: the line of commits HEAD was built
+//! on, where a merge is one step that brought a branch's changes in. A
+//! candidate is a commit along that line whose object for the target differs
+//! from its first parent's — found by object id, so a merge that resolved the
+//! target is a candidate like any other commit. At each candidate the check's
+//! own reader answers, over contents read in one batch; the newest flip is
+//! the cause, because a removal that was reverted and made again is failing
+//! now because of the second removal.
 //!
 //! "Since" is the most recent evidence that the claim held: the commit
 //! Corroborate found the rule held at, narrowed by the last reading on this
 //! device that held.
 
 use crate::identity::git;
-use crate::past::{read_at, short};
+use crate::past::{at, object_ids, prefix, read_many, short, target};
 use crate::reply::{verdict, PreviousResult, Verdict};
 use crate::spec::{Kind, Spec};
 use std::path::Path;
 
-/// Whether the claim holds at `commit`, when that can be read.
-fn holds_at(repo: &Path, commit: &str, kind: Kind, spec: &Spec) -> Option<bool> {
-    let r = read_at(repo, commit, kind, spec)?;
+/// First-parent commits examined, newest first, before the walk stops.
+const HISTORY_LIMIT: usize = 5000;
+
+/// Candidates whose contents are read to find the flip, newest first.
+const FLIP_READS: usize = 200;
+
+/// One stale check's attribution, as §6's STALE group prints it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cause {
+    /// The commit across which the claim stopped holding.
+    Likely { commit: String, subject: String },
+    /// Several commits changed the target and none is confirmed as the flip.
+    Candidates { count: usize, since: String },
+    /// The target changed in the working tree and no commit carries it yet.
+    Uncommitted,
+    /// Nothing to attribute against: no known point at which it held, or the
+    /// target is not in a repository.
+    Unknown,
+}
+
+impl Cause {
+    /// The label §6 groups stale lines under, prefixed with what happened.
+    pub fn label(&self, what: &str) -> String {
+        match self {
+            Cause::Likely { commit, subject } => format!("{what}, likely {commit} \"{subject}\""),
+            Cause::Candidates { count, since } => {
+                format!("{what}, {count} candidate commits since {since}")
+            }
+            Cause::Uncommitted => format!("{what} in the working tree, not yet committed"),
+            Cause::Unknown => format!("{what}, cause not attributed"),
+        }
+    }
+}
+
+fn holds(kind: Kind, spec: &Spec, reading: Option<&crate::reply::CheckResult>) -> Option<bool> {
+    let r = reading?;
     let reading = PreviousResult {
         outcome: r.outcome,
-        reply: r.reply,
+        reply: r.reply.clone(),
     };
     match verdict(kind, spec, Some(&reading), None) {
         Verdict::Holds => Some(true),
         Verdict::NotHere | Verdict::Unproven => None,
         _ => Some(false),
     }
-}
-
-/// How many commits that could have flipped the claim are read, newest
-/// first, before crag stops and reports candidates instead of a cause.
-const FLIP_READS: usize = 48;
-
-/// `git log` arguments that keep only the commits able to flip this claim.
-///
-/// A path exists or not only across a commit that adds or deletes it; a
-/// literal pattern appears or disappears only across a commit that changes
-/// how many times it occurs — git's pickaxe. Renames are split into a delete
-/// and an add so neither hides behind an `R`. A regex or case-insensitive
-/// pattern, or a config key, has no git filter that is exactly equivalent,
-/// so every commit touching the target stays a candidate.
-fn flip_filter(kind: Kind, spec: &Spec) -> Vec<String> {
-    match kind {
-        Kind::Path => vec!["--no-renames".into(), "--diff-filter=AD".into()],
-        Kind::FileContains => match spec.str("pattern") {
-            Some(p)
-                if !p.is_empty()
-                    && spec.match_mode() != crate::spec::MatchMode::Regex
-                    && !spec.bool("ignore_case") =>
-            {
-                vec!["--no-renames".into(), format!("-S{p}")]
-            }
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
-    }
-}
-
-/// Commits touching `target` after `since` (and after `held_after`), newest
-/// first, as `(short sha, subject)`, narrowed by `filter`.
-fn log(
-    repo: &Path,
-    target: &str,
-    since: &str,
-    held_after: Option<&str>,
-    filter: &[String],
-) -> Option<Vec<(String, String)>> {
-    let mut args: Vec<String> = vec![
-        "log".into(),
-        "--format=%h%x09%s".into(),
-        format!("{since}..HEAD"),
-    ];
-    if let Some(after) = held_after {
-        args.push(format!("--since={after}"));
-    }
-    args.extend(filter.iter().cloned());
-    args.push("--".into());
-    args.push(target.into());
-    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = git(repo, &argv)?;
-    Some(
-        out.lines()
-            .filter_map(|l| l.split_once('\t'))
-            .map(|(c, s)| (c.to_string(), s.to_string()))
-            .collect(),
-    )
-}
-
-/// The most recent commit across which the claim stopped holding: it fails
-/// at the commit and holds at the commit's first parent.
-///
-/// The most recent, not merely one: a removal that was reverted and made
-/// again flips twice, and only the last flip is why the claim fails now.
-/// Candidates are walked newest first, so the first confirmed flip is the
-/// last one in history. A commit at which the claim already holds ends the
-/// walk — nothing older can be why it fails today.
-fn latest_flip(
-    repo: &Path,
-    newest_first: &[(String, String)],
-    kind: Kind,
-    spec: &Spec,
-) -> Option<(String, String)> {
-    for (commit, subject) in newest_first.iter().take(FLIP_READS) {
-        match holds_at(repo, commit, kind, spec)? {
-            true => return None,
-            false => {
-                if holds_at(repo, &format!("{commit}^"), kind, spec) == Some(true) {
-                    return Some((commit.clone(), subject.clone()));
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Attributions already made, keyed by everything they depend on: the
@@ -140,34 +93,6 @@ fn cached(key: String, compute: impl FnOnce() -> Cause) -> Cause {
     cause
 }
 
-/// One stale check's attribution, as §6's STALE group prints it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Cause {
-    /// Exactly one commit touched the target since it last held.
-    Likely { commit: String, subject: String },
-    /// More than one did.
-    Candidates { count: usize, since: String },
-    /// The target changed in the working tree and no commit carries it yet.
-    Uncommitted,
-    /// Nothing to attribute against: no known point at which it held, or the
-    /// target is not in a repository.
-    Unknown,
-}
-
-impl Cause {
-    /// The label §6 groups stale lines under, prefixed with what happened.
-    pub fn label(&self, what: &str) -> String {
-        match self {
-            Cause::Likely { commit, subject } => format!("{what}, likely {commit} \"{subject}\""),
-            Cause::Candidates { count, since } => {
-                format!("{what}, {count} candidate commits since {since}")
-            }
-            Cause::Uncommitted => format!("{what} in the working tree, not yet committed"),
-            Cause::Unknown => format!("{what}, cause not attributed"),
-        }
-    }
-}
-
 /// Attribute the check's current failure to a commit in the repository at
 /// `repo`, searching after the commit `held_at` and — when known — after the
 /// instant `held_after` (an ISO timestamp of the last reading that held).
@@ -178,9 +103,12 @@ pub fn attribute(
     held_at: Option<&str>,
     held_after: Option<&str>,
 ) -> Cause {
-    let (Some(since), Some(_)) = (held_at, spec.str("path")) else {
+    let Some(since) = held_at else {
         return Cause::Unknown;
     };
+    if !kind.reads_the_past() || target(spec).is_none() {
+        return Cause::Unknown;
+    }
     let Some(head) = crate::identity::head_commit(repo) else {
         return Cause::Unknown;
     };
@@ -202,43 +130,112 @@ pub fn attribute(
 }
 
 fn search(repo: &Path, kind: Kind, spec: &Spec, since: &str, held_after: Option<&str>) -> Cause {
-    let Some(target) = spec.str("path") else {
+    let (Some(rel), Some(prefix)) = (target(spec), prefix(repo)) else {
         return Cause::Unknown;
     };
-    let target = target.trim_start_matches("./").trim_end_matches('/');
     // Holding at HEAD and failing now: the change is in the working tree.
-    if holds_at(repo, "HEAD", kind, spec) == Some(true) {
-        let dirty = git(repo, &["status", "--porcelain", "--", target])
-            .is_some_and(|s| !s.trim().is_empty());
+    let at_head =
+        read_many(repo, &["HEAD".to_string()], kind, spec).and_then(|mut r| r.pop().flatten());
+    if holds(kind, spec, at_head.as_ref()) == Some(true) {
+        let dirty = git(
+            repo,
+            &["status", "--porcelain", "--", &format!(":/{prefix}{rel}")],
+        )
+        .is_some_and(|s| !s.trim().is_empty());
         return if dirty {
             Cause::Uncommitted
         } else {
             Cause::Unknown
         };
     }
-    let Some(touching) = log(repo, target, since, held_after, &[]) else {
+
+    // The first-parent line since the claim last held, each commit with its
+    // first parent.
+    let mut args = vec![
+        "rev-list".to_string(),
+        "--first-parent".to_string(),
+        "--parents".to_string(),
+        "-n".to_string(),
+        HISTORY_LIMIT.to_string(),
+    ];
+    if let Some(after) = held_after {
+        args.push(format!("--since={after}"));
+    }
+    args.push(format!("{since}..HEAD"));
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let Some(listed) = git(repo, &argv) else {
         return Cause::Unknown;
     };
-    let filter = flip_filter(kind, spec);
-    let flippable = if filter.is_empty() {
-        Some(touching.clone())
-    } else {
-        log(repo, target, since, held_after, &filter)
-    };
-    if let Some((commit, subject)) = flippable.and_then(|f| latest_flip(repo, &f, kind, spec)) {
-        return Cause::Likely { commit, subject };
+    let steps: Vec<(String, Option<String>)> = listed
+        .lines()
+        .filter_map(|l| {
+            let mut ids = l.split_whitespace();
+            Some((ids.next()?.to_string(), ids.next().map(str::to_string)))
+        })
+        .collect();
+
+    // Which steps changed the target: its object id differs from the one at
+    // the step's first parent.
+    let mut names = Vec::with_capacity(steps.len() * 2);
+    for (commit, parent) in &steps {
+        names.push(at(commit, &prefix, rel));
+        // A root commit has no parent: its "before" is nothing at all.
+        names.push(match parent {
+            Some(p) => at(p, &prefix, rel),
+            None => String::new(),
+        });
     }
-    match touching.as_slice() {
-        [] => Cause::Unknown,
-        [(commit, subject)] => Cause::Likely {
-            commit: commit.clone(),
-            subject: subject.clone(),
+    let Some(ids) = object_ids(repo, &names) else {
+        return Cause::Unknown;
+    };
+    let changed: Vec<&(String, Option<String>)> = steps
+        .iter()
+        .zip(ids.chunks(2))
+        .filter(|(_, pair)| pair[0] != pair[1])
+        .map(|(step, _)| step)
+        .collect();
+    if changed.is_empty() {
+        return Cause::Unknown;
+    }
+
+    // Read the check at each candidate and at its first parent, in one batch,
+    // and take the newest flip.
+    let window: Vec<&(String, Option<String>)> = changed.iter().take(FLIP_READS).copied().collect();
+    let mut revs = Vec::with_capacity(window.len() * 2);
+    for (commit, parent) in &window {
+        revs.push(commit.clone());
+        revs.push(parent.clone().unwrap_or_else(|| format!("{commit}^")));
+    }
+    if let Some(readings) = read_many(repo, &revs, kind, spec) {
+        for ((commit, _), pair) in window.iter().zip(readings.chunks(2)) {
+            let (now, before) = (
+                holds(kind, spec, pair[0].as_ref()),
+                holds(kind, spec, pair[1].as_ref()),
+            );
+            if now == Some(false) && before == Some(true) {
+                return Cause::Likely {
+                    commit: short(commit),
+                    subject: subject(repo, commit),
+                };
+            }
+        }
+    }
+    match changed.as_slice() {
+        [(commit, _)] => Cause::Likely {
+            commit: short(commit),
+            subject: subject(repo, commit),
         },
         many => Cause::Candidates {
             count: many.len(),
             since: short(since),
         },
     }
+}
+
+fn subject(repo: &Path, commit: &str) -> String {
+    git(repo, &["log", "-1", "--format=%s", commit])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -338,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flip_deep_in_a_long_history_is_found_by_bisection() {
+    fn a_flip_deep_in_a_long_history_is_found() {
         let dir = repo("deep");
         std::fs::write(
             dir.join("ci.yml"),
@@ -445,6 +442,85 @@ rev: {i}
             attribute(&dir, Kind::Path, &path("bin/tool.js"), Some(&held), None),
             Cause::Uncommitted
         );
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn guard() -> Spec {
+        Spec(serde_json::json!({"path": "ci.yml", "pattern": "guard: on"}))
+    }
+
+    #[test]
+    fn a_removal_merged_in_from_a_side_branch_is_blamed_on_the_merge() {
+        // On the line HEAD was built on, the claim held until the merge
+        // brought the side branch's removal in.
+        let dir = repo("merge-side");
+        std::fs::write(dir.join("ci.yml"), "guard: on\n").unwrap();
+        let held = commit(&dir, "add");
+        let main = run(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        git_ok(&dir, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(dir.join("ci.yml"), "rev: side\n").unwrap();
+        commit(&dir, "side drops the guard");
+        git_ok(&dir, &["checkout", "-q", &main]);
+        std::fs::write(dir.join("other"), "x").unwrap();
+        commit(&dir, "unrelated on main");
+        git_ok(
+            &dir,
+            &["merge", "--no-ff", "-q", "-m", "merge side", "side"],
+        );
+        for spec in [
+            guard(),
+            Spec(serde_json::json!({"path": "ci.yml", "pattern": "guard: o[n]", "mode": "regex"})),
+        ] {
+            match attribute(&dir, Kind::FileContains, &spec, Some(&held), None) {
+                Cause::Likely { subject, .. } => assert_eq!(subject, "merge side", "{spec:?}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_flip_resolved_inside_a_merge_is_blamed_on_that_merge() {
+        // F1 removes the guard; a merge restores it while resolving; a later
+        // merge removes it again. The claim fails now because of the second
+        // merge, not because of F1.
+        let dir = repo("evil-merge");
+        std::fs::write(dir.join("ci.yml"), "guard: on\n").unwrap();
+        let held = commit(&dir, "add");
+        let main = run(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        std::fs::write(dir.join("ci.yml"), "rev: 1\n").unwrap();
+        commit(&dir, "F1 first removal");
+        for (branch, text, message) in [
+            ("b1", "guard: on\nrev: 2\n", "merge that restores the guard"),
+            ("b2", "rev: 3\n", "merge that removes the guard"),
+        ] {
+            git_ok(&dir, &["checkout", "-q", "-b", branch]);
+            std::fs::write(dir.join(format!("{branch}.txt")), "x").unwrap();
+            commit(&dir, &format!("work on {branch}"));
+            git_ok(&dir, &["checkout", "-q", &main]);
+            git_ok(&dir, &["merge", "--no-ff", "--no-commit", "-q", branch]);
+            std::fs::write(dir.join("ci.yml"), text).unwrap();
+            git_ok(&dir, &["add", "-A"]);
+            git_ok(&dir, &["commit", "-q", "-m", message]);
+        }
+        std::fs::write(dir.join("later"), "x").unwrap();
+        commit(&dir, "edit after");
+        match attribute(&dir, Kind::FileContains, &guard(), Some(&held), None) {
+            Cause::Likely { subject, .. } => assert_eq!(subject, "merge that removes the guard"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

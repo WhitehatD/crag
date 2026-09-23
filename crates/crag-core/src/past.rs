@@ -1,52 +1,230 @@
 //! Asking a check about a past commit.
 //!
 //! THE-LOOP §4's "can read the past" column: `path`, `file_contains` and
-//! `config_key` read a file's state, and a file's state at any commit is one
-//! `git show` away. Each answer is produced by the SAME function the present
-//! reader uses once the bytes are in hand ([`crate::reader::contains_in`],
+//! `config_key` read a file's state, and a file's state at any commit is an
+//! object in the repository. Each answer is produced by the SAME function the
+//! present reader uses once the bytes are in hand ([`crate::reader::contains_in`],
 //! [`crate::reader::config_in`]), so "held then" and "holds now" can never
 //! mean two different things.
+//!
+//! Objects are read in batches through one `git cat-file` process, so asking
+//! about fifty commits costs one process, not a hundred and fifty.
 
 use crate::identity::git;
 use crate::reply::CheckResult;
 use crate::spec::{Kind, Spec};
+use std::io::{Read, Write};
 use std::path::Path;
+use std::process::{Command, Stdio};
+
+/// One object as `git cat-file` found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Object {
+    Missing,
+    Tree,
+    /// A blob (or any non-tree object), with its bytes when they were asked
+    /// for.
+    Blob(Option<Vec<u8>>),
+}
+
+/// `git cat-file --batch` (with contents) or `--batch-check` (types only)
+/// over `names`, one answer per name, in order. `None` when git cannot be
+/// run here or its output cannot be parsed.
+pub fn objects(repo: &Path, names: &[String], contents: bool) -> Option<Vec<Object>> {
+    if names.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut child = Command::new("git")
+        .args([
+            "cat-file",
+            if contents { "--batch" } else { "--batch-check" },
+        ])
+        .current_dir(repo)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let input: String = names.iter().map(|n| format!("{n}\n")).collect();
+    let mut stdin = child.stdin.take()?;
+    // Written from its own thread: git answers each line as it reads it, and
+    // a large answer blocks git on a full stdout pipe while this side would
+    // still be writing.
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let mut out = Vec::new();
+    child.stdout.take()?.read_to_end(&mut out).ok()?;
+    writer.join().ok()?.ok()?;
+    child.wait().ok()?;
+
+    let mut answers = Vec::with_capacity(names.len());
+    let mut at = 0usize;
+    for _ in names {
+        let end = at + out[at..].iter().position(|&b| b == b'\n')?;
+        let header = std::str::from_utf8(&out[at..end]).ok()?.trim_end();
+        at = end + 1;
+        let fields: Vec<&str> = header.split(' ').collect();
+        let (object_type, size) = match fields.as_slice() {
+            [_, "missing"] | [_, "ambiguous"] => {
+                answers.push(Object::Missing);
+                continue;
+            }
+            [_, t, s] => (*t, s.parse::<usize>().ok()?),
+            _ => {
+                answers.push(Object::Missing);
+                continue;
+            }
+        };
+        let body = if contents {
+            let b = out.get(at..at + size)?.to_vec();
+            at += size + 1;
+            Some(b)
+        } else {
+            None
+        };
+        answers.push(if object_type == "tree" {
+            Object::Tree
+        } else {
+            Object::Blob(body)
+        });
+    }
+    Some(answers)
+}
+
+/// The object id each name resolves to, in order; `None` for a name that
+/// resolves to nothing, and for an empty name. Two `None`s compare equal: a
+/// target absent on both sides of a commit did not change there.
+pub fn object_ids(repo: &Path, names: &[String]) -> Option<Vec<Option<String>>> {
+    if names.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut child = Command::new("git")
+        .args(["cat-file", "--batch-check=%(objectname)"])
+        .current_dir(repo)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // An empty line is not a valid object name; a sentinel that never
+    // resolves stands in for it, so answers stay aligned with names.
+    let input: String = names
+        .iter()
+        .map(|n| {
+            if n.is_empty() {
+                "0000000:
+"
+                .to_string()
+            } else {
+                format!(
+                    "{n}
+"
+                )
+            }
+        })
+        .collect();
+    let mut stdin = child.stdin.take()?;
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    writer.join().ok()?.ok()?;
+    child.wait().ok()?;
+    let answers: Vec<Option<String>> = out
+        .lines()
+        .map(|l| {
+            let l = l.trim();
+            (!l.ends_with(" missing") && !l.ends_with(" ambiguous") && !l.is_empty())
+                .then(|| l.to_string())
+        })
+        .collect();
+    (answers.len() == names.len()).then_some(answers)
+}
+
+/// The directory `repo` sits at inside its repository, in git's spelling,
+/// with a trailing slash — `""` at the top level.
+pub fn prefix(repo: &Path) -> Option<String> {
+    Some(
+        git(repo, &["rev-parse", "--show-prefix"])?
+            .trim()
+            .to_string(),
+    )
+}
+
+/// The object name of `rel` at `commit`, for `git cat-file`.
+pub fn at(commit: &str, prefix: &str, rel: &str) -> String {
+    format!("{commit}:{prefix}{rel}")
+}
+
+/// The repo-relative path a spec reads, when it reads one inside the
+/// repository.
+pub fn target(spec: &Spec) -> Option<&str> {
+    relative(spec.non_empty("path")?)
+}
 
 /// What `spec` read at `commit` in the repository at `repo`, or `None` when
 /// this kind cannot read the past, the path is outside the repository, or the
 /// commit itself cannot be read.
 ///
 /// `repo` is the directory relative paths resolve against — a project root,
-/// which need not be the repository's top level: paths are handed to git as
-/// `commit:./path`, which git resolves relative to the working directory.
+/// which need not be the repository's top level.
 pub fn read_at(repo: &Path, commit: &str, kind: Kind, spec: &Spec) -> Option<CheckResult> {
+    read_many(repo, &[commit.to_string()], kind, spec)?
+        .pop()
+        .flatten()
+}
+
+/// [`read_at`] for many commits through one git process, answers in order.
+pub fn read_many(
+    repo: &Path,
+    commits: &[String],
+    kind: Kind,
+    spec: &Spec,
+) -> Option<Vec<Option<CheckResult>>> {
     if !kind.reads_the_past() {
         return None;
     }
-    let raw = spec.non_empty("path")?;
-    let rel = relative(raw)?;
-    // The commit must exist before an absence at it means anything.
-    git(repo, &["cat-file", "-e", &format!("{commit}^{{commit}}")])?;
-    let receipt = format!("{} {rel} @ {}", kind.as_str(), short(commit));
-    let object = format!("{commit}:./{rel}");
+    let rel = target(spec)?;
+    let prefix = prefix(repo)?;
+    let mut names = Vec::with_capacity(commits.len() * 2);
+    for c in commits {
+        // The commit must exist before an absence at it means anything.
+        names.push(format!("{c}^{{commit}}"));
+        names.push(at(c, &prefix, rel));
+    }
+    let found = objects(repo, &names, kind != Kind::Path)?;
+    Some(
+        commits
+            .iter()
+            .zip(found.chunks(2))
+            .map(|(c, pair)| {
+                (pair[0] != Object::Missing).then(|| answer(kind, spec, rel, c, &pair[1]))
+            })
+            .collect(),
+    )
+}
 
-    let object_type = git(repo, &["cat-file", "-t", &object]).map(|t| t.trim().to_string());
-    Some(match (kind, object_type.as_deref()) {
-        (_, None) => CheckResult::absent(receipt, "not present at that commit"),
-        (Kind::Path, Some("tree")) => CheckResult::reply("directory".into(), receipt, None),
-        (Kind::Path, Some(_)) => CheckResult::reply("file".into(), receipt, None),
-        (_, Some("tree")) => CheckResult::unreachable(receipt, "target is a directory"),
-        (Kind::FileContains, Some(_)) => {
-            let text = git(repo, &["show", &object])?;
-            crate::reader::contains_in(&text, false, spec, receipt)
+/// The reading of `object`, found for `rel` at `commit`.
+fn answer(kind: Kind, spec: &Spec, rel: &str, commit: &str, object: &Object) -> CheckResult {
+    let receipt = format!("{} {rel} @ {}", kind.as_str(), short(commit));
+    match (kind, object) {
+        (_, Object::Missing) => CheckResult::absent(receipt, "not present at that commit"),
+        (Kind::Path, Object::Tree) => CheckResult::reply("directory".into(), receipt, None),
+        (Kind::Path, Object::Blob(_)) => CheckResult::reply("file".into(), receipt, None),
+        (_, Object::Tree) => CheckResult::unreachable(receipt, "target is a directory"),
+        (Kind::FileContains, Object::Blob(Some(bytes))) => {
+            crate::reader::contains_in(&String::from_utf8_lossy(bytes), false, spec, receipt)
         }
-        (Kind::ConfigKey, Some(_)) => {
-            let text = git(repo, &["show", &object])?;
+        (Kind::ConfigKey, Object::Blob(Some(bytes))) => {
             let key = spec.str("key").unwrap_or_default();
-            crate::reader::config_in(Path::new(rel), &text, false, key, receipt)
+            crate::reader::config_in(
+                Path::new(rel),
+                &String::from_utf8_lossy(bytes),
+                false,
+                key,
+                receipt,
+            )
         }
-        _ => return None,
-    })
+        _ => CheckResult::unreachable(receipt, "the object could not be read"),
+    }
 }
 
 /// A repo-relative path in git's spelling, or `None` for a path that names
