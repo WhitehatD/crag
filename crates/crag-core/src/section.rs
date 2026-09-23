@@ -110,7 +110,11 @@ pub fn split(text: &str) -> Vec<Section> {
             .map(|&n| lines[n - 1])
             .collect::<Vec<_>>()
             .join("\n");
-        let hash = hex(&sha256(content.as_bytes()));
+        // Identity is what the section says. Blank lines at its end only
+        // separate it from what follows, so adding a section after it — which
+        // adds exactly such a line — leaves its identity, and its checks'
+        // sites, untouched.
+        let hash = hex(&sha256(content.trim_end().as_bytes()));
         out.push(Section {
             heading,
             // Anchored to lines that actually survived exclusion, so a
@@ -241,6 +245,19 @@ mod tests {
         let c = split("## Rule\nthe entry point is `bin/y.js`");
         assert_eq!(a[0].hash, b[0].hash);
         assert_ne!(a[0].hash, c[0].hash);
+    }
+
+    #[test]
+    fn appending_a_section_leaves_the_one_above_it_unchanged() {
+        let before = "# A\nalpha\n\n## B\nbeta";
+        let after = "# A\nalpha\n\n## B\nbeta\n\n## C\ngamma";
+        let (a, b) = (split(before), split(after));
+        assert_eq!(a[1].hash, b[1].hash, "B says the same thing");
+        assert_eq!(
+            b[1].lines,
+            vec![4, 5, 6],
+            "every line is still owed a verdict"
+        );
     }
 
     #[test]

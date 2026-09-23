@@ -102,6 +102,9 @@ pub fn save_note(
             }
         );
     }
+    if let Some(old) = supersedes {
+        refuse_instruction_file_note(conn, old, "superseded", Some((note_type, story)))?;
+    }
     let now = utcnow_iso();
     conn.execute(
         "INSERT INTO insights (project, type, content, tags, status, created_at, updated_at,
@@ -126,6 +129,17 @@ pub fn save_note(
 /// corrected story is no reason to lose what they have answered. Supersession
 /// never retires a check.
 pub fn supersede(conn: &Connection, new: i64, old: i64) -> Result<()> {
+    let (new_type, new_content): (String, String) = conn.query_row(
+        "SELECT type, content FROM insights WHERE id = ?1",
+        params![new],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    refuse_instruction_file_note(
+        conn,
+        old,
+        "superseded",
+        Some((new_type.as_str(), new_content.as_str())),
+    )?;
     let now = utcnow_iso();
     conn.execute(
         "UPDATE insights SET superseded_by = ?1, superseded_at = ?2, status = 'superseded'
@@ -142,6 +156,40 @@ pub fn supersede(conn: &Connection, new: i64, old: i64) -> Result<()> {
 
 /// The note type standing for one instruction file.
 pub const INSTRUCTION_FILE: &str = "instruction_file";
+
+/// An instruction file's note and its checks belong to the file: they change
+/// only when `propose` reads its lines. Superseding the note with anything
+/// but a note for the same file would move its checks onto a story no
+/// extraction ever reconciles, and replacing one of its checks from outside
+/// would retire a claim the file still states.
+///
+/// `replacement` is the `(type, content)` of the note taking this one's
+/// place, when there is one.
+fn refuse_instruction_file_note(
+    conn: &Connection,
+    note_id: i64,
+    verb: &str,
+    replacement: Option<(&str, &str)>,
+) -> Result<()> {
+    let note: Option<(String, String)> = conn
+        .query_row(
+            "SELECT type, content FROM insights WHERE id = ?1",
+            params![note_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let Some((note_type, content)) = note else {
+        return Ok(());
+    };
+    let same_file = replacement == Some((INSTRUCTION_FILE, content.as_str()));
+    if note_type == INSTRUCTION_FILE && !same_file {
+        bail!(
+            "note {note_id} stands for an instruction file and cannot be {verb}; \
+             its checks change only when its sections are proposed"
+        );
+    }
+    Ok(())
+}
 
 /// The note that stands for one instruction file, created once and found
 /// forever after.
@@ -221,6 +269,17 @@ pub fn attach(
         if replaceable == 0 {
             bail!("check {old} not found (or already retired) — nothing to replace");
         }
+        let owner: i64 = conn.query_row(
+            "SELECT insight_id FROM checks WHERE id = ?1",
+            params![old],
+            |r| r.get(0),
+        )?;
+        refuse_instruction_file_note(
+            conn,
+            owner,
+            "changed from outside, so its check is not replaced",
+            None,
+        )?;
     }
 
     let note_project: Option<String> = conn
@@ -1025,6 +1084,46 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fp, "file:crates/crag-core/src/reader.rs");
+    }
+
+    #[test]
+    fn an_instruction_files_note_and_checks_change_only_through_propose() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::ensure(&conn).unwrap();
+        let file = note_for_instruction_file(&conn, "p", "AGENTS.md").unwrap();
+        let draft = CheckDraft {
+            claim: "src exists".into(),
+            kind: Kind::Path,
+            spec: Spec(serde_json::json!({"path": "/tmp/src"})),
+            label: None,
+            reads: Vec::new(),
+        };
+        let check = attach(&conn, file, &draft, None, &|_| None, None).unwrap();
+
+        let superseding = save_note(&conn, "replace it", Some("p"), "decision", None, Some(file));
+        assert!(superseding.is_err(), "the file's note is not superseded");
+
+        let other = save_note(&conn, "a story", Some("p"), "decision", None, None).unwrap();
+        let replacing = attach(&conn, other, &draft, None, &|_| None, Some(check));
+        assert!(
+            replacing.is_err(),
+            "the file's check is not replaced from outside"
+        );
+
+        let live: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM checks WHERE id = ?1 AND retired_at IS NULL AND insight_id = ?2",
+                params![check, file],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(live, 1);
+        let status: String = conn
+            .query_row("SELECT status FROM insights WHERE id = ?1", [file], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, "active");
     }
 
     #[test]

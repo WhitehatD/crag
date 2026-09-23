@@ -40,6 +40,44 @@ impl Scanned {
     }
 }
 
+/// `name` under `root`, when it is an instruction file crag may read and
+/// write: one of [`INSTRUCTION_FILES`], present, inside the project once
+/// links are followed, and not the same file as one earlier in the list.
+///
+/// A link that leaves the project would have crag write its block into a
+/// file nobody opened this repository to see. Two names for one file — a
+/// `CLAUDE.md` linked to `AGENTS.md` — would give one file two notes writing
+/// one block, each overwriting the other; the file is known by its first name.
+pub fn instruction_file(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = name.replace('\\', "/");
+    let Some(pos) = INSTRUCTION_FILES.iter().position(|f| *f == name) else {
+        return Err(format!(
+            "{name:?} is not an instruction file; crag reads {}",
+            INSTRUCTION_FILES.join(", ")
+        ));
+    };
+    let full = root.join(&name);
+    let real = full
+        .canonicalize()
+        .map_err(|_| format!("{name} does not exist here"))?;
+    let real_root = root
+        .canonicalize()
+        .map_err(|_| "the project root does not exist here".to_string())?;
+    if !real.starts_with(&real_root) {
+        return Err(format!("{name} resolves outside the project"));
+    }
+    if let Some(first) = INSTRUCTION_FILES[..pos]
+        .iter()
+        .find(|f| root.join(f).canonicalize().ok().as_ref() == Some(&real))
+    {
+        return Err(format!("{name} is the same file as {first}"));
+    }
+    if !real.is_file() {
+        return Err(format!("{name} is not a file"));
+    }
+    Ok(full)
+}
+
 /// Which of the known instruction files exist in this repository.
 ///
 /// Silent about the ones that do not: a repository with no `CLAUDE.md` is not
@@ -47,8 +85,7 @@ impl Scanned {
 pub fn find(root: &Path) -> Vec<PathBuf> {
     INSTRUCTION_FILES
         .iter()
-        .map(|name| root.join(name))
-        .filter(|p| p.is_file())
+        .filter_map(|name| instruction_file(root, name).ok())
         .collect()
 }
 
@@ -59,7 +96,9 @@ pub fn find(root: &Path) -> Vec<PathBuf> {
 pub fn scan(root: &Path) -> Vec<Scanned> {
     let mut out = Vec::new();
     for name in INSTRUCTION_FILES {
-        let full = root.join(name);
+        let Ok(full) = instruction_file(root, name) else {
+            continue;
+        };
         let Ok(text) = std::fs::read_to_string(&full) else {
             continue;
         };
@@ -133,6 +172,46 @@ mod tests {
         assert_eq!(scanned.len(), 1);
         assert_eq!(scanned[0].sections.len(), 2);
         assert_eq!(scanned[0].lines(), 5);
+    }
+
+    #[test]
+    fn a_file_linked_outside_the_project_or_to_another_name_is_not_scanned() {
+        let dir = repo("links");
+        let outside =
+            std::env::temp_dir().join(format!("crag-scan-outside-{}", std::process::id()));
+        std::fs::write(&outside, "# Elsewhere\nbody").unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "# A\nbody").unwrap();
+        let linked = |target: &Path, link: &Path| -> bool {
+            #[cfg(unix)]
+            return std::os::unix::fs::symlink(target, link).is_ok();
+            #[cfg(windows)]
+            return std::os::windows::fs::symlink_file(target, link).is_ok();
+        };
+        // Creating a link needs a privilege some Windows accounts lack;
+        // without it there is nothing to test.
+        if !linked(&dir.join("AGENTS.md"), &dir.join("CLAUDE.md"))
+            || !linked(&outside, &dir.join(".cursorrules"))
+        {
+            return;
+        }
+        let paths: Vec<String> = scan(&dir).into_iter().map(|s| s.path).collect();
+        assert_eq!(paths, vec!["AGENTS.md"]);
+        assert!(instruction_file(&dir, "CLAUDE.md")
+            .unwrap_err()
+            .contains("same file as AGENTS.md"));
+        assert!(instruction_file(&dir, ".cursorrules")
+            .unwrap_err()
+            .contains("outside the project"));
+    }
+
+    #[test]
+    fn only_the_known_names_are_instruction_files() {
+        let dir = repo("names");
+        std::fs::write(dir.join("AGENTS.md"), "# A\nbody").unwrap();
+        assert!(instruction_file(&dir, "AGENTS.md").is_ok());
+        for bad in ["../AGENTS.md", "README.md", "./AGENTS.md", "agents.md", ""] {
+            assert!(instruction_file(&dir, bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

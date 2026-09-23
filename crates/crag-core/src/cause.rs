@@ -2,10 +2,11 @@
 //!
 //! THE-LOOP §5: crag records the commits that touched the target since the
 //! claim last held — candidates, not the cause — and names a cause only when
-//! the state flipped across exactly one of them: the claim held at that
-//! commit's parent and does not at the commit. For a kind that can read the
-//! past that is asked directly, so a directory touched by thirty commits
-//! still names the one that deleted it.
+//! the state flipped across one of them: the claim held at that commit's
+//! parent and does not at the commit. For a kind that can read the past that
+//! is asked directly, so a directory touched by thirty commits still names
+//! the one that deleted it, and a removal reverted and made again names the
+//! second removal.
 //!
 //! "Since" is the most recent evidence that the claim held: the commit
 //! Corroborate found the rule held at, narrowed by the last reading on this
@@ -31,37 +32,90 @@ fn holds_at(repo: &Path, commit: &str, kind: Kind, spec: &Spec) -> Option<bool> 
     }
 }
 
-/// The commit among `candidates` (oldest first) across which the claim
-/// stopped holding: it holds at the commit's first parent and not at the
-/// commit.
+/// How many commits that could have flipped the claim are read, newest
+/// first, before crag stops and reports candidates instead of a cause.
+const FLIP_READS: usize = 48;
+
+/// `git log` arguments that keep only the commits able to flip this claim.
 ///
-/// The claim held before the first candidate and fails after the last, and
-/// the target is unchanged between consecutive candidates, so bisection over
-/// them finds a flip in about log2(n) reads. The one it lands on is then read
-/// at its parent as well: a history that merged the target back and forth can
-/// defeat bisection, and a cause is named only when the flip is confirmed.
-fn flip_among(
+/// A path exists or not only across a commit that adds or deletes it; a
+/// literal pattern appears or disappears only across a commit that changes
+/// how many times it occurs — git's pickaxe. Renames are split into a delete
+/// and an add so neither hides behind an `R`. A regex or case-insensitive
+/// pattern, or a config key, has no git filter that is exactly equivalent,
+/// so every commit touching the target stays a candidate.
+fn flip_filter(kind: Kind, spec: &Spec) -> Vec<String> {
+    match kind {
+        Kind::Path => vec!["--no-renames".into(), "--diff-filter=AD".into()],
+        Kind::FileContains => match spec.str("pattern") {
+            Some(p)
+                if !p.is_empty()
+                    && spec.match_mode() != crate::spec::MatchMode::Regex
+                    && !spec.bool("ignore_case") =>
+            {
+                vec!["--no-renames".into(), format!("-S{p}")]
+            }
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Commits touching `target` after `since` (and after `held_after`), newest
+/// first, as `(short sha, subject)`, narrowed by `filter`.
+fn log(
     repo: &Path,
-    candidates: &[(String, String)],
+    target: &str,
+    since: &str,
+    held_after: Option<&str>,
+    filter: &[String],
+) -> Option<Vec<(String, String)>> {
+    let mut args: Vec<String> = vec![
+        "log".into(),
+        "--format=%h%x09%s".into(),
+        format!("{since}..HEAD"),
+    ];
+    if let Some(after) = held_after {
+        args.push(format!("--since={after}"));
+    }
+    args.extend(filter.iter().cloned());
+    args.push("--".into());
+    args.push(target.into());
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = git(repo, &argv)?;
+    Some(
+        out.lines()
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(c, s)| (c.to_string(), s.to_string()))
+            .collect(),
+    )
+}
+
+/// The most recent commit across which the claim stopped holding: it fails
+/// at the commit and holds at the commit's first parent.
+///
+/// The most recent, not merely one: a removal that was reverted and made
+/// again flips twice, and only the last flip is why the claim fails now.
+/// Candidates are walked newest first, so the first confirmed flip is the
+/// last one in history. A commit at which the claim already holds ends the
+/// walk — nothing older can be why it fails today.
+fn latest_flip(
+    repo: &Path,
+    newest_first: &[(String, String)],
     kind: Kind,
     spec: &Spec,
 ) -> Option<(String, String)> {
-    let (mut lo, mut hi) = (0usize, candidates.len().checked_sub(1)?);
-    if holds_at(repo, &candidates[hi].0, kind, spec) != Some(false) {
-        return None;
-    }
-    // Invariant: the claim fails at candidates[hi].
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        match holds_at(repo, &candidates[mid].0, kind, spec) {
-            Some(false) => hi = mid,
-            Some(true) => lo = mid + 1,
-            None => return None,
+    for (commit, subject) in newest_first.iter().take(FLIP_READS) {
+        match holds_at(repo, commit, kind, spec)? {
+            true => return None,
+            false => {
+                if holds_at(repo, &format!("{commit}^"), kind, spec) == Some(true) {
+                    return Some((commit.clone(), subject.clone()));
+                }
+            }
         }
     }
-    let (commit, subject) = &candidates[hi];
-    (holds_at(repo, &format!("{commit}^"), kind, spec) == Some(true))
-        .then(|| (commit.clone(), subject.clone()))
+    None
 }
 
 /// Attributions already made, keyed by everything they depend on: the
@@ -152,26 +206,8 @@ fn search(repo: &Path, kind: Kind, spec: &Spec, since: &str, held_after: Option<
         return Cause::Unknown;
     };
     let target = target.trim_start_matches("./").trim_end_matches('/');
-    let mut args: Vec<String> = vec![
-        "log".into(),
-        "--format=%h%x09%s".into(),
-        format!("{since}..HEAD"),
-    ];
-    if let Some(after) = held_after {
-        args.push(format!("--since={after}"));
-    }
-    args.push("--".into());
-    args.push(target.into());
-    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    let Some(out) = git(repo, &argv) else {
-        return Cause::Unknown;
-    };
-    let mut commits: Vec<(String, String)> = out
-        .lines()
-        .filter_map(|l| l.split_once('\t'))
-        .map(|(c, s)| (c.to_string(), s.to_string()))
-        .collect();
-    if commits.is_empty() {
+    // Holding at HEAD and failing now: the change is in the working tree.
+    if holds_at(repo, "HEAD", kind, spec) == Some(true) {
         let dirty = git(repo, &["status", "--porcelain", "--", target])
             .is_some_and(|s| !s.trim().is_empty());
         return if dirty {
@@ -180,12 +216,20 @@ fn search(repo: &Path, kind: Kind, spec: &Spec, since: &str, held_after: Option<
             Cause::Unknown
         };
     }
-    // `git log` lists newest first; the search runs oldest first.
-    commits.reverse();
-    if let Some((commit, subject)) = flip_among(repo, &commits, kind, spec) {
+    let Some(touching) = log(repo, target, since, held_after, &[]) else {
+        return Cause::Unknown;
+    };
+    let filter = flip_filter(kind, spec);
+    let flippable = if filter.is_empty() {
+        Some(touching.clone())
+    } else {
+        log(repo, target, since, held_after, &filter)
+    };
+    if let Some((commit, subject)) = flippable.and_then(|f| latest_flip(repo, &f, kind, spec)) {
         return Cause::Likely { commit, subject };
     }
-    match commits.as_slice() {
+    match touching.as_slice() {
+        [] => Cause::Unknown,
         [(commit, subject)] => Cause::Likely {
             commit: commit.clone(),
             subject: subject.clone(),
@@ -344,6 +388,62 @@ rev: {i}
             started.elapsed() < std::time::Duration::from_secs(5),
             "{:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_removal_reverted_and_made_again_is_blamed_on_the_second_removal() {
+        let dir = repo("flipflop");
+        std::fs::write(dir.join("ci.yml"), "guard: on\nrev: 0\n").unwrap();
+        let held = commit(&dir, "add");
+        std::fs::write(dir.join("ci.yml"), "rev: 1\n").unwrap();
+        commit(&dir, "first removal, later reverted");
+        for i in 2..=30 {
+            std::fs::write(dir.join("ci.yml"), format!("rev: {i}\n")).unwrap();
+            commit(&dir, &format!("edit {i}"));
+        }
+        std::fs::write(dir.join("ci.yml"), "guard: on\nrev: 31\n").unwrap();
+        commit(&dir, "revert the first removal");
+        for i in 32..=40 {
+            std::fs::write(dir.join("ci.yml"), format!("guard: on\nrev: {i}\n")).unwrap();
+            commit(&dir, &format!("edit {i}"));
+        }
+        std::fs::write(dir.join("ci.yml"), "rev: 41\n").unwrap();
+        commit(&dir, "second removal");
+        for i in 42..=60 {
+            std::fs::write(dir.join("ci.yml"), format!("rev: {i}\n")).unwrap();
+            commit(&dir, &format!("edit {i}"));
+        }
+        for spec in [
+            serde_json::json!({"path": "ci.yml", "pattern": "guard: on"}),
+            // A regex has no exact pickaxe filter: every touching commit is
+            // walked, and the answer is the same.
+            serde_json::json!({"path": "ci.yml", "pattern": "guard: o[n]", "mode": "regex"}),
+        ] {
+            match attribute(
+                &dir,
+                Kind::FileContains,
+                &Spec(spec.clone()),
+                Some(&held),
+                None,
+            ) {
+                Cause::Likely { subject, .. } => assert_eq!(subject, "second removal", "{spec}"),
+                other => panic!("{spec}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_only_in_the_working_tree_is_uncommitted_even_after_commits() {
+        let dir = repo("dirty-after");
+        std::fs::write(dir.join("bin/tool.js"), "a").unwrap();
+        let held = commit(&dir, "add");
+        std::fs::write(dir.join("bin/tool.js"), "b").unwrap();
+        commit(&dir, "edit");
+        std::fs::remove_file(dir.join("bin/tool.js")).unwrap();
+        assert_eq!(
+            attribute(&dir, Kind::Path, &path("bin/tool.js"), Some(&held), None),
+            Cause::Uncommitted
         );
     }
 

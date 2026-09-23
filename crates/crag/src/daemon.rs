@@ -845,20 +845,12 @@ async fn propose(
         ))
         .into_response();
     };
-    // Only the files `scan` finds are instruction files, and crag writes a
-    // block into what it proposes: any other path is refused before a byte
-    // is read or written.
-    let path = body.path.replace('\\', "/");
-    if !crag_core::scan::INSTRUCTION_FILES.contains(&path.as_str()) {
-        return fail(format!(
-            "{:?} is not an instruction file; propose one of {}",
-            body.path,
-            crag_core::scan::INSTRUCTION_FILES.join(", ")
-        ))
-        .into_response();
-    }
-
-    let full = root.join(&body.path);
+    // Only a file `scan` would find is proposed, and crag writes a block into
+    // what it proposes: anything else is refused before a byte is read.
+    let full = match crag_core::scan::instruction_file(&root, &body.path) {
+        Ok(f) => f,
+        Err(why) => return fail(why).into_response(),
+    };
     let Ok(text) = std::fs::read_to_string(&full) else {
         return fail(format!("cannot read {}", body.path)).into_response();
     };
