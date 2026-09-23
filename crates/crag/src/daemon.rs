@@ -562,6 +562,23 @@ struct RetireIn {
 /// History stays, in full, forever.
 async fn retire(State(app): State<App>, Json(body): Json<RetireIn>) -> impl IntoResponse {
     let conn = app.write.lock().unwrap();
+    // An instruction file's check retires when the file stops stating it,
+    // through `propose`. Retired from outside, its line would sit in the file
+    // unchecked, and nothing would ever ask about it again.
+    let owner: Option<String> = conn
+        .query_row(
+            "SELECT i.type FROM checks c JOIN insights i ON i.id = c.insight_id WHERE c.id = ?1",
+            [body.check_id],
+            |r| r.get(0),
+        )
+        .ok();
+    if owner.as_deref() == Some(crag_core::notes::INSTRUCTION_FILE) {
+        return fail(format!(
+            "check {} belongs to an instruction file and retires when the file stops              stating it: edit the line, then propose its section",
+            body.check_id
+        ))
+        .into_response();
+    }
     match crag_core::retire_check(&conn, body.check_id) {
         Ok(done) => Json(serde_json::json!({ "ok": true, "retired": done })).into_response(),
         Err(e) => fail(e).into_response(),
@@ -2677,6 +2694,22 @@ crag · 0 rules
                 .contains("phrased plainly"),
             "the agent's own answer is what explain reports back: {after}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_instruction_files_check_is_never_retired_from_outside() {
+        let ProposeBed { app, .. } = propose_bed("retire-file-check", agents_md_fixture()).await;
+        let results = propose_all(&app, "widget", 0, |l| {
+            if l == 2 {
+                vec![path_check("AGENTS.md")]
+            } else {
+                Vec::new()
+            }
+        })
+        .await;
+        let check_id = results[0]["admitted"][0]["check_id"].as_i64().unwrap();
+        let resp = post(&app, "/retire", serde_json::json!({ "check_id": check_id })).await;
+        assert_eq!(resp["ok"], false, "{resp}");
     }
 
     #[tokio::test]

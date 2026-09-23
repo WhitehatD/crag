@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Bytes pulled from one file before the read is treated as truncated.
-const FILE_READ_CAP: usize = 8 * 1024 * 1024;
+pub(crate) const FILE_READ_CAP: usize = 8 * 1024 * 1024;
 
 /// Bytes pulled from an HTTP body.
 const READ_CAP: usize = 64 * 1024;

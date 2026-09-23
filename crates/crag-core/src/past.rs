@@ -60,20 +60,22 @@ pub fn objects(repo: &Path, names: &[String], contents: bool) -> Option<Vec<Obje
     let mut at = 0usize;
     for _ in names {
         let end = at + out[at..].iter().position(|&b| b == b'\n')?;
-        let header = std::str::from_utf8(&out[at..end]).ok()?.trim_end();
+        let header = String::from_utf8_lossy(&out[at..end]);
+        let header = header.trim_end();
         at = end + 1;
-        let fields: Vec<&str> = header.split(' ').collect();
-        let (object_type, size) = match fields.as_slice() {
-            [_, "missing"] | [_, "ambiguous"] => {
-                answers.push(Object::Missing);
-                continue;
-            }
-            [_, t, s] => (*t, s.parse::<usize>().ok()?),
-            _ => {
-                answers.push(Object::Missing);
-                continue;
-            }
+        // A miss echoes the name asked, which may itself hold spaces; a hit
+        // is `<oid> <type> <size>`, none of which can. So a miss is told by
+        // its last word, and a hit is read from the right.
+        if header.ends_with(" missing") || header.ends_with(" ambiguous") {
+            answers.push(Object::Missing);
+            continue;
+        }
+        let mut fields = header.rsplitn(3, ' ');
+        let (Some(size), Some(object_type)) = (fields.next(), fields.next()) else {
+            answers.push(Object::Missing);
+            continue;
         };
+        let size = size.parse::<usize>().ok()?;
         let body = if contents {
             let b = out.get(at..at + size)?.to_vec();
             at += size + 1;
@@ -210,26 +212,33 @@ fn answer(kind: Kind, spec: &Spec, rel: &str, commit: &str, object: &Object) -> 
         (Kind::Path, Object::Tree) => CheckResult::reply("directory".into(), receipt, None),
         (Kind::Path, Object::Blob(_)) => CheckResult::reply("file".into(), receipt, None),
         (_, Object::Tree) => CheckResult::unreachable(receipt, "target is a directory"),
+        // Read under the same cap as the present, so a file too large to read
+        // whole answers the same way then as now.
         (Kind::FileContains, Object::Blob(Some(bytes))) => {
-            crate::reader::contains_in(&String::from_utf8_lossy(bytes), false, spec, receipt)
+            let (text, truncated) = capped(bytes);
+            crate::reader::contains_in(&text, truncated, spec, receipt)
         }
         (Kind::ConfigKey, Object::Blob(Some(bytes))) => {
             let key = spec.str("key").unwrap_or_default();
-            crate::reader::config_in(
-                Path::new(rel),
-                &String::from_utf8_lossy(bytes),
-                false,
-                key,
-                receipt,
-            )
+            let (text, truncated) = capped(bytes);
+            crate::reader::config_in(Path::new(rel), &text, truncated, key, receipt)
         }
         _ => CheckResult::unreachable(receipt, "the object could not be read"),
     }
 }
 
+fn capped(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, bool) {
+    let cap = crate::reader::FILE_READ_CAP;
+    (
+        String::from_utf8_lossy(&bytes[..bytes.len().min(cap)]),
+        bytes.len() > cap,
+    )
+}
+
 /// A repo-relative path in git's spelling, or `None` for a path that names
 /// something outside any repository (absolute, drive-prefixed, or climbing
-/// out through `..`).
+/// out through `..`) or holds a control character — git reads object names
+/// one per line, so a newline in a path would make it read another name.
 fn relative(raw: &str) -> Option<&str> {
     let p = raw.trim_start_matches("./");
     let b = p.as_bytes();
@@ -237,7 +246,8 @@ fn relative(raw: &str) -> Option<&str> {
         || p.starts_with('\\')
         || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
     let escapes = p.split(['/', '\\']).any(|c| c == "..");
-    (!absolute && !escapes && !p.is_empty()).then(|| p.trim_end_matches('/'))
+    let control = p.chars().any(char::is_control);
+    (!absolute && !escapes && !control && !p.is_empty()).then(|| p.trim_end_matches('/'))
 }
 
 pub(crate) fn short(commit: &str) -> String {
@@ -340,6 +350,45 @@ mod tests {
         for raw in ["/etc/hosts", "C:/Windows", "../sibling/file"] {
             let s = spec(serde_json::json!({ "path": raw }));
             assert!(read_at(&dir, &c, Kind::Path, &s).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_spaces_or_other_scripts_reads_like_any_other() {
+        let dir = repo("spaces");
+        for name in ["my tool.js", "my big tool.js", "ü ç.yml", "plain.js"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        let added = commit(&dir, "add");
+        for name in ["my tool.js", "ü ç.yml", "plain.js"] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        let removed = commit(&dir, "remove");
+        for name in ["my tool.js", "my big tool.js", "ü ç.yml", "plain.js"] {
+            let s = spec(serde_json::json!({ "path": name }));
+            let r = read_many(&dir, &[added.clone(), removed.clone()], Kind::Path, &s).unwrap();
+            assert_eq!(
+                r[0].as_ref().unwrap().reply.as_deref(),
+                Some("file"),
+                "{name}"
+            );
+            let expected = if name == "my big tool.js" {
+                Outcome::Reply
+            } else {
+                Outcome::Absent
+            };
+            assert_eq!(r[1].as_ref().unwrap().outcome, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_path_holding_a_control_character_is_never_read_in_the_past() {
+        let dir = repo("control");
+        std::fs::write(dir.join("tool.js"), "x").unwrap();
+        let c = commit(&dir, "add");
+        for raw in ["tool.js\nHEAD:tool.js", "tool\r.js", "tool\u{0}.js"] {
+            let s = spec(serde_json::json!({ "path": raw }));
+            assert!(read_at(&dir, &c, Kind::Path, &s).is_none(), "{raw:?}");
         }
     }
 
