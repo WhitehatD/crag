@@ -21,8 +21,8 @@ use regex::{Regex, RegexBuilder};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Bytes pulled from one file before the read is treated as truncated.
-pub(crate) const FILE_READ_CAP: usize = 8 * 1024 * 1024;
+use crate::files;
+pub use crate::files::FILE_READ_CAP;
 
 /// Bytes pulled from an HTTP body.
 const READ_CAP: usize = 64 * 1024;
@@ -96,20 +96,6 @@ impl ExecContext<'_> {
     }
 }
 
-/// Where a spec's `path` points on this device.
-enum Located {
-    /// Absolute, or relative and present under its root with this exact
-    /// spelling. The file may still be missing when it is absolute — the
-    /// reader decides that, as it always has.
-    At(PathBuf),
-    /// Relative, and no entry with this exact spelling exists under the root.
-    Missing(PathBuf),
-    /// Relative, and no root for the spec's project on this device.
-    NoRoot,
-    /// Relative, and a directory on the way could not be listed.
-    Unlisted(PathBuf),
-}
-
 /// Ask one check's reader. The single dispatch from a kind to the function
 /// that reads it; `None` for the kinds whose answer is not in the world —
 /// `command_output` and `judged`, which the agent answers, and `session`,
@@ -125,39 +111,6 @@ pub fn read(kind: crate::spec::Kind, spec: &Spec, ctx: &ExecContext) -> Option<C
         Kind::Http => http(spec),
         Kind::Session | Kind::CommandOutput | Kind::Judged => return None,
     })
-}
-
-/// Absolute paths are used as-is. Relative ones resolve against the spec's
-/// project root on this device AND must match the real spelling of every
-/// component under it (see [`exists_exact`]), so a check answers the same way
-/// on a case-insensitive laptop as on a case-sensitive CI runner.
-fn locate(raw: &str, spec: &Spec, ctx: &ExecContext) -> Located {
-    let p = Path::new(raw);
-    if p.is_absolute() || is_drive_absolute(raw) {
-        return Located::At(p.to_path_buf());
-    }
-    let Some(root) = ctx.root_for(spec.project()) else {
-        return Located::NoRoot;
-    };
-    let full = root.join(raw);
-    match exists_exact(&root, raw) {
-        // Windows resolves `a.js/.` and `a.js/` to the file; Linux answers
-        // "not a directory". A rule must read the same on every machine, so
-        // the spelling decides: a path naming a directory is not a file.
-        Some(true) if names_a_directory(raw) && !full.is_dir() => Located::Missing(full),
-        Some(true) => Located::At(full),
-        Some(false) => Located::Missing(full),
-        None => Located::Unlisted(full),
-    }
-}
-
-/// Whether a path is written as naming a directory: it ends in a separator,
-/// or in a `.` component. Separators are `/` everywhere and `\` on Windows,
-/// where the platform itself splits on it. Shared by the present and past
-/// readers, which must never disagree about what a spelling names.
-pub(crate) fn names_a_directory(raw: &str) -> bool {
-    let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
-    raw.ends_with(is_sep) || raw.rsplit(is_sep).next() == Some(".")
 }
 
 /// How a path is written into a receipt.
@@ -299,171 +252,65 @@ fn line_match_reply(matches: &[(usize, String)]) -> (String, Option<Vec<Location
 }
 
 // ---------------------------------------------------------------------------
-// path
+// path · file_contains · config_key
 // ---------------------------------------------------------------------------
 
-/// Whether `rel` exists under `base` with EXACTLY this spelling.
-///
-/// `Path::exists` is case-insensitive on Windows and macOS. A claim naming
-/// `readme.md` for a file called `README.md` would hold on the author's laptop
-/// and go GONE in a Linux CI run — the same check answering two ways depending
-/// on where it is asked. So every component of the relative part is compared
-/// against its parent's real listing. `.` and `..` are resolved lexically and
-/// never compared; the base itself is trusted as given.
-fn exists_exact(base: &Path, rel: &str) -> Option<bool> {
-    let mut at = base.to_path_buf();
-    for comp in Path::new(rel).components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                at.pop();
-            }
-            std::path::Component::Normal(name) => {
-                let listing = match std::fs::read_dir(&at) {
-                    Ok(l) => l,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
-                    // The base is not a directory: nothing lives beneath it.
-                    Err(_) if at.is_file() => return Some(false),
-                    Err(_) => return None,
-                };
-                if !listing
-                    .filter_map(std::result::Result::ok)
-                    .any(|entry| entry.file_name() == name)
-                {
-                    return Some(false);
-                }
-                at.push(name);
-            }
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+/// A file check, read from this machine's working tree. Everything but the
+/// fetching is [`files`]'s, shared with the past reader.
+fn read_now(kind: crate::spec::Kind, spec: &Spec, ctx: &ExecContext) -> CheckResult {
+    let Some(raw) = files::spec_path(spec) else {
+        return CheckResult::unreachable(kind.as_str().into(), "spec has no path");
+    };
+    let Some(target) = files::target(raw) else {
+        return CheckResult::unreachable(
+            files::receipt(kind, spec, raw),
+            "the path holds a control character",
+        );
+    };
+    let (location, found) = match &target {
+        files::Target::Outside { path, .. }
+            if path.has_root() || is_drive_absolute(raw) || Path::new(raw).is_absolute() =>
+        {
+            (receipt_path(path), files::find_at(path))
         }
-    }
-    Some(true)
+        files::Target::Outside { .. } | files::Target::Relative { .. } => {
+            let Some(root) = ctx.root_for(spec.project()) else {
+                return CheckResult::unreachable(
+                    files::receipt(kind, spec, raw),
+                    "relative path and no project root on this device",
+                );
+            };
+            match &target {
+                files::Target::Relative { rel, .. } => {
+                    (receipt_path(&root.join(rel)), files::find_now(&root, rel))
+                }
+                _ => {
+                    let full = root.join(raw);
+                    (receipt_path(&full), files::find_at(&full))
+                }
+            }
+        }
+    };
+    let receipt = files::receipt(kind, spec, &location);
+    files::answer(kind, spec, &target, found, receipt)
 }
 
 /// A file or directory exists. The reply is which of the two it is — the one
 /// fact about an existing path that can change without it disappearing.
 pub fn path(spec: &Spec, ctx: &ExecContext) -> CheckResult {
-    let Some(raw) = spec_path(spec) else {
-        return CheckResult::unreachable("path".into(), "spec has no path");
-    };
-    let receipt_for = |p: &Path| format!("path {}", receipt_path(p));
-    match locate(raw, spec, ctx) {
-        Located::NoRoot => CheckResult::unreachable(
-            format!("path {raw}"),
-            "relative path and no project root on this device",
-        ),
-        Located::Unlisted(p) => {
-            CheckResult::unreachable(receipt_for(&p), "a parent directory is unreadable")
-        }
-        Located::Missing(p) => CheckResult::absent(receipt_for(&p), "no such file or directory"),
-        Located::At(p) if p.is_dir() => {
-            CheckResult::reply("directory".into(), receipt_for(&p), None)
-        }
-        Located::At(p) if p.exists() => CheckResult::reply("file".into(), receipt_for(&p), None),
-        Located::At(p) => CheckResult::absent(receipt_for(&p), "no such file or directory"),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// file_contains
-// ---------------------------------------------------------------------------
-
-enum FileRead {
-    Text { text: String, truncated: bool },
-    Missing,
-    IsDir,
-    Unreadable(String),
-}
-
-/// A file's bytes as the readers see them: at most [`FILE_READ_CAP`] of
-/// them, and when the file is longer, only up to the last whole line before
-/// the cap — a line cut in two would be read as a line that says something
-/// else (`n = 12345` as `n = 12`). Lossy, deliberately: a reader must answer
-/// about a file with one bad byte in it, and U+FFFD is stable, so the reply
-/// stays diffable. Shared by the present and the past readers.
-pub(crate) fn capped_text(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, bool) {
-    if bytes.len() <= FILE_READ_CAP {
-        return (String::from_utf8_lossy(bytes), false);
-    }
-    let head = &bytes[..FILE_READ_CAP];
-    let whole = head
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(&head[..0], |i| &head[..=i]);
-    (String::from_utf8_lossy(whole), true)
-}
-
-/// The path a spec addresses, as every reader — present and past — takes it:
-/// surrounding whitespace is not part of a path.
-pub(crate) fn spec_path(spec: &Spec) -> Option<&str> {
-    spec.non_empty("path")
-}
-
-fn read_file(path: &Path) -> FileRead {
-    if !path.exists() {
-        return FileRead::Missing;
-    }
-    if path.is_dir() {
-        return FileRead::IsDir;
-    }
-    match std::fs::read(path) {
-        Err(e) => FileRead::Unreadable(e.to_string()),
-        Ok(bytes) => {
-            let (text, truncated) = capped_text(&bytes);
-            FileRead::Text {
-                text: text.into_owned(),
-                truncated,
-            }
-        }
-    }
+    read_now(crate::spec::Kind::Path, spec, ctx)
 }
 
 pub fn file_contains(spec: &Spec, ctx: &ExecContext) -> CheckResult {
-    let Some(raw) = spec_path(spec) else {
-        return CheckResult::unreachable("file_contains".into(), "spec has no path");
-    };
-    let receipt_for = |p: &Path| {
-        format!(
-            "file_contains {} /{}/ ({})",
-            receipt_path(p),
-            spec.str("pattern").unwrap_or_default(),
-            if spec.match_mode() == MatchMode::Regex {
-                "regex"
-            } else {
-                "substring"
-            }
-        )
-    };
-    let path = match locate(raw, spec, ctx) {
-        Located::NoRoot => {
-            return CheckResult::unreachable(
-                format!("file_contains {raw}"),
-                "relative path and no project root on this device",
-            )
-        }
-        Located::Unlisted(p) => {
-            return CheckResult::unreachable(receipt_for(&p), "a parent directory is unreadable")
-        }
-        Located::Missing(p) => {
-            return CheckResult::absent(receipt_for(&p), "target file does not exist")
-        }
-        Located::At(p) => p,
-    };
-    let receipt = receipt_for(&path);
-
-    match read_file(&path) {
-        // Positive evidence of absence: the binding was reachable, the file
-        // simply is not there.
-        FileRead::Missing => CheckResult::absent(receipt, "target file does not exist"),
-        FileRead::IsDir => CheckResult::unreachable(receipt, "target is a directory"),
-        FileRead::Unreadable(e) => CheckResult::unreachable(receipt, "unreadable").with_error(e),
-        FileRead::Text { text, truncated } => contains_in(&text, truncated, spec, receipt),
-    }
+    read_now(crate::spec::Kind::FileContains, spec, ctx)
 }
 
-/// The `file_contains` answer for text already in hand — read from disk now,
-/// or from a commit by [`crate::past`]. One function, so the present and the
-/// past can never disagree about what "contains" means.
+pub fn config_key(spec: &Spec, ctx: &ExecContext) -> CheckResult {
+    read_now(crate::spec::Kind::ConfigKey, spec, ctx)
+}
+
+/// The `file_contains` answer for a file's text, whichever source it came
+/// from.
 pub(crate) fn contains_in(
     text: &str,
     truncated: bool,
@@ -495,50 +342,15 @@ pub(crate) fn contains_in(
     CheckResult::reply(reply, receipt, locations)
 }
 
-// ---------------------------------------------------------------------------
-// config_key
-// ---------------------------------------------------------------------------
-
-pub fn config_key(spec: &Spec, ctx: &ExecContext) -> CheckResult {
-    let raw = spec_path(spec).unwrap_or_default();
-    let key = spec.str("key").unwrap_or_default();
-    let receipt_for = |p: &Path| format!("config_key {}:{}", receipt_path(p), key);
-    let path = match locate(raw, spec, ctx) {
-        Located::NoRoot => {
-            return CheckResult::unreachable(
-                format!("config_key {raw}:{key}"),
-                "relative path and no project root on this device",
-            )
-        }
-        Located::Unlisted(p) => {
-            return CheckResult::unreachable(receipt_for(&p), "a parent directory is unreadable")
-        }
-        Located::Missing(p) => {
-            return CheckResult::absent(receipt_for(&p), "target file does not exist")
-        }
-        Located::At(p) => p,
-    };
-    let receipt = receipt_for(&path);
-
-    // A missing file collapses into the same ABSENT as a missing key: both mean
-    // "this address has nothing at it right now".
-    match read_file(&path) {
-        FileRead::Missing => CheckResult::absent(receipt, "target file does not exist"),
-        FileRead::IsDir => CheckResult::unreachable(receipt, "target is a directory"),
-        FileRead::Unreadable(e) => CheckResult::unreachable(receipt, "unreadable").with_error(e),
-        FileRead::Text { text, truncated } => config_in(&path, &text, truncated, key, receipt),
-    }
-}
-
-/// The `config_key` answer for text already in hand. Shared with
-/// [`crate::past`] for the same reason [`contains_in`] is.
+/// The `config_key` answer for a file's text, whichever source it came from.
 pub(crate) fn config_in(
     path: &Path,
     text: &str,
     truncated: bool,
-    key: &str,
+    spec: &Spec,
     receipt: String,
 ) -> CheckResult {
+    let key = spec.str("key").unwrap_or_default();
     // A key's value is a property of the whole document: a table cut by the
     // cap reads as a smaller table, and in formats where a later assignment
     // wins, the winning one may be past the cut. A document not read whole

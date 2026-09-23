@@ -147,7 +147,7 @@ pub fn corroborate(
 }
 
 fn target(spec: &Spec) -> &str {
-    crate::reader::spec_path(spec).unwrap_or("the target")
+    crate::files::spec_path(spec).unwrap_or("the target")
 }
 
 /// Store what Corroborate found for `check_id`, and grant trust when it held.

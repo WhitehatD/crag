@@ -157,9 +157,12 @@ pub fn at(commit: &str, prefix: &str, rel: &str) -> String {
 }
 
 /// The repo-relative path a spec reads, when it reads one inside the
-/// repository.
+/// repository — the only kind of path a commit can be asked about.
 pub fn target(spec: &Spec) -> Option<String> {
-    Some(relative(crate::reader::spec_path(spec)?)?.0)
+    match crate::files::target(crate::files::spec_path(spec)?)? {
+        crate::files::Target::Relative { rel, .. } if !rel.is_empty() => Some(rel),
+        _ => None,
+    }
 }
 
 /// What `spec` read at `commit` in the repository at `repo`, or `None` when
@@ -175,6 +178,8 @@ pub fn read_at(repo: &Path, commit: &str, kind: Kind, spec: &Spec) -> Option<Che
 }
 
 /// [`read_at`] for many commits through one git process, answers in order.
+/// The answer itself is [`crate::files::answer`]'s — the same function the
+/// present reader uses — so a check reads alike now and at any commit.
 pub fn read_many(
     repo: &Path,
     commits: &[String],
@@ -184,14 +189,18 @@ pub fn read_many(
     if !kind.reads_the_past() {
         return None;
     }
-    let (rel, directory) = relative(crate::reader::spec_path(spec)?)?;
-    let rel = rel.as_str();
+    let raw = crate::files::spec_path(spec)?;
+    let target = crate::files::target(raw)?;
+    let rel = match &target {
+        crate::files::Target::Relative { rel, .. } if !rel.is_empty() => rel.clone(),
+        _ => return None,
+    };
     let prefix = prefix(repo)?;
     let mut names = Vec::with_capacity(commits.len() * 2);
     for c in commits {
         // The commit must exist before an absence at it means anything.
         names.push(format!("{c}^{{commit}}"));
-        names.push(at(c, &prefix, rel));
+        names.push(at(c, &prefix, &rel));
     }
     let found = objects(repo, &names, kind != Kind::Path)?;
     Some(
@@ -199,82 +208,21 @@ pub fn read_many(
             .iter()
             .zip(found.chunks(2))
             .map(|(c, pair)| {
-                (pair[0] != Object::Missing)
-                    .then(|| answer(kind, spec, rel, directory, c, &pair[1]))
+                (pair[0] != Object::Missing).then(|| {
+                    let found = match &pair[1] {
+                        Object::Missing => crate::files::Found::Missing,
+                        Object::Tree => crate::files::Found::Directory,
+                        Object::Blob(bytes) => {
+                            crate::files::Found::File(bytes.clone().unwrap_or_default())
+                        }
+                    };
+                    let location = format!("{rel} @ {}", short(c));
+                    let receipt = crate::files::receipt(kind, spec, &location);
+                    crate::files::answer(kind, spec, &target, found, receipt)
+                })
             })
             .collect(),
     )
-}
-
-/// The reading of `object`, found for `rel` at `commit`.
-///
-/// `directory` is whether the path was written with a trailing separator,
-/// which names a directory: a file there is not what it names, as the live
-/// reader and git both answer.
-fn answer(
-    kind: Kind,
-    spec: &Spec,
-    rel: &str,
-    directory: bool,
-    commit: &str,
-    object: &Object,
-) -> CheckResult {
-    let receipt = format!("{} {rel} @ {}", kind.as_str(), short(commit));
-    match (kind, object) {
-        (_, Object::Missing) => CheckResult::absent(receipt, "not present at that commit"),
-        (_, Object::Blob(_)) if directory => {
-            CheckResult::absent(receipt, "not a directory at that commit")
-        }
-        (Kind::Path, Object::Tree) => CheckResult::reply("directory".into(), receipt, None),
-        (Kind::Path, Object::Blob(_)) => CheckResult::reply("file".into(), receipt, None),
-        (_, Object::Tree) => CheckResult::unreachable(receipt, "target is a directory"),
-        // Read under the same cap as the present, so a file too large to read
-        // whole answers the same way then as now.
-        (Kind::FileContains, Object::Blob(Some(bytes))) => {
-            let (text, truncated) = capped(bytes);
-            crate::reader::contains_in(&text, truncated, spec, receipt)
-        }
-        (Kind::ConfigKey, Object::Blob(Some(bytes))) => {
-            let key = spec.str("key").unwrap_or_default();
-            let (text, truncated) = capped(bytes);
-            crate::reader::config_in(Path::new(rel), &text, truncated, key, receipt)
-        }
-        _ => CheckResult::unreachable(receipt, "the object could not be read"),
-    }
-}
-
-fn capped(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, bool) {
-    crate::reader::capped_text(bytes)
-}
-
-/// A repo-relative path in git's spelling, or `None` for a path that names
-/// something outside any repository (absolute, drive-prefixed, or climbing
-/// out through `..`) or holds a control character — git reads object names
-/// one per line, so a newline in a path would make it read another name.
-///
-/// Spelled as git spells it: `.` components and repeated separators are
-/// dropped, so `src/./tool.js` and `src//tool.js` name the object the live
-/// reader opens for them. A trailing separator is kept as meaning — the path
-/// names a directory — and returned beside the path. Separators are the ones
-/// this platform's live reader splits on: `/` everywhere, and `\` on Windows.
-fn relative(raw: &str) -> Option<(String, bool)> {
-    let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
-    let b = raw.as_bytes();
-    let absolute =
-        raw.starts_with(is_sep) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
-    if absolute || raw.chars().any(char::is_control) {
-        return None;
-    }
-    let parts: Vec<&str> = raw
-        .split(is_sep)
-        .filter(|c| !c.is_empty() && *c != ".")
-        .collect();
-    if parts.is_empty() || parts.contains(&"..") {
-        return None;
-    }
-    // A trailing separator, or a trailing `.` component, names a directory:
-    // `src/tool.js/.` is no file, whatever `src/tool.js` is.
-    Some((parts.join("/"), crate::reader::names_a_directory(raw)))
 }
 
 pub(crate) fn short(commit: &str) -> String {
