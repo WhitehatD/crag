@@ -23,13 +23,11 @@ pub enum Loaded {
 
 /// Format from the extension.
 ///
-/// `.toml` deliberately reads the WHOLE file with no cap: a TOML parser needs a
-/// complete document to parse at all, so an unbounded correct read beats a
-/// capped one that guarantees a parse failure. Every line-based format goes
-/// through the same cap and truncation flag `file_contains` uses, because those
-/// formats can produce a plausible-looking PARTIAL document under truncation
-/// rather than a clean parse error — and a partial document can prove a key is
-/// present but never that it is absent.
+/// Every format carries the read's truncation flag through. A file cut at the
+/// read cap can still parse — a TOML or YAML prefix ending on a line boundary
+/// is a valid, smaller document — and a partial document can prove a key is
+/// present but never that it is absent. The caller answers a key missing from
+/// a truncated document as unreadable, never as gone.
 pub fn load(path: &std::path::Path, text: &str, truncated: bool) -> Loaded {
     let suffix = path
         .extension()
@@ -48,12 +46,7 @@ pub fn load(path: &std::path::Path, text: &str, truncated: bool) -> Loaded {
             Err(e) => Loaded::ParseFailed(format!("parse failed: {e}")),
         },
         "toml" => match toml::from_str::<Value>(text) {
-            // The whole file was handed in, so a TOML document is never
-            // truncated by construction.
-            Ok(doc) => Loaded::Ok {
-                doc,
-                truncated: false,
-            },
+            Ok(doc) => Loaded::Ok { doc, truncated },
             Err(e) => Loaded::ParseFailed(format!("parse failed: {e}")),
         },
         "ini" | "cfg" | "conf" | "properties" => Loaded::Ok {

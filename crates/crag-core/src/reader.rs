@@ -856,6 +856,27 @@ mod tests {
     }
 
     #[test]
+    fn a_toml_key_past_the_read_cap_is_unreadable_never_absent() {
+        let d = tmpdir("toml-cap");
+        let path = d.join("cfg.toml");
+        let mut text = String::new();
+        while text.len() <= FILE_READ_CAP {
+            text.push_str("# padding line to grow the document past the cap\n");
+        }
+        text.push_str("[tool]\nversion = \"1\"\n");
+        fs::write(&path, &text).unwrap();
+        let roots = no_roots();
+        let ctx = ExecContext {
+            resolve_root: &roots,
+        };
+        let s = Spec(serde_json::json!({
+            "path": path.to_string_lossy(), "key": "tool.version"
+        }));
+        let r = config_key(&s, &ctx);
+        assert_eq!(r.outcome, Outcome::Unreachable, "{r:?}");
+    }
+
+    #[test]
     fn a_relative_path_with_no_root_here_is_unreachable_not_absent() {
         // The single most important distinction in the whole reader contract.
         // "I could not look" must never be recorded as "I looked and it is

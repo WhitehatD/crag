@@ -127,12 +127,16 @@ pub fn corroborate(
             why: "the target cannot be read at that commit",
         },
         other => {
-            let found = match other {
-                Verdict::Gone => format!("{} did not exist at {}", target(spec), short(&commit)),
-                Verdict::Violated => {
-                    format!("{} already broke it at {}", target(spec), short(&commit))
-                }
-                _ => format!("{} did not match at {}", target(spec), short(&commit)),
+            let at = short(&commit);
+            let found = match (other, kind) {
+                (Verdict::Gone, Kind::ConfigKey) => format!(
+                    "{} had no key {} at {at}",
+                    target(spec),
+                    spec.str("key").unwrap_or_default()
+                ),
+                (Verdict::Gone, _) => format!("{} did not exist at {at}", target(spec)),
+                (Verdict::Violated, _) => format!("{} already broke it at {at}", target(spec)),
+                _ => format!("{} did not match at {at}", target(spec)),
             };
             Corroboration::DidNotHoldThen { commit, found }
         }
@@ -316,6 +320,34 @@ mod tests {
         let spec = Spec(serde_json::json!({"path": "bin/forbidden.js", "expect": "absent"}));
         let out = corroborate(&dir, "AGENTS.md", RULE, Kind::Path, &spec);
         assert!(matches!(out, Corroboration::HeldThen { .. }), "{out:?}");
+    }
+
+    #[test]
+    fn a_config_key_missing_when_its_rule_was_written_is_named_as_a_missing_key() {
+        let dir = rotted_repo("config-missing");
+        std::fs::write(dir.join("package.json"), r#"{"name":"x"}"#).unwrap();
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "# Rules\nthe entry point is bin/tool.js\nmodules are CommonJS\n",
+        )
+        .unwrap();
+        commit_all(&dir, "config rule");
+        let out = corroborate(
+            &dir,
+            "AGENTS.md",
+            "modules are CommonJS",
+            Kind::ConfigKey,
+            &Spec(serde_json::json!({"path": "package.json", "key": "type"})),
+        );
+        match out {
+            Corroboration::DidNotHoldThen { found, .. } => {
+                assert!(
+                    found.starts_with("package.json had no key type at"),
+                    "{found}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

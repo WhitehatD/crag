@@ -133,6 +133,7 @@ fn search(repo: &Path, kind: Kind, spec: &Spec, since: &str, held_after: Option<
     let (Some(rel), Some(prefix)) = (target(spec), prefix(repo)) else {
         return Cause::Unknown;
     };
+    let rel = rel.as_str();
     // Holding at HEAD and failing now: the change is in the working tree.
     let at_head =
         read_many(repo, &["HEAD".to_string()], kind, spec).and_then(|mut r| r.pop().flatten());

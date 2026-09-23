@@ -158,7 +158,7 @@ pub fn at(commit: &str, prefix: &str, rel: &str) -> String {
 
 /// The repo-relative path a spec reads, when it reads one inside the
 /// repository.
-pub fn target(spec: &Spec) -> Option<&str> {
+pub fn target(spec: &Spec) -> Option<String> {
     relative(spec.non_empty("path")?)
 }
 
@@ -185,6 +185,7 @@ pub fn read_many(
         return None;
     }
     let rel = target(spec)?;
+    let rel = rel.as_str();
     let prefix = prefix(repo)?;
     let mut names = Vec::with_capacity(commits.len() * 2);
     for c in commits {
@@ -239,15 +240,26 @@ fn capped(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, bool) {
 /// something outside any repository (absolute, drive-prefixed, or climbing
 /// out through `..`) or holds a control character — git reads object names
 /// one per line, so a newline in a path would make it read another name.
-fn relative(raw: &str) -> Option<&str> {
-    let p = raw.trim_start_matches("./");
-    let b = p.as_bytes();
-    let absolute = p.starts_with('/')
-        || p.starts_with('\\')
+///
+/// Spelled as git spells it: `.` components and repeated or trailing
+/// separators are dropped, so `src/./tool.js` and `src//tool.js` name the
+/// object the live reader opens for them.
+fn relative(raw: &str) -> Option<String> {
+    let b = raw.as_bytes();
+    let absolute = raw.starts_with('/')
+        || raw.starts_with('\\')
         || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
-    let escapes = p.split(['/', '\\']).any(|c| c == "..");
-    let control = p.chars().any(char::is_control);
-    (!absolute && !escapes && !control && !p.is_empty()).then(|| p.trim_end_matches('/'))
+    if absolute || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let parts: Vec<&str> = raw
+        .split(['/', '\\'])
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    if parts.is_empty() || parts.contains(&"..") {
+        return None;
+    }
+    Some(parts.join("/"))
 }
 
 pub(crate) fn short(commit: &str) -> String {
@@ -389,6 +401,23 @@ mod tests {
         for raw in ["tool.js\nHEAD:tool.js", "tool\r.js", "tool\u{0}.js"] {
             let s = spec(serde_json::json!({ "path": raw }));
             assert!(read_at(&dir, &c, Kind::Path, &s).is_none(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_path_spelled_with_dot_or_doubled_separators_names_the_same_object() {
+        let dir = repo("spelling");
+        std::fs::write(dir.join("src/tool.js"), "x").unwrap();
+        let c = commit(&dir, "add");
+        for raw in [
+            "src/./tool.js",
+            "src//tool.js",
+            "./src/tool.js",
+            "src\\tool.js",
+        ] {
+            let s = spec(serde_json::json!({ "path": raw }));
+            let r = read_at(&dir, &c, Kind::Path, &s).unwrap();
+            assert_eq!(r.reply.as_deref(), Some("file"), "{raw}");
         }
     }
 

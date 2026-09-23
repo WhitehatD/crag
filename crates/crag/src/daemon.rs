@@ -574,7 +574,8 @@ async fn retire(State(app): State<App>, Json(body): Json<RetireIn>) -> impl Into
         .ok();
     if owner.as_deref() == Some(crag_core::notes::INSTRUCTION_FILE) {
         return fail(format!(
-            "check {} belongs to an instruction file and retires when the file stops              stating it: edit the line, then propose its section",
+            "check {} belongs to an instruction file and retires when the file stops \
+             stating it: edit the line, then propose its section",
             body.check_id
         ))
         .into_response();
