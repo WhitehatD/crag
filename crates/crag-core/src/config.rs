@@ -12,23 +12,16 @@ use serde_json::Value;
 pub type Document = Value;
 
 pub enum Loaded {
-    Ok {
-        doc: Document,
-        truncated: bool,
-    },
+    Ok(Document),
     /// The file is there but no representation of it could be obtained.
     ParseFailed(String),
     Unsupported(String),
 }
 
-/// Format from the extension.
-///
-/// Every format carries the read's truncation flag through. A file cut at the
-/// read cap can still parse — a TOML or YAML prefix ending on a line boundary
-/// is a valid, smaller document — and a partial document can prove a key is
-/// present but never that it is absent. The caller answers a key missing from
-/// a truncated document as unreadable, never as gone.
-pub fn load(path: &std::path::Path, text: &str, truncated: bool) -> Loaded {
+/// Format from the extension. `text` is the whole document: a key's value is
+/// a property of the whole of it, so a document not read whole is never
+/// loaded (the reader answers it as unreadable before calling this).
+pub fn load(path: &std::path::Path, text: &str) -> Loaded {
     let suffix = path
         .extension()
         .and_then(|e| e.to_str())
@@ -42,25 +35,16 @@ pub fn load(path: &std::path::Path, text: &str, truncated: bool) -> Loaded {
 
     match suffix.as_str() {
         "json" => match serde_json::from_str(text) {
-            Ok(doc) => Loaded::Ok { doc, truncated },
+            Ok(doc) => Loaded::Ok(doc),
             Err(e) => Loaded::ParseFailed(format!("parse failed: {e}")),
         },
         "toml" => match toml::from_str::<Value>(text) {
-            Ok(doc) => Loaded::Ok { doc, truncated },
+            Ok(doc) => Loaded::Ok(doc),
             Err(e) => Loaded::ParseFailed(format!("parse failed: {e}")),
         },
-        "ini" | "cfg" | "conf" | "properties" => Loaded::Ok {
-            doc: parse_ini(text),
-            truncated,
-        },
-        "yaml" | "yml" => Loaded::Ok {
-            doc: parse_yaml_flat(text),
-            truncated,
-        },
-        _ if suffix == "env" || name.starts_with(".env") => Loaded::Ok {
-            doc: parse_env(text),
-            truncated,
-        },
+        "ini" | "cfg" | "conf" | "properties" => Loaded::Ok(parse_ini(text)),
+        "yaml" | "yml" => Loaded::Ok(parse_yaml_flat(text)),
+        _ if suffix == "env" || name.starts_with(".env") => Loaded::Ok(parse_env(text)),
         _ => Loaded::Unsupported(format!(
             "unsupported config format '{}'",
             if suffix.is_empty() { name } else { suffix }
@@ -384,6 +368,6 @@ mod tests {
     #[test]
     fn an_unsupported_extension_is_named_not_guessed() {
         let p = std::path::Path::new("thing.xyz");
-        assert!(matches!(load(p, "", false), Loaded::Unsupported(_)));
+        assert!(matches!(load(p, ""), Loaded::Unsupported(_)));
     }
 }

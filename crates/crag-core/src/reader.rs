@@ -141,10 +141,23 @@ fn locate(raw: &str, spec: &Spec, ctx: &ExecContext) -> Located {
     };
     let full = root.join(raw);
     match exists_exact(&root, raw) {
+        // Windows resolves `a.js/.` and `a.js/` to the file; Linux answers
+        // "not a directory". A rule must read the same on every machine, so
+        // the spelling decides: a path naming a directory is not a file.
+        Some(true) if names_a_directory(raw) && !full.is_dir() => Located::Missing(full),
         Some(true) => Located::At(full),
         Some(false) => Located::Missing(full),
         None => Located::Unlisted(full),
     }
+}
+
+/// Whether a path is written as naming a directory: it ends in a separator,
+/// or in a `.` component. Separators are `/` everywhere and `\` on Windows,
+/// where the platform itself splits on it. Shared by the present and past
+/// readers, which must never disagree about what a spelling names.
+pub(crate) fn names_a_directory(raw: &str) -> bool {
+    let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    raw.ends_with(is_sep) || raw.rsplit(is_sep).next() == Some(".")
 }
 
 /// How a path is written into a receipt.
@@ -526,8 +539,22 @@ pub(crate) fn config_in(
     key: &str,
     receipt: String,
 ) -> CheckResult {
-    let (doc, truncated) = match config::load(path, text, truncated) {
-        config::Loaded::Ok { doc, truncated } => (doc, truncated),
+    // A key's value is a property of the whole document: a table cut by the
+    // cap reads as a smaller table, and in formats where a later assignment
+    // wins, the winning one may be past the cut. A document not read whole
+    // answers nothing about its keys — neither their absence nor their value.
+    if truncated {
+        return CheckResult::unreachable(
+            receipt,
+            &format!(
+                "file exceeds the {}MB read cap; a configuration document is only \
+                 read whole",
+                FILE_READ_CAP / (1024 * 1024)
+            ),
+        );
+    }
+    let doc = match config::load(path, text) {
+        config::Loaded::Ok(doc) => doc,
         // The file is there but could not be read AS a document: no
         // representation was obtained, so this is UNREACHABLE, not ABSENT.
         config::Loaded::ParseFailed(why) | config::Loaded::Unsupported(why) => {
@@ -537,19 +564,6 @@ pub(crate) fn config_in(
 
     match config::dig(&doc, key) {
         Some(value) => CheckResult::reply(scrub(&config::render(value)), receipt, None),
-        None if truncated => {
-            // A partial document can only prove a key IS there, never that it
-            // is not — the rest is unread, so a negative here is not
-            // trustworthy.
-            CheckResult::unreachable(
-                receipt,
-                &format!(
-                    "file exceeds the {}MB read cap; key not found in the portion read, \
-                     but the rest is unsearched",
-                    FILE_READ_CAP / (1024 * 1024)
-                ),
-            )
-        }
         None => CheckResult::absent(receipt, "key not present"),
     }
 }
@@ -895,6 +909,36 @@ mod tests {
         let r = config_key(&s, &ctx);
         let _ = fs::remove_dir_all(&d);
         assert_eq!(r.outcome, Outcome::Unreachable, "{r:?}");
+    }
+
+    #[test]
+    fn a_config_document_not_read_whole_answers_nothing_about_its_keys() {
+        // Every value line sits well inside the cap, yet the table or the
+        // winning assignment is not: a key's value is the whole document's.
+        let d = tmpdir("config-whole");
+        let roots = no_roots();
+        let ctx = ExecContext {
+            resolve_root: &roots,
+        };
+        let pad = |text: &mut String| {
+            while text.len() <= FILE_READ_CAP {
+                text.push_str("# padding to grow the document past the read cap\n");
+            }
+        };
+        let mut toml = String::from("[tail]\na = 1\nb = 2\n");
+        pad(&mut toml);
+        toml.push_str("[tail2]\nc = 3\n");
+        let mut env = String::from("N=1\n");
+        pad(&mut env);
+        env.push_str("N=2\n");
+        for (name, text, key) in [("t.toml", toml, "tail.a"), ("x.env", env, "N")] {
+            let path = d.join(name);
+            fs::write(&path, &text).unwrap();
+            let s = Spec(serde_json::json!({ "path": path.to_string_lossy(), "key": key }));
+            let r = config_key(&s, &ctx);
+            assert_eq!(r.outcome, Outcome::Unreachable, "{name}: {r:?}");
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

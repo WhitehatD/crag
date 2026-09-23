@@ -272,7 +272,9 @@ fn relative(raw: &str) -> Option<(String, bool)> {
     if parts.is_empty() || parts.contains(&"..") {
         return None;
     }
-    Some((parts.join("/"), raw.ends_with(is_sep)))
+    // A trailing separator, or a trailing `.` component, names a directory:
+    // `src/tool.js/.` is no file, whatever `src/tool.js` is.
+    Some((parts.join("/"), crate::reader::names_a_directory(raw)))
 }
 
 pub(crate) fn short(commit: &str) -> String {
@@ -451,6 +453,9 @@ mod tests {
             (Kind::FileContains, " src/tool.js"),
             (Kind::FileContains, "src/tool.js/"),
             (Kind::FileContains, "src//./tool.js"),
+            (Kind::Path, "src/tool.js/."),
+            (Kind::FileContains, "src/tool.js/."),
+            (Kind::Path, "src/."),
         ] {
             let s = spec(serde_json::json!({ "path": raw, "pattern": "x", "project": "p" }));
             let now = crate::reader::read(kind, &s, &ctx).unwrap();
