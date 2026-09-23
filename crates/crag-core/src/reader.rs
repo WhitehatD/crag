@@ -330,7 +330,7 @@ fn exists_exact(base: &Path, rel: &str) -> Option<bool> {
 /// A file or directory exists. The reply is which of the two it is — the one
 /// fact about an existing path that can change without it disappearing.
 pub fn path(spec: &Spec, ctx: &ExecContext) -> CheckResult {
-    let Some(raw) = spec.non_empty("path") else {
+    let Some(raw) = spec_path(spec) else {
         return CheckResult::unreachable("path".into(), "spec has no path");
     };
     let receipt_for = |p: &Path| format!("path {}", receipt_path(p));
@@ -362,6 +362,30 @@ enum FileRead {
     Unreadable(String),
 }
 
+/// A file's bytes as the readers see them: at most [`FILE_READ_CAP`] of
+/// them, and when the file is longer, only up to the last whole line before
+/// the cap — a line cut in two would be read as a line that says something
+/// else (`n = 12345` as `n = 12`). Lossy, deliberately: a reader must answer
+/// about a file with one bad byte in it, and U+FFFD is stable, so the reply
+/// stays diffable. Shared by the present and the past readers.
+pub(crate) fn capped_text(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, bool) {
+    if bytes.len() <= FILE_READ_CAP {
+        return (String::from_utf8_lossy(bytes), false);
+    }
+    let head = &bytes[..FILE_READ_CAP];
+    let whole = head
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(&head[..0], |i| &head[..=i]);
+    (String::from_utf8_lossy(whole), true)
+}
+
+/// The path a spec addresses, as every reader — present and past — takes it:
+/// surrounding whitespace is not part of a path.
+pub(crate) fn spec_path(spec: &Spec) -> Option<&str> {
+    spec.non_empty("path")
+}
+
 fn read_file(path: &Path) -> FileRead {
     if !path.exists() {
         return FileRead::Missing;
@@ -372,13 +396,9 @@ fn read_file(path: &Path) -> FileRead {
     match std::fs::read(path) {
         Err(e) => FileRead::Unreadable(e.to_string()),
         Ok(bytes) => {
-            let truncated = bytes.len() > FILE_READ_CAP;
-            let slice = &bytes[..bytes.len().min(FILE_READ_CAP)];
-            // Lossy, deliberately: a reader must be able to answer a question
-            // about a file with one bad byte in it. Undecodable bytes become
-            // U+FFFD, which is stable, so the reply stays diffable.
+            let (text, truncated) = capped_text(&bytes);
             FileRead::Text {
-                text: String::from_utf8_lossy(slice).into_owned(),
+                text: text.into_owned(),
                 truncated,
             }
         }
@@ -386,7 +406,7 @@ fn read_file(path: &Path) -> FileRead {
 }
 
 pub fn file_contains(spec: &Spec, ctx: &ExecContext) -> CheckResult {
-    let Some(raw) = spec.str("path") else {
+    let Some(raw) = spec_path(spec) else {
         return CheckResult::unreachable("file_contains".into(), "spec has no path");
     };
     let receipt_for = |p: &Path| {
@@ -467,7 +487,7 @@ pub(crate) fn contains_in(
 // ---------------------------------------------------------------------------
 
 pub fn config_key(spec: &Spec, ctx: &ExecContext) -> CheckResult {
-    let raw = spec.str("path").unwrap_or_default();
+    let raw = spec_path(spec).unwrap_or_default();
     let key = spec.str("key").unwrap_or_default();
     let receipt_for = |p: &Path| format!("config_key {}:{}", receipt_path(p), key);
     let path = match locate(raw, spec, ctx) {
@@ -873,7 +893,38 @@ mod tests {
             "path": path.to_string_lossy(), "key": "tool.version"
         }));
         let r = config_key(&s, &ctx);
+        let _ = fs::remove_dir_all(&d);
         assert_eq!(r.outcome, Outcome::Unreachable, "{r:?}");
+    }
+
+    #[test]
+    fn a_line_cut_by_the_read_cap_is_never_read_as_a_shorter_line() {
+        // Each file puts the read cap in the middle of `12345`, so the text
+        // read ends in `... = 12` / `...: 12`.
+        let d = tmpdir("line-cut");
+        let roots = no_roots();
+        let ctx = ExecContext {
+            resolve_root: &roots,
+        };
+        for (name, key, head, value_line) in [
+            ("cfg.toml", "tail.n", "[tail]\n", "n = 12345\n"),
+            ("cfg.yaml", "n", "", "n: 12345\n"),
+            ("app.env", "N", "", "N=12345\n"),
+        ] {
+            let cut_at = head.len() + value_line.find("345").unwrap();
+            let mut text = "#".repeat(FILE_READ_CAP - cut_at - 1);
+            text.push('\n');
+            text.push_str(head);
+            text.push_str(value_line);
+            let path = d.join(name);
+            fs::write(&path, &text).unwrap();
+            let s = Spec(serde_json::json!({
+                "path": path.to_string_lossy(), "key": key, "equals": "12345",
+            }));
+            let r = config_key(&s, &ctx);
+            assert_ne!(r.reply.as_deref(), Some("12"), "{name}: {r:?}");
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

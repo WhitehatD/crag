@@ -159,7 +159,7 @@ pub fn at(commit: &str, prefix: &str, rel: &str) -> String {
 /// The repo-relative path a spec reads, when it reads one inside the
 /// repository.
 pub fn target(spec: &Spec) -> Option<String> {
-    relative(spec.non_empty("path")?)
+    Some(relative(crate::reader::spec_path(spec)?)?.0)
 }
 
 /// What `spec` read at `commit` in the repository at `repo`, or `None` when
@@ -184,7 +184,7 @@ pub fn read_many(
     if !kind.reads_the_past() {
         return None;
     }
-    let rel = target(spec)?;
+    let (rel, directory) = relative(crate::reader::spec_path(spec)?)?;
     let rel = rel.as_str();
     let prefix = prefix(repo)?;
     let mut names = Vec::with_capacity(commits.len() * 2);
@@ -199,17 +199,32 @@ pub fn read_many(
             .iter()
             .zip(found.chunks(2))
             .map(|(c, pair)| {
-                (pair[0] != Object::Missing).then(|| answer(kind, spec, rel, c, &pair[1]))
+                (pair[0] != Object::Missing)
+                    .then(|| answer(kind, spec, rel, directory, c, &pair[1]))
             })
             .collect(),
     )
 }
 
 /// The reading of `object`, found for `rel` at `commit`.
-fn answer(kind: Kind, spec: &Spec, rel: &str, commit: &str, object: &Object) -> CheckResult {
+///
+/// `directory` is whether the path was written with a trailing separator,
+/// which names a directory: a file there is not what it names, as the live
+/// reader and git both answer.
+fn answer(
+    kind: Kind,
+    spec: &Spec,
+    rel: &str,
+    directory: bool,
+    commit: &str,
+    object: &Object,
+) -> CheckResult {
     let receipt = format!("{} {rel} @ {}", kind.as_str(), short(commit));
     match (kind, object) {
         (_, Object::Missing) => CheckResult::absent(receipt, "not present at that commit"),
+        (_, Object::Blob(_)) if directory => {
+            CheckResult::absent(receipt, "not a directory at that commit")
+        }
         (Kind::Path, Object::Tree) => CheckResult::reply("directory".into(), receipt, None),
         (Kind::Path, Object::Blob(_)) => CheckResult::reply("file".into(), receipt, None),
         (_, Object::Tree) => CheckResult::unreachable(receipt, "target is a directory"),
@@ -229,11 +244,7 @@ fn answer(kind: Kind, spec: &Spec, rel: &str, commit: &str, object: &Object) -> 
 }
 
 fn capped(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, bool) {
-    let cap = crate::reader::FILE_READ_CAP;
-    (
-        String::from_utf8_lossy(&bytes[..bytes.len().min(cap)]),
-        bytes.len() > cap,
-    )
+    crate::reader::capped_text(bytes)
 }
 
 /// A repo-relative path in git's spelling, or `None` for a path that names
@@ -241,25 +252,27 @@ fn capped(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, bool) {
 /// out through `..`) or holds a control character — git reads object names
 /// one per line, so a newline in a path would make it read another name.
 ///
-/// Spelled as git spells it: `.` components and repeated or trailing
-/// separators are dropped, so `src/./tool.js` and `src//tool.js` name the
-/// object the live reader opens for them.
-fn relative(raw: &str) -> Option<String> {
+/// Spelled as git spells it: `.` components and repeated separators are
+/// dropped, so `src/./tool.js` and `src//tool.js` name the object the live
+/// reader opens for them. A trailing separator is kept as meaning — the path
+/// names a directory — and returned beside the path. Separators are the ones
+/// this platform's live reader splits on: `/` everywhere, and `\` on Windows.
+fn relative(raw: &str) -> Option<(String, bool)> {
+    let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
     let b = raw.as_bytes();
-    let absolute = raw.starts_with('/')
-        || raw.starts_with('\\')
-        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+    let absolute =
+        raw.starts_with(is_sep) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
     if absolute || raw.chars().any(char::is_control) {
         return None;
     }
     let parts: Vec<&str> = raw
-        .split(['/', '\\'])
+        .split(is_sep)
         .filter(|c| !c.is_empty() && *c != ".")
         .collect();
     if parts.is_empty() || parts.contains(&"..") {
         return None;
     }
-    Some(parts.join("/"))
+    Some((parts.join("/"), raw.ends_with(is_sep)))
 }
 
 pub(crate) fn short(commit: &str) -> String {
@@ -418,6 +431,35 @@ mod tests {
             let s = spec(serde_json::json!({ "path": raw }));
             let r = read_at(&dir, &c, Kind::Path, &s).unwrap();
             assert_eq!(r.reply.as_deref(), Some("file"), "{raw}");
+        }
+    }
+
+    #[test]
+    fn past_and_present_read_every_spelling_of_a_path_alike() {
+        let dir = repo("alike");
+        std::fs::write(dir.join("src/tool.js"), "x\n").unwrap();
+        let c = commit(&dir, "add");
+        let resolve = |_: &str| Some(dir.clone());
+        let ctx = crate::reader::ExecContext {
+            resolve_root: &resolve,
+        };
+        for (kind, raw) in [
+            (Kind::Path, "src/tool.js/"),
+            (Kind::Path, "src/"),
+            (Kind::Path, " src/tool.js "),
+            (Kind::FileContains, "src/tool.js "),
+            (Kind::FileContains, " src/tool.js"),
+            (Kind::FileContains, "src/tool.js/"),
+            (Kind::FileContains, "src//./tool.js"),
+        ] {
+            let s = spec(serde_json::json!({ "path": raw, "pattern": "x", "project": "p" }));
+            let now = crate::reader::read(kind, &s, &ctx).unwrap();
+            let then = read_at(&dir, &c, kind, &s).unwrap();
+            assert_eq!(
+                then.outcome, now.outcome,
+                "{kind:?} {raw:?}: {now:?} vs {then:?}"
+            );
+            assert_eq!(then.reply, now.reply, "{kind:?} {raw:?}");
         }
     }
 

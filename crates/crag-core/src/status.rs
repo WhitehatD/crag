@@ -197,7 +197,7 @@ pub fn render(entries: &[Entry], checked: &str, head: &str) -> String {
     if stale.is_empty() && violated.is_empty() && unproven.is_empty() && judged.is_empty() {
         if elsewhere > 0 {
             out.push_str(&format!(
-                "\nNOT ANSWERED HERE — {elsewhere} rule(s) about another machine.\n"
+                "\nNOT ANSWERED HERE — {elsewhere} rule(s) this machine cannot read.\n"
             ));
         }
         return out;
@@ -238,7 +238,7 @@ pub fn render(entries: &[Entry], checked: &str, head: &str) -> String {
     }
     if elsewhere > 0 {
         out.push_str(&format!(
-            "\nNOT ANSWERED HERE — {elsewhere} rule(s) about another machine.\n"
+            "\nNOT ANSWERED HERE — {elsewhere} rule(s) this machine cannot read.\n"
         ));
     }
     out

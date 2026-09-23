@@ -128,8 +128,11 @@ pub fn corroborate(
         },
         other => {
             let at = short(&commit);
+            // The reading says which was missing: the file, or only the key
+            // in a file that was there.
+            let key_missing = then.reason == "key not present";
             let found = match (other, kind) {
-                (Verdict::Gone, Kind::ConfigKey) => format!(
+                (Verdict::Gone, Kind::ConfigKey) if key_missing => format!(
                     "{} had no key {} at {at}",
                     target(spec),
                     spec.str("key").unwrap_or_default()
@@ -343,6 +346,33 @@ mod tests {
             Corroboration::DidNotHoldThen { found, .. } => {
                 assert!(
                     found.starts_with("package.json had no key type at"),
+                    "{found}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_config_file_missing_when_its_rule_was_written_is_named_as_a_missing_file() {
+        let dir = rotted_repo("config-file-missing");
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "# Rules\nthe entry point is bin/tool.js\nnode is pinned\n",
+        )
+        .unwrap();
+        commit_all(&dir, "config rule, no config file yet");
+        let out = corroborate(
+            &dir,
+            "AGENTS.md",
+            "node is pinned",
+            Kind::ConfigKey,
+            &Spec(serde_json::json!({"path": "engines.toml", "key": "node"})),
+        );
+        match out {
+            Corroboration::DidNotHoldThen { found, .. } => {
+                assert!(
+                    found.starts_with("engines.toml did not exist at"),
                     "{found}"
                 )
             }
