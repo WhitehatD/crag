@@ -3465,6 +3465,96 @@ mod tests {
         assert_eq!(both["ok"], false, "{both}");
     }
 
+    /// The whole path on real content: note `CRAG_COVERAGE_NOTE` (default
+    /// 5108, a long handoff) of the ledger copy at `CRAG_COVERAGE_DB` is
+    /// listed, crag answers its structural lines, every other line is
+    /// answered `uncheckable` ("dry run"), and the coverage is printed.
+    /// Run on a COPY only: it writes.
+    ///
+    /// `CRAG_COVERAGE_DB=<copy> cargo test -p crag a_real_note -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "needs a copy of a real ledger in CRAG_COVERAGE_DB"]
+    async fn a_real_note_is_proposed_end_to_end_on_a_ledger_copy() {
+        let db = PathBuf::from(std::env::var("CRAG_COVERAGE_DB").expect("CRAG_COVERAGE_DB"));
+        let note: i64 = std::env::var("CRAG_COVERAGE_NOTE")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(5108);
+        let app = build(db.clone(), None).unwrap();
+        let live_before = live_checks(&db, note);
+
+        let listed = post(&app, "/propose", serde_json::json!({ "source_id": note })).await;
+        assert_eq!(listed["ok"], true, "{listed}");
+        assert!(
+            listed.get("coverage").is_none(),
+            "already proposed: {listed}"
+        );
+        let sections = listed["sections"].as_array().unwrap();
+        let lines: usize = sections
+            .iter()
+            .map(|s| s["lines"].as_array().unwrap().len())
+            .sum();
+        let auto: usize = sections
+            .iter()
+            .map(|s| s["structural_by_crag"].as_array().unwrap().len())
+            .sum();
+        let owed: usize = sections
+            .iter()
+            .map(|s| s["owed"].as_array().unwrap().len())
+            .sum();
+        println!(
+            "note #{note}: {} section(s), {lines} line(s); crag answers {auto} structural, \
+             {owed} owed to the agent",
+            sections.len()
+        );
+        assert_eq!(auto + owed, lines);
+
+        let mut last = serde_json::Value::Null;
+        for s in sections {
+            let verdicts: Vec<serde_json::Value> = s["owed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| serde_json::json!({ "line": o["line"], "reason": "uncheckable", "why": "dry run" }))
+                .collect();
+            let r = post(
+                &app,
+                "/propose",
+                serde_json::json!({ "source_id": note, "section": s["hash"], "verdicts": verdicts }),
+            )
+            .await;
+            assert_eq!(r["ok"], true, "{r}");
+            last = r["coverage"].clone();
+        }
+        println!("coverage after the last section: {last}");
+        assert_eq!(last["lines_owed"].as_u64(), Some(lines as u64));
+        assert_eq!(last["lines_answered"], last["lines_owed"]);
+        assert_eq!(last["uncheckable"].as_u64(), Some(owed as u64));
+
+        let again = post(&app, "/propose", serde_json::json!({ "source_id": note })).await;
+        assert_eq!(again["coverage"], last, "{again}");
+        assert!(again["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["needs_extraction"] == false));
+        // Proposing a story retires nothing it never placed on a line.
+        let live = live_checks(&db, note);
+        println!("live checks on #{note}: {live_before} before, {live} after");
+        assert_eq!(live, live_before);
+    }
+
+    fn live_checks(db: &Path, note: i64) -> i64 {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM checks WHERE insight_id = ?1 AND retired_at IS NULL",
+                [note],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
     fn git(dir: &Path, args: &[&str]) {
         let ok = std::process::Command::new("git")
             .args(args)
