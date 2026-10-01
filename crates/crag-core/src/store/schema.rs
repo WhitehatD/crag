@@ -615,7 +615,12 @@ CREATE TABLE IF NOT EXISTS checks (
     proposition_fp    TEXT    NOT NULL,
     kind              TEXT    NOT NULL,
     spec_json         TEXT    NOT NULL,
+    -- What a `judged` check's answer depends on, as its author declared it;
+    -- '[]' for every kind crag reads, whose surface is derived from the spec.
     reads_json        TEXT    NOT NULL,
+    -- The git-trigger index key: what the check reads, derived at admission
+    -- from its kind, spec and note's project (`file:<repo anchor>:<relative
+    -- path>` for a file read). Never supplied by the agent, never shown to it.
     substrate_fp      TEXT,
     authored_by       TEXT    NOT NULL DEFAULT 'agent',
     trust             TEXT    NOT NULL DEFAULT 'unproven',
