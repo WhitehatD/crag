@@ -8,6 +8,7 @@ pub mod ask;
 pub mod record;
 pub mod schema;
 
+use crate::identity::author::derive_reads;
 use crate::reply::{Outcome, PreviousResult, State};
 use crate::spec::{Kind, Spec};
 use anyhow::{Context, Result};
@@ -26,11 +27,16 @@ pub struct Check {
     pub kind: Kind,
     pub spec: Spec,
     pub retired_at: Option<String>,
-    /// The read surface as fingerprinted when this check was authored.
+    /// The git-trigger index key: what the check reads, fingerprinted at
+    /// admission from its kind, its spec and its note's project (a file read
+    /// as `file:<repo anchor>:<relative path>`). Derived, never supplied by
+    /// the agent, and never shown to it.
     pub substrate_fp: Option<String>,
-    /// What the answer depends on. `reads[0]` is the repository or project
-    /// reference for a repo-level check; the tail is its narrowing.
-    pub reads: Vec<String>,
+    /// `checks.reads_json` as stored: what a `judged` check's answer depends
+    /// on, declared by the agent who wrote it. Empty for every kind crag
+    /// reads, whose surface comes from its spec — read it through
+    /// [`Check::reads`], never directly.
+    pub declared_reads: Vec<String>,
     /// `"trusted"` once a reading crag took held — at birth, at the commit
     /// its line was written in, or since — or from birth for a prohibition
     /// ([`crate::store::record::raise_trust_if_held`]). `"unproven"`
@@ -41,6 +47,23 @@ pub struct Check {
 impl Check {
     pub fn is_retired(&self) -> bool {
         self.retired_at.is_some()
+    }
+
+    /// What the answer depends on. For a kind crag reads, derived from the
+    /// spec ([`derive_reads`]) — `reads[0]` is the repository or project
+    /// reference for a repo-level check, the tail its narrowing. For `judged`,
+    /// what the agent declared when it wrote the check.
+    pub fn reads(&self) -> Vec<String> {
+        match self.kind {
+            Kind::Path
+            | Kind::FileContains
+            | Kind::ConfigKey
+            | Kind::GitHistory
+            | Kind::Port
+            | Kind::Http
+            | Kind::Session => derive_reads(self.kind, &self.spec).unwrap_or_default(),
+            Kind::Judged => self.declared_reads.clone(),
+        }
     }
 
     /// What the agent runs to answer this check: the spec's `command`, for a
@@ -249,7 +272,7 @@ impl CheckRow {
             spec,
             retired_at: self.retired_at,
             substrate_fp: self.substrate_fp,
-            reads: serde_json::from_str(&self.reads_json).unwrap_or_default(),
+            declared_reads: serde_json::from_str(&self.reads_json).unwrap_or_default(),
             trust: self.trust,
         })
     }
@@ -874,6 +897,65 @@ mod tests {
         assert_ne!(l_both_other, l_both_here);
         assert_eq!(by(both).shown_lane, Some(l_both_here));
         assert_eq!(by(both).latest.clone().unwrap().state, Some(State::Changed));
+    }
+
+    #[test]
+    fn a_readable_check_reads_its_spec_and_a_judged_check_what_it_declared() {
+        use crate::recall::{attach, save_note, CheckDraft};
+        let (db, write) = ledger("reads");
+        let note = save_note(&write, "a note", Some("crag"), "decision", None, None).unwrap();
+        let contains = attach(
+            &write,
+            note,
+            &CheckDraft {
+                claim: "a.rs says x".into(),
+                kind: Kind::FileContains,
+                spec: Spec(serde_json::json!({"path": "src/a.rs", "pattern": "x"})),
+                label: None,
+                // Ignored for a kind crag reads: its spec names what it reads.
+                reads: vec!["somewhere/else".into()],
+            },
+            &|_| None,
+            None,
+        )
+        .unwrap();
+        let judged = attach(
+            &write,
+            note,
+            &CheckDraft {
+                claim: "the suite passes".into(),
+                kind: Kind::Judged,
+                spec: Spec(serde_json::json!({"command": "cargo test"})),
+                label: None,
+                reads: vec!["crates/".into()],
+            },
+            &|_| None,
+            None,
+        )
+        .unwrap();
+        let stored = |id: i64| -> String {
+            write
+                .query_row("SELECT reads_json FROM checks WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(stored(contains), "[]", "nothing stored for a readable kind");
+        assert_eq!(stored(judged), r#"["crates/"]"#);
+
+        let store = Store::open_readonly(&db).unwrap();
+        let by = |id: i64| {
+            store
+                .live_checks_for(note)
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id == id)
+                .unwrap()
+        };
+        assert_eq!(by(contains).reads(), vec!["src/a.rs".to_string()]);
+        assert_eq!(by(judged).reads(), vec!["crates/".to_string()]);
+        assert_eq!(by(judged).command(), Some("cargo test"));
+        assert_eq!(by(contains).command(), None);
     }
 
     #[test]

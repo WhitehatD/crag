@@ -58,7 +58,8 @@ pub struct CheckDraft {
     pub kind: Kind,
     pub spec: Spec,
     pub label: Option<String>,
-    /// Required for the two kinds crag cannot ask, ignored for the five it can.
+    /// What a `judged` check's answer depends on: required for it, ignored
+    /// for every kind crag reads, whose surface its spec names.
     pub reads: Vec<String>,
 }
 
@@ -202,27 +203,36 @@ pub fn attach(
             .map_err(|e| anyhow::anyhow!("session spec: {e}"))?;
     }
 
-    let reads = match derive_reads(draft.kind, &spec) {
-        Some(reads) => reads,
-        None => {
-            // The gate that decides when these are asked again has nothing else
-            // to compare, so the surface must be declared. This costs the
-            // check, never the note.
-            let declared: Vec<String> = draft
-                .reads
-                .iter()
-                .map(|r| r.trim().to_string())
-                .filter(|r| !r.is_empty())
-                .collect();
-            if declared.is_empty() {
-                bail!(
-                    "'{}' checks must declare 'reads' explicitly — crag cannot read this kind \
-                     itself, so there is nothing to derive a read surface from",
-                    draft.kind.as_str()
-                );
-            }
-            declared
+    // What the check depends on. For a kind crag reads it is derived from the
+    // spec — here for the fingerprint, and by `Check::reads` whenever it is
+    // needed — so nothing is stored for it. A `judged` check has nothing to
+    // derive it FROM: the gate that decides when it is asked again has
+    // nothing else to compare, so the agent declares it, and that list is the
+    // only one stored. A missing one costs the check, never the note.
+    let (reads, stored_reads) = if draft.kind.is_readable() {
+        let Some(derived) = derive_reads(draft.kind, &spec) else {
+            bail!(
+                "'{}' spec names nothing to read — crag derives what this kind reads \
+                 from its spec",
+                draft.kind.as_str()
+            );
+        };
+        (derived, Vec::new())
+    } else {
+        let declared: Vec<String> = draft
+            .reads
+            .iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .collect();
+        if declared.is_empty() {
+            bail!(
+                "'{}' checks must declare 'reads' explicitly — crag cannot read this kind \
+                 itself, so there is nothing to derive a read surface from",
+                draft.kind.as_str()
+            );
         }
+        (declared.clone(), declared)
     };
 
     let substrate_fp = match draft.kind {
@@ -261,7 +271,7 @@ pub fn attach(
             proposition_fp(&draft.claim),
             draft.kind.as_str(),
             serde_json::to_string(&spec.0)?,
-            serde_json::to_string(&reads)?,
+            serde_json::to_string(&stored_reads)?,
             substrate_fp,
             crate::store::record::trust_at_birth(&spec),
             replaces,

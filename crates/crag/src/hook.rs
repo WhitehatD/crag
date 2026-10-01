@@ -708,7 +708,7 @@ fn reconcile_digest(
                     .map(crag_core::parse_surface)
                     .is_some_and(|s| repo.changeset.selects(&s, check_project.as_deref()))
             } else if check.kind == crag_core::Kind::GitHistory {
-                repo.changeset.repo_check_selects(&check.reads)
+                repo.changeset.repo_check_selects(&check.reads())
             } else {
                 false
             };
@@ -864,7 +864,7 @@ fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
                 .map(|c| c.root.clone())
         });
         let target_changed =
-            root.is_some_and(|r| reads_changed_since(&r, &check.reads, &answered_at));
+            root.is_some_and(|r| reads_changed_since(&r, &check.reads(), &answered_at));
         if let Some(why) = due(&check.spec, age_days, target_changed) {
             owed.push((check.id, check.asks.clone(), why, command));
         }

@@ -55,13 +55,23 @@ const MIGRATIONS: &[Migration] = &[
     (12, "one_judged_kind", one_judged_kind),
 ];
 
-/// One kind the agent answers: every `command_output` check becomes `judged`.
-/// Its spec already names the `command` the agent runs and stays as it is; a
-/// row whose spec names none is a judged question like any other.
+/// One kind the agent answers, and `reads_json` stored only for it.
+///
+/// Every `command_output` check becomes `judged`. Its spec already names the
+/// `command` the agent runs and stays as it is; a row whose spec names none is
+/// a judged question like any other.
+///
+/// `reads_json` is cleared to `[]` for every kind crag reads: what those
+/// depend on is derived from the spec whenever it is needed
+/// ([`crate::store::Check::reads`]), so the stored copy only restated it. A
+/// `judged` check keeps what its author declared — nothing else says it.
 fn one_judged_kind(conn: &Connection) -> Result<()> {
-    conn.execute(
-        "UPDATE checks SET kind = 'judged' WHERE kind = 'command_output'",
-        [],
+    conn.execute_batch(
+        "UPDATE checks SET kind = 'judged' WHERE kind = 'command_output';
+         UPDATE checks SET reads_json = '[]'
+          WHERE reads_json != '[]'
+            AND kind IN ('path', 'file_contains', 'config_key', 'git_history',
+                         'port', 'http', 'session');",
     )?;
     Ok(())
 }
@@ -1679,7 +1689,7 @@ mod tests {
     }
 
     #[test]
-    fn the_one_judged_kind_migration_rewrites_command_output_and_nothing_else() {
+    fn the_one_judged_kind_migration_rewrites_command_output_and_clears_derived_reads() {
         let conn = version_zero_ledger();
         let before: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 < 12).collect();
         migrate(&conn, &before).unwrap();
@@ -1740,6 +1750,23 @@ mod tests {
                 "SELECT COUNT(*) FROM checks WHERE spec_json LIKE '%cargo test%'"
             ),
             spec_before
+        );
+        let reads_of = |id: i64| -> String {
+            conn.query_row("SELECT reads_json FROM checks WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            reads_of(1),
+            r#"["crates/"]"#,
+            "a judged check keeps its reads"
+        );
+        assert_eq!(reads_of(4), r#"["src/errors/"]"#);
+        assert_eq!(
+            reads_of(5),
+            "[]",
+            "a readable kind's reads come from its spec"
         );
     }
 
