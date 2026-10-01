@@ -1431,7 +1431,7 @@ mod tests {
         assert!(cut_feedback.contains("TRUNCATED"));
     }
 
-    /// A ledger of its own per test, same pattern as store.rs's tests: tests
+    /// A ledger of its own per test, same pattern as store/mod.rs's tests: tests
     /// run in parallel threads of one process, so a shared path lets one
     /// test's rows leak into another's count.
     fn never_answered_ledger(tag: &str) -> PathBuf {

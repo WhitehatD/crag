@@ -14,17 +14,36 @@
 //! * it never decides a judgment — that is the agent's; crag owns no model
 //! * it never weighs anything: every verdict is the table in THE-LOOP §3
 
-pub mod harness;
-pub mod identity;
-pub mod instruction;
-pub mod paths;
-pub mod read;
-pub mod recall;
-pub mod repair;
+// What a check asks, the text it belongs to, and what one read produced.
 pub mod reply;
 pub mod source;
 pub mod spec;
+
+// How crag looks at the world: files, config, git, the past, ports, http,
+// and the tool log a session left behind.
+pub mod read;
+
+// The ledger: its shape, its queries, and the one way an answer is written.
 pub mod store;
+
+// Notes, recall by words and by meaning, and what is due.
+pub mod recall;
+
+// The instruction-file loop: find, split, propose, corroborate, explain,
+// the status block, and the manifest CI reads.
+pub mod instruction;
+
+// Who answers, what a check is about, and what moved since crag last looked.
+pub mod identity;
+
+// Whether the harness attachment is still being called.
+pub mod harness;
+
+// What a ledger may need repaired: schema nothing reads, leaked markup.
+pub mod repair;
+
+// The one spelling of a path.
+pub mod paths;
 
 pub use identity::author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
 pub use identity::trigger::{parse_surface, ChangeSet, Surface};

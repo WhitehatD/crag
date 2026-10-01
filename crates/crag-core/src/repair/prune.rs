@@ -4,7 +4,7 @@
 //! builds into an empty ledger, read back out of that ledger's own
 //! `sqlite_master` and `PRAGMA table_info`. A table, column, index, trigger or
 //! view the target carries and a fresh ledger does not is dead. Adding a
-//! column to `schema.rs` therefore moves it into the keep set with no second
+//! column to `store/schema.rs` therefore moves it into the keep set with no second
 //! edit, and there is no list here that can fall behind it.
 //!
 //! Two things in a target are never candidates:
