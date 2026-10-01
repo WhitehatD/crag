@@ -34,7 +34,7 @@ pub type Migration = (u32, &'static str, fn(&Connection) -> Result<()>);
 /// ledger's recorded version. A number is never reused and an entry is never
 /// edited after it ships: a ledger at version N has run exactly entries 1..=N
 /// as they were when it ran them.
-const MIGRATIONS: &[Migration] = &[(1, "sources", sources)];
+const MIGRATIONS: &[Migration] = &[(1, "sources", sources), (3, "embeddings", embeddings)];
 
 /// Every row of `insights` is a source with an origin. A note is a `ledger`
 /// source; the rows that stood for instruction files become `repo` sources
@@ -48,6 +48,22 @@ fn sources(conn: &Connection) -> Result<()> {
           WHERE type = 'instruction_file';
          CREATE INDEX IF NOT EXISTS idx_sources_repo
              ON insights (project, path) WHERE origin = 'repo';",
+    )?;
+    Ok(())
+}
+
+/// One vector per ledger source, from one named model, for recall by meaning
+/// ([`crate::embed`]). `vector` is `dims` little-endian `f32`s. Rows from a
+/// model other than the one a build reads are ignored and embedded again.
+fn embeddings(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS source_embeddings (
+             source_id INTEGER PRIMARY KEY,
+             model     TEXT    NOT NULL,
+             dims      INTEGER NOT NULL,
+             vector    BLOB    NOT NULL,
+             at        TEXT    NOT NULL
+         );",
     )?;
     Ok(())
 }
@@ -384,6 +400,7 @@ mod tests {
                 "insights",
                 "insights_fts",
                 "session_meta",
+                "source_embeddings",
                 "tool_calls",
                 "working_set",
             ]

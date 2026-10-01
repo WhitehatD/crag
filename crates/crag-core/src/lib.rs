@@ -19,6 +19,7 @@ pub mod author;
 pub mod cause;
 pub mod config;
 pub mod corroborate;
+pub mod embed;
 pub mod files;
 pub mod identity;
 pub mod manifest;

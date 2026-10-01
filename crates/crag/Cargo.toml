@@ -27,8 +27,14 @@ pkg-fmt = "tgz"
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
 pkg-fmt = "zip"
 
+[features]
+default = ["embed"]
+# Passed through to crag-core: `--no-default-features` builds a crag whose
+# recall is full-text only.
+embed = ["crag-core/embed"]
+
 [dependencies]
-crag-core = { path = "../crag-core" }
+crag-core = { path = "../crag-core", default-features = false }
 anyhow.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
