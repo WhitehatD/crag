@@ -131,6 +131,11 @@ pub struct Dialect {
     /// that is not known: a partial log would make every `never` rule hold
     /// over the calls it happened to miss, so such a harness logs nothing.
     pub arguments_at: &'static [&'static str],
+    /// Where a session start says why the session started — `startup`,
+    /// `resume`, `clear`, `compact`. A `resume` is when a harness may hand
+    /// one conversation a second id (see `hook::link_resumed`). EMPTY where
+    /// not known.
+    pub start_source_at: &'static [&'static str],
     /// Fields whose PRESENCE identifies this harness when nothing said which
     /// one is speaking.
     ///
@@ -193,6 +198,7 @@ impl Harness {
                 // arguments are the `tool_input` object itself.
                 command_at: &["tool_input.command"],
                 arguments_at: &["tool_input"],
+                start_source_at: &["source"],
                 // The fallback: recognised by having none of the others'
                 // distinguishing fields, never by a field of its own.
                 detect_by: &[],
@@ -245,6 +251,8 @@ impl Harness {
                 // so the tool log is whole.
                 command_at: &["tool_input.command"],
                 arguments_at: &["tool_input"],
+                // Codex's SessionStart names its source as Claude Code's does.
+                start_source_at: &["source"],
                 detect_by: &["turn_id"],
             },
             Harness::Cursor => Dialect {
@@ -279,6 +287,7 @@ impl Harness {
                 // reads — so it is not a tool log.
                 command_at: &[],
                 arguments_at: &[],
+                start_source_at: &[],
                 detect_by: &["workspace_roots", "conversation_id"],
             },
         }
@@ -378,6 +387,11 @@ pub struct Incoming {
     /// This call, as the tool log records it — `Some` only when the harness
     /// declares where a call's arguments ride and this payload carries them.
     pub call: Option<LoggedCall>,
+    /// A shell call's command line, when this payload carries one.
+    pub command: Option<String>,
+    /// Why a session started (`startup`, `resume`, …), at a session start
+    /// whose harness declares it.
+    pub start_source: Option<String>,
 }
 
 /// One tool call as the tool log records it.
@@ -498,6 +512,9 @@ pub fn normalize(harness: Harness, v: &Value) -> Incoming {
         tool,
         project: first(v, d.project_at),
         call,
+        // A patch's text is not a command line; its files are in `touched`.
+        command: first(v, d.command_at).filter(|_| patched.is_none()),
+        start_source: first(v, d.start_source_at),
     }
 }
 
@@ -1183,6 +1200,7 @@ mod tests {
                 d.tool_at,
                 d.command_at,
                 d.arguments_at,
+                d.start_source_at,
             ];
             for field in all.iter().flat_map(|g| g.iter()) {
                 assert!(!field.is_empty(), "{}: empty field name", d.name);

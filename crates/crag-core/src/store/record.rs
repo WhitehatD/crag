@@ -180,10 +180,15 @@ pub fn utcnow_iso() -> String {
 /// The [`utcnow_iso`] form of the instant `days` before now — a cutoff that
 /// compares lexically against stored timestamps.
 pub fn utc_iso_days_ago(days: u64) -> String {
+    utc_iso_seconds_ago(days * 86_400)
+}
+
+/// The [`utcnow_iso`] form of the instant `seconds` before now, to the second.
+pub fn utc_iso_seconds_ago(seconds: u64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    let secs = now.as_secs().saturating_sub(days * 86_400) as i64;
+    let secs = now.as_secs().saturating_sub(seconds) as i64;
     let (y, mo, d, h, mi, s) = civil_from_unix(secs);
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.000000+00:00")
 }

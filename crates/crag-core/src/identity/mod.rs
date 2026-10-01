@@ -74,6 +74,26 @@ pub fn git_toplevel(path: &Path) -> Option<PathBuf> {
     (!top.is_empty()).then(|| resolved(Path::new(top)))
 }
 
+/// The main working tree of the repository `repo` is a working tree of: the
+/// directory holding git's common directory. For the main checkout that is
+/// `repo` itself; for a linked worktree (`git worktree add`) it is the
+/// checkout the worktree was added from. `None` when git cannot say, or the
+/// common directory is not a `.git` inside a working tree (a bare repository).
+pub fn main_worktree(repo: &Path) -> Option<PathBuf> {
+    if !repo.exists() {
+        return None;
+    }
+    let out = crate::read::git::stdout(
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        repo,
+    )?;
+    let common = PathBuf::from(out.lines().next()?.trim());
+    if common.file_name()? != ".git" {
+        return None;
+    }
+    Some(resolved(common.parent()?))
+}
+
 /// An absolute path in one comparable form.
 ///
 /// Windows' `canonicalize` returns a VERBATIM path (`\\?\D:\...`), and the
