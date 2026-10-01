@@ -429,6 +429,7 @@ async fn save(
         }
         _ => None,
     };
+    let session = session_of(&headers);
     let conn = app.write.lock().unwrap();
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
@@ -490,6 +491,12 @@ async fn save(
     // A rejected check costs the check and never the note. Capture is sacred:
     // a memory that refuses to save because one question was malformed is a
     // memory that teaches you not to save.
+    let existed: std::collections::HashSet<i64> = store
+        .live_checks_for(id)
+        .unwrap_or_default()
+        .iter()
+        .map(|c| c.id)
+        .collect();
     let (mut accepted, mut rejected) = (Vec::new(), Vec::new());
     for item in body.checks {
         let claim = item.claim.clone();
@@ -502,11 +509,93 @@ async fn save(
             })),
         }
     }
+    drop(conn);
+
+    // THE-LOOP §5: every new check runs once, now — the read outside the
+    // lock, the record step under it. One whose birth read does not hold is
+    // returned with what was found and the ways out.
+    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
+    let live = store.live_checks_for(id).unwrap_or_default();
+    let mut born_failing = Vec::new();
+    for check in live
+        .iter()
+        .filter(|c| accepted.contains(&c.id) && !existed.contains(&c.id))
+    {
+        if let Some(reading) = crag_core::store::ask::ask(&resolver, check) {
+            let (_, failing) = birth_record(
+                &app,
+                &store,
+                &resolver,
+                &session,
+                crag_core::Origin::Ledger,
+                check,
+                &reading,
+            );
+            born_failing.extend(failing);
+        }
+    }
 
     Json(serde_json::json!({
-        "ok": true, "source_id": id, "accepted": accepted, "rejected": rejected
+        "ok": true, "source_id": id, "accepted": accepted, "rejected": rejected,
+        "born_failing": born_failing,
     }))
     .into_response()
+}
+
+/// Record the birth reading of a check just admitted, and return its verdict
+/// with — when that verdict is not HOLDS — its `born_failing` entry:
+/// `{check_id, claim, found, exits}`.
+fn birth_record(
+    app: &Engine,
+    store: &Store,
+    resolver: &crag_core::CachedRoots<'_>,
+    session: &Session,
+    origin: crag_core::Origin,
+    check: &crag_core::store::Check,
+    reading: &crag_core::CheckResult,
+) -> (crag_core::reply::Verdict, Option<serde_json::Value>) {
+    let recorded = {
+        let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+        crag_core::store::ask::record(store, &conn, resolver, &app.device, check, reading, session)
+            .ok()
+    };
+    let latest = crag_core::PreviousResult {
+        outcome: reading.outcome,
+        reply: reading.reply.clone(),
+        holds: None,
+    };
+    let verdict = crag_core::reply::verdict(
+        check.kind,
+        &check.spec,
+        Some(&latest),
+        recorded.map(|r| r.state),
+    );
+    let failing = (verdict != crag_core::reply::Verdict::Holds).then(|| {
+        serde_json::json!({
+            "check_id": check.id,
+            "claim": check.asks,
+            "found": reading.gist(check.kind, &check.spec),
+            "exits": born_failing_exits(origin, check.source_id, check.id),
+        })
+    });
+    (verdict, failing)
+}
+
+/// The ways out of a check that did not hold at birth: fix the check, say
+/// the claim is stale, or stop asking. A note's check is fixed by a `save`
+/// that replaces it; an instruction file's by proposing its section again,
+/// because `save` refuses a file's source.
+fn born_failing_exits(origin: crag_core::Origin, source_id: i64, check_id: i64) -> String {
+    match origin {
+        crag_core::Origin::Ledger => format!(
+            "fix the check: save(source_id={source_id}, checks:[{{…, replaces: {check_id}}}]) \
+             · the claim is stale: supersede the note · retire({check_id})"
+        ),
+        crag_core::Origin::Repo => format!(
+            "fix the check: propose the section again with the check corrected \
+             · the claim is stale: edit the line · retire({check_id})"
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1303,6 +1392,7 @@ async fn propose(
     let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
     let live = store.live_checks_for(source_id).unwrap_or_default();
     let mut admitted = rejected_lines;
+    let mut born_failing = Vec::new();
     let mut to_corroborate: Vec<(i64, usize, Kind, Spec)> = Vec::new();
     for (id, line, kind, spec) in admit_results {
         let Some(check) = live.iter().find(|c| c.id == id) else {
@@ -1310,26 +1400,17 @@ async fn propose(
         };
         let reading = crag_core::store::ask::ask(&resolver, check);
         let verdict = reading.as_ref().map(|r| {
-            let recorded = {
-                let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-                crag_core::store::ask::record(
-                    &store,
-                    &conn,
-                    &resolver,
-                    &app.device,
-                    check,
-                    r,
-                    &session,
-                )
-                .ok()
-            };
-            let latest = crag_core::PreviousResult {
-                outcome: r.outcome,
-                reply: r.reply.clone(),
-                holds: None,
-            };
-            crag_core::reply::verdict(kind, &spec, Some(&latest), recorded.map(|x| x.state))
-                .as_str()
+            let (verdict, failing) = birth_record(
+                &app,
+                &store,
+                &resolver,
+                &session,
+                crag_core::Origin::Repo,
+                check,
+                r,
+            );
+            born_failing.extend(failing);
+            verdict.as_str()
         });
         admitted.push(serde_json::json!({
             "check_id": id,
@@ -1344,21 +1425,14 @@ async fn propose(
 
     // THE-LOOP §5's Corroborate: find when the rule's line entered the file
     // and read the check at that commit. Shells out to git, so it runs with
-    // no lock held; each finding is stored under the lock.
-    let mut uncorroborated = Vec::new();
+    // no lock held; each finding is stored under the lock, and one that held
+    // raises trust by the same rule as any measured reading.
     for (id, line, kind, spec) in to_corroborate {
         let Some(rule_line) = text.lines().nth(line.saturating_sub(1)) else {
             continue;
         };
         let finding =
             crag_core::instruction::corroborate::corroborate(&root, path, rule_line, kind, &spec);
-        if let crag_core::instruction::corroborate::Corroboration::DidNotHoldThen {
-            found, ..
-        } = &finding
-        {
-            uncorroborated
-                .push(serde_json::json!({ "check_id": id, "line": line, "found": found }));
-        }
         let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
         let _ = crag_core::instruction::corroborate::record(&conn, id, &finding);
     }
@@ -1384,7 +1458,7 @@ async fn propose(
         "ignored": ignored.iter().map(|(id, p)| {
             serde_json::json!({ "check_id": id, "line": p.line })
         }).collect::<Vec<_>>(),
-        "uncorroborated": uncorroborated,
+        "born_failing": born_failing,
         "ambiguous": ambiguous,
         "sections_awaiting_extraction": remaining,
         "status_block_written": block_written,
@@ -1685,6 +1759,75 @@ mod tests {
         .await;
         assert_eq!(new["ok"], true, "{new}");
         assert_eq!(new["site"]["note"], note);
+    }
+
+    #[tokio::test]
+    async fn save_returns_every_new_check_whose_birth_read_did_not_hold() {
+        let Bed { app, file, .. } = bed("save-born-failing");
+        let path = file.to_string_lossy().replace('\\', "/");
+        let missing = format!("{path}.gone");
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "the daemon binds loopback",
+                "checks": [
+                    { "claim": "still says loopback", "kind": "file_contains",
+                      "spec": { "path": path, "pattern": "loopback" } },
+                    { "claim": "says 0.0.0.0", "kind": "file_contains",
+                      "spec": { "path": path, "pattern": "0.0.0.0" } },
+                    { "claim": "the old file is there", "kind": "path",
+                      "spec": { "path": missing } },
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(saved["ok"], true, "{saved}");
+        let note = saved["source_id"].as_i64().unwrap();
+        let ids: Vec<i64> = saved["accepted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        let exits = |id: i64| {
+            format!(
+                "fix the check: save(source_id={note}, checks:[{{…, replaces: {id}}}]) \
+                 · the claim is stale: supersede the note · retire({id})"
+            )
+        };
+        assert_eq!(
+            saved["born_failing"],
+            serde_json::json!([
+                {
+                    "check_id": ids[1],
+                    "claim": "says 0.0.0.0",
+                    "found": format!("not found in {path}: \"0.0.0.0\""),
+                    "exits": exits(ids[1]),
+                },
+                {
+                    "check_id": ids[2],
+                    "claim": "the old file is there",
+                    "found": format!("{missing} does not exist"),
+                    "exits": exits(ids[2]),
+                },
+            ]),
+            "{saved}"
+        );
+
+        // Saving the same claims again admits nothing new and reads nothing.
+        let again = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "source_id": note,
+                "checks": [{ "claim": "says 0.0.0.0", "kind": "file_contains",
+                             "spec": { "path": path, "pattern": "0.0.0.0" } }],
+            }),
+        )
+        .await;
+        assert_eq!(again["accepted"][0], ids[1]);
+        assert_eq!(again["born_failing"], serde_json::json!([]));
     }
 
     #[tokio::test]
@@ -2174,6 +2317,47 @@ mod tests {
         assert_eq!(admitted[0]["verdict"], "holds");
         assert!(resp["kept"].as_array().unwrap().is_empty());
         assert!(resp["retired"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn propose_returns_a_new_check_whose_birth_read_did_not_hold() {
+        let ProposeBed {
+            app, section_hash, ..
+        } = propose_bed("propose-born-failing", agents_md_fixture()).await;
+        let resp = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [
+                    { "line": 1 },
+                    { "line": 2, "checks": [{
+                        "claim": "AGENTS.md has a heading # Nowhere",
+                        "kind": "file_contains",
+                        "spec": { "path": "AGENTS.md", "pattern": "# Nowhere" }
+                    }]},
+                    { "line": 3 }
+                ]
+            }),
+        )
+        .await;
+        assert!(resp["ok"].as_bool().unwrap(), "{resp}");
+        let id = resp["admitted"][0]["check_id"].as_i64().unwrap();
+        assert_eq!(resp["admitted"][0]["verdict"], "changed");
+        assert!(resp.get("uncorroborated").is_none(), "{resp}");
+        assert_eq!(
+            resp["born_failing"],
+            serde_json::json!([{
+                "check_id": id,
+                "claim": "AGENTS.md has a heading # Nowhere",
+                "found": "not found in AGENTS.md: \"# Nowhere\"",
+                "exits": format!(
+                    "fix the check: propose the section again with the check corrected \
+                     · the claim is stale: edit the line · retire({id})"
+                ),
+            }]),
+            "{resp}"
+        );
     }
 
     #[tokio::test]
