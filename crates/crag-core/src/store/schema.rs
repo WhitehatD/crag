@@ -981,12 +981,45 @@ mod tests {
             "SELECT COUNT(*) FROM checks WHERE retired_at IS NULL",
             "SELECT COUNT(*) FROM insights WHERE type = 'instruction_file'",
         ];
+        let lanes = [
+            "SELECT COUNT(*) FROM check_lanes",
+            "SELECT COUNT(*) FROM (SELECT 1 FROM check_lanes
+                                    GROUP BY check_id, device_id HAVING COUNT(*) > 1)",
+            "SELECT COUNT(*) FROM check_results WHERE grade = 'witnessed'",
+        ];
+        let lanes_before = lanes.map(|q| count(&conn, q));
+        for (q, n) in lanes.iter().zip(lanes_before) {
+            eprintln!("before  {n:>8}  {q}");
+        }
         let before = queries.map(|q| count(&conn, q));
         eprintln!("user_version before: {}", user_version(&conn).unwrap());
         for (q, n) in queries.iter().zip(before) {
             eprintln!("before  {n:>8}  {q}");
         }
         ensure(&conn).unwrap();
+        let lanes_after = lanes.map(|q| count(&conn, q));
+        for (q, n) in lanes.iter().zip(lanes_after) {
+            eprintln!("after   {n:>8}  {q}");
+        }
+        assert_eq!(
+            lanes_after[1], 0,
+            "no (check, device) holds more than one lane"
+        );
+        assert_eq!(lanes_after[2], 0, "no result is graded witnessed");
+        assert!(!columns(&conn, "checks").contains(&"host_scope".to_string()));
+        assert!(!columns(&conn, "check_lanes").contains(&"binding_desc".to_string()));
+        let orphaned = count(
+            &conn,
+            "SELECT COUNT(*) FROM check_results r
+              WHERE NOT EXISTS (SELECT 1 FROM check_lanes l WHERE l.id = r.check_lane_id)",
+        );
+        eprintln!("results outside any lane: {orphaned}");
+        assert_eq!(orphaned, 0);
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        eprintln!("integrity_check: {integrity}");
+        assert_eq!(integrity, "ok");
         let after = queries.map(|q| count(&conn, q));
         eprintln!("user_version after:  {}", user_version(&conn).unwrap());
         for (q, n) in queries.iter().zip(after) {
