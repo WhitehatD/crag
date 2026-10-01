@@ -112,7 +112,7 @@ pub fn is_device_host(h: &str) -> bool {
 /// spec — exactly what the reader will open.
 ///
 /// `session` reads the tool log and nothing else: its surface is the fixed
-/// name [`crate::session::SURFACE`], never a file, so no edit and no commit
+/// name [`crate::read::tool_log::SURFACE`], never a file, so no edit and no commit
 /// selects it — it is asked only at session start.
 ///
 /// `None` for `command_output` and `judged`: crag cannot ask either, so there
@@ -137,7 +137,7 @@ pub fn derive_reads(kind: Kind, spec: &Spec) -> Option<Vec<String>> {
             }
             reads
         }
-        Kind::Session => vec![crate::session::SURFACE.to_string()],
+        Kind::Session => vec![crate::read::tool_log::SURFACE.to_string()],
         Kind::CommandOutput | Kind::Judged => return None,
     })
 }
@@ -411,13 +411,16 @@ mod tests {
     #[test]
     fn a_file_in_this_repository_gets_the_decomposed_form() {
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let target = here.join("src").join("author.rs");
+        let target = here.join("src").join("identity").join("author.rs");
         let spec = Spec::parse(r#"{"path":"x"}"#).unwrap();
         let fp = file_substrate_fp(&target.to_string_lossy(), &spec, &|_| None);
         let Some(anchor) = identity::anchor_for(here) else {
             return;
         };
-        assert_eq!(fp, format!("file:{anchor}:crates/crag-core/src/author.rs"));
+        assert_eq!(
+            fp,
+            format!("file:{anchor}:crates/crag-core/src/identity/author.rs")
+        );
     }
 
     #[test]

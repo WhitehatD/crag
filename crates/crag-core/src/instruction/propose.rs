@@ -6,7 +6,7 @@
 //! this module does not need it: reconciliation is a diff between two lists,
 //! keyed by content, regardless of what holds either list.
 
-use crate::author::{hex, sha256};
+use crate::identity::author::{hex, sha256};
 use crate::spec::{Expect, Kind, Spec};
 use std::collections::{BTreeMap, HashSet};
 
@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, HashSet};
 /// still hash identically. Construction order was never part of what a check
 /// means.
 ///
-/// Deliberately separate from [`crate::author::proposition_fp`], which hashes
+/// Deliberately separate from [`crate::identity::author::proposition_fp`], which hashes
 /// only the claim text for the note product's existing `checks.proposition_fp`
 /// column. Folding `expect`/`kind`/`spec` into THAT fingerprint would be a
 /// second, independent decision — its hash is pinned by tests against a
@@ -146,7 +146,7 @@ pub enum LineVerdict {
 
 /// THE-LOOP §5: "crag counts; a section of forty lines needs forty verdicts
 /// or it is returned incomplete." The lines named come from
-/// [`crate::section::Section::lines`] — the lines an agent was actually
+/// [`crate::instruction::section::Section::lines`] — the lines an agent was actually
 /// shown after the status block was excised — never from `start_line..
 /// end_line`, which would demand a verdict on a line nobody was asked about.
 pub fn missing_lines(

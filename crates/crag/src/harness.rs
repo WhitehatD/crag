@@ -932,7 +932,7 @@ impl Verdict {
 /// event; only the first is a fault, and only the comparison tells them apart.
 pub fn verdict(
     e: &EventReport,
-    seen: Option<&crag_core::sighting::Sighting>,
+    seen: Option<&crag_core::harness::Sighting>,
     harness_ever_seen: bool,
 ) -> Verdict {
     if e.key.is_none() {
@@ -970,7 +970,7 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
             Err(e) => {
                 let backup = path.with_extension(format!(
                     "invalid-{}.bak",
-                    crag_core::record::utcnow_iso().replace([':', '.', '+'], "-")
+                    crag_core::store::record::utcnow_iso().replace([':', '.', '+'], "-")
                 ));
                 std::fs::copy(&path, &backup)?;
                 bail!(
@@ -1597,7 +1597,7 @@ mod tests {
 
     // ---- What the report says about what is there ------------------------
 
-    use crag_core::sighting::Sighting;
+    use crag_core::harness::Sighting;
 
     fn seen(n: i64, understood: i64) -> Sighting {
         Sighting {

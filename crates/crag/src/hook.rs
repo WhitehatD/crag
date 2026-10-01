@@ -494,7 +494,7 @@ fn mark_session_ended(db: &Path, here: &Standing, harness: Harness) -> Result<()
     };
     let conn = rusqlite::Connection::open(db)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    let now = crag_core::record::utcnow_iso();
+    let now = crag_core::store::record::utcnow_iso();
     let started: String = conn
         .query_row(
             "SELECT MIN(at) FROM tool_calls WHERE session_id = ?1",
@@ -548,7 +548,7 @@ fn reconcile_digest(
         let mut ids = Vec::new();
         for check in &checks {
             let check_project = check.spec.project().map(str::to_string);
-            let picked = if crag_core::trigger::fingerprint_is_surface(check.kind) {
+            let picked = if crag_core::identity::trigger::fingerprint_is_surface(check.kind) {
                 check
                     .substrate_fp
                     .as_deref()
@@ -654,7 +654,7 @@ fn broken_rules_digest(broken: &[(i64, String, String)]) -> String {
 /// count with the remainder stated, so running out is visible rather than
 /// assumed. Never-answered questions come first, oldest first.
 fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
-    use crag_core::occasion::{due, DueBecause, Occasion, DEFAULT_CADENCE_DAYS};
+    use crag_core::recall::due::{due, DueBecause, Occasion, DEFAULT_CADENCE_DAYS};
     const LIMIT: usize = 3;
 
     let projects = here.projects();
@@ -747,7 +747,8 @@ fn reads_changed_since(root: &Path, reads: &[String], since: &str) -> bool {
     if paths.is_empty() {
         return false;
     }
-    let git = |args: &[&str]| crag_core::git::stdout(args, root).is_some_and(|o| !o.is_empty());
+    let git =
+        |args: &[&str]| crag_core::read::git::stdout(args, root).is_some_and(|o| !o.is_empty());
     let since_arg = format!("--since={since}");
     let mut log = vec!["log", "-1", "--format=%H", since_arg.as_str(), "--"];
     log.extend(&paths);
@@ -1114,7 +1115,7 @@ fn post_tool(
     }
     let conn = rusqlite::Connection::open(db)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    crag_core::session::record_touch(&conn, &touch)
+    crag_core::read::tool_log::record_touch(&conn, &touch)
 }
 
 /// What one tool call left behind, read from the payload; nothing is written.
@@ -1123,12 +1124,12 @@ fn touch_of(
     roots: &DeviceRoots,
     here: &Standing,
     incoming: &Incoming,
-) -> crag_core::session::Touch {
+) -> crag_core::read::tool_log::Touch {
     let call = incoming
         .call
         .as_ref()
         .filter(|_| incoming.session_id.is_some())
-        .map(|call| crag_core::session::LoggedCall {
+        .map(|call| crag_core::read::tool_log::LoggedCall {
             project: here.projects().first().map(|p| p.to_string()),
             tool: call.tool.clone(),
             subject: call.subject.clone(),
@@ -1145,7 +1146,7 @@ fn touch_of(
     // alone (see `touched_projects`), never on path plus project together.
     if incoming.touched.is_empty() {
         if let Some(project) = &incoming.project {
-            touched.push(crag_core::session::Touched {
+            touched.push(crag_core::read::tool_log::Touched {
                 project: Some(project.clone()),
                 path: String::new(),
                 tool: tool.clone(),
@@ -1178,14 +1179,14 @@ fn touch_of(
                     .and_then(|c| c.project.clone())
                     .or_else(|| project_of(store, roots, &repo))
             });
-        touched.push(crag_core::session::Touched {
+        touched.push(crag_core::read::tool_log::Touched {
             project: owner,
             path: rel,
             tool: tool.clone(),
         });
     }
 
-    crag_core::session::Touch {
+    crag_core::read::tool_log::Touch {
         session_id: here.session_id.clone(),
         call,
         touched,
@@ -1200,7 +1201,7 @@ fn touch_of(
 /// answered: it may have recorded the call already, and recording it a
 /// second time would put one call in the session's log twice. Never an
 /// error: the session continues either way.
-fn touch_via_daemon(daemon_url: &str, touch: &crag_core::session::Touch) -> bool {
+fn touch_via_daemon(daemon_url: &str, touch: &crag_core::read::tool_log::Touch) -> bool {
     let sent = ureq::post(&format!("{daemon_url}/touch"))
         // Runs after every tool call, between the tool and the model.
         .timeout(std::time::Duration::from_secs(3))
@@ -1266,13 +1267,13 @@ fn capture_unknown(
     payload: &serde_json::Value,
 ) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let stamp = crag_core::record::utcnow_iso().replace([':', '.', '+'], "-");
+    let stamp = crag_core::store::record::utcnow_iso().replace([':', '.', '+'], "-");
     let name = format!("{}-{}-{stamp}.json", harness.name(), event.as_str());
     let path = dir.join(&name);
     let text = serde_json::to_string_pretty(payload)?;
     // The cap is the payload's own length: this is a capture, and a cut
     // capture is a guess about where the interesting part was.
-    let scrubbed = crag_core::scrub::scrub_capped(&text, text.chars().count());
+    let scrubbed = crag_core::read::redact::scrub_capped(&text, text.chars().count());
     std::fs::write(&path, scrubbed)?;
 
     let mut kept: Vec<PathBuf> = std::fs::read_dir(dir)?
@@ -1300,7 +1301,7 @@ fn record_sighting(
 ) -> Result<()> {
     let conn = rusqlite::Connection::open(db)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    crag_core::sighting::record(
+    crag_core::harness::record(
         &conn,
         harness.name(),
         event.as_str(),
@@ -1311,7 +1312,7 @@ fn record_sighting(
             .map(crag_core::paths::slash)
             .as_deref(),
         incoming.session_id.as_deref(),
-        &crag_core::record::utcnow_iso(),
+        &crag_core::store::record::utcnow_iso(),
     )
 }
 
@@ -1331,7 +1332,7 @@ fn bootstrap(db: &Path) -> Result<()> {
     }
     let conn = rusqlite::Connection::open(db)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    crag_core::schema::ensure(&conn)
+    crag_core::store::schema::ensure(&conn)
 }
 
 /// Every project this session has actually put its hands on.
@@ -1430,7 +1431,7 @@ mod tests {
         assert!(cut_feedback.contains("TRUNCATED"));
     }
 
-    /// A ledger of its own per test, same pattern as store.rs's tests: tests
+    /// A ledger of its own per test, same pattern as store/mod.rs's tests: tests
     /// run in parallel threads of one process, so a shared path lets one
     /// test's rows leak into another's count.
     fn never_answered_ledger(tag: &str) -> PathBuf {
@@ -1440,7 +1441,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("engine.db");
         let conn = rusqlite::Connection::open(&db).unwrap();
-        crag_core::schema::ensure(&conn).unwrap();
+        crag_core::store::schema::ensure(&conn).unwrap();
         db
     }
 
@@ -1448,16 +1449,16 @@ mod tests {
     /// check to it — the only kind class `never_answered` fires for.
     fn author_unanswered_check(db: &Path, project: Option<&str>, claim: &str) {
         let conn = rusqlite::Connection::open(db).unwrap();
-        let saved =
-            crag_core::notes::save_note(&conn, "a story", project, "decision", None, None).unwrap();
-        let draft = crag_core::notes::CheckDraft {
+        let saved = crag_core::recall::save_note(&conn, "a story", project, "decision", None, None)
+            .unwrap();
+        let draft = crag_core::recall::CheckDraft {
             claim: claim.to_string(),
             kind: crag_core::Kind::Judged,
             spec: crag_core::spec::Spec(serde_json::json!({})),
             label: None,
             reads: vec!["the story".to_string()],
         };
-        crag_core::notes::attach(&conn, saved, &draft, None, &|_| None, None).unwrap();
+        crag_core::recall::attach(&conn, saved, &draft, None, &|_| None, None).unwrap();
     }
 
     fn standing_for(project: &str) -> Standing {
@@ -1513,7 +1514,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let conn = rusqlite::Connection::open(dir.join("engine.db")).unwrap();
-        crag_core::schema::ensure(&conn).unwrap();
+        crag_core::store::schema::ensure(&conn).unwrap();
         crag_core::save_note(
             &conn,
             "The daemon binds loopback port 8786.",
@@ -1647,7 +1648,7 @@ mod tests {
 
         let (request_line, body) = daemon.join().unwrap();
         assert!(request_line.starts_with("POST /touch "), "{request_line}");
-        let sent: crag_core::session::Touch = serde_json::from_str(&body).unwrap();
+        let sent: crag_core::read::tool_log::Touch = serde_json::from_str(&body).unwrap();
         assert_eq!(sent.session_id, "s");
         let call = sent.call.unwrap();
         assert_eq!(
@@ -1660,7 +1661,7 @@ mod tests {
         );
         let conn = rusqlite::Connection::open(&db).unwrap();
         assert!(
-            crag_core::session::calls_of(&conn, "crag", "s")
+            crag_core::read::tool_log::calls_of(&conn, "crag", "s")
                 .unwrap()
                 .is_empty(),
             "the daemon is the writer; the hook recorded nothing of its own"
@@ -1776,7 +1777,7 @@ mod tests {
         post_tool(&db, &store, &roots, &here, &incoming, &no_daemon()).unwrap();
 
         let conn = rusqlite::Connection::open(&db).unwrap();
-        let got = crag_core::session::calls_of(&conn, "crag", "s").unwrap();
+        let got = crag_core::read::tool_log::calls_of(&conn, "crag", "s").unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].tool, "Bash");
         assert_eq!(got[0].subject.as_deref(), Some("cargo test --workspace"));
@@ -1875,7 +1876,7 @@ mod tests {
     /// something to ask about.
     fn author_session_check(db: &Path, project: &str) {
         let conn = rusqlite::Connection::open(db).unwrap();
-        let saved = crag_core::notes::save_note(
+        let saved = crag_core::recall::save_note(
             &conn,
             "tests before commits",
             Some(project),
@@ -1884,7 +1885,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let draft = crag_core::notes::CheckDraft {
+        let draft = crag_core::recall::CheckDraft {
             claim: "cargo test runs before every git commit".to_string(),
             kind: crag_core::Kind::Session,
             spec: crag_core::spec::Spec(serde_json::json!({
@@ -1895,7 +1896,7 @@ mod tests {
             label: None,
             reads: Vec::new(),
         };
-        crag_core::notes::attach(&conn, saved, &draft, Some("dev"), &|_| None, None).unwrap();
+        crag_core::recall::attach(&conn, saved, &draft, Some("dev"), &|_| None, None).unwrap();
     }
 
     /// A stand-in daemon on an ephemeral loopback port — never 8786 — that
@@ -1994,8 +1995,14 @@ mod tests {
         let db = never_answered_ledger("session-end-down");
         author_session_check(&db, "crag");
         let conn = rusqlite::Connection::open(&db).unwrap();
-        crag_core::session::record_call(&conn, "s", Some("crag"), "Bash", Some("cargo test"))
-            .unwrap();
+        crag_core::read::tool_log::record_call(
+            &conn,
+            "s",
+            Some("crag"),
+            "Bash",
+            Some("cargo test"),
+        )
+        .unwrap();
         drop(conn);
         let store = Store::open_readonly(&db).unwrap();
         let here = standing_for("crag");

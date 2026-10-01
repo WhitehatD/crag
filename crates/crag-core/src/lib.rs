@@ -14,52 +14,50 @@
 //! * it never decides a judgment — that is the agent's; crag owns no model
 //! * it never weighs anything: every verdict is the table in THE-LOOP §3
 
-pub mod ask;
-pub mod author;
-pub mod cause;
-pub mod config;
-pub mod corroborate;
-pub mod embed;
-pub mod files;
-pub mod git;
-pub mod identity;
-pub mod manifest;
-pub mod markup;
-pub mod notes;
-pub mod occasion;
-pub mod past;
-pub mod paths;
-pub mod propose;
-pub mod prune;
-pub mod reader;
-pub mod record;
+// What a check asks, the text it belongs to, and what one read produced.
 pub mod reply;
-pub mod scan;
-pub mod schema;
-pub mod scrub;
-pub mod section;
-pub mod session;
-pub mod sighting;
-pub mod site;
 pub mod source;
 pub mod spec;
-pub mod status;
-pub mod store;
-pub mod trigger;
 
-pub use ask::{
-    ask_and_record, ask_and_record_locked, deliver_checks, deliver_checks_locked, CachedRoots,
-};
-pub use author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
+// How crag looks at the world: files, config, git, the past, ports, http,
+// and the tool log a session left behind.
+pub mod read;
+
+// The ledger: its shape, its queries, and the one way an answer is written.
+pub mod store;
+
+// Notes, recall by words and by meaning, and what is due.
+pub mod recall;
+
+// The instruction-file loop: find, split, propose, corroborate, explain,
+// the status block, and the manifest CI reads.
+pub mod instruction;
+
+// Who answers, what a check is about, and what moved since crag last looked.
+pub mod identity;
+
+// Whether the harness attachment is still being called.
+pub mod harness;
+
+// What a ledger may need repaired: schema nothing reads, leaked markup.
+pub mod repair;
+
+// The one spelling of a path.
+pub mod paths;
+
+pub use identity::author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
+pub use identity::trigger::{parse_surface, ChangeSet, Surface};
 pub use identity::{
     anchor_for, changed_since, decompose, device_id, head_commit, lane_binding, standing_binding,
 };
-pub use notes::{attach, recall, save_note, CheckDraft, Hit};
-pub use occasion::{
+pub use recall::due::{
     never_answered, occasions_for_lane, run_length, Attempt, Occasion, UNSETTLED_RUN,
 };
-pub use record::{lane_for, record_result, retire_check, Binding, Grade, Session, World};
+pub use recall::{attach, recall, save_note, CheckDraft, Hit};
 pub use reply::{canonical, derive_state, CheckResult, Location, Outcome, PreviousResult, State};
 pub use source::{Origin, Source};
 pub use spec::Kind;
-pub use trigger::{parse_surface, ChangeSet, Surface};
+pub use store::ask::{
+    ask_and_record, ask_and_record_locked, deliver_checks, deliver_checks_locked, CachedRoots,
+};
+pub use store::record::{lane_for, record_result, retire_check, Binding, Grade, Session, World};

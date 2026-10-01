@@ -16,7 +16,7 @@
 //! The line is found by its text, never its number: line numbers drift with
 //! every edit above them, and the text is what the author actually wrote.
 
-use crate::past::{read_at, short};
+use crate::read::past::{read_at, short};
 use crate::reply::{verdict, PreviousResult, Verdict};
 use crate::spec::{Kind, Spec};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -124,7 +124,7 @@ pub fn accept(conn: &Connection, check_id: i64) -> anyhow::Result<Acceptance> {
         None => Ok(Acceptance::NoSuchCheck),
         Some(Some(at)) => Ok(Acceptance::Retired { at }),
         Some(None) => {
-            let at = crate::record::utcnow_iso();
+            let at = crate::store::record::utcnow_iso();
             record(conn, check_id, &Corroboration::Accepted { at: at.clone() })?;
             Ok(Acceptance::Accepted { at })
         }
@@ -134,7 +134,7 @@ pub fn accept(conn: &Connection, check_id: i64) -> anyhow::Result<Acceptance> {
 /// The oldest commit whose diff changed the number of occurrences of
 /// `needle` in `path` — git's pickaxe, asked for the beginning of history.
 fn first_commit_introducing(repo: &Path, path: &str, needle: &str) -> Option<String> {
-    let out = crate::git::stdout(
+    let out = crate::read::git::stdout(
         &[
             "log",
             "--format=%H",
@@ -216,7 +216,7 @@ pub fn corroborate(
 }
 
 fn target(spec: &Spec) -> &str {
-    crate::files::spec_path(spec).unwrap_or("the target")
+    crate::read::file::spec_path(spec).unwrap_or("the target")
 }
 
 /// Store what Corroborate found for `check_id`, and grant trust when it held
@@ -226,7 +226,7 @@ fn target(spec: &Spec) -> &str {
 pub fn record(conn: &Connection, check_id: i64, c: &Corroboration) -> anyhow::Result<()> {
     let at = match c {
         Corroboration::Accepted { at } => at.clone(),
-        _ => crate::record::utcnow_iso(),
+        _ => crate::store::record::utcnow_iso(),
     };
     conn.execute(
         "INSERT INTO corroborations (check_id, outcome, commit_sha, found, at)
@@ -237,7 +237,7 @@ pub fn record(conn: &Connection, check_id: i64, c: &Corroboration) -> anyhow::Re
         params![check_id, c.outcome(), c.commit(), c.found(), at],
     )?;
     if c.grants_trust() {
-        crate::record::mark_trusted(conn, check_id)?;
+        crate::store::record::mark_trusted(conn, check_id)?;
     }
     Ok(())
 }
@@ -507,7 +507,7 @@ mod tests {
     #[test]
     fn a_stored_corroboration_reads_back_and_grants_trust_only_when_it_held() {
         let conn = Connection::open_in_memory().unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         conn.execute(
             "INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
                                  reads_json, created_at, updated_at)
@@ -555,7 +555,7 @@ mod tests {
     /// corroborated as not holding, and a retired one.
     fn ledger_for_accepting() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         conn.execute(
             "INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
                                  reads_json, retired_at, created_at, updated_at)

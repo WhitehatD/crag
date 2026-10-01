@@ -12,7 +12,7 @@ mod hook;
 mod mcp;
 
 use anyhow::{bail, Result};
-use crag_core::reader::{self, ExecContext, ResolveRoot};
+use crag_core::read::{self, ExecContext, ResolveRoot};
 use crag_core::store::{DeviceRoots, Store};
 use crag_core::{derive_state, ChangeSet, Kind, Occasion, Outcome};
 use std::collections::HashMap;
@@ -276,12 +276,12 @@ fn repair(argv: &[String]) -> Result<()> {
     // short of it is brought up first. A dry run writes nothing, so it says
     // what is short and skips only the step that cannot read without it.
     println!("shape — columns crag reads that this ledger lacks");
-    let short = crag_core::prune::find(&conn)?.incomplete;
+    let short = crag_core::repair::prune::find(&conn)?.incomplete;
     for i in &short {
         println!("  {}: {}", i.table, i.missing.join(", "));
     }
     if write {
-        crag_core::schema::ensure(&conn)?;
+        crag_core::store::schema::ensure(&conn)?;
     }
     if short.is_empty() {
         println!("  none");
@@ -319,9 +319,9 @@ fn repair(argv: &[String]) -> Result<()> {
 
 /// The leaked-arguments step of `repair`: every active note whose story ends
 /// in tool-call markup gets the markup stripped and its fields applied (see
-/// [`crag_core::markup::repair_note`]). A dry run lists what each would change.
+/// [`crag_core::repair::markup::repair_note`]). A dry run lists what each would change.
 fn repair_leaked_markup(args: &Args, conn: &rusqlite::Connection, write: bool) -> Result<()> {
-    let leaked = crag_core::markup::leaked_notes(conn)?;
+    let leaked = crag_core::repair::markup::leaked_notes(conn)?;
     if leaked.is_empty() {
         println!("  none");
         return Ok(());
@@ -367,7 +367,8 @@ fn repair_leaked_markup(args: &Args, conn: &rusqlite::Connection, write: bool) -
     let device = crag_core::device_id(&args.db);
     let tx = conn.unchecked_transaction()?;
     for (id, _) in &leaked {
-        if let Some(r) = crag_core::markup::repair_note(&tx, *id, Some(&device), &resolve)? {
+        if let Some(r) = crag_core::repair::markup::repair_note(&tx, *id, Some(&device), &resolve)?
+        {
             for why in &r.skipped {
                 println!("  #{id:<5} kept as stored — {why}");
             }
@@ -397,7 +398,7 @@ fn respecify_relative_checks(args: &Args, conn: &rusqlite::Connection, write: bo
         let Some(path) = check.spec.str("path") else {
             continue;
         };
-        if check.spec.project().is_some() || crag_core::author::is_device_path(path) {
+        if check.spec.project().is_some() || crag_core::identity::author::is_device_path(path) {
             continue;
         }
         // The note's project, which is what "relative" was relative to.
@@ -437,7 +438,7 @@ fn respecify_relative_checks(args: &Args, conn: &rusqlite::Connection, write: bo
                 rusqlite::params![
                     serde_json::to_string(&spec.0)?,
                     fp,
-                    crag_core::record::utcnow_iso(),
+                    crag_core::store::record::utcnow_iso(),
                     check.id
                 ],
             )?;
@@ -643,11 +644,11 @@ fn merge_split_lanes(conn: &rusqlite::Connection, write: bool) -> Result<usize> 
 /// Print, and with `write` drop, everything the ledger carries that a ledger
 /// fresh from `schema::ensure` does not.
 ///
-/// The keep set is derived by `crag_core::prune`, never listed here. The drop
+/// The keep set is derived by `crag_core::repair::prune`, never listed here. The drop
 /// is one transaction; `VACUUM` and `integrity_check` follow it, so the space
 /// actually comes back and the operator sees the file is sound.
 fn prune_dead_schema(conn: &rusqlite::Connection, write: bool) -> Result<()> {
-    let dead = crag_core::prune::find(conn)?;
+    let dead = crag_core::repair::prune::find(conn)?;
     let count = |n: Option<i64>| n.map_or_else(|| "?".to_string(), |n| n.to_string());
 
     for t in &dead.tables {
@@ -685,9 +686,9 @@ fn prune_dead_schema(conn: &rusqlite::Connection, write: bool) -> Result<()> {
     );
 
     if write && !dead.is_empty() {
-        crag_core::prune::apply(conn, &dead)?;
+        crag_core::repair::prune::apply(conn, &dead)?;
         println!("  dropped; compacting");
-        let integrity = crag_core::prune::compact(conn)?;
+        let integrity = crag_core::repair::prune::compact(conn)?;
         println!("  integrity_check: {integrity}");
         if integrity != "ok" {
             bail!("integrity_check did not return ok after pruning: {integrity}");
@@ -848,15 +849,15 @@ fn accept(argv: &[String]) -> Result<()> {
 
     let mut accepted = 0usize;
     for id in ids {
-        match crag_core::corroborate::accept(&conn, id)? {
-            crag_core::corroborate::Acceptance::Accepted { at } => {
+        match crag_core::instruction::corroborate::accept(&conn, id)? {
+            crag_core::instruction::corroborate::Acceptance::Accepted { at } => {
                 accepted += 1;
                 println!("#{id:<5} accepted — trusted by acceptance on {}", &at[..10]);
             }
-            crag_core::corroborate::Acceptance::NoSuchCheck => {
+            crag_core::instruction::corroborate::Acceptance::NoSuchCheck => {
                 println!("#{id:<5} refused — no check has this id");
             }
-            crag_core::corroborate::Acceptance::Retired { at } => {
+            crag_core::instruction::corroborate::Acceptance::Retired { at } => {
                 println!(
                     "#{id:<5} refused — retired on {}, no longer asked",
                     &at[..at.len().min(10)]
@@ -882,7 +883,7 @@ fn checks_stated_in(
         return Ok(None);
     };
     let sited: std::collections::HashSet<i64> =
-        crag_core::site::sites_for_source(store.conn(), source)?
+        crag_core::instruction::site::sites_for_source(store.conn(), source)?
             .into_iter()
             .map(|s| s.check_id)
             .collect();
@@ -1118,7 +1119,7 @@ fn reconcile(argv: &[String]) -> Result<()> {
     let mut selected: Vec<(i64, String, &'static str)> = Vec::new();
     for check in store.live_checks()? {
         let check_project = check.spec.project().map(str::to_string);
-        let picked = if crag_core::trigger::fingerprint_is_surface(check.kind) {
+        let picked = if crag_core::identity::trigger::fingerprint_is_surface(check.kind) {
             check
                 .substrate_fp
                 .as_deref()
@@ -1211,7 +1212,7 @@ fn inbox(argv: &[String]) -> Result<()> {
             let mut history = store.lane_history(lane.id)?;
 
             if crag_core::spec::is_local_read(check.kind, &check.spec) {
-                if let Some(result) = reader::read(check.kind, &check.spec, &ctx) {
+                if let Some(result) = read::read(check.kind, &check.spec, &ctx) {
                     let previous = store.latest_result(lane.id)?;
                     let state =
                         derive_state(result.outcome, result.reply.as_deref(), previous.as_ref());
@@ -1328,7 +1329,7 @@ fn parity(argv: &[String]) -> Result<()> {
             continue;
         }
 
-        let Some(result) = reader::read(check.kind, &check.spec, &ctx) else {
+        let Some(result) = read::read(check.kind, &check.spec, &ctx) else {
             continue;
         };
 
@@ -1579,8 +1580,8 @@ fn init(argv: &[String]) -> Result<()> {
     // reader, and starting means the first thing this machine remembers has
     // not happened yet.
     let conn = rusqlite::Connection::open(&db)?;
-    let adopted = crag_core::schema::is_established(&conn);
-    crag_core::schema::ensure(&conn)?;
+    let adopted = crag_core::store::schema::is_established(&conn);
+    crag_core::store::schema::ensure(&conn)?;
     let notes: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM insights WHERE status = 'active'",
@@ -1740,7 +1741,7 @@ fn harness_cmd(argv: &[String]) -> Result<()> {
     let sightings =
         rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()
-            .and_then(|c| crag_core::sighting::all(&c).ok())
+            .and_then(|c| crag_core::harness::all(&c).ok())
             .unwrap_or_default();
 
     let reports: Vec<harness::Report> = harness::Harness::ALL
@@ -1775,7 +1776,7 @@ fn harness_cmd(argv: &[String]) -> Result<()> {
                         harness::ConfigState::Unreadable(e) => format!("unreadable: {e}"),
                     },
                     "events": r.events.iter().map(|e| {
-                        let seen = crag_core::sighting::find(&sightings, d.name, e.event.as_str());
+                        let seen = crag_core::harness::find(&sightings, d.name, e.event.as_str());
                         serde_json::json!({
                             "moment": e.event.as_str(),
                             "key": e.key,
@@ -1837,7 +1838,7 @@ fn harness_cmd(argv: &[String]) -> Result<()> {
 
         let ever = sightings.iter().any(|s| s.harness == d.name && s.seen > 0);
         for e in &r.events {
-            let seen = crag_core::sighting::find(&sightings, d.name, e.event.as_str());
+            let seen = crag_core::harness::find(&sightings, d.name, e.event.as_str());
             let v = harness::verdict(e, seen, ever);
             if v.is_trouble() {
                 trouble += 1;
@@ -2056,7 +2057,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("engine.db");
         let conn = rusqlite::Connection::open(&db).unwrap();
-        crag_core::schema::ensure(&conn).unwrap();
+        crag_core::store::schema::ensure(&conn).unwrap();
         (db, conn)
     }
 
@@ -2085,7 +2086,7 @@ mod tests {
         conn.execute(
             "INSERT INTO check_lanes (check_id, device_id, binding_desc, created_at)
              VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![check, device, desc, crag_core::record::utcnow_iso()],
+            rusqlite::params![check, device, desc, crag_core::store::record::utcnow_iso()],
         )
         .unwrap();
         conn.last_insert_rowid()
@@ -2282,8 +2283,9 @@ mod tests {
             None,
         )
         .unwrap();
-        let section = &crag_core::section::split(FILE)[0];
-        crag_core::site::restate(&conn, note, section, FILE, &[(a, 2), (b, 3)]).unwrap();
+        let section = &crag_core::instruction::section::split(FILE)[0];
+        crag_core::instruction::site::restate(&conn, note, section, FILE, &[(a, 2), (b, 3)])
+            .unwrap();
         let elsewhere = seed_check(&conn);
         (db, a, b, elsewhere)
     }
@@ -2318,8 +2320,11 @@ mod tests {
 
         assert_eq!(trust_of(&db, a), "trusted");
         assert_ne!(trust_of(&db, b), "trusted", "retired: refused, continued");
-        let stored =
-            crag_core::corroborate::stored(&rusqlite::Connection::open(&db).unwrap(), a).unwrap();
+        let stored = crag_core::instruction::corroborate::stored(
+            &rusqlite::Connection::open(&db).unwrap(),
+            a,
+        )
+        .unwrap();
         assert!(stored.describe().starts_with("trusted by acceptance on 20"));
         assert_eq!(stored.outcome(), "accepted");
     }

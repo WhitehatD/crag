@@ -101,7 +101,7 @@ pub struct Finding {
 /// the remedy the gate names, and it must clear the gate. Relative paths in
 /// specs resolve against `root`.
 pub fn evaluate(root: &Path, manifest: &Manifest) -> Vec<Finding> {
-    use crate::reader::{read, ExecContext};
+    use crate::read::{read, ExecContext};
     use crate::reply::{verdict, PreviousResult, Verdict};
 
     const PROJECT: &str = "checkout";
@@ -164,12 +164,12 @@ pub fn read(root: &Path) -> Result<Manifest> {
 }
 
 /// Rewrite `instruction_path`'s entry in the repository's manifest from what
-/// the ledger said ([`crate::status::Snapshot`]). Other files' entries are
+/// the ledger said ([`crate::instruction::status::Snapshot`]). Other files' entries are
 /// kept as they are. The file is written only when its bytes change, and
-/// whole ([`crate::status::write_atomic`]).
+/// whole ([`crate::instruction::status::write_atomic`]).
 pub fn write(
     root: &Path,
-    snapshot: &crate::status::Snapshot,
+    snapshot: &crate::instruction::status::Snapshot,
     instruction_path: &str,
     text: &str,
 ) -> Result<()> {
@@ -226,7 +226,7 @@ pub fn write(
     let dir = full.parent().expect("PATH has a parent");
     std::fs::create_dir_all(dir)?;
     crate::identity::ensure_self_ignoring(dir);
-    crate::status::write_atomic(&full, &next)?;
+    crate::instruction::status::write_atomic(&full, &next)?;
     Ok(())
 }
 

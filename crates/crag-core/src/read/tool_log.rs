@@ -33,10 +33,10 @@
 //! call to judge — no `then` call, no matching call — a rule holds vacuously
 //! and says so.
 
-use crate::ask::CachedRoots;
-use crate::record::{utc_iso_days_ago, utcnow_iso, Recorded};
 use crate::reply::{CheckResult, Outcome, Verdict};
 use crate::spec::{Kind, Spec};
+use crate::store::ask::CachedRoots;
+use crate::store::record::{utc_iso_days_ago, utcnow_iso, Recorded};
 use crate::store::{Check, Store};
 use anyhow::Result;
 use regex::{Regex, RegexBuilder};
@@ -252,7 +252,7 @@ pub fn record_call(
     subject: Option<&str>,
 ) -> Result<i64> {
     let subject = subject
-        .map(|s| crate::scrub::scrub_capped(s, SUBJECT_CAP))
+        .map(|s| crate::read::redact::scrub_capped(s, SUBJECT_CAP))
         .filter(|s| !s.is_empty());
     conn.execute(
         "INSERT INTO tool_calls (session_id, project, seq, tool, subject, at)
@@ -556,7 +556,7 @@ pub fn answer_due(
     device: &str,
     about: About<'_>,
     projects: &[&str],
-    caller: &crate::record::Session,
+    caller: &crate::store::record::Session,
 ) -> Result<Vec<Answered>> {
     let mut out = Vec::new();
     for check in store.live_checks()? {
@@ -612,7 +612,7 @@ pub fn answer_due(
         let recorded = {
             let conn = write.lock().unwrap_or_else(|e| e.into_inner());
             let recorded =
-                crate::ask::record(store, &conn, resolver, device, &check, &result, caller)?;
+                crate::store::ask::record(store, &conn, resolver, device, &check, &result, caller)?;
             // A start reports what it records in the same breath; an end
             // records and leaves the report to the next start.
             if matches!(about, About::Previous { .. }) {
@@ -648,7 +648,7 @@ pub fn answer_due(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notes::{save_note, CheckDraft};
+    use crate::recall::{save_note, CheckDraft};
     use crate::store::DeviceRoots;
     use serde_json::json;
 
@@ -815,7 +815,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("engine.db");
-        crate::schema::ensure(&Connection::open(&db).unwrap()).unwrap();
+        crate::store::schema::ensure(&Connection::open(&db).unwrap()).unwrap();
         db
     }
 
@@ -943,7 +943,7 @@ mod tests {
             "dev",
             about,
             &["crag"],
-            &crate::record::Session::default(),
+            &crate::store::record::Session::default(),
         )
         .unwrap()
     }

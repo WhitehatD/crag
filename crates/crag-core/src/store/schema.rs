@@ -76,7 +76,7 @@ fn lane_device_index(conn: &Connection) -> Result<()> {
 }
 
 /// One vector per ledger source, from one named model, for recall by meaning
-/// ([`crate::embed`]). `vector` is `dims` little-endian `f32`s. Rows from a
+/// ([`crate::recall::embed`]). `vector` is `dims` little-endian `f32`s. Rows from a
 /// model other than the one a build reads are ignored and embedded again.
 fn embeddings(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -731,7 +731,7 @@ mod tests {
 
         // The ledger searches as before: the note is found, the file's old
         // story (its path) is not a note any more.
-        let hits = crate::notes::recall(&conn, "loopback", Some("crag"), 8).unwrap();
+        let hits = crate::recall::recall(&conn, "loopback", Some("crag"), 8).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, 1);
     }

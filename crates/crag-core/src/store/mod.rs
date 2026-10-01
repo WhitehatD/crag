@@ -4,7 +4,11 @@
 //! connection the caller owns (the daemon's single writer, or a CLI's own),
 //! which keeps the single-writer discipline visible at each call site.
 
-use crate::occasion::Attempt;
+pub mod ask;
+pub mod record;
+pub mod schema;
+
+use crate::recall::due::Attempt;
 use crate::reply::{Outcome, PreviousResult, State};
 use crate::spec::{Kind, Spec};
 use anyhow::{Context, Result};
@@ -521,7 +525,7 @@ impl Store {
                 lane_id,
                 crate::paths::slash(repo_path),
                 commit,
-                crate::record::utcnow_iso(),
+                crate::store::record::utcnow_iso(),
             ],
         )?;
         Ok(())
@@ -666,7 +670,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("engine.db");
         let conn = Connection::open(&db).unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         (db, conn)
     }
 

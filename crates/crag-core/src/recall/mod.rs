@@ -5,9 +5,12 @@
 //! than extracted from it: crag owns no model and never decides what a
 //! paragraph meant.
 
-use crate::author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
-use crate::record::utcnow_iso;
+pub mod due;
+pub mod embed;
+
+use crate::identity::author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
 use crate::spec::{Kind, Spec};
+use crate::store::record::utcnow_iso;
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
@@ -34,7 +37,7 @@ pub fn stamp_project(kind: Kind, mut spec: Spec, note_project: Option<&str>) -> 
         && spec.project().is_none()
         && spec
             .str("path")
-            .is_some_and(|p| !crate::author::is_device_path(p));
+            .is_some_and(|p| !crate::identity::author::is_device_path(p));
     if !applies {
         return spec;
     }
@@ -81,7 +84,7 @@ pub fn save_note(
     if story.trim().is_empty() {
         bail!("a note with no story is not a note");
     }
-    if let Some((_, leaked)) = crate::markup::split(story) {
+    if let Some((_, leaked)) = crate::repair::markup::split(story) {
         let named: Vec<&str> = [
             leaked.project.as_ref().map(|_| "project"),
             leaked.note_type.as_ref().map(|_| "type"),
@@ -167,7 +170,8 @@ pub fn attach(
     // keeps its history — instead of starting a parallel one. A replacement
     // is always a new check: it retires the one it names.
     if replaces.is_none() {
-        let id = crate::propose::check_id(&draft.claim, draft.kind, &spec, spec.expect());
+        let id =
+            crate::instruction::propose::check_id(&draft.claim, draft.kind, &spec, spec.expect());
         let mut stmt = conn.prepare(
             "SELECT id, asks, kind, spec_json FROM checks
               WHERE insight_id = ?1 AND retired_at IS NULL AND kind = ?2",
@@ -182,8 +186,9 @@ pub fn attach(
             })?
             .filter_map(std::result::Result::ok)
             .find(|(_, asks, spec_json)| {
-                crate::spec::Spec::parse(spec_json)
-                    .is_ok_and(|s| crate::propose::check_id(asks, draft.kind, &s, s.expect()) == id)
+                crate::spec::Spec::parse(spec_json).is_ok_and(|s| {
+                    crate::instruction::propose::check_id(asks, draft.kind, &s, s.expect()) == id
+                })
             });
         if let Some((existing_id, _, _)) = existing {
             return Ok(existing_id);
@@ -194,7 +199,8 @@ pub fn attach(
     // authoring path (save, attach, propose) goes through, so a malformed
     // one is refused with its reason instead of answering `not here` forever.
     if draft.kind == Kind::Session {
-        crate::session::Rule::parse(&spec).map_err(|e| anyhow::anyhow!("session spec: {e}"))?;
+        crate::read::tool_log::Rule::parse(&spec)
+            .map_err(|e| anyhow::anyhow!("session spec: {e}"))?;
     }
 
     let reads = match derive_reads(draft.kind, &spec) {
@@ -225,7 +231,7 @@ pub fn attach(
             let path = spec.str("path").unwrap_or_default();
             (
                 file_substrate_fp(path, &spec, resolve_root),
-                crate::author::is_device_path(path),
+                crate::identity::author::is_device_path(path),
             )
         }
         Kind::Port => {
@@ -235,7 +241,7 @@ pub fn attach(
                     "port:{host}:{}",
                     spec.0.get("port").and_then(|p| p.as_u64()).unwrap_or(0)
                 ),
-                crate::author::is_device_host(host),
+                crate::identity::author::is_device_host(host),
             )
         }
         Kind::Http => (
@@ -243,7 +249,7 @@ pub fn attach(
             false,
         ),
         Kind::GitHistory => (format!("git:{}", reads[0]), false),
-        Kind::Session => (crate::session::SURFACE.to_string(), false),
+        Kind::Session => (crate::read::tool_log::SURFACE.to_string(), false),
         Kind::CommandOutput | Kind::Judged => (format!("declared:{}", reads.join("|")), false),
     };
 
@@ -291,7 +297,7 @@ pub fn attach(
     // Every lane of the replacement starts at baseline, because a new question
     // has no history behind it — and crag never asserts two questions are one.
     if let Some(old) = replaces {
-        crate::record::retire_check(conn, old)?;
+        crate::store::record::retire_check(conn, old)?;
     }
     Ok(new_id)
 }
@@ -327,7 +333,7 @@ const RECALL_POOL_CAP: usize = 200;
 ///
 /// Full-text only: this is the ranking a process with no embedding model
 /// loaded uses (the prompt hook's fallback when the daemon is down), and the
-/// full-text half of [`crate::embed::recall`].
+/// full-text half of [`crate::recall::embed::recall`].
 ///
 /// Results are ordered by coverage (see [`Hit::score`]), then by bm25 rank.
 /// A pool several times `limit` is drawn from the index first, so the hits
@@ -606,7 +612,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let conn = Connection::open(dir.join("engine.db")).unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         conn
     }
 
@@ -902,7 +908,7 @@ mod tests {
         let stamped = attach(
             &conn,
             id,
-            &file_check("crates/crag-core/src/notes.rs", None),
+            &file_check("crates/crag-core/src/recall/mod.rs", None),
             None,
             &resolve,
             None,
@@ -921,7 +927,10 @@ mod tests {
         // repository's own, asked of the same function the trigger uses, so
         // the assertion cannot drift from the thing it describes.
         let anchor = crate::anchor_for(&repo).expect("this repository has root commits");
-        assert_eq!(fp, format!("file:{anchor}:crates/crag-core/src/notes.rs"));
+        assert_eq!(
+            fp,
+            format!("file:{anchor}:crates/crag-core/src/recall/mod.rs")
+        );
 
         // And the control: the same path with no project resolvable falls
         // back to the fused form. That is the state every one of those
@@ -929,7 +938,7 @@ mod tests {
         let fused = attach(
             &conn,
             id,
-            &file_check("crates/crag-core/src/reader.rs", None),
+            &file_check("crates/crag-core/src/read/mod.rs", None),
             None,
             &|_| None,
             None,
@@ -942,13 +951,13 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(fp, "file:crates/crag-core/src/reader.rs");
+        assert_eq!(fp, "file:crates/crag-core/src/read/mod.rs");
     }
 
     #[test]
     fn a_story_cannot_supersede_an_instruction_file_but_retire_is_uniform() {
         let conn = Connection::open_in_memory().unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         let file = crate::source::find_or_create_repo(&conn, "p", "AGENTS.md").unwrap();
         let draft = CheckDraft {
             claim: "src exists".into(),
@@ -977,7 +986,7 @@ mod tests {
         assert_eq!(orphans, 0, "a refused save writes nothing");
 
         // Retire means "stop asking", whichever origin the check belongs to.
-        assert!(crate::record::retire_check(&conn, check).unwrap());
+        assert!(crate::store::record::retire_check(&conn, check).unwrap());
         let live: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM checks WHERE id = ?1 AND retired_at IS NULL",
@@ -991,7 +1000,7 @@ mod tests {
     #[test]
     fn a_story_ending_in_tool_call_markup_is_refused_and_names_what_leaked() {
         let conn = Connection::open_in_memory().unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         let err = save_note(
             &conn,
             "the daemon binds loopback.</story>\n<parameter name=\"project\">crag",

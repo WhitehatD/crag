@@ -20,7 +20,7 @@ pub enum Kind {
     Http,
     GitHistory,
     /// A rule about what the agent did — answered by the engine from the tool
-    /// log a session left behind, never from the world. See [`crate::session`].
+    /// log a session left behind, never from the world. See [`crate::read::tool_log`].
     Session,
     // Answered by the agent. crag keeps what came back and diffs it like any
     // other reply; its handling NEVER depends on which of the three produced it.

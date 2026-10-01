@@ -14,7 +14,7 @@
 //! The physical table is still `insights`; `checks.insight_id` is a source
 //! id, read as `source_id` in Rust.
 
-use crate::record::utcnow_iso;
+use crate::store::record::utcnow_iso;
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -171,11 +171,11 @@ pub fn supersedable(conn: &Connection, old: i64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notes::save_note;
+    use crate::recall::save_note;
 
     fn ledger() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         conn
     }
 

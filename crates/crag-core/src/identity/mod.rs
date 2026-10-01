@@ -13,6 +13,9 @@
 //! on any operating system, and unrenameable. The location inside it is
 //! relative and forward-slash, the way git itself says it.
 
+pub mod author;
+pub mod trigger;
+
 use std::path::{Path, PathBuf};
 
 /// Root commits are joined with this. A repository with more than one root —
@@ -42,7 +45,7 @@ pub fn anchor_for(repo_path: &Path) -> Option<String> {
     if !repo_path.exists() {
         return None;
     }
-    let out = crate::git::stdout(&["rev-list", "--max-parents=0", "HEAD"], repo_path)?;
+    let out = crate::read::git::stdout(&["rev-list", "--max-parents=0", "HEAD"], repo_path)?;
     let mut roots = nonempty_lines(&out);
     roots.sort();
     roots.dedup();
@@ -54,7 +57,7 @@ pub fn anchor_for(repo_path: &Path) -> Option<String> {
 /// or on a history with no commits yet — a status block written at either
 /// simply names no HEAD rather than inventing one.
 pub fn head_short(repo: &Path) -> Option<String> {
-    let out = crate::git::stdout(&["rev-parse", "--short", "HEAD"], repo)?;
+    let out = crate::read::git::stdout(&["rev-parse", "--short", "HEAD"], repo)?;
     let head = out.lines().next()?.trim().to_string();
     (!head.is_empty()).then_some(head)
 }
@@ -63,7 +66,7 @@ pub fn git_toplevel(path: &Path) -> Option<PathBuf> {
     if !path.exists() {
         return None;
     }
-    let out = crate::git::stdout(&["rev-parse", "--show-toplevel"], path)?;
+    let out = crate::read::git::stdout(&["rev-parse", "--show-toplevel"], path)?;
     let top = out.lines().next()?.trim();
     (!top.is_empty()).then(|| resolved(Path::new(top)))
 }
@@ -154,7 +157,7 @@ pub fn lane_binding(project_root: Option<&Path>) -> String {
 /// whatever else `.crag/.gitignore` says.
 ///
 /// The lane token is per checkout and never committed; `checks.json` is what
-/// CI reads (see [`crate::manifest`]) and must be. A project's own lines are
+/// CI reads (see [`crate::instruction::manifest`]) and must be. A project's own lines are
 /// kept, in its own line endings, except an ignore-everything `*`, which
 /// would hide `checks.json`. The two lines crag needs are kept last, so the
 /// negation outranks any broader rule above it. The project's top-level
@@ -252,7 +255,7 @@ pub fn head_commit(repo: &Path) -> Option<String> {
     if !is_git_repo(repo) {
         return None;
     }
-    let out = crate::git::stdout(&["rev-parse", "HEAD"], repo)?;
+    let out = crate::read::git::stdout(&["rev-parse", "HEAD"], repo)?;
     let head = out.lines().next()?.trim().to_string();
     (!head.is_empty()).then_some(head)
 }
@@ -262,7 +265,7 @@ pub fn is_git_repo(repo: &Path) -> bool {
 }
 
 fn commit_reachable(repo: &Path, sha: &str) -> bool {
-    crate::git::stdout(&["cat-file", "-e", &format!("{sha}^{{commit}}")], repo).is_some()
+    crate::read::git::stdout(&["cat-file", "-e", &format!("{sha}^{{commit}}")], repo).is_some()
 }
 
 /// Paths from `git status --porcelain=v1 --untracked-files=all`.
@@ -326,7 +329,7 @@ pub fn changed_since(repo: &Path, since_commit: Option<&str>) -> (Vec<String>, O
     if let Some(since) = since_commit {
         if commit_reachable(repo, since) {
             if let Some(out) =
-                crate::git::stdout(&["diff", "--name-only", &format!("{since}..HEAD")], repo)
+                crate::read::git::stdout(&["diff", "--name-only", &format!("{since}..HEAD")], repo)
             {
                 changed.extend(nonempty_lines(&out));
             }
@@ -334,7 +337,7 @@ pub fn changed_since(repo: &Path, since_commit: Option<&str>) -> (Vec<String>, O
     }
 
     if let Some(out) =
-        crate::git::stdout(&["status", "--porcelain=v1", "--untracked-files=all"], repo)
+        crate::read::git::stdout(&["status", "--porcelain=v1", "--untracked-files=all"], repo)
     {
         changed.extend(parse_porcelain_paths(&out));
     }
@@ -506,12 +509,12 @@ mod tests {
     #[test]
     fn a_path_decomposes_into_which_repo_and_where_inside_it() {
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let file = here.join("src").join("identity.rs");
+        let file = here.join("src").join("identity").join("mod.rs");
         let Some((anchor, rel)) = decompose(&file, Some(here)) else {
             return;
         };
         assert_eq!(anchor_for(here).as_deref(), Some(anchor.as_str()));
-        assert_eq!(rel, "crates/crag-core/src/identity.rs");
+        assert_eq!(rel, "crates/crag-core/src/identity/mod.rs");
         assert!(
             !rel.contains('\\'),
             "git speaks forward slashes on every OS"
