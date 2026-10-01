@@ -199,7 +199,8 @@ pub fn write(
                     claim: c.asks.clone(),
                     kind: c.kind.as_str().to_string(),
                     spec: spec.clone(),
-                    trusted: c.trust == "trusted",
+                    trusted: crate::instruction::status::Trust::parse(&c.trust)
+                        == crate::instruction::status::Trust::Trusted,
                 })
         })
         .collect();

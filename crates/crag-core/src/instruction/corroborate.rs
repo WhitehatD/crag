@@ -2,10 +2,12 @@
 //!
 //! THE-LOOP §5: "A rule was probably true when written. For any check whose
 //! reader can read the past, crag finds when the line's text entered the file
-//! and runs the check at that commit." A check that held then earns
-//! `trusted`; nothing else in the ledger grants it except a person accepting
-//! — [`accept`], reached only through the operator's `crag accept`, and kept
-//! in the same table so one lookup says why a check is trusted.
+//! and runs the check at that commit." The finding is kept in
+//! `corroborations` — held then, did not hold then, no evidence — and a check
+//! that held then is trusted by the same rule as any measured reading that
+//! holds ([`crate::store::record::raise_trust_if_held`]). [`accept`], reached
+//! only through the operator's `crag accept`, writes an acceptance into the
+//! same table.
 //!
 //! Two searches, kept apart. The commit comes from the INSTRUCTION file's own
 //! history (when did this rule's line appear in `AGENTS.md`), and the check
@@ -66,15 +68,6 @@ impl Corroboration {
             Corroboration::NoEvidence { why } => Some(why),
             Corroboration::HeldThen { .. } | Corroboration::Accepted { .. } => None,
         }
-    }
-
-    /// Whether this finding raises trust: it held at the commit its line was
-    /// written in, or a person accepted it.
-    pub fn grants_trust(&self) -> bool {
-        matches!(
-            self,
-            Corroboration::HeldThen { .. } | Corroboration::Accepted { .. }
-        )
     }
 
     /// One line for a person: why the check is trusted, or why it is not.
@@ -219,10 +212,11 @@ fn target(spec: &Spec) -> &str {
     crate::read::file::spec_path(spec).unwrap_or("the target")
 }
 
-/// Store what Corroborate found for `check_id`, and grant trust when it held
-/// or a person accepted it. A later corroboration replaces the earlier one;
-/// trust once granted is lowered only by a correction, never by a re-run that
-/// finds less evidence.
+/// Store what Corroborate found for `check_id`. A finding that held is a
+/// measured reading that holds, so it goes through the one trust rule
+/// ([`crate::store::record::raise_trust_if_held`]); an acceptance writes trust
+/// directly. A later corroboration replaces the earlier row; trust once
+/// granted is never lowered by a re-run that finds less evidence.
 pub fn record(conn: &Connection, check_id: i64, c: &Corroboration) -> anyhow::Result<()> {
     let at = match c {
         Corroboration::Accepted { at } => at.clone(),
@@ -236,8 +230,17 @@ pub fn record(conn: &Connection, check_id: i64, c: &Corroboration) -> anyhow::Re
            found = excluded.found, at = excluded.at",
         params![check_id, c.outcome(), c.commit(), c.found(), at],
     )?;
-    if c.grants_trust() {
-        crate::store::record::mark_trusted(conn, check_id)?;
+    match c {
+        Corroboration::HeldThen { .. } => {
+            crate::store::record::raise_trust_if_held(
+                conn,
+                check_id,
+                Verdict::Holds,
+                crate::store::record::Grade::Measured,
+            )?;
+        }
+        Corroboration::Accepted { .. } => crate::store::record::mark_trusted(conn, check_id)?,
+        Corroboration::DidNotHoldThen { .. } | Corroboration::NoEvidence { .. } => {}
     }
     Ok(())
 }

@@ -24,6 +24,19 @@ pub enum Trust {
     Unproven,
 }
 
+impl Trust {
+    /// `checks.trust` as stored: `trusted`, or `unproven` for anything else —
+    /// including a value an older engine wrote (`local`), which never meant
+    /// crag had seen the check read its line.
+    pub fn parse(stored: &str) -> Self {
+        if stored == crate::store::record::TRUSTED {
+            Trust::Trusted
+        } else {
+            Trust::Unproven
+        }
+    }
+}
+
 /// One check at one line it is stated on, as the block reports it.
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -75,16 +88,9 @@ impl Group {
 
 /// Judged is read first, then trust, then the verdict.
 ///
-/// THE-LOOP §5: "`session` and `judged` checks cannot be corroborated and
-/// are trusted only by acceptance" — a mechanism this codebase does not
-/// build yet, so `trust` on a judged check is always whatever it was
-/// admitted with, forever. Reading trust before judged, as an earlier
-/// version of this function did, made the judged group permanently
-/// unreachable: no judged check has ever been marked trusted, corroboration
-/// is scoped to `file_contains` alone, so every judged check — answered or
-/// not — would read as unproven and never once show as judged. Found by a
-/// test that actually answered one and checked what came back, not by
-/// re-reading the code.
+/// A judged check's answers are reported, never measured, so the trust rule
+/// never raises it: read trust first and every judged check would sit in the
+/// unproven group and never show as judged.
 ///
 /// For every OTHER kind, trust is read before the verdict: an unproven
 /// check appears only in the unproven group, because a stale or violated
@@ -307,7 +313,7 @@ impl Recorded {
             latest.as_ref().map(|(_, s)| *s),
         );
         let held_after = if !judged
-            && check.trust == "trusted"
+            && Trust::parse(&check.trust) == Trust::Trusted
             && matches!(verdict, Verdict::Gone | Verdict::Changed)
             && check.kind.reads_a_path()
         {
@@ -442,8 +448,8 @@ pub fn current_lines(
 /// looks up on its own, so a single check's report and its place in the
 /// whole file's block are never computed two different ways.
 ///
-/// Trust is the stored `trust` column: `Trust::Trusted` only for the literal
-/// `"trusted"`, which only Corroborate and a person accepting ever write.
+/// Trust is the stored `trust` column ([`Trust::parse`]): `trusted` once a
+/// reading crag took held ([`crate::store::record::raise_trust_if_held`]).
 /// `root`, when given, is the repository a stale check's cause is attributed
 /// in; without it a stale check is reported without a cause.
 pub fn entry_for(
@@ -470,11 +476,7 @@ fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry 
     let holds = latest
         .and_then(|r| r.holds)
         .filter(|_| !check.kind.is_readable());
-    let trust = if check.trust == "trusted" {
-        Trust::Trusted
-    } else {
-        Trust::Unproven
-    };
+    let trust = Trust::parse(&check.trust);
     let judged = !check.kind.is_readable();
     let corroboration = &r.corroboration;
 
@@ -860,6 +862,11 @@ block
     /// A ledger holding one instruction-file note with one answered check,
     /// stated on line 2, reading a file that really exists.
     fn answered_ledger(tag: &str) -> (std::path::PathBuf, i64) {
+        answered_ledger_with(tag, "loopback")
+    }
+
+    /// [`answered_ledger`], its check reading `pattern` in the file.
+    fn answered_ledger_with(tag: &str, pattern: &str) -> (std::path::PathBuf, i64) {
         use rusqlite::Connection;
         let dir = std::env::temp_dir().join(format!("crag-status-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -876,7 +883,7 @@ block
             kind: crate::Kind::FileContains,
             spec: crate::spec::Spec(serde_json::json!({
                 "path": subject.to_string_lossy().replace('\\', "/"),
-                "pattern": "loopback",
+                "pattern": pattern,
             })),
             label: None,
             reads: Vec::new(),
@@ -921,10 +928,23 @@ block
     }
 
     #[test]
+    fn a_check_whose_reading_held_is_trusted_and_silent() {
+        let (db, note) = answered_ledger("held");
+        let store = crate::store::Store::open_readonly(&db).unwrap();
+        let entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
+        assert_eq!(entries[0].trust, Trust::Trusted);
+        assert_eq!(group_of(&entries[0]), Group::Hidden);
+        assert!(render(&entries, "20:52", "abc1234").starts_with("crag · 1 rules · 1 hold · "));
+    }
+
+    #[test]
     fn placing_the_block_keeps_an_edit_made_after_the_entries_were_computed() {
         let (db, note) = answered_ledger("place-edit");
         let store = crate::store::Store::open_readonly(&db).unwrap();
-        let entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
+        let mut entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
+        // A held, trusted check is silent; one shown as violated names its
+        // line, which is what this test reads.
+        entries[0].verdict = Verdict::Violated;
         // A person edits the file while the entries were being computed.
         let edited = "# Intro
 a person's new line
@@ -991,10 +1011,11 @@ the daemon binds loopback only
     }
 
     #[test]
-    fn an_uncorroborated_entry_is_unproven_and_never_stale() {
-        let (db, note) = answered_ledger("trust");
+    fn a_check_that_never_held_is_unproven_and_never_stale() {
+        let (db, note) = answered_ledger_with("trust", "0.0.0.0");
         let store = crate::store::Store::open_readonly(&db).unwrap();
         let entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
+        assert_eq!(entries[0].verdict, Verdict::Changed);
         assert!(entries.iter().all(|e| e.trust == Trust::Unproven));
 
         let block = render(&entries, "20:52", "abc1234");

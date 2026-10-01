@@ -20,7 +20,7 @@
 
 use crate::reply::{derive_state, CheckResult, Outcome, PreviousResult, State};
 use anyhow::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 /// How an answer was obtained. The observer grades; the claimant never does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +70,92 @@ pub struct Recorded {
     pub outcome: Outcome,
     /// When the result was recorded, as stored in `check_results.ran_at`.
     pub ran_at: String,
+    /// Whether the check is `trusted` once this result is in — already, or
+    /// raised by this very result ([`raise_trust_if_held`]).
+    pub trusted: bool,
+}
+
+/// `checks.trust` for a check crag has seen read its line.
+pub const TRUSTED: &str = "trusted";
+/// `checks.trust` for every other check.
+pub const UNPROVEN: &str = "unproven";
+
+/// The trust a check is stored with when it is admitted: a prohibition
+/// (`expect: absent`) is `trusted` from birth — the forbidden thing need not
+/// exist for the check to read its line — and every other check `unproven`
+/// until [`raise_trust_if_held`] sees it hold.
+pub fn trust_at_birth(spec: &crate::spec::Spec) -> &'static str {
+    if spec.expect() == crate::spec::Expect::Absent {
+        TRUSTED
+    } else {
+        UNPROVEN
+    }
+}
+
+/// THE trust rule, and the only place `checks.trust` is raised: a check is
+/// `trusted` from the first MEASURED reading — crag read it itself — whose
+/// verdict is HOLDS. The birth read, the corroboration read at the commit the
+/// line was written in, and every later read all come through here. A
+/// reported answer never raises trust: the agent's word that a claim holds is
+/// not crag seeing it hold. Trust once raised is never lowered by a reading.
+///
+/// Returns whether the check is trusted afterwards.
+pub fn raise_trust_if_held(
+    conn: &Connection,
+    check_id: i64,
+    verdict: crate::verdict::Verdict,
+    grade: Grade,
+) -> Result<bool> {
+    if grade == Grade::Measured && verdict == crate::verdict::Verdict::Holds {
+        conn.execute(
+            "UPDATE checks SET trust = ?1, updated_at = ?2 WHERE id = ?3 AND trust != ?1",
+            params![TRUSTED, utcnow_iso(), check_id],
+        )?;
+        return Ok(true);
+    }
+    Ok(conn
+        .query_row("SELECT trust FROM checks WHERE id = ?1", [check_id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+        .is_some_and(|t| t == TRUSTED))
+}
+
+/// The verdict `result` gives the check `check_id`, read from its stored
+/// kind and spec; `None` when the check's kind or spec no longer parses.
+fn verdict_of(
+    conn: &Connection,
+    check_id: i64,
+    result: &CheckResult,
+    state: State,
+) -> Result<Option<crate::verdict::Verdict>> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT kind, spec_json FROM checks WHERE id = ?1",
+            [check_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((kind, spec)) = row else {
+        return Ok(None);
+    };
+    let (Some(kind), Ok(spec)) = (
+        crate::spec::Kind::parse(&kind),
+        crate::spec::Spec::parse(&spec),
+    ) else {
+        return Ok(None);
+    };
+    let reading = PreviousResult {
+        outcome: result.outcome,
+        reply: result.reply.clone(),
+        holds: result.holds,
+    };
+    Ok(Some(crate::verdict::verdict(
+        kind,
+        &spec,
+        Some(&reading),
+        Some(state),
+    )))
 }
 
 /// Canonical TEXT timestamp: offset-aware UTC, ISO-8601 with a `T` separator.
@@ -193,6 +279,18 @@ pub fn record_result(
         ],
     )?;
 
+    // A reading crag took that holds raises trust; anything else leaves it.
+    let verdict = match grade {
+        Grade::Measured => verdict_of(conn, check_id, result, state)?,
+        _ => None,
+    };
+    let trusted = raise_trust_if_held(
+        conn,
+        check_id,
+        verdict.unwrap_or(crate::verdict::Verdict::Unproven),
+        grade,
+    )?;
+
     Ok(Recorded {
         check_id,
         lane_id,
@@ -200,6 +298,7 @@ pub fn record_result(
         state,
         outcome: result.outcome,
         ran_at,
+        trusted,
     })
 }
 
@@ -284,12 +383,13 @@ pub fn retire_check(conn: &Connection, check_id: i64) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// The only way a check becomes `trusted`: Corroborate found it held at the
-/// commit its rule was written, or a person accepted it.
+/// Trust written by a person through `crag accept`, outside the trust rule.
+/// Its only caller is `corroborate::accept`, which `crag accept` reaches; both
+/// go when that command does.
 pub fn mark_trusted(conn: &Connection, check_id: i64) -> Result<()> {
     conn.execute(
-        "UPDATE checks SET trust = 'trusted', updated_at = ?1 WHERE id = ?2",
-        params![utcnow_iso(), check_id],
+        "UPDATE checks SET trust = ?1, updated_at = ?2 WHERE id = ?3",
+        params![TRUSTED, utcnow_iso(), check_id],
     )?;
     Ok(())
 }
@@ -479,5 +579,83 @@ mod tests {
         );
         let locs = serde_json::json!([{"line": 3}, {"line": 9}]);
         assert_eq!(canonical_json(&locs), r#"[{"line": 3}, {"line": 9}]"#);
+    }
+
+    /// A full ledger with one note and one check of `kind` and `spec`, and
+    /// that check's lane on `dev`.
+    fn ledger_with(kind: crate::Kind, spec: serde_json::Value) -> (Connection, i64, i64) {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let note = crate::save_note(&conn, "a note", Some("p"), "decision", None, None).unwrap();
+        let draft = crate::CheckDraft {
+            claim: "a claim".into(),
+            kind,
+            spec: crate::spec::Spec(spec),
+            label: None,
+            reads: vec!["src/".into()],
+        };
+        let check = crate::attach(&conn, note, &draft, Some("dev"), &|_| None, None).unwrap();
+        let lane = lane_for(&conn, check, "dev", &fresh("b")).unwrap();
+        (conn, check, lane)
+    }
+
+    fn stored_trust(conn: &Connection, check: i64) -> String {
+        conn.query_row("SELECT trust FROM checks WHERE id = ?1", [check], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    fn put(conn: &Connection, check: i64, lane: i64, result: &CheckResult, grade: Grade) -> bool {
+        record_result(
+            conn,
+            check,
+            lane,
+            result,
+            grade,
+            &World::default(),
+            &Session::default(),
+        )
+        .unwrap()
+        .trusted
+    }
+
+    #[test]
+    fn a_measured_reading_that_holds_raises_trust_and_nothing_lowers_it() {
+        let (conn, check, lane) = ledger_with(
+            crate::Kind::FileContains,
+            serde_json::json!({"path": "a.rs", "pattern": "x"}),
+        );
+        assert_eq!(stored_trust(&conn, check), UNPROVEN, "born unproven");
+        let missed = CheckResult::reply(String::new(), "r".into(), None);
+        assert!(!put(&conn, check, lane, &missed, Grade::Measured));
+        assert_eq!(
+            stored_trust(&conn, check),
+            UNPROVEN,
+            "a miss raises nothing"
+        );
+        let held = CheckResult::reply("x here".into(), "r".into(), None);
+        assert!(put(&conn, check, lane, &held, Grade::Measured));
+        assert_eq!(stored_trust(&conn, check), TRUSTED);
+        let gone = CheckResult::absent("r".into(), "no such file");
+        assert!(put(&conn, check, lane, &gone, Grade::Measured));
+        assert_eq!(stored_trust(&conn, check), TRUSTED, "held once is enough");
+    }
+
+    #[test]
+    fn a_reported_answer_that_holds_never_raises_trust() {
+        let (conn, check, lane) = ledger_with(crate::Kind::Judged, serde_json::json!({}));
+        let answer = CheckResult::reply("yes".into(), "report".into(), None).with_holds(Some(true));
+        assert!(!put(&conn, check, lane, &answer, Grade::Reported));
+        assert_eq!(stored_trust(&conn, check), UNPROVEN);
+    }
+
+    #[test]
+    fn a_prohibition_is_trusted_at_birth() {
+        let (conn, check, _) = ledger_with(
+            crate::Kind::Path,
+            serde_json::json!({"path": "pages/api/", "expect": "absent"}),
+        );
+        assert_eq!(stored_trust(&conn, check), TRUSTED);
     }
 }

@@ -650,12 +650,12 @@ fn broken_rules_digest(broken: &[(i64, String, String)]) -> String {
 /// that are owed an answer now: never answered, or answered before and due
 /// again because what they read changed or their cadence elapsed.
 ///
-/// Delivered at session start and never per prompt (THE-LOOP §4), capped by
-/// count with the remainder stated, so running out is visible rather than
-/// assumed. Never-answered questions come first, oldest first.
+/// Delivered at session start and never per prompt (THE-LOOP §4), at most
+/// [`QUESTIONS_AT_START`] of them, each with its ways out. Only a question
+/// hanging off a note of a project the agent is standing in is delivered.
+/// Never-answered questions come first, oldest first.
 fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
     use crag_core::recall::due::{due, DueBecause, Occasion, DEFAULT_CADENCE_DAYS};
-    const LIMIT: usize = 3;
 
     let projects = here.projects();
     let now = std::time::SystemTime::now();
@@ -671,14 +671,14 @@ fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
             .ok()
             .flatten()
             .and_then(|s| s.project);
-        if note_project
+        if !note_project
             .as_deref()
-            .is_some_and(|p| !projects.contains(&p))
+            .is_some_and(|p| projects.contains(&p))
         {
             continue;
         }
         let Some(answered_at) = store.latest_answer_at(check.id)? else {
-            never.push((check.id, check.label.clone()));
+            never.push((check.id, check.asks.clone()));
             continue;
         };
         let age_days = parse_iso(&answered_at)
@@ -703,38 +703,25 @@ fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
                 DueBecause::TargetChanged => "what it reads changed since the last answer".into(),
                 DueBecause::Cadence { days } => format!("last answered {days} days ago"),
             };
-            owed.push((check.id, check.label.clone(), why));
+            owed.push((check.id, check.asks.clone(), why));
         }
-    }
-    if never.is_empty() && owed.is_empty() {
-        return Ok(String::new());
     }
 
     never.sort_by_key(|(id, _)| *id);
-    let total = never.len() + owed.len();
-    let mut out = format!(
-        "crag: {total} question(s) here only the agent can answer are owed one — \
-         answer with report(check_id, reply, holds) — holds true when what you found \
-         satisfies the claim, false when it does not:\n"
-    );
     let lines = never
         .iter()
-        .map(|(id, label)| format!("  #{id} {label} — never answered\n"))
-        .chain(
-            owed.iter()
-                .map(|(id, label, why)| format!("  #{id} {label} — due: {why}\n")),
-        );
-    for line in lines.take(LIMIT) {
-        out.push_str(&line);
-    }
-    if total > LIMIT {
-        out.push_str(&format!(
-            "  …and {} more (`crag inbox` for the rest)\n",
-            total - LIMIT
-        ));
-    }
-    Ok(out)
+        .map(|(id, claim)| unanswered_line(*id, claim))
+        .chain(owed.iter().map(|(id, claim, why)| {
+            format!("due: {claim} — {why} · answer with report({id}, reply, holds) or retire({id})")
+        }));
+    Ok(lines
+        .take(QUESTIONS_AT_START)
+        .map(|l| format!("crag: {l}\n"))
+        .collect())
 }
+
+/// How many questions a session start delivers.
+const QUESTIONS_AT_START: usize = 3;
 
 /// Whether any declared read under `root` has a commit after `since`, or an
 /// uncommitted change. Reads that are not repository paths are ignored.
@@ -958,6 +945,18 @@ fn prompt(
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
     hits.truncate(4);
 
+    Ok(remembered(&hits, refreshed))
+}
+
+/// The "crag remembers" block: each note's preview, then what its checks need
+/// from the agent.
+///
+/// A check crag never saw hold, and a question nobody answered, is listed
+/// with its ways out ([`prove_or_kill`]), at most [`PROVE_OR_KILL_PER_NOTE`]
+/// per note. Any other check is shown only when its state is news ([`NEWS`]):
+/// `same` is the promise being kept, and `first_look` is a question asked
+/// once with nothing yet to compare.
+fn remembered(hits: &[Delivered], refreshed: bool) -> String {
     let mut out = String::from(if refreshed {
         "crag remembers:\n"
     } else {
@@ -965,27 +964,64 @@ fn prompt(
         // is loaded in a hook process, so the ranking is named as such.
         "crag remembers (daemon down — these were NOT re-checked just now; ranking: fts):\n"
     });
-    for h in &hits {
+    for h in hits {
         out.push_str(&preview_line(
             h.id,
             h.project.as_deref(),
             &h.note_type,
             &h.content,
         ));
-        // Only what needs the agent's eye. `same` is the promise being kept,
-        // and `first_look` is a question asked once with nothing yet to
-        // compare — neither is news, and printing them would bury the one
-        // that is.
-        for c in h.checks.iter().filter(|c| NEWS.contains(&c.state.as_str())) {
-            let reply = c.reply.as_deref().unwrap_or("");
-            out.push_str(&format!("      ({}) {} — {}\n", c.state, c.label, reply));
+        let mut owed = Vec::new();
+        for c in &h.checks {
+            if let Some(line) = prove_or_kill(h.id, c) {
+                owed.push(line);
+            } else if NEWS.contains(&c.state.as_str()) {
+                let reply = c.reply.as_deref().unwrap_or("");
+                out.push_str(&format!("      ({}) {} — {}\n", c.state, c.label, reply));
+            }
+        }
+        for line in owed.into_iter().take(PROVE_OR_KILL_PER_NOTE) {
+            out.push_str(&format!("      {line}\n"));
         }
     }
-    Ok(out)
+    out
 }
 
 /// The states worth interrupting for. Everything else is crag working.
 const NEWS: [&str; 4] = ["changed", "gone", "not_here", "unanswered"];
+
+/// How many checks of one note are listed with their ways out.
+const PROVE_OR_KILL_PER_NOTE: usize = 3;
+
+/// The line for a check of note `source_id` that the agent must prove or
+/// kill, or `None` for one that needs nothing:
+///
+/// * a question only the agent answers, never answered —
+///   `unanswered: <claim> — answer with report(<id>, reply, holds) or retire(<id>)`
+/// * a check crag reads that it never saw hold —
+///   `unproven: <claim> — <found> · fix the check (save source_id=<sid>, replaces=<id>) or retire(<id>)`
+fn prove_or_kill(source_id: i64, c: &DeliveredCheck) -> Option<String> {
+    let answered_by_agent = matches!(c.kind.as_str(), "command_output" | "judged");
+    if answered_by_agent {
+        return (c.state == "unanswered").then(|| unanswered_line(c.check_id, &c.claim));
+    }
+    if c.trusted {
+        return None;
+    }
+    let found = c.found.as_deref().unwrap_or("not read yet");
+    Some(format!(
+        "unproven: {} — {found} · fix the check (save source_id={source_id}, replaces={}) \
+         or retire({})",
+        c.claim, c.check_id, c.check_id
+    ))
+}
+
+/// The line for a question only the agent answers that nobody has answered.
+fn unanswered_line(check_id: i64, claim: &str) -> String {
+    format!(
+        "unanswered: {claim} — answer with report({check_id}, reply, holds) or retire({check_id})"
+    )
+}
 
 /// The least coverage an unasked-for note needs to be put in front of the
 /// agent: roughly a third of the prompt's terms.
@@ -1024,10 +1060,26 @@ struct Delivered {
 
 #[derive(Debug, Clone, serde::Deserialize)]
 struct DeliveredCheck {
+    #[serde(default)]
+    check_id: i64,
     label: String,
+    #[serde(default)]
+    kind: String,
     state: String,
     #[serde(default)]
     reply: Option<String>,
+    #[serde(default)]
+    claim: String,
+    /// Absent from a daemon that predates trust in delivery: read as
+    /// trusted, so such a daemon's checks render as they always did.
+    #[serde(default = "trusted_by_default")]
+    trusted: bool,
+    #[serde(default)]
+    found: Option<String>,
+}
+
+fn trusted_by_default() -> bool {
+    true
 }
 
 /// Ask the daemon, or `None` if it is not there. Never an error: a hook whose
@@ -1447,7 +1499,7 @@ mod tests {
 
     /// Saves a note under `project` and attaches one judged (agent-only)
     /// check to it — the only kind class `never_answered` fires for.
-    fn author_unanswered_check(db: &Path, project: Option<&str>, claim: &str) {
+    fn author_unanswered_check(db: &Path, project: Option<&str>, claim: &str) -> i64 {
         let conn = rusqlite::Connection::open(db).unwrap();
         let saved = crag_core::recall::save_note(&conn, "a story", project, "decision", None, None)
             .unwrap();
@@ -1458,7 +1510,7 @@ mod tests {
             label: None,
             reads: vec!["the story".to_string()],
         };
-        crag_core::recall::attach(&conn, saved, &draft, None, &|_| None, None).unwrap();
+        crag_core::recall::attach(&conn, saved, &draft, None, &|_| None, None).unwrap()
     }
 
     fn standing_for(project: &str) -> Standing {
@@ -1535,11 +1587,24 @@ mod tests {
     #[test]
     fn a_question_nobody_has_answered_is_handed_over() {
         let db = never_answered_ledger("hit");
-        author_unanswered_check(&db, Some("crag"), "does the fix hold in production?");
+        let id = author_unanswered_check(&db, Some("crag"), "does the fix hold in production?");
         let store = Store::open_readonly(&db).unwrap();
         let out = questions_digest(&store, &standing_for("crag")).unwrap();
-        assert!(out.contains("never answered"));
-        assert!(out.contains("does the fix hold in production?"));
+        assert_eq!(
+            out,
+            format!(
+                "crag: unanswered: does the fix hold in production? — answer with \
+                 report({id}, reply, holds) or retire({id})\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_question_on_a_note_with_no_project_is_not_handed_over() {
+        let db = never_answered_ledger("no-project");
+        author_unanswered_check(&db, None, "is it fine?");
+        let store = Store::open_readonly(&db).unwrap();
+        assert_eq!(questions_digest(&store, &standing_for("crag")).unwrap(), "");
     }
 
     #[test]
@@ -1555,15 +1620,24 @@ mod tests {
     }
 
     #[test]
-    fn the_digest_caps_by_count_and_says_when_it_has() {
+    fn the_digest_hands_over_the_three_oldest_questions_and_no_count() {
         let db = never_answered_ledger("cap");
-        for i in 0..5 {
-            author_unanswered_check(&db, Some("crag"), &format!("question {i}?"));
-        }
+        let ids: Vec<i64> = (0..5)
+            .map(|i| author_unanswered_check(&db, Some("crag"), &format!("question {i}?")))
+            .collect();
         let store = Store::open_readonly(&db).unwrap();
         let out = questions_digest(&store, &standing_for("crag")).unwrap();
-        assert_eq!(out.matches("question ").count(), 3, "capped at the limit");
-        assert!(out.contains("2 more"), "the overflow is named, not silent");
+        let want: String = ids[..3]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                format!(
+                    "crag: unanswered: question {i}? — answer with report({id}, reply, holds) \
+                     or retire({id})\n"
+                )
+            })
+            .collect();
+        assert_eq!(out, want);
     }
 
     /// Record an answer to every live check in `db`, `days_ago` days back.
@@ -1616,11 +1690,92 @@ mod tests {
     #[test]
     fn an_answered_question_is_asked_again_once_its_cadence_elapses() {
         let db = never_answered_ledger("cadence");
-        author_unanswered_check(&db, Some("crag"), "is the error copy friendly?");
+        let id = author_unanswered_check(&db, Some("crag"), "is the error copy friendly?");
         answer_all(&db, 8);
         let store = Store::open_readonly(&db).unwrap();
         let out = questions_digest(&store, &standing_for("crag")).unwrap();
-        assert!(out.contains("due: last answered 8 days ago"), "{out}");
+        assert_eq!(
+            out,
+            format!(
+                "crag: due: is the error copy friendly? — last answered 8 days ago · answer \
+                 with report({id}, reply, holds) or retire({id})\n"
+            )
+        );
+    }
+
+    fn check(
+        id: i64,
+        kind: &str,
+        state: &str,
+        trusted: bool,
+        found: Option<&str>,
+    ) -> DeliveredCheck {
+        DeliveredCheck {
+            check_id: id,
+            label: format!("label {id}"),
+            kind: kind.to_string(),
+            state: state.to_string(),
+            reply: Some("r".to_string()),
+            claim: format!("claim {id}"),
+            trusted,
+            found: found.map(str::to_string),
+        }
+    }
+
+    fn note_with(checks: Vec<DeliveredCheck>) -> Delivered {
+        Delivered {
+            id: 42,
+            project: Some("crag".to_string()),
+            note_type: "decision".to_string(),
+            content: "a note".to_string(),
+            score: 1.0,
+            matched: 1,
+            terms: 1,
+            checks,
+        }
+    }
+
+    #[test]
+    fn a_recalled_note_lists_what_to_prove_or_kill_with_the_ways_out() {
+        let out = remembered(
+            &[note_with(vec![
+                check(1, "file_contains", "same", true, Some("found in a.rs: x")),
+                check(2, "path", "gone", true, Some("b/ does not exist")),
+                check(
+                    3,
+                    "file_contains",
+                    "same",
+                    false,
+                    Some(r#"not found in c.rs: "y""#),
+                ),
+                check(4, "judged", "unanswered", false, None),
+                check(5, "judged", "same", false, None),
+                check(6, "port", "first_look", false, None),
+            ])],
+            true,
+        );
+        assert_eq!(
+            out,
+            "crag remembers:\n  [crag/#42] a note\n      (gone) label 2 — r\n      \
+             unproven: claim 3 — not found in c.rs: \"y\" · fix the check (save source_id=42, \
+             replaces=3) or retire(3)\n      unanswered: claim 4 — answer with report(4, reply, \
+             holds) or retire(4)\n      unproven: claim 6 — not read yet · fix the check \
+             (save source_id=42, replaces=6) or retire(6)\n"
+        );
+    }
+
+    #[test]
+    fn at_most_three_checks_of_one_note_are_listed_to_prove_or_kill() {
+        let checks = (1..=5)
+            .map(|i| check(i, "path", "changed", false, Some("x/ does not exist")))
+            .collect();
+        let out = remembered(&[note_with(checks)], true);
+        assert_eq!(out.matches("unproven: ").count(), 3, "{out}");
+        assert!(
+            out.contains("retire(3)") && !out.contains("retire(4)"),
+            "{out}"
+        );
+        assert!(!out.contains("(changed)"), "{out}");
     }
 
     /// A loopback URL nothing listens on: bound, then released, so a connect

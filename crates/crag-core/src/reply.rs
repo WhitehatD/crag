@@ -123,6 +123,55 @@ impl CheckResult {
         self.holds = holds;
         self
     }
+
+    /// One line saying what was read and what came back — the evidence shown
+    /// beside a check that did not hold:
+    /// `not found in src/a.rs: "fn x"`, `src/a.rs does not exist`,
+    /// `could not read here — port 10.0.0.1:22: refused`.
+    pub fn gist(&self, kind: crate::spec::Kind, spec: &crate::spec::Spec) -> String {
+        use crate::spec::Kind;
+        let path = crate::read::file::spec_path(spec).filter(|_| kind.reads_a_path());
+        let first_line = |r: &str| -> String {
+            let line = r.lines().next().unwrap_or_default();
+            let mut cut: String = line.chars().take(120).collect();
+            if cut.len() < line.len() {
+                cut.push('…');
+            }
+            cut
+        };
+        match (self.outcome, path) {
+            (Outcome::Unreachable, _) => {
+                format!("could not read here — {}: {}", self.receipt, self.reason)
+            }
+            (Outcome::Absent, Some(path)) if kind != Kind::ConfigKey => {
+                format!("{path} does not exist")
+            }
+            (Outcome::Absent, Some(path)) => format!(
+                "{}: {} in {path}",
+                spec.str("key").unwrap_or_default(),
+                self.reason
+            ),
+            (Outcome::Absent, None) => format!("{}: {}", self.receipt, self.reason),
+            (Outcome::Reply, Some(path)) if kind == Kind::FileContains => {
+                match self
+                    .reply
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                {
+                    None => format!(
+                        "not found in {path}: \"{}\"",
+                        spec.str("pattern").unwrap_or_default()
+                    ),
+                    Some(r) => format!("found in {path}: {}", first_line(r)),
+                }
+            }
+            (Outcome::Reply, _) => match self.reply.as_deref().map(str::trim) {
+                Some(r) if !r.is_empty() => format!("{} returned: {}", self.receipt, first_line(r)),
+                _ => format!("{} returned nothing", self.receipt),
+            },
+        }
+    }
 }
 
 /// The six states (THE-LOOP §5) — the tree for one refresh ATTEMPT.
@@ -377,6 +426,47 @@ mod tests {
         assert_eq!(
             derive_state(Outcome::Reply, Some("a\nb"), Some(&ends_with_newline)),
             State::Changed
+        );
+    }
+
+    #[test]
+    fn a_gist_names_what_was_read_and_what_came_back() {
+        use crate::spec::{Kind, Spec};
+        let contains = Spec(serde_json::json!({"path": "src/a.rs", "pattern": "fn x"}));
+        assert_eq!(
+            CheckResult::reply(String::new(), "r".into(), None).gist(Kind::FileContains, &contains),
+            r#"not found in src/a.rs: "fn x""#
+        );
+        assert_eq!(
+            CheckResult::reply(
+                "fn x() {}
+more"
+                    .into(),
+                "r".into(),
+                None
+            )
+            .gist(Kind::FileContains, &contains),
+            "found in src/a.rs: fn x() {}"
+        );
+        assert_eq!(
+            CheckResult::absent("r".into(), "no such file or directory")
+                .gist(Kind::FileContains, &contains),
+            "src/a.rs does not exist"
+        );
+        let key = Spec(serde_json::json!({"path": "package.json", "key": "type"}));
+        assert_eq!(
+            CheckResult::absent("r".into(), "key not present").gist(Kind::ConfigKey, &key),
+            "type: key not present in package.json"
+        );
+        let port = Spec(serde_json::json!({"host": "127.0.0.1", "port": 1}));
+        assert_eq!(
+            CheckResult::reply("closed".into(), "port 127.0.0.1:1".into(), None)
+                .gist(Kind::Port, &port),
+            "port 127.0.0.1:1 returned: closed"
+        );
+        assert_eq!(
+            CheckResult::unreachable("port 10.0.0.1:22".into(), "refused").gist(Kind::Port, &port),
+            "could not read here — port 10.0.0.1:22: refused"
         );
     }
 
