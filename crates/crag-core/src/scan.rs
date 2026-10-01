@@ -26,8 +26,8 @@ pub const INSTRUCTION_FILES: [&str; 4] = [
 /// One instruction file as `scan` reports it.
 pub struct Scanned {
     /// Repo-relative, forward-slash — the same spelling
-    /// [`crate::notes::note_for_instruction_file`] keys a file's note on, so
-    /// a scan and a note agree about what one file is.
+    /// [`crate::source::find_or_create_repo`] keys a file's source on, so
+    /// a scan and a source agree about what one file is.
     pub path: String,
     pub sections: Vec<Section>,
 }

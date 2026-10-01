@@ -571,7 +571,7 @@ fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
             .conn()
             .query_row(
                 "SELECT project FROM insights WHERE id = ?1",
-                rusqlite::params![check.insight_id],
+                rusqlite::params![check.source_id],
                 |r| r.get(0),
             )
             .ok()

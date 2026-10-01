@@ -38,6 +38,7 @@ pub mod section;
 pub mod session;
 pub mod sighting;
 pub mod site;
+pub mod source;
 pub mod spec;
 pub mod status;
 pub mod store;
@@ -56,5 +57,6 @@ pub use occasion::{
 };
 pub use record::{lane_for, record_result, retire_check, Binding, Grade, Session, World};
 pub use reply::{canonical, derive_state, CheckResult, Location, Outcome, PreviousResult, State};
+pub use source::{Origin, Source};
 pub use spec::Kind;
 pub use trigger::{parse_surface, ChangeSet, Surface};

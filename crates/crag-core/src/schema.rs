@@ -34,7 +34,23 @@ pub type Migration = (u32, &'static str, fn(&Connection) -> Result<()>);
 /// ledger's recorded version. A number is never reused and an entry is never
 /// edited after it ships: a ledger at version N has run exactly entries 1..=N
 /// as they were when it ran them.
-const MIGRATIONS: &[Migration] = &[];
+const MIGRATIONS: &[Migration] = &[(1, "sources", sources)];
+
+/// Every row of `insights` is a source with an origin. A note is a `ledger`
+/// source; the rows that stood for instruction files become `repo` sources
+/// whose `path` is what their story used to hold.
+fn sources(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "insights", "origin", "TEXT NOT NULL DEFAULT 'ledger'")?;
+    add_column_if_missing(conn, "insights", "path", "TEXT")?;
+    conn.execute_batch(
+        "UPDATE insights
+            SET origin = 'repo', path = REPLACE(content, '\\', '/'), content = '', type = 'file'
+          WHERE type = 'instruction_file';
+         CREATE INDEX IF NOT EXISTS idx_sources_repo
+             ON insights (project, path) WHERE origin = 'repo';",
+    )?;
+    Ok(())
+}
 
 /// The schema version this binary brings a ledger to.
 pub fn latest() -> u32 {
@@ -524,6 +540,208 @@ mod tests {
             "the one that applied is recorded; the one that failed is not"
         );
         assert!(columns(&conn, "insights").contains(&"marker".to_string()));
+    }
+
+    /// A version-0 ledger as the old engine left it: one note, one
+    /// instruction-file note whose story is its path (a backslash spelling,
+    /// as a Windows hook once wrote it), checks on both, and the file's
+    /// check with a site, an extraction and a recorded result.
+    fn version_zero_corpus() -> Connection {
+        let conn = version_zero_ledger();
+        conn.execute_batch(
+            "INSERT INTO insights (id, project, type, content, status, created_at, updated_at)
+             VALUES (1, 'crag', 'decision', 'the daemon binds loopback', 'active', 't', 't'),
+                    (2, 'crag', 'instruction_file', 'docs\\AGENTS.md', 'active', 't', 't');
+             INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
+                                 reads_json, created_at, updated_at)
+             VALUES (10, 1, 'note check', 'is it loopback', 'fp1', 'file_contains',
+                     '{\"path\":\"d.rs\",\"pattern\":\"127\"}', '[]', 't', 't'),
+                    (11, 2, 'file check', 'bin exists', 'fp2', 'path',
+                     '{\"path\":\"bin/\"}', '[]', 't', 't'),
+                    (12, 2, 'retired file check', 'old', 'fp3', 'path',
+                     '{\"path\":\"old/\"}', '[]', 't', 't');
+             UPDATE checks SET retired_at = 't' WHERE id = 12;
+             INSERT INTO check_sites (check_id, section_hash, line_offset, line_text)
+             VALUES (11, 'h1', 1, 'the bin dir exists');
+             INSERT INTO extractions (note_id, section_hash, extracted_at)
+             VALUES (2, 'h1', 't');
+             INSERT INTO check_lanes (id, check_id, device_id, binding_desc, created_at)
+             VALUES (100, 11, 'dev', 'b', 't');
+             INSERT INTO check_results (check_lane_id, seq, outcome, state, grade, ran_at)
+             VALUES (100, 1, 'present', 'baseline', 'measured', 't');",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn count(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn migrating_a_version_zero_corpus_turns_file_notes_into_repo_sources_and_orphans_nothing() {
+        let conn = version_zero_corpus();
+        let before = [
+            "SELECT COUNT(*) FROM insights",
+            "SELECT COUNT(*) FROM checks",
+            "SELECT COUNT(*) FROM check_results",
+            "SELECT COUNT(*) FROM check_sites",
+            "SELECT COUNT(*) FROM extractions",
+        ]
+        .map(|q| count(&conn, q));
+
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), latest());
+
+        let after = [
+            "SELECT COUNT(*) FROM insights",
+            "SELECT COUNT(*) FROM checks",
+            "SELECT COUNT(*) FROM check_results",
+            "SELECT COUNT(*) FROM check_sites",
+            "SELECT COUNT(*) FROM extractions",
+        ]
+        .map(|q| count(&conn, q));
+        assert_eq!(before, after, "rows are moved, never lost or duplicated");
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM insights WHERE type = 'instruction_file'"
+            ),
+            0
+        );
+
+        let (origin, path, content, kind): (String, Option<String>, String, String) = conn
+            .query_row(
+                "SELECT origin, path, content, type FROM insights WHERE id = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(origin, "repo");
+        assert_eq!(
+            path.as_deref(),
+            Some("docs/AGENTS.md"),
+            "slashes normalised"
+        );
+        assert_eq!(content, "");
+        assert_eq!(kind, "file");
+
+        let (origin, path, content): (String, Option<String>, String) = conn
+            .query_row(
+                "SELECT origin, path, content FROM insights WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(origin, "ledger");
+        assert_eq!(path, None);
+        assert_eq!(content, "the daemon binds loopback", "a note is untouched");
+
+        // The file's source is found by what it now is, and its checks and
+        // everything hanging off them still resolve to it.
+        assert_eq!(
+            crate::source::find_repo(&conn, "crag", r"docs\AGENTS.md"),
+            Some(2)
+        );
+        for orphans in [
+            "SELECT COUNT(*) FROM checks c
+              WHERE NOT EXISTS (SELECT 1 FROM insights i WHERE i.id = c.insight_id)",
+            "SELECT COUNT(*) FROM check_sites s
+              WHERE NOT EXISTS (SELECT 1 FROM checks c WHERE c.id = s.check_id)",
+            "SELECT COUNT(*) FROM extractions e
+              WHERE NOT EXISTS (SELECT 1 FROM insights i WHERE i.id = e.note_id)",
+            "SELECT COUNT(*) FROM check_results r
+              WHERE NOT EXISTS (SELECT 1 FROM check_lanes l WHERE l.id = r.check_lane_id)",
+            "SELECT COUNT(*) FROM check_lanes l
+              WHERE NOT EXISTS (SELECT 1 FROM checks c WHERE c.id = l.check_id)",
+        ] {
+            assert_eq!(count(&conn, orphans), 0, "{orphans}");
+        }
+        let store_live = {
+            let mut stmt = conn
+                .prepare("SELECT id FROM checks WHERE insight_id = 2 AND retired_at IS NULL")
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, i64>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(store_live, vec![11]);
+
+        // The ledger searches as before: the note is found, the file's old
+        // story (its path) is not a note any more.
+        let hits = crate::notes::recall(&conn, "loopback", Some("crag"), 8).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, 1);
+    }
+
+    /// Dry run against a COPY of a real ledger: `CRAG_DRY_RUN_DB` names the
+    /// copy (never the live file). Prints the counts before and after, and
+    /// asserts nothing was lost.
+    #[test]
+    #[ignore]
+    fn dry_run_migrates_a_copy_of_a_real_ledger() {
+        let Ok(path) = std::env::var("CRAG_DRY_RUN_DB") else {
+            eprintln!("CRAG_DRY_RUN_DB not set; nothing to dry-run");
+            return;
+        };
+        let conn = Connection::open(&path).unwrap();
+        let queries = [
+            "SELECT COUNT(*) FROM insights",
+            "SELECT COUNT(*) FROM checks",
+            "SELECT COUNT(*) FROM check_results",
+            "SELECT COUNT(*) FROM check_sites",
+            "SELECT COUNT(*) FROM extractions",
+            "SELECT COUNT(*) FROM checks WHERE retired_at IS NULL",
+            "SELECT COUNT(*) FROM insights WHERE type = 'instruction_file'",
+        ];
+        let before = queries.map(|q| count(&conn, q));
+        eprintln!("user_version before: {}", user_version(&conn).unwrap());
+        for (q, n) in queries.iter().zip(before) {
+            eprintln!("before  {n:>8}  {q}");
+        }
+        ensure(&conn).unwrap();
+        let after = queries.map(|q| count(&conn, q));
+        eprintln!("user_version after:  {}", user_version(&conn).unwrap());
+        for (q, n) in queries.iter().zip(after) {
+            eprintln!("after   {n:>8}  {q}");
+        }
+        assert_eq!(before[..6], after[..6]);
+        assert_eq!(after[6], 0, "no instruction_file rows remain");
+        let repo = count(&conn, "SELECT COUNT(*) FROM insights WHERE origin = 'repo'");
+        eprintln!("repo sources after: {repo}");
+        assert_eq!(repo, before[6]);
+        let orphans = count(
+            &conn,
+            "SELECT COUNT(*) FROM checks c
+              WHERE NOT EXISTS (SELECT 1 FROM insights i WHERE i.id = c.insight_id)",
+        );
+        eprintln!("orphan checks: {orphans}");
+        let mut stmt = conn
+            .prepare(
+                "SELECT i.id, i.project, i.path,
+                        (SELECT COUNT(*) FROM checks c WHERE c.insight_id = i.id AND c.retired_at IS NULL)
+                   FROM insights i WHERE i.origin = 'repo' ORDER BY i.id",
+            )
+            .unwrap();
+        for row in stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .unwrap()
+        {
+            let (id, project, path, live) = row.unwrap();
+            eprintln!(
+                "repo source {id}: {}/{} — {live} live checks",
+                project.unwrap_or_default(),
+                path.unwrap_or_default()
+            );
+        }
     }
 
     #[test]

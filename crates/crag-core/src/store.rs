@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
 pub struct Check {
     pub id: i64,
-    pub insight_id: i64,
+    /// The source this check belongs to — a note or an instruction file.
+    pub source_id: i64,
     pub label: String,
     pub asks: String,
     pub proposition_fp: String,
@@ -84,14 +85,31 @@ impl Store {
     /// again, but every result it ever recorded stays exactly where it is —
     /// retiring is not a delete.
     pub fn live_checks(&self) -> Result<Vec<Check>> {
-        let mut stmt = self.conn.prepare(
+        self.checks_where("retired_at IS NULL", [])
+    }
+
+    /// The live checks of ONE source — what gets asked when that source is
+    /// delivered. One indexed query (`idx_checks_live`), never a filter over
+    /// every live check in the ledger.
+    pub fn live_checks_for(&self, source_id: i64) -> Result<Vec<Check>> {
+        self.checks_where("insight_id = ?1 AND retired_at IS NULL", [source_id])
+    }
+
+    /// The retired checks of ONE source — the questions someone said to stop
+    /// asking, which an extraction must not admit again.
+    pub fn retired_checks_for(&self, source_id: i64) -> Result<Vec<Check>> {
+        self.checks_where("insight_id = ?1 AND retired_at IS NOT NULL", [source_id])
+    }
+
+    fn checks_where(&self, predicate: &str, params: impl rusqlite::Params) -> Result<Vec<Check>> {
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT id, insight_id, label, asks, proposition_fp, kind, spec_json, host_scope,
                     retired_at, substrate_fp, reads_json, trust
                FROM checks
-              WHERE retired_at IS NULL
-              ORDER BY id",
-        )?;
-        let rows = stmt.query_map([], |r| {
+              WHERE {predicate}
+              ORDER BY id"
+        ))?;
+        let rows = stmt.query_map(params, |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?,
@@ -112,7 +130,7 @@ impl Store {
         for row in rows {
             let (
                 id,
-                insight_id,
+                source_id,
                 label,
                 asks,
                 proposition_fp,
@@ -133,7 +151,7 @@ impl Store {
             let reads: Vec<String> = serde_json::from_str(&reads_json).unwrap_or_default();
             out.push(Check {
                 id,
-                insight_id,
+                source_id,
                 label,
                 asks,
                 proposition_fp,
@@ -147,16 +165,6 @@ impl Store {
             });
         }
         Ok(out)
-    }
-
-    /// The live checks of ONE note — what gets asked when that note is
-    /// delivered.
-    pub fn live_checks_for(&self, insight_id: i64) -> Result<Vec<Check>> {
-        Ok(self
-            .live_checks()?
-            .into_iter()
-            .filter(|c| c.insight_id == insight_id)
-            .collect())
     }
 
     /// Every lane bound to a check.

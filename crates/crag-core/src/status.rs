@@ -259,13 +259,13 @@ pub struct FileView<'a> {
 /// nothing a reader could find, and retires at the next complete extraction.
 pub fn entries_for(
     store: &crate::store::Store,
-    note_id: i64,
+    source_id: i64,
     device: &str,
     file: &FileView,
 ) -> anyhow::Result<Vec<Entry>> {
-    let lines = current_lines(store, note_id, file.text)?;
+    let lines = current_lines(store, source_id, file.text)?;
     let mut out = Vec::new();
-    for check in store.live_checks_for(note_id)? {
+    for check in store.live_checks_for(source_id)? {
         let Some(at) = lines.get(&check.id) else {
             continue;
         };
@@ -283,13 +283,13 @@ pub fn entries_for(
     Ok(out)
 }
 
-/// Every line each live check is stated on in `text`, the file `note_id` stands for.
+/// Every line each live check is stated on in `text`, the file `source_id` stands for.
 pub fn current_lines(
     store: &crate::store::Store,
-    note_id: i64,
+    source_id: i64,
     text: &str,
 ) -> anyhow::Result<std::collections::HashMap<i64, Vec<usize>>> {
-    let sites = crate::site::sites_for_note(store.conn(), note_id)?;
+    let sites = crate::site::sites_for_source(store.conn(), source_id)?;
     let sections = crate::section::split(text);
     Ok(crate::site::current_lines(&sites, &sections, text))
 }
@@ -391,7 +391,7 @@ pub fn entry_for(
 /// their numbers, so this settles on the second pass.
 pub fn place(
     store: &crate::store::Store,
-    note_id: i64,
+    source_id: i64,
     file: &str,
     entries: &[Entry],
     checked: &str,
@@ -399,7 +399,7 @@ pub fn place(
 ) -> anyhow::Result<String> {
     let mut placed = upsert(file, &render(entries, checked, head));
     for _ in 0..3 {
-        let lines = current_lines(store, note_id, &placed)?;
+        let lines = current_lines(store, source_id, &placed)?;
         let mut templates: Vec<&Entry> = Vec::new();
         for e in entries {
             if !templates.iter().any(|t| t.check_id == e.check_id) {
@@ -654,7 +654,7 @@ mod tests {
 
         let conn = Connection::open(&db).unwrap();
         crate::schema::ensure(&conn).unwrap();
-        let note = crate::notes::note_for_instruction_file(&conn, "widget", "AGENTS.md").unwrap();
+        let note = crate::source::find_or_create_repo(&conn, "widget", "AGENTS.md").unwrap();
         let draft = crate::notes::CheckDraft {
             claim: "AGENTS.md still says loopback".into(),
             kind: crate::Kind::FileContains,

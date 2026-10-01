@@ -359,7 +359,7 @@ pub fn answer(conn: &Connection, project: &str, current: &str, spec: &Spec) -> C
 #[derive(Debug, Clone)]
 pub struct Answered {
     pub check_id: i64,
-    pub insight_id: i64,
+    pub source_id: i64,
     pub label: String,
     pub verdict: Verdict,
     pub reason: String,
@@ -396,7 +396,7 @@ fn note_project(store: &Store, check: &Check) -> Option<String> {
         .conn()
         .query_row(
             "SELECT project FROM insights WHERE id = ?1",
-            [check.insight_id],
+            [check.source_id],
             |r| r.get::<_, Option<String>>(0),
         )
         .ok()
@@ -445,7 +445,7 @@ pub fn answer_due(
         };
         out.push(Answered {
             check_id: check.id,
-            insight_id: check.insight_id,
+            source_id: check.source_id,
             label: check.label.clone(),
             verdict: crate::reply::verdict(
                 check.kind,

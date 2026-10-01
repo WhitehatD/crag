@@ -27,14 +27,14 @@ pub struct Site {
 }
 
 /// Every site of every live check on one note.
-pub fn sites_for_note(conn: &Connection, note_id: i64) -> Result<Vec<Site>> {
+pub fn sites_for_source(conn: &Connection, source_id: i64) -> Result<Vec<Site>> {
     let mut stmt = conn.prepare(
         "SELECT s.check_id, s.section_hash, s.line_offset, s.line_text
            FROM check_sites s JOIN checks c ON c.id = s.check_id
           WHERE c.insight_id = ?1 AND c.retired_at IS NULL
           ORDER BY s.check_id, s.section_hash, s.line_offset",
     )?;
-    let rows = stmt.query_map([note_id], |r| {
+    let rows = stmt.query_map([source_id], |r| {
         Ok(Site {
             check_id: r.get(0)?,
             section_hash: r.get(1)?,
@@ -100,7 +100,7 @@ pub fn current_lines(sites: &[Site], sections: &[Section], text: &str) -> HashMa
 /// and record the section as extracted.
 pub fn restate(
     conn: &Connection,
-    note_id: i64,
+    source_id: i64,
     section: &Section,
     text: &str,
     stated: &[(i64, usize)],
@@ -109,7 +109,7 @@ pub fn restate(
         "DELETE FROM check_sites
           WHERE section_hash = ?1
             AND check_id IN (SELECT id FROM checks WHERE insight_id = ?2)",
-        params![section.hash, note_id],
+        params![section.hash, source_id],
     )?;
     let file_lines: Vec<&str> = text.lines().collect();
     for &(check_id, line) in stated {
@@ -126,19 +126,19 @@ pub fn restate(
     conn.execute(
         "INSERT OR REPLACE INTO extractions (note_id, section_hash, extracted_at)
          VALUES (?1, ?2, ?3)",
-        params![note_id, section.hash, crate::record::utcnow_iso()],
+        params![source_id, section.hash, crate::record::utcnow_iso()],
     )?;
     Ok(())
 }
 
-/// The hashes of `note_id`'s sections that have been extracted.
-pub fn extracted(conn: &Connection, note_id: i64) -> Result<HashSet<String>> {
+/// The hashes of `source_id`'s sections that have been extracted.
+pub fn extracted(conn: &Connection, source_id: i64) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare("SELECT section_hash FROM extractions WHERE note_id = ?1")?;
-    let rows = stmt.query_map([note_id], |r| r.get::<_, String>(0))?;
+    let rows = stmt.query_map([source_id], |r| r.get::<_, String>(0))?;
     Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
 }
 
-/// Checks on `note_id` that no longer state their claim anywhere.
+/// Checks on `source_id` that no longer state their claim anywhere.
 ///
 /// While any section of the file as it stands awaits extraction, a site on a
 /// section that has since changed may be the only record that a claim is
@@ -154,12 +154,12 @@ pub fn extracted(conn: &Connection, note_id: i64) -> Result<HashSet<String>> {
 /// Returned checks are for the caller to retire.
 pub fn settle(
     conn: &Connection,
-    note_id: i64,
+    source_id: i64,
     sections: &[Section],
     touched: &HashSet<i64>,
 ) -> Result<Vec<i64>> {
     let current: HashSet<&str> = sections.iter().map(|s| s.hash.as_str()).collect();
-    let done = extracted(conn, note_id)?;
+    let done = extracted(conn, source_id)?;
     let complete = current.iter().all(|h| done.contains(*h));
     if complete {
         let stale: Vec<String> = done
@@ -172,11 +172,11 @@ pub fn settle(
                 "DELETE FROM check_sites
                   WHERE section_hash = ?1
                     AND check_id IN (SELECT id FROM checks WHERE insight_id = ?2)",
-                params![hash, note_id],
+                params![hash, source_id],
             )?;
             conn.execute(
                 "DELETE FROM extractions WHERE note_id = ?1 AND section_hash = ?2",
-                params![note_id, hash],
+                params![source_id, hash],
             )?;
         }
     }
@@ -186,7 +186,7 @@ pub fn settle(
             AND NOT EXISTS (SELECT 1 FROM check_sites s WHERE s.check_id = c.id)",
     )?;
     let siteless = stmt
-        .query_map([note_id], |r| r.get::<_, i64>(0))?
+        .query_map([source_id], |r| r.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(siteless
         .into_iter()
@@ -194,13 +194,13 @@ pub fn settle(
         .collect())
 }
 
-/// The checks of `note_id` holding a site in the section hashed `hash`.
-pub fn stated_in(conn: &Connection, note_id: i64, hash: &str) -> Result<HashSet<i64>> {
+/// The checks of `source_id` holding a site in the section hashed `hash`.
+pub fn stated_in(conn: &Connection, source_id: i64, hash: &str) -> Result<HashSet<i64>> {
     let mut stmt = conn.prepare(
         "SELECT DISTINCT s.check_id FROM check_sites s JOIN checks c ON c.id = s.check_id
           WHERE s.section_hash = ?1 AND c.insight_id = ?2",
     )?;
-    let rows = stmt.query_map(params![hash, note_id], |r| r.get::<_, i64>(0))?;
+    let rows = stmt.query_map(params![hash, source_id], |r| r.get::<_, i64>(0))?;
     Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
 }
 

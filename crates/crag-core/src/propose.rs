@@ -63,10 +63,10 @@ pub struct Existing<H> {
     pub handle: H,
 }
 
-/// The three outcomes THE-LOOP §5's Admit names, and nothing else — there is
-/// no fourth bucket, because every proposed check is either a question
-/// already being asked (kept) or a new one (admitted), and every existing
-/// check either survived this pass or did not (retired).
+/// The outcomes of THE-LOOP §5's Admit. Every proposed check is a question
+/// already being asked (kept), a new one (admitted), or one a person has
+/// said to stop asking (ignored); every existing check either survived this
+/// pass or did not (retired).
 pub struct Reconciled<H> {
     /// Existing checks a proposal matched by content. History and lane state
     /// are untouched by this; only `site` (the line) moves to the proposal's.
@@ -78,21 +78,35 @@ pub struct Reconciled<H> {
     /// Existing checks no proposal in this pass matched. "No longer answered
     /// or shown, history kept" — never deleted here or anywhere else.
     pub retired: Vec<H>,
+    /// Proposals whose identity is a check already retired on this source.
+    /// `retire` means "stop asking": the line is still in the file, and a
+    /// later extraction reading it again does not re-admit the question.
+    pub ignored: Vec<(H, Proposed)>,
 }
 
-/// Diff `proposed` against `existing`, matched on [`check_id`].
+/// Diff `proposed` against `existing`, matched on [`check_id`]; `retired`
+/// are the source's retired checks, whose identities are not admitted again.
 ///
 /// A proposal naming an id more than once collapses to the first — the same
 /// claim about the same thing proposed twice in one pass is one check, not
 /// two competing for the same history.
-pub fn reconcile<H>(existing: Vec<Existing<H>>, proposed: Vec<Proposed>) -> Reconciled<H> {
+pub fn reconcile<H>(
+    existing: Vec<Existing<H>>,
+    retired: Vec<Existing<H>>,
+    proposed: Vec<Proposed>,
+) -> Reconciled<H> {
     let mut by_id: BTreeMap<String, H> = BTreeMap::new();
     for e in existing {
         by_id.insert(e.content_id, e.handle);
     }
+    let mut retired_by_id: BTreeMap<String, H> = BTreeMap::new();
+    for e in retired {
+        retired_by_id.insert(e.content_id, e.handle);
+    }
 
     let mut kept = Vec::new();
     let mut admitted = Vec::new();
+    let mut ignored = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
 
     for p in proposed {
@@ -102,7 +116,10 @@ pub fn reconcile<H>(existing: Vec<Existing<H>>, proposed: Vec<Proposed>) -> Reco
         }
         match by_id.remove(&id) {
             Some(handle) => kept.push((handle, p)),
-            None => admitted.push(p),
+            None => match retired_by_id.remove(&id) {
+                Some(handle) => ignored.push((handle, p)),
+                None => admitted.push(p),
+            },
         }
     }
 
@@ -115,6 +132,7 @@ pub fn reconcile<H>(existing: Vec<Existing<H>>, proposed: Vec<Proposed>) -> Reco
         kept,
         admitted,
         retired,
+        ignored,
     }
 }
 
@@ -201,7 +219,7 @@ mod tests {
             reads: Vec::new(),
             label: None,
         }];
-        let out = reconcile(existing, proposed);
+        let out = reconcile(existing, vec![], proposed);
         assert_eq!(out.kept.len(), 1);
         assert_eq!(out.kept[0].0, 42);
         assert_eq!(out.kept[0].1.line, 90);
@@ -212,6 +230,7 @@ mod tests {
     #[test]
     fn an_unmatched_proposal_is_admitted() {
         let out: Reconciled<i64> = reconcile(
+            vec![],
             vec![],
             vec![Proposed {
                 claim: "new claim".into(),
@@ -235,6 +254,7 @@ mod tests {
                 handle: 7,
             }],
             vec![],
+            vec![],
         );
         assert_eq!(out.retired, vec![7]);
         assert!(out.kept.is_empty());
@@ -257,6 +277,7 @@ mod tests {
                 content_id: id,
                 handle: 1i64,
             }],
+            vec![],
             vec![Proposed {
                 claim: "the entry is bin/x.js".into(),
                 kind: Kind::FileContains,
@@ -272,9 +293,41 @@ mod tests {
     }
 
     #[test]
+    fn a_proposal_matching_a_retired_check_is_ignored_not_readmitted() {
+        let s = spec(r#"{"path":"bin/x.js"}"#);
+        let id = check_id(
+            "the entry is bin/x.js",
+            Kind::FileContains,
+            &s,
+            Expect::Present,
+        );
+        let out = reconcile(
+            vec![],
+            vec![Existing {
+                content_id: id,
+                handle: 9i64,
+            }],
+            vec![Proposed {
+                claim: "the entry is bin/x.js".into(),
+                kind: Kind::FileContains,
+                spec: s,
+                expect: Expect::Present,
+                line: 2,
+                reads: Vec::new(),
+                label: None,
+            }],
+        );
+        assert!(out.admitted.is_empty(), "retired means stop asking");
+        assert!(out.kept.is_empty());
+        assert_eq!(out.ignored.len(), 1);
+        assert_eq!(out.ignored[0].0, 9);
+    }
+
+    #[test]
     fn duplicate_proposals_for_the_same_claim_collapse_to_one() {
         let s = spec(r#"{"path":"x"}"#);
         let out: Reconciled<i64> = reconcile(
+            vec![],
             vec![],
             vec![
                 Proposed {

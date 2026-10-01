@@ -169,15 +169,15 @@ pub fn read(root: &Path) -> Result<Manifest> {
 pub fn write(
     store: &Store,
     root: &Path,
-    note_id: i64,
+    source_id: i64,
     instruction_path: &str,
     text: &str,
 ) -> Result<()> {
-    let lines = crate::status::current_lines(store, note_id, text)?;
+    let lines = crate::status::current_lines(store, source_id, text)?;
     let file_lines: Vec<&str> = text.lines().collect();
     let file_lines = &file_lines;
     let mut entries: Vec<Entry> = store
-        .live_checks_for(note_id)?
+        .live_checks_for(source_id)?
         .into_iter()
         .flat_map(|c| {
             let mut spec = c.spec.0.clone();

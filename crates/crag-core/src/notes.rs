@@ -60,7 +60,7 @@ pub struct CheckDraft {
 }
 
 pub struct Saved {
-    pub insight_id: i64,
+    pub source_id: i64,
     pub accepted: Vec<i64>,
     /// A rejected check is a rejected check, nothing more — it never costs the
     /// note. A memory that refuses to save because one of its questions was
@@ -103,7 +103,7 @@ pub fn save_note(
         );
     }
     if let Some(old) = supersedes {
-        refuse_instruction_file_note(conn, old, "superseded", Some((note_type, project, story)))?;
+        crate::source::supersedable(conn, old)?;
     }
     let now = utcnow_iso();
     conn.execute(
@@ -115,134 +115,22 @@ pub fn save_note(
     let id = conn.last_insert_rowid();
 
     if let Some(old) = supersedes {
-        supersede(conn, id, old)?;
+        crate::source::supersede(conn, id, old)?;
     }
     Ok(id)
 }
 
-/// Mark `old` replaced by `new`.
-///
-/// The old note stays readable and linked, and stops being delivered on its
-/// own: handing it over beside its replacement would deliver a story already
-/// withdrawn. Its live checks move to the new note with identity and lane
-/// history intact — they are the same questions about the same world, and a
-/// corrected story is no reason to lose what they have answered. Supersession
-/// never retires a check.
-pub fn supersede(conn: &Connection, new: i64, old: i64) -> Result<()> {
-    let (new_type, new_project, new_content): (String, Option<String>, String) = conn.query_row(
-        "SELECT type, project, content FROM insights WHERE id = ?1",
-        params![new],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    refuse_instruction_file_note(
-        conn,
-        old,
-        "superseded",
-        Some((
-            new_type.as_str(),
-            new_project.as_deref(),
-            new_content.as_str(),
-        )),
-    )?;
-    let now = utcnow_iso();
-    conn.execute(
-        "UPDATE insights SET superseded_by = ?1, superseded_at = ?2, status = 'superseded'
-          WHERE id = ?3",
-        params![new, now, old],
-    )?;
-    conn.execute(
-        "UPDATE checks SET insight_id = ?1, updated_at = ?2
-          WHERE insight_id = ?3 AND retired_at IS NULL",
-        params![new, now, old],
-    )?;
-    Ok(())
-}
-
-/// The note type standing for one instruction file.
-pub const INSTRUCTION_FILE: &str = "instruction_file";
-
-/// An instruction file's note and its checks belong to the file: they change
-/// only when `propose` reads its lines. Superseding the note with anything
-/// but a note for the same file would move its checks onto a story no
-/// extraction ever reconciles, and replacing one of its checks from outside
-/// would retire a claim the file still states.
-///
-/// `replacement` is the `(type, project, content)` of the note taking this
-/// one's place, when there is one. A file is its project and its path: the
-/// same path in another project is another file.
-fn refuse_instruction_file_note(
-    conn: &Connection,
-    note_id: i64,
-    verb: &str,
-    replacement: Option<(&str, Option<&str>, &str)>,
-) -> Result<()> {
-    let note: Option<(String, Option<String>, String)> = conn
-        .query_row(
-            "SELECT type, project, content FROM insights WHERE id = ?1",
-            params![note_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .ok();
-    let Some((note_type, project, content)) = note else {
-        return Ok(());
-    };
-    let same_file = replacement == Some((INSTRUCTION_FILE, project.as_deref(), content.as_str()));
-    if note_type == INSTRUCTION_FILE && !same_file {
-        bail!(
-            "note {note_id} stands for an instruction file and cannot be {verb}; \
-             its checks change only when its sections are proposed"
-        );
-    }
-    Ok(())
-}
-
-/// The note that stands for one instruction file, created once and found
-/// forever after.
-///
-/// An instruction file is a SOURCE of checks, not a second kind of thing:
-/// every check in this ledger hangs off a note, so the file gets one and its
-/// claims attach to it exactly as an agent's own would. Nothing about
-/// verification, lanes, states or occasions has to learn that a file exists.
-///
-/// The story is the file's repo-relative path and nothing else. Copying the
-/// file's text in would create a second thing to keep true — a copy that
-/// rots the moment someone edits the file — when the file itself is on disk,
-/// already being read by every agent that opens the repository. The path is
-/// also the identity: scanning the same file twice finds the note it made
-/// the first time rather than growing one note per scan.
-pub fn note_for_instruction_file(conn: &Connection, project: &str, path: &str) -> Result<i64> {
-    let path = path.replace('\\', "/");
-    if path.trim().is_empty() {
-        bail!("an instruction file with no path is not a file");
-    }
-    match find_instruction_file(conn, project, &path) {
-        Some(id) => Ok(id),
-        None => save_note(conn, &path, Some(project), INSTRUCTION_FILE, None, None),
-    }
-}
-
-/// The note standing for one instruction file, if one exists. Never creates.
-pub fn find_instruction_file(conn: &Connection, project: &str, path: &str) -> Option<i64> {
-    conn.query_row(
-        "SELECT id FROM insights
-          WHERE type = ?1 AND project = ?2 AND content = ?3 AND status = 'active'
-          ORDER BY id LIMIT 1",
-        params![INSTRUCTION_FILE, project, path.replace('\\', "/")],
-        |r| r.get(0),
-    )
-    .ok()
-}
-
-/// Attach one check to a note that already exists.
+/// Attach one check to a source that already exists.
 ///
 /// `attach` exists because decomposition is not an event. A note is written
 /// once with whatever checks were obvious then; the rest of what it asserts
 /// becomes checkable later, when someone is standing in front of the thing it
 /// talks about. Notes accumulate checks where reality keeps touching them,
-/// which is why there is no backfill project in this design.
+/// which is why there is no backfill project in this design. An instruction
+/// file's checks arrive here too, one per admitted proposal.
 pub fn attach(
     conn: &Connection,
-    insight_id: i64,
+    source_id: i64,
     draft: &CheckDraft,
     device_id: Option<&str>,
     resolve_root: &dyn Fn(&str) -> Option<PathBuf>,
@@ -256,14 +144,9 @@ pub fn attach(
     // carries no foreign keys, so nothing downstream would ever notice an
     // orphan — it would sit in the ledger answering a question attached to
     // nothing, delivered by no note, forever.
-    let note_exists: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM insights WHERE id = ?1",
-        params![insight_id],
-        |r| r.get(0),
-    )?;
-    if note_exists == 0 {
-        bail!("note {insight_id} does not exist — nothing to attach a check to");
-    }
+    let Some(source) = crate::source::head(conn, source_id)? else {
+        bail!("source {source_id} does not exist — nothing to attach a check to");
+    };
 
     if let Some(old) = replaces {
         let replaceable: i64 = conn.query_row(
@@ -274,28 +157,9 @@ pub fn attach(
         if replaceable == 0 {
             bail!("check {old} not found (or already retired) — nothing to replace");
         }
-        let owner: i64 = conn.query_row(
-            "SELECT insight_id FROM checks WHERE id = ?1",
-            params![old],
-            |r| r.get(0),
-        )?;
-        refuse_instruction_file_note(
-            conn,
-            owner,
-            "changed from outside, so its check is not replaced",
-            None,
-        )?;
     }
 
-    let note_project: Option<String> = conn
-        .query_row(
-            "SELECT project FROM insights WHERE id = ?1",
-            params![insight_id],
-            |r| r.get(0),
-        )
-        .ok()
-        .flatten();
-    let spec = stamp_project(draft.kind, draft.spec.clone(), note_project.as_deref());
+    let spec = stamp_project(draft.kind, draft.spec.clone(), source.project.as_deref());
 
     // The same question attached twice to one note is one check. Identity is
     // content (THE-LOOP §2), so a second attach of an identical claim, kind,
@@ -309,7 +173,7 @@ pub fn attach(
               WHERE insight_id = ?1 AND retired_at IS NULL AND kind = ?2",
         )?;
         let existing = stmt
-            .query_map(params![insight_id, draft.kind.as_str()], |r| {
+            .query_map(params![source_id, draft.kind.as_str()], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
@@ -407,7 +271,7 @@ pub fn attach(
                              replaces_check_id, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'agent', 'local', ?10, ?11, ?11)",
         params![
-            insight_id,
+            source_id,
             label,
             draft.claim,
             proposition_fp(&draft.claim),
@@ -825,67 +689,6 @@ mod tests {
     }
 
     #[test]
-    fn scanning_the_same_file_twice_finds_one_note_not_two() {
-        let conn = ledger("instr-dedup");
-        let first = note_for_instruction_file(&conn, "crag", "AGENTS.md").unwrap();
-        let second = note_for_instruction_file(&conn, "crag", "AGENTS.md").unwrap();
-        assert_eq!(first, second);
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM insights WHERE type = 'instruction_file'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn a_different_path_or_a_different_project_is_a_different_note() {
-        let conn = ledger("instr-distinct");
-        let a = note_for_instruction_file(&conn, "crag", "AGENTS.md").unwrap();
-        let b = note_for_instruction_file(&conn, "crag", "CLAUDE.md").unwrap();
-        let c = note_for_instruction_file(&conn, "leyoda", "AGENTS.md").unwrap();
-        assert_ne!(a, b);
-        assert_ne!(a, c);
-    }
-
-    #[test]
-    fn backslashes_do_not_split_one_file_into_two_identities() {
-        let conn = ledger("instr-backslash");
-        let a = note_for_instruction_file(&conn, "crag", "docs/AGENTS.md").unwrap();
-        let b = note_for_instruction_file(&conn, "crag", r"docs\AGENTS.md").unwrap();
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn an_empty_path_is_not_a_file() {
-        let conn = ledger("instr-empty");
-        assert!(note_for_instruction_file(&conn, "crag", "").is_err());
-    }
-
-    #[test]
-    fn a_superseded_instruction_note_is_never_reused() {
-        // A file's note being superseded (e.g. the file was renamed and
-        // re-scanned under the OLD path once more) must start a fresh note,
-        // not resurrect one already marked replaced.
-        let conn = ledger("instr-superseded");
-        let old = note_for_instruction_file(&conn, "crag", "AGENTS.md").unwrap();
-        let replacement = save_note(
-            &conn,
-            "AGENTS.md",
-            Some("crag"),
-            INSTRUCTION_FILE,
-            None,
-            Some(old),
-        )
-        .unwrap();
-        let found = note_for_instruction_file(&conn, "crag", "AGENTS.md").unwrap();
-        assert_eq!(found, replacement);
-        assert_ne!(found, old);
-    }
-
-    #[test]
     fn stamp_project_fills_in_an_unqualified_relative_path() {
         let spec = Spec(serde_json::json!({ "path": "src/main.rs" }));
         let stamped = stamp_project(Kind::FileContains, spec, Some("crag"));
@@ -1092,10 +895,10 @@ mod tests {
     }
 
     #[test]
-    fn an_instruction_files_note_and_checks_change_only_through_propose() {
+    fn a_story_cannot_supersede_an_instruction_file_but_retire_is_uniform() {
         let conn = Connection::open_in_memory().unwrap();
         crate::schema::ensure(&conn).unwrap();
-        let file = note_for_instruction_file(&conn, "p", "AGENTS.md").unwrap();
+        let file = crate::source::find_or_create_repo(&conn, "p", "AGENTS.md").unwrap();
         let draft = CheckDraft {
             claim: "src exists".into(),
             kind: Kind::Path,
@@ -1106,57 +909,32 @@ mod tests {
         let check = attach(&conn, file, &draft, None, &|_| None, None).unwrap();
 
         let superseding = save_note(&conn, "replace it", Some("p"), "decision", None, Some(file));
-        assert!(superseding.is_err(), "the file's note is not superseded");
-
-        let other = save_note(&conn, "a story", Some("p"), "decision", None, None).unwrap();
-        let replacing = attach(&conn, other, &draft, None, &|_| None, Some(check));
-        assert!(
-            replacing.is_err(),
-            "the file's check is not replaced from outside"
-        );
-
-        let live: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM checks WHERE id = ?1 AND retired_at IS NULL AND insight_id = ?2",
-                params![check, file],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(live, 1);
+        assert!(superseding.is_err(), "the file's source is not superseded");
         let status: String = conn
             .query_row("SELECT status FROM insights WHERE id = ?1", [file], |r| {
                 r.get(0)
             })
             .unwrap();
         assert_eq!(status, "active");
-    }
+        let orphans: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM insights WHERE content = 'replace it'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphans, 0, "a refused save writes nothing");
 
-    #[test]
-    fn the_same_path_in_another_project_does_not_supersede_an_instruction_file() {
-        let conn = Connection::open_in_memory().unwrap();
-        crate::schema::ensure(&conn).unwrap();
-        let mine = note_for_instruction_file(&conn, "mine", "AGENTS.md").unwrap();
-        let theirs = save_note(
-            &conn,
-            "AGENTS.md",
-            Some("theirs"),
-            INSTRUCTION_FILE,
-            None,
-            Some(mine),
-        );
-        assert!(
-            theirs.is_err(),
-            "another project's AGENTS.md is another file"
-        );
-        let same = save_note(
-            &conn,
-            "AGENTS.md",
-            Some("mine"),
-            INSTRUCTION_FILE,
-            None,
-            Some(mine),
-        );
-        assert!(same.is_ok(), "the same file may replace its own note");
+        // Retire means "stop asking", whichever origin the check belongs to.
+        assert!(crate::record::retire_check(&conn, check).unwrap());
+        let live: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM checks WHERE id = ?1 AND retired_at IS NULL",
+                params![check],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(live, 0);
     }
 
     #[test]

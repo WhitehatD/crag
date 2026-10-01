@@ -191,11 +191,11 @@ pub fn deliver_checks(
     conn: &Connection,
     resolver: &CachedRoots<'_>,
     device: &str,
-    insight_id: i64,
+    source_id: i64,
     session: &Session,
 ) -> Result<Vec<Standing>> {
     let mut out = Vec::new();
-    for check in store.live_checks_for(insight_id)? {
+    for check in store.live_checks_for(source_id)? {
         if check.kind.is_local_read() {
             let _ = ask_and_record(store, conn, resolver, device, &check, session)?;
         }
@@ -215,11 +215,11 @@ pub fn deliver_checks_locked(
     write: &std::sync::Mutex<Connection>,
     resolver: &CachedRoots<'_>,
     device: &str,
-    insight_id: i64,
+    source_id: i64,
     session: &Session,
 ) -> Result<Vec<Standing>> {
     let mut out = Vec::new();
-    for check in store.live_checks_for(insight_id)? {
+    for check in store.live_checks_for(source_id)? {
         if check.kind.is_local_read() {
             let _ = ask_and_record_locked(store, write, resolver, device, &check, session)?;
         }

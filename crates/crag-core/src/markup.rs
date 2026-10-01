@@ -176,7 +176,7 @@ pub fn repair_note(
             )
             .unwrap_or(false);
         if active && old != note_id {
-            crate::notes::supersede(conn, note_id, old)?;
+            crate::source::supersede(conn, note_id, old)?;
             out.superseded = Some(old);
         } else {
             out.skipped

@@ -277,15 +277,6 @@ async fn save(
     let roots = DeviceRoots::load(app.roots.as_deref());
     let resolve = |p: &str| roots.resolve(&store, p);
     let project = project_or_standing(body.project.as_deref(), &headers, &store, &roots);
-    // An instruction file's note is made by `propose`, which reads the file
-    // it stands for; a story saved under that type stands for nothing.
-    if body.r#type == crag_core::notes::INSTRUCTION_FILE {
-        return fail(format!(
-            "`{}` notes are made by propose, never saved",
-            crag_core::notes::INSTRUCTION_FILE
-        ))
-        .into_response();
-    }
 
     let id = match crag_core::save_note(
         &conn,
@@ -340,23 +331,20 @@ async fn attach(State(app): State<App>, Json(body): Json<AttachIn>) -> impl Into
     let roots = DeviceRoots::load(app.roots.as_deref());
     let resolve = |p: &str| roots.resolve(&store, p);
 
-    // An instruction file's checks are what its lines say, and only `propose`
-    // reads its lines. A check attached beside them would be stated by no
-    // line, and the next complete extraction would retire it.
-    let note_type: Option<String> = conn
-        .query_row(
-            "SELECT type FROM insights WHERE id = ?1",
-            [body.note_id],
-            |r| r.get(0),
-        )
-        .ok();
-    if note_type.as_deref() == Some(crag_core::notes::INSTRUCTION_FILE) {
-        return fail(format!(
-            "note {} is an instruction file; its checks come from its lines — \
-             propose the section instead",
-            body.note_id
-        ))
-        .into_response();
+    // An instruction file's checks are what its lines say, and arrive
+    // through `propose`; only a note takes a check beside its story.
+    match crag_core::source::head(&conn, body.note_id) {
+        Ok(Some(src)) if src.origin == crag_core::Origin::Repo => {
+            return fail(format!(
+                "source {} is an instruction file ({}); its checks come from its lines — \
+                 propose the section instead",
+                body.note_id,
+                src.path.unwrap_or_default()
+            ))
+            .into_response();
+        }
+        Ok(_) => {}
+        Err(e) => return fail(e).into_response(),
     }
 
     match body.check.draft().and_then(|d| {
@@ -559,27 +547,11 @@ struct RetireIn {
 /// No reason, confidence or status — the call is the whole content. It makes no
 /// truth claim: not `gone`, not a verdict, not a correction. It means only that
 /// the intelligence decided this is no longer a question it wants asked again.
-/// History stays, in full, forever.
+/// History stays, in full, forever. The same for either origin: an
+/// instruction file's retired check is not admitted again when its line is
+/// next proposed, and the status block stops showing it.
 async fn retire(State(app): State<App>, Json(body): Json<RetireIn>) -> impl IntoResponse {
     let conn = app.write.lock().unwrap();
-    // An instruction file's check retires when the file stops stating it,
-    // through `propose`. Retired from outside, its line would sit in the file
-    // unchecked, and nothing would ever ask about it again.
-    let owner: Option<String> = conn
-        .query_row(
-            "SELECT i.type FROM checks c JOIN insights i ON i.id = c.insight_id WHERE c.id = ?1",
-            [body.check_id],
-            |r| r.get(0),
-        )
-        .ok();
-    if owner.as_deref() == Some(crag_core::notes::INSTRUCTION_FILE) {
-        return fail(format!(
-            "check {} belongs to an instruction file and retires when the file stops \
-             stating it: edit the line, then propose its section",
-            body.check_id
-        ))
-        .into_response();
-    }
     match crag_core::retire_check(&conn, body.check_id) {
         Ok(done) => Json(serde_json::json!({ "ok": true, "retired": done })).into_response(),
         Err(e) => fail(e).into_response(),
@@ -656,7 +628,7 @@ async fn reconcile(
     // check that came back `same` produces no reason to write, and writing
     // anyway would put a changed "checked at" timestamp in the file on
     // every session-start that found nothing, which is a diff nobody made.
-    let mut notes_to_refresh: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+    let mut sources_to_refresh: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
     for repo in &body.repos {
         // Advanced LAST, and only if every check asked for this repo actually
         // got recorded. `ask_and_record` returns `Err` only on a DATABASE
@@ -710,7 +682,7 @@ async fn reconcile(
                             | crag_core::State::NotHere
                             | crag_core::State::FirstLook
                     ) {
-                        notes_to_refresh.insert(check.insight_id);
+                        sources_to_refresh.insert(check.source_id);
                     }
                 }
                 // Not a readable kind at all — cannot happen for anything the
@@ -751,7 +723,7 @@ async fn reconcile(
             Err(e) => return fail(e).into_response(),
         };
         for a in answered {
-            notes_to_refresh.insert(a.insight_id);
+            sources_to_refresh.insert(a.source_id);
             // A broken rule is news only when crag trusts the check reads
             // its line — an unproven check is never a finding (§3).
             let trusted = checks
@@ -766,35 +738,28 @@ async fn reconcile(
     }
 
     let roots = DeviceRoots::load(app.roots.as_deref());
-    for note_id in notes_to_refresh {
-        write_status_block(&store, &roots, &app.device, note_id);
+    for source_id in sources_to_refresh {
+        write_status_block(&store, &roots, &app.device, source_id);
     }
     Json(serde_json::json!({ "ok": true, "news": news, "broken": broken })).into_response()
 }
 
-/// THE-LOOP §6: write the status block for one instruction-file note between
-/// its own markers, and nowhere else.
+/// THE-LOOP §6: write the status block for one `repo` source between its own
+/// markers, and nowhere else.
 ///
 /// Shared between `/propose`, which calls this every time it admits, and
-/// `/reconcile`, which calls it only for a note whose fast-loop answer
+/// `/reconcile`, which calls it only for a source whose fast-loop answer
 /// actually moved this call — see the comment at that call site for why
-/// "every reconcile" would be wrong. `note_id` is trusted to belong to an
-/// instruction file; a note of any other type has no path in `content` to
-/// write to and is skipped rather than corrupted.
-fn write_status_block(store: &Store, roots: &DeviceRoots, device: &str, note_id: i64) -> bool {
+/// "every reconcile" would be wrong. A `ledger` source has no file and is
+/// skipped.
+fn write_status_block(store: &Store, roots: &DeviceRoots, device: &str, source_id: i64) -> bool {
     (|| -> Option<()> {
-        let (project, path, kind): (Option<String>, String, String) = store
-            .conn()
-            .query_row(
-                "SELECT project, content, type FROM insights WHERE id = ?1",
-                [note_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .ok()?;
-        if kind != crag_core::notes::INSTRUCTION_FILE {
-            return None;
-        }
-        let root = roots.resolve(store, project.as_deref()?)?;
+        let src = crag_core::source::head(store.conn(), source_id).ok()??;
+        let path = match src.origin {
+            crag_core::Origin::Repo => src.path?,
+            crag_core::Origin::Ledger => return None,
+        };
+        let root = roots.resolve(store, src.project.as_deref()?)?;
         let full = root.join(&path);
         let read = std::fs::read_to_string(&full).ok()?;
         let view = crag_core::status::FileView {
@@ -803,7 +768,7 @@ fn write_status_block(store: &Store, roots: &DeviceRoots, device: &str, note_id:
         };
         // The slow part — reading every check, attributing stale ones to a
         // commit — runs against the file as read.
-        let entries = crag_core::status::entries_for(store, note_id, device, &view).ok()?;
+        let entries = crag_core::status::entries_for(store, source_id, device, &view).ok()?;
         let checked = crag_core::record::utcnow_iso();
         let head = crag_core::identity::head_short(&root).unwrap_or_default();
         // The block goes into the file as it is NOW: a person may have edited
@@ -811,12 +776,12 @@ fn write_status_block(store: &Store, roots: &DeviceRoots, device: &str, note_id:
         // is crag's to write.
         let current = std::fs::read_to_string(&full).ok()?;
         let next =
-            crag_core::status::place(store, note_id, &current, &entries, &checked[..16], &head)
+            crag_core::status::place(store, source_id, &current, &entries, &checked[..16], &head)
                 .ok()?;
         if next != current {
             std::fs::write(&full, &next).ok()?;
         }
-        crag_core::manifest::write(store, &root, note_id, &path, &next).ok()
+        crag_core::manifest::write(store, &root, source_id, &path, &next).ok()
     })()
     .is_some()
 }
@@ -979,16 +944,15 @@ async fn propose(
     // (`site::settle`). The write lock is released before any check is
     // read, because reading takes it again for its own record step.
     let all_sections = crag_core::section::split(&text);
-    let (note_id, admit_results, kept, retired, rejected_lines) = {
+    let (source_id, admit_results, kept, retired, ignored, rejected_lines) = {
         let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-        let note_id =
-            match crag_core::notes::note_for_instruction_file(&conn, &body.project, &body.path) {
+        let source_id =
+            match crag_core::source::find_or_create_repo(&conn, &body.project, &body.path) {
                 Ok(id) => id,
                 Err(e) => return fail(e).into_response(),
             };
-        let existing: Vec<crag_core::propose::Existing<i64>> = match store.live_checks_for(note_id)
-        {
-            Ok(c) => c
+        let identities = |checks: Vec<crag_core::store::Check>| {
+            checks
                 .into_iter()
                 .map(|c| crag_core::propose::Existing {
                     content_id: crag_core::propose::check_id(
@@ -999,7 +963,16 @@ async fn propose(
                     ),
                     handle: c.id,
                 })
-                .collect(),
+                .collect::<Vec<_>>()
+        };
+        let existing = match store.live_checks_for(source_id) {
+            Ok(c) => identities(c),
+            Err(e) => return fail(e).into_response(),
+        };
+        // A check someone retired is not asked again when its line comes
+        // round: the proposal is reported as ignored.
+        let retired_before = match store.retired_checks_for(source_id) {
+            Ok(c) => identities(c),
             Err(e) => return fail(e).into_response(),
         };
         let lines_of: std::collections::HashMap<String, Vec<usize>> = proposed
@@ -1012,7 +985,7 @@ async fn propose(
                 m.entry(id).or_default().push(line);
                 m
             });
-        let outcome = crag_core::propose::reconcile(existing, proposed);
+        let outcome = crag_core::propose::reconcile(existing, retired_before, proposed);
         let resolve = |p: &str| roots.resolve(&store, p);
 
         let mut stated: Vec<(i64, usize)> = Vec::new();
@@ -1028,7 +1001,7 @@ async fn propose(
                 label: p.label,
                 reads: p.reads,
             };
-            match crag_core::attach(&conn, note_id, &draft, Some(&app.device), &resolve, None) {
+            match crag_core::attach(&conn, source_id, &draft, Some(&app.device), &resolve, None) {
                 Ok(id) => {
                     for &l in lines_of.get(&id_key).into_iter().flatten() {
                         stated.push((id, l));
@@ -1051,9 +1024,9 @@ async fn propose(
         }
 
         let result = (|| -> anyhow::Result<Vec<i64>> {
-            let touched = crag_core::site::stated_in(&conn, note_id, &section.hash)?;
-            crag_core::site::restate(&conn, note_id, &section, &text, &stated)?;
-            let gone = crag_core::site::settle(&conn, note_id, &all_sections, &touched)?;
+            let touched = crag_core::site::stated_in(&conn, source_id, &section.hash)?;
+            crag_core::site::restate(&conn, source_id, &section, &text, &stated)?;
+            let gone = crag_core::site::settle(&conn, source_id, &all_sections, &touched)?;
             let mut retired = Vec::new();
             for id in gone {
                 if crag_core::record::retire_check(&conn, id)? {
@@ -1067,10 +1040,11 @@ async fn propose(
             Err(e) => return fail(e).into_response(),
         };
         (
-            note_id,
+            source_id,
             admit_results,
             outcome.kept,
             retired,
+            outcome.ignored,
             rejected_lines,
         )
     };
@@ -1078,7 +1052,7 @@ async fn propose(
     // THE-LOOP §5: every new check runs once, now. The read happens outside
     // the lock; the record step takes it.
     let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
-    let live = store.live_checks_for(note_id).unwrap_or_default();
+    let live = store.live_checks_for(source_id).unwrap_or_default();
     let mut admitted = rejected_lines;
     let mut to_corroborate: Vec<(i64, usize, Kind, Spec)> = Vec::new();
     for (id, line, kind, spec) in admit_results {
@@ -1128,8 +1102,8 @@ async fn propose(
         let _ = crag_core::corroborate::record(&conn, id, &finding);
     }
 
-    let block_written = write_status_block(&store, &roots, &app.device, note_id);
-    let extracted = crag_core::site::extracted(store.conn(), note_id).unwrap_or_default();
+    let block_written = write_status_block(&store, &roots, &app.device, source_id);
+    let extracted = crag_core::site::extracted(store.conn(), source_id).unwrap_or_default();
     let remaining: Vec<&str> = all_sections
         .iter()
         .filter(|s| !extracted.contains(&s.hash))
@@ -1138,13 +1112,16 @@ async fn propose(
 
     Json(serde_json::json!({
         "ok": true,
-        "note_id": note_id,
+        "source_id": source_id,
         "section": body.section,
         "admitted": admitted,
         "kept": kept.iter().map(|(id, p)| {
             serde_json::json!({ "check_id": id, "line": p.line })
         }).collect::<Vec<_>>(),
         "retired": retired,
+        "ignored": ignored.iter().map(|(id, p)| {
+            serde_json::json!({ "check_id": id, "line": p.line })
+        }).collect::<Vec<_>>(),
         "uncorroborated": uncorroborated,
         "ambiguous": ambiguous,
         "sections_awaiting_extraction": remaining,
@@ -1177,28 +1154,31 @@ async fn explain(State(app): State<App>, Json(body): Json<ExplainIn>) -> impl In
     let Some(check) = checks.iter().find(|c| c.id == body.check_id) else {
         return fail(format!("check {} not found or retired", body.check_id)).into_response();
     };
-    let (project, path, note_type): (Option<String>, String, String) = match store.conn().query_row(
-        "SELECT project, content, type FROM insights WHERE id = ?1",
-        [check.insight_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    ) {
-        Ok(row) => row,
+    let source = match crag_core::source::head(store.conn(), check.source_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return fail(format!("check {} belongs to no source", check.id)).into_response()
+        }
         Err(e) => return fail(e).into_response(),
     };
 
-    // An instruction-file check has a site in its file; a note's check is
+    // A `repo` source's check has a site in its file; a note's check is
     // sited by its note alone.
     let roots = DeviceRoots::load(app.roots.as_deref());
-    let root = project.as_deref().and_then(|p| roots.resolve(&store, p));
-    let from_file = note_type == crag_core::notes::INSTRUCTION_FILE;
-    let line = match (&root, from_file) {
-        (Some(root), true) => std::fs::read_to_string(root.join(&path))
-            .ok()
-            .and_then(|text| {
-                crag_core::status::current_lines(&store, check.insight_id, &text)
-                    .ok()?
-                    .remove(&check.id)
-            }),
+    let root = source
+        .project
+        .as_deref()
+        .and_then(|p| roots.resolve(&store, p));
+    let line = match (&root, source.origin, &source.path) {
+        (Some(root), crag_core::Origin::Repo, Some(path)) => {
+            std::fs::read_to_string(root.join(path))
+                .ok()
+                .and_then(|text| {
+                    crag_core::status::current_lines(&store, check.source_id, &text)
+                        .ok()?
+                        .remove(&check.id)
+                })
+        }
         _ => None,
     };
 
@@ -1213,10 +1193,11 @@ async fn explain(State(app): State<App>, Json(body): Json<ExplainIn>) -> impl In
         Err(e) => return fail(e).into_response(),
     };
     let group = crag_core::status::group_of(&entry);
-    let site = if from_file {
-        serde_json::json!({ "path": path, "lines": line.unwrap_or_default() })
-    } else {
-        serde_json::json!({ "note": check.insight_id })
+    let site = match source.origin {
+        crag_core::Origin::Repo => serde_json::json!({
+            "path": source.path.unwrap_or_default(), "lines": line.unwrap_or_default()
+        }),
+        crag_core::Origin::Ledger => serde_json::json!({ "note": check.source_id }),
     };
 
     let mut out = serde_json::json!({
@@ -1266,10 +1247,9 @@ async fn scan(State(app): State<App>, Json(body): Json<ScanIn>) -> impl IntoResp
     let files: Vec<serde_json::Value> = crag_core::scan::scan(&root)
         .into_iter()
         .map(|f| {
-            let extracted =
-                crag_core::notes::find_instruction_file(store.conn(), &body.project, &f.path)
-                    .and_then(|note| crag_core::site::extracted(store.conn(), note).ok())
-                    .unwrap_or_default();
+            let extracted = crag_core::source::find_repo(store.conn(), &body.project, &f.path)
+                .and_then(|source| crag_core::site::extracted(store.conn(), source).ok())
+                .unwrap_or_default();
             let sections: Vec<serde_json::Value> = f
                 .sections
                 .iter()
@@ -1958,12 +1938,12 @@ mod tests {
             }),
         )
         .await;
-        let note_id = proposed["note_id"].as_i64().unwrap();
+        let source_id = proposed["source_id"].as_i64().unwrap();
         let attached = post(
             &app,
             "/attach",
             serde_json::json!({
-                "note_id": note_id,
+                "note_id": source_id,
                 "claim": "AGENTS.md contains the word more",
                 "kind": "file_contains",
                 "spec": { "path": "AGENTS.md", "pattern": "more" }
@@ -1971,6 +1951,10 @@ mod tests {
         )
         .await;
         assert_eq!(attached["ok"], false, "{attached}");
+        assert!(
+            attached["error"].as_str().unwrap().contains("AGENTS.md"),
+            "{attached}"
+        );
     }
 
     #[tokio::test]
@@ -2698,31 +2682,91 @@ crag · 0 rules
     }
 
     #[tokio::test]
-    async fn an_instruction_files_check_is_never_retired_from_outside() {
-        let ProposeBed { app, .. } = propose_bed("retire-file-check", agents_md_fixture()).await;
-        let results = propose_all(&app, "widget", 0, |l| {
+    async fn a_retired_file_check_stays_retired_when_its_line_is_proposed_again() {
+        // Retire is uniform: "stop asking", for a file's check as for a
+        // note's. The line is still in the file, so the next extraction
+        // proposes the same claim again — and it is ignored, not re-admitted,
+        // and the status block does not show it.
+        let ProposeBed { app, db, .. } =
+            propose_bed("retire-file-check", agents_md_fixture()).await;
+        let checks_for = |l: usize| {
             if l == 2 {
                 vec![path_check("AGENTS.md")]
             } else {
                 Vec::new()
             }
-        })
-        .await;
+        };
+        let results = propose_all(&app, "widget", 0, checks_for).await;
         let check_id = results[0]["admitted"][0]["check_id"].as_i64().unwrap();
+        let agents_md = db.parent().unwrap().join("repo").join("AGENTS.md");
+        assert!(
+            std::fs::read_to_string(&agents_md)
+                .unwrap()
+                .contains("AGENTS.md exists"),
+            "the block shows the live check"
+        );
+
         let resp = post(&app, "/retire", serde_json::json!({ "check_id": check_id })).await;
-        assert_eq!(resp["ok"], false, "{resp}");
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["retired"], true);
+
+        let again = propose_all(&app, "widget", 0, checks_for).await;
+        assert!(again.iter().all(|r| r["ok"] == true), "{again:?}");
+        assert!(
+            again[0]["admitted"].as_array().unwrap().is_empty(),
+            "a retired question is not asked again: {again:?}"
+        );
+        assert!(again[0]["kept"].as_array().unwrap().is_empty());
+        assert_eq!(again[0]["ignored"][0]["check_id"], check_id, "{again:?}");
+        assert_eq!(again[0]["ignored"][0]["line"], 2);
+
+        let explained = post(
+            &app,
+            "/explain",
+            serde_json::json!({ "check_id": check_id }),
+        )
+        .await;
+        assert_eq!(explained["ok"], false, "still retired: {explained}");
+        let block = std::fs::read_to_string(&agents_md).unwrap();
+        assert!(
+            !block.contains("AGENTS.md exists"),
+            "a retired check is not in the block: {block}"
+        );
+        assert!(block.contains("crag · 0 rules"), "{block}");
     }
 
     #[tokio::test]
-    async fn an_instruction_file_note_is_never_saved_directly() {
-        let Bed { app, .. } = bed("save-instruction-type");
+    async fn save_cannot_express_an_instruction_file() {
+        // `save` has no origin argument: a story typed `file` with a path for
+        // a story is a note like any other, and `scan` still sees the file
+        // as never extracted.
+        let Bed { app, db, .. } = bed("save-file-type");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "# One\nbody\n").unwrap();
+        register_project(&db, "widget", &repo);
         let resp = post(
             &app,
             "/save",
-            serde_json::json!({ "story": "AGENTS.md", "project": "crag", "type": "instruction_file" }),
+            serde_json::json!({ "story": "AGENTS.md", "project": "widget", "type": "file" }),
         )
         .await;
-        assert_eq!(resp["ok"], false, "{resp}");
+        assert_eq!(resp["ok"], true, "{resp}");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let origin: String = conn
+            .query_row(
+                "SELECT origin FROM insights WHERE id = ?1",
+                [resp["insight_id"].as_i64().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(origin, "ledger");
+        assert_eq!(
+            crag_core::source::find_repo(&conn, "widget", "AGENTS.md"),
+            None
+        );
+        let scanned = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        assert_eq!(scanned["files"][0]["sections"][0]["needs_extraction"], true);
     }
 
     #[tokio::test]

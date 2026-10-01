@@ -388,7 +388,7 @@ fn respecify_relative_checks(args: &Args, conn: &rusqlite::Connection, write: bo
         let project: Option<String> = conn
             .query_row(
                 "SELECT project FROM insights WHERE id = ?1",
-                rusqlite::params![check.insight_id],
+                rusqlite::params![check.source_id],
                 |r| r.get(0),
             )
             .ok()
