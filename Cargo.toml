@@ -53,4 +53,9 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
-panic = "abort"
+# Unwind, not abort. A hook catches a panic (`hook::guarded`) and prints
+# `crag: <event> hook failed — panicked` instead of dying with nothing on
+# stdout, and the daemon answers a panicking handler with a 500 and keeps
+# serving (`daemon::catch_panic`). Under `abort` both catches are inert and
+# the panic ends the process.
+panic = "unwind"

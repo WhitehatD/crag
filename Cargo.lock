@@ -292,6 +292,7 @@ dependencies = [
  "anyhow",
  "axum",
  "crag-core",
+ "futures-util",
  "http-body-util",
  "rusqlite",
  "serde",
