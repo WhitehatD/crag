@@ -42,6 +42,14 @@ impl Check {
     pub fn is_retired(&self) -> bool {
         self.retired_at.is_some()
     }
+
+    /// What the agent runs to answer this check: the spec's `command`, for a
+    /// `judged` check that names one. `None` for every kind crag reads.
+    pub fn command(&self) -> Option<&str> {
+        (self.kind == Kind::Judged)
+            .then(|| self.spec.non_empty("command"))
+            .flatten()
+    }
 }
 
 /// One check's history on one device. A check has at most one lane per

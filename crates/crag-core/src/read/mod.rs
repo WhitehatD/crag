@@ -101,7 +101,7 @@ impl ExecContext<'_> {
 
 /// Ask one check's reader. The single dispatch from a kind to the function
 /// that reads it; `None` for the kinds whose answer is not in the world —
-/// `command_output` and `judged`, which the agent answers, and `session`,
+/// `judged`, which the agent answers, and `session`,
 /// which [`crate::read::tool_log::answer`] answers from the tool log.
 pub fn read(kind: crate::spec::Kind, spec: &Spec, ctx: &ExecContext) -> Option<CheckResult> {
     use crate::spec::Kind;
@@ -112,7 +112,7 @@ pub fn read(kind: crate::spec::Kind, spec: &Spec, ctx: &ExecContext) -> Option<C
         Kind::GitHistory => git_history(spec, ctx),
         Kind::Port => port(spec),
         Kind::Http => http(spec),
-        Kind::Session | Kind::CommandOutput | Kind::Judged => return None,
+        Kind::Session | Kind::Judged => return None,
     })
 }
 

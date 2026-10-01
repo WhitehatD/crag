@@ -66,7 +66,7 @@ pub fn stale_detail(outcome: Outcome) -> &'static str {
 /// * `port` — `open`.
 /// * `http` — every declared expectation in the reply is met.
 /// * `session` — the reply's first line is `holds`.
-/// * `command_output`, `judged` — the reply is an answer, not a reading, so
+/// * `judged` — the reply is an answer, not a reading, so
 ///   it matches unless it differs from the one before (`drift`). This is the
 ///   fallback for an answer that carries no `holds`; [`verdict`] reads
 ///   `holds` first when the agent stated one.
@@ -96,7 +96,7 @@ pub fn matches(
             status_ok && body_ok
         }
         Kind::Session => crate::read::tool_log::holds(reply),
-        Kind::CommandOutput | Kind::Judged => drift != Some(State::Changed),
+        Kind::Judged => drift != Some(State::Changed),
     }
 }
 
@@ -117,7 +117,7 @@ pub fn matches(
 /// is about what an agent did, not about a target that may have been
 /// reworded, so a miss is a broken rule and never a stale line.
 ///
-/// A `command_output` or `judged` answer that carries `holds` is decided by
+/// A `judged` answer that carries `holds` is decided by
 /// it, never by drift: under `present` true is `holds` and false `violated`;
 /// under `absent` the two swap. Without `holds` the drift rule in
 /// [`matches`] decides, as it did before `holds` existed.
@@ -138,7 +138,7 @@ pub fn verdict(
         Outcome::Missing => Verdict::Holds,
         Outcome::Found => {
             use crate::spec::Kind;
-            if let (Kind::CommandOutput | Kind::Judged, Some(h)) = (kind, latest.holds) {
+            if let (Kind::Judged, Some(h)) = (kind, latest.holds) {
                 return if h == present {
                     Verdict::Holds
                 } else {
@@ -342,7 +342,7 @@ mod tests {
     #[test]
     fn an_answered_question_holds_until_its_answer_moves() {
         let s = spec(serde_json::json!({"command": "cargo test"}));
-        let k = Kind::CommandOutput;
+        let k = Kind::Judged;
         let r = found("ok. 57 passed");
         assert_eq!(verdict(k, &s, Some(&r), Some(State::First)), Verdict::Holds);
         assert_eq!(verdict(k, &s, Some(&r), Some(State::Same)), Verdict::Holds);
@@ -361,8 +361,11 @@ mod tests {
 
     #[test]
     fn an_answer_that_says_the_claim_holds_holds_under_present() {
-        for k in [Kind::Judged, Kind::CommandOutput] {
-            let s = spec(serde_json::json!({"target": "src/errors/"}));
+        for s in [
+            spec(serde_json::json!({"target": "src/errors/"})),
+            spec(serde_json::json!({"command": "cargo test"})),
+        ] {
+            let k = Kind::Judged;
             // Whatever the drift: the agent's stated conclusion decides.
             for drift in [
                 None,
@@ -382,8 +385,11 @@ mod tests {
     fn an_answer_that_says_the_claim_does_not_hold_is_violated_under_present() {
         // The defect this replaces: the same "no" twice in a row read as
         // `same`, and `same` read as `holds`.
-        for k in [Kind::Judged, Kind::CommandOutput] {
-            let s = spec(serde_json::json!({"target": "src/errors/"}));
+        for s in [
+            spec(serde_json::json!({"target": "src/errors/"})),
+            spec(serde_json::json!({"command": "cargo test"})),
+        ] {
+            let k = Kind::Judged;
             for drift in [
                 None,
                 Some(State::First),
@@ -401,23 +407,21 @@ mod tests {
     #[test]
     fn under_absent_holds_true_is_violated() {
         let s = spec(serde_json::json!({"target": "src/", "expect": "absent"}));
-        for k in [Kind::Judged, Kind::CommandOutput] {
-            assert_eq!(
-                verdict(k, &s, Some(&answered("found it", true)), Some(State::Same)),
-                Verdict::Violated
-            );
-        }
+        let k = Kind::Judged;
+        assert_eq!(
+            verdict(k, &s, Some(&answered("found it", true)), Some(State::Same)),
+            Verdict::Violated
+        );
     }
 
     #[test]
     fn under_absent_holds_false_holds() {
         let s = spec(serde_json::json!({"target": "src/", "expect": "absent"}));
-        for k in [Kind::Judged, Kind::CommandOutput] {
-            assert_eq!(
-                verdict(k, &s, Some(&answered("none", false)), Some(State::Changed)),
-                Verdict::Holds
-            );
-        }
+        let k = Kind::Judged;
+        assert_eq!(
+            verdict(k, &s, Some(&answered("none", false)), Some(State::Changed)),
+            Verdict::Holds
+        );
     }
 
     #[test]
@@ -425,13 +429,12 @@ mod tests {
         let s = spec(serde_json::json!({"target": "src/errors/"}));
         let r = found("an answer");
         assert_eq!(r.holds, None);
-        for k in [Kind::Judged, Kind::CommandOutput] {
-            assert_eq!(verdict(k, &s, Some(&r), Some(State::Same)), Verdict::Holds);
-            assert_eq!(
-                verdict(k, &s, Some(&r), Some(State::Changed)),
-                Verdict::Stale
-            );
-        }
+        let k = Kind::Judged;
+        assert_eq!(verdict(k, &s, Some(&r), Some(State::Same)), Verdict::Holds);
+        assert_eq!(
+            verdict(k, &s, Some(&r), Some(State::Changed)),
+            Verdict::Stale
+        );
     }
 
     #[test]

@@ -237,7 +237,7 @@ pub fn attach(
         Kind::Http => format!("http:{}", spec.str("url").unwrap_or_default()),
         Kind::GitHistory => format!("git:{}", reads[0]),
         Kind::Session => crate::read::tool_log::SURFACE.to_string(),
-        Kind::CommandOutput | Kind::Judged => format!("declared:{}", reads.join("|")),
+        Kind::Judged => format!("declared:{}", reads.join("|")),
     };
 
     let label = draft

@@ -51,8 +51,8 @@ impl ResolveRoot for CachedRoots<'_> {
 
 /// The read half of asking a check: touch the world, nothing else.
 ///
-/// `None` for a kind crag cannot read — `command_output` and `judged` are the
-/// agent's to answer, through `report`. Never an error for those: a caller
+/// `None` for a kind crag cannot read — `judged` is the agent's to answer,
+/// through `report`. Never an error for those: a caller
 /// iterating a note's checks should not have to pre-filter.
 ///
 /// Split out from the ledger write (see `record` below) so a caller sharing
@@ -174,6 +174,10 @@ pub struct Standing {
     /// The commit across which a `stale` claim stopped holding, when
     /// [`crate::instruction::cause`] can attribute one.
     pub cause: Option<StandingCause>,
+    /// What the agent runs to answer a `judged` check whose spec names a
+    /// `command`; `None` for every other check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 /// A commit a claim stopped holding across.
@@ -340,6 +344,7 @@ fn standing_of(
         holds,
         since,
         cause,
+        command: check.command().map(str::to_string),
         verdict: verdict.as_str(),
         outcome,
         state,
@@ -805,8 +810,9 @@ mod tests {
 
     #[test]
     fn a_kind_crag_cannot_read_is_named_but_never_answered_for_the_agent() {
-        // command_output and judged belong to the agent. Delivering them means
-        // saying they are outstanding, never inventing a reply.
+        // judged belongs to the agent, with or without a command to run.
+        // Delivering it means saying it is outstanding, never inventing a
+        // reply.
         let bed = bed("agent-kinds");
         let conn = Connection::open(&bed.db).unwrap();
         let id = save_note(&conn, "a note", Some("crag"), "decision", None, None).unwrap();
@@ -815,8 +821,8 @@ mod tests {
             id,
             &CheckDraft {
                 claim: "does the suite pass".into(),
-                kind: Kind::CommandOutput,
-                spec: Spec::parse(r#"{"argv":["cargo","test"]}"#).unwrap(),
+                kind: Kind::Judged,
+                spec: Spec::parse(r#"{"command":"cargo test"}"#).unwrap(),
                 label: None,
                 reads: vec!["crates/".into()],
             },
@@ -828,7 +834,8 @@ mod tests {
 
         let got = ask_all(&bed, id);
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].kind, "command_output");
+        assert_eq!(got[0].kind, "judged");
+        assert_eq!(got[0].command.as_deref(), Some("cargo test"));
         assert_eq!(
             (got[0].outcome, got[0].state, got[0].verdict),
             (None, None, "unproven"),

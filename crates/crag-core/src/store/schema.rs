@@ -51,7 +51,20 @@ const MIGRATIONS: &[Migration] = &[
     (8, "sightings_errored", sightings_errored),
     (9, "vocabulary", vocabulary),
     (10, "line_reasons", line_reasons),
+    // 11 is reserved for a concurrent change; 12 lands first and keeps its number.
+    (12, "one_judged_kind", one_judged_kind),
 ];
+
+/// One kind the agent answers: every `command_output` check becomes `judged`.
+/// Its spec already names the `command` the agent runs and stays as it is; a
+/// row whose spec names none is a judged question like any other.
+fn one_judged_kind(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE checks SET kind = 'judged' WHERE kind = 'command_output'",
+        [],
+    )?;
+    Ok(())
+}
 
 /// Why each check-less line of an extracted section yields no check
 /// (THE-LOOP §5's Extract), keyed like a site: by the section's hash and the
@@ -1662,6 +1675,71 @@ mod tests {
                      OR state NOT IN ('first', 'same', 'changed')"
             ),
             0
+        );
+    }
+
+    #[test]
+    fn the_one_judged_kind_migration_rewrites_command_output_and_nothing_else() {
+        let conn = version_zero_ledger();
+        let before: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 < 12).collect();
+        migrate(&conn, &before).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO insights (id, project, type, content, status, created_at, updated_at)
+             VALUES (1, 'crag', 'decision', 'a note', 'active', 't', 't');
+             INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
+                                 reads_json, trust, retired_at, created_at, updated_at)
+             VALUES
+               (1, 1, 'ran', 'the suite passes', 'f1', 'command_output',
+                '{"command":"cargo test"}', '["crates/"]', 'unproven', NULL, 't', 't'),
+               (2, 1, 'ran, no command', 'it builds', 'f2', 'command_output',
+                '{}', '["src/"]', 'unproven', NULL, 't', 't'),
+               (3, 1, 'retired run', 'old', 'f3', 'command_output',
+                '{"command":"ls"}', '["."]', 'unproven', 't', 't', 't'),
+               (4, 1, 'judged', 'copy is friendly', 'f4', 'judged',
+                '{"every_days":3}', '["src/errors/"]', 'unproven', NULL, 't', 't'),
+               (5, 1, 'read', 'a', 'f5', 'file_contains',
+                '{"path":"a.rs","pattern":"x"}', '["a.rs"]', 'trusted', NULL, 't', 't');"#,
+        )
+        .unwrap();
+        let spec_before = count(
+            &conn,
+            "SELECT COUNT(*) FROM checks WHERE spec_json LIKE '%cargo test%'",
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM checks WHERE kind = 'command_output'"
+            ),
+            3
+        );
+
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), latest());
+
+        let kinds = |k: &str| {
+            count(
+                &conn,
+                &format!("SELECT COUNT(*) FROM checks WHERE kind = '{k}'"),
+            )
+        };
+        assert_eq!(kinds("command_output"), 0);
+        assert_eq!(kinds("judged"), 4, "3 rewritten + 1 already judged");
+        assert_eq!(kinds("file_contains"), 1);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM checks"), 5);
+        let spec_of = |id: i64| -> String {
+            conn.query_row("SELECT spec_json FROM checks WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(spec_of(1), r#"{"command":"cargo test"}"#, "spec untouched");
+        assert_eq!(spec_of(2), "{}", "a row with no command is just judged");
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM checks WHERE spec_json LIKE '%cargo test%'"
+            ),
+            spec_before
         );
     }
 

@@ -112,10 +112,10 @@ fn tool_defs() -> Vec<Value> {
         "type": "object",
         "properties": {
             "claim": { "type": "string", "description": "The question, self-contained — names its evidence and its criterion." },
-            "kind": { "type": "string", "description": "path | file_contains | config_key | port | http | git_history | session | command_output | judged" },
-            "spec": { "type": "object", "description": "Typed fields for the kind: path {path}; file_contains {path, pattern, mode?: \"regex\", ignore_case?}; config_key {path, key, equals?}; git_history {path?, rev?}; port {port}; http {url}; session {rule: precedes|before_any, first: CALL, then: CALL} or {rule: never, call: CALL} with CALL {tool: regex, matches?: regex}; judged {every_days?}. `expect: \"absent\"` makes the check a prohibition; otherwise omitted." },
+            "kind": { "type": "string", "description": "path | file_contains | config_key | port | http | git_history | session | judged" },
+            "spec": { "type": "object", "description": "Typed fields for the kind: path {path}; file_contains {path, pattern, mode?: \"regex\", ignore_case?}; config_key {path, key, equals?}; git_history {path?, rev?}; port {port}; http {url}; session {rule: precedes|before_any, first: CALL, then: CALL} or {rule: never, call: CALL} with CALL {tool: regex, matches?: regex}; judged {every_days?, command?} — crag never reads a judged check; you answer it with `report`, after running `command` when the spec names one. `expect: \"absent\"` makes the check a prohibition; otherwise omitted." },
             "label": { "type": "string", "description": "Short display name (optional)." },
-            "reads": { "type": "array", "items": { "type": "string" }, "description": "REQUIRED for command_output and judged: what the answer depends on." },
+            "reads": { "type": "array", "items": { "type": "string" }, "description": "REQUIRED for judged, and only for judged: what the answer depends on. Every other kind's is derived from its spec." },
             "replaces": { "type": "integer", "description": "Check id this one retires — the question changed shape. Both stay linked; the replacement starts with no reading. Only with source_id." }
         },
         "required": ["claim", "kind", "spec"]
@@ -154,7 +154,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "propose",
-            "description": "The instruction files of a project (AGENTS.md, CLAUDE.md, .cursorrules, .github/copilot-instructions.md) and the checks their lines state. Three shapes by what is given. No `path`: every instruction file, each with its sections — heading, the exact `lines` a verdict is owed for (crag's own status block excluded), a content `hash`, and `needs_extraction`, true when that section's current text has not been proposed yet. Never returns file text; read the lines yourself. `path` only: that one file's sections. `path` + `section` + `verdicts`: answer one section — one verdict per line in its `lines`, or the call is refused and names what is missing. A verdict is {line, checks?, ambiguous?, reason?, why?}: give `checks` for every line that says something checkable; set `ambiguous` to a proposed rewrite when a line says more than one thing; otherwise give `reason`, one of four. `structural`: a heading, blank or fence that states nothing. `example`: an illustration (\"e.g. src/foo.ts\"), not a rule about the repository. `conditional`: a rule that applies only when something holds (\"if a .env exists\"). `uncheckable`: a real claim nothing crag reads can answer, with `why` saying what is missing in a few words; the status block lists it as stated but unchecked. A line with no checks, no rewrite and no reason refuses the whole section and names the line. Each check is {claim, kind, spec}; `spec.expect` is \"absent\" for a prohibition (\"never create pages/api/\"), otherwise omitted. crag reconciles by content, admits new checks and reads each once, corroborates each against the commit its line was written in, retires checks the file no longer states, ignores proposals matching a check someone retired, and rewrites the status block. The reply's `born_failing` lists each new check whose first reading did not hold — {check_id, claim, found, exits} — and each must be resolved before you move on: propose the section again with the check corrected, edit the line if the claim is stale, or retire it. If the file changed since it was listed, list it again. Propose every section with needs_extraction.",
+            "description": "The instruction files of a project (AGENTS.md, CLAUDE.md, .cursorrules, .github/copilot-instructions.md) and the checks their lines state. Three shapes by what is given. No `path`: every instruction file, each with its sections — heading, the exact `lines` a verdict is owed for (crag's own status block excluded), a content `hash`, and `needs_extraction`, true when that section's current text has not been proposed yet. Never returns file text; read the lines yourself. `path` only: that one file's sections. `path` + `section` + `verdicts`: answer one section — one verdict per line in its `lines`, or the call is refused and names what is missing. A verdict is {line, checks?, ambiguous?, reason?, why?}: give `checks` for every line that says something checkable; set `ambiguous` to a proposed rewrite when a line says more than one thing; otherwise give `reason`, one of four. `structural`: a heading, blank or fence that states nothing. `example`: an illustration (\"e.g. src/foo.ts\"), not a rule about the repository. `conditional`: a rule that applies only when something holds (\"if a .env exists\"). `uncheckable`: a real claim nothing crag reads can answer, with `why` saying what is missing in a few words; the status block lists it as stated but unchecked. A line with no checks, no rewrite and no reason refuses the whole section and names the line. Each check is {claim, kind, spec, reads?} with the kinds and specs `save` takes — a `judged` check, answered by you through `report`, may name a `command` and needs `reads`; `spec.expect` is \"absent\" for a prohibition (\"never create pages/api/\"), otherwise omitted. crag reconciles by content, admits new checks and reads each once, corroborates each against the commit its line was written in, retires checks the file no longer states, ignores proposals matching a check someone retired, and rewrites the status block. The reply's `born_failing` lists each new check whose first reading did not hold — {check_id, claim, found, exits} — and each must be resolved before you move on: propose the section again with the check corrected, edit the line if the claim is stale, or retire it. If the file changed since it was listed, list it again. Propose every section with needs_extraction.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -182,7 +182,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "report",
-            "description": "Hand back a reply you obtained for a check — the only thing you supply. crag stamps the lane, the world and the grade itself; you never state where the reply came from. Use after running a command or making a judgment a check asked for; pass `holds` with it. The reply gives the `verdict` your answer yields, its `outcome` and its `state` against your previous answer.",
+            "description": "Hand back a reply you obtained for a check — the only thing you supply. crag stamps the lane, the world and the grade itself; you never state where the reply came from. Use for a `judged` check: after running the `command` its spec names, or making the judgment it asks for; pass `holds` with it. The reply gives the `verdict` your answer yields, its `outcome` and its `state` against your previous answer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -429,5 +429,16 @@ mod tests {
         assert_eq!(verdict["reason"]["enum"].as_array().unwrap().len(), 4);
         assert!(verdict["why"].is_object());
         assert_eq!(propose["inputSchema"]["required"], json!(["project"]));
+    }
+
+    #[test]
+    fn one_kind_is_answered_by_the_agent_and_its_text_says_how() {
+        let text = serde_json::to_string(&tool_defs()).unwrap();
+        // `judged` is the one agent-answered kind; the name it replaced and
+        // the derived index key are never the agent's to see.
+        assert!(!text.contains("command_output"), "{text}");
+        assert!(!text.contains("substrate"), "{text}");
+        assert!(text.contains("judged {every_days?, command?}"));
+        assert!(text.contains("REQUIRED for judged, and only for judged"));
     }
 }
