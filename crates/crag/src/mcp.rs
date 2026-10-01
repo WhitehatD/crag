@@ -104,6 +104,11 @@ fn initialize() -> Value {
     })
 }
 
+/// Every spec field each kind's reader takes, as the agent reads it in `save`
+/// and `propose`. A test holds it to [`crag_core::spec::fields`]: a field a
+/// reader takes and this text does not name fails it.
+const SPEC_TEXT: &str = "Typed fields for the kind: path {path}; file_contains {path, pattern, mode?: \"substring\"|\"regex\", ignore_case?, glob?} (with `glob`, e.g. \"**/*.rs\", `path` is a directory and every file under it matching the glob is searched; .gitignore'd files are skipped); config_key {path, key} (a dotted key in a JSON, TOML, YAML, INI or .env file); git_history {rev?, path?, matches?, mode?: \"log\"|\"file_at_rev\", repo?} — `rev` or `path` at least; `matches` is a regex searched in the log lines or in the file at `rev`; `repo` a directory other than the project root; port {host, port, timeout_s?}; http {url, expect_status?, body_matches?, timeout_s?} — a GET; with neither expectation the reply is the status and body; session {rule: precedes|before_any, first: CALL, then: CALL} or {rule: never, call: CALL} with CALL {tool: regex, matches?: regex}; judged {every_days?, command?} — crag never reads a judged check; you answer it with `report`, after running `command` when the spec names one. On any kind: `expect: \"absent\"` makes the check a prohibition, otherwise omitted; `equals` makes it hold only when the reply equals that value. Patterns match ONE line of a file: a pattern with a newline never holds; a negative claim needs `expect: \"absent\"`; regex syntax needs `mode: \"regex\"`.";
+
 /// One tool per call, described for the model reading the schema rather than
 /// for a person reading source. Five tools, matching the daemon's five
 /// calls exactly — a test holds the two lists equal.
@@ -113,7 +118,7 @@ fn tool_defs() -> Vec<Value> {
         "properties": {
             "claim": { "type": "string", "description": "The question, self-contained — names its evidence and its criterion." },
             "kind": { "type": "string", "description": "path | file_contains | config_key | port | http | git_history | session | judged" },
-            "spec": { "type": "object", "description": "Typed fields for the kind: path {path}; file_contains {path, pattern, mode?: \"regex\", ignore_case?, glob?} (with `glob`, e.g. \"**/*.rs\", `path` is a directory and every file under it matching the glob is searched; .gitignore'd files are skipped); config_key {path, key, equals?}; git_history {path?, rev?}; port {host, port}; http {url}; session {rule: precedes|before_any, first: CALL, then: CALL} or {rule: never, call: CALL} with CALL {tool: regex, matches?: regex}; judged {every_days?, command?} — crag never reads a judged check; you answer it with `report`, after running `command` when the spec names one. `expect: \"absent\"` makes the check a prohibition; otherwise omitted. Patterns match ONE line of a file: a pattern with a newline never holds; a negative claim needs `expect: \"absent\"`; regex syntax needs `mode: \"regex\"`." },
+            "spec": { "type": "object", "description": SPEC_TEXT },
             "label": { "type": "string", "description": "Short display name (optional)." },
             "reads": { "type": "array", "items": { "type": "string" }, "description": "REQUIRED for judged, and only for judged: what the answer depends on. Every other kind's is derived from its spec." },
             "replaces": { "type": "integer", "description": "Check id this one retires — the question changed shape. Both stay linked; the replacement starts with no reading. Only with source_id." }
@@ -154,7 +159,10 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "propose",
-            "description": "The instruction files of a project (AGENTS.md, CLAUDE.md, .cursorrules, .github/copilot-instructions.md) and the checks their lines state. Three shapes by what is given. No `path`: every instruction file, each with its sections — heading, the exact `lines` a verdict is owed for (crag's own status block excluded), a content `hash`, and `needs_extraction`, true when that section's current text has not been proposed yet. Never returns file text; read the lines yourself. `path` only: that one file's sections. `path` + `section` + `verdicts`: answer one section — one verdict per line in its `lines`, or the call is refused and names what is missing. A verdict is {line, checks?, ambiguous?, reason?, why?}: give `checks` for every line that says something checkable; set `ambiguous` to a proposed rewrite when a line says more than one thing; otherwise give `reason`, one of four. `structural`: a heading, blank or fence that states nothing. `example`: an illustration (\"e.g. src/foo.ts\"), not a rule about the repository. `conditional`: a rule that applies only when something holds (\"if a .env exists\"). `uncheckable`: a real claim nothing crag reads can answer, with `why` saying what is missing in a few words; the status block lists it as stated but unchecked. A line with no checks, no rewrite and no reason refuses the whole section and names the line. Each check is {claim, kind, spec, reads?} with the kinds and specs `save` takes — a `judged` check, answered by you through `report`, may name a `command` and needs `reads`; `spec.expect` is \"absent\" for a prohibition (\"never create pages/api/\"), otherwise omitted. crag reconciles by content, admits new checks and reads each once, corroborates each against the commit its line was written in, retires checks the file no longer states, ignores proposals matching a check someone retired, and rewrites the status block. The reply's `born_failing` lists each new check whose first reading did not hold — {check_id, claim, found, exits} — and each must be resolved before you move on: propose the section again with the check corrected, edit the line if the claim is stale, or retire it. If the file changed since it was listed, list it again. Propose every section with needs_extraction.",
+            "description": "The instruction files of a project (AGENTS.md, CLAUDE.md, .cursorrules, .github/copilot-instructions.md) and the checks their lines state. Three shapes by what is given. No `path`: every instruction file, each with its sections — heading, the exact `lines` a verdict is owed for (crag's own status block excluded), a content `hash`, and `needs_extraction`, true when that section's current text has not been proposed yet. Never returns file text; read the lines yourself. `path` only: that one file's sections. `path` + `section` + `verdicts`: answer one section — one verdict per line in its `lines`, or the call is refused and names what is missing. A verdict is {line, checks?, ambiguous?, reason?, why?}: give `checks` for every line that says something checkable; set `ambiguous` to a proposed rewrite when a line says more than one thing; otherwise give `reason`, one of four. `structural`: a heading, blank or fence that states nothing. `example`: an illustration (\"e.g. src/foo.ts\"), not a rule about the repository. `conditional`: a rule that applies only when something holds (\"if a .env exists\"). `uncheckable`: a real claim nothing crag reads can answer, with `why` saying what is missing in a few words; the status block lists it as stated but unchecked. A line with no checks, no rewrite and no reason refuses the whole section and names the line. Each check is {claim, kind, spec, reads?} with the kinds and specs `save` takes — a `judged` check, answered by you through `report`, may name a `command` and needs `reads`; `spec.expect` is \"absent\" for a prohibition (\"never create pages/api/\"), otherwise omitted. "
+                .to_string()
+                + SPEC_TEXT
+                + " crag reconciles by content, admits new checks and reads each once, corroborates each against the commit its line was written in, retires checks the file no longer states, ignores proposals matching a check someone retired, and rewrites the status block. The reply's `born_failing` lists each new check whose first reading did not hold — {check_id, claim, verdict, found, exits} — and each must be resolved before you move on: propose the section again with the check corrected, edit the line if the claim is stale, or retire it. If the file changed since it was listed, list it again. Propose every section with needs_extraction.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -440,5 +448,52 @@ mod tests {
         assert!(!text.contains("substrate"), "{text}");
         assert!(text.contains("judged {every_days?, command?}"));
         assert!(text.contains("REQUIRED for judged, and only for judged"));
+    }
+
+    #[test]
+    fn save_and_propose_name_every_spec_field_a_reader_takes() {
+        let by_name = |name: &str| tool_defs().into_iter().find(|t| t["name"] == name).unwrap();
+        let save = by_name("save");
+        let save_spec = save["inputSchema"]["properties"]["checks"]["items"]["properties"]["spec"]
+            ["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let propose = by_name("propose")["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // Each kind's clause runs from `<kind> {` to the next `;`; every field
+        // its reader takes must appear in it as a word.
+        let kinds = "path file_contains config_key git_history port http session judged";
+        for name in kinds.split(' ') {
+            let kind = crag_core::spec::Kind::parse(name).unwrap();
+            for (tool, text) in [("save", &save_spec), ("propose", &propose)] {
+                let at = text
+                    .find(&format!("{name} {{"))
+                    .unwrap_or_else(|| panic!("{tool} never describes {name}"));
+                let clause = &text[at..];
+                let clause = &clause[..clause.find(';').unwrap_or(clause.len())];
+                let words: Vec<&str> = clause
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .collect();
+                for field in crag_core::spec::fields(kind) {
+                    assert!(
+                        words.contains(field),
+                        "{tool}: {name} does not name `{field}` in {clause:?}"
+                    );
+                }
+            }
+        }
+        for field in crag_core::spec::COMMON_FIELDS {
+            for (tool, text) in [("save", &save_spec), ("propose", &propose)] {
+                assert!(text.contains(&format!("`{field}")), "{tool}: `{field}`");
+            }
+        }
+        assert!(propose.contains("{check_id, claim, verdict, found, exits}"));
+        assert!(save["description"]
+            .as_str()
+            .unwrap()
+            .contains("{check_id, claim, verdict, found, exits}"));
     }
 }
