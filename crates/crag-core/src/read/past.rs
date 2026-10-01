@@ -3,9 +3,8 @@
 //! THE-LOOP §4's "can read the past" column: `path`, `file_contains` and
 //! `config_key` read a file's state, and a file's state at any commit is an
 //! object in the repository. Each answer is produced by the SAME function the
-//! present reader uses once the bytes are in hand ([`crate::read::contains_in`],
-//! [`crate::read::config_in`]), so "held then" and "holds now" can never
-//! mean two different things.
+//! present reader uses once the bytes are in hand ([`crate::read::file::answer`]),
+//! so "held then" and "holds now" can never mean two different things.
 //!
 //! Objects are read in batches through one `git cat-file` process, so asking
 //! about fifty commits costs one process, not a hundred and fifty.

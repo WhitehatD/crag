@@ -9,13 +9,22 @@
 //! past reader ([`crate::read::past`]) only fetch what a [`Target`] names and hand
 //! the [`Found`] to [`answer`], so the two cannot disagree about a spelling,
 //! a size, or a match.
+//!
+//! The dependency runs one way: the dispatcher in [`crate::read`] calls into
+//! this module, and nothing here calls back into it.
 
-use crate::reply::CheckResult;
+use crate::read::config;
+use crate::read::redact::scrub;
+use crate::reply::{CheckResult, Location};
 use crate::spec::{Kind, MatchMode, Spec};
+use regex::RegexBuilder;
 use std::path::{Path, PathBuf};
 
 /// Bytes of a file read before the read counts as truncated.
 pub const FILE_READ_CAP: usize = 8 * 1024 * 1024;
+
+/// The reply shaper's cap for every line-oriented reader.
+pub(crate) const MAX_MATCH_LINES: usize = 20;
 
 /// What a spec's path names, decided from its spelling alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,16 +205,201 @@ pub fn answer(
             Kind::Path => CheckResult::reply("file".into(), receipt, None),
             Kind::FileContains => {
                 let (text, truncated) = capped_text(&bytes);
-                crate::read::contains_in(&text, truncated, spec, receipt)
+                contains_in(&text, truncated, spec, receipt)
             }
             Kind::ConfigKey => {
                 let (text, truncated) = capped_text(&bytes);
                 let name = spec_path(spec).unwrap_or_default();
-                crate::read::config_in(Path::new(name), &text, truncated, spec, receipt)
+                config_in(Path::new(name), &text, truncated, spec, receipt)
             }
             _ => CheckResult::unreachable(receipt, "not a file check"),
         },
     }
+}
+
+/// The `file_contains` answer for a file's text, whichever source it came
+/// from.
+fn contains_in(text: &str, truncated: bool, spec: &Spec, receipt: String) -> CheckResult {
+    let pattern = spec.str("pattern").unwrap_or_default();
+    let mode = spec.match_mode();
+    let matches = match matches_with_lineno(text, pattern, mode, spec.bool("ignore_case")) {
+        Ok(m) => m,
+        Err(e) => return CheckResult::unreachable(receipt, "bad pattern").with_error(e),
+    };
+
+    if truncated && matches.is_empty() {
+        // No representation of the WHOLE file was obtained — a no-match under
+        // truncation could still be sitting in the unread remainder, so this is
+        // not a trustworthy empty REPLY.
+        return CheckResult::unreachable(
+            receipt,
+            &format!(
+                "file exceeds the {}MB read cap; no match in the portion read, \
+                 but the rest is unsearched",
+                FILE_READ_CAP / (1024 * 1024)
+            ),
+        );
+    }
+
+    let (reply, locations) = line_match_reply(&matches);
+    CheckResult::reply(reply, receipt, locations)
+}
+
+/// The `config_key` answer for a file's text, whichever source it came from.
+fn config_in(
+    path: &Path,
+    text: &str,
+    truncated: bool,
+    spec: &Spec,
+    receipt: String,
+) -> CheckResult {
+    let key = spec.str("key").unwrap_or_default();
+    // A key's value is a property of the whole document: a table cut by the
+    // cap reads as a smaller table, and in formats where a later assignment
+    // wins, the winning one may be past the cut. A document not read whole
+    // answers nothing about its keys — neither their absence nor their value.
+    if truncated {
+        return CheckResult::unreachable(
+            receipt,
+            &format!(
+                "file exceeds the {}MB read cap; a configuration document is only \
+                 read whole",
+                FILE_READ_CAP / (1024 * 1024)
+            ),
+        );
+    }
+    let doc = match config::load(path, text) {
+        config::Loaded::Ok(doc) => doc,
+        // The file is there but could not be read AS a document: no
+        // representation was obtained, so this is UNREACHABLE, not ABSENT.
+        config::Loaded::ParseFailed(why) | config::Loaded::Unsupported(why) => {
+            return CheckResult::unreachable(receipt, &why)
+        }
+    };
+
+    match config::dig(&doc, key) {
+        Some(value) => CheckResult::reply(scrub(&config::render(value)), receipt, None),
+        None => CheckResult::absent(receipt, "key not present"),
+    }
+}
+
+/// Every line matching `pattern`, as `(lineno, line)` pairs, 1-indexed.
+fn matches_with_lineno(
+    text: &str,
+    pattern: &str,
+    mode: MatchMode,
+    ignore_case: bool,
+) -> Result<Vec<(usize, String)>, String> {
+    let test: Box<dyn Fn(&str) -> bool> = match mode {
+        MatchMode::Regex => {
+            let rx = RegexBuilder::new(pattern)
+                .case_insensitive(ignore_case)
+                .build()
+                .map_err(|e| format!("bad regex: {e}"))?;
+            Box::new(move |line: &str| rx.is_match(line))
+        }
+        MatchMode::Substring => {
+            let needle = if ignore_case {
+                pattern.to_lowercase()
+            } else {
+                pattern.to_string()
+            };
+            Box::new(move |line: &str| {
+                if ignore_case {
+                    line.to_lowercase().contains(&needle)
+                } else {
+                    line.contains(&needle)
+                }
+            })
+        }
+    };
+
+    Ok(split_lines(text)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, line)| test(line))
+        .map(|(i, line)| (i + 1, line.to_string()))
+        .collect())
+}
+
+/// Split on line boundaries: `\r\n`, `\n` and a bare `\r` are each ONE break,
+/// and a final trailing newline does not produce a trailing empty line.
+///
+/// Written out rather than composed from `split_inclusive` because that splits
+/// `\r\n` into two pieces, which silently DOUBLES every line number in a CRLF
+/// file — the locations are receipts pointing a human at a line, so an
+/// off-by-2x is a lie about where to look.
+///
+/// These three and nothing else. A form feed, a vertical tab and U+2028 are
+/// page and paragraph separators, not line breaks: an editor renders them
+/// inside a line, so counting them would hand a human a number their editor
+/// disagrees with. Measured on a 417KB document carrying 152 form feeds, 122 of
+/// them above the match, that is a receipt pointing 122 lines past it.
+pub(crate) fn split_lines(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let (mut start, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                out.push(&text[start..i]);
+                i += if bytes.get(i + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+                start = i;
+            }
+            b'\n' => {
+                out.push(&text[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < bytes.len() {
+        out.push(&text[start..]);
+    }
+    out
+}
+
+/// Split `(lineno, line)` pairs into `(reply, locations)` — DECOMPOSED, never
+/// folded into one string.
+///
+/// `reply` is content only: the matched text, verbatim, with no position baked
+/// in. That is what gets canonicalized and diffed, and a line number is not
+/// content — it is where the content was found. `locations` is a parallel list
+/// of receipts, same order, same slice.
+///
+/// This exists because folding them produced a manufactured `different` every
+/// time anything was inserted ABOVE a match: the file never changed at that
+/// line, only grew above it, and `"3006:@app.get(...)"` becoming
+/// `"3081:@app.get(...)"` reported the fact as changed twice in twenty minutes.
+///
+/// The overflow marker describes the batch, not one line, so it carries no
+/// location: `locations.len() <= reply.lines().count()`, never equal when the
+/// marker is present.
+pub(crate) fn line_match_reply(matches: &[(usize, String)]) -> (String, Option<Vec<Location>>) {
+    let capped = &matches[..matches.len().min(MAX_MATCH_LINES)];
+    let mut lines: Vec<&str> = capped.iter().map(|(_, l)| l.as_str()).collect();
+    let locations: Vec<Location> = capped
+        .iter()
+        .map(|(ln, _)| Location { line: *ln })
+        .collect();
+
+    let overflow;
+    if matches.len() > MAX_MATCH_LINES {
+        overflow = format!("(+{} more)", matches.len() - MAX_MATCH_LINES);
+        lines.push(&overflow);
+    }
+
+    let reply = if lines.is_empty() {
+        String::new()
+    } else {
+        scrub(&lines.join("\n"))
+    };
+    (reply, (!locations.is_empty()).then_some(locations))
 }
 
 #[cfg(test)]
@@ -237,5 +431,22 @@ mod tests {
         let (text, truncated) = capped_text(&bytes);
         assert!(truncated);
         assert!(text.ends_with('\n') && !text.contains("12"));
+    }
+
+    #[test]
+    fn crlf_does_not_double_the_line_numbers() {
+        // A CRLF file must number its lines exactly like an LF one. Splitting
+        // "\r\n" into two breaks silently doubles every location, and a
+        // location is a receipt pointing a human at a line — an off-by-2x is a
+        // lie about where to look, not a rounding error.
+        assert_eq!(split_lines("a\r\nb\r\nc"), vec!["a", "b", "c"]);
+        assert_eq!(split_lines("a\nb\nc"), vec!["a", "b", "c"]);
+        assert_eq!(split_lines("a\rb\rc"), vec!["a", "b", "c"]);
+        // A trailing newline does not manufacture an empty final line.
+        assert_eq!(split_lines("a\r\n"), vec!["a"]);
+        assert_eq!(split_lines("a\n"), vec!["a"]);
+        // An interior blank line IS a line and must keep its position.
+        assert_eq!(split_lines("a\r\n\r\nc"), vec!["a", "", "c"]);
+        assert_eq!(split_lines(""), Vec::<&str>::new());
     }
 }
