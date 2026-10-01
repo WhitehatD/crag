@@ -136,12 +136,81 @@ pub fn reconcile<H>(
     }
 }
 
-/// One line's answer, per THE-LOOP §5's Extract: "checks (one or more), skip
-/// (structural only), or ambiguous — a proposal to rewrite the line."
+/// Why a line yields no check. THE-LOOP §5's Extract: a verdict with neither
+/// checks nor a rewrite names one of these, so a claim the agent could not
+/// check is recorded as such instead of reading like a heading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineReason {
+    /// A heading, a blank, a fence — the line states nothing.
+    Structural,
+    /// An illustration ("e.g. src/foo.ts"), not a rule about the repository.
+    Example,
+    /// A rule that applies only when something holds ("if a .env exists").
+    Conditional,
+    /// A real claim no reader crag has can answer; carries the agent's why.
+    Uncheckable,
+}
+
+impl LineReason {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "structural" => Some(Self::Structural),
+            "example" => Some(Self::Example),
+            "conditional" => Some(Self::Conditional),
+            "uncheckable" => Some(Self::Uncheckable),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Structural => "structural",
+            Self::Example => "example",
+            Self::Conditional => "conditional",
+            Self::Uncheckable => "uncheckable",
+        }
+    }
+}
+
+/// One line's answer, per THE-LOOP §5's Extract: checks (one or more), a
+/// reason it yields none, or ambiguous — a proposal to rewrite the line.
+/// `Unexplained` is a verdict that is none of these: no checks, no rewrite,
+/// and no reason crag accepts (absent, unknown, or `uncheckable` with no why).
 pub enum LineVerdict {
     Checks(usize),
-    Skip,
+    Reason(LineReason),
     Ambiguous,
+    Unexplained,
+}
+
+impl LineVerdict {
+    /// Classify one verdict from its parts. Checks win over a rewrite, and a
+    /// rewrite over a reason; a reason is read only when neither is given.
+    pub fn of(checks: usize, ambiguous: bool, reason: Option<&str>, why: Option<&str>) -> Self {
+        if checks > 0 {
+            return Self::Checks(checks);
+        }
+        if ambiguous {
+            return Self::Ambiguous;
+        }
+        match reason.and_then(LineReason::parse) {
+            Some(LineReason::Uncheckable) if why.is_none_or(|w| w.trim().is_empty()) => {
+                Self::Unexplained
+            }
+            Some(r) => Self::Reason(r),
+            None => Self::Unexplained,
+        }
+    }
+}
+
+/// The lines whose verdict yields no check and says no accepted reason why.
+/// A section with any is refused whole, like one with a line missing.
+pub fn unexplained_lines(answered: &BTreeMap<usize, LineVerdict>) -> Vec<usize> {
+    answered
+        .iter()
+        .filter(|(_, v)| matches!(v, LineVerdict::Unexplained))
+        .map(|(l, _)| *l)
+        .collect()
 }
 
 /// THE-LOOP §5: "crag counts; a section of forty lines needs forty verdicts
@@ -356,7 +425,7 @@ mod tests {
     #[test]
     fn a_full_section_has_no_missing_lines() {
         let mut answered = BTreeMap::new();
-        answered.insert(1, LineVerdict::Skip);
+        answered.insert(1, LineVerdict::Reason(LineReason::Structural));
         answered.insert(2, LineVerdict::Checks(1));
         answered.insert(3, LineVerdict::Ambiguous);
         assert!(missing_lines(&[1, 2, 3], &answered).is_empty());
@@ -365,10 +434,29 @@ mod tests {
     #[test]
     fn a_partial_section_names_exactly_what_it_is_missing() {
         let mut answered = BTreeMap::new();
-        answered.insert(1, LineVerdict::Skip);
+        answered.insert(1, LineVerdict::Reason(LineReason::Structural));
         // line 2 never answered
-        answered.insert(3, LineVerdict::Skip);
+        answered.insert(3, LineVerdict::Reason(LineReason::Structural));
         assert_eq!(missing_lines(&[1, 2, 3], &answered), vec![2]);
+    }
+
+    #[test]
+    fn a_checkless_verdict_needs_a_reason_and_uncheckable_needs_a_why() {
+        let mut answered = BTreeMap::new();
+        answered.insert(1, LineVerdict::of(0, false, Some("structural"), None));
+        answered.insert(2, LineVerdict::of(0, false, None, None));
+        answered.insert(3, LineVerdict::of(0, false, Some("uncheckable"), None));
+        answered.insert(4, LineVerdict::of(0, false, Some("uncheckable"), Some(" ")));
+        answered.insert(
+            5,
+            LineVerdict::of(0, false, Some("uncheckable"), Some("taste")),
+        );
+        answered.insert(6, LineVerdict::of(0, false, Some("obvious"), None));
+        answered.insert(7, LineVerdict::of(0, true, None, None));
+        answered.insert(8, LineVerdict::of(2, false, None, None));
+        answered.insert(9, LineVerdict::of(0, false, Some("example"), None));
+        answered.insert(10, LineVerdict::of(0, false, Some("conditional"), None));
+        assert_eq!(unexplained_lines(&answered), vec![2, 3, 4, 6]);
     }
 
     #[test]

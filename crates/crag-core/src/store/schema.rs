@@ -49,7 +49,32 @@ const MIGRATIONS: &[Migration] = &[
     ),
     (7, "lane_is_check_x_device", lane_is_check_x_device),
     (8, "sightings_errored", sightings_errored),
+    // 9 is the vocabulary migration, landing beside this one.
+    (10, "line_reasons", line_reasons),
 ];
+
+/// Why each check-less line of an extracted section yields no check
+/// (THE-LOOP §5's Extract), keyed like a site: by the section's hash and the
+/// line's offset among its lines. A section's rows are replaced each time it
+/// is proposed.
+///
+/// `extractions.heading` is the heading the section had when it was
+/// extracted — `''` for a section with none, NULL for a row written before
+/// this migration — so a section whose text has changed since can be
+/// recognised as that section edited rather than a new one.
+fn line_reasons(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS line_reasons (
+             source_id    INTEGER NOT NULL,
+             section_hash TEXT    NOT NULL,
+             line_offset  INTEGER NOT NULL,
+             reason       TEXT    NOT NULL,
+             why          TEXT,
+             PRIMARY KEY (source_id, section_hash, line_offset)
+         );",
+    )?;
+    add_column_if_missing(conn, "extractions", "heading", "TEXT")
+}
 
 /// How often a hook of each (harness, event) printed `crag: <event> hook
 /// failed — <reason>` instead of doing its job: the third counter beside
@@ -708,6 +733,7 @@ mod tests {
                 "harness_sightings",
                 "insights",
                 "insights_fts",
+                "line_reasons",
                 "session_meta",
                 "source_embeddings",
                 "tool_calls",

@@ -8,6 +8,7 @@
 //! written to be boring: find the markers, replace between them, leave
 //! everything else exactly as it was, byte for byte.
 
+use crate::instruction::site::Coverage;
 use crate::reply::Verdict;
 
 pub const START: &str = "<!-- crag:status -->";
@@ -161,10 +162,21 @@ fn compact_ranges(lines: &[usize]) -> String {
     parts.join(",")
 }
 
+/// The block for `entries` alone, with nothing to say about the file's lines
+/// beyond its checks. See [`render_block`].
+pub fn render(entries: &[Entry], checked: &str, head: &str) -> String {
+    render_block(entries, &Coverage::default(), checked, head)
+}
+
 /// Render the block's inner text — everything between the markers, markers
 /// excluded. `checked` and `head` are supplied rather than read, so this
 /// stays a pure function of what it is given.
-pub fn render(entries: &[Entry], checked: &str, head: &str) -> String {
+///
+/// `coverage` adds what the checks cannot say: the lines the agent called
+/// uncheckable, and the sections edited since their checks were written —
+/// whose checks are absent from the groups below until the section is
+/// proposed again.
+pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head: &str) -> String {
     let mut stale = Vec::new();
     let mut violated = Vec::new();
     let mut unproven = Vec::new();
@@ -194,16 +206,31 @@ pub fn render(entries: &[Entry], checked: &str, head: &str) -> String {
     let rules = lines_in(&entries.iter().collect::<Vec<_>>());
     let holds = lines_in(&hidden);
     let elsewhere = lines_in(&away);
+    let uncheckable = coverage.uncheckable.len();
     let mut out = format!(
-        "crag · {rules} rules · {holds} hold · {} stale · {} violated · {} unproven · {} judged · checked {checked} · HEAD {head}\n",
+        "crag · {rules} rules · {holds} hold · {} stale · {} violated · {} unproven · {} judged",
         lines_in(&stale),
         lines_in(&violated),
         lines_in(&unproven),
         lines_in(&judged),
     );
+    if uncheckable > 0 {
+        out.push_str(&format!(" · {uncheckable} uncheckable"));
+    }
+    out.push_str(&format!(" · checked {checked} · HEAD {head}\n"));
+    if let Some(line) = edited_line(coverage) {
+        out.push_str(&line);
+        out.push('\n');
+    }
 
-    // §6: "When everything holds the block is one line."
-    if stale.is_empty() && violated.is_empty() && unproven.is_empty() && judged.is_empty() {
+    // §6: "When everything holds the block is one line" — two, when a
+    // section has been edited since its checks were written.
+    if stale.is_empty()
+        && violated.is_empty()
+        && unproven.is_empty()
+        && judged.is_empty()
+        && uncheckable == 0
+    {
         if elsewhere > 0 {
             out.push_str(&format!(
                 "\nNOT ANSWERED HERE — {elsewhere} rule(s) this machine cannot read.\n"
@@ -245,12 +272,37 @@ pub fn render(entries: &[Entry], checked: &str, head: &str) -> String {
             out.push_str(&format!("  line {:<4} {} — {note}\n", e.line, e.claim));
         }
     }
+    if uncheckable > 0 {
+        out.push_str("\nUNCHECKABLE — stated, but nothing crag can read answers it.\n");
+        for u in &coverage.uncheckable {
+            out.push_str(&format!("  line {:<4} {} — {}\n", u.line, u.text, u.why));
+        }
+    }
     if elsewhere > 0 {
         out.push_str(&format!(
             "\nNOT ANSWERED HERE — {elsewhere} rule(s) this machine cannot read.\n"
         ));
     }
     out
+}
+
+/// The line under the status line naming the sections edited since their
+/// checks were written, or `None` when there are none. Sections never
+/// proposed at all are counted after them.
+fn edited_line(coverage: &Coverage) -> Option<String> {
+    if coverage.edited.is_empty() {
+        return None;
+    }
+    let headings: Vec<String> = coverage.edited.iter().map(|h| format!("\"{h}\"")).collect();
+    let mut line = format!(
+        "{} section(s) edited since their checks were written — propose {}",
+        coverage.edited.len(),
+        headings.join(", ")
+    );
+    if coverage.never_proposed > 0 {
+        line.push_str(&format!(" and {} never proposed", coverage.never_proposed));
+    }
+    Some(line)
 }
 
 /// The instruction file a block is written into, as it stands on disk.
@@ -270,6 +322,10 @@ pub struct Snapshot {
     pub sites: Vec<crate::instruction::site::Site>,
     /// Each live check with what its entry is computed from, in id order.
     pub checks: Vec<Recorded>,
+    /// Why each check-less line of an extracted section yields no check.
+    pub reasons: Vec<crate::instruction::site::Reason>,
+    /// Each extracted section's hash with the heading it had then.
+    pub extractions: Vec<(String, Option<String>)>,
 }
 
 /// One live check and the ledger rows its entry is computed from.
@@ -347,6 +403,8 @@ pub fn snapshot(
         source_id,
         sites,
         checks,
+        reasons: crate::instruction::site::reasons_for_source(store.conn(), source_id)?,
+        extractions: crate::instruction::site::extraction_headings(store.conn(), source_id)?,
     })
 }
 
@@ -355,6 +413,17 @@ impl Snapshot {
     pub fn current_lines(&self, text: &str) -> std::collections::HashMap<i64, Vec<usize>> {
         let sections = crate::instruction::section::split(text);
         crate::instruction::site::current_lines(&self.sites, &sections, text)
+    }
+
+    /// What the block says about `text`'s lines beyond its checks.
+    pub fn coverage(&self, text: &str) -> Coverage {
+        crate::instruction::site::coverage(
+            &self.sites,
+            &self.reasons,
+            &self.extractions,
+            &crate::instruction::section::split(text),
+            text,
+        )
     }
 
     /// The entries the block reports for `file`.
@@ -395,7 +464,10 @@ impl Snapshot {
     /// is placed in, until the text no longer changes. Rendering depends on
     /// lines only through their numbers, so this settles on the second pass.
     pub fn place(&self, file: &str, entries: &[Entry], checked: &str, head: &str) -> String {
-        let mut placed = upsert(file, &render(entries, checked, head));
+        let mut placed = upsert(
+            file,
+            &render_block(entries, &self.coverage(file), checked, head),
+        );
         for _ in 0..3 {
             let lines = self.current_lines(&placed);
             let mut templates: Vec<&Entry> = Vec::new();
@@ -411,7 +483,10 @@ impl Snapshot {
                 }
             }
             relined.sort_by(|a, b| (a.line, &a.claim).cmp(&(b.line, &b.claim)));
-            let next = upsert(file, &render(&relined, checked, head));
+            let next = upsert(
+                file,
+                &render_block(&relined, &self.coverage(&placed), checked, head),
+            );
             if next == placed {
                 break;
             }
@@ -631,6 +706,73 @@ mod tests {
         let out = render(&entries, "20:52", "abc1234");
         assert_eq!(out.lines().count(), 1);
         assert!(out.contains("2 rules · 2 hold"));
+    }
+
+    #[test]
+    fn uncheckable_lines_are_counted_on_the_status_line_and_listed_in_their_group() {
+        use crate::instruction::site::Uncheckable;
+        let coverage = Coverage {
+            uncheckable: vec![
+                Uncheckable {
+                    line: 4,
+                    text: "- keep functions small".into(),
+                    why: "a matter of taste".into(),
+                },
+                Uncheckable {
+                    line: 12,
+                    text: "prefer clarity".into(),
+                    why: "no reader sees intent".into(),
+                },
+            ],
+            ..Coverage::default()
+        };
+        let entries = vec![entry(1, Verdict::Holds, Trust::Trusted)];
+        assert_eq!(
+            render_block(&entries, &coverage, "20:52", "abc1234"),
+            "crag · 1 rules · 1 hold · 0 stale · 0 violated · 0 unproven · 0 judged \
+             · 2 uncheckable · checked 20:52 · HEAD abc1234\n\
+             \n\
+             UNCHECKABLE — stated, but nothing crag can read answers it.\n  \
+             line 4    - keep functions small — a matter of taste\n  \
+             line 12   prefer clarity — no reader sees intent\n"
+        );
+        assert!(
+            !render(&entries, "20:52", "abc1234").contains("uncheckable"),
+            "no count when there are none"
+        );
+    }
+
+    #[test]
+    fn edited_sections_are_named_right_under_the_status_line() {
+        let mut coverage = Coverage {
+            edited: vec!["## Build".into(), "## Layout".into()],
+            ..Coverage::default()
+        };
+        let entries = vec![entry(1, Verdict::Holds, Trust::Trusted)];
+        assert_eq!(
+            render_block(&entries, &coverage, "20:52", "abc1234"),
+            "crag · 1 rules · 1 hold · 0 stale · 0 violated · 0 unproven · 0 judged \
+             · checked 20:52 · HEAD abc1234\n\
+             2 section(s) edited since their checks were written — propose \"## Build\", \
+             \"## Layout\"\n"
+        );
+        coverage.never_proposed = 3;
+        let out = render_block(&entries, &coverage, "20:52", "abc1234");
+        assert_eq!(
+            out.lines().nth(1),
+            Some(
+                "2 section(s) edited since their checks were written — propose \"## Build\", \
+                 \"## Layout\" and 3 never proposed"
+            )
+        );
+        coverage.edited.clear();
+        assert_eq!(
+            render_block(&entries, &coverage, "20:52", "abc1234")
+                .lines()
+                .count(),
+            1,
+            "sections never proposed alone are not edited"
+        );
     }
 
     #[test]
