@@ -788,11 +788,13 @@ async fn recall(
         .get()
         .zip(query_vector.as_deref())
         .map(|(s, v)| (s.as_ref(), v));
-    let (hits, ranking) =
-        match embed::recall(store.conn(), meaning, query, project.as_deref(), body.limit) {
-            Ok(r) => (r.hits, r.ranking),
-            Err(e) => return fail(e).into_response(),
-        };
+    let recalled = match embed::recall(store.conn(), meaning, query, project.as_deref(), body.limit)
+    {
+        Ok(r) => r,
+        Err(e) => return fail(e).into_response(),
+    };
+    eprintln!("{}", recall_log_line(query, project.as_deref(), &recalled));
+    let (hits, ranking) = (recalled.hits, recalled.ranking);
 
     // Refreshing appends results, so each one still goes through the write
     // mutex `record` uses everywhere else — two refreshes racing on one lane
@@ -827,6 +829,47 @@ async fn recall(
     }
     Json(serde_json::json!({ "ok": true, "ranking": ranking.as_str(), "hits": out }))
         .into_response()
+}
+
+/// How much of a query the recall log line keeps.
+const LOGGED_QUERY_CHARS: usize = 40;
+
+/// One stderr line per `/recall`, so the similarity floor can be tuned from
+/// what recall actually saw:
+///
+/// `recall "<query, 40 chars>" project=<p> ranking=<r> top=[id:sim, …] floor=<f> dropped=<n>`
+///
+/// `project` and `floor` are `-` when absent (an unscoped recall; a
+/// full-text ranking), as is a hit's `sim` when it has no vector. `top` is
+/// every hit returned, best first, similarity to three places. `dropped` is
+/// how many full-text candidates the floor removed. Quotes and line breaks
+/// in the query are written as `'` and a space, so the line stays one line.
+fn recall_log_line(query: &str, project: Option<&str>, r: &embed::Recalled) -> String {
+    let q: String = query
+        .chars()
+        .take(LOGGED_QUERY_CHARS)
+        .map(|c| match c {
+            '"' => '\'',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let top = r
+        .hits
+        .iter()
+        .map(|h| match h.similarity {
+            Some(s) => format!("{}:{s:.3}", h.id),
+            None => format!("{}:-", h.id),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let floor = r.floor.map_or("-".to_string(), |f| format!("{f:.3}"));
+    format!(
+        "recall \"{q}\" project={} ranking={} top=[{top}] floor={floor} dropped={}",
+        project.unwrap_or("-"),
+        r.ranking.as_str(),
+        r.dropped
+    )
 }
 
 #[derive(Deserialize)]
@@ -2082,10 +2125,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows,
-            vec![
-                (Some("crag".to_string()), "src/a.rs".to_string()),
-                (None, String::new())
-            ]
+            vec![(Some("crag".to_string()), "src/a.rs".to_string())],
+            "a touched path with no project is not stored"
         );
     }
 
@@ -4151,6 +4192,53 @@ crag · 0 rules
         .await;
         assert_eq!(r["ranking"], "fts", "{r}");
         assert_eq!(r["hits"].as_array().unwrap().len(), 1, "{r}");
+    }
+
+    fn logged_hit(id: i64, similarity: Option<f32>) -> crag_core::recall::Hit {
+        crag_core::recall::Hit {
+            id,
+            project: None,
+            note_type: "decision".into(),
+            content: String::new(),
+            tags: None,
+            score: 1.0,
+            matched: 1,
+            terms: 1,
+            similarity,
+            fused: None,
+        }
+    }
+
+    #[test]
+    fn the_recall_log_line_names_the_query_scope_ranking_hits_floor_and_drops() {
+        let r = embed::Recalled {
+            hits: vec![logged_hit(5298, Some(0.71234)), logged_hit(12, None)],
+            ranking: embed::Ranking::FtsEmbed,
+            floor: Some(0.55),
+            dropped: 3,
+        };
+        assert_eq!(
+            recall_log_line(
+                "where did we \"leave\" off
+with the hooks and the daemon",
+                Some("crag"),
+                &r
+            ),
+            concat!(
+                "recall \"where did we 'leave' off with the hooks \" project=crag ",
+                "ranking=fts+embed top=[5298:0.712, 12:-] floor=0.550 dropped=3"
+            )
+        );
+        let fts = embed::Recalled {
+            hits: Vec::new(),
+            ranking: embed::Ranking::Fts,
+            floor: None,
+            dropped: 0,
+        };
+        assert_eq!(
+            recall_log_line("q", None, &fts),
+            "recall \"q\" project=- ranking=fts top=[] floor=- dropped=0"
+        );
     }
 
     #[tokio::test]

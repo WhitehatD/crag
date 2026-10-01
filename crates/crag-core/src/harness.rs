@@ -11,9 +11,15 @@
 //! * **seen** — the hook ran. Zero for an event that is installed means the
 //!   harness is not dispatching it, which is what a rename looks like from the
 //!   inside.
-//! * **understood** — the payload carried what that event needs. Seen climbing
+//! * **understood** — the payload carried what that event needs: a working
+//!   directory, and for a post-tool call the name of the tool. Seen climbing
 //!   while understood stays flat is what a MOVED FIELD looks like, and it is a
 //!   different repair: the declaration changes, not the event name.
+//! * **subjectless** — post-tool runs that were understood and carried no
+//!   command, no path and no project: a Grep, a TodoWrite, a Task call. Such a
+//!   call has nothing for the working set, which is not the same as a payload
+//!   crag could not read, so it is counted here and not subtracted from
+//!   `understood`.
 //! * **errored** — the hook printed `crag: <event> hook failed — <reason>`
 //!   instead of doing its job: a ledger it could not open, a payload it could
 //!   not read, a daemon that was reached and failed, a panic. Not a daemon
@@ -34,6 +40,7 @@ pub struct Sighting {
     pub event: String,
     pub seen: i64,
     pub understood: i64,
+    pub subjectless: i64,
     pub errored: i64,
     pub first_seen_at: String,
     pub last_seen_at: String,
@@ -49,7 +56,18 @@ impl Sighting {
     }
 }
 
-/// Record that a hook ran, and whether crag could read what it was handed.
+/// How much of a payload crag read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reading {
+    /// The payload lacked what its event needs.
+    NotUnderstood,
+    /// The payload carried what its event needs.
+    Understood,
+    /// Understood, and a tool call with no command, path or project in it.
+    Subjectless,
+}
+
+/// Record that a hook ran, and how much of what it was handed crag read.
 ///
 /// Best-effort by construction: this returns `Result` so a caller MAY log a
 /// failure, but no hook should ever fail because a tally could not be written.
@@ -57,25 +75,29 @@ pub fn record(
     conn: &Connection,
     harness: &str,
     event: &str,
-    understood: bool,
+    reading: Reading,
     cwd: Option<&str>,
     session: Option<&str>,
     now: &str,
 ) -> Result<()> {
+    let understood = i64::from(reading != Reading::NotUnderstood);
+    let subjectless = i64::from(reading == Reading::Subjectless);
     conn.execute(
         "INSERT INTO harness_sightings
-             (harness, event, seen, understood, first_seen_at, last_seen_at, last_cwd, last_session)
-         VALUES (?1, ?2, 1, ?3, ?4, ?4, ?5, ?6)
+             (harness, event, seen, understood, subjectless, first_seen_at, last_seen_at,
+              last_cwd, last_session)
+         VALUES (?1, ?2, 1, ?3, ?7, ?4, ?4, ?5, ?6)
          ON CONFLICT(harness, event) DO UPDATE SET
              seen         = seen + 1,
              understood   = understood + ?3,
+             subjectless  = subjectless + ?7,
              last_seen_at = ?4,
              -- A cwd is only worth overwriting with another cwd: the last
              -- place this event was seen from should not be erased by a
              -- payload that happened to omit it.
              last_cwd     = COALESCE(?5, last_cwd),
              last_session = COALESCE(?6, last_session)",
-        params![harness, event, i64::from(understood), now, cwd, session],
+        params![harness, event, understood, now, cwd, session, subjectless],
     )?;
     Ok(())
 }
@@ -106,7 +128,7 @@ pub fn record_error(
 /// Every pair the ledger has ever seen, newest activity first.
 pub fn all(conn: &Connection) -> Result<Vec<Sighting>> {
     let mut stmt = conn.prepare(
-        "SELECT harness, event, seen, understood, errored, first_seen_at,
+        "SELECT harness, event, seen, understood, subjectless, errored, first_seen_at,
                 last_seen_at, last_cwd, last_session
            FROM harness_sightings
           ORDER BY last_seen_at DESC",
@@ -117,11 +139,12 @@ pub fn all(conn: &Connection) -> Result<Vec<Sighting>> {
             event: r.get(1)?,
             seen: r.get(2)?,
             understood: r.get(3)?,
-            errored: r.get(4)?,
-            first_seen_at: r.get(5)?,
-            last_seen_at: r.get(6)?,
-            last_cwd: r.get(7)?,
-            last_session: r.get(8)?,
+            subjectless: r.get(4)?,
+            errored: r.get(5)?,
+            first_seen_at: r.get(6)?,
+            last_seen_at: r.get(7)?,
+            last_cwd: r.get(8)?,
+            last_session: r.get(9)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -150,7 +173,7 @@ mod tests {
             &conn,
             "cursor",
             "prompt",
-            true,
+            Reading::Understood,
             Some("/repo"),
             Some("s1"),
             "2026-09-05T00:00:00Z",
@@ -173,7 +196,7 @@ mod tests {
                 &conn,
                 "codex",
                 "post-tool",
-                true,
+                Reading::Understood,
                 Some("/r"),
                 None,
                 &format!("t{i:02}"),
@@ -197,7 +220,16 @@ mod tests {
         // something it cannot read, every single time.
         let conn = ledger();
         for _ in 0..7 {
-            record(&conn, "cursor", "post-tool", false, Some("/r"), None, "t").unwrap();
+            record(
+                &conn,
+                "cursor",
+                "post-tool",
+                Reading::NotUnderstood,
+                Some("/r"),
+                None,
+                "t",
+            )
+            .unwrap();
         }
         let got = all(&conn).unwrap();
         assert_eq!((got[0].seen, got[0].understood), (7, 0));
@@ -207,8 +239,26 @@ mod tests {
     #[test]
     fn a_working_attachment_is_not_reported_as_drifted() {
         let conn = ledger();
-        record(&conn, "claude-code", "prompt", true, None, None, "t").unwrap();
-        record(&conn, "claude-code", "prompt", false, None, None, "t").unwrap();
+        record(
+            &conn,
+            "claude-code",
+            "prompt",
+            Reading::Understood,
+            None,
+            None,
+            "t",
+        )
+        .unwrap();
+        record(
+            &conn,
+            "claude-code",
+            "prompt",
+            Reading::NotUnderstood,
+            None,
+            None,
+            "t",
+        )
+        .unwrap();
         let got = all(&conn).unwrap();
         // One unreadable payload among many is a payload, not a drift.
         assert_eq!((got[0].seen, got[0].understood), (2, 1));
@@ -222,13 +272,22 @@ mod tests {
             &conn,
             "codex",
             "prompt",
-            true,
+            Reading::Understood,
             Some("/repo"),
             Some("s1"),
             "t1",
         )
         .unwrap();
-        record(&conn, "codex", "prompt", true, None, None, "t2").unwrap();
+        record(
+            &conn,
+            "codex",
+            "prompt",
+            Reading::Understood,
+            None,
+            None,
+            "t2",
+        )
+        .unwrap();
         let got = all(&conn).unwrap();
         assert_eq!(got[0].last_cwd.as_deref(), Some("/repo"));
         assert_eq!(got[0].last_session.as_deref(), Some("s1"));
@@ -239,7 +298,16 @@ mod tests {
     fn a_failure_is_tallied_beside_the_sighting_of_the_same_run() {
         let conn = ledger();
         // The run was sighted, then failed: seen once, errored once.
-        record(&conn, "codex", "prompt", true, None, None, "t1").unwrap();
+        record(
+            &conn,
+            "codex",
+            "prompt",
+            Reading::Understood,
+            None,
+            None,
+            "t1",
+        )
+        .unwrap();
         record_error(&conn, "codex", "prompt", false, "t2").unwrap();
         // A run that failed before its sighting landed still counts as seen.
         record_error(&conn, "codex", "prompt", true, "t3").unwrap();
@@ -258,11 +326,81 @@ mod tests {
     }
 
     #[test]
+    fn a_call_with_nothing_to_log_is_understood_and_counted_as_subjectless() {
+        // A Grep names its tool and nothing else. That is a payload read in
+        // full, not a moved field: understood climbs with seen, and the
+        // subjectless count says how many of them had nothing to log.
+        let conn = ledger();
+        record(
+            &conn,
+            "claude-code",
+            "post-tool",
+            Reading::Subjectless,
+            None,
+            None,
+            "t",
+        )
+        .unwrap();
+        record(
+            &conn,
+            "claude-code",
+            "post-tool",
+            Reading::Understood,
+            None,
+            None,
+            "t",
+        )
+        .unwrap();
+        record(
+            &conn,
+            "claude-code",
+            "post-tool",
+            Reading::NotUnderstood,
+            None,
+            None,
+            "t",
+        )
+        .unwrap();
+        let got = all(&conn).unwrap();
+        assert_eq!(
+            (got[0].seen, got[0].understood, got[0].subjectless),
+            (3, 2, 1)
+        );
+    }
+
+    #[test]
     fn each_event_of_each_harness_is_tallied_apart() {
         let conn = ledger();
-        record(&conn, "cursor", "prompt", true, None, None, "t").unwrap();
-        record(&conn, "cursor", "post-tool", true, None, None, "t").unwrap();
-        record(&conn, "codex", "prompt", true, None, None, "t").unwrap();
+        record(
+            &conn,
+            "cursor",
+            "prompt",
+            Reading::Understood,
+            None,
+            None,
+            "t",
+        )
+        .unwrap();
+        record(
+            &conn,
+            "cursor",
+            "post-tool",
+            Reading::Understood,
+            None,
+            None,
+            "t",
+        )
+        .unwrap();
+        record(
+            &conn,
+            "codex",
+            "prompt",
+            Reading::Understood,
+            None,
+            None,
+            "t",
+        )
+        .unwrap();
         let got = all(&conn).unwrap();
         assert_eq!(got.len(), 3);
         assert!(find(&got, "cursor", "post-tool").is_some());

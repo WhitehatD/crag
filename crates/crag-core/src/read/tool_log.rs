@@ -315,8 +315,9 @@ impl Touch {
 }
 
 /// Record one [`Touch`] in one transaction: the call appended to the tool log
-/// ([`record_call`]), then one `working_set` row per touched path, all
-/// stamped now.
+/// ([`record_call`]), then one `working_set` row per touched path that names
+/// its project, all stamped now. A touched path with no project is dropped:
+/// no check and no recall can ever key on it.
 pub fn record_touch(conn: &Connection, touch: &Touch) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     if let Some(call) = &touch.call {
@@ -329,7 +330,11 @@ pub fn record_touch(conn: &Connection, touch: &Touch) -> Result<()> {
         )?;
     }
     let now = utcnow_iso();
-    for t in &touch.touched {
+    for t in touch
+        .touched
+        .iter()
+        .filter(|t| t.project.as_deref().is_some_and(|p| !p.is_empty()))
+    {
         tx.execute(
             "INSERT INTO working_set (session_id, project, path, tool, touched_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -340,27 +345,75 @@ pub fn record_touch(conn: &Connection, touch: &Touch) -> Result<()> {
     Ok(())
 }
 
-/// The most recent session of `project` that is not `current` — the one whose
-/// last call was recorded latest.
+/// The most ids one conversation is followed through.
+const CONVERSATION_MAX_IDS: usize = 32;
+
+/// Every session id that names the same conversation as `session_id`,
+/// `session_id` first.
+///
+/// `session_meta.continues` links an id to the one it continues; the links
+/// are followed in both directions, transitively, up to
+/// [`CONVERSATION_MAX_IDS`] ids. An id with no links is a conversation of one.
+pub fn conversation(conn: &Connection, session_id: &str) -> Result<Vec<String>> {
+    let mut ids = vec![session_id.to_string()];
+    let mut next = 0;
+    let mut stmt = conn.prepare(
+        "SELECT continues FROM session_meta
+          WHERE session_uuid = ?1 AND continues IS NOT NULL AND continues != ''
+         UNION
+         SELECT session_uuid FROM session_meta WHERE continues = ?1",
+    )?;
+    while next < ids.len() && ids.len() < CONVERSATION_MAX_IDS {
+        let linked = stmt
+            .query_map([&ids[next]], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in linked {
+            if !ids.contains(&id) && ids.len() < CONVERSATION_MAX_IDS {
+                ids.push(id);
+            }
+        }
+        next += 1;
+    }
+    Ok(ids)
+}
+
+/// `?N, ?N+1, …` for `n` placeholders starting at `first`.
+fn placeholders(first: usize, n: usize) -> String {
+    (first..first + n)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The most recent session of `project` outside `current`'s conversation —
+/// the one whose last call was recorded latest.
 pub fn previous_session(conn: &Connection, project: &str, current: &str) -> Result<Option<String>> {
+    let ids = conversation(conn, current)?;
+    let sql = format!(
+        "SELECT session_id FROM tool_calls
+          WHERE project = ?1 AND session_id NOT IN ({})
+          ORDER BY id DESC LIMIT 1",
+        placeholders(2, ids.len())
+    );
+    let args = std::iter::once(project.to_string()).chain(ids);
     Ok(conn
-        .query_row(
-            "SELECT session_id FROM tool_calls
-              WHERE project = ?1 AND session_id != ?2
-              ORDER BY id DESC LIMIT 1",
-            params![project, current],
-            |r| r.get(0),
-        )
+        .query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))
         .optional()?)
 }
 
-/// Every call one session made in `project`, in order.
+/// Every call one conversation made in `project`, in the order they were
+/// recorded: the calls of `session_id` and of every id linked to it
+/// ([`conversation`]). Each call keeps the `seq` its own id gave it.
 pub fn calls_of(conn: &Connection, project: &str, session_id: &str) -> Result<Vec<ToolCall>> {
-    let mut stmt = conn.prepare(
+    let ids = conversation(conn, session_id)?;
+    let sql = format!(
         "SELECT seq, tool, subject FROM tool_calls
-          WHERE project = ?1 AND session_id = ?2 ORDER BY seq",
-    )?;
-    let rows = stmt.query_map(params![project, session_id], |r| {
+          WHERE project = ?1 AND session_id IN ({}) ORDER BY id",
+        placeholders(2, ids.len())
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let args = std::iter::once(project.to_string()).chain(ids);
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
         Ok(ToolCall {
             seq: r.get(0)?,
             tool: r.get(1)?,
@@ -869,6 +922,82 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM tool_calls", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1, "only the new session's call remains");
+    }
+
+    /// `id` recorded as continuing `continues` in `session_meta`.
+    fn link(conn: &Connection, id: &str, continues: &str) {
+        conn.execute(
+            "INSERT INTO session_meta (session_uuid, project, started_at, last_seen_at, continues)
+             VALUES (?1, 'crag', 't', 't', ?2)",
+            params![id, continues],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_conversation_is_every_id_linked_to_it_in_either_direction() {
+        let db = ledger("conversation");
+        let conn = Connection::open(&db).unwrap();
+        assert_eq!(conversation(&conn, "solo").unwrap(), vec!["solo"]);
+        link(&conn, "b", "a");
+        link(&conn, "c", "b");
+        let mut from_a = conversation(&conn, "a").unwrap();
+        assert_eq!(from_a[0], "a");
+        from_a.sort();
+        assert_eq!(from_a, vec!["a", "b", "c"]);
+        let mut from_c = conversation(&conn, "c").unwrap();
+        from_c.sort();
+        assert_eq!(from_c, vec!["a", "b", "c"]);
+        // A cycle ends: every id is visited once.
+        link(&conn, "a", "c");
+        assert_eq!(conversation(&conn, "b").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_resumed_conversations_calls_are_one_log_and_never_its_own_previous_session() {
+        let db = ledger("conversation-log");
+        let conn = Connection::open(&db).unwrap();
+        record_call(&conn, "earlier", Some("crag"), "Bash", Some("cargo test")).unwrap();
+        record_call(&conn, "started", Some("crag"), "Bash", Some("cargo test")).unwrap();
+        record_call(&conn, "resumed", Some("crag"), "Bash", Some("git commit")).unwrap();
+        link(&conn, "resumed", "started");
+        let calls = calls_of(&conn, "crag", "resumed").unwrap();
+        let subjects: Vec<_> = calls.iter().map(|c| c.subject.as_deref()).collect();
+        assert_eq!(subjects, vec![Some("cargo test"), Some("git commit")]);
+        assert_eq!(
+            previous_session(&conn, "crag", "resumed")
+                .unwrap()
+                .as_deref(),
+            Some("earlier"),
+            "the other id of the same conversation is not its previous session"
+        );
+    }
+
+    #[test]
+    fn a_touched_path_with_no_project_is_not_stored() {
+        let db = ledger("touch-unowned");
+        let conn = Connection::open(&db).unwrap();
+        let touch = Touch {
+            session_id: "s".into(),
+            call: None,
+            touched: vec![
+                Touched {
+                    project: Some("crag".into()),
+                    path: "src/a.rs".into(),
+                    tool: "Edit".into(),
+                },
+                Touched {
+                    project: None,
+                    path: "C:/tmp/x".into(),
+                    tool: "Edit".into(),
+                },
+            ],
+        };
+        record_touch(&conn, &touch).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM working_set", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
     }
 
     #[test]

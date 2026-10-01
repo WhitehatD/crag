@@ -51,7 +51,39 @@ const MIGRATIONS: &[Migration] = &[
     (8, "sightings_errored", sightings_errored),
     (9, "vocabulary", vocabulary),
     (10, "line_reasons", line_reasons),
+    (
+        14,
+        "conversations_and_subjectless",
+        conversations_and_subjectless,
+    ),
 ];
+
+/// Two columns for what a hook observes about a session.
+///
+/// `session_meta.continues`: the id of the conversation this session id is a
+/// continuation of. A harness can change a conversation's id mid-flight — on a
+/// resume, Claude Code has been measured handing one id to some moments and
+/// another to the rest — so the session-start hook links the two, and every
+/// reader of "this session" ([`crate::read::tool_log::conversation`]) follows
+/// the link in both directions.
+///
+/// `harness_sightings.subjectless`: post-tool runs whose payload was read
+/// (it named its tool) and carried no command, no path and no project — a
+/// Grep or a TodoWrite, a call with nothing for the working set. Counted
+/// apart from `understood` so "a field moved" and "the tool had nothing to
+/// log" stay two different numbers.
+fn conversations_and_subjectless(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "session_meta", "continues", "TEXT")?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_session_meta_continues ON session_meta (continues);",
+    )?;
+    add_column_if_missing(
+        conn,
+        "harness_sightings",
+        "subjectless",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+}
 
 /// Why each check-less line of an extracted section yields no check
 /// (THE-LOOP §5's Extract), keyed like a site: by the section's hash and the
@@ -936,6 +968,26 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         ensure(&conn).unwrap();
         assert_eq!(user_version(&conn).unwrap(), latest());
+    }
+
+    #[test]
+    fn migration_14_adds_a_conversation_link_and_a_subjectless_tally() {
+        let conn = version_zero_ledger();
+        ensure(&conn).unwrap();
+        assert!(has_column(&conn, "session_meta", "continues").unwrap());
+        assert!(has_column(&conn, "harness_sightings", "subjectless").unwrap());
+        conn.execute(
+            "INSERT INTO harness_sightings (harness, event, first_seen_at, last_seen_at)
+             VALUES ('h', 'e', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let subjectless: i64 = conn
+            .query_row("SELECT subjectless FROM harness_sightings", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(subjectless, 0);
     }
 
     #[test]

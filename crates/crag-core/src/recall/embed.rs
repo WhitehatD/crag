@@ -329,6 +329,11 @@ pub fn backfill(conn: &Connection, sem: &Semantic) -> Result<usize> {
 pub struct Recalled {
     pub hits: Vec<Hit>,
     pub ranking: Ranking,
+    /// The similarity floor the model applied; `None` for [`Ranking::Fts`].
+    pub floor: Option<f32>,
+    /// Full-text candidates the floor removed: notes that shared the query's
+    /// words and that the model judged off topic.
+    pub dropped: usize,
 }
 
 /// Ask what is known about something.
@@ -355,12 +360,16 @@ pub fn recall(
         return Ok(Recalled {
             hits: recall::recall(conn, query, project, limit)?,
             ranking: Ranking::Fts,
+            floor: None,
+            dropped: 0,
         });
     };
     if limit == 0 {
         return Ok(Recalled {
             hits: Vec::new(),
             ranking: Ranking::FtsEmbed,
+            floor: Some(sem.embedder.min_similarity()),
+            dropped: 0,
         });
     }
     let project = project.filter(|p| !p.is_empty());
@@ -371,7 +380,9 @@ pub fn recall(
     for h in &mut words {
         h.similarity = sem.similarity(qv, h.id);
     }
+    let candidates = words.len();
     words.retain(|h| h.similarity.is_none_or(|s| s >= floor));
+    let dropped = candidates - words.len();
     words.truncate(LIST);
 
     // Meaning: the nearest vectors on topic, then only those recall may
@@ -420,6 +431,8 @@ pub fn recall(
     Ok(Recalled {
         hits,
         ranking: Ranking::FtsEmbed,
+        floor: Some(floor),
+        dropped,
     })
 }
 

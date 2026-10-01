@@ -165,19 +165,11 @@ fn try_standing(
         }));
     };
     loop {
-        // Which project this repository is, by matching its root against the
-        // device's known roots. An unregistered repository is still a
-        // repository — crag reconciles it and answers about it — it simply has
-        // no slug yet.
-        let project = known
-            .iter()
-            .find(|p| {
-                roots
-                    .resolve(store, p)
-                    .is_some_and(|r| same_dir(&r, &probe))
-            })
-            .cloned();
-        let _ = &known;
+        // Which project this repository is, by matching its root — or, for a
+        // linked worktree, its main checkout's root — against the device's
+        // known roots. An unregistered repository is still a repository —
+        // crag reconciles it and answers about it — it simply has no slug yet.
+        let project = project_among(&known, store, roots, &probe);
         chain.push(RepoContext {
             root: probe.clone(),
             project,
@@ -241,9 +233,31 @@ fn known_projects(store: &Store) -> Vec<String> {
 
 /// Which project a repository root is, on this device.
 fn project_of(store: &Store, roots: &DeviceRoots, repo: &Path) -> Option<String> {
-    known_projects(store)
-        .into_iter()
-        .find(|p| roots.resolve(store, p).is_some_and(|r| same_dir(&r, repo)))
+    project_among(&known_projects(store), store, roots, repo)
+}
+
+/// Which of `known` the repository rooted at `repo` is: the project whose
+/// root IS `repo`, else — when `repo` is a linked worktree (`git worktree
+/// add`) — the project whose root is the checkout it was added from. A
+/// worktree is that project's working tree checked out somewhere else, so
+/// its files are that project's files.
+fn project_among(
+    known: &[String],
+    store: &Store,
+    roots: &DeviceRoots,
+    repo: &Path,
+) -> Option<String> {
+    let rooted_at = |dir: &Path| {
+        known
+            .iter()
+            .find(|p| roots.resolve(store, p).is_some_and(|r| same_dir(&r, dir)))
+            .cloned()
+    };
+    rooted_at(repo).or_else(|| {
+        crag_core::identity::main_worktree(repo)
+            .filter(|main| !same_dir(main, repo))
+            .and_then(|main| rooted_at(&main))
+    })
 }
 
 /// A harness payload: one JSON object. Anything else — nothing on stdin, text
@@ -399,8 +413,9 @@ fn try_run(
         .sighted
         .set(record_sighting(db, harness, event, &incoming).is_ok());
     // A tool call crag could not read is kept whole, so the next unknown
-    // payload shape is captured rather than guessed at.
-    if event == Event::PostTool && parsed_to_nothing(&incoming) {
+    // payload shape is captured rather than guessed at. A call that named its
+    // tool and simply carried nothing to log is not an unknown shape.
+    if event == Event::PostTool && !understood(event, &incoming) {
         if let Some(dir) = captures {
             let _ = capture_unknown(dir, harness, event, &payload);
         }
@@ -417,9 +432,18 @@ fn try_run(
     let caller = caller_of(harness, &incoming);
     let context = match event {
         Event::SessionStart => {
-            session_start(&store, &here, &caller, incoming.session_id.is_some())?
+            let linked = link_resumed(db, &here, harness, &incoming);
+            let out = session_start(&store, &here, &caller, incoming.session_id.is_some())?;
+            linked?;
+            out
         }
-        Event::Prompt => prompt(&store, &here, &caller, incoming.prompt.as_deref())?,
+        Event::Prompt => prompt(
+            &store,
+            &here,
+            &caller,
+            incoming.prompt.as_deref(),
+            daemon_url,
+        )?,
         Event::PostTool => {
             post_tool(db, &store, &roots, &here, &incoming, daemon_url)?;
             String::new()
@@ -668,6 +692,88 @@ fn mark_session_ended(db: &Path, here: &Standing, harness: Harness) -> Result<()
             started,
             now,
             harness.name(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// How soon after one session of a harness ends a `resume` start is taken to
+/// continue it.
+const RESUME_WINDOW_SECS: u64 = 30;
+
+/// At a session start whose source is `resume`, record this session id as a
+/// continuation of the session the same harness ended, in the same project,
+/// in the last [`RESUME_WINDOW_SECS`] — so every reader of "this session"
+/// ([`crag_core::read::tool_log::conversation`]) sees both ids as one.
+///
+/// Measured on Claude Code (2026-10-01): a process that started as one id
+/// and resumed another conversation fired SessionEnd under the id it started
+/// with, then 131 ms later SessionStart (`source: resume`) under the resumed
+/// conversation's id; later hooks carried the resumed id while the harness's
+/// own session directory kept the first. The ended session is found by its
+/// `session_meta` row, or — when that end's own hook has not written it yet —
+/// by the harness tally's last session-end sighting from this repository.
+/// Nothing is linked when neither is that recent.
+///
+/// Writes `session_meta` directly, as [`mark_session_ended`] does; the row's
+/// end mark (`last_seen_at`) is still set by the session's own end.
+fn link_resumed(db: &Path, here: &Standing, harness: Harness, incoming: &Incoming) -> Result<()> {
+    if incoming.start_source.as_deref() != Some("resume") {
+        return Ok(());
+    }
+    let Some(id) = incoming.session_id.as_deref() else {
+        return Ok(());
+    };
+    let Some(project) = here.projects().first().map(|p| p.to_string()) else {
+        return Ok(());
+    };
+    use rusqlite::OptionalExtension;
+    let conn = rusqlite::Connection::open(db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let since = crag_core::store::record::utc_iso_seconds_ago(RESUME_WINDOW_SECS);
+    let ended: Option<String> = conn
+        .query_row(
+            "SELECT session_uuid FROM session_meta
+              WHERE source = ?1 AND project = ?2 AND session_uuid != ?3
+                AND last_seen_at >= ?4
+              ORDER BY last_seen_at DESC LIMIT 1",
+            rusqlite::params![harness.name(), project, id, since],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let ended = match ended {
+        Some(e) => Some(e),
+        None => conn
+            .query_row(
+                "SELECT last_session, last_cwd FROM harness_sightings
+                  WHERE harness = ?1 AND event = ?2 AND last_seen_at >= ?3
+                    AND last_session IS NOT NULL AND last_session != ?4",
+                rusqlite::params![harness.name(), Event::SessionEnd.as_str(), since, id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?
+            .filter(|(_, cwd)| {
+                cwd.as_deref()
+                    .is_some_and(|c| is_ancestor_of(here.root(), Path::new(c)))
+            })
+            .map(|(s, _)| s),
+    };
+    let Some(ended) = ended else {
+        return Ok(());
+    };
+    let now = crag_core::store::record::utcnow_iso();
+    conn.execute(
+        "INSERT INTO session_meta
+             (session_uuid, project, cwd, started_at, last_seen_at, source, continues)
+         VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)
+         ON CONFLICT(session_uuid) DO UPDATE SET continues = excluded.continues",
+        rusqlite::params![
+            id,
+            project,
+            normalize_path_str(here.root()),
+            now,
+            harness.name(),
+            ended,
         ],
     )?;
     Ok(())
@@ -1118,6 +1224,7 @@ fn prompt(
     here: &Standing,
     caller: &crag_core::Session,
     query: Option<&str>,
+    daemon_url: &str,
 ) -> Result<String> {
     let Some(query) = query.filter(|q| !q.trim().is_empty()) else {
         return Ok(String::new());
@@ -1131,8 +1238,8 @@ fn prompt(
     // where they are standing. Scoping to the innermost alone hides the
     // containing project's memory from every session held inside one of its
     // submodules — which is most sessions, in a repository laid out that way.
-    // The chain the agent is standing in, plus any project it has actually
-    // TOUCHED this session.
+    // The chain the agent is standing in, plus any project this conversation
+    // TOUCHED in the last hour.
     //
     // Upward containment is always relevant: standing in a submodule you are
     // working in the outer project too. Downward is relevant only on EVIDENCE —
@@ -1140,12 +1247,10 @@ fn prompt(
     // all of them on every prompt would drown the answer in projects nobody
     // opened. The working set is that evidence, and it is a fact the harness
     // reported rather than a guess about what might matter.
-    let mut names: Vec<String> = here.projects().into_iter().map(str::to_string).collect();
-    for p in touched_projects(&conn, &here.session_id)? {
-        if !names.contains(&p) {
-            names.push(p);
-        }
-    }
+    let names = recall_projects(&conn, here)?;
+    // One recall per project. A session standing in no known project and
+    // touching none makes one unscoped recall, and keeps only its
+    // project-less notes — see `in_scope`.
     let scopes: Vec<Option<&str>> = if names.is_empty() {
         vec![None]
     } else {
@@ -1160,7 +1265,7 @@ fn prompt(
     let mut hits: Vec<Delivered> = Vec::new();
     let mut refreshed = true;
     for scope in scopes {
-        let batch = match recall_via_daemon(query, scope, 3, caller).answered()? {
+        let batch = match recall_via_daemon(daemon_url, query, scope, 3, caller).answered()? {
             Some(b) => b,
             None => {
                 // The daemon is down. Deliver anyway — a session without crag
@@ -1182,7 +1287,11 @@ fn prompt(
                     .collect()
             }
         };
-        for hit in batch.into_iter().filter(worth_delivering) {
+        for hit in batch
+            .into_iter()
+            .filter(worth_delivering)
+            .filter(|h| in_scope(h.project.as_deref(), &names))
+        {
             if !hits.iter().any(|h| h.id == hit.id) {
                 hits.push(hit);
             }
@@ -1197,6 +1306,37 @@ fn prompt(
     hits.truncate(4);
 
     Ok(remembered(&hits, refreshed))
+}
+
+/// How long a touched project stays in a session's recall. The working set
+/// is evidence of where the agent is working NOW; a project edited hours ago
+/// in a long session is not.
+const TOUCHED_RECENTLY_SECS: u64 = 60 * 60;
+
+/// The projects the prompt hook recalls from: the chain the agent stands in,
+/// innermost first, then every project this conversation touched in the last
+/// [`TOUCHED_RECENTLY_SECS`] ([`touched_projects`]).
+fn recall_projects(conn: &rusqlite::Connection, here: &Standing) -> Result<Vec<String>> {
+    let mut names: Vec<String> = here.projects().into_iter().map(str::to_string).collect();
+    let since = crag_core::store::record::utc_iso_seconds_ago(TOUCHED_RECENTLY_SECS);
+    for p in touched_projects(conn, &here.session_id, &since)? {
+        if !names.contains(&p) {
+            names.push(p);
+        }
+    }
+    Ok(names)
+}
+
+/// Whether a recalled note of `project` may be delivered to a session
+/// recalling from `names`: a project-less note always, another note only
+/// when its project is one of `names`. The daemon scopes each recall, and an
+/// unscoped one (no `names`) is answered across every project — this is the
+/// bound the prompt hook holds every hit to, whoever answered.
+fn in_scope(project: Option<&str>, names: &[String]) -> bool {
+    match project.filter(|p| !p.is_empty()) {
+        None => true,
+        Some(p) => names.iter().any(|n| n == p),
+    }
 }
 
 /// The "crag remembers" block: each note's preview, then what its checks need
@@ -1478,13 +1618,14 @@ fn unproven() -> String {
 /// [`Asked::Unreachable`], and the prompt hook recalls from the ledger file
 /// itself; one that was reached and failed is [`Asked::Failed`].
 fn recall_via_daemon(
+    daemon_url: &str,
     query: &str,
     project: Option<&str>,
     limit: usize,
     caller: &crag_core::Session,
 ) -> Asked<Vec<Delivered>> {
     let body = serde_json::json!({ "query": query, "project": project, "limit": limit });
-    let req = declared(ureq::post(&format!("{DAEMON_URL}/recall")), caller)
+    let req = declared(ureq::post(&format!("{daemon_url}/recall")), caller)
         // A prompt hook sits between the user pressing enter and the model
         // seeing anything. A budget here is not an optimisation, it is the
         // difference between help and a hang.
@@ -1615,18 +1756,26 @@ fn touch_of(
         // repository can edit a file inside a submodule, and that file belongs
         // to the submodule's project whether or not the submodule sits on the
         // path the agent walked in through.
-        let owner = path
+        // A file whose directory does not exist yet is the standing
+        // repository's, the same fallback `decompose` takes. A linked
+        // worktree is its main checkout's project (`project_among`).
+        let repo = path
             .parent()
             .and_then(crag_core::identity::git_toplevel)
-            .and_then(|repo| {
-                here.chain
-                    .iter()
-                    .find(|c| same_dir(&c.root, &repo))
-                    .and_then(|c| c.project.clone())
-                    .or_else(|| project_of(store, roots, &repo))
-            });
+            .unwrap_or_else(|| here.root().to_path_buf());
+        let owner = here
+            .chain
+            .iter()
+            .find(|c| same_dir(&c.root, &repo))
+            .and_then(|c| c.project.clone())
+            .or_else(|| project_of(store, roots, &repo));
+        // A path no known project owns can never match a check, and a row
+        // without a project widens no recall: it is not stored.
+        let Some(owner) = owner else {
+            continue;
+        };
         touched.push(crag_core::read::tool_log::Touched {
-            project: owner,
+            project: Some(owner),
             path: rel,
             tool: tool.clone(),
         });
@@ -1671,24 +1820,29 @@ fn understood(event: Event, incoming: &harness::Incoming) -> bool {
         // Everything begins with knowing where we are — a payload without it
         // cannot be resolved to a repository, so nothing downstream can run.
         Event::SessionStart | Event::Prompt | Event::SessionEnd => incoming.cwd.is_some(),
-        // And the one event that exists to report a call must report one: a
-        // path, the project a memory-only MCP call argued with, or — for a
-        // harness that declares where a call's arguments ride — the call.
-        Event::PostTool => {
-            incoming.cwd.is_some()
-                && (!incoming.touched.is_empty()
-                    || incoming.project.is_some()
-                    || incoming.call.is_some())
-        }
+        // The one event that exists to report a call must name the tool it
+        // reports. What the call carried besides is not part of the bar: a
+        // Grep has no path and no command, and was read in full.
+        Event::PostTool => incoming.cwd.is_some() && incoming.tool.is_some(),
     }
 }
 
-/// Whether a post-tool payload yielded nothing crag can act on: no logged
-/// call, no touched path, no project argued with. The same bar `understood`
-/// sets for the event, less the working directory — a payload shape crag
-/// does not know is one it has to see whole before it can be declared.
-fn parsed_to_nothing(incoming: &harness::Incoming) -> bool {
-    incoming.call.is_none() && incoming.touched.is_empty() && incoming.project.is_none()
+/// How much of one payload crag read, as the harness tally counts it: not
+/// understood, understood, or — for a post-tool call — understood and
+/// carrying no command, no touched path and no project argued with.
+fn reading(event: Event, incoming: &harness::Incoming) -> crag_core::harness::Reading {
+    use crag_core::harness::Reading;
+    if !understood(event, incoming) {
+        Reading::NotUnderstood
+    } else if event == Event::PostTool
+        && incoming.command.is_none()
+        && incoming.touched.is_empty()
+        && incoming.project.is_none()
+    {
+        Reading::Subjectless
+    } else {
+        Reading::Understood
+    }
 }
 
 /// How many unread payloads are kept. Enough to see a shape several times
@@ -1747,7 +1901,7 @@ fn record_sighting(
         &conn,
         harness.name(),
         event.as_str(),
-        understood(event, incoming),
+        reading(event, incoming),
         incoming
             .cwd
             .as_ref()
@@ -1794,13 +1948,27 @@ fn bootstrap(db: &Path) -> Result<()> {
     crag_core::store::schema::ensure(&conn)
 }
 
-/// Every project this session has actually put its hands on.
-fn touched_projects(conn: &rusqlite::Connection, session_id: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT project FROM working_set
-          WHERE session_id = ?1 AND project IS NOT NULL",
-    )?;
-    let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
+/// Every project this conversation put its hands on at or after `since`,
+/// most recently touched first. The conversation is `session_id` and every
+/// id linked to it ([`crag_core::read::tool_log::conversation`]).
+fn touched_projects(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    since: &str,
+) -> Result<Vec<String>> {
+    let ids = crag_core::read::tool_log::conversation(conn, session_id)?;
+    let marks = (2..ids.len() + 2)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT project FROM working_set
+          WHERE touched_at >= ?1 AND session_id IN ({marks})
+            AND project IS NOT NULL AND project != ''
+          GROUP BY project ORDER BY MAX(touched_at) DESC"
+    ))?;
+    let args = std::iter::once(since.to_string()).chain(ids);
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(0))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -2402,7 +2570,7 @@ mod tests {
             touched: Vec::new(),
             tool: Some("mcp__crag__recall".to_string()),
             project: Some("leyoda".to_string()),
-            call: None,
+            ..Incoming::default()
         };
         let (url, server) = one_shot_daemon_with("404 Not Found", "");
 
@@ -2436,7 +2604,7 @@ mod tests {
             touched: Vec::new(),
             tool: Some("mcp__crag__recall".to_string()),
             project: Some("leyoda".to_string()),
-            call: None,
+            ..Incoming::default()
         };
         post_tool(&db, &store, &roots, &here, &incoming, &no_daemon()).unwrap();
 
@@ -2466,7 +2634,7 @@ mod tests {
             touched: Vec::new(),
             tool: Some("Bash".to_string()),
             project: None,
-            call: None,
+            ..Incoming::default()
         };
         post_tool(&db, &store, &roots, &here, &incoming, &no_daemon()).unwrap();
 
@@ -2521,6 +2689,336 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    /// `git <args>` in `dir`, which must succeed.
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=crag", "-c", "user.email=crag@test"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A git repository at `dir`, with one commit.
+    fn git_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q"]);
+        git(dir, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    }
+
+    /// The live ledger's shape tonight, in a temp directory: a workspace
+    /// directory that is not a repository, holding two registered projects,
+    /// `crag` and `leyoda`, each a real repository. Returns (db, workspace).
+    fn two_project_workspace(tag: &str) -> (PathBuf, PathBuf) {
+        let db = never_answered_ledger(tag);
+        let workspace = db.parent().unwrap().join("playground");
+        git_repo(&workspace.join("crag"));
+        git_repo(&workspace.join("leyoda"));
+        register_project(&db, "crag", &workspace.join("crag"));
+        register_project(&db, "leyoda", &workspace.join("leyoda"));
+        (db, workspace)
+    }
+
+    /// One note under `project`, active, with `content`.
+    fn note(db: &Path, project: Option<&str>, content: &str) -> i64 {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        crag_core::recall::save_note(&conn, content, project, "decision", None, None).unwrap()
+    }
+
+    /// One working_set row for `session`, touched `ago_secs` seconds ago.
+    fn touched_row(db: &Path, session: &str, project: &str, ago_secs: u64) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute(
+            "INSERT INTO working_set (session_id, project, path, tool, touched_at)
+             VALUES (?1, ?2, '.claude/governance.md', 'Edit', ?3)",
+            rusqlite::params![
+                session,
+                project,
+                crag_core::store::record::utc_iso_seconds_ago(ago_secs)
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_repository_inside_a_workspace_stands_in_its_own_project_only() {
+        // cwd D:/playground/crag: a repository. Its parent holds every other
+        // project, and is not one — the chain stops at crag.
+        let (db, workspace) = two_project_workspace("own-only");
+        let store = Store::open_readonly(&db).unwrap();
+        let incoming = Incoming {
+            cwd: Some(workspace.join("crag")),
+            session_id: Some("s".into()),
+            ..Default::default()
+        };
+        let here = standing(&incoming, &store, &DeviceRoots::load(None)).unwrap();
+        assert_eq!(here.projects(), vec!["crag"]);
+    }
+
+    #[test]
+    fn a_crag_session_is_not_handed_a_leyoda_note_it_touched_hours_ago() {
+        // The leak measured tonight: session f9479f33 stood in
+        // D:/playground/crag, edited leyoda's .claude/governance.md at 02:35,
+        // and from then on every prompt recalled leyoda too — leyoda notes
+        // were still being delivered into that crag session at 20:09.
+        let (db, workspace) = two_project_workspace("leak");
+        note(
+            &db,
+            Some("leyoda"),
+            "Leyoda bi-weekly meeting moved: calendar invite booking slot",
+        );
+        let crag = note(
+            &db,
+            Some("crag"),
+            "crag meeting notes: calendar booking slot for the hook review",
+        );
+        let shared = note(
+            &db,
+            None,
+            "global: every meeting calendar booking slot is in UTC",
+        );
+        let store = Store::open_readonly(&db).unwrap();
+        let roots = DeviceRoots::load(None);
+        let incoming = Incoming {
+            cwd: Some(workspace.join("crag")),
+            session_id: Some("s".into()),
+            ..Default::default()
+        };
+        let here = standing(&incoming, &store, &roots).unwrap();
+        let caller = crag_core::Session::default();
+        let ask = "meeting calendar booking slot";
+
+        touched_row(&db, "s", "leyoda", 6 * 60 * 60);
+        let out = prompt(&store, &here, &caller, Some(ask), &no_daemon()).unwrap();
+        assert!(out.contains(&format!("#{crag}")), "{out}");
+        assert!(out.contains(&format!("#{shared}")), "{out}");
+        assert!(!out.contains("Leyoda bi-weekly"), "{out}");
+
+        // A project touched in the last hour is where the agent is working:
+        // its notes are recalled.
+        touched_row(&db, "s", "leyoda", 60);
+        let out = prompt(&store, &here, &caller, Some(ask), &no_daemon()).unwrap();
+        assert!(out.contains("Leyoda bi-weekly"), "{out}");
+    }
+
+    #[test]
+    fn a_hit_from_another_project_is_dropped_whoever_answered() {
+        // An unscoped recall is answered across every project. Whatever the
+        // daemon hands back, a crag session keeps crag's notes and the
+        // project-less ones.
+        let (db, workspace) = two_project_workspace("hit-scope");
+        let store = Store::open_readonly(&db).unwrap();
+        let incoming = Incoming {
+            cwd: Some(workspace.join("crag")),
+            session_id: Some("s".into()),
+            ..Default::default()
+        };
+        let here = standing(&incoming, &store, &DeviceRoots::load(None)).unwrap();
+        let (url, daemon) = one_shot_daemon(
+            r#"{"ok":true,"hits":[
+                {"id":1,"project":"leyoda","note_type":"decision","content":"Leyoda meeting slot","score":1.0,"matched":2,"terms":2},
+                {"id":2,"project":null,"note_type":"decision","content":"shared meeting slot","score":1.0,"matched":2,"terms":2}
+            ]}"#,
+        );
+        let out = prompt(
+            &store,
+            &here,
+            &crag_core::Session::default(),
+            Some("meeting slot"),
+            &url,
+        )
+        .unwrap();
+        daemon.join().unwrap();
+        assert!(!out.contains("Leyoda meeting"), "{out}");
+        assert!(out.contains("shared meeting slot"), "{out}");
+        assert!(in_scope(None, &[]));
+        assert!(!in_scope(Some("leyoda"), &[]));
+        assert!(!in_scope(Some("leyoda"), &["crag".to_string()]));
+        assert!(in_scope(Some("crag"), &["crag".to_string()]));
+    }
+
+    #[test]
+    fn a_resumed_conversation_is_one_session_to_every_moment() {
+        // Measured tonight on Claude Code: SessionEnd under 1eb77a39 (the id
+        // the process started as), then SessionStart source=resume under
+        // f9479f33. One conversation, two ids, nothing linking them: a
+        // moment under one id read an empty working set for the other.
+        // Here the tool call rides the ended id and the prompt the resumed
+        // one; the link is followed both ways.
+        let (db, workspace) = two_project_workspace("resume");
+        let crag = workspace.join("crag");
+        let cwd = serde_json::Value::String(crag.to_string_lossy().replace('\\', "/"));
+        let old = "1eb77a39";
+        let new = "f9479f33";
+
+        let end = serde_json::json!({
+            "session_id": old, "cwd": cwd, "hook_event_name": "SessionEnd"
+        });
+        hook_run(
+            Event::SessionEnd,
+            "claude-code",
+            &db,
+            &end.to_string(),
+            &no_daemon(),
+        );
+
+        // The start's own reconcile asks the daemon at the fixed address, so
+        // the link is exercised on its own here.
+        let start = harness::normalize(
+            Harness::ClaudeCode,
+            &serde_json::json!({
+                "session_id": new, "cwd": cwd, "source": "resume",
+                "hook_event_name": "SessionStart"
+            }),
+        );
+        assert_eq!(start.start_source.as_deref(), Some("resume"));
+        let store = Store::open_readonly(&db).unwrap();
+        let roots = DeviceRoots::load(None);
+        let here = standing(&start, &store, &roots).unwrap();
+        link_resumed(&db, &here, Harness::ClaudeCode, &start).unwrap();
+
+        // A tool call under the OLD id touches leyoda's governance file.
+        let governance = workspace
+            .join("leyoda")
+            .join(".claude")
+            .join("governance.md");
+        std::fs::create_dir_all(governance.parent().unwrap()).unwrap();
+        std::fs::write(&governance, "x").unwrap();
+        let edit = serde_json::json!({
+            "session_id": old, "cwd": cwd, "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": { "file_path": governance.to_string_lossy() }
+        });
+        hook_run(
+            Event::PostTool,
+            "claude-code",
+            &db,
+            &edit.to_string(),
+            &no_daemon(),
+        );
+
+        // The prompt under the NEW id sees it.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let prompt_here = Standing {
+            session_id: new.to_string(),
+            ..here
+        };
+        assert_eq!(
+            recall_projects(&conn, &prompt_here).unwrap(),
+            vec!["crag", "leyoda"]
+        );
+        let calls = crag_core::read::tool_log::calls_of(&conn, "crag", new).unwrap();
+        assert_eq!(calls.len(), 1, "the old id's call is this conversation's");
+
+        // A start that is not a resume links nothing.
+        let fresh = harness::normalize(
+            Harness::ClaudeCode,
+            &serde_json::json!({
+                "session_id": "other", "cwd": cwd, "source": "startup"
+            }),
+        );
+        link_resumed(&db, &prompt_here, Harness::ClaudeCode, &fresh).unwrap();
+        assert_eq!(
+            crag_core::read::tool_log::conversation(&conn, "other").unwrap(),
+            vec!["other"]
+        );
+    }
+
+    #[test]
+    fn a_file_in_a_worktree_of_a_project_is_that_projects_and_a_stray_path_is_not_stored() {
+        // Tonight 275 of 278 working-set rows had no project: the agents ran
+        // in D:/playground/crag/.claude/worktrees/<x>, whose git top level is
+        // the worktree, a directory no root names.
+        let (db, workspace) = two_project_workspace("worktree");
+        let crag = workspace.join("crag");
+        let tree = crag.join(".claude").join("worktrees").join("agent-x");
+        git(
+            &crag,
+            &["worktree", "add", "-q", "--detach", &tree.to_string_lossy()],
+        );
+        let file = tree.join("crates").join("hook.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        let stray_dir = db.parent().unwrap().join("scratchpad");
+        std::fs::create_dir_all(&stray_dir).unwrap();
+        let stray = stray_dir.join("notes.txt");
+        std::fs::write(&stray, "x").unwrap();
+
+        let store = Store::open_readonly(&db).unwrap();
+        let roots = DeviceRoots::load(None);
+        let incoming = Incoming {
+            cwd: Some(tree.clone()),
+            session_id: Some("s".into()),
+            tool: Some("Edit".into()),
+            touched: vec![file.clone(), stray.clone()],
+            ..Default::default()
+        };
+        let here = standing(&incoming, &store, &roots).unwrap();
+        assert_eq!(here.projects(), vec!["crag"], "the worktree is crag");
+
+        let touch = touch_of(&store, &roots, &here, &incoming);
+        let rows: Vec<(Option<&str>, &str)> = touch
+            .touched
+            .iter()
+            .map(|t| (t.project.as_deref(), t.path.as_str()))
+            .collect();
+        assert_eq!(rows, vec![(Some("crag"), "crates/hook.rs")]);
+    }
+
+    #[test]
+    fn a_call_with_nothing_to_log_is_understood_subjectless_and_never_captured() {
+        let db = never_answered_ledger("subjectless");
+        let captures = db.parent().unwrap().join("captures");
+        let grep = serde_json::json!({
+            "session_id": "s", "cwd": "/repo", "hook_event_name": "PostToolUse",
+            "tool_name": "Grep", "tool_input": { "pattern": "x" }
+        });
+        guarded(Event::PostTool, Some("claude-code"), &db, |attempt| {
+            try_run(
+                &grep.to_string(),
+                attempt,
+                Event::PostTool,
+                &db,
+                None,
+                Some(&captures),
+                &no_daemon(),
+            )
+        });
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let all = crag_core::harness::all(&conn).unwrap();
+        let s = crag_core::harness::find(&all, "claude-code", "post-tool").unwrap();
+        assert_eq!((s.seen, s.understood, s.subjectless), (1, 1, 1));
+        assert!(
+            !captures.exists(),
+            "a subjectless call is not an unknown shape"
+        );
+
+        // A Bash call has a subject; a payload with no tool name is not read.
+        let bash = harness::normalize(
+            Harness::ClaudeCode,
+            &serde_json::json!({
+                "cwd": "/repo", "tool_name": "Bash", "tool_input": { "command": "ls" }
+            }),
+        );
+        assert_eq!(
+            reading(Event::PostTool, &bash),
+            crag_core::harness::Reading::Understood
+        );
+        let nameless = harness::normalize(
+            Harness::ClaudeCode,
+            &serde_json::json!({ "cwd": "/repo", "tool_input": { "command": "ls" } }),
+        );
+        assert_eq!(
+            reading(Event::PostTool, &nameless),
+            crag_core::harness::Reading::NotUnderstood
+        );
     }
 
     #[test]
@@ -2803,8 +3301,11 @@ mod tests {
             "invocation": { "name": "shell", "args": { "cmd": "ls" } }
         });
         let incoming = harness::normalize(Harness::Codex, &payload);
-        assert!(parsed_to_nothing(&incoming));
         assert!(!understood(Event::PostTool, &incoming));
+        assert_eq!(
+            reading(Event::PostTool, &incoming),
+            crag_core::harness::Reading::NotUnderstood
+        );
         let path = capture_unknown(&dir, Harness::Codex, Event::PostTool, &payload).unwrap();
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         assert!(name.starts_with("codex-post-tool-"), "{name}");
@@ -2821,7 +3322,7 @@ mod tests {
                 "tool_name": "Bash", "tool_input": { "command": "ls" }
             }),
         );
-        assert!(!parsed_to_nothing(&known));
+        assert!(understood(Event::PostTool, &known));
 
         // A credential in the payload replaces the capture, not just itself.
         let secret = serde_json::json!({
