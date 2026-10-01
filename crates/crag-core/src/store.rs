@@ -83,6 +83,32 @@ const CHECK_COLUMNS: &str = "id, insight_id, label, asks, proposition_fp, kind, 
 const CHECK_COLUMNS_OF_C: &str = "c.id, c.insight_id, c.label, c.asks, c.proposition_fp, \
      c.kind, c.spec_json, c.host_scope, c.retired_at, c.substrate_fp, c.reads_json, c.trust";
 
+/// The latest recorded result in one lane — what the next answer is
+/// compared against. Results are sequenced PER LANE, so "latest" is the
+/// highest `seq` in that lane and never a global ordering. `None` for a lane
+/// with no result, or whose latest outcome no longer parses.
+///
+/// Takes any connection: the writer reads it inside the step that appends
+/// the next result.
+pub fn latest_result(conn: &Connection, lane_id: i64) -> Result<Option<PreviousResult>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT outcome, reply FROM check_results
+          WHERE check_lane_id = ?1 ORDER BY seq DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query([lane_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let outcome: String = row.get(0)?;
+    let Some(outcome) = Outcome::parse(&outcome) else {
+        return Ok(None);
+    };
+    Ok(Some(PreviousResult {
+        outcome,
+        reply: row.get(1)?,
+    }))
+}
+
 /// [`Store::delivery`]'s one statement: `?1` the source, `?2` the device.
 fn delivery_sql() -> String {
     format!(
@@ -290,26 +316,9 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// The latest recorded result in one lane — what the next answer is
-    /// compared against. Results are sequenced PER LANE, so "latest" is the
-    /// highest `seq` in that lane and never a global ordering.
+    /// [`latest_result`] on this store's connection.
     pub fn latest_result(&self, lane_id: i64) -> Result<Option<PreviousResult>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT outcome, reply FROM check_results
-              WHERE check_lane_id = ?1 ORDER BY seq DESC LIMIT 1",
-        )?;
-        let mut rows = stmt.query([lane_id])?;
-        let Some(row) = rows.next()? else {
-            return Ok(None);
-        };
-        let outcome: String = row.get(0)?;
-        let Some(outcome) = Outcome::parse(&outcome) else {
-            return Ok(None);
-        };
-        Ok(Some(PreviousResult {
-            outcome,
-            reply: row.get(1)?,
-        }))
+        latest_result(&self.conn, lane_id)
     }
 
     /// The newest result for a check across every lane this device holds for
@@ -487,7 +496,7 @@ impl Store {
                  updated_at = excluded.updated_at",
             rusqlite::params![
                 lane_id,
-                repo_path.to_string_lossy().replace('\\', "/"),
+                crate::paths::slash(repo_path),
                 commit,
                 crate::record::utcnow_iso(),
             ],

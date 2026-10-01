@@ -10,12 +10,10 @@
 //! Objects are read in batches through one `git cat-file` process, so asking
 //! about fifty commits costs one process, not a hundred and fifty.
 
-use crate::identity::git;
 use crate::reply::CheckResult;
 use crate::spec::{Kind, Spec};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 /// One object as `git cat-file` found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,17 +32,14 @@ pub fn objects(repo: &Path, names: &[String], contents: bool) -> Option<Vec<Obje
     if names.is_empty() {
         return Some(Vec::new());
     }
-    let mut child = Command::new("git")
-        .args([
+    let mut child = crate::git::spawn_piped(
+        &[
             "cat-file",
             if contents { "--batch" } else { "--batch-check" },
-        ])
-        .current_dir(repo)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        ],
+        repo,
+    )
+    .ok()?;
     let input: String = names.iter().map(|n| format!("{n}\n")).collect();
     let mut stdin = child.stdin.take()?;
     // Written from its own thread: git answers each line as it reads it, and
@@ -99,14 +94,8 @@ pub fn object_ids(repo: &Path, names: &[String]) -> Option<Vec<Option<String>>> 
     if names.is_empty() {
         return Some(Vec::new());
     }
-    let mut child = Command::new("git")
-        .args(["cat-file", "--batch-check=%(objectname)"])
-        .current_dir(repo)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child =
+        crate::git::spawn_piped(&["cat-file", "--batch-check=%(objectname)"], repo).ok()?;
     // An empty line is not a valid object name; a sentinel that never
     // resolves stands in for it, so answers stay aligned with names.
     let input: String = names
@@ -145,7 +134,7 @@ pub fn object_ids(repo: &Path, names: &[String]) -> Option<Vec<Option<String>>> 
 /// with a trailing slash — `""` at the top level.
 pub fn prefix(repo: &Path) -> Option<String> {
     Some(
-        git(repo, &["rev-parse", "--show-prefix"])?
+        crate::git::stdout(&["rev-parse", "--show-prefix"], repo)?
             .trim()
             .to_string(),
     )

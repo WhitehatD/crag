@@ -493,11 +493,7 @@ pub fn normalize(harness: Harness, v: &Value) -> Incoming {
                 .map(|paths| paths.join(" "))
                 .filter(|s| !s.is_empty())
                 .or_else(|| first(v, d.command_at))
-                .or_else(|| {
-                    touched
-                        .first()
-                        .map(|p| p.to_string_lossy().replace('\\', "/"))
-                })
+                .or_else(|| touched.first().map(crag_core::paths::slash))
                 .or_else(|| serde_json::to_string(arguments).ok()),
         }),
         _ => None,
@@ -542,7 +538,7 @@ pub fn apply_patch_paths(patch: &str) -> Vec<String> {
         else {
             continue;
         };
-        let path = path.replace('\\', "/");
+        let path = crag_core::paths::slash(path);
         if !out.contains(&path) {
             out.push(path);
         }
@@ -607,7 +603,7 @@ pub fn render_context(harness: Harness, event: Event, context: &str) -> String {
 /// itself accepts forward slashes in an executable path, and so does every
 /// POSIX shell, so one spelling is correct in both.
 fn command_path(exe: &str) -> String {
-    let exe = exe.replace('\\', "/");
+    let exe = crag_core::paths::slash(exe);
     if exe.contains(' ') {
         format!("\"{exe}\"")
     } else {
@@ -644,7 +640,7 @@ fn entry_for(harness: Harness, exe: &str, event: Event) -> Option<(String, Value
 ///
 /// A quoted binary — a path with a space in it — is ONE token, not two.
 fn split_command(c: &str) -> Option<(String, String)> {
-    let c = c.replace('\\', "/");
+    let c = crag_core::paths::slash(c);
     let c = c.trim();
     let (binary, rest) = if let Some(after) = c.strip_prefix('"') {
         after.split_once('"').map(|(b, r)| (b, r.trim_start()))?
@@ -865,7 +861,7 @@ fn names_binary(command: &str, exe: &str) -> bool {
 /// Two spellings of one binary. Slashes are normalised because a config may
 /// hold either, and case is ignored because Windows paths are.
 fn same_binary(a: &str, b: &str) -> bool {
-    let norm = |s: &str| s.trim_matches('"').replace('\\', "/").to_lowercase();
+    let norm = |s: &str| crag_core::paths::slash(s.trim_matches('"')).to_lowercase();
     norm(a) == norm(b)
 }
 

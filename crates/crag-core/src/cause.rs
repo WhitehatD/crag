@@ -18,7 +18,6 @@
 //! Corroborate found the rule held at, narrowed by the last reading on this
 //! device that held.
 
-use crate::identity::git;
 use crate::past::{at, object_ids, prefix, read_many, short, target};
 use crate::reply::{verdict, PreviousResult, Verdict};
 use crate::spec::{Kind, Spec};
@@ -138,9 +137,9 @@ fn search(repo: &Path, kind: Kind, spec: &Spec, since: &str, held_after: Option<
     let at_head =
         read_many(repo, &["HEAD".to_string()], kind, spec).and_then(|mut r| r.pop().flatten());
     if holds(kind, spec, at_head.as_ref()) == Some(true) {
-        let dirty = git(
-            repo,
+        let dirty = crate::git::stdout(
             &["status", "--porcelain", "--", &format!(":/{prefix}{rel}")],
+            repo,
         )
         .is_some_and(|s| !s.trim().is_empty());
         return if dirty {
@@ -164,7 +163,7 @@ fn search(repo: &Path, kind: Kind, spec: &Spec, since: &str, held_after: Option<
     }
     args.push(format!("{since}..HEAD"));
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    let Some(listed) = git(repo, &argv) else {
+    let Some(listed) = crate::git::stdout(&argv, repo) else {
         return Cause::Unknown;
     };
     let steps: Vec<(String, Option<String>)> = listed
@@ -234,7 +233,7 @@ fn search(repo: &Path, kind: Kind, spec: &Spec, since: &str, held_after: Option<
 }
 
 fn subject(repo: &Path, commit: &str) -> String {
-    git(repo, &["log", "-1", "--format=%s", commit])
+    crate::git::stdout(&["log", "-1", "--format=%s", commit], repo)
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
 }

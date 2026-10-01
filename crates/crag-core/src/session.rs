@@ -531,15 +531,10 @@ fn mark_delivered(conn: &Connection, lane_id: i64, seq: i64) -> Result<()> {
 /// path, so the note is the only thing that says which project's log it
 /// reads.
 fn note_project(store: &Store, check: &Check) -> Option<String> {
-    store
-        .conn()
-        .query_row(
-            "SELECT project FROM insights WHERE id = ?1",
-            [check.source_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
+    crate::source::head(store.conn(), check.source_id)
         .ok()
         .flatten()
+        .and_then(|s| s.project)
 }
 
 /// Answer every live `session` check of `projects` once, about one session

@@ -121,7 +121,7 @@ pub fn read(kind: crate::spec::Kind, spec: &Spec, ctx: &ExecContext) -> Option<C
 /// the substrate fingerprints already follow, for the same reason: a separator
 /// is a spelling of the host, not a fact about the file.
 fn receipt_path(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "/")
+    crate::paths::slash(p)
 }
 
 /// `C:\...` / `C:/...` — absolute on Windows, and NOT recognised as absolute by
@@ -609,11 +609,8 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
         receipt_path(&repo)
     );
 
-    let out = match std::process::Command::new("git")
-        .args(&argv)
-        .current_dir(&repo)
-        .output()
-    {
+    let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let out = match crate::git::run(&args, &repo) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return CheckResult::unreachable(receipt, "git is not installed here")
         }

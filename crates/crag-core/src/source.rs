@@ -85,7 +85,7 @@ pub fn head(conn: &Connection, id: i64) -> Result<Option<Source>> {
 /// A file is its project and its path: the same path in another project is
 /// another file. Backslashes are one spelling of the same path.
 fn repo_key(path: &str) -> String {
-    path.replace('\\', "/")
+    crate::paths::slash(path)
 }
 
 /// The `repo` source standing for one instruction file, if there is one.

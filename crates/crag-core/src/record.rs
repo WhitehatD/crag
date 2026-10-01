@@ -134,17 +134,8 @@ pub fn record_result(
     world: &World,
     session: &Session,
 ) -> Result<Recorded> {
-    let previous: Option<PreviousResult> = conn
-        .query_row(
-            "SELECT outcome, reply FROM check_results WHERE check_lane_id = ?1
-              ORDER BY seq DESC LIMIT 1",
-            [lane_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
-        )
-        .ok()
-        .and_then(|(outcome, reply)| {
-            Outcome::parse(&outcome).map(|outcome| PreviousResult { outcome, reply })
-        });
+    let previous: Option<PreviousResult> =
+        crate::store::latest_result(conn, lane_id).ok().flatten();
 
     let state = derive_state(result.outcome, result.reply.as_deref(), previous.as_ref());
 

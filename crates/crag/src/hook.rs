@@ -195,8 +195,7 @@ pub fn standing(incoming: &Incoming, store: &Store, roots: &DeviceRoots) -> Opti
 /// Forward-slash, lower-case, no trailing slash — comparable across shells
 /// and across Windows' two spellings of the same directory.
 fn normalize_path_str(p: &Path) -> String {
-    p.to_string_lossy()
-        .replace('\\', "/")
+    crag_core::paths::slash(p)
         .trim_end_matches('/')
         .to_lowercase()
 }
@@ -668,15 +667,10 @@ fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
         }
         // A judged or command_output check carries no project in its spec;
         // it is scoped by the note it hangs off.
-        let note_project: Option<String> = store
-            .conn()
-            .query_row(
-                "SELECT project FROM insights WHERE id = ?1",
-                rusqlite::params![check.source_id],
-                |r| r.get(0),
-            )
+        let note_project: Option<String> = crag_core::source::head(store.conn(), check.source_id)
             .ok()
-            .flatten();
+            .flatten()
+            .and_then(|s| s.project);
         if note_project
             .as_deref()
             .is_some_and(|p| !projects.contains(&p))
@@ -752,16 +746,7 @@ fn reads_changed_since(root: &Path, reads: &[String], since: &str) -> bool {
     if paths.is_empty() {
         return false;
     }
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| !o.stdout.is_empty())
-            .unwrap_or(false)
-    };
+    let git = |args: &[&str]| crag_core::git::stdout(args, root).is_some_and(|o| !o.is_empty());
     let since_arg = format!("--since={since}");
     let mut log = vec!["log", "-1", "--format=%H", since_arg.as_str(), "--"];
     log.extend(&paths);
@@ -816,7 +801,7 @@ fn reconcile_via_daemon(
         .map(|(repo, ids)| {
             serde_json::json!({
                 "lane": repo.lane,
-                "repo_path": repo.root.to_string_lossy().replace('\\', "/"),
+                "repo_path": crag_core::paths::slash(&repo.root),
                 "head": repo.head,
                 "check_ids": ids,
             })
@@ -1320,7 +1305,7 @@ fn record_sighting(
         incoming
             .cwd
             .as_ref()
-            .map(|c| c.to_string_lossy().replace('\\', "/"))
+            .map(crag_core::paths::slash)
             .as_deref(),
         incoming.session_id.as_deref(),
         &crag_core::record::utcnow_iso(),

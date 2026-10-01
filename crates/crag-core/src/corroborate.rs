@@ -16,7 +16,6 @@
 //! The line is found by its text, never its number: line numbers drift with
 //! every edit above them, and the text is what the author actually wrote.
 
-use crate::identity::git;
 use crate::past::{read_at, short};
 use crate::reply::{verdict, PreviousResult, Verdict};
 use crate::spec::{Kind, Spec};
@@ -135,8 +134,7 @@ pub fn accept(conn: &Connection, check_id: i64) -> anyhow::Result<Acceptance> {
 /// The oldest commit whose diff changed the number of occurrences of
 /// `needle` in `path` — git's pickaxe, asked for the beginning of history.
 fn first_commit_introducing(repo: &Path, path: &str, needle: &str) -> Option<String> {
-    let out = git(
-        repo,
+    let out = crate::git::stdout(
         &[
             "log",
             "--format=%H",
@@ -145,6 +143,7 @@ fn first_commit_introducing(repo: &Path, path: &str, needle: &str) -> Option<Str
             "--",
             path,
         ],
+        repo,
     )?;
     out.lines()
         .next()
