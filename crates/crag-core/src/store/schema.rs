@@ -53,6 +53,7 @@ const MIGRATIONS: &[Migration] = &[
     (10, "line_reasons", line_reasons),
     // 11 is reserved for a concurrent change; 12 lands first and keeps its number.
     (12, "one_judged_kind", one_judged_kind),
+    (13, "sweep_shown", sweep_shown),
 ];
 
 /// One kind the agent answers, and `reads_json` stored only for it.
@@ -72,6 +73,22 @@ fn one_judged_kind(conn: &Connection) -> Result<()> {
           WHERE reads_json != '[]'
             AND kind IN ('path', 'file_contains', 'config_key', 'git_history',
                          'port', 'http', 'session');",
+    )?;
+    Ok(())
+}
+
+/// When a session start last listed a check to prove or kill (the hook's
+/// sweep), so the same check is not listed again within a week. One row per
+/// check, replaced each time it is listed. A table of its own because most
+/// of what the sweep lists has no `check_results` row to stamp — a judged
+/// question nobody answered, a remote read never taken — and a reading taken
+/// after it was listed must not reset the week.
+fn sweep_shown(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sweep_shown (
+             check_id INTEGER PRIMARY KEY,
+             shown_at TEXT    NOT NULL
+         );",
     )?;
     Ok(())
 }
@@ -828,6 +845,7 @@ mod tests {
                 "line_reasons",
                 "session_meta",
                 "source_embeddings",
+                "sweep_shown",
                 "tool_calls",
                 "working_set",
             ]

@@ -173,9 +173,17 @@ pub fn latest_result(conn: &Connection, lane_id: i64) -> Result<Option<PreviousR
 
 /// [`Store::delivery`]'s one statement: `?1` the source, `?2` the device.
 fn delivery_sql() -> String {
+    checks_with_latest("", "", "c.insight_id = ?1 AND c.retired_at IS NULL", "c.id")
+}
+
+/// Checks with the lane each is shown from — device `?2`'s lane, else its
+/// lowest-id lane anywhere — and that lane's latest result, in the columns
+/// [`delivery_row`] reads, then `columns`. `joins` adds tables after the
+/// lane and result.
+fn checks_with_latest(columns: &str, joins: &str, predicate: &str, order: &str) -> String {
     format!(
         "SELECT {CHECK_COLUMNS_OF_C},
-                l.id, r.state, r.reply, r.ran_at, r.outcome, r.receipt_json, r.holds
+                l.id, r.state, r.reply, r.ran_at, r.outcome, r.receipt_json, r.holds{columns}
            FROM checks c
            LEFT JOIN check_lanes l
              ON l.id = COALESCE(
@@ -185,9 +193,54 @@ fn delivery_sql() -> String {
            LEFT JOIN check_results r
              ON r.check_lane_id = l.id
             AND r.seq = (SELECT MAX(seq) FROM check_results WHERE check_lane_id = l.id)
-          WHERE c.insight_id = ?1 AND c.retired_at IS NULL
-          ORDER BY c.id"
+           {joins}
+          WHERE {predicate}
+          ORDER BY {order}"
     )
+}
+
+/// One row of [`checks_with_latest`] as a [`Delivery`]; `None` for a check
+/// whose kind or spec no longer parses — skipped, not guessed at.
+fn delivery_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Delivery>> {
+    let Some(check) = CheckRow::read(r, 0)?.parse() else {
+        return Ok(None);
+    };
+    let shown_lane: Option<i64> = r.get(CheckRow::WIDTH)?;
+    let state: Option<String> = r.get(CheckRow::WIDTH + 1)?;
+    let reply: Option<String> = r.get(CheckRow::WIDTH + 2)?;
+    let ran_at: Option<String> = r.get(CheckRow::WIDTH + 3)?;
+    let outcome: Option<String> = r.get(CheckRow::WIDTH + 4)?;
+    let receipt: Option<String> = r.get(CheckRow::WIDTH + 5)?;
+    let holds: Option<bool> = r.get(CheckRow::WIDTH + 6)?;
+    // A row whose outcome no longer parses is shown as no reading rather
+    // than guessed at.
+    let latest = match (outcome.as_deref().and_then(Outcome::parse), ran_at) {
+        (Some(parsed), Some(ran_at)) => Some(Latest {
+            outcome: parsed,
+            state: state.as_deref().and_then(State::parse),
+            found: stored_gist(&check, outcome.as_deref(), &reply, receipt.as_deref()),
+            reply,
+            holds,
+            ran_at,
+        }),
+        _ => None,
+    };
+    Ok(Some(Delivery {
+        check,
+        shown_lane,
+        latest,
+    }))
+}
+
+/// How many columns [`delivery_row`] reads.
+const DELIVERY_WIDTH: usize = CheckRow::WIDTH + 7;
+
+/// A check a session start may list to prove or kill ([`Store::sweep`]).
+#[derive(Debug, Clone)]
+pub struct Swept {
+    pub delivery: Delivery,
+    /// When a session start last listed it; `None` when none has.
+    pub shown_at: Option<String>,
 }
 
 /// [`crate::reply::CheckResult::gist`] of a stored reading of `check`: its
@@ -353,43 +406,63 @@ impl Store {
     /// statement per delivered source however many checks it carries.
     pub fn delivery(&self, source_id: i64, device: &str) -> Result<Vec<Delivery>> {
         let mut stmt = self.conn.prepare(&delivery_sql())?;
-        let rows = stmt.query_map(rusqlite::params![source_id, device], |r| {
-            let check = CheckRow::read(r, 0)?;
-            let shown_lane: Option<i64> = r.get(CheckRow::WIDTH)?;
-            let state: Option<String> = r.get(CheckRow::WIDTH + 1)?;
-            let reply: Option<String> = r.get(CheckRow::WIDTH + 2)?;
-            let ran_at: Option<String> = r.get(CheckRow::WIDTH + 3)?;
-            let outcome: Option<String> = r.get(CheckRow::WIDTH + 4)?;
-            let receipt: Option<String> = r.get(CheckRow::WIDTH + 5)?;
-            let holds: Option<bool> = r.get(CheckRow::WIDTH + 6)?;
-            Ok((
-                check, shown_lane, state, reply, ran_at, outcome, receipt, holds,
-            ))
+        let rows = stmt.query_map(rusqlite::params![source_id, device], delivery_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.extend(row?);
+        }
+        Ok(out)
+    }
+
+    /// Every check of `projects` that needs proving or killing, oldest
+    /// first, in ONE statement: the live checks on active, current ledger
+    /// notes of those projects that crag reads and never saw hold (`trust =
+    /// unproven`), and those only the agent answers that have no answer.
+    /// Each carries its latest reading from its lowest-id lane, and when a
+    /// session start last listed it.
+    pub fn sweep(&self, projects: &[&str]) -> Result<Vec<Swept>> {
+        if projects.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks: Vec<String> = (0..projects.len()).map(|n| format!("?{}", n + 3)).collect();
+        let sql = checks_with_latest(
+            ", s.shown_at",
+            "JOIN insights i ON i.id = c.insight_id
+             LEFT JOIN sweep_shown s ON s.check_id = c.id",
+            &format!(
+                "c.retired_at IS NULL
+                 AND i.origin = 'ledger' AND i.status = 'active' AND i.superseded_by IS NULL
+                 AND i.project IN ({})
+                 AND (c.trust = ?1 OR r.id IS NULL)",
+                marks.join(",")
+            ),
+            "c.created_at, c.id",
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![
+            record::UNPROVEN.to_string().into(),
+            // No device: every check is shown from its lowest-id lane.
+            String::new().into(),
+        ];
+        args.extend(projects.iter().map(|p| p.to_string().into()));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+            let shown_at: Option<String> = r.get(DELIVERY_WIDTH)?;
+            Ok(delivery_row(r)?.map(|delivery| Swept { delivery, shown_at }))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (check, shown_lane, state, reply, ran_at, outcome, receipt, holds) = row?;
-            let Some(check) = check.parse() else {
+            let Some(swept) = row? else {
                 continue;
             };
-            // A row whose outcome no longer parses is shown as no reading
-            // rather than guessed at.
-            let latest = match (outcome.as_deref().and_then(Outcome::parse), ran_at) {
-                (Some(parsed), Some(ran_at)) => Some(Latest {
-                    outcome: parsed,
-                    state: state.as_deref().and_then(State::parse),
-                    found: stored_gist(&check, outcome.as_deref(), &reply, receipt.as_deref()),
-                    reply,
-                    holds,
-                    ran_at,
-                }),
-                _ => None,
+            let d = &swept.delivery;
+            // Kept together so a kind that joins either side moves with them.
+            let needs = match d.check.kind {
+                crate::Kind::Judged => d.latest.is_none(),
+                _ => d.check.trust == record::UNPROVEN,
             };
-            out.push(Delivery {
-                check,
-                shown_lane,
-                latest,
-            });
+            if needs {
+                out.push(swept);
+            }
         }
         Ok(out)
     }
@@ -1028,6 +1101,98 @@ mod tests {
             !plan.iter().any(|d| d.starts_with("SCAN")),
             "no table is scanned: {plan:#?}"
         );
+    }
+
+    #[test]
+    fn the_sweep_is_one_statement_over_the_projects_unproven_and_unanswered_checks() {
+        let (db, conn) = ledger("sweep");
+        let note = |project: &str| {
+            crate::recall::save_note(&conn, "a story", Some(project), "decision", None, None)
+                .unwrap()
+        };
+        let path = |source: i64, p: &str| {
+            crate::attach(
+                &conn,
+                source,
+                &crate::CheckDraft {
+                    claim: format!("{p} exists"),
+                    kind: Kind::Path,
+                    spec: Spec(serde_json::json!({ "path": format!("/nowhere/{p}") })),
+                    label: None,
+                    reads: Vec::new(),
+                },
+                &|_| None,
+                None,
+            )
+            .unwrap()
+        };
+        let here = note("crag");
+        let unproven = path(here, "a");
+        let trusted = path(here, "b");
+        conn.execute(
+            "UPDATE checks SET trust = 'trusted' WHERE id = ?1",
+            [trusted],
+        )
+        .unwrap();
+        let judged = crate::attach(
+            &conn,
+            here,
+            &crate::CheckDraft {
+                claim: "is it fine".into(),
+                kind: Kind::Judged,
+                spec: Spec(serde_json::json!({})),
+                label: None,
+                reads: vec!["the story".into()],
+            },
+            &|_| None,
+            None,
+        )
+        .unwrap();
+        path(note("leyoda"), "c");
+        let superseded = note("crag");
+        path(superseded, "d");
+        conn.execute(
+            "UPDATE insights SET superseded_by = ?1 WHERE id = ?2",
+            [here, superseded],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open_readonly(&db).unwrap();
+        static RAN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        unsafe extern "C" fn count(
+            _: std::os::raw::c_uint,
+            _: *mut std::os::raw::c_void,
+            _: *mut std::os::raw::c_void,
+            sql: *mut std::os::raw::c_void,
+        ) -> std::os::raw::c_int {
+            // SAFETY: `sql` is SQLite's NUL-terminated statement text. The
+            // index's own reads inside a MATCH arrive prefixed `-- `.
+            let text = std::ffi::CStr::from_ptr(sql as *const std::os::raw::c_char);
+            if !text.to_bytes().starts_with(b"--") {
+                RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            0
+        }
+        let traced = Store::open_readonly(&db).unwrap();
+        // SAFETY: the handle is this live connection's.
+        unsafe {
+            rusqlite::ffi::sqlite3_trace_v2(
+                traced.conn.handle(),
+                rusqlite::ffi::SQLITE_TRACE_STMT as std::os::raw::c_uint,
+                Some(count),
+                std::ptr::null_mut(),
+            );
+        }
+        let got: Vec<i64> = traced
+            .sweep(&["crag"])
+            .unwrap()
+            .iter()
+            .map(|s| s.delivery.check.id)
+            .collect();
+        assert_eq!(got, vec![unproven, judged]);
+        assert_eq!(RAN.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(store.sweep(&[]).unwrap().is_empty());
     }
 
     #[test]
