@@ -301,7 +301,12 @@ pub fn validate(kind: Kind, spec: &Spec) -> Result<(), String> {
                     ))
                 }
             }
-            optional_str("glob").map(|_| ())
+            match optional_str("glob")? {
+                Some(glob) if !glob.trim().is_empty() => crate::read::glob::Glob::new(glob)
+                    .map(|_| ())
+                    .map_err(|e| format!("{k} \"glob\" {e}")),
+                _ => Ok(()),
+            }
         }
         Kind::ConfigKey => {
             a_path()?;
@@ -780,6 +785,16 @@ mod tests {
                 Kind::FileContains,
                 serde_json::json!({ "path": "crates", "pattern": "x", "glob": 7 }),
                 "file_contains \"glob\" must be a string",
+            ),
+            (
+                Kind::FileContains,
+                serde_json::json!({ "path": "crates", "pattern": "x", "glob": "../*.rs" }),
+                "file_contains \"glob\" must stay under \"path\"",
+            ),
+            (
+                Kind::FileContains,
+                serde_json::json!({ "path": "crates", "pattern": "x", "glob": "[ab" }),
+                "file_contains \"glob\" has an unclosed [",
             ),
             (
                 Kind::ConfigKey,

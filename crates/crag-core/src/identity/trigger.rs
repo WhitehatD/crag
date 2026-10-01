@@ -23,6 +23,11 @@ use crate::spec::Kind;
 ///   inside it. Two different repositories compute different anchors by
 ///   construction, so a same-named relative file in each can never collide.
 ///   This form needs no project guard.
+///
+/// Either shape names a directory when its path ends in `/` — a `file_contains`
+/// with a `glob` reads every file under it, so anything that moved beneath it
+/// selects the check ([`covers`]).
+///
 /// * FUSED — `file:{path-as-authored}`. Everything written before paths were
 ///   decomposed, and everything outside any git repository. It carries no
 ///   repository qualifier of its own, so it is only ever matched under the
@@ -82,6 +87,20 @@ pub fn parse_surface(fp: &str) -> Surface {
     Surface::Other(fp.to_string())
 }
 
+/// Whether something in `moved` is what `surface` names: the path itself, or
+/// when `surface` ends in `/`, anything beneath that directory (`/` alone is
+/// the whole repository).
+fn covers(moved: &std::collections::BTreeSet<String>, surface: &str) -> bool {
+    match surface.strip_suffix('/') {
+        None => moved.contains(surface),
+        Some("") => !moved.is_empty(),
+        Some(dir) => moved
+            .range(format!("{dir}/")..)
+            .next()
+            .is_some_and(|m| m.starts_with(&format!("{dir}/"))),
+    }
+}
+
 /// What this reconciliation is comparing against.
 pub struct ChangeSet {
     /// Repo-relative, forward-slash, as git reports them.
@@ -130,7 +149,7 @@ impl ChangeSet {
     pub fn selects(&self, surface: &Surface, check_project: Option<&str>) -> bool {
         match surface {
             Surface::Decomposed { anchor, relative } => {
-                self.anchor.as_deref() == Some(anchor.as_str()) && self.relative.contains(relative)
+                self.anchor.as_deref() == Some(anchor.as_str()) && covers(&self.relative, relative)
             }
             Surface::Fused { path } => {
                 // No repository qualifier of its own, so the project must
@@ -138,7 +157,7 @@ impl ChangeSet {
                 if check_project.is_none() || check_project != self.project.as_deref() {
                     return false;
                 }
-                self.absolute.contains(path) || self.relative.contains(path)
+                covers(&self.absolute, path) || covers(&self.relative, path)
             }
             // Repo-level surfaces are narrowed by the check's declared reads,
             // not by the fingerprint — see `repo_check_selects`.
@@ -184,6 +203,28 @@ mod tests {
             Some("aaaa".into()),
             Some("crag".into()),
         )
+    }
+
+    #[test]
+    fn a_surface_ending_in_a_slash_is_woken_by_anything_beneath_it() {
+        let cs = changeset(&["crates/a/src/lib.rs", "docs/x.md"]);
+        for (fp, expected) in [
+            ("file:aaaa:crates/", true),
+            ("file:aaaa:crates/a/", true),
+            ("file:aaaa:crates/a/src/", true),
+            ("file:aaaa:crate/", false),
+            ("file:aaaa:crates/b/", false),
+            ("file:aaaa:/", true),
+            // Without the slash the path names a file, and a file has nothing
+            // beneath it.
+            ("file:aaaa:crates", false),
+        ] {
+            assert_eq!(cs.selects(&parse_surface(fp), None), expected, "{fp}");
+        }
+        assert!(!changeset(&[]).selects(&parse_surface("file:aaaa:/"), None));
+        let fused = parse_surface("file:crates/");
+        assert!(cs.selects(&fused, Some("crag")));
+        assert!(!cs.selects(&fused, Some("other")));
     }
 
     #[test]

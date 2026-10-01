@@ -16,6 +16,7 @@
 pub mod config;
 pub mod file;
 pub mod git;
+pub mod glob;
 pub mod past;
 pub mod redact;
 pub mod tool_log;
@@ -151,11 +152,11 @@ fn read_now(kind: crate::spec::Kind, spec: &Spec, ctx: &ExecContext) -> CheckRes
             "the path holds a control character",
         );
     };
-    let (location, found) = match &target {
+    let (abs, found) = match &target {
         file::Target::Outside { path, .. }
             if path.has_root() || is_drive_absolute(raw) || Path::new(raw).is_absolute() =>
         {
-            (receipt_path(path), file::find_at(path))
+            (path.clone(), file::find_at(path))
         }
         file::Target::Outside { .. } | file::Target::Relative { .. } => {
             let Some(root) = ctx.root_for(spec.project()) else {
@@ -165,16 +166,20 @@ fn read_now(kind: crate::spec::Kind, spec: &Spec, ctx: &ExecContext) -> CheckRes
                 );
             };
             match &target {
-                file::Target::Relative { rel, .. } => {
-                    (receipt_path(&root.join(rel)), file::find_now(&root, rel))
-                }
+                file::Target::Relative { rel, .. } => (root.join(rel), file::find_now(&root, rel)),
                 _ => {
                     let full = root.join(raw);
-                    (receipt_path(&full), file::find_at(&full))
+                    let found = file::find_at(&full);
+                    (full, found)
                 }
             }
         }
     };
+    let location = receipt_path(&abs);
+    // A `file_contains` with a `glob` searches the directory its path names.
+    if kind == crate::spec::Kind::FileContains && spec.glob().is_some() {
+        return glob::read_now(spec, &target, &abs, &location, found);
+    }
     let receipt = file::receipt(kind, spec, &location);
     file::answer(kind, spec, &target, found, receipt)
 }

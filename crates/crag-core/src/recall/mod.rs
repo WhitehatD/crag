@@ -224,7 +224,15 @@ pub fn attach(
 
     let substrate_fp = match draft.kind {
         Kind::Path | Kind::FileContains | Kind::ConfigKey => {
-            file_substrate_fp(spec.str("path").unwrap_or_default(), &spec, resolve_root)
+            let fp = file_substrate_fp(spec.str("path").unwrap_or_default(), &spec, resolve_root);
+            // A glob search reads every file under its directory, so the
+            // surface is the directory, written with a trailing `/`: a
+            // change anywhere beneath it wakes the check.
+            if draft.kind == Kind::FileContains && spec.glob().is_some() {
+                format!("{}/", fp.trim_end_matches('/'))
+            } else {
+                fp
+            }
         }
         Kind::Port => format!(
             "port:{}:{}",

@@ -184,6 +184,10 @@ pub fn read_many(
         _ => return None,
     };
     let prefix = prefix(repo)?;
+    // A glob searches the files of the directory's tree at each commit.
+    if kind == Kind::FileContains && spec.glob().is_some() {
+        return crate::read::glob::read_past(repo, commits, spec, &target, &rel, &prefix);
+    }
     let mut names = Vec::with_capacity(commits.len() * 2);
     for c in commits {
         // The commit must exist before an absence at it means anything.

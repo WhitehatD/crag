@@ -165,13 +165,16 @@ pub fn capped_text(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, bool) {
 pub fn receipt(kind: Kind, spec: &Spec, location: &str) -> String {
     match kind {
         Kind::FileContains => format!(
-            "file_contains {location} /{}/ ({})",
+            "file_contains {location} /{}/ ({}){}",
             spec.str("pattern").unwrap_or_default(),
             if spec.match_mode() == MatchMode::Regex {
                 "regex"
             } else {
                 "substring"
-            }
+            },
+            spec.glob()
+                .map(|g| format!(" glob {g}"))
+                .unwrap_or_default()
         ),
         Kind::ConfigKey => format!(
             "config_key {location}:{}",
@@ -293,7 +296,32 @@ fn matches_with_lineno(
     mode: MatchMode,
     ignore_case: bool,
 ) -> Result<Vec<(usize, String)>, String> {
-    let test: Box<dyn Fn(&str) -> bool> = match mode {
+    let test = line_matcher(pattern, mode, ignore_case)?;
+    Ok(lines_matching(text, &test))
+}
+
+/// Every line of `text` for which `test` is true, as `(lineno, line)` pairs,
+/// 1-indexed.
+pub(crate) fn lines_matching(text: &str, test: &dyn Fn(&str) -> bool) -> Vec<(usize, String)> {
+    split_lines(text)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, line)| test(line))
+        .map(|(i, line)| (i + 1, line.to_string()))
+        .collect()
+}
+
+/// Whether one line matches a `file_contains` pattern.
+pub(crate) type LineTest = Box<dyn Fn(&str) -> bool>;
+
+/// The test one line passes when it matches `pattern` — compiled once, so a
+/// reader searching many files compiles a regex once.
+pub(crate) fn line_matcher(
+    pattern: &str,
+    mode: MatchMode,
+    ignore_case: bool,
+) -> Result<LineTest, String> {
+    let test: LineTest = match mode {
         MatchMode::Regex => {
             let rx = RegexBuilder::new(pattern)
                 .case_insensitive(ignore_case)
@@ -316,13 +344,7 @@ fn matches_with_lineno(
             })
         }
     };
-
-    Ok(split_lines(text)
-        .into_iter()
-        .enumerate()
-        .filter(|(_, line)| test(line))
-        .map(|(i, line)| (i + 1, line.to_string()))
-        .collect())
+    Ok(test)
 }
 
 /// Split on line boundaries: `\r\n`, `\n` and a bare `\r` are each ONE break,
