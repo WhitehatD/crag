@@ -415,6 +415,17 @@ fn url_host(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
+/// The port an `http` URL addresses on this device's loopback, or `None` when
+/// its host is not loopback ([`is_loopback_host`]) or it does not parse. The
+/// scheme's default port when the URL names none.
+pub fn loopback_port(url: &str) -> Option<u16> {
+    let host = url_host(url)?;
+    if !is_loopback_host(&host) {
+        return None;
+    }
+    url::Url::parse(url).ok()?.port_or_known_default()
+}
+
 /// Whether a host name is this device's loopback interface — exactly one of
 /// the four spellings, never a name that merely begins with one.
 /// `localhost.evil.com` and `127.0.0.1.nip.io` are someone else's machine.

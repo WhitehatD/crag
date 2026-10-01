@@ -49,9 +49,44 @@ pub struct Engine {
     /// then, and for good when no model can be had: recall is full-text only
     /// and says so.
     semantic: OnceLock<Arc<Semantic>>,
+    /// The loopback port this daemon listens on, once it is bound. An `http`
+    /// check addressed to `127.0.0.1:<this port>` is answered in-process
+    /// ([`Engine::resolver`]) — never over a socket to itself.
+    port: OnceLock<u16>,
 }
 
 type App = Arc<Engine>;
+
+impl Engine {
+    /// The resolver every read this daemon takes goes through: the device's
+    /// roots, and — once the port is known — this daemon's own address
+    /// answered from its own state.
+    ///
+    /// The daemon asks checks inside its request handlers (a note's delivery,
+    /// a check's birth read, the remote sweep). A check on its own address
+    /// read over a socket would wait for the process that is waiting on it
+    /// and time out reading its own `/health` while saving. So an `http`
+    /// check on loopback at this daemon's port gets what a `GET` would: for
+    /// `/health`, status 200 and the body `/health` returns; for another
+    /// route of the daemon, 405 (they take `POST`); for any other path, 404.
+    /// The receipt says `in-process`. Every other loopback port keeps its
+    /// socket read.
+    fn resolver<'a>(&'a self, store: &'a Store) -> crag_core::CachedRoots<'a> {
+        let resolver = crag_core::CachedRoots::new(store, DeviceRoots::load(self.roots.as_deref()));
+        match self.port.get() {
+            Some(port) => resolver.answering_itself(*port, move |path| match path {
+                "/health" => (200, health_body(self).to_string()),
+                p if CALLS.iter().any(|(route, _)| *route == p)
+                    || matches!(p, "/reconcile" | "/touch") =>
+                {
+                    (405, String::new())
+                }
+                _ => (404, String::new()),
+            }),
+            None => resolver,
+        }
+    }
+}
 
 /// The five calls: the route, and the name a caller knows it by.
 ///
@@ -79,6 +114,16 @@ pub const CALLS: [(&str, &str); 5] = [
 #[cfg(test)]
 pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
     Ok(router(engine(db, roots)?))
+}
+
+/// [`build`] for a daemon that says it listens on loopback `port` — no
+/// socket is bound; the port is what a check on its own address is matched
+/// against.
+#[cfg(test)]
+pub fn build_on(db: PathBuf, roots: Option<PathBuf>, port: u16) -> Result<Router> {
+    let engine = engine(db, roots)?;
+    let _ = engine.port.set(port);
+    Ok(router(engine))
 }
 
 /// [`build`], with `semantic` already loaded — recall fuses meaning from the
@@ -112,6 +157,7 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
         write: Mutex::new(conn),
         started: std::time::Instant::now(),
         semantic: OnceLock::new(),
+        port: OnceLock::new(),
     });
     Ok(engine)
 }
@@ -190,6 +236,7 @@ pub fn serve(
     models: Option<PathBuf>,
 ) -> Result<()> {
     let engine = engine(db, roots)?;
+    let _ = engine.port.set(port);
     let app = router(engine.clone());
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
@@ -421,8 +468,7 @@ async fn sweep_remote(app: &App) {
         let (app2, check) = (app.clone(), check.clone());
         let asked = tokio::task::spawn_blocking(move || -> Result<bool> {
             let store = Store::open_readonly(&app2.db)?;
-            let resolver =
-                crag_core::CachedRoots::new(&store, DeviceRoots::load(app2.roots.as_deref()));
+            let resolver = app2.resolver(&store);
             let answered = crag_core::ask_and_record_locked(
                 &app2.write,
                 &resolver,
@@ -467,7 +513,13 @@ async fn vector_for(app: &App, text: String, query: bool) -> Option<Vec<f32>> {
 }
 
 async fn health(State(app): State<App>) -> impl IntoResponse {
-    Json(serde_json::json!({
+    Json(health_body(&app))
+}
+
+/// What `/health` returns — also what an `http` check on this daemon's own
+/// address reads ([`Engine::resolver`]).
+fn health_body(app: &Engine) -> serde_json::Value {
+    serde_json::json!({
         "ok": true,
         "db_path": app.db.display().to_string(),
         "engine": "rust",
@@ -477,7 +529,7 @@ async fn health(State(app): State<App>) -> impl IntoResponse {
         "calls": CALLS.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
         "device_id": app.device,
         "uptime_seconds": app.started.elapsed().as_secs(),
-    }))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -640,7 +692,7 @@ async fn save(
             crag_core::instruction::propose::check_id(&c.asks, c.kind, &c.spec, c.spec.expect())
         })
         .collect();
-    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
+    let resolver = app.resolver(&store);
     let mut rejected = Vec::new();
     let mut born = Vec::new();
     for item in body.checks {
@@ -851,7 +903,7 @@ async fn recall(
     // read: `deliver_checks_locked` takes it only per check, for the record
     // step, so a slow filesystem stat on one note's check no longer queues
     // every other request sharing this daemon behind it.
-    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
+    let resolver = app.resolver(&store);
 
     let mut out = Vec::with_capacity(hits.len());
     for h in &hits {
@@ -1038,7 +1090,7 @@ async fn reconcile(
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
     };
-    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
+    let resolver = app.resolver(&store);
 
     let checks = match store.live_checks() {
         Ok(c) => c,
@@ -1452,7 +1504,7 @@ async fn propose(
     // retired, is not born and is not read here; one whose reader found its
     // target and could not read it as its kind is refused on its line with
     // the reader's reason, never admitted.
-    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
+    let resolver = app.resolver(&store);
     let content_id = |claim: &str, kind: Kind, spec: &Spec| {
         crag_core::instruction::propose::check_id(claim, kind, spec, spec.expect())
     };
@@ -3170,6 +3222,79 @@ mod tests {
             r.get(0)
         })
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_check_on_the_daemons_own_address_is_answered_in_process() {
+        // A port nothing listens on: had the read used a socket it would
+        // have come back unreachable. The daemon says it listens there, and
+        // answers a check on its own address from its own state.
+        let (port, other) = {
+            let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            (
+                a.local_addr().unwrap().port(),
+                b.local_addr().unwrap().port(),
+            )
+        };
+        let dir = std::env::temp_dir().join(format!("crag-daemon-itself-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        let app = build_on(db.clone(), None, port).unwrap();
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "the daemon answers its own health",
+                "project": "crag",
+                "checks": [
+                    {
+                        "claim": "the daemon serves /health",
+                        "kind": "http",
+                        "spec": {
+                            "url": format!("http://127.0.0.1:{port}/health"),
+                            "expect_status": 200,
+                            "body_matches": "\"engine\":\"rust\"",
+                        },
+                    },
+                    {
+                        "claim": "something else serves /health",
+                        "kind": "http",
+                        "spec": { "url": format!("http://127.0.0.1:{other}/health"), "expect_status": 200 },
+                    },
+                ],
+            }),
+        )
+        .await;
+        let ids = saved["accepted"].as_array().unwrap();
+        assert_eq!(ids.len(), 2, "{saved}");
+        let failing = saved["born_failing"].as_array().unwrap();
+        assert_eq!(failing.len(), 1, "only the other port: {saved}");
+        assert_eq!(failing[0]["check_id"], ids[1]);
+        assert_eq!(failing[0]["verdict"], "not_here", "a socket, refused");
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (outcome, reply, receipt): (String, String, String) = conn
+            .query_row(
+                "SELECT r.outcome, r.reply, r.receipt_json FROM check_results r
+                   JOIN check_lanes l ON l.id = r.check_lane_id WHERE l.check_id = ?1",
+                [ids[0].as_i64().unwrap()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(outcome, "found");
+        assert!(reply.contains("status 200"), "{reply}");
+        assert!(reply.contains(": yes"), "{reply}");
+        assert!(
+            receipt.contains(&format!(
+                "http GET http://127.0.0.1:{port}/health (in-process)"
+            )),
+            "{receipt}"
+        );
+
+        let explained = post(&app, "/recall", serde_json::json!({ "check_id": ids[0] })).await;
+        assert_eq!(explained["verdict"], "holds", "{explained}");
     }
 
     #[tokio::test]

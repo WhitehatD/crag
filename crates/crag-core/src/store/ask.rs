@@ -24,7 +24,19 @@ pub struct CachedRoots<'a> {
     store: &'a Store,
     device: DeviceRoots,
     cache: RefCell<HashMap<String, Option<PathBuf>>>,
+    itself: Option<Itself<'a>>,
 }
+
+/// The process doing the asking, when it is the one an `http` check
+/// addresses: the loopback port it listens on, and what it answers a `GET`
+/// of a path with — `(status, body)`.
+struct Itself<'a> {
+    port: u16,
+    answer: Box<Answer<'a>>,
+}
+
+/// What a process answers a `GET` of `path` with: `(status, body)`.
+type Answer<'a> = dyn Fn(&str) -> (u16, String) + 'a;
 
 impl<'a> CachedRoots<'a> {
     pub fn new(store: &'a Store, device: DeviceRoots) -> Self {
@@ -32,7 +44,44 @@ impl<'a> CachedRoots<'a> {
             store,
             device,
             cache: RefCell::new(HashMap::new()),
+            itself: None,
         }
+    }
+
+    /// Answer an `http` check addressed to this device's loopback on `port`
+    /// in-process, with `answer(path)`, instead of over a socket.
+    ///
+    /// The daemon asks checks from inside its own request handlers. A check
+    /// on its own address read over a socket would wait on the very process
+    /// that is waiting for it — measured as a save timing out on its own
+    /// `/health` — so the daemon answers itself.
+    pub fn answering_itself(
+        mut self,
+        port: u16,
+        answer: impl Fn(&str) -> (u16, String) + 'a,
+    ) -> Self {
+        self.itself = Some(Itself {
+            port,
+            answer: Box::new(answer),
+        });
+        self
+    }
+
+    /// The reading of `kind`/`spec` this process gives itself, or `None`
+    /// when the check does not address it: an `http` check whose URL's host
+    /// is loopback and whose port is the one this process listens on.
+    fn in_process(&self, kind: crate::spec::Kind, spec: &crate::spec::Spec) -> Option<CheckResult> {
+        let itself = self.itself.as_ref()?;
+        if kind != crate::spec::Kind::Http {
+            return None;
+        }
+        let url = spec.str("url")?;
+        if crate::spec::loopback_port(url)? != itself.port {
+            return None;
+        }
+        let path = url::Url::parse(url).ok()?.path().to_string();
+        let (status, body) = (itself.answer)(&path);
+        Some(read::http_in_process(spec, status, &body))
     }
 }
 
@@ -60,6 +109,9 @@ impl ResolveRoot for CachedRoots<'_> {
 /// slow part (a filesystem stat, a `git log` shell-out, an HTTP round trip)
 /// OUTSIDE that lock, and take it only for the indivisible insert.
 pub fn ask(resolver: &CachedRoots<'_>, check: &Check) -> Option<CheckResult> {
+    if let Some(r) = resolver.in_process(check.kind, &check.spec) {
+        return Some(r);
+    }
     let ctx = ExecContext {
         resolve_root: resolver,
     };
@@ -85,6 +137,9 @@ pub fn birth(
     spec: &crate::spec::Spec,
 ) -> std::result::Result<Option<CheckResult>, String> {
     crate::spec::validate(kind, spec)?;
+    if let Some(r) = resolver.in_process(kind, spec) {
+        return Ok(Some(r));
+    }
     let ctx = ExecContext {
         resolve_root: resolver,
     };
