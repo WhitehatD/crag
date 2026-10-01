@@ -14,7 +14,7 @@
 //! The physical table is still `insights`; `checks.insight_id` is a source
 //! id, read as `source_id` in Rust.
 
-use crate::record::utcnow_iso;
+use crate::store::record::utcnow_iso;
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -175,7 +175,7 @@ mod tests {
 
     fn ledger() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         conn
     }
 

@@ -6,8 +6,8 @@
 //! paragraph meant.
 
 use crate::author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
-use crate::record::utcnow_iso;
 use crate::spec::{Kind, Spec};
+use crate::store::record::utcnow_iso;
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection};
 use std::path::PathBuf;
@@ -292,7 +292,7 @@ pub fn attach(
     // Every lane of the replacement starts at baseline, because a new question
     // has no history behind it — and crag never asserts two questions are one.
     if let Some(old) = replaces {
-        crate::record::retire_check(conn, old)?;
+        crate::store::record::retire_check(conn, old)?;
     }
     Ok(new_id)
 }
@@ -607,7 +607,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let conn = Connection::open(dir.join("engine.db")).unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         conn
     }
 
@@ -949,7 +949,7 @@ mod tests {
     #[test]
     fn a_story_cannot_supersede_an_instruction_file_but_retire_is_uniform() {
         let conn = Connection::open_in_memory().unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         let file = crate::source::find_or_create_repo(&conn, "p", "AGENTS.md").unwrap();
         let draft = CheckDraft {
             claim: "src exists".into(),
@@ -978,7 +978,7 @@ mod tests {
         assert_eq!(orphans, 0, "a refused save writes nothing");
 
         // Retire means "stop asking", whichever origin the check belongs to.
-        assert!(crate::record::retire_check(&conn, check).unwrap());
+        assert!(crate::store::record::retire_check(&conn, check).unwrap());
         let live: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM checks WHERE id = ?1 AND retired_at IS NULL",
@@ -992,7 +992,7 @@ mod tests {
     #[test]
     fn a_story_ending_in_tool_call_markup_is_refused_and_names_what_leaked() {
         let conn = Connection::open_in_memory().unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         let err = save_note(
             &conn,
             "the daemon binds loopback.</story>\n<parameter name=\"project\">crag",

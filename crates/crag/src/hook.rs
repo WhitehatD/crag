@@ -494,7 +494,7 @@ fn mark_session_ended(db: &Path, here: &Standing, harness: Harness) -> Result<()
     };
     let conn = rusqlite::Connection::open(db)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    let now = crag_core::record::utcnow_iso();
+    let now = crag_core::store::record::utcnow_iso();
     let started: String = conn
         .query_row(
             "SELECT MIN(at) FROM tool_calls WHERE session_id = ?1",
@@ -1267,7 +1267,7 @@ fn capture_unknown(
     payload: &serde_json::Value,
 ) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let stamp = crag_core::record::utcnow_iso().replace([':', '.', '+'], "-");
+    let stamp = crag_core::store::record::utcnow_iso().replace([':', '.', '+'], "-");
     let name = format!("{}-{}-{stamp}.json", harness.name(), event.as_str());
     let path = dir.join(&name);
     let text = serde_json::to_string_pretty(payload)?;
@@ -1312,7 +1312,7 @@ fn record_sighting(
             .map(crag_core::paths::slash)
             .as_deref(),
         incoming.session_id.as_deref(),
-        &crag_core::record::utcnow_iso(),
+        &crag_core::store::record::utcnow_iso(),
     )
 }
 
@@ -1332,7 +1332,7 @@ fn bootstrap(db: &Path) -> Result<()> {
     }
     let conn = rusqlite::Connection::open(db)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    crag_core::schema::ensure(&conn)
+    crag_core::store::schema::ensure(&conn)
 }
 
 /// Every project this session has actually put its hands on.
@@ -1441,7 +1441,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("engine.db");
         let conn = rusqlite::Connection::open(&db).unwrap();
-        crag_core::schema::ensure(&conn).unwrap();
+        crag_core::store::schema::ensure(&conn).unwrap();
         db
     }
 
@@ -1514,7 +1514,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let conn = rusqlite::Connection::open(dir.join("engine.db")).unwrap();
-        crag_core::schema::ensure(&conn).unwrap();
+        crag_core::store::schema::ensure(&conn).unwrap();
         crag_core::save_note(
             &conn,
             "The daemon binds loopback port 8786.",

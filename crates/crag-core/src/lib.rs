@@ -14,7 +14,6 @@
 //! * it never decides a judgment — that is the agent's; crag owns no model
 //! * it never weighs anything: every verdict is the table in THE-LOOP §3
 
-pub mod ask;
 pub mod author;
 pub mod cause;
 pub mod corroborate;
@@ -28,10 +27,8 @@ pub mod paths;
 pub mod propose;
 pub mod prune;
 pub mod read;
-pub mod record;
 pub mod reply;
 pub mod scan;
-pub mod schema;
 pub mod section;
 pub mod sighting;
 pub mod site;
@@ -41,9 +38,6 @@ pub mod status;
 pub mod store;
 pub mod trigger;
 
-pub use ask::{
-    ask_and_record, ask_and_record_locked, deliver_checks, deliver_checks_locked, CachedRoots,
-};
 pub use author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
 pub use identity::{
     anchor_for, changed_since, decompose, device_id, head_commit, lane_binding, standing_binding,
@@ -52,8 +46,11 @@ pub use notes::{attach, recall, save_note, CheckDraft, Hit};
 pub use occasion::{
     never_answered, occasions_for_lane, run_length, Attempt, Occasion, UNSETTLED_RUN,
 };
-pub use record::{lane_for, record_result, retire_check, Binding, Grade, Session, World};
 pub use reply::{canonical, derive_state, CheckResult, Location, Outcome, PreviousResult, State};
 pub use source::{Origin, Source};
 pub use spec::Kind;
+pub use store::ask::{
+    ask_and_record, ask_and_record_locked, deliver_checks, deliver_checks_locked, CachedRoots,
+};
+pub use store::record::{lane_for, record_result, retire_check, Binding, Grade, Session, World};
 pub use trigger::{parse_surface, ChangeSet, Surface};

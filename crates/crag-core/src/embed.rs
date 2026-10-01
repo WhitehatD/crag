@@ -242,7 +242,7 @@ pub fn store(conn: &Connection, source_id: i64, model: &str, vector: &[f32]) -> 
             model,
             vector.len() as i64,
             encode(vector),
-            crate::record::utcnow_iso()
+            crate::store::record::utcnow_iso()
         ],
     )?;
     Ok(())
@@ -567,7 +567,7 @@ mod tests {
 
     fn ledger() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         conn
     }
 
@@ -901,7 +901,7 @@ mod tests {
             let models = std::env::var_os("CRAG_MODELS")
                 .map_or_else(|| std::path::PathBuf::from("target/models"), Into::into);
             let conn = Connection::open(&path).unwrap();
-            crate::schema::ensure(&conn).unwrap();
+            crate::store::schema::ensure(&conn).unwrap();
 
             let t = std::time::Instant::now();
             let sem = Semantic::open(&models).unwrap();

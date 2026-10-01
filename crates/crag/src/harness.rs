@@ -970,7 +970,7 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
             Err(e) => {
                 let backup = path.with_extension(format!(
                     "invalid-{}.bak",
-                    crag_core::record::utcnow_iso().replace([':', '.', '+'], "-")
+                    crag_core::store::record::utcnow_iso().replace([':', '.', '+'], "-")
                 ));
                 std::fs::copy(&path, &backup)?;
                 bail!(

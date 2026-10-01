@@ -866,7 +866,7 @@ block
         std::fs::write(&subject, FILE).unwrap();
 
         let conn = Connection::open(&db).unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         let note = crate::source::find_or_create_repo(&conn, "widget", "AGENTS.md").unwrap();
         let draft = crate::notes::CheckDraft {
             claim: "AGENTS.md still says loopback".into(),
@@ -1033,7 +1033,7 @@ the daemon binds loopback only
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("engine.db");
         let conn = Connection::open(&db).unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         let note = crate::source::find_or_create_repo(&conn, "widget", "AGENTS.md").unwrap();
         let draft = crate::notes::CheckDraft {
             claim: "error messages are user-friendly".into(),
@@ -1083,7 +1083,7 @@ the daemon binds loopback only
     }
 
     fn today() -> String {
-        crate::record::utcnow_iso()[..10].to_string()
+        crate::store::record::utcnow_iso()[..10].to_string()
     }
 
     #[test]

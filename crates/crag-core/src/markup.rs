@@ -162,7 +162,7 @@ pub fn repair_note(
             project,
             note_type,
             tags,
-            crate::record::utcnow_iso(),
+            crate::store::record::utcnow_iso(),
             note_id
         ],
     )?;
@@ -398,7 +398,7 @@ mod tests {
 
     fn ledger() -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         conn
     }
 

@@ -19,7 +19,7 @@
 //! Filling it in is `ensure`'s job, and narrowing a table that is already
 //! short of what crag reads would be acting on a shape nobody vouched for.
 
-use crate::schema;
+use crate::store::schema;
 use anyhow::{bail, Context, Result};
 use rusqlite::{Connection, TransactionBehavior};
 use std::collections::{BTreeMap, HashSet};

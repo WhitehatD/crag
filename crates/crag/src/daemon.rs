@@ -24,8 +24,8 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use crag_core::embed::{self, Semantic};
-use crag_core::record::Binding;
 use crag_core::spec::Spec;
+use crag_core::store::record::Binding;
 use crag_core::store::{DeviceRoots, Store};
 use crag_core::{CheckDraft, Grade, Kind, Session, World};
 use serde::Deserialize;
@@ -102,7 +102,7 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
     // The daemon may be the first thing to ever open this path. Bringing the
     // schema up here means `crag daemon` alone is a complete install, and that
     // a ledger restored from a backup taken before a table existed still boots.
-    crag_core::schema::ensure(&conn)?;
+    crag_core::store::schema::ensure(&conn)?;
 
     let roots = roots.or_else(|| roots_file(&db));
     let device = crag_core::device_id(&db);
@@ -992,7 +992,7 @@ fn write_status_block(
             root: &root,
             text: &read,
         });
-        let checked = crag_core::record::utcnow_iso();
+        let checked = crag_core::store::record::utcnow_iso();
         let head = crag_core::identity::head_short(&root).unwrap_or_default();
         // The block goes into the file as it is NOW: a person may have edited
         // it while the entries were computed, and nothing outside the markers
@@ -1271,7 +1271,7 @@ async fn propose(
             let gone = crag_core::site::settle(&conn, source_id, &all_sections, &touched)?;
             let mut retired = Vec::new();
             for id in gone {
-                if crag_core::record::retire_check(&conn, id)? {
+                if crag_core::store::record::retire_check(&conn, id)? {
                     retired.push(id);
                 }
             }
@@ -1301,12 +1301,20 @@ async fn propose(
         let Some(check) = live.iter().find(|c| c.id == id) else {
             continue;
         };
-        let reading = crag_core::ask::ask(&resolver, check);
+        let reading = crag_core::store::ask::ask(&resolver, check);
         let verdict = reading.as_ref().map(|r| {
             let recorded = {
                 let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-                crag_core::ask::record(&store, &conn, &resolver, &app.device, check, r, &session)
-                    .ok()
+                crag_core::store::ask::record(
+                    &store,
+                    &conn,
+                    &resolver,
+                    &app.device,
+                    check,
+                    r,
+                    &session,
+                )
+                .ok()
             };
             let latest = crag_core::PreviousResult {
                 outcome: r.outcome,

@@ -281,7 +281,7 @@ fn repair(argv: &[String]) -> Result<()> {
         println!("  {}: {}", i.table, i.missing.join(", "));
     }
     if write {
-        crag_core::schema::ensure(&conn)?;
+        crag_core::store::schema::ensure(&conn)?;
     }
     if short.is_empty() {
         println!("  none");
@@ -437,7 +437,7 @@ fn respecify_relative_checks(args: &Args, conn: &rusqlite::Connection, write: bo
                 rusqlite::params![
                     serde_json::to_string(&spec.0)?,
                     fp,
-                    crag_core::record::utcnow_iso(),
+                    crag_core::store::record::utcnow_iso(),
                     check.id
                 ],
             )?;
@@ -1579,8 +1579,8 @@ fn init(argv: &[String]) -> Result<()> {
     // reader, and starting means the first thing this machine remembers has
     // not happened yet.
     let conn = rusqlite::Connection::open(&db)?;
-    let adopted = crag_core::schema::is_established(&conn);
-    crag_core::schema::ensure(&conn)?;
+    let adopted = crag_core::store::schema::is_established(&conn);
+    crag_core::store::schema::ensure(&conn)?;
     let notes: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM insights WHERE status = 'active'",
@@ -2056,7 +2056,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("engine.db");
         let conn = rusqlite::Connection::open(&db).unwrap();
-        crag_core::schema::ensure(&conn).unwrap();
+        crag_core::store::schema::ensure(&conn).unwrap();
         (db, conn)
     }
 
@@ -2085,7 +2085,7 @@ mod tests {
         conn.execute(
             "INSERT INTO check_lanes (check_id, device_id, binding_desc, created_at)
              VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![check, device, desc, crag_core::record::utcnow_iso()],
+            rusqlite::params![check, device, desc, crag_core::store::record::utcnow_iso()],
         )
         .unwrap();
         conn.last_insert_rowid()

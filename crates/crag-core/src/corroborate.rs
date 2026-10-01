@@ -124,7 +124,7 @@ pub fn accept(conn: &Connection, check_id: i64) -> anyhow::Result<Acceptance> {
         None => Ok(Acceptance::NoSuchCheck),
         Some(Some(at)) => Ok(Acceptance::Retired { at }),
         Some(None) => {
-            let at = crate::record::utcnow_iso();
+            let at = crate::store::record::utcnow_iso();
             record(conn, check_id, &Corroboration::Accepted { at: at.clone() })?;
             Ok(Acceptance::Accepted { at })
         }
@@ -226,7 +226,7 @@ fn target(spec: &Spec) -> &str {
 pub fn record(conn: &Connection, check_id: i64, c: &Corroboration) -> anyhow::Result<()> {
     let at = match c {
         Corroboration::Accepted { at } => at.clone(),
-        _ => crate::record::utcnow_iso(),
+        _ => crate::store::record::utcnow_iso(),
     };
     conn.execute(
         "INSERT INTO corroborations (check_id, outcome, commit_sha, found, at)
@@ -237,7 +237,7 @@ pub fn record(conn: &Connection, check_id: i64, c: &Corroboration) -> anyhow::Re
         params![check_id, c.outcome(), c.commit(), c.found(), at],
     )?;
     if c.grants_trust() {
-        crate::record::mark_trusted(conn, check_id)?;
+        crate::store::record::mark_trusted(conn, check_id)?;
     }
     Ok(())
 }
@@ -507,7 +507,7 @@ mod tests {
     #[test]
     fn a_stored_corroboration_reads_back_and_grants_trust_only_when_it_held() {
         let conn = Connection::open_in_memory().unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         conn.execute(
             "INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
                                  reads_json, created_at, updated_at)
@@ -555,7 +555,7 @@ mod tests {
     /// corroborated as not holding, and a retired one.
     fn ledger_for_accepting() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        crate::schema::ensure(&conn).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
         conn.execute(
             "INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
                                  reads_json, retired_at, created_at, updated_at)

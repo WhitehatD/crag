@@ -126,7 +126,7 @@ pub fn restate(
     conn.execute(
         "INSERT OR REPLACE INTO extractions (note_id, section_hash, extracted_at)
          VALUES (?1, ?2, ?3)",
-        params![source_id, section.hash, crate::record::utcnow_iso()],
+        params![source_id, section.hash, crate::store::record::utcnow_iso()],
     )?;
     Ok(())
 }
