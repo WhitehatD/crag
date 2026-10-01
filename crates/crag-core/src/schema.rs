@@ -5,20 +5,84 @@
 //! moment later. Nothing else is allowed to be a prerequisite: not a daemon
 //! restart, not a migration runner, not a second language's tooling.
 //!
-//! Every statement here is `IF NOT EXISTS`, so running it against a ledger that
-//! already carries these tables — including one grown far wider by an older
-//! engine — changes nothing. SQLite compares by NAME, not by shape: a column
-//! this file does not mention is simply not this file's business. That is what
-//! makes `ensure` safe to call on every hook event and at the top of every
-//! daemon boot, which in turn is what makes "the schema exists" stop being a
-//! thing anyone has to remember.
+//! Every statement in the base batch is `IF NOT EXISTS`, so running it against
+//! a ledger that already carries these tables — including one grown far wider
+//! by an older engine — changes nothing. SQLite compares by NAME, not by
+//! shape: a column this file does not mention is simply not this file's
+//! business. That is what makes `ensure` safe to call on every hook event and
+//! at the top of every daemon boot, which in turn is what makes "the schema
+//! exists" stop being a thing anyone has to remember.
+//!
+//! A change the batch cannot express — a column added to a table that already
+//! exists, a rewrite of rows — is a numbered migration in [`MIGRATIONS`].
+//! `PRAGMA user_version` records the last one applied; `ensure` runs every
+//! migration above it, each in its own transaction, after the batch.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 /// Bring a connection's ledger up to the shape crag reads. Idempotent.
 pub fn ensure(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)?;
+    migrate(conn, MIGRATIONS)
+}
+
+/// One migration: its version, its name, and what it does.
+pub type Migration = (u32, &'static str, fn(&Connection) -> Result<()>);
+
+/// Every migration ever shipped, in order, each applied once above the
+/// ledger's recorded version. A number is never reused and an entry is never
+/// edited after it ships: a ledger at version N has run exactly entries 1..=N
+/// as they were when it ran them.
+const MIGRATIONS: &[Migration] = &[];
+
+/// The schema version this binary brings a ledger to.
+pub fn latest() -> u32 {
+    MIGRATIONS.last().map_or(0, |m| m.0)
+}
+
+/// `PRAGMA user_version`: the last migration applied, 0 for a ledger that has
+/// only ever seen the base batch.
+pub fn user_version(conn: &Connection) -> Result<u32> {
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as u32)
+}
+
+/// Apply every migration in `migrations` above the ledger's version, each in
+/// its own transaction with the version bump inside it, so a migration that
+/// fails leaves the ledger exactly at the version before it.
+fn migrate(conn: &Connection, migrations: &[Migration]) -> Result<()> {
+    let current = user_version(conn)?;
+    for (version, name, apply) in migrations {
+        if *version <= current {
+            continue;
+        }
+        let tx = conn.unchecked_transaction()?;
+        apply(&tx).with_context(|| format!("migration {version} ({name})"))?;
+        tx.pragma_update(None, "user_version", version)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// `ALTER TABLE ... ADD COLUMN` only when the column is not there, so a
+/// migration that adds one is safe on a ledger an older engine already widened
+/// with the same name.
+pub fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<()> {
+    let present: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        [table, column],
+        |r| r.get(0),
+    )?;
+    if present == 0 {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+        ))?;
+    }
     Ok(())
 }
 
@@ -383,5 +447,94 @@ mod tests {
         assert!(!is_established(&conn));
         ensure(&conn).unwrap();
         assert!(is_established(&conn));
+    }
+
+    /// A ledger as the base batch alone made it, before any migration: what
+    /// every installed ledger looked like at version 0.
+    fn version_zero_ledger() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 0);
+        conn
+    }
+
+    #[test]
+    fn a_fresh_file_lands_at_the_latest_version() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), latest());
+    }
+
+    #[test]
+    fn a_version_zero_ledger_is_brought_to_the_latest_version() {
+        let conn = version_zero_ledger();
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), latest());
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), latest(), "twice is a no-op");
+    }
+
+    fn add_marker(conn: &Connection) -> Result<()> {
+        add_column_if_missing(conn, "insights", "marker", "TEXT")
+    }
+
+    fn add_second_marker(conn: &Connection) -> Result<()> {
+        add_column_if_missing(conn, "insights", "second_marker", "TEXT")
+    }
+
+    fn fails(_: &Connection) -> Result<()> {
+        anyhow::bail!("this migration does not apply")
+    }
+
+    fn columns(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info(?1)")
+            .unwrap();
+        stmt.query_map([table], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn only_the_migrations_above_the_recorded_version_run_and_each_is_recorded() {
+        let conn = version_zero_ledger();
+        let list: &[Migration] = &[(1, "marker", add_marker), (2, "second", add_second_marker)];
+        migrate(&conn, list).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 2);
+        let cols = columns(&conn, "insights");
+        assert!(cols.contains(&"marker".to_string()));
+        assert!(cols.contains(&"second_marker".to_string()));
+
+        // Running the same list again applies nothing: the version says so.
+        migrate(&conn, list).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 2);
+        assert_eq!(columns(&conn, "insights").len(), cols.len());
+    }
+
+    #[test]
+    fn a_failing_migration_leaves_the_version_where_it_was() {
+        let conn = version_zero_ledger();
+        let list: &[Migration] = &[(1, "marker", add_marker), (2, "broken", fails)];
+        let err = migrate(&conn, list).unwrap_err().to_string();
+        assert!(err.contains("migration 2 (broken)"), "{err}");
+        assert_eq!(
+            user_version(&conn).unwrap(),
+            1,
+            "the one that applied is recorded; the one that failed is not"
+        );
+        assert!(columns(&conn, "insights").contains(&"marker".to_string()));
+    }
+
+    #[test]
+    fn adding_a_column_an_older_engine_already_has_changes_nothing() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (id INTEGER, embedding BLOB)")
+            .unwrap();
+        add_column_if_missing(&conn, "t", "embedding", "BLOB").unwrap();
+        add_column_if_missing(&conn, "t", "embedding", "BLOB").unwrap();
+        assert_eq!(columns(&conn, "t"), vec!["id", "embedding"]);
+        add_column_if_missing(&conn, "t", "origin", "TEXT NOT NULL DEFAULT 'ledger'").unwrap();
+        assert_eq!(columns(&conn, "t"), vec!["id", "embedding", "origin"]);
     }
 }
