@@ -434,7 +434,7 @@ const STOPWORDS: &[&str] = &[
 /// that would leave nothing, in which case the unfiltered terms stand so a
 /// query made only of stopwords still searches. Distinct by lowercase form,
 /// first spelling kept.
-fn query_terms(query: &str) -> Vec<String> {
+pub fn query_terms(query: &str) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     for t in query
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')

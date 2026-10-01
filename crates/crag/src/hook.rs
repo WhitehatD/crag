@@ -32,7 +32,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Preview budget for a note whose type carries no special weight.
-const DEFAULT_PREVIEW_CHARS: usize = 240;
+const DEFAULT_PREVIEW_CHARS: usize = 400;
 
 /// Preview budget for a process correction (feedback/principle). This is the
 /// class where a stub is dangerous — the operative detail (the exact
@@ -1036,33 +1036,81 @@ fn reconcile_via_daemon(
     })
 }
 
-/// What is worth putting in front of the agent, given what it just asked.
 /// Render one delivered note as a line of the "crag remembers" preview.
 ///
-/// A truncated preview is where the failure lives: the elided region is
+/// A cut preview is where the failure lives: the elided region is
 /// disproportionately likely to hold the operative instruction of a process
-/// note (the exact command, the flag, the precise condition), and a bare
-/// cutoff gives no signal that anything was cut — an agent then has nothing
-/// telling it the stub might not be the whole rule. Two mitigations, not
-/// one: a wider budget alone still cuts eventually, and a marker alone still
-/// shows a stub as if it were complete. Process corrections (feedback /
-/// principle) get a wider budget, AND every cut, at any budget, says so.
+/// note, and a bare cutoff gives no signal that anything was cut. So the
+/// excerpt ends at a sentence boundary ([`excerpt`]), process corrections
+/// (feedback / principle) get a wider budget, and every cut says so and
+/// names the call that returns the whole note.
 fn preview_line(id: i64, project: Option<&str>, note_type: &str, content: &str) -> String {
     let budget = match note_type {
         "feedback" | "principle" => OPERATIVE_PREVIEW_CHARS,
         _ => DEFAULT_PREVIEW_CHARS,
     };
-    let total = content.chars().count();
-    let head: String = content.chars().take(budget).collect();
+    let head = excerpt(content, budget);
     let scope = project.map(|p| format!("{p}/")).unwrap_or_default();
     let mut line = format!("  [{scope}#{id}] {head}");
-    if total > budget {
+    if head.len() < content.trim_end().len() {
+        let total = content.chars().count();
+        let query = pointer_words(content);
+        let project = project
+            .map(|p| format!(", project=\"{p}\""))
+            .unwrap_or_default();
         line.push_str(&format!(
-            " [TRUNCATED — {total} chars total; recall a phrase from it for note #{id} in full before acting on or citing it]"
+            " [cut — {total} chars; read the rest before acting on it: \
+             recall(query=\"{query}\"{project})]"
         ));
     }
     line.push('\n');
     line
+}
+
+/// `content` whole when it fits in `budget` chars, else cut at the last
+/// sentence boundary — `. `, `! `, `? ` (the mark kept) or a newline — that
+/// ends within the budget; with none, at the last whitespace; with no
+/// whitespace either, at the budget. Never mid-word unless a single word is
+/// longer than the budget.
+fn excerpt(content: &str, budget: usize) -> &str {
+    let content = content.trim_end();
+    let end = content
+        .char_indices()
+        .nth(budget)
+        .map_or(content.len(), |(i, _)| i);
+    if end == content.len() {
+        return content;
+    }
+    let window = &content[..end];
+    // A mark is a boundary when whitespace follows it, and that whitespace
+    // may be the first char past the window.
+    let next = content[end..].chars().next();
+    let mut cut = None;
+    for (i, c) in window.char_indices() {
+        let after = window[i + c.len_utf8()..].chars().next().or(next);
+        match c {
+            '\n' => cut = Some(i),
+            '.' | '!' | '?' if after.is_some_and(char::is_whitespace) => {
+                cut = Some(i + c.len_utf8())
+            }
+            _ => {}
+        }
+    }
+    let cut = cut
+        .filter(|&i| i > 0)
+        .or_else(|| window.rfind(char::is_whitespace).filter(|&i| i > 0))
+        .unwrap_or(end);
+    content[..cut].trim_end()
+}
+
+/// The first five significant words of a note, as a query that recalls it:
+/// stopwords and one-letter words dropped ([`crag_core::recall::query_terms`]).
+fn pointer_words(content: &str) -> String {
+    crag_core::recall::query_terms(content)
+        .into_iter()
+        .take(5)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn prompt(
@@ -1796,50 +1844,73 @@ mod tests {
     }
 
     #[test]
-    fn a_preview_under_budget_carries_no_truncation_marker() {
+    fn a_preview_under_budget_is_whole_and_carries_no_pointer() {
         let line = preview_line(1, Some("crag"), "decision", "short story");
-        assert!(line.contains("short story"));
-        assert!(!line.contains("TRUNCATED"));
+        assert_eq!(line, "  [crag/#1] short story\n");
     }
 
     #[test]
-    fn an_ordinary_note_over_budget_is_cut_and_says_so() {
-        let content = "x".repeat(DEFAULT_PREVIEW_CHARS + 50);
-        let line = preview_line(2, None, "decision", &content);
-        assert!(line.contains("TRUNCATED"));
-        assert!(line.contains("recall a phrase from it for note #2 in full"));
-        // The rendered head is bounded to the ordinary budget, not the wider one.
-        let head_len = line
-            .split('[')
-            .nth(1)
-            .unwrap()
-            .split(']')
-            .nth(1)
-            .unwrap()
-            .split(" [TRUNCATED")
-            .next()
-            .unwrap()
-            .trim()
-            .chars()
-            .count();
-        assert_eq!(head_len, DEFAULT_PREVIEW_CHARS);
+    fn an_excerpt_ends_at_the_last_sentence_boundary_within_the_budget() {
+        let text = "One two. Three four! Five six? Seven eight nine";
+        // Budget 30 reaches into "Seven eight": the last boundary is `? `.
+        assert_eq!(excerpt(text, 30), "One two. Three four! Five six?");
+        // A boundary whose space is the first char past the budget counts.
+        assert_eq!(excerpt(text, 8), "One two.");
+        // A newline is a boundary.
+        assert_eq!(excerpt("first line\nsecond line", 15), "first line");
+        // A dot inside a word is not a boundary: `v1.2` is never cut after.
+        assert_eq!(excerpt("see crag v1.2 for this", 12), "see crag");
+        // No boundary at all: the last whitespace, never mid-word.
+        assert_eq!(excerpt("alpha beta gamma delta", 13), "alpha beta");
+        // One word longer than the budget: cut at the budget.
+        assert_eq!(excerpt("abcdefghij", 4), "abcd");
+        // Whole when it fits.
+        assert_eq!(excerpt("fits. ", 10), "fits.");
+    }
+
+    #[test]
+    fn an_ordinary_note_over_budget_is_cut_at_a_sentence_and_points_at_itself() {
+        // 380 chars of one sentence, then a second that crosses 400.
+        let first = format!(
+            "The daemon binds loopback only, {}.",
+            "always ".repeat(49).trim_end()
+        );
+        assert_eq!(first.chars().count(), 375);
+        let content =
+            format!("{first} Its port is 8786, and nothing outside this machine reads it.");
+        let total = content.chars().count();
+        assert_eq!(
+            preview_line(2, Some("crag"), "decision", &content),
+            format!(
+                "  [crag/#2] {first} [cut — {total} chars; read the rest before acting on \
+                 it: recall(query=\"daemon binds loopback only always\", project=\"crag\")]\n"
+            )
+        );
+        // Without a project the pointer names none.
+        assert!(preview_line(3, None, "decision", &content)
+            .ends_with("recall(query=\"daemon binds loopback only always\")]\n"));
+    }
+
+    #[test]
+    fn a_pointer_is_the_first_five_significant_words() {
+        assert_eq!(
+            pointer_words("The wave-1 merge: it is what moved the trust rule into record.rs."),
+            "wave-1 merge moved trust rule"
+        );
     }
 
     #[test]
     fn a_process_correction_gets_the_wider_budget_before_it_is_marked_cut() {
         // A correction's operative instruction is often past the default
         // budget. A feedback note of this length renders whole, unmarked.
-        let content = "x".repeat(DEFAULT_PREVIEW_CHARS + 50);
-        let feedback_line = preview_line(3, None, "feedback", &content);
-        assert!(!feedback_line.contains("TRUNCATED"));
-
-        let principle_line = preview_line(4, None, "principle", &content);
-        assert!(!principle_line.contains("TRUNCATED"));
+        let content = "word ".repeat(DEFAULT_PREVIEW_CHARS / 5 + 50);
+        assert!(!preview_line(3, None, "feedback", &content).contains("[cut"));
+        assert!(!preview_line(4, None, "principle", &content).contains("[cut"));
+        assert!(preview_line(5, None, "decision", &content).contains("[cut"));
 
         // But even a process correction is marked once it exceeds ITS budget.
-        let long_content = "x".repeat(OPERATIVE_PREVIEW_CHARS + 50);
-        let cut_feedback = preview_line(5, None, "feedback", &long_content);
-        assert!(cut_feedback.contains("TRUNCATED"));
+        let long_content = "word ".repeat(OPERATIVE_PREVIEW_CHARS / 5 + 50);
+        assert!(preview_line(5, None, "feedback", &long_content).contains("[cut"));
     }
 
     /// A ledger of its own per test, same pattern as store/mod.rs's tests: tests
