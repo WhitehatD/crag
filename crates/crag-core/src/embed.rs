@@ -1,0 +1,966 @@
+//! Recall by meaning as well as by words.
+//!
+//! Every ledger source's story (with its tags) is turned into one vector by a
+//! local embedding model and kept in `source_embeddings`. A recall embeds the
+//! query, takes the stored vectors nearest to it by cosine, and fuses that
+//! list with the full-text ranking by reciprocal rank (RRF). A note found by
+//! either list can be returned; a note found by both ranks highest.
+//!
+//! The model is optional twice over. A build without the `embed` feature has
+//! no model at all, and a build with it may still find none — offline on
+//! first run, the files cannot be fetched. In both cases recall is the
+//! full-text ranking alone and says so: [`Ranking::Fts`].
+//!
+//! Vectors are stored little-endian `f32`, normalised to unit length, so the
+//! cosine of two of them is their dot product.
+
+use crate::notes::{self, Hit};
+use anyhow::{bail, Result};
+use rusqlite::{params, Connection};
+use std::collections::HashMap;
+use std::sync::RwLock;
+
+/// The model whose vectors this build writes and reads. A stored row naming
+/// any other model is treated as missing and embedded again.
+pub const MODEL: &str = "BAAI/bge-small-en-v1.5";
+
+/// Length of one [`MODEL`] vector.
+pub const DIMS: usize = 384;
+
+/// How many candidates each list contributes before fusion.
+pub const LIST: usize = 50;
+
+/// The RRF constant: a note at rank `r` in one list contributes
+/// `1 / (RRF_K + r)`, ranks counted from 1.
+pub const RRF_K: f64 = 60.0;
+
+/// The relevance floor: the least cosine similarity at which a [`MODEL`]
+/// vector counts as on topic for a query.
+///
+/// A query always has nearest neighbours, however unrelated, and full-text
+/// coverage cannot say "nothing matches" either (a long note contains most
+/// ordinary words), so recall needs a floor the model itself supplies. It is
+/// on cosine similarity rather than on the fused score because a fused score
+/// is made of ranks: the first hit of a junk list scores exactly what the
+/// first hit of a good list does.
+///
+/// Measured with [`MODEL`] on a copy of a real ledger (3.7K notes), see
+/// `bench_on_a_copy_of_a_real_ledger`: the best note for an unrelated or
+/// nonsense query scored at most 0.626 (gibberish, which the model embeds as
+/// a generic vector), while the intended note of each of 20 real questions
+/// scored 0.634 to 0.851. 0.63 sits in that gap, which is narrow: a real
+/// question whose best note is a loose fit can fall under it.
+pub const MIN_SIMILARITY: f32 = 0.63;
+
+/// How many sources the backfill embeds per batch.
+pub const BACKFILL_BATCH: usize = 64;
+
+/// Which rankings a recall used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ranking {
+    /// Full-text only: no model, or no stored vectors yet.
+    Fts,
+    /// Full-text and cosine, fused.
+    FtsEmbed,
+}
+
+impl Ranking {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Ranking::Fts => "fts",
+            Ranking::FtsEmbed => "fts+embed",
+        }
+    }
+}
+
+/// Something that turns text into vectors.
+pub trait TextEmbedder: Send + Sync {
+    /// The model's name, as stored in `source_embeddings.model`.
+    fn model(&self) -> &str;
+    /// The relevance floor (see [`MIN_SIMILARITY`]). A property of the
+    /// model: each spreads unrelated texts over a different range.
+    fn min_similarity(&self) -> f32 {
+        MIN_SIMILARITY
+    }
+    /// One vector per stored text.
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+    /// The vector for a query. A model trained with a query instruction
+    /// prepends it here.
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        let mut v = self.embed(&[query.to_string()])?;
+        v.pop()
+            .ok_or_else(|| anyhow::anyhow!("the model returned no vector"))
+    }
+}
+
+/// The text a source is embedded from: its tags, then its story.
+pub fn text_of(content: &str, tags: Option<&str>) -> String {
+    match tags.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("{t}\n{content}"),
+        None => content.to_string(),
+    }
+}
+
+/// Scale a vector to unit length. A zero vector stays zero.
+pub fn normalise(mut v: Vec<f32>) -> Vec<f32> {
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        v.iter_mut().for_each(|x| *x /= norm);
+    }
+    v
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn encode(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn decode(blob: &[u8]) -> Vec<f32> {
+    blob.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// A model, and every stored vector it wrote, held in memory.
+///
+/// The vectors are loaded once per process ([`Semantic::load`]) and kept in
+/// step by [`Semantic::put`] on every write, so a recall never reads the
+/// table.
+pub struct Semantic {
+    embedder: Box<dyn TextEmbedder>,
+    vectors: RwLock<HashMap<i64, Vec<f32>>>,
+}
+
+impl Semantic {
+    pub fn new(embedder: Box<dyn TextEmbedder>) -> Self {
+        Semantic {
+            embedder,
+            vectors: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// The real model, fetched into `cache_dir` on first use and read from
+    /// there after. `Err` when it cannot be had — offline on a first run.
+    #[cfg(feature = "embed")]
+    pub fn open(cache_dir: &std::path::Path) -> Result<Self> {
+        Ok(Self::new(Box::new(bge::Bge::load(cache_dir)?)))
+    }
+
+    /// Built without the `embed` feature: there is no model to open.
+    #[cfg(not(feature = "embed"))]
+    pub fn open(_cache_dir: &std::path::Path) -> Result<Self> {
+        bail!("this crag was built without the `embed` feature")
+    }
+
+    pub fn model(&self) -> &str {
+        self.embedder.model()
+    }
+
+    /// How many sources have a vector in memory.
+    pub fn len(&self) -> usize {
+        self.vectors.read().unwrap().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Read every stored vector this model wrote. Returns how many.
+    pub fn load(&self, conn: &Connection) -> Result<usize> {
+        let mut stmt = conn.prepare(
+            "SELECT source_id, vector FROM source_embeddings WHERE model = ?1 AND dims = ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![self.model(), DIMS as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut map = self.vectors.write().unwrap();
+        for (id, blob) in rows {
+            map.insert(id, decode(&blob));
+        }
+        Ok(map.len())
+    }
+
+    /// Hold `vector` as `source_id`'s, in memory only.
+    pub fn put(&self, source_id: i64, vector: Vec<f32>) {
+        self.vectors.write().unwrap().insert(source_id, vector);
+    }
+
+    /// Normalised vectors for `texts`, each checked for length.
+    pub fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        let out = self.embedder.embed(texts)?;
+        if out.len() != texts.len() {
+            bail!("{} texts gave {} vectors", texts.len(), out.len());
+        }
+        out.into_iter().map(checked).collect()
+    }
+
+    /// The normalised vector for a query.
+    pub fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        checked(self.embedder.embed_query(query)?)
+    }
+
+    /// Every source with a vector, by cosine to `query`, best first, at most `n`.
+    fn nearest(&self, query: &[f32], n: usize) -> Vec<(i64, f32)> {
+        let map = self.vectors.read().unwrap();
+        let mut all: Vec<(i64, f32)> = map.iter().map(|(id, v)| (*id, dot(query, v))).collect();
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
+        all.truncate(n);
+        all
+    }
+
+    fn similarity(&self, query: &[f32], source_id: i64) -> Option<f32> {
+        self.vectors
+            .read()
+            .unwrap()
+            .get(&source_id)
+            .map(|v| dot(query, v))
+    }
+}
+
+fn checked(v: Vec<f32>) -> Result<Vec<f32>> {
+    if v.len() != DIMS {
+        bail!("the model returned a {}-long vector, not {DIMS}", v.len());
+    }
+    Ok(normalise(v))
+}
+
+/// Write one source's vector, replacing any it had.
+pub fn store(conn: &Connection, source_id: i64, model: &str, vector: &[f32]) -> Result<()> {
+    conn.execute(
+        "INSERT INTO source_embeddings (source_id, model, dims, vector, at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(source_id) DO UPDATE
+            SET model = excluded.model, dims = excluded.dims,
+                vector = excluded.vector, at = excluded.at",
+        params![
+            source_id,
+            model,
+            vector.len() as i64,
+            encode(vector),
+            crate::record::utcnow_iso()
+        ],
+    )?;
+    Ok(())
+}
+
+/// One source waiting for a vector.
+pub struct Pending {
+    pub id: i64,
+    pub text: String,
+}
+
+/// Up to `limit` recallable ledger sources with no vector from `model`,
+/// newest first.
+pub fn pending(conn: &Connection, model: &str, limit: usize) -> Result<Vec<Pending>> {
+    let mut stmt = conn.prepare(
+        "SELECT i.id, i.content, i.tags
+           FROM insights i
+           LEFT JOIN source_embeddings e ON e.source_id = i.id
+          WHERE i.origin = 'ledger'
+            AND i.content <> ''
+            AND i.status = 'active'
+            AND i.superseded_by IS NULL
+            AND (e.source_id IS NULL OR e.model <> ?1)
+          ORDER BY i.id DESC
+          LIMIT ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![model, limit as i64], |r| {
+            Ok(Pending {
+                id: r.get(0)?,
+                text: text_of(
+                    &r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?.as_deref(),
+                ),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Embed one batch of pending sources. No connection is involved: this is the
+/// slow part, and it runs without any lock held.
+///
+/// Texts go to the model shortest first: it pads each chunk to its longest
+/// text, so chunks of alike length waste the least.
+pub fn embed_batch(sem: &Semantic, batch: &[Pending]) -> Result<Vec<(i64, Vec<f32>)>> {
+    let mut order: Vec<&Pending> = batch.iter().collect();
+    order.sort_by_key(|p| p.text.len());
+    let texts: Vec<String> = order.iter().map(|p| p.text.clone()).collect();
+    let vectors = sem.embed(&texts)?;
+    Ok(order.iter().map(|p| p.id).zip(vectors).collect())
+}
+
+/// Write a batch of vectors in one transaction, then hold them in memory.
+pub fn store_batch(conn: &Connection, sem: &Semantic, rows: Vec<(i64, Vec<f32>)>) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    for (id, v) in &rows {
+        store(&tx, *id, sem.model(), v)?;
+    }
+    tx.commit()?;
+    for (id, v) in rows {
+        sem.put(id, v);
+    }
+    Ok(())
+}
+
+/// Embed every pending source through one connection, a batch at a time.
+/// Returns how many were embedded. For a caller that owns its connection
+/// outright; the daemon interleaves the same three steps with its lock.
+pub fn backfill(conn: &Connection, sem: &Semantic) -> Result<usize> {
+    let mut done = 0;
+    loop {
+        let batch = pending(conn, sem.model(), BACKFILL_BATCH)?;
+        if batch.is_empty() {
+            return Ok(done);
+        }
+        done += batch.len();
+        let rows = embed_batch(sem, &batch)?;
+        store_batch(conn, sem, rows)?;
+    }
+}
+
+/// A recall's hits and the ranking that produced them.
+pub struct Recalled {
+    pub hits: Vec<Hit>,
+    pub ranking: Ranking,
+}
+
+/// Ask what is known about something.
+///
+/// With a model and a query vector (`meaning`): the full-text top [`LIST`]
+/// and the cosine top [`LIST`] are each cut to the notes the model finds on
+/// topic (similarity at or above [`TextEmbedder::min_similarity`]; a note
+/// with no vector yet is judged by words alone and stays), then fused by
+/// reciprocal rank, best first, at most `limit`. A query nothing in the
+/// ledger is about therefore returns nothing. Without a model — or with no
+/// stored vectors yet — this is [`notes::recall`] exactly, and says
+/// [`Ranking::Fts`].
+///
+/// Each hit's `score`, `matched` and `terms` are its full-text coverage
+/// either way, so a caller filtering on coverage filters the same thing.
+pub fn recall(
+    conn: &Connection,
+    meaning: Option<(&Semantic, &[f32])>,
+    query: &str,
+    project: Option<&str>,
+    limit: usize,
+) -> Result<Recalled> {
+    let Some((sem, qv)) = meaning.filter(|(s, _)| !s.is_empty()) else {
+        return Ok(Recalled {
+            hits: notes::recall(conn, query, project, limit)?,
+            ranking: Ranking::Fts,
+        });
+    };
+    if limit == 0 {
+        return Ok(Recalled {
+            hits: Vec::new(),
+            ranking: Ranking::FtsEmbed,
+        });
+    }
+    let project = project.filter(|p| !p.is_empty());
+    let floor = sem.embedder.min_similarity();
+
+    // Words: the full-text candidates the model does not rule out.
+    let mut words = notes::ranked(conn, query, project, LIST * 4, LIST * 4)?;
+    for h in &mut words {
+        h.similarity = sem.similarity(qv, h.id);
+    }
+    words.retain(|h| h.similarity.is_none_or(|s| s >= floor));
+    words.truncate(LIST);
+
+    // Meaning: the nearest vectors on topic, then only those recall may
+    // return (active, current, in scope), then the first LIST of them.
+    let near: Vec<(i64, f32)> = sem
+        .nearest(qv, LIST * 20)
+        .into_iter()
+        .filter(|(_, s)| *s >= floor)
+        .collect();
+    let mut eligible = recallable(conn, query, &near, project)?;
+    let near: Vec<(i64, f32)> = near
+        .into_iter()
+        .filter(|(id, _)| eligible.contains_key(id))
+        .take(LIST)
+        .collect();
+
+    let mut fused: HashMap<i64, f64> = HashMap::new();
+    for (rank, h) in words.iter().enumerate() {
+        *fused.entry(h.id).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+    }
+    for (rank, (id, _)) in near.iter().enumerate() {
+        *fused.entry(*id).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+    }
+
+    let mut hits: Vec<Hit> = words;
+    for (id, similarity) in &near {
+        if hits.iter().any(|h| h.id == *id) {
+            continue;
+        }
+        if let Some(mut h) = eligible.remove(id) {
+            h.similarity = Some(*similarity);
+            hits.push(h);
+        }
+    }
+    for h in &mut hits {
+        h.fused = fused.get(&h.id).copied();
+    }
+    hits.sort_by(|a, b| {
+        b.fused
+            .unwrap_or(0.0)
+            .total_cmp(&a.fused.unwrap_or(0.0))
+            .then(b.score.total_cmp(&a.score))
+            .then(b.id.cmp(&a.id))
+    });
+    hits.truncate(limit);
+    Ok(Recalled {
+        hits,
+        ranking: Ranking::FtsEmbed,
+    })
+}
+
+/// The notes among `candidates` that recall may return — active, not
+/// superseded, in `project` or in none — as hits scored by coverage of `query`.
+fn recallable(
+    conn: &Connection,
+    query: &str,
+    candidates: &[(i64, f32)],
+    project: Option<&str>,
+) -> Result<HashMap<i64, Hit>> {
+    if candidates.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let marks = vec!["?"; candidates.len()].join(",");
+    let sql = format!(
+        "SELECT id, project, type, content, tags FROM insights
+          WHERE id IN ({marks})
+            AND status = 'active'
+            AND superseded_by IS NULL
+            AND (?{n} IS NULL OR project = ?{n} OR project IS NULL)",
+        n = candidates.len() + 1
+    );
+    let mut args: Vec<rusqlite::types::Value> = candidates
+        .iter()
+        .map(|(id, _)| rusqlite::types::Value::Integer(*id))
+        .collect();
+    args.push(match project {
+        Some(p) => rusqlite::types::Value::Text(p.to_string()),
+        None => rusqlite::types::Value::Null,
+    });
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, project, note_type, content, tags)| {
+            (
+                id,
+                notes::hit_of(query, id, project, note_type, content, tags),
+            )
+        })
+        .collect())
+}
+
+/// A model-free embedder: each word of three or more characters lands on one
+/// of [`DIMS`] axes by hash, so texts sharing words point the same way and
+/// texts sharing none are orthogonal. It ranks by shared words, not meaning;
+/// it exists so recall's fusion can be exercised without loading a model.
+pub struct Hashed;
+
+impl TextEmbedder for Hashed {
+    fn model(&self) -> &str {
+        "crag/hashed-words"
+    }
+    fn min_similarity(&self) -> f32 {
+        0.3
+    }
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        Ok(texts
+            .iter()
+            .map(|t| {
+                let mut v = vec![0.0f32; DIMS];
+                for w in t
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| w.len() > 2)
+                {
+                    let h = w
+                        .to_lowercase()
+                        .bytes()
+                        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+                        });
+                    v[(h % DIMS as u64) as usize] += 1.0;
+                }
+                v
+            })
+            .collect())
+    }
+}
+
+#[cfg(feature = "embed")]
+mod bge {
+    use super::{TextEmbedder, MODEL};
+    use anyhow::Result;
+    use std::sync::Mutex;
+
+    /// The instruction BGE v1.5 was trained to read before a short query
+    /// that looks for passages.
+    const QUERY_INSTRUCTION: &str = "Represent this sentence for searching relevant passages: ";
+
+    /// Texts per inference call. A recall waiting on the model waits for at
+    /// most one of these.
+    const CHUNK: usize = 8;
+
+    /// [`MODEL`] through ONNX Runtime.
+    pub struct Bge(Mutex<fastembed::TextEmbedding>);
+
+    impl Bge {
+        pub fn load(cache_dir: &std::path::Path) -> Result<Self> {
+            let options = fastembed::TextInitOptions::new(fastembed::EmbeddingModel::BGESmallENV15)
+                .with_cache_dir(cache_dir.to_path_buf())
+                .with_show_download_progress(false);
+            Ok(Bge(Mutex::new(fastembed::TextEmbedding::try_new(options)?)))
+        }
+    }
+
+    impl TextEmbedder for Bge {
+        fn model(&self) -> &str {
+            MODEL
+        }
+
+        /// One chunk at a time, taking the model's lock per chunk, so a
+        /// query arriving during a long batch is answered between chunks.
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            let mut out = Vec::with_capacity(texts.len());
+            for chunk in texts.chunks(CHUNK) {
+                let mut model = self.0.lock().unwrap();
+                out.extend(model.embed(chunk, Some(CHUNK))?);
+            }
+            Ok(out)
+        }
+
+        fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+            let mut model = self.0.lock().unwrap();
+            let mut v = model.embed([format!("{QUERY_INSTRUCTION}{query}")], Some(1))?;
+            v.pop()
+                .ok_or_else(|| anyhow::anyhow!("the model returned no vector"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ledger() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::ensure(&conn).unwrap();
+        conn
+    }
+
+    fn note(conn: &Connection, story: &str, tags: Option<&str>) -> i64 {
+        notes::save_note(conn, story, Some("crag"), "decision", tags, None).unwrap()
+    }
+
+    #[test]
+    fn a_vector_round_trips_through_its_blob() {
+        let v = normalise(vec![3.0, 4.0]);
+        assert_eq!(decode(&encode(&v)), v);
+        assert_eq!(v, vec![0.6, 0.8]);
+    }
+
+    #[test]
+    fn backfill_embeds_every_recallable_note_once() {
+        let conn = ledger();
+        let a = note(&conn, "the daemon binds loopback", Some("network"));
+        let b = note(&conn, "the ledger is one sqlite file", None);
+        let old = note(&conn, "an old story", None);
+        notes::save_note(
+            &conn,
+            "a new story",
+            Some("crag"),
+            "decision",
+            None,
+            Some(old),
+        )
+        .unwrap();
+        let sem = Semantic::new(Box::new(Hashed));
+
+        let n = backfill(&conn, &sem).unwrap();
+        assert_eq!(n, 3, "the superseded note is not embedded");
+        assert_eq!(sem.len(), 3);
+        let stored: i64 = conn
+            .query_row("SELECT COUNT(*) FROM source_embeddings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, 3);
+        assert_eq!(
+            backfill(&conn, &sem).unwrap(),
+            0,
+            "nothing is pending twice"
+        );
+
+        let fresh = Semantic::new(Box::new(Hashed));
+        assert_eq!(
+            fresh.load(&conn).unwrap(),
+            3,
+            "a new process reads them back"
+        );
+        assert!(
+            fresh
+                .similarity(&fresh.embed_query("loopback").unwrap(), a)
+                .unwrap()
+                > 0.0
+        );
+        assert_eq!(
+            fresh.similarity(&fresh.embed_query("loopback").unwrap(), b),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn a_vector_from_another_model_is_pending_again() {
+        let conn = ledger();
+        let id = note(&conn, "the daemon binds loopback", None);
+        store(&conn, id, "some/other-model", &[1.0; DIMS]).unwrap();
+        let pending = pending(&conn, Hashed.model(), 10).unwrap();
+        assert_eq!(pending.iter().map(|p| p.id).collect::<Vec<_>>(), vec![id]);
+        assert!(Semantic::new(Box::new(Hashed)).load(&conn).unwrap() == 0);
+    }
+
+    fn embedded(conn: &Connection) -> Semantic {
+        let sem = Semantic::new(Box::new(Hashed));
+        backfill(conn, &sem).unwrap();
+        sem
+    }
+
+    fn ask(conn: &Connection, sem: &Semantic, q: &str) -> Recalled {
+        let qv = sem.embed_query(q).unwrap();
+        recall(conn, Some((sem, &qv)), q, None, 8).unwrap()
+    }
+
+    #[test]
+    fn a_nonsense_query_returns_nothing() {
+        let conn = ledger();
+        note(
+            &conn,
+            "the daemon binds loopback port 8786",
+            Some("network"),
+        );
+        note(&conn, "recall fuses full-text and cosine rankings", None);
+        let sem = embedded(&conn);
+        let r = ask(&conn, &sem, "xqzv plorth wimble");
+        assert_eq!(r.ranking, Ranking::FtsEmbed);
+        assert!(
+            r.hits.is_empty(),
+            "{:?}",
+            r.hits.iter().map(|h| h.id).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_real_query_finds_its_note_by_both_rankings() {
+        let conn = ledger();
+        let port = note(
+            &conn,
+            "the daemon binds loopback port 8786",
+            Some("network"),
+        );
+        note(&conn, "recall fuses full-text and cosine rankings", None);
+        let sem = embedded(&conn);
+        let r = ask(&conn, &sem, "which port does the daemon bind");
+        assert_eq!(r.hits[0].id, port);
+        let h = &r.hits[0];
+        assert!(h.similarity.unwrap() > Hashed.min_similarity());
+        assert!(
+            h.fused.unwrap() > 1.0 / (RRF_K + 1.0),
+            "found by both lists"
+        );
+    }
+
+    #[test]
+    fn a_note_found_by_meaning_alone_is_returned_with_zero_coverage() {
+        // The query vector and the query text are passed separately, so a
+        // vector near the note with text the index cannot match stands for a
+        // query that means the note without using its words.
+        let conn = ledger();
+        let id = note(&conn, "daemons bind loopback", Some("networking"));
+        let sem = embedded(&conn);
+        let qv = sem.embed_query("networking daemons loopback").unwrap();
+        let r = recall(&conn, Some((&sem, &qv)), "zzzz", None, 8).unwrap();
+        assert_eq!(r.hits.len(), 1);
+        assert_eq!(r.hits[0].id, id);
+        assert_eq!(r.hits[0].matched, 0);
+    }
+
+    #[test]
+    fn a_word_match_the_model_finds_off_topic_is_dropped() {
+        // One shared word in a long note: full-text finds it, the model puts
+        // it below the floor, so recall returns nothing rather than a hit
+        // that merely contains the word.
+        let conn = ledger();
+        note(
+            &conn,
+            "daemon alpha bravo charlie delta echo foxtrot golf hotel india juliet              kilo lima mike november oscar papa quebec romeo sierra tango",
+            None,
+        );
+        let sem = embedded(&conn);
+        assert_eq!(notes::recall(&conn, "daemon", None, 8).unwrap().len(), 1);
+        let r = ask(&conn, &sem, "daemon");
+        assert!(
+            r.hits.is_empty(),
+            "{:?}",
+            r.hits.iter().map(|h| h.similarity).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn without_vectors_recall_is_full_text_and_says_so() {
+        let conn = ledger();
+        let id = note(&conn, "the daemon binds loopback", None);
+        let r = recall(&conn, None, "daemon loopback", None, 8).unwrap();
+        assert_eq!(r.ranking, Ranking::Fts);
+        assert_eq!(r.hits[0].id, id);
+
+        let empty = Semantic::new(Box::new(Hashed));
+        let qv = empty.embed_query("daemon").unwrap();
+        let r = recall(&conn, Some((&empty, &qv)), "daemon loopback", None, 8).unwrap();
+        assert_eq!(
+            r.ranking,
+            Ranking::Fts,
+            "a model with no stored vectors yet"
+        );
+    }
+
+    #[test]
+    fn meaning_respects_project_scope_and_supersession() {
+        let conn = ledger();
+        let other = notes::save_note(
+            &conn,
+            "loopback daemon",
+            Some("elsewhere"),
+            "decision",
+            None,
+            None,
+        )
+        .unwrap();
+        let old = note(&conn, "loopback daemon old", None);
+        let sem = embedded(&conn);
+        // Embedded while current; superseded after.
+        let new = notes::save_note(
+            &conn,
+            "bind address",
+            Some("crag"),
+            "decision",
+            None,
+            Some(old),
+        )
+        .unwrap();
+        let qv = sem.embed_query("loopback daemon").unwrap();
+        let r = recall(&conn, Some((&sem, &qv)), "loopback daemon", Some("crag"), 8).unwrap();
+        let ids: Vec<i64> = r.hits.iter().map(|h| h.id).collect();
+        assert!(!ids.contains(&other), "{ids:?}");
+        assert!(!ids.contains(&old), "{ids:?}");
+        let _ = new;
+    }
+
+    /// The measurement behind [`MIN_SIMILARITY`], run by hand against the
+    /// real model.
+    #[cfg(feature = "embed")]
+    mod bench {
+        use super::*;
+
+        /// Twenty questions a person might ask, each written from the topic of
+        /// one note in a real ledger — in ordinary words, not the note's tags.
+        const BENCH: [(i64, &str); 20] = [
+            (
+                2370,
+                "forgejo lint job ignoring rules that differ from the settings file",
+            ),
+            (
+                1143,
+                "how do I publish a new university page on the studio domain",
+            ),
+            (
+                2680,
+                "iphone says the calendar profile is duplicated when importing",
+            ),
+            (
+                3959,
+                "how was finding duplicate contacts implemented in the crm",
+            ),
+            (600, "where is the password vault in the crm"),
+            (
+                737,
+                "what happens when an investor clicks the call to action",
+            ),
+            (5150, "is anyone actually using the calendar in production"),
+            (
+                2555,
+                "tests pass on synthetic fixtures but the real thing is wrong",
+            ),
+            (
+                3474,
+                "edit tools write to the wrong directory inside an isolated worktree",
+            ),
+            (654, "mockito error when mixing matchers and plain values"),
+            (
+                1463,
+                "task status values differ between frontend and backend",
+            ),
+            (
+                535,
+                "which audience do access tokens carry for the crm client",
+            ),
+            (2847, "why did the control plane alert fire after a deploy"),
+            (
+                2777,
+                "how was ssh admin access made permanent on the production servers",
+            ),
+            (
+                715,
+                "user cannot bet again after a refund unique constraint",
+            ),
+            (
+                2001,
+                "calendar feed not compliant with the ical standard fixes",
+            ),
+            (
+                3339,
+                "cost limits and choosing model providers for grounding",
+            ),
+            (2806, "moving k3s from flannel to cilium networking"),
+            (
+                3156,
+                "which metrics are real for the metrichost case study on the site",
+            ),
+            (
+                3276,
+                "what are the operators linkedin and contact details for applications",
+            ),
+        ];
+
+        const UNRELATED: [&str; 16] = [
+            "xqzv plorth wimble",
+            "qqq zzz kkk jjj",
+            "asdf ghjk lmno",
+            "blorf snazzle quibbet frondle",
+            "zzxy wvut srqp",
+            "chocolate cake recipe with vanilla frosting",
+            "who won the football match last night",
+            "weather forecast for tomorrow in lisbon",
+            "how many moons does jupiter have",
+            "best way to train a puppy to sit",
+            "capital city of australia",
+            "symptoms of the common cold",
+            "translate good morning into japanese",
+            "how tall is mount everest",
+            "knitting pattern for a wool scarf",
+            "history of the roman empire",
+        ];
+
+        /// The top similarity, how far it stands above the rest (in standard
+        /// deviations), and the gap to the tenth.
+        fn spread(all: &[(i64, f32)]) -> String {
+            let n = all.len() as f32;
+            let mean = all.iter().map(|x| x.1).sum::<f32>() / n;
+            let sd = (all.iter().map(|x| (x.1 - mean).powi(2)).sum::<f32>() / n).sqrt();
+            format!(
+                "top {:.3} mean {mean:.3} sd {sd:.3} z1 {:.2} z10 {:.2} gap1-10 {:.3}",
+                all[0].1,
+                (all[0].1 - mean) / sd,
+                (all[9].1 - mean) / sd,
+                all[0].1 - all[9].1
+            )
+        }
+
+        /// Measures recall on a COPY of a real ledger with the real model.
+        /// `CRAG_BENCH_DB` names the copy (never the live file); `CRAG_MODELS`
+        /// where the model is cached. Prints backfill time, hits@5 for full-text
+        /// alone and fused, each question's rank in both, and the similarities
+        /// that fix [`MIN_SIMILARITY`].
+        #[test]
+        #[ignore]
+        fn bench_on_a_copy_of_a_real_ledger() {
+            let Ok(path) = std::env::var("CRAG_BENCH_DB") else {
+                eprintln!("CRAG_BENCH_DB not set; nothing to measure");
+                return;
+            };
+            let models = std::env::var_os("CRAG_MODELS")
+                .map_or_else(|| std::path::PathBuf::from("target/models"), Into::into);
+            let conn = Connection::open(&path).unwrap();
+            crate::schema::ensure(&conn).unwrap();
+
+            let t = std::time::Instant::now();
+            let sem = Semantic::open(&models).unwrap();
+            eprintln!("model opened in {} ms", t.elapsed().as_millis());
+            sem.load(&conn).unwrap();
+            let before = sem.len();
+            let t = std::time::Instant::now();
+            let n = backfill(&conn, &sem).unwrap();
+            eprintln!(
+                "backfill: {n} sources ({before} already) in {:.1} s",
+                t.elapsed().as_secs_f64()
+            );
+
+            let (mut fts_hits, mut fused_hits) = (0, 0);
+            let (mut fts_rr, mut fused_rr) = (0.0, 0.0);
+            for (id, q) in BENCH {
+                let words = notes::recall(&conn, q, None, 5).unwrap();
+                let fts_rank = words.iter().position(|h| h.id == id);
+                let qv = sem.embed_query(q).unwrap();
+                let fused = recall(&conn, Some((&sem, &qv)), q, None, 5).unwrap();
+                let fused_rank = fused.hits.iter().position(|h| h.id == id);
+                let sim = sem.similarity(&qv, id);
+                fts_hits += usize::from(fts_rank.is_some());
+                fused_hits += usize::from(fused_rank.is_some());
+                fts_rr += fts_rank.map_or(0.0, |r| 1.0 / (r as f64 + 1.0));
+                fused_rr += fused_rank.map_or(0.0, |r| 1.0 / (r as f64 + 1.0));
+                let score = fused_rank.and_then(|r| fused.hits[r].fused);
+                let all = sem.nearest(&qv, usize::MAX);
+                let cos_rank = all.iter().position(|(i, _)| *i == id);
+                eprintln!("       cosine rank {cos_rank:?}  {}", spread(&all));
+                eprintln!(
+                    "{id:>5}  fts {:>4}  fused {:>4}  sim {:>6}  fused-score {:>7}  {q}",
+                    fts_rank.map_or("-".into(), |r| (r + 1).to_string()),
+                    fused_rank.map_or("-".into(), |r| (r + 1).to_string()),
+                    sim.map_or("-".into(), |s| format!("{s:.3}")),
+                    score.map_or("-".into(), |s| format!("{s:.4}")),
+                );
+            }
+            eprintln!("hits@5: fts {fts_hits}/20, fused {fused_hits}/20");
+            eprintln!(
+                "MRR@5: fts {:.3}, fused {:.3}",
+                fts_rr / 20.0,
+                fused_rr / 20.0
+            );
+
+            for q in UNRELATED {
+                let qv = sem.embed_query(q).unwrap();
+                let all = sem.nearest(&qv, usize::MAX);
+                let top = all[0].1;
+                eprintln!("       {}", spread(&all));
+                let r = recall(&conn, Some((&sem, &qv)), q, None, 8).unwrap();
+                let words = notes::recall(&conn, q, None, 8).unwrap();
+                eprintln!(
+                    "unrelated {q:?}: top sim {top:.3}, fused returns {}, fts alone returns {} (best coverage {:.2})",
+                    r.hits.len(),
+                    words.len(),
+                    words.first().map_or(0.0, |h| h.score)
+                );
+            }
+        }
+    }
+}

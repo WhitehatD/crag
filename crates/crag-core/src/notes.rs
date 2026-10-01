@@ -311,17 +311,23 @@ pub struct Hit {
     pub matched: usize,
     /// Distinct query terms searched for, after stopword filtering.
     pub terms: usize,
+    /// Cosine similarity between the query and the note's stored embedding,
+    /// when recall ranked by meaning and the note has one; `None` otherwise.
+    pub similarity: Option<f32>,
+    /// The reciprocal-rank-fusion score when recall fused full-text and
+    /// meaning rankings; `None` for a full-text-only recall.
+    pub fused: Option<f64>,
 }
 
 /// The widest candidate pool drawn from the index before re-ranking by
 /// coverage. Bounds the cost of a large `limit` on a large ledger.
 const RECALL_POOL_CAP: usize = 200;
 
-/// Ask what is known about something.
+/// Ask what is known about something, by words alone.
 ///
-/// Full-text only. The cosine half needs an embedding model, and the whole
-/// point of the free tier is that it works with no model linked — so lexical
-/// ranking is the floor, not a degraded mode.
+/// Full-text only: this is the ranking a process with no embedding model
+/// loaded uses (the prompt hook's fallback when the daemon is down), and the
+/// full-text half of [`crate::embed::recall`].
 ///
 /// Results are ordered by coverage (see [`Hit::score`]), then by bm25 rank.
 /// A pool several times `limit` is drawn from the index first, so the hits
@@ -334,13 +340,25 @@ pub fn recall(
     project: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Hit>> {
+    let pool = limit.saturating_mul(4).min(RECALL_POOL_CAP).max(limit);
+    ranked(conn, query, project, pool, limit)
+}
+
+/// The full-text ranking: `pool` candidates drawn from the index by bm25,
+/// ordered by coverage then bm25, cut to `limit`.
+pub(crate) fn ranked(
+    conn: &Connection,
+    query: &str,
+    project: Option<&str>,
+    pool: usize,
+    limit: usize,
+) -> Result<Vec<Hit>> {
     let terms = query_terms(query);
     if terms.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
     let matchable = fts_query(query);
     let needles: Vec<Vec<String>> = terms.iter().map(|t| tokens(t)).collect();
-    let pool = limit.saturating_mul(4).min(RECALL_POOL_CAP).max(limit);
     // An empty string is never a project name a caller meant to scope to —
     // it is what "no project" looks like once it has passed through a JSON
     // body or a CLI flag with `#[serde(default)]`. The SQL below tests
@@ -387,6 +405,8 @@ pub fn recall(
                 score: matched as f64 / total as f64,
                 matched,
                 terms: total,
+                similarity: None,
+                fused: None,
             };
             (hit, rank)
         })
@@ -477,6 +497,37 @@ fn tokens(text: &str) -> Vec<String> {
         .filter(|t| !t.is_empty())
         .map(str::to_lowercase)
         .collect()
+}
+
+/// One note as a [`Hit`] for `query`, scored by how many of the query's
+/// terms it carries — whether or not the full-text index found it.
+pub(crate) fn hit_of(
+    query: &str,
+    id: i64,
+    project: Option<String>,
+    note_type: String,
+    content: String,
+    tags: Option<String>,
+) -> Hit {
+    let terms = query_terms(query);
+    let needles: Vec<Vec<String>> = terms.iter().map(|t| tokens(t)).collect();
+    let matched = coverage(&needles, &content, tags.as_deref());
+    Hit {
+        id,
+        project,
+        note_type,
+        content,
+        tags,
+        score: if terms.is_empty() {
+            0.0
+        } else {
+            matched as f64 / terms.len() as f64
+        },
+        matched,
+        terms: terms.len(),
+        similarity: None,
+        fused: None,
+    }
 }
 
 /// How many of the query's terms appear in a note's content or tags. A term

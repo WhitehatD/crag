@@ -31,6 +31,20 @@ ureq = { version = "2", features = ["tls", "json"], default-features = false }
 url = "2"
 axum = "0.7"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+# Local sentence embeddings for recall (crag-core's `embed` feature). ONNX
+# Runtime is linked from the prebuilt binaries `ort` downloads at build time,
+# so nothing has to be installed on the machine; the model itself is fetched
+# from Hugging Face on first use and cached under `<crag home>/models`.
+#
+# Pinned to 5.7.0, the newest fastembed on ONNX Runtime 1.22 (`ort` rc.10).
+# From fastembed 5.8 the prebuilt Windows runtime is built with an MSVC
+# standard library newer than 14.43 (VS 2022 17.13) and fails to link there
+# with an unresolved `__std_find_first_of_trivial_pos_1`; raise this pin only
+# together with the toolchain the Windows release job builds on.
+fastembed = { version = "=5.7.0", default-features = false, features = [
+    "hf-hub-rustls-tls",
+    "ort-download-binaries",
+] }
 
 [profile.release]
 # A device-resident binary is downloaded once and started thousands of times:

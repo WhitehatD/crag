@@ -960,7 +960,9 @@ fn prompt(
     let mut out = String::from(if refreshed {
         "crag remembers:\n"
     } else {
-        "crag remembers (daemon down — these were NOT re-checked just now):\n"
+        // The fallback above is `crag_core::recall`, full-text only: no model
+        // is loaded in a hook process, so the ranking is named as such.
+        "crag remembers (daemon down — these were NOT re-checked just now; ranking: fts):\n"
     });
     for h in &hits {
         out.push_str(&preview_line(
