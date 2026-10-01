@@ -4,7 +4,7 @@
 //! A check reads the world and records the reply verbatim. Two things are
 //! derived from what it recorded, and nothing else: whether the world looks as
 //! it did last time ([`reply::State`]), and whether the claim holds
-//! ([`reply::Verdict`]) — a pure function of the latest reading, the check's
+//! ([`verdict::Verdict`]) — a pure function of the latest reading, the check's
 //! kind and its declared polarity ([`spec::Expect`]), the same for every check.
 //! crag reads, or the agent answers and crag keeps the answer.
 //!
@@ -14,10 +14,12 @@
 //! * it never decides a judgment — that is the agent's; crag owns no model
 //! * it never weighs anything: every verdict is the table in THE-LOOP §3
 
-// What a check asks, the text it belongs to, and what one read produced.
+// What a check asks, the text it belongs to, what one read produced, and
+// whether the claim holds of it.
 pub mod reply;
 pub mod source;
 pub mod spec;
+pub mod verdict;
 
 // How crag looks at the world: files, config, git, the past, ports, http,
 // and the tool log a session left behind.
