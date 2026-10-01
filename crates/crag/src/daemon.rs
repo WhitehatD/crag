@@ -617,7 +617,7 @@ async fn save(
         }
     };
 
-    let note_project = crag_core::source::head(&conn, id)
+    let note_project = crag_core::source::head(store.conn(), id)
         .ok()
         .flatten()
         .and_then(|s| s.project);
@@ -708,9 +708,15 @@ async fn save(
         }
     }
 
+    // How many lines of the story a verdict is owed for: what
+    // `propose(source_id)` answers, section by section, for full coverage.
+    let lines_owed = crag_core::source::head(store.conn(), id)
+        .ok()
+        .flatten()
+        .map_or(0, |src| crag_core::instruction::site::lines_owed(&src.text));
     Json(serde_json::json!({
         "ok": true, "source_id": id, "accepted": accepted, "rejected": rejected,
-        "born_failing": born_failing,
+        "born_failing": born_failing, "lines_owed": lines_owed,
     }))
     .into_response()
 }
@@ -867,14 +873,22 @@ async fn recall(
             &session,
         )
         .unwrap_or_default();
-        out.push(serde_json::json!({
+        let mut hit = serde_json::json!({
             "id": h.id, "project": h.project, "type": h.note_type,
             "content": h.content, "tags": h.tags, "score": h.score,
             "matched": h.matched, "terms": h.terms,
             "similarity": h.similarity, "fused": h.fused,
             "dated": h.dated, "superseded_by_newer": h.superseded_by_newer,
             "checks": checks,
-        }));
+        });
+        // Only a note some section of which has been proposed carries
+        // `coverage`: how much of its story has been read line by line.
+        if let Ok(Some(c)) =
+            crag_core::instruction::site::line_coverage(store.conn(), h.id, &h.content)
+        {
+            hit["coverage"] = serde_json::json!(c);
+        }
+        out.push(hit);
     }
     Json(serde_json::json!({ "ok": true, "ranking": ranking.as_str(), "hits": out }))
         .into_response()
@@ -1247,11 +1261,18 @@ fn write_status_block(
 
 #[derive(Deserialize)]
 struct ProposeIn {
-    project: String,
+    /// The project whose instruction files are listed or proposed. Not
+    /// needed with `source_id`: a note knows its project.
+    #[serde(default)]
+    project: Option<String>,
     /// One instruction file. Absent: every instruction file in the project
     /// is listed with its sections.
     #[serde(default)]
     path: Option<String>,
+    /// A note, in place of `path`: its story is split into sections and
+    /// answered line by line exactly like a file's.
+    #[serde(default)]
+    source_id: Option<i64>,
     /// The hash a listing reported for the section these verdicts answer. A
     /// section that has changed since then hashes differently and this call
     /// is refused — verdicts about text nobody is looking at any more would
@@ -1281,6 +1302,18 @@ struct VerdictIn {
     why: Option<String>,
 }
 
+/// What one `propose` call answers: an instruction file in a repository, or
+/// a note's story in the ledger.
+enum Proposing {
+    Repo { root: PathBuf, path: String },
+    Note { id: i64 },
+}
+
+/// What `propose` says about corroborating a note's checks: there is no
+/// commit a line of a story was written in.
+const NOTE_CORROBORATION: &str =
+    "skipped: a note's lines were written in no commit; trust comes from the birth read";
+
 /// THE-LOOP §9's `propose`, in three shapes by what it is given.
 ///
 /// No `path`: the project's instruction files, each file's sections with
@@ -1289,10 +1322,16 @@ struct VerdictIn {
 /// `section`: reconcile that section's verdicts against what the file's
 /// source already carries.
 ///
-/// crag counts, not the caller (§5): the section is re-split from the file on
-/// disk and every line it actually contains must appear among the verdicts,
-/// or nothing is admitted and the missing lines are named. A caller cannot
-/// buy a partial admission by answering only the lines it found interesting.
+/// A `source_id` in place of `path` does the same for a note: its story is
+/// the text, split into sections the same way. For a note, crag answers the
+/// structural lines itself (`propose::unanswered_structural`), skips
+/// corroboration, and writes no status block — nothing on disk holds the
+/// story; its coverage is returned instead.
+///
+/// crag counts, not the caller (§5): the section is re-split from the text
+/// and every line it actually contains must appear among the verdicts, or
+/// nothing is admitted and the missing lines are named. A caller cannot buy
+/// a partial admission by answering only the lines it found interesting.
 async fn propose(
     State(app): State<App>,
     headers: HeaderMap,
@@ -1304,58 +1343,133 @@ async fn propose(
         Err(e) => return fail(e).into_response(),
     };
     let roots = DeviceRoots::load(app.roots.as_deref());
-    let Some(root) = roots.resolve(&store, &body.project) else {
-        return fail(format!(
-            "project {:?} has no known root on this device",
-            body.project
-        ))
-        .into_response();
-    };
-    let (path, section_hash) = match (body.path.as_deref(), body.section.as_deref()) {
-        (None, None) if body.verdicts.is_empty() => {
-            return list_sections(&store, &root, &body.project, None)
+    let (target, text, project, section_hash) = match body.source_id {
+        Some(_) if body.path.is_some() => {
+            return fail("give a path for an instruction file or a source_id for a note, not both")
+                .into_response()
         }
-        (Some(path), None) if body.verdicts.is_empty() => {
-            return list_sections(&store, &root, &body.project, Some(path))
+        Some(id) => {
+            let src = match crag_core::source::head(store.conn(), id) {
+                Ok(Some(src)) => src,
+                Ok(None) => return fail(format!("source {id} does not exist")).into_response(),
+                Err(e) => return fail(e).into_response(),
+            };
+            if src.origin == crag_core::Origin::Repo {
+                return fail(format!(
+                    "source {id} is an instruction file ({}); propose it by its path",
+                    src.path.unwrap_or_default()
+                ))
+                .into_response();
+            }
+            match body.section.as_deref() {
+                None if body.verdicts.is_empty() => return list_note_sections(&store, &src),
+                None => return fail("verdicts need the section they answer").into_response(),
+                Some(hash) => (
+                    Proposing::Note { id },
+                    src.text,
+                    src.project,
+                    hash.to_string(),
+                ),
+            }
         }
-        (Some(path), Some(section)) => (path, section),
-        (None, Some(_)) => return fail("a section needs the path of its file").into_response(),
-        (_, None) => return fail("verdicts need the section they answer").into_response(),
-    };
-    // Only a file the listing would find is proposed, and crag writes a
-    // block into what it proposes: anything else is refused before a byte
-    // is read.
-    let full = match crag_core::instruction::instruction_file(&root, path) {
-        Ok(f) => f,
-        Err(why) => return fail(why).into_response(),
-    };
-    let Ok(text) = std::fs::read_to_string(&full) else {
-        return fail(format!("cannot read {path}")).into_response();
+        None => {
+            let Some(project) = body.project.as_deref() else {
+                return fail("propose needs a project, or a source_id for a note").into_response();
+            };
+            let Some(root) = roots.resolve(&store, project) else {
+                return fail(format!(
+                    "project {project:?} has no known root on this device"
+                ))
+                .into_response();
+            };
+            let (path, section_hash) = match (body.path.as_deref(), body.section.as_deref()) {
+                (None, None) if body.verdicts.is_empty() => {
+                    return list_sections(&store, &root, project, None)
+                }
+                (Some(path), None) if body.verdicts.is_empty() => {
+                    return list_sections(&store, &root, project, Some(path))
+                }
+                (Some(path), Some(section)) => (path, section),
+                (None, Some(_)) => {
+                    return fail("a section needs the path of its file, or a source_id")
+                        .into_response()
+                }
+                (_, None) => return fail("verdicts need the section they answer").into_response(),
+            };
+            // Only a file the listing would find is proposed, and crag
+            // writes a block into what it proposes: anything else is refused
+            // before a byte is read.
+            let full = match crag_core::instruction::instruction_file(&root, path) {
+                Ok(f) => f,
+                Err(why) => return fail(why).into_response(),
+            };
+            let Ok(text) = std::fs::read_to_string(&full) else {
+                return fail(format!("cannot read {path}")).into_response();
+            };
+            (
+                Proposing::Repo {
+                    root,
+                    path: path.to_string(),
+                },
+                text,
+                Some(project.to_string()),
+                section_hash.to_string(),
+            )
+        }
     };
     let Some(section) = crag_core::instruction::section::split(&text)
         .into_iter()
         .find(|s| s.hash == section_hash)
     else {
-        return fail(format!(
-            "no section in {path} hashes to {section_hash} — it changed since it was listed; \
-             propose the path again to list it"
-        ))
+        return fail(match &target {
+            Proposing::Repo { path, .. } => format!(
+                "no section in {path} hashes to {section_hash} — it changed since it was \
+                 listed; propose the path again to list it"
+            ),
+            Proposing::Note { id } => format!(
+                "no section of note {id} hashes to {section_hash} — propose source_id={id} \
+                 alone to list its sections"
+            ),
+        })
         .into_response();
     };
 
-    let answered: std::collections::BTreeMap<usize, crag_core::instruction::propose::LineVerdict> =
-        body.verdicts
-            .iter()
-            .map(|v| {
-                let verdict = crag_core::instruction::propose::LineVerdict::of(
-                    v.checks.len(),
-                    v.ambiguous.is_some(),
-                    v.reason.as_deref(),
-                    v.why.as_deref(),
-                );
-                (v.line, verdict)
-            })
-            .collect();
+    let mut answered: std::collections::BTreeMap<
+        usize,
+        crag_core::instruction::propose::LineVerdict,
+    > = body
+        .verdicts
+        .iter()
+        .map(|v| {
+            let verdict = crag_core::instruction::propose::LineVerdict::of(
+                v.checks.len(),
+                v.ambiguous.is_some(),
+                v.reason.as_deref(),
+                v.why.as_deref(),
+            );
+            (v.line, verdict)
+        })
+        .collect();
+    // A note's blank, heading, fence and letterless-bullet lines are
+    // answered `structural` by crag before anything is counted, so the agent
+    // pays only for the lines that say something.
+    // A file's lines are all the agent's to answer.
+    let auto_structural: Vec<usize> = match target {
+        Proposing::Note { .. } => {
+            let given: std::collections::HashSet<usize> =
+                body.verdicts.iter().map(|v| v.line).collect();
+            crag_core::instruction::propose::unanswered_structural(&section, &text, &given)
+        }
+        Proposing::Repo { .. } => Vec::new(),
+    };
+    for &line in &auto_structural {
+        answered.insert(
+            line,
+            crag_core::instruction::propose::LineVerdict::Reason(
+                crag_core::instruction::propose::LineReason::Structural,
+            ),
+        );
+    }
 
     let missing = crag_core::instruction::propose::missing_lines(&section.lines, &answered);
     if !missing.is_empty() {
@@ -1425,6 +1539,13 @@ async fn propose(
             let reason = crag_core::instruction::propose::LineReason::parse(v.reason.as_deref()?)?;
             Some((v.line, reason, v.why.clone()))
         })
+        .chain(auto_structural.iter().map(|&l| {
+            (
+                l,
+                crag_core::instruction::propose::LineReason::Structural,
+                None,
+            )
+        }))
         .collect();
     let mut proposed = Vec::new();
     for v in body.verdicts {
@@ -1433,8 +1554,7 @@ async fn propose(
                 Ok((d, _)) => d,
                 Err(e) => return fail(e).into_response(),
             };
-            let spec =
-                crag_core::recall::stamp_project(draft.kind, draft.spec, Some(&body.project));
+            let spec = crag_core::recall::stamp_project(draft.kind, draft.spec, project.as_deref());
             proposed.push(crag_core::instruction::propose::Proposed {
                 expect: spec.expect(),
                 claim: draft.claim,
@@ -1456,17 +1576,22 @@ async fn propose(
     let content_id = |claim: &str, kind: Kind, spec: &Spec| {
         crag_core::instruction::propose::check_id(claim, kind, spec, spec.expect())
     };
-    let known: std::collections::HashSet<String> =
-        match crag_core::source::find_repo(store.conn(), &body.project, path) {
-            Some(sid) => store
-                .live_checks_for(sid)
-                .unwrap_or_default()
-                .into_iter()
-                .chain(store.retired_checks_for(sid).unwrap_or_default())
-                .map(|c| content_id(&c.asks, c.kind, &c.spec))
-                .collect(),
-            None => Default::default(),
-        };
+    let existing_source = match &target {
+        Proposing::Repo { path, .. } => {
+            crag_core::source::find_repo(store.conn(), project.as_deref().unwrap_or_default(), path)
+        }
+        Proposing::Note { id } => Some(*id),
+    };
+    let known: std::collections::HashSet<String> = match existing_source {
+        Some(sid) => store
+            .live_checks_for(sid)
+            .unwrap_or_default()
+            .into_iter()
+            .chain(store.retired_checks_for(sid).unwrap_or_default())
+            .map(|c| content_id(&c.asks, c.kind, &c.spec))
+            .collect(),
+        None => Default::default(),
+    };
     let mut first_readings: std::collections::HashMap<String, crag_core::CheckResult> =
         Default::default();
     let mut refused_lines = Vec::new();
@@ -1499,9 +1624,16 @@ async fn propose(
     let all_sections = crag_core::instruction::section::split(&text);
     let (source_id, admit_results, kept, retired, ignored, rejected_lines) = {
         let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-        let source_id = match crag_core::source::find_or_create_repo(&conn, &body.project, path) {
-            Ok(id) => id,
-            Err(e) => return fail(e).into_response(),
+        let source_id = match &target {
+            Proposing::Repo { path, .. } => match crag_core::source::find_or_create_repo(
+                &conn,
+                project.as_deref().unwrap_or_default(),
+                path,
+            ) {
+                Ok(id) => id,
+                Err(e) => return fail(e).into_response(),
+            },
+            Proposing::Note { id } => *id,
         };
         let identities = |checks: Vec<crag_core::store::Check>| {
             checks
@@ -1586,6 +1718,16 @@ async fn propose(
             crag_core::instruction::site::name_extractions(&conn, source_id, &all_sections)?;
             let gone =
                 crag_core::instruction::site::settle(&conn, source_id, &all_sections, &touched)?;
+            // A note's checks added with `save` were never placed on a line:
+            // having no site is how they were born, not a sign their claim
+            // left the story. Only a check this section stated before and
+            // states no longer is retired.
+            let gone = match target {
+                Proposing::Repo { .. } => gone,
+                Proposing::Note { .. } => {
+                    gone.into_iter().filter(|id| touched.contains(id)).collect()
+                }
+            };
             let mut retired = Vec::new();
             for id in gone {
                 if crag_core::store::record::retire_check(&conn, id)? {
@@ -1623,8 +1765,11 @@ async fn propose(
             None => crag_core::store::ask::ask(&resolver, check),
         };
         let verdict = reading.as_ref().map(|r| {
-            let (verdict, failing) =
-                birth_record(&app, &session, crag_core::Origin::Repo, check, r);
+            let origin = match target {
+                Proposing::Repo { .. } => crag_core::Origin::Repo,
+                Proposing::Note { .. } => crag_core::Origin::Ledger,
+            };
+            let (verdict, failing) = birth_record(&app, &session, origin, check, r);
             born_failing.extend(failing);
             verdict.as_str()
         });
@@ -1642,18 +1787,38 @@ async fn propose(
     // THE-LOOP §5's Corroborate: find when the rule's line entered the file
     // and read the check at that commit. Shells out to git, so it runs with
     // no lock held; each finding is stored under the lock, and one that held
-    // raises trust by the same rule as any measured reading.
-    for (id, line, kind, spec) in to_corroborate {
-        let Some(rule_line) = text.lines().nth(line.saturating_sub(1)) else {
-            continue;
-        };
-        let finding =
-            crag_core::instruction::corroborate::corroborate(&root, path, rule_line, kind, &spec);
-        let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = crag_core::instruction::corroborate::record(&conn, id, &finding);
+    // raises trust by the same rule as any measured reading. A note's story
+    // was written in no commit: nothing to corroborate against, and the
+    // reply says so.
+    if let Proposing::Repo { root, path } = &target {
+        for (id, line, kind, spec) in to_corroborate {
+            let Some(rule_line) = text.lines().nth(line.saturating_sub(1)) else {
+                continue;
+            };
+            let finding = crag_core::instruction::corroborate::corroborate(
+                root, path, rule_line, kind, &spec,
+            );
+            let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = crag_core::instruction::corroborate::record(&conn, id, &finding);
+        }
     }
 
-    let block_written = write_status_block(&store, &app.write, &roots, &app.device, source_id);
+    // A file carries its status block; a note's story is on no disk, so its
+    // coverage comes back in the reply instead.
+    let (block_written, coverage, corroboration) = match target {
+        Proposing::Repo { .. } => (
+            write_status_block(&store, &app.write, &roots, &app.device, source_id),
+            None,
+            None,
+        ),
+        Proposing::Note { .. } => (
+            false,
+            crag_core::instruction::site::line_coverage(store.conn(), source_id, &text)
+                .ok()
+                .flatten(),
+            Some(NOTE_CORROBORATION),
+        ),
+    };
     let extracted =
         crag_core::instruction::site::extracted(store.conn(), source_id).unwrap_or_default();
     let remaining: Vec<&str> = all_sections
@@ -1662,7 +1827,7 @@ async fn propose(
         .map(|s| s.hash.as_str())
         .collect();
 
-    Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "ok": true,
         "source_id": source_id,
         "section": section_hash,
@@ -1678,8 +1843,15 @@ async fn propose(
         "ambiguous": ambiguous,
         "sections_awaiting_extraction": remaining,
         "status_block_written": block_written,
-    }))
-    .into_response()
+        "structural_by_crag": auto_structural,
+    });
+    if let Some(c) = coverage {
+        reply["coverage"] = serde_json::json!(c);
+    }
+    if let Some(c) = corroboration {
+        reply["corroboration"] = serde_json::json!(c);
+    }
+    Json(reply).into_response()
 }
 
 /// THE-LOOP §9's `explain`, reached through `recall(check_id)`: one check's
@@ -1722,6 +1894,13 @@ fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
                         .remove(&check.id)
                 })
         }
+        // A note's check proposed onto a line of its story has a site there
+        // too; a check `save` attached without one has none.
+        (_, crag_core::Origin::Ledger, _) => {
+            crag_core::instruction::status::current_lines(&store, check.source_id, &source.text)
+                .ok()
+                .and_then(|mut m| m.remove(&check.id))
+        }
         _ => None,
     };
 
@@ -1740,7 +1919,17 @@ fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
         crag_core::Origin::Repo => serde_json::json!({
             "path": source.path.unwrap_or_default(), "lines": line.unwrap_or_default()
         }),
-        crag_core::Origin::Ledger => serde_json::json!({ "note": check.source_id }),
+        crag_core::Origin::Ledger => serde_json::json!({
+            "note": check.source_id, "lines": line.unwrap_or_default()
+        }),
+    };
+    let coverage = match source.origin {
+        crag_core::Origin::Ledger => {
+            crag_core::instruction::site::line_coverage(store.conn(), source.id, &source.text)
+                .ok()
+                .flatten()
+        }
+        crag_core::Origin::Repo => None,
     };
 
     let mut out = serde_json::json!({
@@ -1757,6 +1946,9 @@ fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
         "note": entry.note,
         "trust": check.trust,
     });
+    if let Some(c) = coverage {
+        out["coverage"] = serde_json::json!(c);
+    }
     if let Some(c) = crag_core::instruction::corroborate::stored(store.conn(), check.id) {
         out["corroboration"] = serde_json::json!({
             "outcome": c.outcome(),
@@ -1822,6 +2014,55 @@ fn list_sections(
         .collect();
 
     Json(serde_json::json!({ "ok": true, "files": files })).into_response()
+}
+
+/// `propose(source_id)` with no section: a note's story split into sections
+/// the way a file is, each with its hash, the line numbers a verdict is owed
+/// for, and whether it needs extraction.
+///
+/// A note has no file for the agent to read, so each section also lists the
+/// lines crag answers `structural` itself (`structural_by_crag`) and the rest
+/// as `owed`, each `{line, text}` — the lines the agent pays for. `coverage`
+/// is present once any section of the story has been proposed.
+fn list_note_sections(store: &Store, src: &crag_core::Source) -> axum::response::Response {
+    let extracted =
+        crag_core::instruction::site::extracted(store.conn(), src.id).unwrap_or_default();
+    let story: Vec<&str> = src.text.lines().collect();
+    let sections: Vec<serde_json::Value> = crag_core::instruction::section::split(&src.text)
+        .iter()
+        .map(|s| {
+            let auto = crag_core::instruction::propose::structural_lines(s, &src.text);
+            let owed: Vec<serde_json::Value> = s
+                .lines
+                .iter()
+                .filter(|l| !auto.contains(l))
+                .map(|&l| serde_json::json!({ "line": l, "text": story[l - 1] }))
+                .collect();
+            serde_json::json!({
+                "heading": s.heading,
+                "start_line": s.start_line,
+                "end_line": s.end_line,
+                "lines": s.lines,
+                "structural_by_crag": auto,
+                "owed": owed,
+                "hash": s.hash,
+                "needs_extraction": !extracted.contains(&s.hash),
+            })
+        })
+        .collect();
+    let coverage = crag_core::instruction::site::line_coverage(store.conn(), src.id, &src.text)
+        .ok()
+        .flatten();
+    let mut reply = serde_json::json!({
+        "ok": true,
+        "source_id": src.id,
+        "project": src.project,
+        "sections": sections,
+    });
+    if let Some(c) = coverage {
+        reply["coverage"] = serde_json::json!(c);
+    }
+    Json(reply).into_response()
 }
 
 fn roots_file(db: &std::path::Path) -> Option<PathBuf> {
@@ -3061,6 +3302,167 @@ mod tests {
         });
         let second = post(&app, "/propose", without_check).await;
         assert_eq!(second["retired"], serde_json::json!([id]));
+    }
+
+    /// A note of ten lines: six structural, three stating checks, one
+    /// a claim nothing crag reads can answer.
+    const RETRY_NOTE: &str = "# Retry\n\
+        \n\
+        Retry logic lives in SUBJECT.\n\
+        SUBJECT still says loopback.\n\
+        \n\
+        ## Details\n\
+        - the old file SUBJECT.gone is gone\n\
+        ---\n\
+        Retries are idempotent.\n\
+        * * *";
+
+    #[tokio::test]
+    async fn a_note_is_proposed_line_by_line_and_reports_its_coverage() {
+        let Bed { app, file, .. } = bed("propose-note");
+        let path = file.to_string_lossy().replace('\\', "/");
+        let story = RETRY_NOTE.replace("SUBJECT", &path);
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": story,
+                "project": "crag",
+                // A check saved beside the story has no line: proposing the
+                // story must not retire it.
+                "checks": [{ "claim": "subject says daemon", "kind": "file_contains",
+                             "spec": { "path": path, "pattern": "daemon" } }],
+            }),
+        )
+        .await;
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert_eq!(saved["lines_owed"], 10, "{saved}");
+        let note = saved["source_id"].as_i64().unwrap();
+        let saved_check = saved["accepted"][0].as_i64().unwrap();
+
+        // Never proposed: no coverage anywhere.
+        let r = post(
+            &app,
+            "/recall",
+            serde_json::json!({"query": "retry logic", "project": "crag"}),
+        )
+        .await;
+        assert_eq!(r["hits"][0]["id"].as_i64(), Some(note), "{r}");
+        assert!(r["hits"][0].get("coverage").is_none(), "{r}");
+
+        let listed = post(&app, "/propose", serde_json::json!({ "source_id": note })).await;
+        assert_eq!(listed["ok"], true, "{listed}");
+        assert!(listed.get("coverage").is_none(), "{listed}");
+        let sections = listed["sections"].as_array().unwrap();
+        assert_eq!(sections.len(), 2, "{listed}");
+        assert_eq!(
+            sections[0]["structural_by_crag"],
+            serde_json::json!([1, 2, 5])
+        );
+        assert_eq!(
+            sections[1]["structural_by_crag"],
+            serde_json::json!([6, 8, 10])
+        );
+        assert_eq!(sections[0]["owed"][0]["line"], 3, "{listed}");
+        assert_eq!(sections[1]["owed"][1]["text"], "Retries are idempotent.");
+        assert!(sections.iter().all(|s| s["needs_extraction"] == true));
+
+        // Only the lines that say something are answered; crag answers the
+        // rest. A section left half-answered is still refused.
+        let half = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "source_id": note, "section": sections[0]["hash"],
+                "verdicts": [{ "line": 3, "reason": "uncheckable", "why": "x" }],
+            }),
+        )
+        .await;
+        assert_eq!(half["ok"], false, "{half}");
+        assert!(half.to_string().contains("missing_lines"), "{half}");
+
+        let first = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "source_id": note, "section": sections[0]["hash"],
+                "verdicts": [
+                    { "line": 3, "checks": [{ "claim": "subject exists", "kind": "path",
+                                              "spec": { "path": path } }] },
+                    { "line": 4, "checks": [{ "claim": "subject says loopback",
+                                              "kind": "file_contains",
+                                              "spec": { "path": path, "pattern": "loopback" } }] },
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(first["structural_by_crag"], serde_json::json!([1, 2, 5]));
+        assert_eq!(first["status_block_written"], false, "{first}");
+        assert!(first["corroboration"]
+            .as_str()
+            .unwrap()
+            .starts_with("skipped"));
+        assert_eq!(
+            first["coverage"],
+            serde_json::json!({"lines_owed": 10, "lines_answered": 5, "checks": 2, "uncheckable": 0})
+        );
+        assert_eq!(first["retired"], serde_json::json!([]), "{first}");
+
+        let second = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "source_id": note, "section": sections[1]["hash"],
+                "verdicts": [
+                    { "line": 7, "checks": [{ "claim": "the old file is gone", "kind": "path",
+                                              "spec": { "path": format!("{path}.gone"),
+                                                        "expect": "absent" } }] },
+                    { "line": 9, "reason": "uncheckable", "why": "dry run" },
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(second["ok"], true, "{second}");
+        let full = serde_json::json!({"lines_owed": 10, "lines_answered": 10, "checks": 3, "uncheckable": 1});
+        assert_eq!(second["coverage"], full);
+        assert_eq!(second["born_failing"], serde_json::json!([]), "{second}");
+
+        // The saved check was never placed on a line and is still live.
+        let r = post(
+            &app,
+            "/recall",
+            serde_json::json!({"query": "retry logic", "project": "crag"}),
+        )
+        .await;
+        assert_eq!(r["hits"][0]["coverage"], full, "{r}");
+        assert_eq!(r["hits"][0]["checks"].as_array().unwrap().len(), 4, "{r}");
+        let explained = post(
+            &app,
+            "/recall",
+            serde_json::json!({ "check_id": saved_check }),
+        )
+        .await;
+        assert_eq!(explained["coverage"], full, "{explained}");
+        assert_eq!(
+            explained["site"],
+            serde_json::json!({"note": note, "lines": []})
+        );
+        let placed = second["admitted"][0]["check_id"].as_i64().unwrap();
+        let explained = post(&app, "/recall", serde_json::json!({ "check_id": placed })).await;
+        assert_eq!(
+            explained["site"],
+            serde_json::json!({"note": note, "lines": [7]})
+        );
+
+        // A file's source by id, or a path beside a source_id, is refused.
+        let both = post(
+            &app,
+            "/propose",
+            serde_json::json!({ "source_id": note, "path": "AGENTS.md" }),
+        )
+        .await;
+        assert_eq!(both["ok"], false, "{both}");
     }
 
     fn git(dir: &Path, args: &[&str]) {
