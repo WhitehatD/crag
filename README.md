@@ -40,6 +40,13 @@ itself, the moment a note carrying them is delivered — no fixed schedule, no
 TTL. Kinds only an agent can judge (`command_output`, a subjective call)
 wait for `report` instead of being guessed at.
 
+Every reading is `found`, `missing` or `unreachable`, and every check says
+one of five things about its claim: `holds`, `stale` (the thing is gone, or
+there without what the claim says), `violated` (a prohibition broken),
+`unproven` (crag has not yet seen it hold) or `not_here` (this machine
+cannot look). Those five words are the same in the hook, the status block
+crag writes into an instruction file, and every reply.
+
 ## Install
 
 ```bash
@@ -108,7 +115,7 @@ Everything else goes through the agent, over the five MCP calls.
 ## Architecture
 
 One Cargo workspace, two crates: `crag-core` (the ledger, the readers, the
-lane/state machinery — a library, never published independently) and `crag`
+lanes and verdicts — a library, never published independently) and `crag`
 (the binary: daemon, hooks, MCP bridge, CLI). No JS, no Python, no second
 implementation wearing the same name.
 
