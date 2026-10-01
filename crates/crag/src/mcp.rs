@@ -180,12 +180,13 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "report",
-            "description": "Hand back a reply you obtained for a check — the only thing you supply. crag stamps the lane, the world and the grade itself; you never state where the reply came from. Use after running a command or making a judgment a check asked for.",
+            "description": "Hand back a reply you obtained for a check — the only thing you supply. crag stamps the lane, the world and the grade itself; you never state where the reply came from. Use after running a command or making a judgment a check asked for; pass `holds` with it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "check_id": { "type": "integer" },
                     "reply": { "type": "string", "description": "What came back, verbatim." },
+                    "holds": { "type": "boolean", "description": "True when what you found satisfies the claim, false when it does not; omit if you only observed and did not judge." },
                     "witnessed": { "type": "boolean", "description": "True only if the harness itself observed you obtain this — never set this yourself to claim more trust than the call deserves." }
                 },
                 "required": ["check_id", "reply"]

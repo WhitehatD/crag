@@ -66,6 +66,10 @@ pub struct CheckResult {
     /// and for git_history's log mode, whose matches have no stable position
     /// at all to report.
     pub locations: Option<Vec<Location>>,
+    /// The agent's conclusion beside its answer, for the kinds it answers:
+    /// `Some(true)` "what I found satisfies the spec", `Some(false)` "it does
+    /// not", `None` when it stated none. Always `None` for a reading crag took.
+    pub holds: Option<bool>,
 }
 
 impl CheckResult {
@@ -78,6 +82,7 @@ impl CheckResult {
             duration_ms: 0,
             error: None,
             locations,
+            holds: None,
         }
     }
 
@@ -90,6 +95,7 @@ impl CheckResult {
             duration_ms: 0,
             error: None,
             locations: None,
+            holds: None,
         }
     }
 
@@ -102,11 +108,17 @@ impl CheckResult {
             duration_ms: 0,
             error: None,
             locations: None,
+            holds: None,
         }
     }
 
     pub fn with_error(mut self, error: impl Into<String>) -> Self {
         self.error = Some(error.into());
+        self
+    }
+
+    pub fn with_holds(mut self, holds: Option<bool>) -> Self {
+        self.holds = holds;
         self
     }
 }
@@ -221,11 +233,14 @@ pub fn canonical(text: Option<&str>) -> String {
 }
 
 /// The previous result in the SAME lane — outcome and reply are all that
-/// same/different depends on.
+/// same/different depends on. `holds` is the agent's stated conclusion, read
+/// only by [`verdict`] for the kinds the agent answers; `None` for every
+/// reading crag took and every answer that stated none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviousResult {
     pub outcome: Outcome,
     pub reply: Option<String>,
+    pub holds: Option<bool>,
 }
 
 /// §5 "The six states" — the tree for one refresh attempt.
@@ -305,7 +320,9 @@ impl Verdict {
 /// * `http` — every declared expectation in the reply is met.
 /// * `session` — the reply's first line is `holds`.
 /// * `command_output`, `judged` — the reply is an answer, not a reading, so
-///   it matches unless it differs from the one before (`drift`).
+///   it matches unless it differs from the one before (`drift`). This is the
+///   fallback for an answer that carries no `holds`; [`verdict`] reads
+///   `holds` first when the agent stated one.
 pub fn matches(
     kind: crate::spec::Kind,
     spec: &crate::spec::Spec,
@@ -352,6 +369,11 @@ pub fn matches(
 /// A `session` rule that did not hold is VIOLATED, never CHANGED: its reply
 /// is about what an agent did, not about a target that may have been
 /// reworded, so a miss is a broken rule and never a stale line.
+///
+/// A `command_output` or `judged` answer that carries `holds` is decided by
+/// it, never by drift: under `present` true is HOLDS and false VIOLATED;
+/// under `absent` the two swap. Without `holds` the drift rule in
+/// [`matches`] decides, as it did before `holds` existed.
 pub fn verdict(
     kind: crate::spec::Kind,
     spec: &crate::spec::Spec,
@@ -368,6 +390,14 @@ pub fn verdict(
         Outcome::Absent if present => Verdict::Gone,
         Outcome::Absent => Verdict::Holds,
         Outcome::Reply => {
+            use crate::spec::Kind;
+            if let (Kind::CommandOutput | Kind::Judged, Some(h)) = (kind, latest.holds) {
+                return if h == present {
+                    Verdict::Holds
+                } else {
+                    Verdict::Violated
+                };
+            }
             let hit = matches(kind, spec, latest.reply.as_deref().unwrap_or(""), drift);
             match (hit, present) {
                 (true, true) => Verdict::Holds,
@@ -403,6 +433,7 @@ mod tests {
         let prev = PreviousResult {
             outcome: Outcome::Reply,
             reply: Some("x".into()),
+            holds: None,
         };
         assert_eq!(
             derive_state(Outcome::Unreachable, None, Some(&prev)),
@@ -431,6 +462,7 @@ mod tests {
             let prev = PreviousResult {
                 outcome: gap,
                 reply: None,
+                holds: None,
             };
             assert_eq!(
                 derive_state(Outcome::Reply, Some("x"), Some(&prev)),
@@ -444,6 +476,7 @@ mod tests {
         let prev = PreviousResult {
             outcome: Outcome::Reply,
             reply: Some("a\nb".into()),
+            holds: None,
         };
         assert_eq!(
             derive_state(Outcome::Reply, Some("a\r\nb"), Some(&prev)),
@@ -467,6 +500,7 @@ mod tests {
         let ends_with_newline = PreviousResult {
             outcome: Outcome::Reply,
             reply: Some("a\nb\n".into()),
+            holds: None,
         };
         assert_eq!(
             derive_state(Outcome::Reply, Some("a\nb\n\n\n"), Some(&ends_with_newline)),
@@ -483,6 +517,7 @@ mod tests {
         let prev = PreviousResult {
             outcome: Outcome::Reply,
             reply: Some(String::new()),
+            holds: None,
         };
         assert_eq!(
             derive_state(Outcome::Reply, Some(""), Some(&prev)),
@@ -501,18 +536,21 @@ mod tests {
             PreviousResult {
                 outcome: Outcome::Reply,
                 reply: Some(reply.into()),
+                holds: None,
             }
         }
         fn missing() -> PreviousResult {
             PreviousResult {
                 outcome: Outcome::Absent,
                 reply: None,
+                holds: None,
             }
         }
         fn unreachable() -> PreviousResult {
             PreviousResult {
                 outcome: Outcome::Unreachable,
                 reply: None,
+                holds: None,
             }
         }
 
@@ -682,6 +720,101 @@ mod tests {
             assert_eq!(
                 verdict(k, &s, Some(&r), Some(State::Changed)),
                 Verdict::Changed
+            );
+        }
+
+        fn answered(reply: &str, holds: bool) -> PreviousResult {
+            PreviousResult {
+                holds: Some(holds),
+                ..found(reply)
+            }
+        }
+
+        #[test]
+        fn an_answer_that_says_the_claim_holds_holds_under_present() {
+            for k in [Kind::Judged, Kind::CommandOutput] {
+                let s = spec(serde_json::json!({"target": "src/errors/"}));
+                // Whatever the drift: the agent's stated conclusion decides.
+                for drift in [
+                    None,
+                    Some(State::FirstLook),
+                    Some(State::Same),
+                    Some(State::Changed),
+                ] {
+                    assert_eq!(
+                        verdict(k, &s, Some(&answered("yes", true)), drift),
+                        Verdict::Holds
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn an_answer_that_says_the_claim_does_not_hold_is_violated_under_present() {
+            // The defect this replaces: the same "no" twice in a row read as
+            // Same, and Same read as HOLDS.
+            for k in [Kind::Judged, Kind::CommandOutput] {
+                let s = spec(serde_json::json!({"target": "src/errors/"}));
+                for drift in [
+                    None,
+                    Some(State::FirstLook),
+                    Some(State::Same),
+                    Some(State::Changed),
+                ] {
+                    assert_eq!(
+                        verdict(k, &s, Some(&answered("no", false)), drift),
+                        Verdict::Violated
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn under_absent_holds_true_is_violated() {
+            let s = spec(serde_json::json!({"target": "src/", "expect": "absent"}));
+            for k in [Kind::Judged, Kind::CommandOutput] {
+                assert_eq!(
+                    verdict(k, &s, Some(&answered("found it", true)), Some(State::Same)),
+                    Verdict::Violated
+                );
+            }
+        }
+
+        #[test]
+        fn under_absent_holds_false_holds() {
+            let s = spec(serde_json::json!({"target": "src/", "expect": "absent"}));
+            for k in [Kind::Judged, Kind::CommandOutput] {
+                assert_eq!(
+                    verdict(k, &s, Some(&answered("none", false)), Some(State::Changed)),
+                    Verdict::Holds
+                );
+            }
+        }
+
+        #[test]
+        fn an_answer_without_holds_keeps_the_drift_rule() {
+            let s = spec(serde_json::json!({"target": "src/errors/"}));
+            let r = found("an answer");
+            assert_eq!(r.holds, None);
+            for k in [Kind::Judged, Kind::CommandOutput] {
+                assert_eq!(verdict(k, &s, Some(&r), Some(State::Same)), Verdict::Holds);
+                assert_eq!(
+                    verdict(k, &s, Some(&r), Some(State::Changed)),
+                    Verdict::Changed
+                );
+            }
+        }
+
+        #[test]
+        fn holds_is_never_read_for_a_kind_crag_reads_itself() {
+            let s = spec(serde_json::json!({"path": "a.md", "pattern": "x"}));
+            assert_eq!(
+                verdict(Kind::FileContains, &s, Some(&answered("", true)), None),
+                Verdict::Changed
+            );
+            assert_eq!(
+                verdict(Kind::FileContains, &s, Some(&answered("x", false)), None),
+                Verdict::Holds
             );
         }
     }

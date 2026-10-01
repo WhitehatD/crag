@@ -188,6 +188,7 @@ pub fn corroborate(
     let reading = PreviousResult {
         outcome: then.outcome,
         reply: then.reply.clone(),
+        holds: None,
     };
     match verdict(kind, spec, Some(&reading), None) {
         Verdict::Holds => Corroboration::HeldThen { commit },

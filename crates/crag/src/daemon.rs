@@ -468,6 +468,10 @@ struct ReportIn {
     /// own testimony the grade would mean nothing.
     #[serde(default)]
     witnessed: bool,
+    /// The agent's conclusion about the claim: true when what it found
+    /// satisfies it, false when it does not, absent when it only observed.
+    #[serde(default)]
+    holds: Option<bool>,
 }
 
 /// The agent hands back a reply it obtained.
@@ -522,7 +526,8 @@ async fn report(
         body.reply,
         format!("report(check_id={})", body.check_id),
         None,
-    );
+    )
+    .with_holds(body.holds);
 
     match crag_core::record_result(
         &conn,
@@ -1146,6 +1151,7 @@ async fn propose(
             let latest = crag_core::PreviousResult {
                 outcome: r.outcome,
                 reply: r.reply.clone(),
+                holds: None,
             };
             crag_core::reply::verdict(kind, &spec, Some(&latest), recorded.map(|x| x.state))
                 .as_str()
@@ -1275,6 +1281,7 @@ fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
         "spec": check.spec.0,
         "group": group.as_str(),
         "verdict": entry.verdict.as_str(),
+        "holds": entry.holds,
         "site": site,
         "found": entry.found,
         "note": entry.note,
@@ -2961,6 +2968,58 @@ crag · 0 rules
                 .contains("phrased plainly"),
             "the agent's own answer is what explain reports back: {after}"
         );
+        assert!(after["holds"].is_null(), "no conclusion stated: {after}");
+    }
+
+    #[tokio::test]
+    async fn a_judged_check_answered_does_not_hold_twice_reads_violated() {
+        // The same "no" twice in a row is a same reply, and a same reply
+        // used to read as HOLDS. `holds: false` is the agent saying it
+        // checked and the claim is false; the verdict follows it.
+        let Bed { app, .. } = bed("judged-holds");
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "error messages should read like a person wrote them",
+                "project": "widget",
+                "checks": [{
+                    "claim": "are the error messages user-friendly",
+                    "kind": "judged",
+                    "spec": {},
+                    "reads": ["src/errors/"]
+                }]
+            }),
+        )
+        .await;
+        let check_id = saved["accepted"][0].as_i64().unwrap();
+
+        for _ in 0..2 {
+            let reported = post(
+                &app,
+                "/report",
+                serde_json::json!({
+                    "check_id": check_id, "reply": "no — stack traces in src/errors/", "holds": false
+                }),
+            )
+            .await;
+            assert!(reported["ok"].as_bool().unwrap(), "{reported}");
+        }
+        let after = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
+        assert_eq!(after["verdict"], "violated", "{after}");
+        assert_eq!(after["holds"], false, "{after}");
+        assert_eq!(after["group"], "judged", "{after}");
+
+        let reported = post(
+            &app,
+            "/report",
+            serde_json::json!({ "check_id": check_id, "reply": "fixed", "holds": true }),
+        )
+        .await;
+        assert!(reported["ok"].as_bool().unwrap(), "{reported}");
+        let after = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
+        assert_eq!(after["verdict"], "holds", "{after}");
+        assert_eq!(after["holds"], true, "{after}");
     }
 
     #[tokio::test]

@@ -714,7 +714,8 @@ fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
     let total = never.len() + owed.len();
     let mut out = format!(
         "crag: {total} question(s) here only the agent can answer are owed one — \
-         answer with report(check_id, reply):\n"
+         answer with report(check_id, reply, holds) — holds true when what you found \
+         satisfies the claim, false when it does not:\n"
     );
     let lines = never
         .iter()

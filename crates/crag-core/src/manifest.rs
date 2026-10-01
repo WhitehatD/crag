@@ -135,6 +135,7 @@ pub fn evaluate(root: &Path, manifest: &Manifest) -> Vec<Finding> {
             let reading = PreviousResult {
                 outcome: result.outcome,
                 reply: result.reply.clone(),
+                holds: None,
             };
             let v = verdict(kind, &spec, Some(&reading), None);
             let fails =

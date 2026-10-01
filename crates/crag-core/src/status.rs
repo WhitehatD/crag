@@ -41,6 +41,9 @@ pub struct Entry {
     /// The line printed beside the claim: a stale check's likely cause, an
     /// unproven check's corroboration finding, a judged check's last answer.
     pub note: Option<String>,
+    /// The conclusion the agent stated with its latest answer on this device:
+    /// `Some` only for a judged or command_output check answered with `holds`.
+    pub holds: Option<bool>,
 }
 
 /// The six destinations of §6's table. `Hidden` is not shown in the block —
@@ -462,6 +465,9 @@ fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry 
     };
     let verdict = crate::reply::verdict(check.kind, &check.spec, latest, drift);
     let found = latest.and_then(|r| r.reply.clone());
+    let holds = latest
+        .and_then(|r| r.holds)
+        .filter(|_| !check.kind.is_readable());
     let trust = if check.trust == "trusted" {
         Trust::Trusted
     } else {
@@ -472,7 +478,12 @@ fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry 
 
     let note = if judged {
         Some(match &r.answered_at {
-            Some(at) => format!("{}, answered {}", verdict.as_str(), &at[..at.len().min(10)]),
+            Some(at) => format!(
+                "{}, answered {}{}",
+                verdict.as_str(),
+                &at[..at.len().min(10)],
+                judged_conclusion(holds)
+            ),
             None => "never answered".to_string(),
         })
     } else if trust == Trust::Unproven {
@@ -514,6 +525,17 @@ fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry 
         judged,
         found,
         note,
+        holds,
+    }
+}
+
+/// What a judged entry says after its answer date: the agent's stated
+/// conclusion, or nothing when its latest answer stated none.
+fn judged_conclusion(holds: Option<bool>) -> &'static str {
+    match holds {
+        Some(true) => " · holds",
+        Some(false) => " · does not hold",
+        None => "",
     }
 }
 
@@ -591,6 +613,7 @@ mod tests {
             judged: false,
             found: None,
             note: None,
+            holds: None,
         }
     }
 
@@ -997,6 +1020,109 @@ the daemon binds loopback only
             .unwrap()
             .describe()
             .starts_with("trusted by acceptance on "),);
+    }
+
+    const JUDGED_FILE: &str = "# One\nerror messages are user-friendly\n";
+
+    /// A ledger holding one instruction-file note with one judged check on
+    /// line 2, answered once by the agent with `holds` as given.
+    fn judged_ledger(tag: &str, holds: Option<bool>) -> (std::path::PathBuf, i64) {
+        use rusqlite::Connection;
+        let dir = std::env::temp_dir().join(format!("crag-status-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        let conn = Connection::open(&db).unwrap();
+        crate::schema::ensure(&conn).unwrap();
+        let note = crate::source::find_or_create_repo(&conn, "widget", "AGENTS.md").unwrap();
+        let draft = crate::notes::CheckDraft {
+            claim: "error messages are user-friendly".into(),
+            kind: crate::Kind::Judged,
+            spec: crate::spec::Spec(serde_json::json!({})),
+            label: None,
+            reads: vec!["src/errors/".into()],
+        };
+        let check =
+            crate::notes::attach(&conn, note, &draft, Some("dev"), &|_| None, None).unwrap();
+        let section = &crate::section::split(JUDGED_FILE)[0];
+        crate::site::restate(&conn, note, section, JUDGED_FILE, &[(check, 2)]).unwrap();
+        let lane = crate::lane_for(
+            &conn,
+            check,
+            "dev",
+            &crate::Binding {
+                existing: None,
+                desc: "local".into(),
+            },
+        )
+        .unwrap();
+        let answer =
+            crate::CheckResult::reply("checked".into(), "report".into(), None).with_holds(holds);
+        crate::record_result(
+            &conn,
+            check,
+            lane,
+            &answer,
+            crate::Grade::Reported,
+            &crate::World::default(),
+            &crate::Session::default(),
+        )
+        .unwrap();
+        (db, note)
+    }
+
+    fn judged_block(tag: &str, holds: Option<bool>) -> (String, Vec<Entry>) {
+        let (db, note) = judged_ledger(tag, holds);
+        let store = crate::store::Store::open_readonly(&db).unwrap();
+        let v = FileView {
+            root: db.parent().unwrap(),
+            text: JUDGED_FILE,
+        };
+        let entries = entries_for(&store, note, "dev", &v).unwrap();
+        (render(&entries, "20:52", "abc1234"), entries)
+    }
+
+    fn today() -> String {
+        crate::record::utcnow_iso()[..10].to_string()
+    }
+
+    #[test]
+    fn a_judged_answer_that_holds_says_so_after_its_date() {
+        let (block, entries) = judged_block("judged-holds", Some(true));
+        assert_eq!(entries[0].holds, Some(true));
+        assert_eq!(entries[0].verdict, Verdict::Holds);
+        let line = format!(
+            "  line 2    error messages are user-friendly — holds, answered {} · holds\n",
+            today()
+        );
+        assert!(block.contains(&line), "{block}");
+    }
+
+    #[test]
+    fn a_judged_answer_that_does_not_hold_says_so_and_reads_violated() {
+        let (block, entries) = judged_block("judged-not", Some(false));
+        assert_eq!(entries[0].verdict, Verdict::Violated);
+        let line = format!(
+            "  line 2    error messages are user-friendly — violated, answered {} · does not hold\n",
+            today()
+        );
+        assert!(block.contains(&line), "{block}");
+        assert!(block.contains("JUDGED"), "{block}");
+        assert!(
+            !block.contains("\nVIOLATED"),
+            "a judged check stays in its own group: {block}"
+        );
+    }
+
+    #[test]
+    fn a_judged_answer_without_holds_renders_as_before() {
+        let (block, entries) = judged_block("judged-none", None);
+        assert_eq!(entries[0].holds, None);
+        let line = format!(
+            "  line 2    error messages are user-friendly — holds, answered {}\n",
+            today()
+        );
+        assert!(block.contains(&line), "{block}");
     }
 
     #[test]

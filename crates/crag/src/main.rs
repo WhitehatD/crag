@@ -589,6 +589,7 @@ fn merge_split_lanes(conn: &rusqlite::Connection, write: bool) -> Result<usize> 
             previous = Some(crag_core::PreviousResult {
                 outcome,
                 reply: reply.clone(),
+                holds: None,
             });
         }
 
