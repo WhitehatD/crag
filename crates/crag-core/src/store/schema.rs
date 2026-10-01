@@ -40,7 +40,21 @@ const MIGRATIONS: &[Migration] = &[
     (3, "embeddings", embeddings),
     (4, "lane_device_index", lane_device_index),
     (5, "trust_from_history", trust_from_history),
+    // v6 and v7 (host_scope/witnessed, lane = check x device) go above this line.
+    (8, "sightings_errored", sightings_errored),
 ];
+
+/// How often a hook of each (harness, event) printed `crag: <event> hook
+/// failed — <reason>` instead of doing its job: the third counter beside
+/// `seen` and `understood` ([`crate::harness`]).
+fn sightings_errored(conn: &Connection) -> Result<()> {
+    add_column_if_missing(
+        conn,
+        "harness_sightings",
+        "errored",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+}
 
 /// Every row of `insights` is a source with an origin. A note is a `ledger`
 /// source; the rows that stood for instruction files become `repo` sources
@@ -466,6 +480,7 @@ CREATE INDEX IF NOT EXISTS idx_tool_calls_at ON tool_calls (at);
 -- payload field leaves `seen` climbing while `understood` stays put. Those are
 -- different failures with different fixes, and neither is visible from a
 -- config file, which still holds a perfectly valid-looking entry in both cases.
+-- `errored` (migration 8) counts the runs that printed a failure line.
 CREATE TABLE IF NOT EXISTS harness_sightings (
     harness       TEXT NOT NULL,
     event         TEXT NOT NULL,

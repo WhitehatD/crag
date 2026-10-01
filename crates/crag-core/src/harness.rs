@@ -6,7 +6,7 @@
 //! still exists, the hook still exits zero. crag simply stops being called, or
 //! starts being called with a payload it can no longer read.
 //!
-//! So every hook leaves a mark. Two counters per (harness, event):
+//! So every hook leaves a mark. Three counters per (harness, event):
 //!
 //! * **seen** — the hook ran. Zero for an event that is installed means the
 //!   harness is not dispatching it, which is what a rename looks like from the
@@ -14,6 +14,10 @@
 //! * **understood** — the payload carried what that event needs. Seen climbing
 //!   while understood stays flat is what a MOVED FIELD looks like, and it is a
 //!   different repair: the declaration changes, not the event name.
+//! * **errored** — the hook printed `crag: <event> hook failed — <reason>`
+//!   instead of doing its job: a ledger it could not open, a payload it could
+//!   not read, a daemon that was reached and failed, a panic. Not a daemon
+//!   that was down: the hook does that work itself, by design.
 //!
 //! A tally, never a log. One row per pair, forever, so this costs a bounded
 //! dozen rows regardless of how many sessions run — and it is crag observing
@@ -30,6 +34,7 @@ pub struct Sighting {
     pub event: String,
     pub seen: i64,
     pub understood: i64,
+    pub errored: i64,
     pub first_seen_at: String,
     pub last_seen_at: String,
     pub last_cwd: Option<String>,
@@ -75,11 +80,34 @@ pub fn record(
     Ok(())
 }
 
+/// Record that a hook printed its failure line. `first` when the same run's
+/// [`record`] never landed — the failure came before it, or writing it failed
+/// — so the run is counted as seen here, and as not understood.
+pub fn record_error(
+    conn: &Connection,
+    harness: &str,
+    event: &str,
+    first: bool,
+    now: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO harness_sightings
+             (harness, event, seen, understood, errored, first_seen_at, last_seen_at)
+         VALUES (?1, ?2, ?3, 0, 1, ?4, ?4)
+         ON CONFLICT(harness, event) DO UPDATE SET
+             seen         = seen + ?3,
+             errored      = errored + 1,
+             last_seen_at = ?4",
+        params![harness, event, i64::from(first), now],
+    )?;
+    Ok(())
+}
+
 /// Every pair the ledger has ever seen, newest activity first.
 pub fn all(conn: &Connection) -> Result<Vec<Sighting>> {
     let mut stmt = conn.prepare(
-        "SELECT harness, event, seen, understood, first_seen_at, last_seen_at,
-                last_cwd, last_session
+        "SELECT harness, event, seen, understood, errored, first_seen_at,
+                last_seen_at, last_cwd, last_session
            FROM harness_sightings
           ORDER BY last_seen_at DESC",
     )?;
@@ -89,10 +117,11 @@ pub fn all(conn: &Connection) -> Result<Vec<Sighting>> {
             event: r.get(1)?,
             seen: r.get(2)?,
             understood: r.get(3)?,
-            first_seen_at: r.get(4)?,
-            last_seen_at: r.get(5)?,
-            last_cwd: r.get(6)?,
-            last_session: r.get(7)?,
+            errored: r.get(4)?,
+            first_seen_at: r.get(5)?,
+            last_seen_at: r.get(6)?,
+            last_cwd: r.get(7)?,
+            last_session: r.get(8)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -204,6 +233,28 @@ mod tests {
         assert_eq!(got[0].last_cwd.as_deref(), Some("/repo"));
         assert_eq!(got[0].last_session.as_deref(), Some("s1"));
         assert_eq!(got[0].last_seen_at, "t2");
+    }
+
+    #[test]
+    fn a_failure_is_tallied_beside_the_sighting_of_the_same_run() {
+        let conn = ledger();
+        // The run was sighted, then failed: seen once, errored once.
+        record(&conn, "codex", "prompt", true, None, None, "t1").unwrap();
+        record_error(&conn, "codex", "prompt", false, "t2").unwrap();
+        // A run that failed before its sighting landed still counts as seen.
+        record_error(&conn, "codex", "prompt", true, "t3").unwrap();
+        let got = all(&conn).unwrap();
+        assert_eq!((got[0].seen, got[0].understood, got[0].errored), (2, 1, 2));
+        assert_eq!(got[0].last_seen_at, "t3");
+    }
+
+    #[test]
+    fn a_failure_with_no_sighting_yet_starts_the_row() {
+        let conn = ledger();
+        record_error(&conn, "cursor", "session-start", true, "t").unwrap();
+        let got = all(&conn).unwrap();
+        assert_eq!((got[0].seen, got[0].understood, got[0].errored), (1, 0, 1));
+        assert_eq!(got[0].first_seen_at, "t");
     }
 
     #[test]

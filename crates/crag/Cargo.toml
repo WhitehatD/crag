@@ -40,6 +40,9 @@ serde_json.workspace = true
 ureq.workspace = true
 rusqlite.workspace = true
 axum.workspace = true
+# Already built for axum; named here for `FutureExt::catch_unwind`, which the
+# daemon's panic-catching layer awaits a request through.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio.workspace = true
 serde.workspace = true
 toml.workspace = true

@@ -118,7 +118,7 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
 }
 
 fn router(engine: App) -> Router {
-    CALLS
+    let router = CALLS
         .iter()
         .fold(
             Router::new().route("/health", get(health)),
@@ -133,8 +133,51 @@ fn router(engine: App) -> Router {
         )
         // Harness-internal, not one of the five — see the module doc.
         .route("/reconcile", post(reconcile))
-        .route("/touch", post(touch))
+        .route("/touch", post(touch));
+    #[cfg(test)]
+    let router = router.route(
+        "/test/panic",
+        post(|| async {
+            panic!("a deliberate test panic in a handler");
+            #[allow(unreachable_code)]
+            StatusCode::OK
+        }),
+    );
+    router
+        .layer(axum::middleware::from_fn(catch_panic))
         .with_state(engine)
+}
+
+/// Serve one request, and answer 500 when its handler panics instead of
+/// dropping the connection.
+///
+/// The process survives a panicking handler either way — the release profile
+/// unwinds, and each connection runs in a task of its own — but without this
+/// the caller sees a reset connection, which a hook reads as a daemon that is
+/// not there. The panic message itself goes to stderr through the default
+/// panic hook. The write mutex is taken with `unwrap_or_else(into_inner)`
+/// everywhere, so a handler that panicked holding it does not refuse every
+/// write after it.
+async fn catch_panic(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use futures_util::FutureExt;
+    let path = req.uri().path().to_string();
+    match std::panic::AssertUnwindSafe(next.run(req))
+        .catch_unwind()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("the daemon panicked serving {path}"),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 /// Run the daemon on loopback `port`. With `models`, the embedding model is
@@ -292,7 +335,7 @@ async fn semantic_start(app: App, models: PathBuf) {
                 return Ok(0);
             }
             let rows = embed::embed_batch(&sem2, &batch)?;
-            let conn = app2.write.lock().unwrap();
+            let conn = app2.write.lock().unwrap_or_else(|e| e.into_inner());
             embed::store_batch(&conn, &sem2, rows)?;
             Ok(batch.len())
         })
@@ -430,7 +473,7 @@ async fn save(
         _ => None,
     };
     let session = session_of(&headers);
-    let conn = app.write.lock().unwrap();
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
@@ -735,7 +778,7 @@ async fn report(
     Json(body): Json<ReportIn>,
 ) -> impl IntoResponse {
     let session = session_of(&headers);
-    let conn = app.write.lock().unwrap();
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
 
     // A reply is the agent's to give only for a question crag cannot read
     // itself. For a kind crag reads, the reading is the answer: a reported
@@ -814,7 +857,7 @@ struct RetireIn {
 /// instruction file's retired check is not admitted again when its line is
 /// next proposed, and the status block stops showing it.
 async fn retire(State(app): State<App>, Json(body): Json<RetireIn>) -> impl IntoResponse {
-    let conn = app.write.lock().unwrap();
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
     match crag_core::retire_check(&conn, body.check_id) {
         Ok(done) => Json(serde_json::json!({ "ok": true, "retired": done })).into_response(),
         Err(e) => fail(e).into_response(),
@@ -1718,6 +1761,25 @@ mod tests {
             .map(|c| c.as_str().unwrap())
             .collect();
         assert_eq!(calls, vec!["save", "recall", "propose", "report", "retire"]);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_handler_answers_500_and_the_next_request_is_served() {
+        let Bed { app, .. } = bed("panic");
+        let req = Request::builder()
+            .method("POST")
+            .uri("/test/panic")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "the daemon panicked serving /test/panic");
+
+        let saved = post(&app, "/save", serde_json::json!({ "story": "after" })).await;
+        assert_eq!(saved["ok"], true, "{saved}");
     }
 
     #[tokio::test]
