@@ -3225,6 +3225,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_check_on_a_file_over_the_read_cap_is_refused_at_birth_as_too_large() {
+        // Could not read, never "is not there": the file exists, and no
+        // reader will open it, so the check is refused with that reason.
+        let Bed { app, file, .. } = bed("too-large");
+        let big = file.with_file_name("cli.js");
+        std::fs::write(&big, vec![b'x'; crag_core::read::FILE_READ_CAP + 1]).unwrap();
+        let path = big.to_string_lossy().replace('\\', "/");
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "the bundle carries its banner",
+                "project": "crag",
+                "checks": [
+                    { "claim": "cli.js has the banner", "kind": "file_contains",
+                      "spec": { "path": path, "pattern": "#!/usr/bin/env node" } },
+                    { "claim": "cli.js exists", "kind": "path", "spec": { "path": path } },
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(saved["accepted"].as_array().unwrap().len(), 1, "{saved}");
+        let reason = saved["rejected"][0]["reason"].as_str().unwrap();
+        assert!(reason.ends_with("too large: 9 MB > 8 MB cap"), "{reason}");
+        assert_eq!(
+            saved["born_failing"],
+            serde_json::json!([]),
+            "the path holds"
+        );
+    }
+
+    #[tokio::test]
     async fn a_check_on_the_daemons_own_address_is_answered_in_process() {
         // A port nothing listens on: had the read used a socket it would
         // have come back unreachable. The daemon says it listens there, and

@@ -17,13 +17,14 @@
 //! the directory's tree at that commit. Every source hands its files to one
 //! [`Search`], so now and then cannot mean two different things.
 //!
-//! Bounded: at most [`MAX_FILES`] files are read, each up to
-//! [`FILE_READ_CAP`], and at most [`MAX_TOTAL_BYTES`] in all. A search cut
+//! Bounded: at most [`MAX_FILES`] files are read, none over
+//! [`FILE_READ_CAP`](file::FILE_READ_CAP) (a larger one is left unread, "too large"), and at most
+//! [`MAX_TOTAL_BYTES`] in all. A search cut
 //! short by a bound that found a match has found it; one that found none has
 //! not read the directory, and says so instead of answering `found` with
 //! nothing.
 
-use crate::read::file::{self, capped_text, Found, FILE_READ_CAP};
+use crate::read::file::{self, Found};
 use crate::reply::CheckResult;
 use crate::spec::Spec;
 use regex::Regex;
@@ -276,7 +277,7 @@ impl Search {
         if self.done() {
             return;
         }
-        let bytes = match found {
+        let bytes = match file::sized(found) {
             Found::File(bytes) => bytes,
             Found::Missing | Found::Directory => return,
             Found::Unreadable(why) => {
@@ -284,8 +285,13 @@ impl Search {
                     .get_or_insert((format!("{display} could not be read: {why}"), false));
                 return;
             }
+            Found::TooLarge(len) => {
+                self.unsearched
+                    .get_or_insert((format!("{display} is {}", file::too_large(len)), false));
+                return;
+            }
         };
-        let size = bytes.len().min(FILE_READ_CAP);
+        let size = bytes.len();
         if self.bytes + size > MAX_TOTAL_BYTES {
             self.bytes = MAX_TOTAL_BYTES + 1;
             self.unsearched = Some((
@@ -299,17 +305,7 @@ impl Search {
         }
         self.bytes += size;
         self.read += 1;
-        let (text, truncated) = capped_text(&bytes);
-        let hits = file::lines_matching(&text, &self.test);
-        if truncated && hits.is_empty() {
-            self.unsearched.get_or_insert((
-                format!(
-                    "{display} exceeds the {}MB read cap and its rest is unsearched",
-                    FILE_READ_CAP / (1024 * 1024)
-                ),
-                false,
-            ));
-        }
+        let hits = file::lines_matching(&file::text(&bytes), &self.test);
         self.hits.extend(
             hits.into_iter()
                 .map(|(line, text)| (line, format!("{display}: {text}"))),
@@ -380,7 +376,7 @@ pub fn read_now(
     match found {
         Found::Missing => return CheckResult::missing(receipt, "no such file or directory"),
         Found::Unreadable(why) => return CheckResult::unreachable(receipt, &why),
-        Found::File(_) => {
+        Found::File(_) | Found::TooLarge(_) => {
             return CheckResult::malformed(
                 receipt,
                 "a glob searches a directory, and the path is a file",
@@ -497,6 +493,7 @@ pub(crate) fn read_past(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::read::file::FILE_READ_CAP;
 
     #[test]
     fn a_glob_matches_whole_relative_paths() {
@@ -730,7 +727,7 @@ mod tests {
         assert_eq!(r.outcome, Outcome::Found);
         assert_eq!(r.reply.as_deref(), Some("d/0: needle"));
 
-        // Bytes: each file is read up to FILE_READ_CAP and all of them up to
+        // Bytes: no file over FILE_READ_CAP, and all of them up to
         // MAX_TOTAL_BYTES.
         let big = vec![b'a'; FILE_READ_CAP];
         let mut search = Search::new(&s).unwrap();
@@ -741,6 +738,14 @@ mod tests {
         let r = search.finish("r".into(), "d", "*");
         assert_eq!(r.outcome, Outcome::Unreachable);
         assert!(r.reason.contains("64MB"), "{}", r.reason);
+
+        // A file over the cap is left unread and named; a match elsewhere
+        // still holds, and without one the directory was not read whole.
+        let mut search = Search::new(&s).unwrap();
+        search.add("d/big", Found::File(vec![b'a'; FILE_READ_CAP + 1]));
+        let r = search.finish("r".into(), "d", "*");
+        assert_eq!(r.outcome, Outcome::Unreachable);
+        assert_eq!(r.reason, "d/big is too large: 9 MB > 8 MB cap");
     }
 
     #[test]
