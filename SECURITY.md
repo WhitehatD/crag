@@ -2,14 +2,13 @@
 
 ## Supported Versions
 
-crag is currently pre-1.0 and ships from `master`. Security fixes land in the
-latest minor version and are released as a patch bump. Older minor versions do
-not receive backports.
+crag ships from `master`. Security fixes land in the latest major version
+and are released as a patch bump. Older versions do not receive backports.
 
 | Version | Supported |
 | ------- | --------- |
-| 0.3.x   | yes       |
-| < 0.3   | no        |
+| 25.x    | yes       |
+| < 25    | no        |
 
 ## Reporting a Vulnerability
 
