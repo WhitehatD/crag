@@ -14,8 +14,15 @@
 //!   fires everywhere on the machine, including in directories crag has no
 //!   business in. It answers by doing nothing at all — not an error, not a
 //!   warning, nothing.
-//! * **Never fail the session.** Every path here exits 0 whatever happens. A
-//!   memory that breaks the tool it attaches to is worse than no memory.
+//! * **Never fail the session, never fail silently.** Every path here exits 0
+//!   whatever happens: a memory that breaks the tool it attaches to is worse
+//!   than no memory. But "nothing to say" and "crag is broken" must not look
+//!   the same to the model reading stdout, so a hook that could not do its job
+//!   prints exactly one line, `crag: <event> hook failed — <reason>`, in the
+//!   shape its harness reads, and tallies it in `harness_sightings.errored`.
+//!   What is NOT a failure stays silent: a daemon that is not there (the hook
+//!   reads and writes the ledger directly, by design), and a directory that is
+//!   not a repository.
 
 use crate::harness::{self, Event, Harness, Incoming};
 use anyhow::Result;
@@ -109,8 +116,20 @@ pub fn project_at(cwd: &Path, store: &Store, roots: &DeviceRoots) -> Option<Stri
 }
 
 pub fn standing(incoming: &Incoming, store: &Store, roots: &DeviceRoots) -> Option<Standing> {
-    let cwd = incoming.cwd.as_deref()?;
-    let known = known_projects(store);
+    try_standing(incoming, store, roots).ok().flatten()
+}
+
+/// [`standing`], telling "nowhere crag knows about" (`Ok(None)`) apart from a
+/// ledger that could not say which projects it knows (`Err`).
+fn try_standing(
+    incoming: &Incoming,
+    store: &Store,
+    roots: &DeviceRoots,
+) -> Result<Option<Standing>> {
+    let Some(cwd) = incoming.cwd.as_deref() else {
+        return Ok(None);
+    };
+    let known = store.projects()?;
 
     let mut chain: Vec<RepoContext> = Vec::new();
     let Some(mut probe) = crag_core::identity::git_toplevel(cwd) else {
@@ -135,15 +154,15 @@ pub fn standing(incoming: &Incoming, store: &Store, roots: &DeviceRoots) -> Opti
             })
             .collect();
         if siblings.is_empty() {
-            return None;
+            return Ok(None);
         }
-        return Some(Standing {
+        return Ok(Some(Standing {
             chain: siblings,
             session_id: incoming
                 .session_id
                 .clone()
                 .unwrap_or_else(|| "unknown".into()),
-        });
+        }));
     };
     loop {
         // Which project this repository is, by matching its root against the
@@ -183,13 +202,13 @@ pub fn standing(incoming: &Incoming, store: &Store, roots: &DeviceRoots) -> Opti
         }
     }
 
-    Some(Standing {
+    Ok(Some(Standing {
         chain,
         session_id: incoming
             .session_id
             .clone()
             .unwrap_or_else(|| "unknown".into()),
-    })
+    }))
 }
 
 /// Forward-slash, lower-case, no trailing slash — comparable across shells
@@ -227,17 +246,12 @@ fn project_of(store: &Store, roots: &DeviceRoots, repo: &Path) -> Option<String>
         .find(|p| roots.resolve(store, p).is_some_and(|r| same_dir(&r, repo)))
 }
 
-/// Read the harness's payload from stdin.
-///
-/// An empty or unparseable stdin is not an error: it means this invocation has
-/// nothing to work from, and the hook goes quiet.
-fn read_payload() -> Option<serde_json::Value> {
-    let mut raw = String::new();
-    std::io::stdin().read_to_string(&mut raw).ok()?;
-    if raw.trim().is_empty() {
-        return None;
-    }
-    serde_json::from_str(&raw).ok()
+/// A harness payload: one JSON object. Anything else — nothing on stdin, text
+/// that is not JSON, JSON that is not an object — is a payload crag cannot read.
+fn parse_payload(raw: &str) -> Option<serde_json::Value> {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .filter(serde_json::Value::is_object)
 }
 
 /// Where the daemon answers. One machine, one daemon, one port.
@@ -254,32 +268,120 @@ pub fn run(
     roots: Option<PathBuf>,
     captures: Option<&Path>,
 ) -> Result<()> {
-    // Whatever goes wrong past this point, the session continues.
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Err(e) = try_run(event, harness_name, db, roots.clone(), captures) {
-            // stderr, never stdout: stdout at these moments IS the context.
-            eprintln!("crag hook {}: {e}", event.as_str());
-        }
-    }));
+    let mut raw = String::new();
+    // Stdin that is not UTF-8 reads as nothing, which `try_run` reports as a
+    // payload it could not read.
+    if std::io::stdin().read_to_string(&mut raw).is_err() {
+        raw.clear();
+    }
+    let out = guarded(event, harness_name, db, |attempt| {
+        try_run(&raw, attempt, event, db, roots, captures, DAEMON_URL)
+    });
+    if !out.is_empty() {
+        use std::io::Write;
+        // A closed stdout is the harness's business; the exit stays 0.
+        let _ = writeln!(std::io::stdout(), "{out}");
+    }
     Ok(())
 }
 
-fn try_run(
+/// What one hook run has established so far, for the failure line if it does
+/// not finish: which harness to render it for, and whether this run's
+/// sighting is already tallied.
+struct Attempt {
+    harness: std::cell::Cell<Option<Harness>>,
+    sighted: std::cell::Cell<bool>,
+}
+
+/// Run `body` and return what the hook prints: `body`'s rendered output, or —
+/// when it returns an error or panics — the one failure line, rendered for
+/// the harness and tallied in `harness_sightings.errored`.
+fn guarded(
     event: Event,
     harness_name: Option<&str>,
     db: &Path,
+    body: impl FnOnce(&Attempt) -> Result<String>,
+) -> String {
+    let attempt = Attempt {
+        harness: std::cell::Cell::new(harness_name.and_then(Harness::parse)),
+        sighted: std::cell::Cell::new(false),
+    };
+    let reason = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&attempt))) {
+        Ok(Ok(out)) => return out,
+        Ok(Err(e)) => failure_reason(&e),
+        Err(_) => "panicked".to_string(),
+    };
+    // A payload never read names no harness; the fallback dialect is the one
+    // a payload with no distinguishing field is read as.
+    let harness = attempt
+        .harness
+        .get()
+        .unwrap_or_else(|| harness::detect_from_payload(&serde_json::Value::Null));
+    let _ = record_failure(db, harness, event, !attempt.sighted.get());
+    harness::render_context(harness, event, &failure_line(event, &reason))
+}
+
+/// `crag: <event> hook failed — <reason>`, on one line.
+fn failure_line(event: Event, reason: &str) -> String {
+    format!("crag: {} hook failed — {reason}", event.as_str())
+}
+
+/// A failure whose words are already the reason the line gives.
+#[derive(Debug)]
+struct Failed(String);
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Failed {}
+
+/// The longest reason a failure line carries.
+const REASON_MAX_CHARS: usize = 160;
+
+/// One short clause naming why a hook failed: a [`Failed`] verbatim, a busy or
+/// locked SQLite as `ledger locked`, any other error as `ledger error: <msg>`
+/// — everything a hook does besides asking the daemon is reading or writing
+/// the ledger. Flattened to one line and capped at [`REASON_MAX_CHARS`].
+fn failure_reason(e: &anyhow::Error) -> String {
+    let reason = if let Some(f) = e.chain().find_map(|c| c.downcast_ref::<Failed>()) {
+        f.0.clone()
+    } else if let Some(sql) = e.chain().find_map(|c| c.downcast_ref::<rusqlite::Error>()) {
+        match sql.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                "ledger locked".to_string()
+            }
+            _ => format!("ledger error: {sql}"),
+        }
+    } else {
+        format!("ledger error: {e:#}")
+    };
+    let one_line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    one_line.chars().take(REASON_MAX_CHARS).collect()
+}
+
+fn try_run(
+    raw: &str,
+    attempt: &Attempt,
+    event: Event,
+    db: &Path,
     roots_override: Option<PathBuf>,
     captures: Option<&Path>,
-) -> Result<()> {
-    let Some(payload) = read_payload() else {
-        return Ok(());
+    daemon_url: &str,
+) -> Result<String> {
+    let Some(payload) = parse_payload(raw) else {
+        return Err(Failed("payload not understood".into()).into());
     };
 
     // Which harness, from what it sent rather than from what it was told: a
     // fork keeps its parent's payload shape.
-    let harness = harness_name
-        .and_then(Harness::parse)
+    let harness = attempt
+        .harness
+        .get()
         .unwrap_or_else(|| harness::detect_from_payload(&payload));
+    attempt.harness.set(Some(harness));
 
     let incoming = harness::normalize(harness, &payload);
     // A hook is the first thing that runs on a machine crag was just attached
@@ -292,7 +394,10 @@ fn try_run(
     // fires outside a repository still proves the harness dispatched it, and
     // that proof is the difference between "crag is quiet because there is
     // nothing to say" and "crag is quiet because it is no longer being called".
-    let _ = record_sighting(db, harness, event, &incoming);
+    // Bookkeeping: a tally that cannot be written does not fail the hook.
+    attempt
+        .sighted
+        .set(record_sighting(db, harness, event, &incoming).is_ok());
     // A tool call crag could not read is kept whole, so the next unknown
     // payload shape is captured rather than guessed at.
     if event == Event::PostTool && parsed_to_nothing(&incoming) {
@@ -304,9 +409,9 @@ fn try_run(
     let store = Store::open_readonly(db)?;
     let roots = DeviceRoots::load(roots_override.or_else(|| roots_file(db)).as_deref());
 
-    let Some(here) = standing(&incoming, &store, &roots) else {
+    let Some(here) = try_standing(&incoming, &store, &roots)? else {
         // Not in a repository. Nothing to say, and saying so would be noise.
-        return Ok(());
+        return Ok(String::new());
     };
 
     let caller = caller_of(harness, &incoming);
@@ -316,22 +421,67 @@ fn try_run(
         }
         Event::Prompt => prompt(&store, &here, &caller, incoming.prompt.as_deref())?,
         Event::PostTool => {
-            post_tool(db, &store, &roots, &here, &incoming, DAEMON_URL)?;
+            post_tool(db, &store, &roots, &here, &incoming, daemon_url)?;
             String::new()
         }
         Event::SessionEnd => {
             if incoming.session_id.is_some() {
-                session_end(db, &store, &here, &caller, harness, DAEMON_URL);
+                session_end(db, &store, &here, &caller, harness, daemon_url)?;
             }
             String::new()
         }
     };
 
-    let rendered = harness::render_context(harness, event, &context);
-    if !rendered.is_empty() {
-        println!("{rendered}");
+    Ok(harness::render_context(harness, event, &context))
+}
+
+/// How one request to the daemon ended.
+enum Asked<T> {
+    /// It answered `ok`.
+    Answered(T),
+    /// Nothing answered: the connection was refused, the name did not
+    /// resolve, or the daemon there does not know the route (404/405, a
+    /// daemon older than the route). The hook does the work itself.
+    Unreachable,
+    /// The daemon was reached and the request failed: an error status, an
+    /// `ok: false` reply, a reply that is not JSON, or a timeout once
+    /// connected. The reason, for the failure line.
+    Failed(String),
+}
+
+impl<T> Asked<T> {
+    /// The answer, `None` for an absent daemon, an error for a failed one.
+    fn answered(self) -> Result<Option<T>> {
+        match self {
+            Asked::Answered(v) => Ok(Some(v)),
+            Asked::Unreachable => Ok(None),
+            Asked::Failed(why) => Err(Failed(why).into()),
+        }
     }
-    Ok(())
+}
+
+/// Send `body` as JSON and read the reply as an `ok` JSON object.
+fn ask_daemon(req: ureq::Request, body: &impl serde::Serialize) -> Asked<serde_json::Value> {
+    let refused = |v: &serde_json::Value| {
+        let why = v["error"].as_str().unwrap_or("no reason given");
+        Asked::Failed(format!("daemon refused: {why}"))
+    };
+    match req.send_json(body) {
+        Ok(resp) => match resp.into_json::<serde_json::Value>() {
+            Ok(v) if v["ok"].as_bool().unwrap_or(false) => Asked::Answered(v),
+            Ok(v) => refused(&v),
+            Err(_) => Asked::Failed("daemon reply not understood".into()),
+        },
+        Err(ureq::Error::Status(404 | 405, _)) => Asked::Unreachable,
+        Err(ureq::Error::Status(code, resp)) => match resp.into_json::<serde_json::Value>() {
+            Ok(v) if v["error"].is_string() => refused(&v),
+            _ => Asked::Failed(format!("daemon answered {code}")),
+        },
+        Err(ureq::Error::Transport(t)) => match t.kind() {
+            ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns => Asked::Unreachable,
+            kind => Asked::Failed(format!("daemon request failed: {kind}")),
+        },
+    }
 }
 
 /// A repository crag is reconciling, and where it sits.
@@ -448,9 +598,10 @@ struct SessionAsk {
 /// daemon answer this session's `session` checks now, from a log that is
 /// complete, instead of waiting for the next session to start. The daemon
 /// records the verdicts and writes them into their instruction files; the
-/// next start delivers them. Prints nothing — stdout at this moment is
-/// noise — and a daemon that is down means nothing happens, as at every
-/// other hook.
+/// next start delivers them. Prints nothing on success, and `Ok(None)` when no
+/// daemon is there to ask, which leaves the answer to the next start. An
+/// error when the mark could not be written or the daemon was reached and
+/// failed — the mark's error first, once the daemon has still been asked.
 fn session_end(
     db: &Path,
     store: &Store,
@@ -458,27 +609,31 @@ fn session_end(
     caller: &crag_core::Session,
     harness: Harness,
     daemon_url: &str,
-) -> Option<ReconcileReply> {
-    let _ = mark_session_ended(db, here, harness);
-    let projects: Vec<String> = here.projects().into_iter().map(str::to_string).collect();
-    if projects.is_empty() {
-        return None;
-    }
-    // Nothing to answer means nothing to ask: the daemon is not woken for
-    // a project that has no rule about what its sessions do.
-    let any_session_check = store
-        .live_checks()
-        .map(|checks| checks.iter().any(|c| c.kind == crag_core::Kind::Session))
-        .unwrap_or(false);
-    if !any_session_check {
-        return None;
-    }
-    let ask = SessionAsk {
-        id: here.session_id.clone(),
-        projects,
-        ended: true,
-    };
-    reconcile_via_daemon(daemon_url, &[], caller, Some(&ask))
+) -> Result<Option<ReconcileReply>> {
+    let marked = mark_session_ended(db, here, harness);
+    let asked = (|| {
+        let projects: Vec<String> = here.projects().into_iter().map(str::to_string).collect();
+        if projects.is_empty() {
+            return Ok(None);
+        }
+        // Nothing to answer means nothing to ask: the daemon is not woken for
+        // a project that has no rule about what its sessions do.
+        if !store
+            .live_checks()?
+            .iter()
+            .any(|c| c.kind == crag_core::Kind::Session)
+        {
+            return Ok(None);
+        }
+        let ask = SessionAsk {
+            id: here.session_id.clone(),
+            projects,
+            ended: true,
+        };
+        reconcile_via_daemon(daemon_url, &[], caller, Some(&ask)).answered()
+    })();
+    marked?;
+    asked
 }
 
 /// Record in `session_meta` that this session was last seen now, at its end.
@@ -500,9 +655,7 @@ fn mark_session_ended(db: &Path, here: &Standing, harness: Harness) -> Result<()
             "SELECT MIN(at) FROM tool_calls WHERE session_id = ?1",
             [&here.session_id],
             |r| r.get::<_, Option<String>>(0),
-        )
-        .ok()
-        .flatten()
+        )?
         .unwrap_or_else(|| now.clone());
     conn.execute(
         "INSERT INTO session_meta (session_uuid, project, cwd, started_at, last_seen_at, source)
@@ -581,7 +734,9 @@ fn reconcile_digest(
         here.describe()
     };
 
-    let reply = reconcile_via_daemon(DAEMON_URL, &request, caller, session);
+    // `None` is a daemon that is not there; a daemon reached that failed is
+    // the hook's failure.
+    let reply = reconcile_via_daemon(DAEMON_URL, &request, caller, session).answered()?;
     let broken = reply
         .as_ref()
         .map(|r| broken_rules_digest(&r.broken))
@@ -788,16 +943,15 @@ struct ReconcileReply {
     broken: Vec<(i64, String, String)>,
 }
 
-/// Ask the daemon to reconcile, or `None` if it is not there.
-///
-/// Never an error: a session-start hook that cannot reach the daemon still
-/// has to let the session start.
+/// Ask the daemon to reconcile. A daemon that is not there is
+/// [`Asked::Unreachable`], and the session starts with what moved named as
+/// not re-checked; one that was reached and failed is [`Asked::Failed`].
 fn reconcile_via_daemon(
     daemon_url: &str,
     request: &[(&Reconciled, Vec<i64>)],
     caller: &crag_core::Session,
     session: Option<&SessionAsk>,
-) -> Option<ReconcileReply> {
+) -> Asked<ReconcileReply> {
     let repos: Vec<serde_json::Value> = request
         .iter()
         .map(|(repo, ids)| {
@@ -809,25 +963,29 @@ fn reconcile_via_daemon(
             })
         })
         .collect();
-    let resp = declared(ureq::post(&format!("{daemon_url}/reconcile")), caller)
+    let req = declared(ureq::post(&format!("{daemon_url}/reconcile")), caller)
         // Reconciling can ask a real filesystem or git each check touches;
         // give it room, but a session must still start within a human's
         // patience even if the daemon is thrashing.
-        .timeout(std::time::Duration::from_secs(10))
-        .send_json(serde_json::json!({
+        .timeout(std::time::Duration::from_secs(10));
+    let v = match ask_daemon(
+        req,
+        &serde_json::json!({
             "repos": repos,
             "session": session.map(|s| {
                 serde_json::json!({ "id": s.id, "projects": s.projects, "ended": s.ended })
             }),
-        }))
-        .ok()?;
-    let v: serde_json::Value = resp.into_json().ok()?;
-    if !v["ok"].as_bool().unwrap_or(false) {
-        return None;
-    }
-    Some(ReconcileReply {
-        news: v["news"]
-            .as_array()?
+        }),
+    ) {
+        Asked::Answered(v) => v,
+        Asked::Unreachable => return Asked::Unreachable,
+        Asked::Failed(why) => return Asked::Failed(why),
+    };
+    let Some(news) = v["news"].as_array() else {
+        return Asked::Failed("daemon reply not understood".into());
+    };
+    Asked::Answered(ReconcileReply {
+        news: news
             .iter()
             .filter_map(|n| Some((n["check_id"].as_i64()?, n["state"].as_str()?.to_string())))
             .collect(),
@@ -903,7 +1061,7 @@ fn prompt(
     // opened. The working set is that evidence, and it is a fact the harness
     // reported rather than a guess about what might matter.
     let mut names: Vec<String> = here.projects().into_iter().map(str::to_string).collect();
-    for p in touched_projects(&conn, &here.session_id).unwrap_or_default() {
+    for p in touched_projects(&conn, &here.session_id)? {
         if !names.contains(&p) {
             names.push(p);
         }
@@ -922,7 +1080,7 @@ fn prompt(
     let mut hits: Vec<Delivered> = Vec::new();
     let mut refreshed = true;
     for scope in scopes {
-        let batch = match recall_via_daemon(query, scope, 3, caller) {
+        let batch = match recall_via_daemon(query, scope, 3, caller).answered()? {
             Some(b) => b,
             None => {
                 // The daemon is down. Deliver anyway — a session without crag
@@ -1030,27 +1188,29 @@ struct DeliveredCheck {
     reply: Option<String>,
 }
 
-/// Ask the daemon, or `None` if it is not there. Never an error: a hook whose
-/// job is to add context does not fail the session when it cannot.
+/// Ask the daemon to recall. A daemon that is not there is
+/// [`Asked::Unreachable`], and the prompt hook recalls from the ledger file
+/// itself; one that was reached and failed is [`Asked::Failed`].
 fn recall_via_daemon(
     query: &str,
     project: Option<&str>,
     limit: usize,
     caller: &crag_core::Session,
-) -> Option<Vec<Delivered>> {
+) -> Asked<Vec<Delivered>> {
     let body = serde_json::json!({ "query": query, "project": project, "limit": limit });
-    let resp = declared(ureq::post(&format!("{DAEMON_URL}/recall")), caller)
+    let req = declared(ureq::post(&format!("{DAEMON_URL}/recall")), caller)
         // A prompt hook sits between the user pressing enter and the model
         // seeing anything. A budget here is not an optimisation, it is the
         // difference between help and a hang.
-        .timeout(std::time::Duration::from_secs(3))
-        .send_json(body)
-        .ok()?;
-    let v: serde_json::Value = resp.into_json().ok()?;
-    if !v["ok"].as_bool().unwrap_or(false) {
-        return None;
+        .timeout(std::time::Duration::from_secs(3));
+    match ask_daemon(req, &body) {
+        Asked::Answered(v) => match serde_json::from_value(v["hits"].clone()) {
+            Ok(hits) => Asked::Answered(hits),
+            Err(_) => Asked::Failed("daemon reply not understood".into()),
+        },
+        Asked::Unreachable => Asked::Unreachable,
+        Asked::Failed(why) => Asked::Failed(why),
     }
-    serde_json::from_value(v["hits"].clone()).ok()
 }
 
 /// Who this hook is speaking for: the harness that fired it, and the
@@ -1110,7 +1270,7 @@ fn post_tool(
     if touch.is_empty() {
         return Ok(());
     }
-    if touch_via_daemon(daemon_url, &touch) {
+    if touch_via_daemon(daemon_url, &touch).answered()?.is_some() {
         return Ok(());
     }
     let conn = rusqlite::Connection::open(db)?;
@@ -1193,27 +1353,23 @@ fn touch_of(
     }
 }
 
-/// Hand `touch` to the daemon's `/touch`. `true` unless no daemon answered
-/// at all — a refused or unreachable connection, or a daemon that does not
-/// know the route — which is the one case the hook records it itself.
+/// Hand `touch` to the daemon's `/touch`. [`Asked::Unreachable`] when no
+/// daemon answered at all — a refused or unreachable connection, or a daemon
+/// that does not know the route — which is the one case the hook records it
+/// itself.
 ///
-/// A daemon that was reached and then failed or ran out of time counts as
-/// answered: it may have recorded the call already, and recording it a
-/// second time would put one call in the session's log twice. Never an
-/// error: the session continues either way.
-fn touch_via_daemon(daemon_url: &str, touch: &crag_core::read::tool_log::Touch) -> bool {
-    let sent = ureq::post(&format!("{daemon_url}/touch"))
+/// A daemon that was reached and then failed or ran out of time is
+/// [`Asked::Failed`], and the hook does NOT record the call itself: the
+/// daemon may have recorded it already, and recording it a second time would
+/// put one call in the session's log twice.
+fn touch_via_daemon(daemon_url: &str, touch: &crag_core::read::tool_log::Touch) -> Asked<()> {
+    let req = ureq::post(&format!("{daemon_url}/touch"))
         // Runs after every tool call, between the tool and the model.
-        .timeout(std::time::Duration::from_secs(3))
-        .send_json(touch);
-    match sent {
-        Ok(_) => true,
-        Err(ureq::Error::Status(404 | 405, _)) => false,
-        Err(ureq::Error::Status(..)) => true,
-        Err(ureq::Error::Transport(t)) => !matches!(
-            t.kind(),
-            ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns
-        ),
+        .timeout(std::time::Duration::from_secs(3));
+    match ask_daemon(req, touch) {
+        Asked::Answered(_) => Asked::Answered(()),
+        Asked::Unreachable => Asked::Unreachable,
+        Asked::Failed(why) => Asked::Failed(why),
     }
 }
 
@@ -1312,6 +1468,23 @@ fn record_sighting(
             .map(crag_core::paths::slash)
             .as_deref(),
         incoming.session_id.as_deref(),
+        &crag_core::store::record::utcnow_iso(),
+    )
+}
+
+/// Tally a run that printed a failure line. `first` when its sighting was
+/// never recorded — the failure came before it, or writing it failed — so the
+/// run still counts as seen. The failure may have come before
+/// [`bootstrap`], so the ledger is brought to its current shape here too.
+fn record_failure(db: &Path, harness: Harness, event: Event, first: bool) -> Result<()> {
+    let conn = rusqlite::Connection::open(db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(2))?;
+    crag_core::store::schema::ensure(&conn)?;
+    crag_core::harness::record_error(
+        &conn,
+        harness.name(),
+        event.as_str(),
+        first,
         &crag_core::store::record::utcnow_iso(),
     )
 }
@@ -1972,7 +2145,10 @@ mod tests {
             Harness::Codex,
             &url,
         );
-        assert!(reply.is_some(), "the daemon answered and was understood");
+        assert!(
+            matches!(reply, Ok(Some(_))),
+            "the daemon answered and was understood"
+        );
 
         let (request_line, body) = daemon.join().unwrap();
         assert!(
@@ -2021,7 +2197,7 @@ mod tests {
             &url,
         );
         assert!(
-            reply.is_none(),
+            matches!(reply, Ok(None)),
             "fail open: nothing answered, nothing raised"
         );
 
@@ -2062,7 +2238,7 @@ mod tests {
             Harness::Cursor,
             &url,
         );
-        assert!(reply.is_none());
+        assert!(matches!(reply, Ok(None)));
         assert!(
             matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
             "no connection was attempted"
@@ -2133,5 +2309,177 @@ mod tests {
         );
         assert!(names.iter().any(|n| n.starts_with("cursor-")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- A hook that could not do its job says so ---------------------------
+
+    /// (seen, understood, errored) for one pair, or zeros when it has no row.
+    fn tally(db: &Path, harness: &str, event: &str) -> (i64, i64, i64) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        crag_core::harness::all(&conn)
+            .unwrap()
+            .iter()
+            .find(|s| s.harness == harness && s.event == event)
+            .map_or((0, 0, 0), |s| (s.seen, s.understood, s.errored))
+    }
+
+    /// One hook run as `run` makes it, on `raw` stdin, with the daemon at
+    /// `daemon_url`.
+    fn hook_run(event: Event, harness: &str, db: &Path, raw: &str, daemon_url: &str) -> String {
+        guarded(event, Some(harness), db, |attempt| {
+            try_run(raw, attempt, event, db, None, None, daemon_url)
+        })
+    }
+
+    #[test]
+    fn a_payload_crag_cannot_read_prints_the_failure_line_and_tallies_it() {
+        let db = never_answered_ledger("fail-payload");
+        let out = hook_run(Event::Prompt, "claude-code", &db, "not json", &no_daemon());
+        assert_eq!(out, "crag: prompt hook failed — payload not understood");
+        assert_eq!(
+            tally(&db, "claude-code", "prompt"),
+            (1, 0, 1),
+            "the run counts as seen, not understood, and errored"
+        );
+
+        // Valid JSON that is not an object is no more readable.
+        let out = hook_run(Event::Prompt, "claude-code", &db, "[1, 2]", &no_daemon());
+        assert_eq!(out, "crag: prompt hook failed — payload not understood");
+        assert_eq!(tally(&db, "claude-code", "prompt"), (2, 0, 2));
+    }
+
+    #[test]
+    fn the_failure_line_reaches_each_harness_in_its_own_shape() {
+        let db = never_answered_ledger("fail-shape");
+        let out = hook_run(Event::SessionStart, "cursor", &db, "", &no_daemon());
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["continue"], true);
+        assert_eq!(
+            v["additional_context"],
+            "crag: session-start hook failed — payload not understood"
+        );
+        let out = hook_run(Event::SessionStart, "claude-code", &db, "", &no_daemon());
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["hookSpecificOutput"]["additionalContext"],
+            "crag: session-start hook failed — payload not understood"
+        );
+    }
+
+    #[test]
+    fn a_ledger_that_cannot_be_opened_prints_the_failure_line() {
+        // The ledger's directory is a file: nothing can be created under it.
+        let dir = std::env::temp_dir().join(format!("crag-fail-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, "").unwrap();
+        let db = blocker.join("engine.db");
+        let out = hook_run(
+            Event::Prompt,
+            "codex",
+            &db,
+            r#"{"session_id":"s","cwd":"/nowhere","prompt":"hi"}"#,
+            &no_daemon(),
+        );
+        assert!(
+            out.starts_with("crag: prompt hook failed — ledger error: "),
+            "{out}"
+        );
+        assert_eq!(out.lines().count(), 1, "{out}");
+    }
+
+    #[test]
+    fn a_locked_ledger_prints_ledger_locked() {
+        let db = never_answered_ledger("fail-locked");
+        let holder = rusqlite::Connection::open(&db).unwrap();
+        // A rollback-journal ledger under an exclusive lock refuses even
+        // readers until the bootstrap's busy timeout runs out.
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let out = hook_run(
+            Event::Prompt,
+            "claude-code",
+            &db,
+            r#"{"session_id":"s","cwd":"/nowhere","prompt":"hi"}"#,
+            &no_daemon(),
+        );
+        assert_eq!(out, "crag: prompt hook failed — ledger locked");
+        holder.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn a_panic_inside_a_hook_is_caught_and_printed_as_the_failure_line() {
+        let db = never_answered_ledger("fail-panic");
+        let out = guarded(Event::PostTool, Some("codex"), &db, |_| {
+            panic!("a deliberate test panic")
+        });
+        assert_eq!(out, "crag: post-tool hook failed — panicked");
+        assert_eq!(tally(&db, "codex", "post-tool"), (1, 0, 1));
+    }
+
+    #[test]
+    fn a_failure_after_the_sighting_does_not_count_the_run_twice() {
+        let db = never_answered_ledger("fail-after-sighting");
+        let out = guarded(Event::Prompt, Some("codex"), &db, |attempt| {
+            record_sighting(&db, Harness::Codex, Event::Prompt, &Incoming::default())?;
+            attempt.sighted.set(true);
+            Err(Failed("daemon refused: boom".into()).into())
+        });
+        assert_eq!(out, "crag: prompt hook failed — daemon refused: boom");
+        let (seen, _, errored) = tally(&db, "codex", "prompt");
+        assert_eq!((seen, errored), (1, 1));
+    }
+
+    /// A post-tool payload for a Bash call, standing in this checkout — a
+    /// real repository, so the hook gets as far as recording the call.
+    fn bash_call_here() -> String {
+        serde_json::json!({
+            "session_id": "s",
+            "cwd": env!("CARGO_MANIFEST_DIR"),
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "cargo test" }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_daemon_that_is_down_is_not_a_failure_the_hook_records_the_call_itself() {
+        let db = never_answered_ledger("down-silent");
+        let out = hook_run(
+            Event::PostTool,
+            "claude-code",
+            &db,
+            &bash_call_here(),
+            &no_daemon(),
+        );
+        assert_eq!(out, "", "the direct fallback is by design and says nothing");
+        assert_eq!(tally(&db, "claude-code", "post-tool"), (1, 1, 0));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tool_calls", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "the hook wrote the call itself");
+    }
+
+    #[test]
+    fn a_daemon_that_was_reached_and_failed_prints_the_failure_line() {
+        let db = never_answered_ledger("daemon-failed");
+        let (url, server) = one_shot_daemon_with(
+            "500 Internal Server Error",
+            r#"{"ok":false,"error":"database is locked"}"#,
+        );
+        let out = hook_run(Event::PostTool, "claude-code", &db, &bash_call_here(), &url);
+        server.join().unwrap();
+        assert_eq!(
+            out,
+            "crag: post-tool hook failed — daemon refused: database is locked"
+        );
+        assert_eq!(tally(&db, "claude-code", "post-tool"), (1, 1, 1));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tool_calls", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "the daemon may have written it; the hook does not");
     }
 }

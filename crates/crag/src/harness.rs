@@ -1605,6 +1605,7 @@ mod tests {
             event: "e".into(),
             seen: n,
             understood,
+            errored: 0,
             first_seen_at: "t".into(),
             last_seen_at: "t".into(),
             last_cwd: None,
