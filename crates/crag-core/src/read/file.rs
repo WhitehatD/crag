@@ -165,13 +165,16 @@ pub fn capped_text(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, bool) {
 pub fn receipt(kind: Kind, spec: &Spec, location: &str) -> String {
     match kind {
         Kind::FileContains => format!(
-            "file_contains {location} /{}/ ({})",
+            "file_contains {location} /{}/ ({}){}",
             spec.str("pattern").unwrap_or_default(),
             if spec.match_mode() == MatchMode::Regex {
                 "regex"
             } else {
                 "substring"
-            }
+            },
+            spec.glob()
+                .map(|g| format!(" glob {g}"))
+                .unwrap_or_default()
         ),
         Kind::ConfigKey => format!(
             "config_key {location}:{}",
@@ -199,7 +202,9 @@ pub fn answer(
         }
         Found::Directory => match kind {
             Kind::Path => CheckResult::found("directory".into(), receipt, None),
-            _ => CheckResult::unreachable(receipt, "target is a directory"),
+            // The path resolved and names a directory, which no file reader
+            // can read: the check points at the wrong thing.
+            _ => CheckResult::malformed(receipt, "target is a directory"),
         },
         Found::File(bytes) => match kind {
             Kind::Path => CheckResult::found("file".into(), receipt, None),
@@ -212,7 +217,7 @@ pub fn answer(
                 let name = spec_path(spec).unwrap_or_default();
                 config_in(Path::new(name), &text, truncated, spec, receipt)
             }
-            _ => CheckResult::unreachable(receipt, "not a file check"),
+            _ => CheckResult::malformed(receipt, "not a file check"),
         },
     }
 }
@@ -224,7 +229,7 @@ fn contains_in(text: &str, truncated: bool, spec: &Spec, receipt: String) -> Che
     let mode = spec.match_mode();
     let matches = match matches_with_lineno(text, pattern, mode, spec.bool("ignore_case")) {
         Ok(m) => m,
-        Err(e) => return CheckResult::unreachable(receipt, "bad pattern").with_error(e),
+        Err(e) => return CheckResult::malformed(receipt, "bad pattern").with_error(e),
     };
 
     if truncated && matches.is_empty() {
@@ -272,9 +277,10 @@ fn config_in(
         config::Loaded::Ok(doc) => doc,
         // The file is there but could not be read AS a document: no
         // representation was obtained, so this is `unreachable`, not `missing`.
-        config::Loaded::ParseFailed(why) | config::Loaded::Unsupported(why) => {
-            return CheckResult::unreachable(receipt, &why)
-        }
+        // A document that does not parse may parse after the next edit; a
+        // format crag has no parser for never will.
+        config::Loaded::ParseFailed(why) => return CheckResult::unreachable(receipt, &why),
+        config::Loaded::Unsupported(why) => return CheckResult::malformed(receipt, &why),
     };
 
     match config::dig(&doc, key) {
@@ -290,7 +296,32 @@ fn matches_with_lineno(
     mode: MatchMode,
     ignore_case: bool,
 ) -> Result<Vec<(usize, String)>, String> {
-    let test: Box<dyn Fn(&str) -> bool> = match mode {
+    let test = line_matcher(pattern, mode, ignore_case)?;
+    Ok(lines_matching(text, &test))
+}
+
+/// Every line of `text` for which `test` is true, as `(lineno, line)` pairs,
+/// 1-indexed.
+pub(crate) fn lines_matching(text: &str, test: &dyn Fn(&str) -> bool) -> Vec<(usize, String)> {
+    split_lines(text)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, line)| test(line))
+        .map(|(i, line)| (i + 1, line.to_string()))
+        .collect()
+}
+
+/// Whether one line matches a `file_contains` pattern.
+pub(crate) type LineTest = Box<dyn Fn(&str) -> bool>;
+
+/// The test one line passes when it matches `pattern` — compiled once, so a
+/// reader searching many files compiles a regex once.
+pub(crate) fn line_matcher(
+    pattern: &str,
+    mode: MatchMode,
+    ignore_case: bool,
+) -> Result<LineTest, String> {
+    let test: LineTest = match mode {
         MatchMode::Regex => {
             let rx = RegexBuilder::new(pattern)
                 .case_insensitive(ignore_case)
@@ -313,13 +344,7 @@ fn matches_with_lineno(
             })
         }
     };
-
-    Ok(split_lines(text)
-        .into_iter()
-        .enumerate()
-        .filter(|(_, line)| test(line))
-        .map(|(i, line)| (i + 1, line.to_string()))
-        .collect())
+    Ok(test)
 }
 
 /// Split on line boundaries: `\r\n`, `\n` and a bare `\r` are each ONE break,

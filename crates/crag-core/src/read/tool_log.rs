@@ -413,7 +413,7 @@ pub fn answer_session(conn: &Connection, project: &str, session: &str, spec: &Sp
     let rule = match Rule::parse(spec) {
         Ok(r) => r,
         Err(e) => {
-            return CheckResult::unreachable(receipt_for_none(project), "malformed session spec")
+            return CheckResult::malformed(receipt_for_none(project), "malformed session spec")
                 .with_error(e)
         }
     };

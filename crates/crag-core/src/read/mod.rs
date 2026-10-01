@@ -16,6 +16,7 @@
 pub mod config;
 pub mod file;
 pub mod git;
+pub mod glob;
 pub mod past;
 pub mod redact;
 pub mod tool_log;
@@ -143,19 +144,19 @@ fn is_drive_absolute(raw: &str) -> bool {
 /// fetching is [`file`]'s, shared with the past reader.
 fn read_now(kind: crate::spec::Kind, spec: &Spec, ctx: &ExecContext) -> CheckResult {
     let Some(raw) = file::spec_path(spec) else {
-        return CheckResult::unreachable(kind.as_str().into(), "spec has no path");
+        return CheckResult::malformed(kind.as_str().into(), "spec has no path");
     };
     let Some(target) = file::target(raw) else {
-        return CheckResult::unreachable(
+        return CheckResult::malformed(
             file::receipt(kind, spec, raw),
             "the path holds a control character",
         );
     };
-    let (location, found) = match &target {
+    let (abs, found) = match &target {
         file::Target::Outside { path, .. }
             if path.has_root() || is_drive_absolute(raw) || Path::new(raw).is_absolute() =>
         {
-            (receipt_path(path), file::find_at(path))
+            (path.clone(), file::find_at(path))
         }
         file::Target::Outside { .. } | file::Target::Relative { .. } => {
             let Some(root) = ctx.root_for(spec.project()) else {
@@ -165,16 +166,20 @@ fn read_now(kind: crate::spec::Kind, spec: &Spec, ctx: &ExecContext) -> CheckRes
                 );
             };
             match &target {
-                file::Target::Relative { rel, .. } => {
-                    (receipt_path(&root.join(rel)), file::find_now(&root, rel))
-                }
+                file::Target::Relative { rel, .. } => (root.join(rel), file::find_now(&root, rel)),
                 _ => {
                     let full = root.join(raw);
-                    (receipt_path(&full), file::find_at(&full))
+                    let found = file::find_at(&full);
+                    (full, found)
                 }
             }
         }
     };
+    let location = receipt_path(&abs);
+    // A `file_contains` with a `glob` searches the directory its path names.
+    if kind == crate::spec::Kind::FileContains && spec.glob().is_some() {
+        return glob::read_now(spec, &target, &abs, &location, found);
+    }
     let receipt = file::receipt(kind, spec, &location);
     file::answer(kind, spec, &target, found, receipt)
 }
@@ -277,6 +282,16 @@ pub fn http(spec: &Spec) -> CheckResult {
             // 200's is.
             Err(ureq::Error::Status(status, resp)) => {
                 return http_reply(status, resp.into_reader(), spec, receipt)
+            }
+            // The client refused the URL before connecting: no network or
+            // host could make this one readable.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme
+                ) =>
+            {
+                return CheckResult::malformed(receipt, &format!("the URL is not fetchable: {e}"))
             }
             Err(e) => {
                 let refused = e.to_string().to_lowercase().contains("refused");
@@ -445,9 +460,7 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
     let matches_pat = spec.str("matches").unwrap_or_default();
     let rx = match Regex::new(matches_pat) {
         Ok(rx) => rx,
-        Err(e) => {
-            return CheckResult::unreachable(receipt, "bad pattern").with_error(e.to_string())
-        }
+        Err(e) => return CheckResult::malformed(receipt, "bad pattern").with_error(e.to_string()),
     };
 
     match mode {
@@ -609,6 +622,46 @@ mod tests {
         );
         assert_eq!(r.outcome, Outcome::Unreachable);
         assert!(r.reply.is_none());
+    }
+
+    #[test]
+    fn a_directory_read_as_a_file_is_malformed_and_no_root_is_only_unreachable() {
+        // Both are `unreachable`, which is `not_here`. Only the first says the
+        // CHECK is wrong: the root resolved and the reader found a directory.
+        let dir = tmpdir("malformed");
+        fs::create_dir_all(dir.join("crates")).unwrap();
+        let d = dir.clone();
+        let here = move |_: &str| Some(d.clone());
+        let s = spec(r#"{"path":"crates","pattern":"x","key":"k","project":"p"}"#);
+        for kind in [
+            crate::spec::Kind::FileContains,
+            crate::spec::Kind::ConfigKey,
+        ] {
+            let r = read(
+                kind,
+                &s,
+                &ExecContext {
+                    resolve_root: &here,
+                },
+            )
+            .unwrap();
+            assert_eq!(r.outcome, Outcome::Unreachable, "{kind:?}");
+            assert!(r.malformed, "{kind:?}: {r:?}");
+            assert_eq!(r.reason, "target is a directory");
+        }
+        let roots = no_roots();
+        let r = file_contains(
+            &s,
+            &ExecContext {
+                resolve_root: &roots,
+            },
+        );
+        assert_eq!(r.outcome, Outcome::Unreachable);
+        assert!(!r.malformed, "{r:?}");
+        let r = http(&spec(r#"{"url":"gopher://example.com/"}"#));
+        assert_eq!(r.outcome, Outcome::Unreachable);
+        assert!(r.malformed, "{r:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

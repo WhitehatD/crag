@@ -142,6 +142,11 @@ pub fn attach(
     if draft.claim.trim().is_empty() {
         bail!("a check with no question asks nothing");
     }
+    // The one door every authoring path (save, propose) goes through, so a
+    // malformed check is refused here with the field it lacks instead of
+    // answering `not_here` forever.
+    crate::spec::validate(draft.kind, &draft.spec).map_err(anyhow::Error::msg)?;
+    crate::spec::validate_reads(draft.kind, &draft.reads).map_err(anyhow::Error::msg)?;
 
     // §8: attach "adds one check to a note that ALREADY EXISTS". The schema
     // carries no foreign keys, so nothing downstream would ever notice an
@@ -195,14 +200,6 @@ pub fn attach(
         }
     }
 
-    // A session rule is checked for shape here, at the one door every
-    // authoring path (save, attach, propose) goes through, so a malformed
-    // one is refused with its reason instead of answering `not here` forever.
-    if draft.kind == Kind::Session {
-        crate::read::tool_log::Rule::parse(&spec)
-            .map_err(|e| anyhow::anyhow!("session spec: {e}"))?;
-    }
-
     // What the check depends on. For a kind crag reads it is derived from the
     // spec — here for the fingerprint, and by `Check::reads` whenever it is
     // needed — so nothing is stored for it. A `judged` check has nothing to
@@ -237,7 +234,15 @@ pub fn attach(
 
     let substrate_fp = match draft.kind {
         Kind::Path | Kind::FileContains | Kind::ConfigKey => {
-            file_substrate_fp(spec.str("path").unwrap_or_default(), &spec, resolve_root)
+            let fp = file_substrate_fp(spec.str("path").unwrap_or_default(), &spec, resolve_root);
+            // A glob search reads every file under its directory, so the
+            // surface is the directory, written with a trailing `/`: a
+            // change anywhere beneath it wakes the check.
+            if draft.kind == Kind::FileContains && spec.glob().is_some() {
+                format!("{}/", fp.trim_end_matches('/'))
+            } else {
+                fp
+            }
         }
         Kind::Port => format!(
             "port:{}:{}",

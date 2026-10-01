@@ -66,6 +66,37 @@ pub fn ask(resolver: &CachedRoots<'_>, check: &Check) -> Option<CheckResult> {
     read::read(check.kind, &check.spec, &ctx)
 }
 
+/// The birth read of a check about to be admitted: `spec` as it will be
+/// stored (project stamped), read once before anything is written.
+///
+/// `Err` with the reason when the check must not be admitted: its spec is
+/// malformed ([`crate::spec::validate`]), or the reader resolved where to
+/// look and could not read what is there as this kind
+/// ([`CheckResult::malformed`]) — the reader's receipt and reason, e.g.
+/// `file_contains D:/repo/crates /x/ (substring): target is a directory`.
+/// A reading that could not resolve where to look (no root on this device,
+/// no git, no network) is `Ok` and reads `not_here` like any other.
+///
+/// `Ok(None)` for a kind crag does not read. `Ok(Some(reading))` is the
+/// reading to record as the check's first once it is admitted.
+pub fn birth(
+    resolver: &CachedRoots<'_>,
+    kind: crate::spec::Kind,
+    spec: &crate::spec::Spec,
+) -> std::result::Result<Option<CheckResult>, String> {
+    crate::spec::validate(kind, spec)?;
+    let ctx = ExecContext {
+        resolve_root: resolver,
+    };
+    match read::read(kind, spec, &ctx) {
+        Some(r) if r.malformed => Err(match &r.error {
+            Some(e) => format!("{}: {} ({e})", r.receipt, r.reason),
+            None => format!("{}: {}", r.receipt, r.reason),
+        }),
+        reading => Ok(reading),
+    }
+}
+
 /// The write half: find-or-mint this device's lane for the check, append the
 /// result. No I/O beyond the ledger itself, so this is the only part that
 /// needs the write lock.
