@@ -728,10 +728,7 @@ fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
         out.push_str(&line);
     }
     if total > LIMIT {
-        out.push_str(&format!(
-            "  …and {} more (`crag inbox` for the rest)\n",
-            total - LIMIT
-        ));
+        out.push_str(&format!("  …and {} more\n", total - LIMIT));
     }
     Ok(out)
 }

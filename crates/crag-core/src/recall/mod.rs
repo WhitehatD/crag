@@ -7,6 +7,7 @@
 
 pub mod due;
 pub mod embed;
+pub mod markup;
 
 use crate::identity::author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
 use crate::spec::{Kind, Spec};
@@ -84,7 +85,7 @@ pub fn save_note(
     if story.trim().is_empty() {
         bail!("a note with no story is not a note");
     }
-    if let Some((_, leaked)) = crate::repair::markup::split(story) {
+    if let Some((_, leaked)) = markup::split(story) {
         let named: Vec<&str> = [
             leaked.project.as_ref().map(|_| "project"),
             leaked.note_type.as_ref().map(|_| "type"),

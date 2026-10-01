@@ -287,7 +287,7 @@ pub fn is_local_read(kind: Kind, spec: &Spec) -> bool {
 /// A remote read is never asked on delivery. Delivery runs on every user
 /// turn, and a network read on every turn costs someone else's latency and
 /// rate limit and writes into someone else's audit log; delivery sites filter
-/// to `is_local_read`. A remote check is asked by `crag refresh`, on request.
+/// to `is_local_read`.
 pub fn is_remote_read(kind: Kind, spec: &Spec) -> bool {
     kind.opens_a_socket() && !is_local_read(kind, spec)
 }

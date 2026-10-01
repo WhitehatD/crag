@@ -37,7 +37,7 @@ tools: `save`, `recall`, `propose`, `report`, `retire`.
 - A test never binds port 8786 and never opens a ledger outside a temp directory: the daemon on 8786 is someone's live memory.
 - Daemon tests drive the router with `Router::oneshot`; they do not start a server.
 - Anything that must answer the same way in two places goes through one function, never two kept in step by hand.
-- A new ledger column or table is declared in `crates/crag-core/src/store/schema.rs`; `crag repair` drops whatever is not.
+- A new ledger column or table is declared in `crates/crag-core/src/store/schema.rs`, and a change to an existing one is a numbered migration there.
 - Comments state what the code does and why, in the present tense. No dates, incident stories, note numbers or commit hashes in code; the reason a constraint exists belongs in a test.
 - Commits follow Conventional Commits (`feat(scope):`, `fix(scope):`, `refactor(scope):`, `docs:`).
 - Commits written with an agent carry a `Co-Authored-By:` trailer.

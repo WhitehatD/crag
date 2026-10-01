@@ -28,7 +28,8 @@ pub mod read;
 // The ledger: its shape, its queries, and the one way an answer is written.
 pub mod store;
 
-// Notes, recall by words and by meaning, and what is due.
+// Notes, recall by words and by meaning, what is due, and the leaked
+// tool-call markup a story is refused for.
 pub mod recall;
 
 // The instruction-file loop: find, split, propose, corroborate, explain,
@@ -40,9 +41,6 @@ pub mod identity;
 
 // Whether the harness attachment is still being called.
 pub mod harness;
-
-// What a ledger may need repaired: schema nothing reads, leaked markup.
-pub mod repair;
 
 // The one spelling of a path.
 pub mod paths;

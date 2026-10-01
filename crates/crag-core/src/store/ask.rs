@@ -1,11 +1,11 @@
 //! Asking a check and recording what came back — the one loop body.
 //!
-//! `crag refresh` asks every readable check on demand. The daemon asks a
-//! note's checks the moment it delivers that note, because a story is never
-//! handed over without its checks' latest replies. Both are this function.
-//! Having it once means the lane discipline — FIND the existing lane, never
-//! mint a second one beside it — is decided in one place and cannot drift
-//! between the two callers.
+//! The daemon asks a note's checks the moment it delivers that note, because
+//! a story is never handed over without its checks' latest replies; it asks
+//! what git woke at session start, and every remote check on its own
+//! cadence. All of them are this function. Having it once means the lane
+//! discipline — one lane per check per device, found and never minted twice —
+//! is decided in one place and cannot drift between the callers.
 
 use crate::read::{self, ExecContext, ResolveRoot};
 use crate::reply::{CheckResult, State};
@@ -128,9 +128,8 @@ fn record_in(
 
 /// Ask one check crag can read itself, and append the answer to its lane.
 ///
-/// Composes `ask` and `record` for every caller that owns its connection
-/// exclusively (the CLI: `crag refresh`, `crag repair`) and so has no reason
-/// to split them. The daemon, which shares one connection behind a mutex
+/// Composes `ask` and `record` for a caller that owns its connection
+/// exclusively and so has no reason to split them. The daemon, which shares one connection behind a mutex
 /// across concurrent requests, uses `ask_and_record_locked` instead.
 pub fn ask_and_record(
     store: &Store,

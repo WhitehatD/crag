@@ -165,8 +165,8 @@ pub fn serve(
 }
 
 /// The header naming which harness is speaking — `claude-code`, `codex`,
-/// `cursor`, `cli`, or an MCP client's own name verbatim when crag has no
-/// canonical name for it.
+/// `cursor`, or an MCP client's own name verbatim when crag has no canonical
+/// name for it.
 pub const HARNESS_HEADER: &str = "x-crag-harness";
 /// The header carrying the harness's own session id, when the caller has one.
 pub const SESSION_HEADER: &str = "x-crag-session";
