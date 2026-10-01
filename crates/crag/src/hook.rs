@@ -1177,6 +1177,8 @@ fn prompt(
                         score: h.score,
                         matched: h.matched,
                         terms: h.terms,
+                        dated: h.dated,
+                        superseded_by_newer: h.superseded_by_newer,
                         checks: Vec::new(),
                     })
                     .collect()
@@ -1192,8 +1194,9 @@ fn prompt(
         return Ok(String::new());
     }
     // Best first across the whole chain, then bounded. The innermost project
-    // does not automatically outrank the outer one — the query decides.
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    // does not automatically outrank the outer one — the query decides, at
+    // the demotion recall gave each note.
+    hits.sort_by(|a, b| b.rank().total_cmp(&a.rank()));
     hits.truncate(4);
 
     Ok(remembered(&hits, refreshed))
@@ -1219,12 +1222,16 @@ fn remembered(hits: &[Delivered], refreshed: bool) -> String {
         "crag remembers (daemon down — these were NOT re-checked just now; ranking: fts):\n"
     });
     for h in hits {
-        out.push_str(&preview_line(
-            h.id,
-            h.project.as_deref(),
-            &h.note_type,
-            &h.content,
-        ));
+        let line = preview_line(h.id, h.project.as_deref(), &h.note_type, &h.content);
+        out.push_str(&match h.superseded_by_newer {
+            // `  [p/#id] …` becomes `  [p/#id] (older handoff — #n is current) …`.
+            Some(current) => line.replacen(
+                "] ",
+                &format!("] (older handoff — #{current} is current) "),
+                1,
+            ),
+            None => line,
+        });
         let mut verdicts = Vec::new();
         let mut owed = Vec::new();
         for c in &h.checks {
@@ -1315,24 +1322,20 @@ fn verdict_line(c: &DeliveredCheck) -> Option<String> {
 /// `dated since <date>: N of M claims no longer hold — supersede it if you
 /// write a newer one`
 ///
-/// M counts the note's trusted checks crag reads that have a reading this
-/// device could take (not `not_here`); N those of them `stale` or
-/// `violated`. Dated when N is at least half of M. The date is the earliest
-/// `since` among them, else the commit one stopped holding across.
+/// N of M as [`crag_core::verdict::dated`] decides it — the same function
+/// recall ranks a dated note lower by: M the note's trusted checks crag reads
+/// whose reading this device could take, N those `stale` or `violated`,
+/// dated when N is at least half of M. The date is the earliest `since`
+/// among the N, else the commit one stopped holding across.
 fn dated_line(checks: &[DeliveredCheck]) -> Option<String> {
-    let measured: Vec<&DeliveredCheck> = checks
+    let crag_core::verdict::Dated {
+        failing: n,
+        measured: m,
+    } = crag_core::verdict::dated(checks.iter().map(weighed))?;
+    let failing: Vec<&DeliveredCheck> = checks
         .iter()
-        .filter(|c| c.trusted && !answered_by_agent(c) && c.outcome.is_some())
-        .filter(|c| c.verdict != "not_here")
+        .filter(|c| weighed(c).failing() == Some(true))
         .collect();
-    let failing: Vec<&&DeliveredCheck> = measured
-        .iter()
-        .filter(|c| matches!(c.verdict.as_str(), "stale" | "violated"))
-        .collect();
-    let (n, m) = (failing.len(), measured.len());
-    if n == 0 || 2 * n < m {
-        return None;
-    }
     let since = failing
         .iter()
         .filter_map(|c| c.since.as_deref())
@@ -1351,6 +1354,17 @@ fn dated_line(checks: &[DeliveredCheck]) -> Option<String> {
     Some(format!(
         "{head}: {n} of {m} claims no longer hold — supersede it if you write a newer one"
     ))
+}
+
+/// A delivered check as [`crag_core::verdict::dated`] weighs it. A verdict
+/// word this build does not know is weighed as `unproven`, which never counts.
+fn weighed(c: &DeliveredCheck) -> crag_core::verdict::Weighed {
+    crag_core::verdict::Weighed {
+        trusted: c.trusted,
+        readable: !answered_by_agent(c),
+        verdict: crag_core::verdict::Verdict::parse(&c.verdict)
+            .unwrap_or(crag_core::verdict::Verdict::Unproven),
+    }
 }
 
 /// The verdicts worth interrupting for. Everything else is crag working.
@@ -1424,8 +1438,22 @@ struct Delivered {
     matched: usize,
     #[serde(default)]
     terms: usize,
+    /// Whether recall ranked the note lower for its claims no longer holding.
+    #[serde(default)]
+    dated: bool,
+    /// The newest handoff of the note's project, when this is an older one.
+    #[serde(default)]
+    superseded_by_newer: Option<i64>,
     #[serde(default)]
     checks: Vec<DeliveredCheck>,
+}
+
+impl Delivered {
+    /// The score hits from several projects are ordered by: coverage times
+    /// recall's own demotion ([`crag_core::recall::demotion`]).
+    fn rank(&self) -> f64 {
+        self.score * crag_core::recall::demotion(self.dated, self.superseded_by_newer)
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -1962,6 +1990,8 @@ mod tests {
             score: matched as f64 / terms as f64,
             matched,
             terms,
+            dated: false,
+            superseded_by_newer: None,
             checks: Vec::new(),
         }
     }
@@ -2177,6 +2207,8 @@ mod tests {
             score: 1.0,
             matched: 1,
             terms: 1,
+            dated: false,
+            superseded_by_newer: None,
             checks,
         }
     }
@@ -2340,6 +2372,24 @@ mod tests {
         let mut never = stale(1, "2026-09-12");
         never.trusted = false;
         assert!(dated_line(&[never]).is_none());
+    }
+
+    #[test]
+    fn an_older_handoff_says_which_one_is_current_and_hits_order_by_demoted_score() {
+        let mut older = note_with(Vec::new());
+        older.superseded_by_newer = Some(77);
+        assert_eq!(
+            remembered(std::slice::from_ref(&older), true),
+            "crag remembers:\n  [crag/#42] (older handoff — #77 is current) a note\n"
+        );
+        let mut current = note_with(Vec::new());
+        current.id = 77;
+        current.score = 0.8;
+        older.score = 1.0;
+        assert!(current.rank() > older.rank(), "1.0 × 0.5 < 0.8");
+        older.superseded_by_newer = None;
+        older.dated = true;
+        assert_eq!(older.rank(), 0.5);
     }
 
     /// A loopback URL nothing listens on: bound, then released, so a connect

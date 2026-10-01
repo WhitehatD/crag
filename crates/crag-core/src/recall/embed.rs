@@ -337,8 +337,9 @@ pub struct Recalled {
 /// and the cosine top [`LIST`] are each cut to the notes the model finds on
 /// topic (similarity at or above [`TextEmbedder::min_similarity`]; a note
 /// with no vector yet is judged by words alone and stays), then fused by
-/// reciprocal rank, best first, at most `limit`. A query nothing in the
-/// ledger is about therefore returns nothing. Without a model — or with no
+/// reciprocal rank, ordered by the fused score times [`Hit::demotion`], at
+/// most `limit`. A query nothing in the ledger is about therefore returns
+/// nothing. Without a model — or with no
 /// stored vectors yet — this is [`recall::recall`] exactly, and says
 /// [`Ranking::Fts`].
 ///
@@ -409,13 +410,18 @@ pub fn recall(
     for h in &mut hits {
         h.fused = fused.get(&h.id).copied();
     }
-    hits.sort_by(|a, b| {
-        b.fused
-            .unwrap_or(0.0)
-            .total_cmp(&a.fused.unwrap_or(0.0))
+    let by_fused = |a: &Hit, b: &Hit| {
+        (b.fused.unwrap_or(0.0) * b.demotion())
+            .total_cmp(&(a.fused.unwrap_or(0.0) * a.demotion()))
             .then(b.score.total_cmp(&a.score))
             .then(b.id.cmp(&a.id))
-    });
+    };
+    // Best first undemoted, so the first STANDING_CAP are the ones weighed,
+    // then again with each note's demotion applied.
+    hits.sort_by(by_fused);
+    hits.truncate(recall::STANDING_CAP.max(limit));
+    recall::standing(conn, &mut hits)?;
+    hits.sort_by(by_fused);
     hits.truncate(limit);
     Ok(Recalled {
         hits,

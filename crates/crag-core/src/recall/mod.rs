@@ -299,13 +299,48 @@ pub struct Hit {
     /// when recall ranked by meaning and the note has one; `None` otherwise.
     pub similarity: Option<f32>,
     /// The reciprocal-rank-fusion score when recall fused full-text and
-    /// meaning rankings; `None` for a full-text-only recall.
+    /// meaning rankings; `None` for a full-text-only recall. Never demoted:
+    /// [`Hit::demotion`] applies to the sort, not to this number.
     pub fused: Option<f64>,
+    /// Whether at least half of the note's counted checks no longer hold, by
+    /// their stored readings ([`crate::verdict::dated`]). A dated note is
+    /// ranked at half its score.
+    pub dated: bool,
+    /// For a session record ([`is_session_record`]): the newest session
+    /// record of the same project, when that is another, newer note. Such a
+    /// note is ranked at half its score again.
+    pub superseded_by_newer: Option<i64>,
+}
+
+impl Hit {
+    /// What this hit's score is multiplied by when hits are ordered
+    /// ([`demotion`]).
+    pub fn demotion(&self) -> f64 {
+        demotion(self.dated, self.superseded_by_newer)
+    }
+}
+
+/// The factor a note's score is ranked at: × 0.5 when it is dated, × 0.5
+/// again when a newer session record of its project exists. Recall orders by
+/// it, and so does the prompt hook when it merges hits from several projects.
+pub fn demotion(dated: bool, superseded_by_newer: Option<i64>) -> f64 {
+    let mut factor = 1.0;
+    if dated {
+        factor *= 0.5;
+    }
+    if superseded_by_newer.is_some() {
+        factor *= 0.5;
+    }
+    factor
 }
 
 /// The widest candidate pool drawn from the index before re-ranking by
 /// coverage. Bounds the cost of a large `limit` on a large ledger.
 const RECALL_POOL_CAP: usize = 200;
+
+/// The most candidates [`standing`] weighs. Demotion only lowers a score, so
+/// a note below this many by its undemoted score is never the one it lifts.
+pub(crate) const STANDING_CAP: usize = 100;
 
 /// Ask what is known about something, by words alone.
 ///
@@ -313,11 +348,12 @@ const RECALL_POOL_CAP: usize = 200;
 /// loaded uses (the prompt hook's fallback when the daemon is down), and the
 /// full-text half of [`crate::recall::embed::recall`].
 ///
-/// Results are ordered by coverage (see [`Hit::score`]), then by bm25 rank.
-/// A pool several times `limit` is drawn from the index first, so the hits
-/// returned are the best by coverage rather than the first page by bm25.
-/// Every hit is returned, however low its coverage: deciding what is too weak
-/// to show belongs to the caller.
+/// Results are ordered by coverage (see [`Hit::score`]) times
+/// [`Hit::demotion`], then by bm25 rank. A pool several times `limit` is
+/// drawn from the index first, so the hits returned are the best by coverage
+/// rather than the first page by bm25; at most [`STANDING_CAP`] of it are
+/// weighed for demotion. Every hit is returned, however low its coverage:
+/// deciding what is too weak to show belongs to the caller.
 pub fn recall(
     conn: &Connection,
     query: &str,
@@ -325,7 +361,186 @@ pub fn recall(
     limit: usize,
 ) -> Result<Vec<Hit>> {
     let pool = limit.saturating_mul(4).min(RECALL_POOL_CAP).max(limit);
-    ranked(conn, query, project, pool, limit)
+    let mut hits = ranked(
+        conn,
+        query,
+        project,
+        pool,
+        pool.min(STANDING_CAP).max(limit),
+    )?;
+    standing(conn, &mut hits)?;
+    // Stable: equal demoted scores keep their bm25 order.
+    hits.sort_by(|a, b| (b.score * b.demotion()).total_cmp(&(a.score * a.demotion())));
+    hits.truncate(limit);
+    Ok(hits)
+}
+
+/// Mark each hit [`Hit::dated`] and [`Hit::superseded_by_newer`], in two
+/// statements whatever the number of hits (at most [`STANDING_CAP`] are
+/// weighed; the rest are left unmarked).
+///
+/// Dated is decided by [`crate::verdict::dated`] over each note's live
+/// trusted checks, each judged from the latest reading of its first lane —
+/// the lane a delivery shows on a device that has none of its own. Recall
+/// takes no device, and a check has one lane per device that read it.
+pub(crate) fn standing(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
+    let weighed_len = hits.len().min(STANDING_CAP);
+    let hits = &mut hits[..weighed_len];
+    if hits.is_empty() {
+        return Ok(());
+    }
+    use crate::verdict::{dated, verdict, Verdict, Weighed};
+    use rusqlite::types::Value;
+    use std::collections::HashMap;
+
+    let ids: Vec<Value> = hits.iter().map(|h| Value::Integer(h.id)).collect();
+    let marks = vec!["?"; ids.len()].join(",");
+    let sql = format!(
+        "SELECT c.insight_id, c.kind, c.spec_json, r.outcome, r.reply, r.holds, r.state
+           FROM checks c
+           LEFT JOIN check_lanes l
+             ON l.id = (SELECT MIN(id) FROM check_lanes WHERE check_id = c.id)
+           LEFT JOIN check_results r
+             ON r.check_lane_id = l.id
+            AND r.seq = (SELECT MAX(seq) FROM check_results WHERE check_lane_id = l.id)
+          WHERE c.insight_id IN ({marks})
+            AND c.retired_at IS NULL
+            AND c.trust = ?{n}",
+        n = ids.len() + 1
+    );
+    let mut args = ids.clone();
+    args.push(Value::Text(crate::store::record::TRUSTED.to_string()));
+    let mut weighed: HashMap<i64, Vec<Weighed>> = HashMap::new();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<bool>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    for row in rows {
+        let (source, kind, spec, outcome, reply, holds, state) = row?;
+        let (Some(kind), Ok(spec)) = (Kind::parse(&kind), Spec::parse(&spec)) else {
+            continue;
+        };
+        let reading = outcome
+            .as_deref()
+            .and_then(crate::reply::Outcome::parse)
+            .map(|outcome| crate::reply::PreviousResult {
+                outcome,
+                reply,
+                holds,
+            });
+        let drift = state.as_deref().and_then(crate::reply::State::parse);
+        weighed.entry(source).or_default().push(Weighed {
+            trusted: true,
+            readable: kind.is_readable(),
+            verdict: match &reading {
+                Some(r) => verdict(kind, &spec, Some(r), drift),
+                None => Verdict::Unproven,
+            },
+        });
+    }
+    for h in hits.iter_mut() {
+        h.dated = weighed.remove(&h.id).is_some_and(|w| dated(w).is_some());
+    }
+
+    // The session records of every project the hits belong to, newest first.
+    let projects: Vec<Value> = {
+        let mut p: Vec<&str> = hits.iter().filter_map(|h| h.project.as_deref()).collect();
+        p.sort_unstable();
+        p.dedup();
+        p.into_iter().map(|p| Value::Text(p.to_string())).collect()
+    };
+    if projects.is_empty() {
+        return Ok(());
+    }
+    let marks = vec!["?"; projects.len()].join(",");
+    let sql = format!(
+        "SELECT id, project, type, created_at, substr(content, 1, {HEADLINE_SCAN})
+           FROM insights
+          WHERE project IN ({marks})
+            AND status = 'active'
+            AND superseded_by IS NULL
+            AND origin = 'ledger'
+            AND type IN ({SESSION_RECORD_TYPES_SQL})
+            AND (substr(content, 1, {HEADLINE_SCAN}) LIKE '%session%'
+                 OR substr(content, 1, {HEADLINE_SCAN}) LIKE '%handoff%')
+          ORDER BY created_at DESC, id DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(projects), |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut newest: HashMap<String, (i64, String)> = HashMap::new();
+    let mut born: HashMap<i64, String> = HashMap::new();
+    for row in rows {
+        let (id, project, note_type, created_at, head) = row?;
+        if !is_session_record(&note_type, &head) {
+            continue;
+        }
+        newest
+            .entry(project)
+            .or_insert_with(|| (id, created_at.clone()));
+        born.insert(id, created_at);
+    }
+    for h in hits.iter_mut() {
+        let (Some(project), Some(created_at)) = (h.project.as_deref(), born.get(&h.id)) else {
+            continue;
+        };
+        if let Some((current, at)) = newest.get(project) {
+            if *current != h.id && at > created_at {
+                h.superseded_by_newer = Some(*current);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How many leading characters of a note [`is_session_record`] reads.
+const HEADLINE_SCAN: usize = 120;
+
+/// The note types a session leaves as a record of itself.
+const SESSION_RECORD_TYPES: [&str; 3] = ["reference", "decision", "project-context"];
+
+/// [`SESSION_RECORD_TYPES`] as an SQL list.
+const SESSION_RECORD_TYPES_SQL: &str = "'reference', 'decision', 'project-context'";
+
+/// Whether a note is a session's record of itself — a handoff: a
+/// `reference`, `decision` or `project-context` note whose headline has the
+/// word `session` or `handoff` in it, any case.
+///
+/// The headline is the first line up to the first ` — `, ` (`, `: ` or
+/// `. `, and at most 80 characters: most notes are one long line, and a
+/// lesson that mentions a session somewhere in it is not a record of one.
+pub fn is_session_record(note_type: &str, content: &str) -> bool {
+    SESSION_RECORD_TYPES.contains(&note_type)
+        && headline(content)
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w.eq_ignore_ascii_case("session") || w.eq_ignore_ascii_case("handoff"))
+}
+
+/// The first line of `content` up to its first ` — `, ` (`, `: ` or `. `,
+/// at most 80 characters.
+fn headline(content: &str) -> &str {
+    let first = content.trim_start().lines().next().unwrap_or("");
+    let cap = first.char_indices().nth(80).map_or(first.len(), |(i, _)| i);
+    let end = [" — ", " (", ": ", ". "]
+        .iter()
+        .filter_map(|sep| first.find(sep))
+        .fold(cap, usize::min);
+    &first[..end]
 }
 
 /// The full-text ranking: `pool` candidates drawn from the index by bm25,
@@ -391,6 +606,8 @@ pub(crate) fn ranked(
                 terms: total,
                 similarity: None,
                 fused: None,
+                dated: false,
+                superseded_by_newer: None,
             };
             (hit, rank)
         })
@@ -511,6 +728,8 @@ pub(crate) fn hit_of(
         terms: terms.len(),
         similarity: None,
         fused: None,
+        dated: false,
+        superseded_by_newer: None,
     }
 }
 
@@ -981,5 +1200,262 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM insights", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0, "nothing was saved");
+    }
+
+    /// Attach a trusted `path` check to `source` whose one reading holds
+    /// (`found`) or no longer does (`missing`).
+    fn trusted_reading(conn: &Connection, source: i64, holds: bool) -> i64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let draft = CheckDraft {
+            claim: format!("/nowhere/{n}.rs exists"),
+            kind: Kind::Path,
+            spec: Spec(serde_json::json!({ "path": format!("/nowhere/{n}.rs") })),
+            label: None,
+            reads: Vec::new(),
+        };
+        let check = attach(conn, source, &draft, &|_| None, None).unwrap();
+        conn.execute("UPDATE checks SET trust = 'trusted' WHERE id = ?1", [check])
+            .unwrap();
+        let lane = crate::store::record::lane_for(conn, check, "dev").unwrap();
+        conn.execute(
+            "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)
+             VALUES (?1, 1, ?2, 'file', 'first', 'measured', '2026-09-01T00:00:00.000000+00:00')",
+            params![lane, if holds { "found" } else { "missing" }],
+        )
+        .unwrap();
+        check
+    }
+
+    #[test]
+    fn a_dated_note_ranks_at_half_its_score_below_one_whose_claims_hold() {
+        let conn = ledger("recall-dated");
+        let dated = note(&conn, "The daemon binds loopback port 8786.", None);
+        trusted_reading(&conn, dated, false);
+        trusted_reading(&conn, dated, false);
+        trusted_reading(&conn, dated, true);
+        let fresh = note(&conn, "The daemon binds loopback port 8786 too.", None);
+        trusted_reading(&conn, fresh, true);
+        // Unproven and agent-answered checks do not count: this note stays
+        // undated though nothing on it holds.
+        let unweighed = note(&conn, "The daemon binds loopback port 8786 also.", None);
+        let never = trusted_reading(&conn, unweighed, false);
+        conn.execute(
+            "UPDATE checks SET trust = 'unproven' WHERE id = ?1",
+            [never],
+        )
+        .unwrap();
+
+        let hits = recall(&conn, "daemon loopback port", Some("crag"), 8).unwrap();
+        let order: Vec<(i64, bool)> = hits.iter().map(|h| (h.id, h.dated)).collect();
+        assert_eq!(order[2], (dated, true), "{order:?}");
+        assert!(order[..2].contains(&(fresh, false)) && order[..2].contains(&(unweighed, false)));
+        assert_eq!(hits[2].score, 1.0, "the score itself is not demoted");
+        assert_eq!(hits[2].demotion(), 0.5);
+    }
+
+    fn handoff(conn: &Connection, project: &str, note_type: &str, story: &str, at: &str) -> i64 {
+        let id = save_note(conn, story, Some(project), note_type, None, None).unwrap();
+        conn.execute(
+            "UPDATE insights SET created_at = ?1 WHERE id = ?2",
+            params![at, id],
+        )
+        .unwrap();
+        id
+    }
+
+    #[test]
+    fn an_older_session_record_ranks_below_the_newest_of_its_project() {
+        let conn = ledger("recall-handoff");
+        let newest = handoff(
+            &conn,
+            "crag",
+            "reference",
+            "SESSION HANDOFF 2026-10-01 — where we left off: ranking.",
+            "2026-10-01T03:00:00.000000+00:00",
+        );
+        let older = handoff(
+            &conn,
+            "crag",
+            "reference",
+            "Session handoff 2026-09-05 — where we left off: the cutover, where we left off.",
+            "2026-09-06T00:00:00.000000+00:00",
+        );
+        // Dated as well: the two halvings stack.
+        let oldest = handoff(
+            &conn,
+            "crag",
+            "decision",
+            "HANDOFF 2026-08-01 — where we left off: the loop.",
+            "2026-08-01T00:00:00.000000+00:00",
+        );
+        trusted_reading(&conn, oldest, false);
+        // Another project's newer record does not supersede crag's.
+        let elsewhere = handoff(
+            &conn,
+            "leyoda",
+            "reference",
+            "SESSION HANDOFF 2026-10-02 — where we left off.",
+            "2026-10-02T00:00:00.000000+00:00",
+        );
+        // A lesson that mentions a session after its headline is no record.
+        let lesson = handoff(
+            &conn,
+            "crag",
+            "decision",
+            "THE LOOP DECISIONS (2026-07-01 session) — where we left off.",
+            "2026-07-01T00:00:00.000000+00:00",
+        );
+
+        let hits = recall(&conn, "where we left off", None, 8).unwrap();
+        let by = |id| hits.iter().find(|h| h.id == id).unwrap();
+        assert_eq!(by(newest).superseded_by_newer, None);
+        assert_eq!(by(older).superseded_by_newer, Some(newest));
+        assert_eq!(
+            (by(oldest).superseded_by_newer, by(oldest).dated),
+            (Some(newest), true)
+        );
+        assert_eq!(by(oldest).demotion(), 0.25);
+        assert_eq!(by(elsewhere).superseded_by_newer, None);
+        assert_eq!(by(lesson).superseded_by_newer, None);
+        let pos = |id| hits.iter().position(|h| h.id == id).unwrap();
+        assert!(pos(newest) < pos(older) && pos(older) < pos(oldest));
+    }
+
+    #[test]
+    fn a_session_record_is_named_by_its_headline_and_its_type() {
+        assert!(is_session_record(
+            "reference",
+            "SESSION HANDOFF 2026-10-01 — START HERE."
+        ));
+        assert!(is_session_record(
+            "decision",
+            "SESSION-RESUME handoff, then a long tail"
+        ));
+        assert!(is_session_record("project-context", "Session 8: notes"));
+        assert!(!is_session_record("gotcha", "SESSION HANDOFF 2026-10-01"));
+        assert!(!is_session_record(
+            "decision",
+            "NORTH-STAR VERDICTS ADOPTED (2026-07-18 night session, research agent)"
+        ));
+        assert!(!is_session_record(
+            "reference",
+            "SESSIONS PAGE tokens are sessionized"
+        ));
+    }
+
+    /// Every statement a connection runs, by its SQL text.
+    fn traced(conn: &Connection) -> &'static std::sync::Mutex<Vec<String>> {
+        use rusqlite::ffi;
+        use std::os::raw::{c_int, c_uint, c_void};
+        unsafe extern "C" fn seen(
+            _: c_uint,
+            ctx: *mut c_void,
+            _: *mut c_void,
+            sql: *mut c_void,
+        ) -> c_int {
+            // SAFETY: `ctx` is the leaked mutex installed below; `sql` is
+            // SQLite's NUL-terminated statement text.
+            let log = &*(ctx as *const std::sync::Mutex<Vec<String>>);
+            let text = std::ffi::CStr::from_ptr(sql as *const std::os::raw::c_char);
+            log.lock()
+                .unwrap()
+                .push(text.to_string_lossy().into_owned());
+            0
+        }
+        let log: &'static std::sync::Mutex<Vec<String>> =
+            Box::leak(Box::new(std::sync::Mutex::new(Vec::new())));
+        // SAFETY: the handle is this live connection's; the context is 'static.
+        unsafe {
+            ffi::sqlite3_trace_v2(
+                conn.handle(),
+                ffi::SQLITE_TRACE_STMT as c_uint,
+                Some(seen),
+                log as *const _ as *mut c_void,
+            );
+        }
+        log
+    }
+
+    #[test]
+    fn ranking_weighs_every_candidate_in_a_bounded_number_of_statements() {
+        let conn = ledger("recall-statements");
+        for i in 0..40 {
+            let id = handoff(
+                &conn,
+                if i % 2 == 0 { "crag" } else { "leyoda" },
+                "reference",
+                &format!("SESSION HANDOFF {i} — the daemon port."),
+                &format!("2026-09-{:02}T00:00:00.000000+00:00", i % 28 + 1),
+            );
+            trusted_reading(&conn, id, i % 3 == 0);
+            trusted_reading(&conn, id, true);
+        }
+        let log = traced(&conn);
+        let hits = recall(&conn, "daemon port", None, 30).unwrap();
+        // SQLite traces what FTS5 runs inside the MATCH too, each prefixed
+        // `-- `; those are the index's own reads, not statements recall runs.
+        let ran: Vec<String> = std::mem::take(&mut *log.lock().unwrap())
+            .into_iter()
+            .filter(|s| !s.starts_with("--"))
+            .collect();
+        assert_eq!(hits.len(), 30);
+        assert!(hits.iter().any(|h| h.dated));
+        assert!(hits.iter().any(|h| h.superseded_by_newer.is_some()));
+        eprintln!("one recall of 40 candidates: {} statements", ran.len());
+        assert!(ran.len() <= 3, "{} statements: {ran:#?}", ran.len());
+    }
+
+    /// Measures the handoff query on a COPY of a real ledger: `CRAG_RANK_DB`
+    /// names the copy (never the live file), `CRAG_MODELS` where the model
+    /// is cached; without a model, or in a build without one, full-text only.
+    /// Prints the top five before demotion and after.
+    #[test]
+    #[ignore]
+    fn rank_the_handoff_query_on_a_copy_of_a_real_ledger() {
+        let Ok(path) = std::env::var("CRAG_RANK_DB") else {
+            eprintln!("CRAG_RANK_DB not set; nothing to measure");
+            return;
+        };
+        let conn = Connection::open(&path).unwrap();
+        // The copy may predate the migrations; this brings the copy, and only
+        // the copy, to the current shape.
+        crate::store::schema::ensure(&conn).unwrap();
+        let query = "session handoff where did we leave off";
+        let semantic = std::env::var_os("CRAG_MODELS")
+            .and_then(|m| embed::Semantic::open(std::path::Path::new(&m)).ok())
+            .filter(|s| s.load(&conn).is_ok() && !s.is_empty());
+        let qv = semantic.as_ref().map(|s| s.embed_query(query).unwrap());
+        let meaning = semantic.as_ref().zip(qv.as_deref());
+        let all = embed::recall(&conn, meaning, query, Some("crag"), 100).unwrap();
+        eprintln!("ranking: {}", all.ranking.as_str());
+        let key = |h: &Hit| h.fused.unwrap_or(h.score);
+        let show = |label: &str, hits: &[&Hit]| {
+            eprintln!("{label}:");
+            for h in hits.iter().take(5) {
+                eprintln!(
+                    "  #{:<5} fused {:.4} coverage {:.2} dated {:<5} older-than {:<6} × {:.2}  {}",
+                    h.id,
+                    h.fused.unwrap_or(0.0),
+                    h.score,
+                    h.dated,
+                    h.superseded_by_newer
+                        .map_or("-".to_string(), |n| format!("#{n}")),
+                    h.demotion(),
+                    h.content.chars().take(50).collect::<String>()
+                );
+            }
+        };
+        let mut before: Vec<&Hit> = all.hits.iter().collect();
+        before.sort_by(|a, b| key(b).total_cmp(&key(a)));
+        show("before (undemoted)", &before);
+        let after = embed::recall(&conn, meaning, query, Some("crag"), 5).unwrap();
+        show("after", &after.hits.iter().collect::<Vec<_>>());
+        let pos = |id| after.hits.iter().position(|h| h.id == id);
+        let current = pos(5293)
+            .or(pos(5298))
+            .expect("a current handoff is in the top 5");
+        assert!(pos(4900).is_none_or(|old| current < old));
     }
 }

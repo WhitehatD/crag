@@ -40,6 +40,64 @@ impl Verdict {
             Verdict::NotHere => "not_here",
         }
     }
+
+    /// The verdict [`Verdict::as_str`] spells `s`; `None` for any other word.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "holds" => Verdict::Holds,
+            "stale" => Verdict::Stale,
+            "violated" => Verdict::Violated,
+            "unproven" => Verdict::Unproven,
+            "not_here" => Verdict::NotHere,
+            _ => return None,
+        })
+    }
+}
+
+/// One live check of a note, as [`dated`] weighs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Weighed {
+    /// Whether crag has seen the check hold.
+    pub trusted: bool,
+    /// Whether crag reads it itself, rather than the agent answering it.
+    pub readable: bool,
+    /// The verdict of its latest reading; [`Verdict::Unproven`] when it has
+    /// none.
+    pub verdict: Verdict,
+}
+
+impl Weighed {
+    /// Whether this check counts toward [`dated`], and if it does, whether
+    /// it no longer holds: `Some(true)` stale or violated, `Some(false)`
+    /// holds, `None` not counted. Counted: a trusted check crag reads whose
+    /// latest reading this device could take (not `unproven`, not
+    /// `not_here`).
+    pub fn failing(self) -> Option<bool> {
+        let counted = self.trusted
+            && self.readable
+            && !matches!(self.verdict, Verdict::Unproven | Verdict::NotHere);
+        counted.then_some(matches!(self.verdict, Verdict::Stale | Verdict::Violated))
+    }
+}
+
+/// How many of a dated note's counted checks no longer hold, of how many.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dated {
+    pub failing: usize,
+    pub measured: usize,
+}
+
+/// Whether a note is dated: at least one of its counted checks
+/// ([`Weighed::failing`]) no longer holds, and those are at least half of
+/// them. `None` when it is not. Recall ranks a dated note lower and the
+/// prompt hook says so above it; both decide it here.
+pub fn dated(checks: impl IntoIterator<Item = Weighed>) -> Option<Dated> {
+    let (mut failing, mut measured) = (0, 0);
+    for f in checks.into_iter().filter_map(Weighed::failing) {
+        measured += 1;
+        failing += usize::from(f);
+    }
+    (failing > 0 && 2 * failing >= measured).then_some(Dated { failing, measured })
 }
 
 /// What a `stale` verdict's reading found, for a renderer that names it:
@@ -432,6 +490,61 @@ mod tests {
                 Verdict::Stale
             );
         }
+    }
+
+    #[test]
+    fn a_note_is_dated_when_half_its_counted_checks_no_longer_hold() {
+        let w = |trusted, readable, verdict| Weighed {
+            trusted,
+            readable,
+            verdict,
+        };
+        let stale = w(true, true, Verdict::Stale);
+        let holds = w(true, true, Verdict::Holds);
+        assert_eq!(
+            dated([stale, holds]),
+            Some(Dated {
+                failing: 1,
+                measured: 2
+            })
+        );
+        assert_eq!(dated([stale, holds, holds]), None, "less than half");
+        assert_eq!(dated([holds]), None, "nothing failing");
+        assert_eq!(dated([]), None);
+        // Not counted: never seen to hold, answered by the agent, unread,
+        // unreadable here.
+        let uncounted = [
+            w(false, true, Verdict::Stale),
+            w(true, false, Verdict::Violated),
+            w(true, true, Verdict::Unproven),
+            w(true, true, Verdict::NotHere),
+        ];
+        assert_eq!(dated(uncounted), None);
+        assert_eq!(
+            dated(
+                uncounted
+                    .into_iter()
+                    .chain([w(true, true, Verdict::Violated), holds])
+            ),
+            Some(Dated {
+                failing: 1,
+                measured: 2
+            })
+        );
+    }
+
+    #[test]
+    fn a_verdict_parses_from_its_own_spelling() {
+        for v in [
+            Verdict::Holds,
+            Verdict::Stale,
+            Verdict::Violated,
+            Verdict::Unproven,
+            Verdict::NotHere,
+        ] {
+            assert_eq!(Verdict::parse(v.as_str()), Some(v));
+        }
+        assert_eq!(Verdict::parse("changed"), None);
     }
 
     #[test]
