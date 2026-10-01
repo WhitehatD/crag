@@ -37,8 +37,8 @@ One static binary. One daemon. Five calls — nothing else is load-bearing.
 A check names something a check can actually verify: `file_contains`,
 `config_key`, `git_history`, `port`, `http`. crag reads the ones it can read
 itself, the moment a note carrying them is delivered — no fixed schedule, no
-TTL. Kinds only an agent can judge (`command_output`, a subjective call)
-wait for `report` instead of being guessed at.
+TTL. The one kind only an agent can answer (`judged`: a command it runs, a
+subjective call) waits for `report` instead of being guessed at.
 
 Every reading is `found`, `missing` or `unreachable`, and every check says
 one of five things about its claim: `holds`, `stale` (the thing is gone, or

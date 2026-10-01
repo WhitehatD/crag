@@ -259,13 +259,7 @@ mod tests {
     fn the_fingerprint_is_the_surface_for_exactly_two_kinds() {
         assert!(fingerprint_is_surface(Kind::FileContains));
         assert!(fingerprint_is_surface(Kind::ConfigKey));
-        for kind in [
-            Kind::GitHistory,
-            Kind::Http,
-            Kind::Port,
-            Kind::CommandOutput,
-            Kind::Judged,
-        ] {
+        for kind in [Kind::GitHistory, Kind::Http, Kind::Port, Kind::Judged] {
             assert!(!fingerprint_is_surface(kind));
         }
     }

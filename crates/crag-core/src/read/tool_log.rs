@@ -997,8 +997,16 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(reads, format!("[\"{SURFACE}\"]"));
+        assert_eq!(reads, "[]", "nothing declared is stored");
         assert_eq!(fp, SURFACE);
+        let store = Store::open_readonly(&db).unwrap();
+        let check = store
+            .live_checks()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == id)
+            .unwrap();
+        assert_eq!(check.reads(), vec![SURFACE.to_string()], "derived");
     }
 
     #[test]

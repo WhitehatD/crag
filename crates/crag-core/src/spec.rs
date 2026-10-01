@@ -2,9 +2,9 @@
 //!
 //! The kinds split on ONE axis: how the answer is got. Readable surfaces are an
 //! OPEN list (file, config, git, port, http today; a queue or a bucket tomorrow,
-//! each a new reader adding reach and never a rule). The closed part is the two
-//! things crag never does — run a command, decide a judgment — and that part
-//! does not grow.
+//! each a new reader adding reach and never a rule). The closed part is one
+//! kind, `judged`: what crag never does — run a command, decide a judgment —
+//! the agent does and reports, and that part does not grow.
 
 use serde::{Deserialize, Serialize};
 
@@ -22,9 +22,10 @@ pub enum Kind {
     /// A rule about what the agent did — answered by the engine from the tool
     /// log a session left behind, never from the world. See [`crate::read::tool_log`].
     Session,
-    // Answered by the agent. crag keeps what came back and diffs it like any
-    // other reply; its handling NEVER depends on which of the three produced it.
-    CommandOutput,
+    /// Answered by the agent through `report`, never read by crag. The spec
+    /// may name a `command` the agent runs to get its answer; with or without
+    /// one the handling is the same. crag keeps what came back and diffs it
+    /// like any other reply.
     Judged,
 }
 
@@ -38,7 +39,6 @@ impl Kind {
             Kind::Http => "http",
             Kind::GitHistory => "git_history",
             Kind::Session => "session",
-            Kind::CommandOutput => "command_output",
             Kind::Judged => "judged",
         }
     }
@@ -52,8 +52,11 @@ impl Kind {
             "http" => Kind::Http,
             "git_history" => Kind::GitHistory,
             "session" => Kind::Session,
-            "command_output" => Kind::CommandOutput,
             "judged" => Kind::Judged,
+            // The kind `judged` replaced: a judged check whose spec names the
+            // `command` to run. Read for one release so a client or a row that
+            // still says it is understood; migration v12 rewrote the rows.
+            "command_output" => Kind::Judged,
             _ => return None,
         })
     }
@@ -63,7 +66,7 @@ impl Kind {
     /// it does not degrade to guessing. `session` is readable: the engine
     /// answers it from the tool log, deterministically, with no model.
     pub fn is_readable(self) -> bool {
-        !matches!(self, Kind::CommandOutput | Kind::Judged)
+        !matches!(self, Kind::Judged)
     }
 
     /// Whether this kind reads this device and nothing else, whatever its
@@ -306,7 +309,6 @@ mod tests {
             Kind::ConfigKey,
             Kind::Port,
             Kind::GitHistory,
-            Kind::CommandOutput,
             Kind::Judged,
         ] {
             assert!(
@@ -319,10 +321,11 @@ mod tests {
     }
 
     #[test]
-    fn crag_reads_five_kinds_and_never_the_other_two() {
-        assert!(!Kind::CommandOutput.is_readable());
+    fn crag_reads_every_kind_but_judged() {
         assert!(!Kind::Judged.is_readable());
         for kind in [
+            Kind::Path,
+            Kind::Session,
             Kind::FileContains,
             Kind::ConfigKey,
             Kind::Port,
@@ -362,10 +365,8 @@ mod tests {
                 kind.as_str()
             );
         }
-        // The two kinds crag cannot read at all belong to neither split.
-        assert!(!is_remote_read(Kind::CommandOutput, &file));
+        // The kind crag cannot read at all belongs to neither split.
         assert!(!is_remote_read(Kind::Judged, &file));
-        assert!(!is_local_read(Kind::CommandOutput, &near));
         assert!(!is_local_read(Kind::Judged, &near));
     }
 
@@ -523,12 +524,19 @@ mod tests {
             Kind::Http,
             Kind::GitHistory,
             Kind::Session,
-            Kind::CommandOutput,
             Kind::Judged,
         ] {
             assert_eq!(Kind::parse(kind.as_str()), Some(kind));
         }
         assert_eq!(Kind::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn command_output_is_read_as_judged() {
+        // One agent-answered kind: the old name parses to it, and the name it
+        // writes back is `judged`.
+        assert_eq!(Kind::parse("command_output"), Some(Kind::Judged));
+        assert_eq!(Kind::Judged.as_str(), "judged");
     }
 
     #[test]

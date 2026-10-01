@@ -70,8 +70,8 @@ pub fn is_device_path(p: &str) -> bool {
 /// name [`crate::read::tool_log::SURFACE`], never a file, so no edit and no commit
 /// selects it — it is asked only at session start.
 ///
-/// `None` for `command_output` and `judged`: crag cannot ask either, so there
-/// is nothing to derive a surface FROM and it must be declared. The gate that
+/// `None` for `judged`: crag cannot ask it, so there is nothing to derive a
+/// surface FROM and it must be declared. The gate that
 /// decides when those are asked again has nothing else to compare.
 pub fn derive_reads(kind: Kind, spec: &Spec) -> Option<Vec<String>> {
     Some(match kind {
@@ -93,7 +93,7 @@ pub fn derive_reads(kind: Kind, spec: &Spec) -> Option<Vec<String>> {
             reads
         }
         Kind::Session => vec![crate::read::tool_log::SURFACE.to_string()],
-        Kind::CommandOutput | Kind::Judged => return None,
+        Kind::Judged => return None,
     })
 }
 
@@ -310,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_are_derived_for_the_five_and_never_for_the_two() {
+    fn reads_are_derived_for_every_readable_kind_and_never_for_judged() {
         let spec = Spec::parse(r#"{"path":"a.rs","pattern":"x"}"#).unwrap();
         assert_eq!(
             derive_reads(Kind::FileContains, &spec),
@@ -329,10 +329,10 @@ mod tests {
             Some(vec!["project:crag".into(), "docs/a.md".into()])
         );
 
-        // Nothing to derive FROM: crag cannot ask either of these, so the
-        // surface has to be declared or the check is not authorable.
-        let cmd = Spec::parse(r#"{"argv":["ls"]}"#).unwrap();
-        assert_eq!(derive_reads(Kind::CommandOutput, &cmd), None);
+        // Nothing to derive FROM: crag cannot ask a judged check, with or
+        // without a command, so the surface has to be declared or the check
+        // is not authorable.
+        let cmd = Spec::parse(r#"{"command":"ls"}"#).unwrap();
         assert_eq!(derive_reads(Kind::Judged, &cmd), None);
     }
 

@@ -56,7 +56,7 @@ pub struct Entry {
     /// unproven check's corroboration finding, a judged check's last answer.
     pub note: Option<String>,
     /// The conclusion the agent stated with its latest answer on this device:
-    /// `Some` only for a judged or command_output check answered with `holds`.
+    /// `Some` only for a judged check answered with `holds`.
     pub holds: Option<bool>,
 }
 

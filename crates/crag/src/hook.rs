@@ -708,7 +708,7 @@ fn reconcile_digest(
                     .map(crag_core::parse_surface)
                     .is_some_and(|s| repo.changeset.selects(&s, check_project.as_deref()))
             } else if check.kind == crag_core::Kind::GitHistory {
-                repo.changeset.repo_check_selects(&check.reads)
+                repo.changeset.repo_check_selects(&check.reads())
             } else {
                 false
             };
@@ -831,14 +831,14 @@ fn broken_rules_digest(broken: &[(i64, String, String)]) -> String {
 fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
     let projects = here.projects();
     let now = std::time::SystemTime::now();
-    let mut never: Vec<(i64, String)> = Vec::new();
-    let mut owed: Vec<(i64, String, String)> = Vec::new();
+    let mut never: Vec<(i64, String, Option<String>)> = Vec::new();
+    let mut owed: Vec<(i64, String, String, Option<String>)> = Vec::new();
     for check in store.live_checks()? {
         if check.kind.is_readable() {
             continue;
         }
-        // A judged or command_output check carries no project in its spec;
-        // it is scoped by the note it hangs off.
+        // A judged check carries no project in its spec; it is scoped by the
+        // note it hangs off.
         let note_project: Option<String> = crag_core::source::head(store.conn(), check.source_id)
             .ok()
             .flatten()
@@ -849,8 +849,9 @@ fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
         {
             continue;
         }
+        let command = check.command().map(str::to_string);
         let Some(answered_at) = store.latest_answer_at(check.id)? else {
-            never.push((check.id, check.asks.clone()));
+            never.push((check.id, check.asks.clone(), command));
             continue;
         };
         let age_days = parse_iso(&answered_at)
@@ -863,18 +864,21 @@ fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
                 .map(|c| c.root.clone())
         });
         let target_changed =
-            root.is_some_and(|r| reads_changed_since(&r, &check.reads, &answered_at));
+            root.is_some_and(|r| reads_changed_since(&r, &check.reads(), &answered_at));
         if let Some(why) = due(&check.spec, age_days, target_changed) {
-            owed.push((check.id, check.asks.clone(), why));
+            owed.push((check.id, check.asks.clone(), why, command));
         }
     }
 
-    never.sort_by_key(|(id, _)| *id);
+    never.sort_by_key(|(id, _, _)| *id);
     let lines = never
         .iter()
-        .map(|(id, claim)| unanswered_line(*id, claim))
-        .chain(owed.iter().map(|(id, claim, why)| {
-            format!("due: {claim} — {why} · answer with report({id}, reply, holds) or retire({id})")
+        .map(|(id, claim, command)| unanswered_line(*id, claim, command.as_deref()))
+        .chain(owed.iter().map(|(id, claim, why, command)| {
+            format!(
+                "due: {claim} — {why} · {}",
+                answer_exits(*id, command.as_deref())
+            )
         }));
     Ok(lines
         .take(QUESTIONS_AT_START)
@@ -1356,16 +1360,18 @@ fn dated_line(checks: &[DeliveredCheck]) -> Option<String> {
 /// The verdicts worth interrupting for. Everything else is crag working.
 const NEWS: [&str; 3] = ["stale", "violated", "not_here"];
 
-/// Whether the agent answers this check rather than crag reading it.
+/// Whether the agent answers this check rather than crag reading it — a
+/// `judged` check, under whichever name the daemon wrote its kind.
 fn answered_by_agent(c: &DeliveredCheck) -> bool {
-    matches!(c.kind.as_str(), "command_output" | "judged")
+    crag_core::Kind::parse(&c.kind).is_some_and(|k| !k.is_readable())
 }
 
 /// The line for a check of note `source_id` that the agent must prove or
 /// kill, or `None` for one that needs nothing:
 ///
 /// * a question only the agent answers, never answered —
-///   `unanswered: <claim> — answer with report(<id>, reply, holds) or retire(<id>)`
+///   `unanswered: <claim> — answer with report(<id>, reply, holds) or retire(<id>)`,
+///   or, when its spec names a command, ``… — run `<command>` and report(<id>, reply, holds) or retire(<id>)``
 /// * a check crag reads that it never saw hold —
 ///   `unproven: <claim> — <found> · fix the check (save source_id=<sid>, replaces=<id>) or retire(<id>)`
 fn prove_or_kill(source_id: i64, c: &DeliveredCheck) -> Option<String> {
@@ -1373,7 +1379,7 @@ fn prove_or_kill(source_id: i64, c: &DeliveredCheck) -> Option<String> {
         return c
             .outcome
             .is_none()
-            .then(|| unanswered_line(c.check_id, &c.claim));
+            .then(|| unanswered_line(c.check_id, &c.claim, c.command.as_deref()));
     }
     if c.trusted {
         return None;
@@ -1387,10 +1393,19 @@ fn prove_or_kill(source_id: i64, c: &DeliveredCheck) -> Option<String> {
 }
 
 /// The line for a question only the agent answers that nobody has answered.
-fn unanswered_line(check_id: i64, claim: &str) -> String {
-    format!(
-        "unanswered: {claim} — answer with report({check_id}, reply, holds) or retire({check_id})"
-    )
+fn unanswered_line(check_id: i64, claim: &str, command: Option<&str>) -> String {
+    format!("unanswered: {claim} — {}", answer_exits(check_id, command))
+}
+
+/// The ways out of a question only the agent answers: run its command when
+/// it names one, and report what came back — or stop asking.
+fn answer_exits(check_id: i64, command: Option<&str>) -> String {
+    match command {
+        Some(command) => {
+            format!("run `{command}` and report({check_id}, reply, holds) or retire({check_id})")
+        }
+        None => format!("answer with report({check_id}, reply, holds) or retire({check_id})"),
+    }
 }
 
 /// The least coverage an unasked-for note needs to be put in front of the
@@ -1457,6 +1472,9 @@ struct DeliveredCheck {
     /// The commit the claim stopped holding across, when attributed.
     #[serde(default)]
     cause: Option<DeliveredCause>,
+    /// What the agent runs to answer a judged check, when its spec names it.
+    #[serde(default)]
+    command: Option<String>,
 }
 
 /// A commit a delivered check's claim stopped holding across.
@@ -2030,6 +2048,45 @@ mod tests {
     }
 
     #[test]
+    fn a_question_that_names_a_command_says_run_it_and_report() {
+        let db = never_answered_ledger("command");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let saved =
+            crag_core::recall::save_note(&conn, "a story", Some("crag"), "decision", None, None)
+                .unwrap();
+        let draft = crag_core::recall::CheckDraft {
+            claim: "the suite passes".to_string(),
+            kind: crag_core::Kind::Judged,
+            spec: crag_core::spec::Spec(serde_json::json!({"command": "cargo test --workspace"})),
+            label: None,
+            reads: vec!["crates/".to_string()],
+        };
+        let id = crag_core::recall::attach(&conn, saved, &draft, &|_| None, None).unwrap();
+        drop(conn);
+        let store = Store::open_readonly(&db).unwrap();
+        let out = questions_digest(&store, &standing_for("crag")).unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "crag: unanswered: the suite passes — run `cargo test --workspace` and \
+                 report({id}, reply, holds) or retire({id})\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_recalled_judged_check_with_a_command_says_run_it_and_report() {
+        let mut c = check(4, "judged", "unproven", None, false, None);
+        c.command = Some("cargo test".to_string());
+        let out = remembered(&[note_with(vec![c])], true);
+        assert_eq!(
+            out,
+            "crag remembers:\n  [crag/#42] a note\n      unanswered: claim 4 — run `cargo test` \
+             and report(4, reply, holds) or retire(4)\n"
+        );
+    }
+
+    #[test]
     fn a_question_on_a_note_with_no_project_is_not_handed_over() {
         let db = never_answered_ledger("no-project");
         author_unanswered_check(&db, None, "is it fine?");
@@ -2165,6 +2222,7 @@ mod tests {
             found: found.map(str::to_string),
             since: None,
             cause: None,
+            command: None,
         }
     }
 
