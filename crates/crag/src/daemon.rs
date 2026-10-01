@@ -19,13 +19,14 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use crag_core::embed::{self, Semantic};
 use crag_core::record::Binding;
 use crag_core::spec::Spec;
 use crag_core::store::{DeviceRoots, Store};
 use crag_core::{CheckDraft, Grade, Kind, Session, World};
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub struct Engine {
     db: PathBuf,
@@ -41,6 +42,10 @@ pub struct Engine {
     /// concurrent reports can never be handed the same `seq` in a lane.
     write: Mutex<rusqlite::Connection>,
     started: std::time::Instant,
+    /// The embedding model and every stored vector, once loaded. Empty until
+    /// then, and for good when no model can be had: recall is full-text only
+    /// and says so.
+    semantic: OnceLock<Arc<Semantic>>,
 }
 
 type App = Arc<Engine>;
@@ -63,12 +68,30 @@ pub const CALLS: [(&str, &str); 5] = [
     ("/retire", "retire"),
 ];
 
-/// Open the ledger and mount every route onto it.
+/// Open the ledger and mount every route onto it — what [`serve`] does,
+/// without binding a port and without an embedding model.
 ///
-/// Split out from [`serve`] so the routes can be exercised without binding a
-/// port: a test drives this router directly, which means what it tests is the
-/// same dispatch table the daemon runs rather than a re-declaration of it.
+/// A test drives this router directly, which means what it tests is the same
+/// dispatch table the daemon runs rather than a re-declaration of it.
+#[cfg(test)]
 pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
+    Ok(router(engine(db, roots)?))
+}
+
+/// [`build`], with `semantic` already loaded — recall fuses meaning from the
+/// first request.
+#[cfg(test)]
+pub fn build_with(db: PathBuf, roots: Option<PathBuf>, semantic: Semantic) -> Result<Router> {
+    let engine = engine(db, roots)?;
+    {
+        let store = Store::open_readonly(&engine.db)?;
+        semantic.load(store.conn())?;
+    }
+    let _ = engine.semantic.set(Arc::new(semantic));
+    Ok(router(engine))
+}
+
+fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
     let conn = rusqlite::Connection::open(&db)?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -85,9 +108,13 @@ pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
         device,
         write: Mutex::new(conn),
         started: std::time::Instant::now(),
+        semantic: OnceLock::new(),
     });
+    Ok(engine)
+}
 
-    Ok(CALLS
+fn router(engine: App) -> Router {
+    CALLS
         .iter()
         .fold(
             Router::new().route("/health", get(health)),
@@ -102,13 +129,26 @@ pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
         )
         // Harness-internal, not one of the five — see the module doc.
         .route("/reconcile", post(reconcile))
-        .with_state(engine))
+        .with_state(engine)
 }
 
-pub fn serve(db: PathBuf, roots: Option<PathBuf>, port: u16) -> Result<()> {
-    let app = build(db, roots)?;
+/// Run the daemon on loopback `port`. With `models`, the embedding model is
+/// loaded from (or fetched into) that directory in the background, and every
+/// ledger source without a vector is embedded after it; requests are served
+/// from the first moment either way.
+pub fn serve(
+    db: PathBuf,
+    roots: Option<PathBuf>,
+    port: u16,
+    models: Option<PathBuf>,
+) -> Result<()> {
+    let engine = engine(db, roots)?;
+    let app = router(engine.clone());
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
+        if let Some(models) = models {
+            tokio::spawn(semantic_start(engine, models));
+        }
         // Loopback only. This holds an entire memory and has no authentication,
         // because it is not a service — it is a part of this machine.
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -198,6 +238,100 @@ fn fail(e: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
+/// Load the model, then embed every source that has no vector from it.
+///
+/// Opening the model may fetch it, so it runs on a blocking thread. When it
+/// cannot be opened the reason is printed once and recall stays full-text.
+/// The backfill embeds [`embed::BACKFILL_BATCH`] sources at a time: the batch
+/// is chosen through a read-only connection and embedded with no lock held,
+/// and only writing its rows takes the write mutex. It pauses between batches
+/// so requests always come first, and stops when nothing is pending.
+async fn semantic_start(app: App, models: PathBuf) {
+    let db = app.db.clone();
+    let opened = tokio::task::spawn_blocking(move || -> Result<Arc<Semantic>> {
+        let started = std::time::Instant::now();
+        let sem = Semantic::open(&models)?;
+        let loaded = sem.load(Store::open_readonly(&db)?.conn())?;
+        eprintln!(
+            "crag: recall ranks by meaning too — {} loaded from {} in {} ms, {loaded} vectors",
+            sem.model(),
+            models.display(),
+            started.elapsed().as_millis()
+        );
+        Ok(Arc::new(sem))
+    })
+    .await;
+    let sem = match opened {
+        Ok(Ok(sem)) => sem,
+        Ok(Err(e)) => {
+            eprintln!("crag: no embedding model ({e:#}); recall is full-text only");
+            return;
+        }
+        Err(e) => {
+            eprintln!("crag: loading the embedding model failed ({e}); recall is full-text only");
+            return;
+        }
+    };
+    let _ = app.semantic.set(sem.clone());
+
+    let started = std::time::Instant::now();
+    let mut done = 0usize;
+    loop {
+        let (app2, sem2) = (app.clone(), sem.clone());
+        let step = tokio::task::spawn_blocking(move || -> Result<usize> {
+            let batch = {
+                let store = Store::open_readonly(&app2.db)?;
+                embed::pending(store.conn(), sem2.model(), embed::BACKFILL_BATCH)?
+            };
+            if batch.is_empty() {
+                return Ok(0);
+            }
+            let rows = embed::embed_batch(&sem2, &batch)?;
+            let conn = app2.write.lock().unwrap();
+            embed::store_batch(&conn, &sem2, rows)?;
+            Ok(batch.len())
+        })
+        .await;
+        match step {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => done += n,
+            Ok(Err(e)) => {
+                eprintln!("crag: embedding backfill stopped after {done}: {e:#}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("crag: embedding backfill stopped after {done}: {e}");
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    if done > 0 {
+        eprintln!(
+            "crag: embedded {done} sources in {} s",
+            started.elapsed().as_secs()
+        );
+    }
+}
+
+/// The vector for `text`, computed off the async workers — or `None` when no
+/// model is loaded or it fails. Never an error: a save or a recall without a
+/// vector is still a save or a recall.
+async fn vector_for(app: &App, text: String, query: bool) -> Option<Vec<f32>> {
+    let sem = app.semantic.get()?.clone();
+    tokio::task::spawn_blocking(move || {
+        if query {
+            sem.embed_query(&text)
+        } else {
+            sem.embed(&[text]).map(|mut v| v.remove(0))
+        }
+    })
+    .await
+    .ok()?
+    .map_err(|e| eprintln!("crag: embedding failed: {e:#}"))
+    .ok()
+}
+
 async fn health(State(app): State<App>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
@@ -281,6 +415,15 @@ async fn save(
     headers: HeaderMap,
     Json(body): Json<SaveIn>,
 ) -> impl IntoResponse {
+    // A new note's vector is computed before the write lock is taken, so a
+    // slow model never holds up another writer; it is stored under the lock
+    // right after the note, and is simply absent if there is no model.
+    let vector = match (body.source_id, body.story.as_deref()) {
+        (None, Some(story)) => {
+            vector_for(&app, embed::text_of(story, body.tags.as_deref()), false).await
+        }
+        _ => None,
+    };
     let conn = app.write.lock().unwrap();
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
@@ -325,7 +468,15 @@ async fn save(
                 body.tags.as_deref(),
                 body.supersedes,
             ) {
-                Ok(id) => id,
+                Ok(id) => {
+                    if let (Some(v), Some(sem)) = (vector, app.semantic.get()) {
+                        match embed::store(&conn, id, sem.model(), &v) {
+                            Ok(()) => sem.put(id, v),
+                            Err(e) => eprintln!("crag: storing note {id}'s vector failed: {e:#}"),
+                        }
+                    }
+                    id
+                }
                 Err(e) => return fail(e).into_response(),
             }
         }
@@ -405,6 +556,7 @@ async fn recall(
         (None, None) => return fail("a search needs a query").into_response(),
         (None, Some(q)) => q,
     };
+    let query_vector = vector_for(&app, query.to_string(), true).await;
     let session = session_of(&headers);
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
@@ -416,10 +568,16 @@ async fn recall(
         &store,
         &DeviceRoots::load(app.roots.as_deref()),
     );
-    let hits = match crag_core::recall(store.conn(), query, project.as_deref(), body.limit) {
-        Ok(h) => h,
-        Err(e) => return fail(e).into_response(),
-    };
+    let meaning = app
+        .semantic
+        .get()
+        .zip(query_vector.as_deref())
+        .map(|(s, v)| (s.as_ref(), v));
+    let (hits, ranking) =
+        match embed::recall(store.conn(), meaning, query, project.as_deref(), body.limit) {
+            Ok(r) => (r.hits, r.ranking),
+            Err(e) => return fail(e).into_response(),
+        };
 
     // Refreshing appends results, so each one still goes through the write
     // mutex `record` uses everywhere else — two refreshes racing on one lane
@@ -448,10 +606,12 @@ async fn recall(
             "id": h.id, "project": h.project, "type": h.note_type,
             "content": h.content, "tags": h.tags, "score": h.score,
             "matched": h.matched, "terms": h.terms,
+            "similarity": h.similarity, "fused": h.fused,
             "checks": checks,
         }));
     }
-    Json(serde_json::json!({ "ok": true, "hits": out })).into_response()
+    Json(serde_json::json!({ "ok": true, "ranking": ranking.as_str(), "hits": out }))
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -3179,5 +3339,92 @@ crag · 0 rules
         let resp = post(&app, "/recall", serde_json::json!({ "check_id": 999_999 })).await;
         assert_eq!(resp["ok"].as_bool(), Some(false));
         assert!(resp["error"].as_str().unwrap().contains("999999"));
+    }
+
+    /// A router over a fresh ledger whose recall fuses a model-free stand-in
+    /// embedder ([`embed::Hashed`]) with full-text — the daemon's own wiring,
+    /// without loading ONNX.
+    fn semantic_bed(tag: &str) -> (Router, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("crag-daemon-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        let app = build_with(db.clone(), None, Semantic::new(Box::new(embed::Hashed))).unwrap();
+        (app, db)
+    }
+
+    #[tokio::test]
+    async fn recall_without_a_model_says_it_ranked_by_words_alone() {
+        let Bed { app, .. } = bed("ranking-fts");
+        post(
+            &app,
+            "/save",
+            serde_json::json!({"story": "the daemon binds loopback"}),
+        )
+        .await;
+        let r = post(
+            &app,
+            "/recall",
+            serde_json::json!({"query": "daemon loopback"}),
+        )
+        .await;
+        assert_eq!(r["ranking"], "fts", "{r}");
+        assert_eq!(r["hits"].as_array().unwrap().len(), 1, "{r}");
+    }
+
+    #[tokio::test]
+    async fn a_saved_note_is_embedded_at_once_and_recalled_by_both_rankings() {
+        let (app, db) = semantic_bed("ranking-embed");
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({"story": "the daemon binds loopback port 8786", "tags": "network"}),
+        )
+        .await;
+        let id = saved["source_id"].as_i64().unwrap();
+        post(
+            &app,
+            "/save",
+            serde_json::json!({"story": "recall fuses two rankings"}),
+        )
+        .await;
+        let stored: i64 = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM source_embeddings WHERE source_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 1, "the vector is written with the note");
+
+        let r = post(
+            &app,
+            "/recall",
+            serde_json::json!({"query": "which port does the daemon bind"}),
+        )
+        .await;
+        assert_eq!(r["ranking"], "fts+embed", "{r}");
+        assert_eq!(r["hits"][0]["id"].as_i64(), Some(id), "{r}");
+        assert!(r["hits"][0]["similarity"].as_f64().unwrap() > 0.0, "{r}");
+    }
+
+    #[tokio::test]
+    async fn a_nonsense_recall_returns_nothing() {
+        let (app, _) = semantic_bed("ranking-nonsense");
+        post(
+            &app,
+            "/save",
+            serde_json::json!({"story": "the daemon binds loopback port 8786"}),
+        )
+        .await;
+        let r = post(
+            &app,
+            "/recall",
+            serde_json::json!({"query": "xqzv plorth wimble"}),
+        )
+        .await;
+        assert_eq!(r["ranking"], "fts+embed", "{r}");
+        assert!(r["hits"].as_array().unwrap().is_empty(), "{r}");
     }
 }

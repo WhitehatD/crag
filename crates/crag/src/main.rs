@@ -103,7 +103,12 @@ fn main() -> Result<()> {
         }
         Some("daemon") => {
             let args = parse_args(&args[1..])?;
-            daemon::serve(args.db, args.roots, args.port.unwrap_or(8786))
+            daemon::serve(
+                args.db,
+                args.roots,
+                args.port.unwrap_or(8786),
+                Some(models_dir()),
+            )
         }
         Some("-h") | Some("--help") | None => {
             print!("{USAGE}");
@@ -1425,6 +1430,14 @@ fn captures_dir() -> PathBuf {
     std::env::var_os("CRAG_CAPTURES")
         .map(PathBuf::from)
         .unwrap_or_else(|| crag_home().join("captures"))
+}
+
+/// Where the embedding model's files are kept once fetched. `CRAG_MODELS`
+/// moves it, which is how a test keeps a model out of the real home.
+fn models_dir() -> PathBuf {
+    std::env::var_os("CRAG_MODELS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crag_home().join("models"))
 }
 
 /// Where the ledger lives when nobody says otherwise.
