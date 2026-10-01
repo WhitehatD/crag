@@ -13,7 +13,6 @@
 //! it only shows up in a diff when what crag verifies actually changed.
 
 use crate::spec::{Kind, Spec};
-use crate::store::Store;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -163,22 +162,23 @@ pub fn read(root: &Path) -> Result<Manifest> {
     Ok(serde_json::from_str(&text)?)
 }
 
-/// Rewrite `instruction_path`'s entry in the repository's manifest from the
-/// ledger. Other files' entries are kept as they are. The file is written only
-/// when its bytes change.
+/// Rewrite `instruction_path`'s entry in the repository's manifest from what
+/// the ledger said ([`crate::status::Snapshot`]). Other files' entries are
+/// kept as they are. The file is written only when its bytes change, and
+/// whole ([`crate::status::write_atomic`]).
 pub fn write(
-    store: &Store,
     root: &Path,
-    source_id: i64,
+    snapshot: &crate::status::Snapshot,
     instruction_path: &str,
     text: &str,
 ) -> Result<()> {
-    let lines = crate::status::current_lines(store, source_id, text)?;
+    let lines = snapshot.current_lines(text);
     let file_lines: Vec<&str> = text.lines().collect();
     let file_lines = &file_lines;
-    let mut entries: Vec<Entry> = store
-        .live_checks_for(source_id)?
-        .into_iter()
+    let mut entries: Vec<Entry> = snapshot
+        .checks
+        .iter()
+        .map(|r| &r.check)
         .flat_map(|c| {
             let mut spec = c.spec.0.clone();
             if let Some(obj) = spec.as_object_mut() {
@@ -225,7 +225,7 @@ pub fn write(
     let dir = full.parent().expect("PATH has a parent");
     std::fs::create_dir_all(dir)?;
     crate::identity::ensure_self_ignoring(dir);
-    std::fs::write(full, next)?;
+    crate::status::write_atomic(&full, &next)?;
     Ok(())
 }
 

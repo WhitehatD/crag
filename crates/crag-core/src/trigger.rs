@@ -51,7 +51,7 @@ pub enum Surface {
 /// so a path built now has to go through the identical one to ever compare
 /// equal to it.
 pub fn norm_fp_path(p: &str) -> String {
-    p.replace('\\', "/")
+    crate::paths::slash(p)
 }
 
 pub fn parse_surface(fp: &str) -> Surface {

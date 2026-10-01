@@ -195,8 +195,7 @@ pub fn standing(incoming: &Incoming, store: &Store, roots: &DeviceRoots) -> Opti
 /// Forward-slash, lower-case, no trailing slash — comparable across shells
 /// and across Windows' two spellings of the same directory.
 fn normalize_path_str(p: &Path) -> String {
-    p.to_string_lossy()
-        .replace('\\', "/")
+    crag_core::paths::slash(p)
         .trim_end_matches('/')
         .to_lowercase()
 }
@@ -317,7 +316,7 @@ fn try_run(
         }
         Event::Prompt => prompt(&store, &here, &caller, incoming.prompt.as_deref())?,
         Event::PostTool => {
-            post_tool(db, &store, &roots, &here, &incoming)?;
+            post_tool(db, &store, &roots, &here, &incoming, DAEMON_URL)?;
             String::new()
         }
         Event::SessionEnd => {
@@ -668,15 +667,10 @@ fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
         }
         // A judged or command_output check carries no project in its spec;
         // it is scoped by the note it hangs off.
-        let note_project: Option<String> = store
-            .conn()
-            .query_row(
-                "SELECT project FROM insights WHERE id = ?1",
-                rusqlite::params![check.source_id],
-                |r| r.get(0),
-            )
+        let note_project: Option<String> = crag_core::source::head(store.conn(), check.source_id)
             .ok()
-            .flatten();
+            .flatten()
+            .and_then(|s| s.project);
         if note_project
             .as_deref()
             .is_some_and(|p| !projects.contains(&p))
@@ -752,16 +746,7 @@ fn reads_changed_since(root: &Path, reads: &[String], since: &str) -> bool {
     if paths.is_empty() {
         return false;
     }
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| !o.stdout.is_empty())
-            .unwrap_or(false)
-    };
+    let git = |args: &[&str]| crag_core::git::stdout(args, root).is_some_and(|o| !o.is_empty());
     let since_arg = format!("--since={since}");
     let mut log = vec!["log", "-1", "--format=%H", since_arg.as_str(), "--"];
     log.extend(&paths);
@@ -816,7 +801,7 @@ fn reconcile_via_daemon(
         .map(|(repo, ids)| {
             serde_json::json!({
                 "lane": repo.lane,
-                "repo_path": repo.root.to_string_lossy().replace('\\', "/"),
+                "repo_path": crag_core::paths::slash(&repo.root),
                 "head": repo.head,
                 "check_ids": ids,
             })
@@ -1105,38 +1090,48 @@ fn declared(req: ureq::Request, caller: &crag_core::Session) -> ureq::Request {
 /// the same one substrate fingerprints and the change feed use — so an
 /// intersection is an exact match rather than a guess, and a working set
 /// recorded on Windows means the same thing read on Linux.
+///
+/// THROUGH THE DAEMON when it is up, because the daemon is the only writer.
+/// The hook writes through a connection of its own only when no daemon
+/// answered at all ([`touch_via_daemon`]).
 fn post_tool(
     db: &Path,
     store: &Store,
     roots: &DeviceRoots,
     here: &Standing,
     incoming: &Incoming,
+    daemon_url: &str,
 ) -> Result<()> {
-    let logged = incoming
-        .call
-        .as_ref()
-        .filter(|_| incoming.session_id.is_some());
-    if logged.is_none() && incoming.touched.is_empty() && incoming.project.is_none() {
+    let touch = touch_of(store, roots, here, incoming);
+    if touch.is_empty() {
+        return Ok(());
+    }
+    if touch_via_daemon(daemon_url, &touch) {
         return Ok(());
     }
     let conn = rusqlite::Connection::open(db)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    crag_core::session::record_touch(&conn, &touch)
+}
 
-    if let Some(call) = logged {
-        crag_core::session::record_call(
-            &conn,
-            &here.session_id,
-            here.projects().first().copied(),
-            &call.tool,
-            call.subject.as_deref(),
-        )?;
-    }
-    if incoming.touched.is_empty() && incoming.project.is_none() {
-        return Ok(());
-    }
-
-    let now = crag_core::record::utcnow_iso();
-    let tool = incoming.tool.as_deref().unwrap_or("unknown");
+/// What one tool call left behind, read from the payload; nothing is written.
+fn touch_of(
+    store: &Store,
+    roots: &DeviceRoots,
+    here: &Standing,
+    incoming: &Incoming,
+) -> crag_core::session::Touch {
+    let call = incoming
+        .call
+        .as_ref()
+        .filter(|_| incoming.session_id.is_some())
+        .map(|call| crag_core::session::LoggedCall {
+            project: here.projects().first().map(|p| p.to_string()),
+            tool: call.tool.clone(),
+            subject: call.subject.clone(),
+        });
+    let tool = incoming.tool.as_deref().unwrap_or("unknown").to_string();
+    let mut touched = Vec::new();
 
     // An MCP call (recall/save/report/retire) touches no file, so it
     // never reaches the loop below — but Claude Code's PostToolUse payload
@@ -1147,13 +1142,12 @@ fn post_tool(
     // alone (see `touched_projects`), never on path plus project together.
     if incoming.touched.is_empty() {
         if let Some(project) = &incoming.project {
-            conn.execute(
-                "INSERT INTO working_set (session_id, project, path, tool, touched_at)
-                 VALUES (?1, ?2, '', ?3, ?4)",
-                rusqlite::params![here.session_id, project, tool, now],
-            )?;
+            touched.push(crag_core::session::Touched {
+                project: Some(project.clone()),
+                path: String::new(),
+                tool: tool.clone(),
+            });
         }
-        return Ok(());
     }
 
     for path in &incoming.touched {
@@ -1163,6 +1157,9 @@ fn post_tool(
         let Some((_, rel)) = crag_core::decompose(path, Some(here.root())) else {
             continue;
         };
+        if rel.is_empty() {
+            continue;
+        }
         // And WHICH PROJECT that repository is. Resolved from the FILE's own
         // repository, not from the chain: an agent standing in the outer
         // repository can edit a file inside a submodule, and that file belongs
@@ -1178,16 +1175,42 @@ fn post_tool(
                     .and_then(|c| c.project.clone())
                     .or_else(|| project_of(store, roots, &repo))
             });
-        if rel.is_empty() {
-            continue;
-        }
-        conn.execute(
-            "INSERT INTO working_set (session_id, project, path, tool, touched_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![here.session_id, owner, rel, tool, now],
-        )?;
+        touched.push(crag_core::session::Touched {
+            project: owner,
+            path: rel,
+            tool: tool.clone(),
+        });
     }
-    Ok(())
+
+    crag_core::session::Touch {
+        session_id: here.session_id.clone(),
+        call,
+        touched,
+    }
+}
+
+/// Hand `touch` to the daemon's `/touch`. `true` unless no daemon answered
+/// at all — a refused or unreachable connection, or a daemon that does not
+/// know the route — which is the one case the hook records it itself.
+///
+/// A daemon that was reached and then failed or ran out of time counts as
+/// answered: it may have recorded the call already, and recording it a
+/// second time would put one call in the session's log twice. Never an
+/// error: the session continues either way.
+fn touch_via_daemon(daemon_url: &str, touch: &crag_core::session::Touch) -> bool {
+    let sent = ureq::post(&format!("{daemon_url}/touch"))
+        // Runs after every tool call, between the tool and the model.
+        .timeout(std::time::Duration::from_secs(3))
+        .send_json(touch);
+    match sent {
+        Ok(_) => true,
+        Err(ureq::Error::Status(404 | 405, _)) => false,
+        Err(ureq::Error::Status(..)) => true,
+        Err(ureq::Error::Transport(t)) => !matches!(
+            t.kind(),
+            ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns
+        ),
+    }
 }
 
 /// What one event needs from a payload in order to have done its job.
@@ -1282,7 +1305,7 @@ fn record_sighting(
         incoming
             .cwd
             .as_ref()
-            .map(|c| c.to_string_lossy().replace('\\', "/"))
+            .map(crag_core::paths::slash)
             .as_deref(),
         incoming.session_id.as_deref(),
         &crag_core::record::utcnow_iso(),
@@ -1596,6 +1619,99 @@ mod tests {
         assert!(out.contains("due: last answered 8 days ago"), "{out}");
     }
 
+    /// A loopback URL nothing listens on: bound, then released, so a connect
+    /// is refused at once — a daemon that is down.
+    fn no_daemon() -> String {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", free.local_addr().unwrap())
+    }
+
+    #[test]
+    fn a_post_tool_call_goes_through_the_daemon_when_it_is_up_and_writes_nothing_itself() {
+        let db = never_answered_ledger("touch-daemon");
+        let store = Store::open_readonly(&db).unwrap();
+        let roots = DeviceRoots::load(None);
+        let here = standing_for("crag");
+        let payload = serde_json::json!({
+            "session_id": "s", "cwd": "/repo", "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "cargo test --workspace" }
+        });
+        let incoming = harness::normalize(Harness::ClaudeCode, &payload);
+        let (url, daemon) = one_shot_daemon(r#"{"ok":true}"#);
+
+        post_tool(&db, &store, &roots, &here, &incoming, &url).unwrap();
+
+        let (request_line, body) = daemon.join().unwrap();
+        assert!(request_line.starts_with("POST /touch "), "{request_line}");
+        let sent: crag_core::session::Touch = serde_json::from_str(&body).unwrap();
+        assert_eq!(sent.session_id, "s");
+        let call = sent.call.unwrap();
+        assert_eq!(
+            (
+                call.project.as_deref(),
+                call.tool.as_str(),
+                call.subject.as_deref()
+            ),
+            (Some("crag"), "Bash", Some("cargo test --workspace"))
+        );
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        assert!(
+            crag_core::session::calls_of(&conn, "crag", "s")
+                .unwrap()
+                .is_empty(),
+            "the daemon is the writer; the hook recorded nothing of its own"
+        );
+    }
+
+    #[test]
+    fn a_post_tool_call_is_recorded_directly_when_a_daemon_does_not_know_the_route() {
+        // An older daemon answers 404 for `/touch`: it recorded nothing, so
+        // the hook does.
+        let db = never_answered_ledger("touch-404");
+        let store = Store::open_readonly(&db).unwrap();
+        let roots = DeviceRoots::load(None);
+        let here = standing_for("crag");
+        let incoming = Incoming {
+            session_id: Some("s".to_string()),
+            cwd: Some(PathBuf::from("/repo")),
+            prompt: None,
+            touched: Vec::new(),
+            tool: Some("mcp__crag__recall".to_string()),
+            project: Some("leyoda".to_string()),
+            call: None,
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf).unwrap();
+            sock.write_all(
+                b"HTTP/1.1 404 Not Found
+Content-Length: 0
+Connection: close
+
+",
+            )
+            .unwrap();
+        });
+
+        post_tool(&db, &store, &roots, &here, &incoming, &url).unwrap();
+        server.join().unwrap();
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM working_set WHERE project = 'leyoda'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
     #[test]
     fn an_mcp_calls_project_argument_registers_a_working_set_row() {
         // A memory-only MCP call touches no file. Claude Code's PostToolUse
@@ -1614,7 +1730,7 @@ mod tests {
             project: Some("leyoda".to_string()),
             call: None,
         };
-        post_tool(&db, &store, &roots, &here, &incoming).unwrap();
+        post_tool(&db, &store, &roots, &here, &incoming, &no_daemon()).unwrap();
 
         let conn = rusqlite::Connection::open(&db).unwrap();
         let (project, path, tool): (String, String, String) = conn
@@ -1644,7 +1760,7 @@ mod tests {
             project: None,
             call: None,
         };
-        post_tool(&db, &store, &roots, &here, &incoming).unwrap();
+        post_tool(&db, &store, &roots, &here, &incoming, &no_daemon()).unwrap();
 
         let conn = rusqlite::Connection::open(&db).unwrap();
         let n: i64 = conn
@@ -1669,7 +1785,7 @@ mod tests {
         });
         let incoming = harness::normalize(Harness::ClaudeCode, &payload);
         assert!(understood(Event::PostTool, &incoming));
-        post_tool(&db, &store, &roots, &here, &incoming).unwrap();
+        post_tool(&db, &store, &roots, &here, &incoming, &no_daemon()).unwrap();
 
         let conn = rusqlite::Connection::open(&db).unwrap();
         let got = crag_core::session::calls_of(&conn, "crag", "s").unwrap();

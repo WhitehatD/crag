@@ -396,14 +396,10 @@ fn respecify_relative_checks(args: &Args, conn: &rusqlite::Connection, write: bo
             continue;
         }
         // The note's project, which is what "relative" was relative to.
-        let project: Option<String> = conn
-            .query_row(
-                "SELECT project FROM insights WHERE id = ?1",
-                rusqlite::params![check.source_id],
-                |r| r.get(0),
-            )
+        let project: Option<String> = crag_core::source::head(conn, check.source_id)
             .ok()
             .flatten()
+            .and_then(|s| s.project)
             .filter(|p: &String| !p.trim().is_empty())
             // The note had no project either. The filesystem can still settle
             // it, but ONLY when the answer is unambiguous: a path present
@@ -917,11 +913,11 @@ fn locate_instruction_file(
         let rel = abs
             .strip_prefix(&root)
             .map_err(|_| anyhow::anyhow!("{} is not inside {}", abs.display(), root.display()))?;
-        Ok(rel.to_string_lossy().replace('\\', "/"))
+        Ok(crag_core::paths::slash(rel))
     };
     if let Some(project) = project {
         if file.is_relative() {
-            return Ok((project, file.to_string_lossy().replace('\\', "/")));
+            return Ok((project, crag_core::paths::slash(file)));
         }
         let Some(root) = roots.resolve(store, &project) else {
             bail!("project {project} has no root on this device");
@@ -1473,10 +1469,7 @@ fn remember_db(path: &Path, db: &Path) -> Result<()> {
         .collect();
     // Forward slashes: TOML reads a backslash as an escape, so a Windows path
     // spelled natively would either fail to parse or come back mangled.
-    out.push(format!(
-        "db = \"{}\"",
-        db.to_string_lossy().replace('\\', "/")
-    ));
+    out.push(format!("db = \"{}\"", crag_core::paths::slash(db)));
     std::fs::write(path, out.join("\n") + "\n")?;
     Ok(())
 }

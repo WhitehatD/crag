@@ -108,10 +108,6 @@ pub fn is_device_host(h: &str) -> bool {
     a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b))
 }
 
-fn norm_path(p: &str) -> String {
-    p.replace('\\', "/")
-}
-
 /// The read surface for the five kinds crag reads itself, derived from the
 /// spec — exactly what the reader will open.
 ///
@@ -189,7 +185,7 @@ pub fn file_substrate_fp(
             return format!("file:{anchor}:{rel}");
         }
     }
-    format!("file:{}", norm_path(path))
+    format!("file:{}", crate::paths::slash(path))
 }
 
 // ---------------------------------------------------------------------------

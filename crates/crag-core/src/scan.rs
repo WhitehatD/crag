@@ -49,7 +49,7 @@ impl Scanned {
 /// `CLAUDE.md` linked to `AGENTS.md` — would give one file two notes writing
 /// one block, each overwriting the other; the file is known by its first name.
 pub fn instruction_file(root: &Path, name: &str) -> Result<PathBuf, String> {
-    let name = name.replace('\\', "/");
+    let name = crate::paths::slash(name);
     let Some(pos) = INSTRUCTION_FILES.iter().position(|f| *f == name) else {
         return Err(format!(
             "{name:?} is not an instruction file; crag reads {}",

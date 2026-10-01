@@ -14,9 +14,6 @@
 //! relative and forward-slash, the way git itself says it.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Root commits are joined with this. A repository with more than one root —
 /// a history that had two beginnings grafted together — is named by all of
@@ -26,17 +23,6 @@ const ANCHOR_SEP: &str = "+";
 
 const LANE_DIR: &str = ".crag";
 const LANE_FILE: &str = "lane";
-
-pub(crate) fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
 
 fn nonempty_lines(text: &str) -> Vec<String> {
     text.lines()
@@ -56,7 +42,7 @@ pub fn anchor_for(repo_path: &Path) -> Option<String> {
     if !repo_path.exists() {
         return None;
     }
-    let out = git(repo_path, &["rev-list", "--max-parents=0", "HEAD"])?;
+    let out = crate::git::stdout(&["rev-list", "--max-parents=0", "HEAD"], repo_path)?;
     let mut roots = nonempty_lines(&out);
     roots.sort();
     roots.dedup();
@@ -68,7 +54,7 @@ pub fn anchor_for(repo_path: &Path) -> Option<String> {
 /// or on a history with no commits yet — a status block written at either
 /// simply names no HEAD rather than inventing one.
 pub fn head_short(repo: &Path) -> Option<String> {
-    let out = git(repo, &["rev-parse", "--short", "HEAD"])?;
+    let out = crate::git::stdout(&["rev-parse", "--short", "HEAD"], repo)?;
     let head = out.lines().next()?.trim().to_string();
     (!head.is_empty()).then_some(head)
 }
@@ -77,7 +63,7 @@ pub fn git_toplevel(path: &Path) -> Option<PathBuf> {
     if !path.exists() {
         return None;
     }
-    let out = git(path, &["rev-parse", "--show-toplevel"])?;
+    let out = crate::git::stdout(&["rev-parse", "--show-toplevel"], path)?;
     let top = out.lines().next()?.trim();
     (!top.is_empty()).then(|| resolved(Path::new(top)))
 }
@@ -124,7 +110,7 @@ pub fn decompose(abs_path: &Path, repo_root: Option<&Path>) -> Option<(String, S
     let anchor = anchor_for(&top)?;
     let ap = resolved(abs_path);
     let rel = ap.strip_prefix(&top).ok()?;
-    let rel = rel.to_string_lossy().replace('\\', "/");
+    let rel = crate::paths::slash(rel);
     Some((anchor, if rel == "." { String::new() } else { rel }))
 }
 
@@ -266,7 +252,7 @@ pub fn head_commit(repo: &Path) -> Option<String> {
     if !is_git_repo(repo) {
         return None;
     }
-    let out = git(repo, &["rev-parse", "HEAD"])?;
+    let out = crate::git::stdout(&["rev-parse", "HEAD"], repo)?;
     let head = out.lines().next()?.trim().to_string();
     (!head.is_empty()).then_some(head)
 }
@@ -276,7 +262,7 @@ pub fn is_git_repo(repo: &Path) -> bool {
 }
 
 fn commit_reachable(repo: &Path, sha: &str) -> bool {
-    git(repo, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_some()
+    crate::git::stdout(&["cat-file", "-e", &format!("{sha}^{{commit}}")], repo).is_some()
 }
 
 /// Paths from `git status --porcelain=v1 --untracked-files=all`.
@@ -339,23 +325,22 @@ pub fn changed_since(repo: &Path, since_commit: Option<&str>) -> (Vec<String>, O
 
     if let Some(since) = since_commit {
         if commit_reachable(repo, since) {
-            if let Some(out) = git(repo, &["diff", "--name-only", &format!("{since}..HEAD")]) {
+            if let Some(out) =
+                crate::git::stdout(&["diff", "--name-only", &format!("{since}..HEAD")], repo)
+            {
                 changed.extend(nonempty_lines(&out));
             }
         }
     }
 
-    if let Some(out) = git(repo, &["status", "--porcelain=v1", "--untracked-files=all"]) {
+    if let Some(out) =
+        crate::git::stdout(&["status", "--porcelain=v1", "--untracked-files=all"], repo)
+    {
         changed.extend(parse_porcelain_paths(&out));
     }
 
     (changed.into_iter().collect(), Some(head))
 }
-
-/// Silence the unused-constant warning on a timeout the process API does not
-/// take directly; git invocations here are bounded by git's own behaviour.
-#[allow(dead_code)]
-const _TIMEOUT_NOTE: std::time::Duration = GIT_TIMEOUT;
 
 #[cfg(test)]
 mod tests {
