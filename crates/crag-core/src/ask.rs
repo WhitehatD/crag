@@ -11,7 +11,7 @@ use crate::reader::{self, ExecContext, ResolveRoot};
 use crate::record::{lane_for, record_result, Binding, Grade, Recorded, Session, World};
 use crate::reply::{CheckResult, State};
 use crate::spec::is_local_read;
-use crate::store::{Check, DeviceRoots, Store};
+use crate::store::{Check, Delivery, DeviceRoots, Latest, Store};
 use anyhow::Result;
 use rusqlite::Connection;
 use std::cell::RefCell;
@@ -82,12 +82,28 @@ pub fn record(
     result: &CheckResult,
     session: &Session,
 ) -> Result<Recorded> {
-    // The existing lane, whatever its binding is called. A lane is minted once
-    // and then found: recomputing a binding would mint a second lane beside
-    // the first and restart the comparison at a first look. Only a check with
-    // no lane at all gets one, bound to the checkout its project resolves to.
+    let existing = store.lanes_for(check.id)?.first().map(|l| l.id);
+    record_in(conn, resolver, device, check, existing, result, session)
+}
+
+/// [`record`] for a caller that already knows the check's first lane.
+///
+/// The existing lane, whatever its binding is called. A lane is minted once
+/// and then found: recomputing a binding would mint a second lane beside the
+/// first and restart the comparison at a first look. Only a check with no
+/// lane at all (`existing` is `None`) gets one, bound to the checkout its
+/// project resolves to.
+fn record_in(
+    conn: &Connection,
+    resolver: &CachedRoots<'_>,
+    device: &str,
+    check: &Check,
+    existing: Option<i64>,
+    result: &CheckResult,
+    session: &Session,
+) -> Result<Recorded> {
     let binding = Binding {
-        existing: store.lanes_for(check.id)?.first().map(|l| l.id),
+        existing,
         desc: crate::standing_binding(
             check
                 .spec
@@ -197,22 +213,25 @@ pub fn deliver_checks(
     source_id: i64,
     session: &Session,
 ) -> Result<Vec<Standing>> {
-    let mut out = Vec::new();
-    for check in store.live_checks_for(source_id)? {
-        if is_local_read(check.kind, &check.spec) {
-            let _ = ask_and_record(store, conn, resolver, device, &check, session)?;
-        }
-        out.push(standing_of(store, conn, device, &check)?);
-    }
-    Ok(out)
+    deliver(store, resolver, device, source_id, |d, result| {
+        record_in(
+            conn,
+            resolver,
+            device,
+            &d.check,
+            d.first_lane,
+            result,
+            session,
+        )
+    })
 }
 
 /// `deliver_checks`, but for a caller sharing the daemon's write mutex.
 ///
-/// The standing read (`standing_of`) runs against `store`'s own read-only
-/// connection rather than the write one — it is a plain SELECT with no
-/// sequencing requirement, so it never needed the lock in the first place.
-/// Only each check's `record` step takes it, and only for that step.
+/// What the source's checks last said is read once, up front, on `store`'s
+/// own read-only connection — a plain SELECT with no sequencing requirement,
+/// so it never needs the lock. Only each check's record step takes it, and
+/// only for that step.
 pub fn deliver_checks_locked(
     store: &Store,
     write: &std::sync::Mutex<Connection>,
@@ -221,34 +240,62 @@ pub fn deliver_checks_locked(
     source_id: i64,
     session: &Session,
 ) -> Result<Vec<Standing>> {
+    deliver(store, resolver, device, source_id, |d, result| {
+        let conn = write.lock().unwrap_or_else(|e| e.into_inner());
+        record_in(
+            &conn,
+            resolver,
+            device,
+            &d.check,
+            d.first_lane,
+            result,
+            session,
+        )
+    })
+}
+
+/// The one delivery loop: read every check of the source with its lanes and
+/// latest result in one query ([`Store::delivery`]), ask the local reads,
+/// record each answer through `record`, and report each check's standing.
+///
+/// A check asked now is shown with the answer just recorded when that answer
+/// landed in the lane it is shown from; otherwise with what the read found.
+fn deliver(
+    store: &Store,
+    resolver: &CachedRoots<'_>,
+    device: &str,
+    source_id: i64,
+    record: impl Fn(&Delivery, &CheckResult) -> Result<Recorded>,
+) -> Result<Vec<Standing>> {
     let mut out = Vec::new();
-    for check in store.live_checks_for(source_id)? {
-        if is_local_read(check.kind, &check.spec) {
-            let _ = ask_and_record_locked(store, write, resolver, device, &check, session)?;
+    for d in store.delivery(source_id, device)? {
+        let mut latest = d.latest.clone();
+        if is_local_read(d.check.kind, &d.check.spec) {
+            if let Some(result) = ask(resolver, &d.check) {
+                let recorded = record(&d, &result)?;
+                // A check with no lane before this answer is shown from the
+                // lane the answer minted.
+                if d.shown_lane.is_none_or(|l| l == recorded.lane_id) {
+                    latest = Some(Latest {
+                        state: recorded.state.as_str(),
+                        reply: result.reply.clone(),
+                        ran_at: recorded.ran_at,
+                    });
+                }
+            }
         }
-        out.push(standing_of(store, store.conn(), device, &check)?);
+        out.push(standing_of(&d.check, latest));
     }
     Ok(out)
 }
 
-fn standing_of(store: &Store, conn: &Connection, device: &str, check: &Check) -> Result<Standing> {
-    // This device's lane if it has one, else whichever lane exists: a check
-    // answered on another machine is still an answer worth showing.
-    let lanes = store.lanes_for(check.id)?;
-    let lane = lanes
-        .iter()
-        .find(|l| l.device_id == device)
-        .or(lanes.first());
-    let latest = match lane {
-        Some(l) => latest_row(conn, l.id)?,
-        None => None,
-    };
+fn standing_of(check: &Check, latest: Option<Latest>) -> Standing {
     let (state, reply, ran_at) = match latest {
-        Some((s, r, at)) => (s, r, Some(at)),
+        Some(l) => (l.state, l.reply, Some(l.ran_at)),
         None if check.kind.is_readable() => (State::FirstLook.as_str(), None, None),
         None => (State::Unanswered.as_str(), None, None),
     };
-    Ok(Standing {
+    Standing {
         check_id: check.id,
         label: check.label.clone(),
         kind: check.kind.as_str(),
@@ -262,24 +309,7 @@ fn standing_of(store: &Store, conn: &Connection, device: &str, check: &Check) ->
                 .collect()
         }),
         ran_at,
-    })
-}
-
-fn latest_row(
-    conn: &Connection,
-    lane_id: i64,
-) -> Result<Option<(&'static str, Option<String>, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT state, reply, ran_at FROM check_results
-          WHERE check_lane_id = ?1 ORDER BY seq DESC LIMIT 1",
-    )?;
-    let mut rows = stmt.query([lane_id])?;
-    let Some(row) = rows.next()? else {
-        return Ok(None);
-    };
-    let state: String = row.get(0)?;
-    let state = State::parse(&state).map_or("unknown", State::as_str);
-    Ok(Some((state, row.get(1)?, row.get(2)?)))
+    }
 }
 
 #[cfg(test)]
@@ -721,6 +751,109 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1, "retiring is not a delete");
+    }
+
+    /// Every statement a connection runs, by its SQL text, recorded through
+    /// SQLite's own statement trace so nothing a caller does is missed. The
+    /// log is leaked so it outlives the connection whatever the drop order.
+    struct Traced(&'static std::sync::Mutex<Vec<String>>);
+
+    impl Traced {
+        fn on(conn: &Connection) -> Self {
+            use rusqlite::ffi;
+            use std::os::raw::{c_int, c_uint, c_void};
+            unsafe extern "C" fn seen(
+                _: c_uint,
+                ctx: *mut c_void,
+                _: *mut c_void,
+                sql: *mut c_void,
+            ) -> c_int {
+                // SAFETY: `ctx` is the leaked mutex this trace was installed
+                // with; `sql` is SQLite's NUL-terminated statement text.
+                let log = &*(ctx as *const std::sync::Mutex<Vec<String>>);
+                let text = std::ffi::CStr::from_ptr(sql as *const std::os::raw::c_char);
+                log.lock()
+                    .unwrap()
+                    .push(text.to_string_lossy().trim().to_string());
+                0
+            }
+            let log: &'static std::sync::Mutex<Vec<String>> =
+                Box::leak(Box::new(std::sync::Mutex::new(Vec::new())));
+            // SAFETY: the handle is this live connection's; the context
+            // pointer is 'static.
+            unsafe {
+                ffi::sqlite3_trace_v2(
+                    conn.handle(),
+                    ffi::SQLITE_TRACE_STMT as c_uint,
+                    Some(seen),
+                    log as *const _ as *mut c_void,
+                );
+            }
+            Traced(log)
+        }
+
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn one_delivery_reads_the_source_in_a_bounded_number_of_statements() {
+        // Delivery runs on every user turn for every recalled note, so its
+        // reads are counted, not timed: a source with ten checks costs the
+        // same handful of reads as a source with one, and only the per-check
+        // writes grow with it.
+        let bed = bed("statements");
+        let conn = Connection::open(&bed.db).unwrap();
+        let id = save_note(&conn, "a note", Some("crag"), "decision", None, None).unwrap();
+        for i in 0..10 {
+            crate::attach(
+                &conn,
+                id,
+                &draft(&bed, &format!("claim {i}")),
+                Some("dev"),
+                &no_roots,
+                None,
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let deliver = |traced_reads: &mut Vec<String>, traced_writes: &mut Vec<String>| {
+            let store = Store::open_readonly(&bed.db).unwrap();
+            let write = std::sync::Mutex::new(Connection::open(&bed.db).unwrap());
+            let reads = Traced::on(store.conn());
+            let writes = Traced::on(&write.lock().unwrap());
+            let resolver = CachedRoots::new(&store, DeviceRoots::load(None));
+            let got =
+                deliver_checks_locked(&store, &write, &resolver, "dev", id, &Session::default())
+                    .unwrap();
+            *traced_reads = reads.take();
+            *traced_writes = writes.take();
+            got
+        };
+
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        let first = deliver(&mut reads, &mut writes);
+        assert_eq!(first.len(), 10);
+        assert!(first.iter().all(|s| s.state == "first_look"));
+        let second = deliver(&mut reads, &mut writes);
+        assert!(second.iter().all(|s| s.state == "same"), "{second:?}");
+        eprintln!(
+            "one delivery of 10 checks: {} reads, {} write-path statements",
+            reads.len(),
+            writes.len()
+        );
+        assert!(
+            reads.len() <= 3,
+            "{} reads for one source: {reads:#?}",
+            reads.len()
+        );
+        assert!(
+            reads[0].contains("check_lanes") && reads[0].contains("check_results"),
+            "the one read joins each check to its lane and latest result: {}",
+            reads[0]
+        );
     }
 
     #[test]

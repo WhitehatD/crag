@@ -52,6 +52,118 @@ pub struct Lane {
     pub binding_desc: Option<String>,
 }
 
+/// One check as a delivery of its source finds it.
+#[derive(Debug, Clone)]
+pub struct Delivery {
+    pub check: Check,
+    /// The lowest-id lane bound to this check on any device — the lane a new
+    /// answer is recorded in. `None` when the check has never been asked.
+    pub first_lane: Option<i64>,
+    /// The lane the check's standing is shown from: this device's lowest-id
+    /// lane, else `first_lane`.
+    pub shown_lane: Option<i64>,
+    /// `shown_lane`'s latest result.
+    pub latest: Option<Latest>,
+}
+
+/// The latest result in one lane, as delivered beside its check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Latest {
+    /// The stored state, or `"unknown"` when it no longer parses.
+    pub state: &'static str,
+    pub reply: Option<String>,
+    pub ran_at: String,
+}
+
+/// The `checks` columns a [`Check`] is read from, in [`CheckRow::read`]'s order.
+const CHECK_COLUMNS: &str = "id, insight_id, label, asks, proposition_fp, kind, spec_json, \
+     host_scope, retired_at, substrate_fp, reads_json, trust";
+
+/// [`CHECK_COLUMNS`] qualified by the alias `c`.
+const CHECK_COLUMNS_OF_C: &str = "c.id, c.insight_id, c.label, c.asks, c.proposition_fp, \
+     c.kind, c.spec_json, c.host_scope, c.retired_at, c.substrate_fp, c.reads_json, c.trust";
+
+/// [`Store::delivery`]'s one statement: `?1` the source, `?2` the device.
+fn delivery_sql() -> String {
+    format!(
+        "SELECT {CHECK_COLUMNS_OF_C},
+                (SELECT MIN(id) FROM check_lanes WHERE check_id = c.id),
+                l.id, r.state, r.reply, r.ran_at
+           FROM checks c
+           LEFT JOIN check_lanes l
+             ON l.id = COALESCE(
+                  (SELECT MIN(id) FROM check_lanes
+                    WHERE check_id = c.id AND device_id = ?2),
+                  (SELECT MIN(id) FROM check_lanes WHERE check_id = c.id))
+           LEFT JOIN check_results r
+             ON r.check_lane_id = l.id
+            AND r.seq = (SELECT MAX(seq) FROM check_results WHERE check_lane_id = l.id)
+          WHERE c.insight_id = ?1 AND c.retired_at IS NULL
+          ORDER BY c.id"
+    )
+}
+
+/// One `checks` row as stored, before its kind and spec are parsed.
+struct CheckRow {
+    id: i64,
+    source_id: i64,
+    label: String,
+    asks: String,
+    proposition_fp: String,
+    kind: String,
+    spec_json: String,
+    host_scope: String,
+    retired_at: Option<String>,
+    substrate_fp: Option<String>,
+    reads_json: String,
+    trust: String,
+}
+
+impl CheckRow {
+    /// How many columns [`CHECK_COLUMNS`] spans.
+    const WIDTH: usize = 12;
+
+    fn read(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(at)?,
+            source_id: r.get(at + 1)?,
+            label: r.get(at + 2)?,
+            asks: r.get(at + 3)?,
+            proposition_fp: r.get(at + 4)?,
+            kind: r.get(at + 5)?,
+            spec_json: r.get(at + 6)?,
+            host_scope: r.get(at + 7)?,
+            retired_at: r.get(at + 8)?,
+            substrate_fp: r.get(at + 9)?,
+            reads_json: r.get(at + 10)?,
+            trust: r.get(at + 11)?,
+        })
+    }
+
+    /// The check, or `None` for a row whose kind or spec no longer parses —
+    /// SKIPPED, not guessed at. Inventing a shape for it would put a
+    /// fabricated question into the loop, which is worse than one fewer
+    /// question.
+    fn parse(self) -> Option<Check> {
+        let kind = Kind::parse(&self.kind)?;
+        let spec = Spec::parse(&self.spec_json).ok()?;
+        Some(Check {
+            id: self.id,
+            source_id: self.source_id,
+            label: self.label,
+            asks: self.asks,
+            proposition_fp: self.proposition_fp,
+            kind,
+            spec,
+            host_scope: self.host_scope,
+            retired_at: self.retired_at,
+            substrate_fp: self.substrate_fp,
+            reads: serde_json::from_str(&self.reads_json).unwrap_or_default(),
+            trust: self.trust,
+        })
+    }
+}
+
 pub struct Store {
     conn: Connection,
     path: PathBuf,
@@ -103,65 +215,59 @@ impl Store {
 
     fn checks_where(&self, predicate: &str, params: impl rusqlite::Params) -> Result<Vec<Check>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT id, insight_id, label, asks, proposition_fp, kind, spec_json, host_scope,
-                    retired_at, substrate_fp, reads_json, trust
+            "SELECT {CHECK_COLUMNS}
                FROM checks
               WHERE {predicate}
               ORDER BY id"
         ))?;
-        let rows = stmt.query_map(params, |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, Option<String>>(8)?,
-                r.get::<_, Option<String>>(9)?,
-                r.get::<_, String>(10)?,
-                r.get::<_, String>(11)?,
-            ))
-        })?;
-
+        let rows = stmt.query_map(params, |r| CheckRow::read(r, 0))?;
         let mut out = Vec::new();
         for row in rows {
-            let (
-                id,
-                source_id,
-                label,
-                asks,
-                proposition_fp,
-                kind,
-                spec_json,
-                host_scope,
-                retired_at,
-                substrate_fp,
-                reads_json,
-                trust,
-            ) = row?;
-            // A row whose kind or spec no longer parses is SKIPPED, not
-            // guessed at. Inventing a shape for it would put a fabricated
-            // question into the loop, which is worse than one fewer question.
-            let (Some(kind), Ok(spec)) = (Kind::parse(&kind), Spec::parse(&spec_json)) else {
+            if let Some(check) = row?.parse() {
+                out.push(check);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Everything one delivery of a source reads, in ONE query: each live
+    /// check, the first lane it was ever bound to (the lane an answer is
+    /// recorded in), and the lane it is shown from — this device's first lane,
+    /// else its first lane anywhere — with that lane's latest result.
+    ///
+    /// The lanes are found through `idx_check_lanes_check_device` and the
+    /// latest result through `idx_check_results_lane`, so the cost is one
+    /// statement per delivered source however many checks it carries.
+    pub fn delivery(&self, source_id: i64, device: &str) -> Result<Vec<Delivery>> {
+        let mut stmt = self.conn.prepare(&delivery_sql())?;
+        let rows = stmt.query_map(rusqlite::params![source_id, device], |r| {
+            let check = CheckRow::read(r, 0)?;
+            let first_lane: Option<i64> = r.get(CheckRow::WIDTH)?;
+            let shown_lane: Option<i64> = r.get(CheckRow::WIDTH + 1)?;
+            let state: Option<String> = r.get(CheckRow::WIDTH + 2)?;
+            let reply: Option<String> = r.get(CheckRow::WIDTH + 3)?;
+            let ran_at: Option<String> = r.get(CheckRow::WIDTH + 4)?;
+            Ok((check, first_lane, shown_lane, state, reply, ran_at))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (check, first_lane, shown_lane, state, reply, ran_at) = row?;
+            let Some(check) = check.parse() else {
                 continue;
             };
-            let reads: Vec<String> = serde_json::from_str(&reads_json).unwrap_or_default();
-            out.push(Check {
-                id,
-                source_id,
-                label,
-                asks,
-                proposition_fp,
-                kind,
-                spec,
-                host_scope,
-                retired_at,
-                substrate_fp,
-                reads,
-                trust,
+            let latest = match (state, ran_at) {
+                (Some(state), Some(ran_at)) => Some(Latest {
+                    state: State::parse(&state).map_or("unknown", State::as_str),
+                    reply,
+                    ran_at,
+                }),
+                _ => None,
+            };
+            out.push(Delivery {
+                check,
+                first_lane,
+                shown_lane,
+                latest,
             });
         }
         Ok(out)
@@ -569,6 +675,98 @@ mod tests {
             .unwrap()
             .iter()
             .all(|c| c.source_id == 1 && !c.is_retired()));
+    }
+
+    fn insert_lane(conn: &Connection, check: i64, device: &str, desc: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO check_lanes (check_id, device_id, binding_desc, created_at)
+             VALUES (?1, ?2, ?3, 't')",
+            rusqlite::params![check, device, desc],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn insert_result(conn: &Connection, lane: i64, seq: i64, state: &str, reply: &str) {
+        conn.execute(
+            "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)
+             VALUES (?1, ?2, 'present', ?3, ?4, 'measured', ?5)",
+            rusqlite::params![lane, seq, reply, state, format!("t{seq}")],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn delivery_joins_each_live_check_to_this_devices_lane_and_its_latest_result() {
+        let (db, write) = ledger("delivery");
+        let never = insert_check(&write, 1, "never asked", false);
+        let here = insert_check(&write, 1, "asked here", false);
+        let away = insert_check(&write, 1, "asked elsewhere only", false);
+        let both = insert_check(&write, 1, "asked on both", false);
+        insert_check(&write, 1, "retired", true);
+        insert_check(&write, 2, "another source", false);
+
+        let l_here = insert_lane(&write, here, "dev", "b");
+        insert_result(&write, l_here, 1, "baseline", "first");
+        insert_result(&write, l_here, 2, "same", "second");
+        let l_away = insert_lane(&write, away, "other", "b");
+        insert_result(&write, l_away, 1, "baseline", "theirs");
+        let l_both_other = insert_lane(&write, both, "other", "b");
+        insert_result(&write, l_both_other, 1, "baseline", "other device");
+        let l_both_here = insert_lane(&write, both, "dev", "b");
+        insert_result(&write, l_both_here, 1, "changed", "this device");
+
+        let store = Store::open_readonly(&db).unwrap();
+        let rows = store.delivery(1, "dev").unwrap();
+        let by = |id: i64| rows.iter().find(|d| d.check.id == id).unwrap();
+        assert_eq!(rows.len(), 4, "live checks of this source only");
+
+        assert_eq!((by(never).first_lane, by(never).shown_lane), (None, None));
+        assert_eq!(by(never).latest, None);
+
+        assert_eq!(by(here).first_lane, Some(l_here));
+        let latest = by(here).latest.clone().unwrap();
+        assert_eq!(
+            (
+                latest.state,
+                latest.reply.as_deref(),
+                latest.ran_at.as_str()
+            ),
+            ("same", Some("second"), "t2"),
+            "the highest seq of the lane"
+        );
+
+        // Answered only on another device: still an answer worth showing.
+        assert_eq!(by(away).shown_lane, Some(l_away));
+        assert_eq!(
+            by(away).latest.clone().unwrap().reply.as_deref(),
+            Some("theirs")
+        );
+
+        // On both: recorded into the first lane, shown from this device's.
+        assert_eq!(by(both).first_lane, Some(l_both_other));
+        assert_eq!(by(both).shown_lane, Some(l_both_here));
+        assert_eq!(by(both).latest.clone().unwrap().state, "changed");
+    }
+
+    #[test]
+    fn delivery_searches_its_indexes_and_scans_nothing() {
+        let (_db, write) = ledger("delivery-plan");
+        let plan: Vec<String> = write
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", delivery_sql()))
+            .unwrap()
+            .query_map(rusqlite::params![1, "dev"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let uses = |index: &str| plan.iter().any(|d| d.contains(index));
+        assert!(uses("idx_checks_live"), "{plan:#?}");
+        assert!(uses("idx_check_lanes_check_device"), "{plan:#?}");
+        assert!(uses("idx_check_results_lane"), "{plan:#?}");
+        assert!(
+            !plan.iter().any(|d| d.starts_with("SCAN")),
+            "no table is scanned: {plan:#?}"
+        );
     }
 
     #[test]

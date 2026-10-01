@@ -68,6 +68,8 @@ pub struct Recorded {
     pub seq: i64,
     pub state: State,
     pub outcome: Outcome,
+    /// When the result was recorded, as stored in `check_results.ran_at`.
+    pub ran_at: String,
 }
 
 /// Canonical TEXT timestamp: offset-aware UTC, ISO-8601 with a `T` separator.
@@ -165,6 +167,7 @@ pub fn record_result(
     // `locations` rides in its OWN column, never folded into `reply`. Proof of
     // place beside proof of content. The state above was decided from the reply
     // alone, so there is no path by which a location could have reached it.
+    let ran_at = utcnow_iso();
     let locations_json = result.locations.as_ref().map(|ls| {
         canonical_json(&serde_json::Value::Array(
             ls.iter()
@@ -192,7 +195,7 @@ pub fn record_result(
             session.session_id,
             session.harness,
             session.answering_model,
-            utcnow_iso(),
+            ran_at,
             result.duration_ms as i64,
             locations_json,
         ],
@@ -204,6 +207,7 @@ pub fn record_result(
         seq,
         state,
         outcome: result.outcome,
+        ran_at,
     })
 }
 

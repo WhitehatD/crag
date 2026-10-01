@@ -34,7 +34,11 @@ pub type Migration = (u32, &'static str, fn(&Connection) -> Result<()>);
 /// ledger's recorded version. A number is never reused and an entry is never
 /// edited after it ships: a ledger at version N has run exactly entries 1..=N
 /// as they were when it ran them.
-const MIGRATIONS: &[Migration] = &[(1, "sources", sources)];
+const MIGRATIONS: &[Migration] = &[
+    (1, "sources", sources),
+    // Versions 2 and 3 land separately; this is the highest.
+    (4, "lane_device_index", lane_device_index),
+];
 
 /// Every row of `insights` is a source with an origin. A note is a `ledger`
 /// source; the rows that stood for instruction files become `repo` sources
@@ -48,6 +52,16 @@ fn sources(conn: &Connection) -> Result<()> {
           WHERE type = 'instruction_file';
          CREATE INDEX IF NOT EXISTS idx_sources_repo
              ON insights (project, path) WHERE origin = 'repo';",
+    )?;
+    Ok(())
+}
+
+/// Delivery finds a check's lane on this device by `(check_id, device_id)`;
+/// the index makes that a search however many lanes the ledger holds.
+fn lane_device_index(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_check_lanes_check_device
+             ON check_lanes (check_id, device_id);",
     )?;
     Ok(())
 }
@@ -526,6 +540,27 @@ mod tests {
         migrate(&conn, list).unwrap();
         assert_eq!(user_version(&conn).unwrap(), 2);
         assert_eq!(columns(&conn, "insights").len(), cols.len());
+    }
+
+    #[test]
+    fn a_lane_lookup_by_check_and_device_is_a_search_of_its_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure(&conn).unwrap();
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT MIN(id) FROM check_lanes
+                  WHERE check_id = 1 AND device_id = 'd'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("idx_check_lanes_check_device")),
+            "{plan:?}"
+        );
     }
 
     #[test]
