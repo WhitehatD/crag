@@ -1684,22 +1684,7 @@ mod tests {
             project: Some("leyoda".to_string()),
             call: None,
         };
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 8192];
-            let _ = sock.read(&mut buf).unwrap();
-            sock.write_all(
-                b"HTTP/1.1 404 Not Found
-Content-Length: 0
-Connection: close
-
-",
-            )
-            .unwrap();
-        });
+        let (url, server) = one_shot_daemon_with("404 Not Found", "");
 
         post_tool(&db, &store, &roots, &here, &incoming, &url).unwrap();
         server.join().unwrap();
@@ -1917,6 +1902,18 @@ Connection: close
     /// answers exactly one request with `body` and hands back what it was
     /// sent: the request line and the JSON body.
     fn one_shot_daemon(body: &'static str) -> (String, std::thread::JoinHandle<(String, String)>) {
+        one_shot_daemon_with("200 OK", body)
+    }
+
+    /// [`one_shot_daemon`] answering with `status` — "404 Not Found" stands
+    /// in for a daemon older than the route asked of it. The whole request is
+    /// read to its Content-Length before the reply, as a real daemon does;
+    /// closing on a half-read body is a transport error to the client, not
+    /// the status this test means to send.
+    fn one_shot_daemon_with(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<(String, String)>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1946,7 +1943,7 @@ Connection: close
             let (head, rest) = text.split_once("\r\n\r\n").unwrap();
             let request_line = head.lines().next().unwrap().to_string();
             let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             sock.write_all(reply.as_bytes()).unwrap();
