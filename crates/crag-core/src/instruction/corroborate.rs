@@ -1,8 +1,8 @@
 //! Whether a rule held when it was written.
 //!
-//! THE-LOOP §5: "A rule was probably true when written. For any check whose
-//! reader can read the past, crag finds when the line's text entered the file
-//! and runs the check at that commit." The finding is kept in
+//! THE-LOOP §6's Corroborate: a rule was probably true when it was written.
+//! For each check whose kind can read the past, crag finds the commit that
+//! introduced the line's text and reads the check at that commit. The finding is kept in
 //! `corroborations` — held then, did not hold then, no evidence — and a check
 //! that held then is trusted by the same rule as any measured reading that
 //! holds ([`crate::store::record::raise_trust_if_held`]).

@@ -106,7 +106,7 @@ fn sweep_shown(conn: &Connection) -> Result<()> {
 }
 
 /// Why each check-less line of an extracted section yields no check
-/// (THE-LOOP §5's Extract), keyed like a site: by the section's hash and the
+/// (THE-LOOP §6's Extract), keyed like a site: by the section's hash and the
 /// line's offset among its lines. A section's rows are replaced each time it
 /// is proposed.
 ///

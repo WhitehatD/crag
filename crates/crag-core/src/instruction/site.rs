@@ -1,8 +1,8 @@
 //! Where an instruction file states a check's claim, and which of its
 //! sections have been extracted.
 //!
-//! THE-LOOP §2: `site` is "a pointer, re-resolved on every extraction" — never
-//! identity. A site is stored against the CONTENT of its section (the
+//! THE-LOOP §6's Admit: a check's site is a pointer, re-resolved on every
+//! extraction — never identity. A site is stored against the CONTENT of its section (the
 //! section's hash) plus the claim's offset among that section's lines, and
 //! the text of that line. Editing one section shifts every absolute line
 //! number below it, but the sections below still hash the same, so their

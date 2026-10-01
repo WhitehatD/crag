@@ -3,7 +3,7 @@
 //! MCP over stdio is newline-delimited JSON-RPC 2.0: one message per line, both
 //! directions, no `Content-Length` framing. This is a thin adapter and nothing
 //! more — every tool call becomes exactly one HTTP request to `crag daemon`,
-//! and the daemon is where §8's actual behaviour lives. If the daemon is down
+//! and the daemon is where THE-LOOP §5's actual behaviour lives. If the daemon is down
 //! the tool returns a loud structured error; there is no direct-SQLite
 //! fallback, because a second write path is a second ledger.
 
@@ -297,7 +297,7 @@ mod tests {
         // The exact list is guarded once, by
         // `the_agent_surface_contains_the_daemons_five_calls_and_nothing_harness_internal`
         // — pinning it again here would mean updating two tests every time
-        // §9 grows. This test's own job is narrower: both calls answer
+        // §5 grows. This test's own job is narrower: both calls answer
         // without ever reaching the daemon at an address nothing listens on.
         assert!(names.contains(&"save"), "tools/list returned nothing real");
     }

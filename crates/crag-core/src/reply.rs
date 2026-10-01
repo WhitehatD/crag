@@ -6,7 +6,7 @@
 
 pub use crate::verdict::{matches, verdict, Verdict};
 
-/// The three outcomes of one reading (THE-LOOP §4). Not a verdict: this says
+/// The three outcomes of one reading (THE-LOOP §3). Not a verdict: this says
 /// whether the attempt got an answer, never whether the answer is good.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -199,7 +199,7 @@ impl CheckResult {
 }
 
 /// How one reading compares with the reading before it in the same lane —
-/// THE-LOOP §5. Not a verdict: a reworded line that still matches is
+/// THE-LOOP §3. Not a verdict: a reworded line that still matches is
 /// `changed` and still holds.
 ///
 /// Stored beside each result as what that one reading was; nothing stores a
@@ -242,7 +242,7 @@ impl State {
     }
 }
 
-/// §5 "What counts as the same reply" — the canonical form, fixed, published
+/// What counts as the same reply (THE-LOOP §3's `same`) — the canonical form, fixed, published
 /// and NOT extensible. Exactly two rules and nothing else, ever, and never per
 /// check:
 ///
@@ -285,7 +285,7 @@ pub struct PreviousResult {
 /// * `found` after a `found` — `same` when the replies agree in canonical
 ///   form, else `changed`
 /// * `found` after `missing` or `unreachable` — `first`: the epoch rule
-///   (§5 "an epoch is the stretch between absences")
+///   (THE-LOOP §3: an epoch is the stretch between absences)
 /// * `missing` or `unreachable` — `same` after the same outcome, else
 ///   `changed`
 pub fn derive_state(

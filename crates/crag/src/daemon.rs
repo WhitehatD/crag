@@ -799,8 +799,8 @@ fn default_limit() -> usize {
 /// This endpoint is called by the harness prompt hook on every user turn,
 /// unattended — reads of another host keep their own cadence and are NOT
 /// asked here:
-/// THE-LOOP §5's "explicit recall" and §12's "the moment someone asks" name
-/// a deliberate ask, in contrast with exactly this kind of automatic one.
+/// THE-LOOP §9: checks that reach another host are never read on delivery;
+/// the daemon's sweep reads them (§10).
 /// Agent-answered kinds are handed over as they last stood, named so the
 /// agent can answer them.
 ///
@@ -1018,7 +1018,7 @@ struct ReconcileIn {
 
 /// Ask what git triggered, and only then say the watermark has moved.
 ///
-/// Not one of §8's five: an agent never calls this, only a `session-start`
+/// Not one of §5's five: an agent never calls this, only a `session-start`
 /// hook does, once per checkout per session. It exists because the git
 /// trigger is a write with the same seq-allocating shape as `report`. The
 /// "single consistent snapshot of what just moved" this reconciles against
@@ -1048,7 +1048,7 @@ async fn reconcile(
     let mut news = Vec::new();
     // Every note with at least one newsworthy answer this call, so its
     // status block gets rewritten once reconcile is done — the fast loop's
-    // half of THE-LOOP §5's promise that a verdict lands in the file, not
+    // half of THE-LOOP §6's promise that a verdict lands in the file, not
     // just in the ledger. Not every note reconcile touches: a quiet
     // check that came back `same` produces no reason to write, and writing
     // anyway would put a changed "checked at" timestamp in the file on
@@ -1119,7 +1119,7 @@ async fn reconcile(
             }
         }
     }
-    // THE-LOOP §5: at a session's start, every `session` check of the
+    // THE-LOOP §4: at a session's start, every `session` check of the
     // projects it stands in is answered against the session before it; at a
     // session's end, against the session that just ended, so the verdict
     // reaches its file without waiting for the next start. Each newly
@@ -1264,7 +1264,7 @@ struct ProposeIn {
 }
 
 /// One line's answer. `checks` empty means the line yields none, and then
-/// THE-LOOP §5 wants it said why: `ambiguous` carries the rewrite the agent
+/// THE-LOOP §6 wants it said why: `ambiguous` carries the rewrite the agent
 /// proposes, which is reported back untouched and never applied; otherwise
 /// `reason` names why no check is possible, and `why` says it in a sentence
 /// when the reason is `uncheckable`.
@@ -1281,7 +1281,7 @@ struct VerdictIn {
     why: Option<String>,
 }
 
-/// THE-LOOP §9's `propose`, in three shapes by what it is given.
+/// THE-LOOP §5's `propose`, in three shapes by what it is given.
 ///
 /// No `path`: the project's instruction files, each file's sections with
 /// their hashes and the lines a verdict is owed for, and which sections
@@ -1289,7 +1289,7 @@ struct VerdictIn {
 /// `section`: reconcile that section's verdicts against what the file's
 /// source already carries.
 ///
-/// crag counts, not the caller (§5): the section is re-split from the file on
+/// crag counts, not the caller (§6): the section is re-split from the file on
 /// disk and every line it actually contains must appear among the verdicts,
 /// or nothing is admitted and the missing lines are named. A caller cannot
 /// buy a partial admission by answering only the lines it found interesting.
@@ -1639,7 +1639,7 @@ async fn propose(
         to_corroborate.push((*id, p.line, p.kind, p.spec.clone()));
     }
 
-    // THE-LOOP §5's Corroborate: find when the rule's line entered the file
+    // THE-LOOP §6's Corroborate: find when the rule's line entered the file
     // and read the check at that commit. Shells out to git, so it runs with
     // no lock held; each finding is stored under the lock, and one that held
     // raises trust by the same rule as any measured reading.
@@ -1682,7 +1682,7 @@ async fn propose(
     .into_response()
 }
 
-/// THE-LOOP §9's `explain`, reached through `recall(check_id)`: one check's
+/// THE-LOOP §5's `recall(check_id)`: one check's
 /// group, claim, site, what was found, and either the candidate cause or the
 /// corroboration result.
 fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
@@ -1769,7 +1769,7 @@ fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
     Json(out).into_response()
 }
 
-/// THE-LOOP §9's `scan`, reached through `propose` without a section: the
+/// THE-LOOP §6's Sections, reached through `propose` without a section: the
 /// instruction files in `project`'s repository — or just the one at `only`
 /// — each file's sections with their hashes and the lines a verdict is owed
 /// for, and which sections need extraction — those whose current hash has
@@ -2238,7 +2238,7 @@ mod tests {
     #[tokio::test]
     async fn reconcile_alone_rewrites_a_stale_status_block_with_no_second_propose() {
         // `/propose` writing the block covers the SLOW loop. This is the
-        // FAST loop, THE-LOOP §5's other half: a rule that held when it was
+        // FAST loop, THE-LOOP §6's other half: a rule that held when it was
         // admitted rots between two session-starts, nobody re-runs `/propose`
         // on it, and `/reconcile` alone is what has to put STALE in the file.
         let Bed { app, db, .. } = bed("reconcile-writes-block");
@@ -3724,14 +3724,10 @@ crag · 0 rules
 
     #[tokio::test]
     async fn a_judged_check_is_answered_through_report_and_recall_shows_it() {
-        // THE-LOOP §9 names `answer` as its own operation. In this codebase
-        // it is not one: `report` already takes an agent-supplied reply for
-        // ANY kind, judged included, stamping the lane and grade itself,
-        // and the session-start digest already surfaces judged checks
-        // nobody has answered. A third path would be a second way to do one
-        // thing. This test is what makes that claim checkable rather than
-        // asserted — the whole judged round trip, through the ops that
-        // exist.
+        // THE-LOOP §5: a `judged` check is answered through `report`, which
+        // stamps the lane and grade itself, and the session start surfaces
+        // judged checks nobody has answered (§4). This test is the whole
+        // judged round trip, through the calls that exist.
         let Bed { app, .. } = bed("judged-answer");
         let saved = post(
             &app,
@@ -4051,7 +4047,7 @@ crag · 0 rules
 
     #[tokio::test]
     async fn reconcile_answers_the_previous_sessions_rules_once_and_reports_a_trusted_break() {
-        // THE-LOOP §5: a `session` check is answered at the NEXT session's
+        // THE-LOOP §4: a `session` check is answered at the NEXT session's
         // start, against the log the one before left behind — and only once
         // per closed session, however many times a session starts.
         let Bed { app, db, .. } = bed("session-rules");

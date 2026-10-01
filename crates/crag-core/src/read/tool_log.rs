@@ -6,7 +6,7 @@
 //! the ordered tool calls of one session, and the harness hook records every
 //! call into `tool_calls`. The engine evaluates the predicate — no model — at
 //! the start of the NEXT session, against the most recent session of the same
-//! project that is not the one starting (THE-LOOP §4, §5).
+//! project that is not the one starting (THE-LOOP §2, §4).
 //!
 //! A session that ends while a hook can see it is answered at its own end
 //! instead ([`About::Ended`]), so its verdicts reach the ledger and the

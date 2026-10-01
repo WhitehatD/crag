@@ -14,7 +14,7 @@ use crate::reply::Verdict;
 pub const START: &str = "<!-- crag:status -->";
 pub const END: &str = "<!-- crag:end -->";
 
-/// THE-LOOP §2's trust axis: whether crag has established that a check reads
+/// THE-LOOP §3's trust: whether crag has established that a check reads
 /// the line it claims to. Distinct from the verdict — a check can be
 /// perfectly true about the world and still unproven as a reading of its
 /// line — and read FIRST, because §6 puts an unproven check in the unproven
@@ -223,7 +223,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
         out.push('\n');
     }
 
-    // §6: "When everything holds the block is one line" — two, when a
+    // §6: "When everything holds, the block is one line" — two, when a
     // section has been edited since its checks were written.
     if stale.is_empty()
         && violated.is_empty()

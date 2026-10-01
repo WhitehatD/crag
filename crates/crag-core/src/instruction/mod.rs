@@ -1,7 +1,8 @@
 //! Finding the instruction files in a repository, and what is in them.
 //!
-//! THE-LOOP §9's `scan`: "the instruction files here; each file's sections,
-//! hashes, and which need extraction." Finding and splitting are here;
+//! THE-LOOP §6's Sections: `propose` with no path lists every instruction
+//! file, each section's heading, hash, and whether it needs extraction.
+//! Finding and splitting are here;
 //! deciding which need extraction is a comparison against hashes already
 //! stored, which belongs to whoever holds them.
 //!

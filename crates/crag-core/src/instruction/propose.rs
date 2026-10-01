@@ -1,6 +1,6 @@
 //! Reconciling what one extraction pass proposes against what already exists.
 //!
-//! THE-LOOP §2's identity and §5's Admit, as pure functions over already-known
+//! THE-LOOP §2's identity and §6's Admit, as pure functions over already-known
 //! facts. Nothing here reads a file, runs a check, or decides a schema for
 //! where a check lives — that is a storage decision nobody has made yet, and
 //! this module does not need it: reconciliation is a diff between two lists,
@@ -10,8 +10,8 @@ use crate::identity::author::{hex, sha256};
 use crate::spec::{Expect, Kind, Spec};
 use std::collections::{BTreeMap, HashSet};
 
-/// THE-LOOP §2: "id = hash(claim + kind + spec + expect) — content, never
-/// position." Two checks are the same check when these four agree, however
+/// THE-LOOP §2: identity is content — the hash of claim, kind, spec and
+/// expectation, never the line number. Two checks are the same check when these four agree, however
 /// differently their lines are numbered later — which is the whole reason
 /// identity is not the line number: an extraction can misjudge a line's
 /// number by hundreds of lines in a file it read correctly in every other
@@ -63,7 +63,7 @@ pub struct Existing<H> {
     pub handle: H,
 }
 
-/// The outcomes of THE-LOOP §5's Admit. Every proposed check is a question
+/// The outcomes of THE-LOOP §6's Admit. Every proposed check is a question
 /// already being asked (kept), a new one (admitted), or one a person has
 /// said to stop asking (ignored); every existing check either survived this
 /// pass or did not (retired).
@@ -72,7 +72,7 @@ pub struct Reconciled<H> {
     /// are untouched by this; only `site` (the line) moves to the proposal's.
     pub kept: Vec<(H, Proposed)>,
     /// Proposals matching no existing check. Callers run these once (THE-LOOP
-    /// §5: "every new check runs once... stored unproven") before treating
+    /// §5: every new check is read once, at birth) before treating
     /// them as live — reconciliation only decides identity, it does not ask.
     pub admitted: Vec<Proposed>,
     /// Existing checks no proposal in this pass matched. "No longer answered
@@ -136,7 +136,7 @@ pub fn reconcile<H>(
     }
 }
 
-/// Why a line yields no check. THE-LOOP §5's Extract: a verdict with neither
+/// Why a line yields no check. THE-LOOP §6's Extract: a verdict with neither
 /// checks nor a rewrite names one of these, so a claim the agent could not
 /// check is recorded as such instead of reading like a heading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,7 +172,7 @@ impl LineReason {
     }
 }
 
-/// One line's answer, per THE-LOOP §5's Extract: checks (one or more), a
+/// One line's answer, per THE-LOOP §6's Extract: checks (one or more), a
 /// reason it yields none, or ambiguous — a proposal to rewrite the line.
 /// `Unexplained` is a verdict that is none of these: no checks, no rewrite,
 /// and no reason crag accepts (absent, unknown, or `uncheckable` with no why).
@@ -213,8 +213,8 @@ pub fn unexplained_lines(answered: &BTreeMap<usize, LineVerdict>) -> Vec<usize> 
         .collect()
 }
 
-/// THE-LOOP §5: "crag counts; a section of forty lines needs forty verdicts
-/// or it is returned incomplete." The lines named come from
+/// THE-LOOP §6: "crag counts. A section of forty lines needs forty verdicts,
+/// or nothing is admitted and the reply names the `missing_lines`." The lines named come from
 /// [`crate::instruction::section::Section::lines`] — the lines an agent was actually
 /// shown after the status block was excised — never from `start_line..
 /// end_line`, which would demand a verdict on a line nobody was asked about.

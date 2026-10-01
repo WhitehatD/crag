@@ -571,7 +571,7 @@ fn session_start(
     caller: &crag_core::Session,
     identified: bool,
 ) -> Result<String> {
-    // THE-LOOP §5: every `session` check is answered at the next session's
+    // THE-LOOP §4: every `session` check is answered at the next session's
     // start. Only a session that knows its own id can say which session is
     // the previous one.
     let projects: Vec<String> = here.projects().into_iter().map(str::to_string).collect();

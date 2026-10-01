@@ -6,7 +6,7 @@
 //! `repo` checks its lines yielded, each with the claim, the spec, the
 //! polarity, the line it is stated on and whether it earned trust. `crag
 //! check` reads that file anywhere the repository is — no ledger, no daemon —
-//! and answers every entry (THE-LOOP §8: CI gates on `repo` checks only).
+//! and answers every entry (THE-LOOP §8: CI answers only `repo` checks).
 //!
 //! The file is committed, so it holds only what a checkout can answer:
 //! repository-relative paths and the patterns, keys and polarity read in
@@ -56,7 +56,7 @@ impl Entry {
         Spec(self.spec.clone())
     }
 
-    /// THE-LOOP §2's `about`, derived: a check reading a path inside the
+    /// THE-LOOP §8's `repo` check, derived: a check reading a path inside the
     /// repository is about the repository and answerable anywhere it is
     /// checked out. Absolute paths, parent escapes, and every network read
     /// are about a machine.

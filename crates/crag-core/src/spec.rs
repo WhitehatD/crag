@@ -88,7 +88,7 @@ impl Kind {
     }
 
     /// Whether this kind's reader can be asked about a past commit — THE-LOOP
-    /// §4's "can read the past" column, and the gate on corroboration.
+    /// §2's "can read the past" column, and the gate on corroboration.
     pub fn reads_the_past(self) -> bool {
         matches!(self, Kind::Path | Kind::FileContains | Kind::ConfigKey)
     }

@@ -72,7 +72,7 @@ pub struct Saved {
     pub rejected: Vec<(String, String)>,
 }
 
-/// Only the columns §8 defines. The table carries thirty more from three
+/// Only the columns docs/ARCHITECTURE.md §3 names. The table carries thirty more from three
 /// earlier design generations; writing to one of those would be reviving it.
 pub fn save_note(
     conn: &Connection,
@@ -148,7 +148,8 @@ pub fn attach(
     crate::spec::validate(draft.kind, &draft.spec).map_err(anyhow::Error::msg)?;
     crate::spec::validate_reads(draft.kind, &draft.reads).map_err(anyhow::Error::msg)?;
 
-    // §8: attach "adds one check to a note that ALREADY EXISTS". The schema
+    // THE-LOOP §5: `save` with `source_id` adds checks to a note that
+    // ALREADY EXISTS. The schema
     // carries no foreign keys, so nothing downstream would ever notice an
     // orphan — it would sit in the ledger answering a question attached to
     // nothing, delivered by no note, forever.
