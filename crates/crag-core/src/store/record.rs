@@ -346,17 +346,6 @@ pub fn retire_check(conn: &Connection, check_id: i64) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// Trust written by a person through `crag accept`, outside the trust rule.
-/// Its only caller is `corroborate::accept`, which `crag accept` reaches; both
-/// go when that command does.
-pub fn mark_trusted(conn: &Connection, check_id: i64) -> Result<()> {
-    conn.execute(
-        "UPDATE checks SET trust = ?1, updated_at = ?2 WHERE id = ?3",
-        params![TRUSTED, utcnow_iso(), check_id],
-    )?;
-    Ok(())
-}
-
 /// `json.dumps(..., sort_keys=True)` — the exact form already stored.
 fn canonical_json(v: &serde_json::Value) -> String {
     let mut out = String::new();

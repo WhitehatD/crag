@@ -1158,29 +1158,6 @@ the daemon binds loopback only
         assert!(!block.contains("STALE"));
     }
 
-    #[test]
-    fn an_accepted_entry_leaves_the_unproven_group_and_says_a_person_trusted_it() {
-        // THE-LOOP §3: trust is raised by corroboration or by a person
-        // accepting. The block reads the trust column, so acceptance moves
-        // the line out of UNPROVEN the same way a corroboration would.
-        let (db, note) = answered_ledger("accepted");
-        let store = crate::store::Store::open_readonly(&db).unwrap();
-        let check = store.live_checks_for(note).unwrap()[0].id;
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        crate::instruction::corroborate::accept(&conn, check).unwrap();
-
-        let store = crate::store::Store::open_readonly(&db).unwrap();
-        let entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
-        assert_eq!(entries[0].trust, Trust::Trusted);
-        assert_eq!(group_of(&entries[0]), Group::Hidden, "holds, and trusted");
-        let block = render(&entries, "20:52", "abc1234");
-        assert!(!block.contains("UNPROVEN"), "{block}");
-        assert!(crate::instruction::corroborate::stored(&conn, check)
-            .unwrap()
-            .describe()
-            .starts_with("trusted by acceptance on "),);
-    }
-
     const JUDGED_FILE: &str = "# One\nerror messages are user-friendly\n";
 
     /// A ledger holding one instruction-file note with one judged check on

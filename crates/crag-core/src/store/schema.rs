@@ -54,7 +54,19 @@ const MIGRATIONS: &[Migration] = &[
     // 11 is reserved for a concurrent change; 12 lands first and keeps its number.
     (12, "one_judged_kind", one_judged_kind),
     (13, "sweep_shown", sweep_shown),
+    // 14 and 15 are reserved for concurrent changes; 16 keeps its number.
+    (16, "no_acceptance", no_acceptance),
 ];
+
+/// No acceptance survives. `crag accept` once wrote a `corroborations` row
+/// with outcome `accepted` and set trust directly; both the command and the
+/// outcome are gone, so those rows are deleted. Trust is left as it is: a
+/// check that held in a measured reading is trusted by that reading, and one
+/// trusted only by acceptance keeps the trust it was given.
+fn no_acceptance(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM corroborations WHERE outcome = 'accepted'", [])?;
+    Ok(())
+}
 
 /// One kind the agent answers, and `reads_json` stored only for it.
 ///
@@ -411,7 +423,7 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
 /// ([`crate::store::record::raise_trust_if_held`]) from every result already
 /// recorded: a live check is `trusted` when any MEASURED result in any of its
 /// lanes gives the verdict HOLDS, when it is a prohibition, or when it was
-/// already trusted (a corroboration that held, or an acceptance). Every other
+/// already trusted (a corroboration that held). Every other
 /// check — and every value an older engine wrote, `local` among them — is
 /// `unproven`. Reported answers raise nothing.
 fn trust_from_history(conn: &Connection) -> Result<()> {
@@ -1790,6 +1802,38 @@ mod tests {
             reads_of(5),
             "[]",
             "a readable kind's reads come from its spec"
+        );
+    }
+
+    #[test]
+    fn the_no_acceptance_migration_deletes_acceptances_and_keeps_trust() {
+        let conn = version_zero_ledger();
+        let before: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 < 16).collect();
+        migrate(&conn, &before).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
+                                 reads_json, trust, created_at, updated_at)
+             VALUES (1, 1, 'l', 'a', 'f1', 'path', '{"path":"a"}', '[]', 'trusted', 't', 't'),
+                    (2, 1, 'l', 'b', 'f2', 'path', '{"path":"b"}', '[]', 'trusted', 't', 't');
+             INSERT INTO corroborations (check_id, outcome, commit_sha, found, at)
+             VALUES (1, 'accepted', NULL, NULL, 't'),
+                    (2, 'held_then', 'abc', NULL, 't');"#,
+        )
+        .unwrap();
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), latest());
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM corroborations WHERE outcome = 'accepted'"
+            ),
+            0
+        );
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM corroborations"), 1);
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM checks WHERE trust = 'trusted'"),
+            2,
+            "trust is not touched"
         );
     }
 

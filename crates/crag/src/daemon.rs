@@ -1762,8 +1762,7 @@ fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
             "outcome": c.outcome(),
             "commit": c.commit(),
             "found": c.found(),
-            // One line a person reads: "trusted by acceptance on <date>" for
-            // an accepted check, the finding otherwise.
+            // One line a person reads: where it held, or what was found.
             "says": c.describe(),
         });
     }
@@ -4087,8 +4086,8 @@ crag · 0 rules
             Some("git commit -m x"),
         )
         .unwrap();
-        // Unproven until a person accepts it — session rules cannot be
-        // corroborated. Accepted here, so its break is a finding.
+        // A session rule is unproven until a reading of it holds, and this
+        // log only breaks it. Trusted directly here, so its break is a finding.
         conn.execute(
             "UPDATE checks SET trust = 'trusted' WHERE id = ?1",
             [check_id],
