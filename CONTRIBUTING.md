@@ -29,7 +29,7 @@ cargo test --workspace --no-default-features
 ```
 
 The last builds crag without the embedding model, where recall is full-text
-only; both builds ship. CI runs the gate on Linux, Windows and macOS.
+only. CI runs the first three on Linux, Windows and macOS.
 
 ## The ledger and its migrations
 
