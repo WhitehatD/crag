@@ -8,7 +8,6 @@ pub mod ask;
 pub mod record;
 pub mod schema;
 
-use crate::recall::due::Attempt;
 use crate::reply::{Outcome, PreviousResult, State};
 use crate::spec::{Kind, Spec};
 use anyhow::{Context, Result};
@@ -467,24 +466,6 @@ impl Store {
         )?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
-    /// Every attempt recorded in a lane, NEWEST FIRST — the history the derived
-    /// views read. Nothing here is a stored state: each row is what one attempt
-    /// was, and the occasions are computed over the sequence at read.
-    pub fn lane_history(&self, lane_id: i64) -> Result<Vec<Attempt>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT state FROM check_results WHERE check_lane_id = ?1 ORDER BY seq DESC",
-        )?;
-        let rows = stmt.query_map([lane_id], |r| r.get::<_, String>(0))?;
-        Ok(rows
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .iter()
-            // A row whose state no longer parses is dropped rather than
-            // guessed at: inventing a state would put a fact into a run
-            // length that nothing ever observed.
-            .filter_map(|s| State::parse(s).map(|state| Attempt { state }))
-            .collect())
     }
 
     /// The most recently seen working directories for a project, newest first.

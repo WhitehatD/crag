@@ -810,8 +810,6 @@ fn broken_rules_digest(broken: &[(i64, String, String)]) -> String {
 /// hanging off a note of a project the agent is standing in is delivered.
 /// Never-answered questions come first, oldest first.
 fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
-    use crag_core::recall::due::{due, DueBecause, Occasion, DEFAULT_CADENCE_DAYS};
-
     let projects = here.projects();
     let now = std::time::SystemTime::now();
     let mut never: Vec<(i64, String)> = Vec::new();
@@ -847,17 +845,7 @@ fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
         });
         let target_changed =
             root.is_some_and(|r| reads_changed_since(&r, &check.reads, &answered_at));
-        let cadence = check
-            .spec
-            .0
-            .get("every_days")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(DEFAULT_CADENCE_DAYS);
-        if let Some(Occasion::Due { why }) = due(check.kind, age_days, target_changed, cadence) {
-            let why = match why {
-                DueBecause::TargetChanged => "what it reads changed since the last answer".into(),
-                DueBecause::Cadence { days } => format!("last answered {days} days ago"),
-            };
+        if let Some(why) = due(&check.spec, age_days, target_changed) {
             owed.push((check.id, check.asks.clone(), why));
         }
     }
@@ -877,6 +865,31 @@ fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
 
 /// How many questions a session start delivers.
 const QUESTIONS_AT_START: usize = 3;
+
+/// Days after its last answer that an agent-answered question is asked
+/// again, when its spec names no `every_days`.
+const DEFAULT_EVERY_DAYS: u64 = 7;
+
+/// Why an answered question is due again, or `None` when it is not:
+/// something it reads changed since the answer, or the answer is at least
+/// `every_days` (default [`DEFAULT_EVERY_DAYS`]) whole days old. `age_days`
+/// is `None` when the answer's date does not parse — never due on age then.
+fn due(
+    spec: &crag_core::spec::Spec,
+    age_days: Option<u64>,
+    target_changed: bool,
+) -> Option<String> {
+    if target_changed {
+        return Some("what it reads changed since the last answer".into());
+    }
+    let every = spec
+        .0
+        .get("every_days")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(DEFAULT_EVERY_DAYS);
+    let days = age_days?;
+    (days >= every).then(|| format!("last answered {days} days ago"))
+}
 
 /// Whether any declared read under `root` has a commit after `since`, or an
 /// uncommitted change. Reads that are not repository paths are ignored.
@@ -1671,7 +1684,7 @@ mod tests {
     }
 
     /// Saves a note under `project` and attaches one judged (agent-only)
-    /// check to it — the only kind class `never_answered` fires for.
+    /// check to it — the only kind [`questions_digest`] puts to the agent.
     fn author_unanswered_check(db: &Path, project: Option<&str>, claim: &str) -> i64 {
         let conn = rusqlite::Connection::open(db).unwrap();
         let saved = crag_core::recall::save_note(&conn, "a story", project, "decision", None, None)
@@ -1865,6 +1878,26 @@ mod tests {
                  with report({id}, reply, holds) or retire({id})\n"
             )
         );
+    }
+
+    #[test]
+    fn an_answer_is_due_when_its_target_moves_or_its_every_days_elapse() {
+        let none = crag_core::spec::Spec(serde_json::json!({}));
+        let every_two = crag_core::spec::Spec(serde_json::json!({"every_days": 2}));
+        assert_eq!(
+            due(&none, Some(1), true).as_deref(),
+            Some("what it reads changed since the last answer")
+        );
+        assert_eq!(
+            due(&none, Some(7), false).as_deref(),
+            Some("last answered 7 days ago")
+        );
+        assert_eq!(due(&none, Some(6), false), None);
+        assert_eq!(
+            due(&every_two, Some(2), false).as_deref(),
+            Some("last answered 2 days ago")
+        );
+        assert_eq!(due(&every_two, None, false), None, "an unparsed date");
     }
 
     fn check(

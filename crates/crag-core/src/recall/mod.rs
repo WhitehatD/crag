@@ -5,7 +5,6 @@
 //! than extracted from it: crag owns no model and never decides what a
 //! paragraph meant.
 
-pub mod due;
 pub mod embed;
 pub mod markup;
 
