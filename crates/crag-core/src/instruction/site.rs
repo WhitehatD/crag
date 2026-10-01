@@ -322,6 +322,71 @@ pub fn coverage(
     }
 }
 
+/// How much of a source's text has been answered line by line through
+/// `propose` — the same count for a note's story as for a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LineCoverage {
+    /// Every line of the text a verdict is owed for, across its sections.
+    pub lines_owed: usize,
+    /// The lines of sections proposed in their current form. A section is
+    /// admitted only with a verdict for every line, so each of its lines
+    /// was answered — with checks, a rewrite, or a reason.
+    pub lines_answered: usize,
+    /// Live checks stated on a line of a section proposed in its current
+    /// form. A check added with `save` and never placed on a line is not
+    /// counted: it covers no line.
+    pub checks: usize,
+    /// Lines of those sections given the reason `uncheckable`.
+    pub uncheckable: usize,
+}
+
+/// Every line of `text` a verdict is owed for, across its sections — a
+/// status block's lines excluded, as the split excludes them.
+pub fn lines_owed(text: &str) -> usize {
+    crate::instruction::section::split(text)
+        .iter()
+        .map(|s| s.lines.len())
+        .sum()
+}
+
+/// [`LineCoverage`] of `text`, the text `source_id` stands for, or `None`
+/// when no section of it has ever been proposed — a source nobody has read
+/// line by line has no coverage to report, which is not the same as none.
+pub fn line_coverage(
+    conn: &Connection,
+    source_id: i64,
+    text: &str,
+) -> Result<Option<LineCoverage>> {
+    let done = extracted(conn, source_id)?;
+    if done.is_empty() {
+        return Ok(None);
+    }
+    let sections = crate::instruction::section::split(text);
+    let answered: HashMap<&str, &Section> = sections
+        .iter()
+        .filter(|s| done.contains(&s.hash))
+        .map(|s| (s.hash.as_str(), s))
+        .collect();
+    let in_answered =
+        |hash: &str, offset: usize| answered.get(hash).is_some_and(|s| offset < s.lines.len());
+    let checks: HashSet<i64> = sites_for_source(conn, source_id)?
+        .into_iter()
+        .filter(|s| in_answered(&s.section_hash, s.line_offset))
+        .map(|s| s.check_id)
+        .collect();
+    let uncheckable = reasons_for_source(conn, source_id)?
+        .into_iter()
+        .filter(|r| r.reason == crate::instruction::propose::LineReason::Uncheckable.as_str())
+        .filter(|r| in_answered(&r.section_hash, r.line_offset))
+        .count();
+    Ok(Some(LineCoverage {
+        lines_owed: lines_owed(text),
+        lines_answered: answered.values().map(|s| s.lines.len()).sum(),
+        checks: checks.len(),
+        uncheckable,
+    }))
+}
+
 /// The hashes of `source_id`'s sections that have been extracted.
 pub fn extracted(conn: &Connection, source_id: i64) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare("SELECT section_hash FROM extractions WHERE note_id = ?1")?;
@@ -558,6 +623,78 @@ use bin/x.js
                 (sections[0].hash.clone(), Some(String::new())),
                 (sections[1].hash.clone(), Some("# A".to_string())),
             ]
+        );
+    }
+
+    /// Ten lines: six structural, three stating a check each, one
+    /// uncheckable.
+    const NOTE: &str = "# Retry
+
+Retry lives in a.rs.
+b.rs is gone.
+
+## Details
+- c.rs holds the cap
+---
+Retries are idempotent.
+* * *";
+
+    #[test]
+    fn a_proposed_notes_coverage_counts_every_line_and_a_never_proposed_one_has_none() {
+        use crate::instruction::propose::{unanswered_structural, LineReason};
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let note =
+            crate::recall::save_note(&conn, NOTE, Some("crag"), "decision", None, None).unwrap();
+        assert_eq!(lines_owed(NOTE), 10);
+        assert_eq!(line_coverage(&conn, note, NOTE).unwrap(), None);
+
+        let check = |claim: &str| {
+            let draft = crate::recall::CheckDraft {
+                claim: claim.into(),
+                kind: crate::Kind::Path,
+                spec: crate::spec::Spec(serde_json::json!({ "path": "/nowhere/x" })),
+                label: None,
+                reads: Vec::new(),
+            };
+            crate::recall::attach(&conn, note, &draft, &|_| None, None).unwrap()
+        };
+        let stated = [(check("a.rs"), 3), (check("b.rs"), 4), (check("c.rs"), 7)];
+        let sections = split(NOTE);
+        let mut structural = 0;
+        for section in &sections {
+            let given: HashSet<usize> = stated
+                .iter()
+                .map(|&(_, l)| l)
+                .chain([9])
+                .filter(|l| section.lines.contains(l))
+                .collect();
+            let mut reasons: Vec<(usize, LineReason, Option<String>)> =
+                unanswered_structural(section, NOTE, &given)
+                    .into_iter()
+                    .map(|l| (l, LineReason::Structural, None))
+                    .collect();
+            structural += reasons.len();
+            if section.lines.contains(&9) {
+                reasons.push((9, LineReason::Uncheckable, Some("taste".into())));
+            }
+            let mine: Vec<(i64, usize)> = stated
+                .iter()
+                .copied()
+                .filter(|(_, l)| section.lines.contains(l))
+                .collect();
+            restate(&conn, note, section, NOTE, &mine).unwrap();
+            restate_reasons(&conn, note, section, &reasons).unwrap();
+        }
+        assert_eq!(structural, 6, "crag answers the six structural lines");
+        assert_eq!(
+            line_coverage(&conn, note, NOTE).unwrap(),
+            Some(LineCoverage {
+                lines_owed: 10,
+                lines_answered: 10,
+                checks: 3,
+                uncheckable: 1,
+            })
         );
     }
 

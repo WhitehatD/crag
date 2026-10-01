@@ -43,7 +43,8 @@ pub struct Section {
     pub lines: Vec<usize>,
 }
 
-fn is_heading(line: &str) -> bool {
+/// A markdown ATX heading: one to six `#` and then whitespace.
+pub fn is_heading(line: &str) -> bool {
     let t = line.trim_start();
     let hashes = t.chars().take_while(|&c| c == '#').count();
     (1..=6).contains(&hashes) && t[hashes..].starts_with(char::is_whitespace)

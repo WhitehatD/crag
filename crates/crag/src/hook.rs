@@ -1363,13 +1363,18 @@ fn prompt(
                         id: h.id,
                         project: h.project,
                         note_type: h.note_type,
-                        content: h.content,
                         score: h.score,
                         matched: h.matched,
                         terms: h.terms,
                         dated: h.dated,
                         superseded_by_newer: h.superseded_by_newer,
                         checks: Vec::new(),
+                        coverage: crag_core::instruction::site::line_coverage(
+                            &conn, h.id, &h.content,
+                        )
+                        .ok()
+                        .flatten(),
+                        content: h.content,
                     })
                     .collect()
             }
@@ -1448,15 +1453,19 @@ fn remembered(hits: &[Delivered], refreshed: bool) -> String {
     });
     for h in hits {
         let line = preview_line(h.id, h.project.as_deref(), &h.note_type, &h.content);
-        out.push_str(&match h.superseded_by_newer {
-            // `  [p/#id] …` becomes `  [p/#id] (older handoff — #n is current) …`.
-            Some(current) => line.replacen(
-                "] ",
-                &format!("] (older handoff — #{current} is current) "),
-                1,
-            ),
-            None => line,
-        });
+        // `  [p/#id] …` becomes `  [p/#id] coverage 12/14 · (older handoff —
+        // #n is current) …`, each part only when it applies.
+        let mut marks = String::new();
+        if let Some(c) = h.coverage {
+            marks.push_str(&format!(
+                "coverage {}/{} · ",
+                c.lines_answered, c.lines_owed
+            ));
+        }
+        if let Some(current) = h.superseded_by_newer {
+            marks.push_str(&format!("(older handoff — #{current} is current) "));
+        }
+        out.push_str(&line.replacen("] ", &format!("] {marks}"), 1));
         let mut verdicts = Vec::new();
         let mut owed = Vec::new();
         for c in &h.checks {
@@ -1692,6 +1701,10 @@ struct Delivered {
     superseded_by_newer: Option<i64>,
     #[serde(default)]
     checks: Vec<DeliveredCheck>,
+    /// How much of the story has been answered line by line through
+    /// `propose(source_id)`; absent for a note never proposed.
+    #[serde(default)]
+    coverage: Option<crag_core::instruction::site::LineCoverage>,
 }
 
 impl Delivered {
@@ -2270,6 +2283,7 @@ mod tests {
             dated: false,
             superseded_by_newer: None,
             checks: Vec::new(),
+            coverage: None,
         }
     }
 
@@ -2527,6 +2541,7 @@ mod tests {
             dated: false,
             superseded_by_newer: None,
             checks,
+            coverage: None,
         }
     }
 
@@ -2811,6 +2826,36 @@ mod tests {
         older.superseded_by_newer = None;
         older.dated = true;
         assert_eq!(older.rank(), 0.5);
+    }
+
+    #[test]
+    fn a_proposed_note_shows_its_coverage_after_its_id_and_a_never_proposed_one_nothing() {
+        let mut note = note_with(Vec::new());
+        assert_eq!(
+            remembered(std::slice::from_ref(&note), true),
+            "crag remembers:
+  [crag/#42] a note
+"
+        );
+        note.coverage = Some(crag_core::instruction::site::LineCoverage {
+            lines_owed: 14,
+            lines_answered: 12,
+            checks: 3,
+            uncheckable: 1,
+        });
+        assert_eq!(
+            remembered(std::slice::from_ref(&note), true),
+            "crag remembers:
+  [crag/#42] coverage 12/14 · a note
+"
+        );
+        note.superseded_by_newer = Some(77);
+        assert_eq!(
+            remembered(std::slice::from_ref(&note), true),
+            "crag remembers:
+  [crag/#42] coverage 12/14 · (older handoff — #77 is current) a note
+"
+        );
     }
 
     /// A loopback URL nothing listens on: bound, then released, so a connect

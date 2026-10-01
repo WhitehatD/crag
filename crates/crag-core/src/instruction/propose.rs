@@ -203,6 +203,48 @@ impl LineVerdict {
     }
 }
 
+/// Whether a line states nothing by its shape alone: blank, a markdown
+/// heading, a code-fence marker, or a bullet with no letters in it (`-`,
+/// `* * *`, `---`). crag gives such a line of a note the `structural` reason
+/// itself, so the agent answers only the lines that say something.
+pub fn is_structural(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() || crate::instruction::section::is_heading(t) {
+        return true;
+    }
+    if t.starts_with("```") || t.starts_with("~~~") {
+        return true;
+    }
+    let bullet = t.starts_with(['-', '*', '+']);
+    bullet && !t.chars().any(char::is_alphabetic)
+}
+
+/// The lines of `section` — absolute line numbers into `text` — that
+/// [`is_structural`] answers, ascending.
+pub fn structural_lines(section: &crate::instruction::section::Section, text: &str) -> Vec<usize> {
+    let all: Vec<&str> = text.lines().collect();
+    section
+        .lines
+        .iter()
+        .copied()
+        .filter(|&l| all.get(l - 1).is_some_and(|t| is_structural(t)))
+        .collect()
+}
+
+/// The structural lines of `section` that `given` has no verdict for — the
+/// ones crag answers `structural` itself. A line the agent answered keeps
+/// its answer, whatever it is.
+pub fn unanswered_structural(
+    section: &crate::instruction::section::Section,
+    text: &str,
+    given: &HashSet<usize>,
+) -> Vec<usize> {
+    structural_lines(section, text)
+        .into_iter()
+        .filter(|l| !given.contains(l))
+        .collect()
+}
+
 /// The lines whose verdict yields no check and says no accepted reason why.
 /// A section with any is refused whole, like one with a line missing.
 pub fn unexplained_lines(answered: &BTreeMap<usize, LineVerdict>) -> Vec<usize> {
@@ -236,6 +278,25 @@ mod tests {
 
     fn spec(json: &str) -> Spec {
         Spec::parse(json).unwrap()
+    }
+
+    #[test]
+    fn only_lines_that_state_nothing_by_their_shape_are_structural() {
+        for line in [
+            "", "   ", "# A", "### Deep", "```", "```rust", "~~~", "-", "---", "* * *", "+ 1.",
+        ] {
+            assert!(is_structural(line), "{line:?}");
+        }
+        for line in [
+            "#hashtag",
+            "- a bullet",
+            "* the cap is 3",
+            "plain prose",
+            "| a | b |",
+            "`x`",
+        ] {
+            assert!(!is_structural(line), "{line:?}");
+        }
     }
 
     #[test]
