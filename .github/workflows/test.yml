@@ -46,6 +46,18 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      - name: Build crag (no embedding model)
+        run: cargo build --release -p crag --no-default-features
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
+      - name: crag check (AGENTS.md's repo checks)
+        # Answers every repo check in .crag/checks.json against this checkout
+        # and exits 1 when a trusted one is stale or violated (THE-LOOP §8).
+        shell: bash
+        run: target/release/crag check --root .
+
       - name: Build (release profile, compile-only)
         # Full LTO release builds are what the release workflow ships; here we
         # only need to know the release profile compiles on every OS, not
