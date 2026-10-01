@@ -12,6 +12,10 @@
 //! asks its git-triggered checks, answers the previous session's `session`
 //! checks, and advances the watermark. Those writes need the same mutex every
 //! report does, so a hook cannot make them through a connection of its own.
+//!
+//! `/touch` is the post-tool hook's write path, for the same reason: it
+//! appends the call to the session's tool log and records the paths it
+//! touched in the working set.
 
 use anyhow::Result;
 use axum::extract::State;
@@ -102,6 +106,7 @@ pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
         )
         // Harness-internal, not one of the five — see the module doc.
         .route("/reconcile", post(reconcile))
+        .route("/touch", post(touch))
         .with_state(engine))
 }
 
@@ -764,6 +769,20 @@ async fn reconcile(
         write_status_block(&store, &app.write, &roots, &app.device, source_id);
     }
     Json(serde_json::json!({ "ok": true, "news": news, "broken": broken })).into_response()
+}
+
+/// `/touch`: record what one tool call left behind — the call in the
+/// session's tool log, each touched path in the working set — under the
+/// write mutex, in one transaction.
+async fn touch(
+    State(app): State<App>,
+    Json(body): Json<crag_core::session::Touch>,
+) -> impl IntoResponse {
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+    match crag_core::session::record_touch(&conn, &body) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => fail(e).into_response(),
+    }
 }
 
 /// THE-LOOP §6: write the status block for one `repo` source between its own
@@ -1581,6 +1600,44 @@ mod tests {
         .await;
         assert_eq!(submitted["ok"], true, "{submitted}");
         assert_eq!(submitted["section"], hash);
+    }
+
+    #[tokio::test]
+    async fn touch_records_the_call_and_the_working_set_under_the_daemons_writer() {
+        let Bed { app, db, .. } = bed("touch");
+        let resp = post(
+            &app,
+            "/touch",
+            serde_json::json!({
+                "session_id": "s",
+                "call": { "project": "crag", "tool": "Edit", "subject": "src/a.rs" },
+                "touched": [
+                    { "project": "crag", "path": "src/a.rs", "tool": "Edit" },
+                    { "project": null, "path": "", "tool": "Edit" }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(resp["ok"], true, "{resp}");
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let calls = crag_core::session::calls_of(&conn, "crag", "s").unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "Edit");
+        let rows: Vec<(Option<String>, String)> = conn
+            .prepare("SELECT project, path FROM working_set WHERE session_id = 's' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (Some("crag".to_string()), "src/a.rs".to_string()),
+                (None, String::new())
+            ]
+        );
     }
 
     #[tokio::test]

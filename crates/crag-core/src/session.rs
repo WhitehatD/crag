@@ -274,6 +274,73 @@ pub fn record_call(
     Ok(seq)
 }
 
+/// What one tool call left behind: the call itself, for the session's tool
+/// log, and what it touched, for the working set. The post-tool hook builds
+/// it; the daemon (or the hook itself, when no daemon answers) records it
+/// with [`record_touch`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Touch {
+    pub session_id: String,
+    /// The call, logged under `project` — `None` for a session whose calls
+    /// are not logged.
+    #[serde(default)]
+    pub call: Option<LoggedCall>,
+    #[serde(default)]
+    pub touched: Vec<Touched>,
+}
+
+/// One call as the tool log records it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LoggedCall {
+    #[serde(default)]
+    pub project: Option<String>,
+    pub tool: String,
+    #[serde(default)]
+    pub subject: Option<String>,
+}
+
+/// One `working_set` row: a repo-relative, forward-slash path the session
+/// touched, or `""` for a call that reached a project without a path.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Touched {
+    #[serde(default)]
+    pub project: Option<String>,
+    pub path: String,
+    pub tool: String,
+}
+
+impl Touch {
+    pub fn is_empty(&self) -> bool {
+        self.call.is_none() && self.touched.is_empty()
+    }
+}
+
+/// Record one [`Touch`] in one transaction: the call appended to the tool log
+/// ([`record_call`]), then one `working_set` row per touched path, all
+/// stamped now.
+pub fn record_touch(conn: &Connection, touch: &Touch) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    if let Some(call) = &touch.call {
+        record_call(
+            &tx,
+            &touch.session_id,
+            call.project.as_deref(),
+            &call.tool,
+            call.subject.as_deref(),
+        )?;
+    }
+    let now = utcnow_iso();
+    for t in &touch.touched {
+        tx.execute(
+            "INSERT INTO working_set (session_id, project, path, tool, touched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![touch.session_id, t.project, t.path, t.tool, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// The most recent session of `project` that is not `current` — the one whose
 /// last call was recorded latest.
 pub fn previous_session(conn: &Connection, project: &str, current: &str) -> Result<Option<String>> {
