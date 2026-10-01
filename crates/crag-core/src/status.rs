@@ -785,6 +785,29 @@ the daemon binds loopback only
     }
 
     #[test]
+    fn an_accepted_entry_leaves_the_unproven_group_and_says_a_person_trusted_it() {
+        // THE-LOOP §3: trust is raised by corroboration or by a person
+        // accepting. The block reads the trust column, so acceptance moves
+        // the line out of UNPROVEN the same way a corroboration would.
+        let (db, note) = answered_ledger("accepted");
+        let store = crate::store::Store::open_readonly(&db).unwrap();
+        let check = store.live_checks_for(note).unwrap()[0].id;
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        crate::corroborate::accept(&conn, check).unwrap();
+
+        let store = crate::store::Store::open_readonly(&db).unwrap();
+        let entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
+        assert_eq!(entries[0].trust, Trust::Trusted);
+        assert_eq!(group_of(&entries[0]), Group::Hidden, "holds, and trusted");
+        let block = render(&entries, "20:52", "abc1234");
+        assert!(!block.contains("UNPROVEN"), "{block}");
+        assert!(crate::corroborate::stored(&conn, check)
+            .unwrap()
+            .describe()
+            .starts_with("trusted by acceptance on "),);
+    }
+
+    #[test]
     fn a_check_never_asked_on_this_device_is_unproven_not_gone() {
         // Absence of asking is not evidence of absence.
         let (db, note) = answered_ledger("other-device");

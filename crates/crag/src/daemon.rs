@@ -1237,6 +1237,9 @@ async fn explain(State(app): State<App>, Json(body): Json<ExplainIn>) -> impl In
             "outcome": c.outcome(),
             "commit": c.commit(),
             "found": c.found(),
+            // One line a person reads: "trusted by acceptance on <date>" for
+            // an accepted check, the finding otherwise.
+            "says": c.describe(),
         });
     }
     Json(out).into_response()

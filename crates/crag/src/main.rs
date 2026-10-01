@@ -36,6 +36,15 @@ USAGE:
                                             columns, indexes, triggers), then
                                             VACUUM. Prints only, unless --write
     crag fingerprint --db <path>
+    crag accept    <check_id>... [--db <path>]
+    crag accept    --file <path> [--project <slug>] [--dry-run] [--db <path>]
+                                            A person accepts checks: they are
+                                            trusted from now on. --file lists
+                                            the unproven checks an instruction
+                                            file states and accepts them;
+                                            --dry-run only lists. Not an MCP
+                                            tool — an agent never accepts its
+                                            own checks
     crag daemon    --db <path> [--roots <file>] [--port N]
     crag init      [--db <path>]            Attach crag to this machine
     crag uninstall                          Detach it
@@ -68,6 +77,7 @@ fn main() -> Result<()> {
         Some("refresh") => refresh(&args[1..]),
         Some("repair") => repair(&args[1..]),
         Some("fingerprint") => fingerprint(&args[1..]),
+        Some("accept") => accept(&args[1..]),
         Some("init") => init(&args[1..]),
         Some("uninstall") => uninstall_all(),
         Some("harness") => harness_cmd(&args[1..]),
@@ -762,6 +772,188 @@ fn fingerprint(argv: &[String]) -> Result<()> {
         println!("{s}");
     }
     Ok(())
+}
+
+/// A person accepts checks — THE-LOOP §3: "trust is raised by corroboration
+/// or by a person accepting." `session` and `judged` checks have no other
+/// way in (§5).
+///
+/// An operator command and never an MCP tool: a person's act must not come
+/// through the agent's tool surface, where the agent would accept its own
+/// checks — the same reason `witnessed` is stamped by the harness and never
+/// claimed by the caller.
+///
+/// Writes `checks.trust` and one `corroborations` row per check; it appends
+/// nothing to any lane, so it is safe beside a running daemon.
+fn accept(argv: &[String]) -> Result<()> {
+    let db = flag(argv, "--db")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_db);
+    let file = flag(argv, "--file").map(PathBuf::from);
+    let project = flag(argv, "--project");
+    let dry_run = argv.iter().any(|a| a == "--dry-run");
+
+    let mut ids: Vec<i64> = Vec::new();
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--db" | "--file" | "--project" => {
+                it.next();
+            }
+            "--dry-run" => {}
+            other if other.starts_with("--") => bail!("unknown flag {other:?}"),
+            raw => ids.push(
+                raw.parse()
+                    .map_err(|_| anyhow::anyhow!("{raw:?} is not a check id"))?,
+            ),
+        }
+    }
+    if ids.is_empty() && file.is_none() {
+        bail!("nothing to accept: give check ids, or --file <instruction file>");
+    }
+    if !ids.is_empty() && file.is_some() {
+        bail!("give check ids or --file, not both");
+    }
+
+    let conn = rusqlite::Connection::open(&db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+
+    if let Some(file) = file {
+        let store = Store::open_readonly(&db)?;
+        let roots = DeviceRoots::load(default_roots_file(&db).as_deref());
+        let (project, path) = locate_instruction_file(&file, project, &store, &roots)?;
+        let Some(checks) = checks_stated_in(&store, &project, &path)? else {
+            bail!(
+                "{path} in project {project} has no note in {}: it has not been scanned",
+                db.display()
+            );
+        };
+        let unproven: Vec<_> = checks
+            .into_iter()
+            .filter(|c| c.trust != "trusted")
+            .collect();
+        println!("{path} ({project}) · {} unproven check(s)", unproven.len());
+        for c in &unproven {
+            println!("  #{:<5} {:<14} {}", c.id, c.kind.as_str(), c.asks);
+        }
+        if dry_run {
+            println!("dry run: nothing written");
+            return Ok(());
+        }
+        ids = unproven.iter().map(|c| c.id).collect();
+    }
+
+    let mut accepted = 0usize;
+    for id in ids {
+        match crag_core::corroborate::accept(&conn, id)? {
+            crag_core::corroborate::Acceptance::Accepted { at } => {
+                accepted += 1;
+                println!("#{id:<5} accepted — trusted by acceptance on {}", &at[..10]);
+            }
+            crag_core::corroborate::Acceptance::NoSuchCheck => {
+                println!("#{id:<5} refused — no check has this id");
+            }
+            crag_core::corroborate::Acceptance::Retired { at } => {
+                println!(
+                    "#{id:<5} refused — retired on {}, no longer asked",
+                    &at[..at.len().min(10)]
+                );
+            }
+        }
+    }
+    eprintln!("accepted {accepted} check(s) in {}", db.display());
+    Ok(())
+}
+
+/// The live checks an instruction file states, by the (project, repo-relative
+/// path) its note is keyed on; `None` when no note stands for that file.
+///
+/// The ONE place that knows how a file's note is found. Today the note is
+/// the `insights` row with `type = 'instruction_file'` and the path as its
+/// content ([`crag_core::notes::find_instruction_file`]); when the file's
+/// note is re-keyed, this is the function to repoint. Only checks that hold a
+/// site in the file count: a check on the note with no site is not stated
+/// anywhere in it.
+fn checks_stated_in(
+    store: &Store,
+    project: &str,
+    path: &str,
+) -> Result<Option<Vec<crag_core::store::Check>>> {
+    let Some(note) = crag_core::notes::find_instruction_file(store.conn(), project, path) else {
+        return Ok(None);
+    };
+    let sited: std::collections::HashSet<i64> =
+        crag_core::site::sites_for_note(store.conn(), note)?
+            .into_iter()
+            .map(|s| s.check_id)
+            .collect();
+    Ok(Some(
+        store
+            .live_checks_for(note)?
+            .into_iter()
+            .filter(|c| sited.contains(&c.id))
+            .collect(),
+    ))
+}
+
+/// `(project, repo-relative path)` for an instruction file named on the
+/// command line.
+///
+/// With `--project`, a relative path is taken as already repo-relative and
+/// an absolute one is made relative to the project's root on this device.
+/// Without it, the file's own repository names the project — the same
+/// resolution the hooks use — and the path is made relative to that root.
+fn locate_instruction_file(
+    file: &Path,
+    project: Option<String>,
+    store: &Store,
+    roots: &DeviceRoots,
+) -> Result<(String, String)> {
+    // Both sides in one spelling: Windows' `canonicalize` adds a verbatim
+    // prefix only to a path that exists.
+    let plain = |p: &Path| -> PathBuf {
+        let c = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        PathBuf::from(crag_core::identity::strip_verbatim(&c.to_string_lossy()))
+    };
+    let relative = |root: &Path, abs: &Path| -> Result<String> {
+        let (abs, root) = (plain(abs), plain(root));
+        let rel = abs
+            .strip_prefix(&root)
+            .map_err(|_| anyhow::anyhow!("{} is not inside {}", abs.display(), root.display()))?;
+        Ok(rel.to_string_lossy().replace('\\', "/"))
+    };
+    if let Some(project) = project {
+        if file.is_relative() {
+            return Ok((project, file.to_string_lossy().replace('\\', "/")));
+        }
+        let Some(root) = roots.resolve(store, &project) else {
+            bail!("project {project} has no root on this device");
+        };
+        let rel = relative(&root, file)?;
+        return Ok((project, rel));
+    }
+    let abs = if file.is_absolute() {
+        file.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(file)
+    };
+    let Some(parent) = abs.parent() else {
+        bail!("{} has no parent directory", abs.display());
+    };
+    let Some(root) = crag_core::identity::git_toplevel(parent) else {
+        bail!(
+            "{} is not inside a git repository; name the project with --project",
+            abs.display()
+        );
+    };
+    let Some(project) = hook::project_at(&root, store, roots) else {
+        bail!(
+            "{} is not a registered project; name it with --project",
+            root.display()
+        );
+    };
+    let rel = relative(&root, &abs)?;
+    Ok((project, rel))
 }
 
 /// Ask every readable check and APPEND what came back.
@@ -2035,6 +2227,158 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    /// A ledger with one instruction file's note holding two checks sited in
+    /// the file and one check on an ordinary note, all unproven.
+    fn accept_ledger(tag: &str) -> (PathBuf, i64, i64, i64) {
+        let (db, conn) = repair_ledger(&format!("accept-{tag}"));
+        const FILE: &str = "# Rules\nthe entry is bin/x.js\nnever write to /etc\n";
+        let note = crag_core::notes::note_for_instruction_file(&conn, "p", "AGENTS.md").unwrap();
+        let draft = |claim: &str, kind: Kind, spec: serde_json::Value| crag_core::CheckDraft {
+            claim: claim.into(),
+            kind,
+            spec: crag_core::spec::Spec(spec),
+            label: None,
+            reads: Vec::new(),
+        };
+        let a = crag_core::attach(
+            &conn,
+            note,
+            &draft(
+                "the entry is bin/x.js",
+                Kind::Path,
+                serde_json::json!({ "path": "bin/x.js", "project": "p" }),
+            ),
+            None,
+            &|_| None,
+            None,
+        )
+        .unwrap();
+        let b = crag_core::attach(
+            &conn,
+            note,
+            &draft(
+                "never write to /etc",
+                Kind::Session,
+                serde_json::json!({ "rule": "never", "call": { "tool": "Write", "matches": "^/etc" } }),
+            ),
+            None,
+            &|_| None,
+            None,
+        )
+        .unwrap();
+        let section = &crag_core::section::split(FILE)[0];
+        crag_core::site::restate(&conn, note, section, FILE, &[(a, 2), (b, 3)]).unwrap();
+        let elsewhere = seed_check(&conn);
+        (db, a, b, elsewhere)
+    }
+
+    fn trust_of(db: &Path, id: i64) -> String {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row("SELECT trust FROM checks WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn accepting_by_id_trusts_the_live_ones_and_refuses_the_rest() {
+        let (db, a, b, _) = accept_ledger("ids");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        crag_core::retire_check(&conn, b).unwrap();
+        drop(conn);
+
+        let db_s = db.to_string_lossy().to_string();
+        accept(&argv(&[
+            &a.to_string(),
+            &b.to_string(),
+            "999",
+            "--db",
+            &db_s,
+        ]))
+        .unwrap();
+
+        assert_eq!(trust_of(&db, a), "trusted");
+        assert_ne!(trust_of(&db, b), "trusted", "retired: refused, continued");
+        let stored =
+            crag_core::corroborate::stored(&rusqlite::Connection::open(&db).unwrap(), a).unwrap();
+        assert!(stored.describe().starts_with("trusted by acceptance on 20"));
+        assert_eq!(stored.outcome(), "accepted");
+    }
+
+    #[test]
+    fn accepting_a_file_takes_only_the_unproven_checks_it_states() {
+        let (db, a, b, elsewhere) = accept_ledger("file");
+        let store = Store::open_readonly(&db).unwrap();
+        let stated = checks_stated_in(&store, "p", "AGENTS.md").unwrap().unwrap();
+        let mut ids: Vec<i64> = stated.iter().map(|c| c.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![a, b], "the file's checks, not every check");
+        assert!(checks_stated_in(&store, "p", "CLAUDE.md")
+            .unwrap()
+            .is_none());
+        assert!(
+            checks_stated_in(&store, "q", "AGENTS.md")
+                .unwrap()
+                .is_none(),
+            "the same path in another project is another file"
+        );
+        drop(store);
+
+        let db_s = db.to_string_lossy().to_string();
+        accept(&argv(&[
+            "--file",
+            "AGENTS.md",
+            "--project",
+            "p",
+            "--dry-run",
+            "--db",
+            &db_s,
+        ]))
+        .unwrap();
+        assert_ne!(trust_of(&db, a), "trusted", "a dry run writes nothing");
+
+        accept(&argv(&[
+            "--file",
+            "AGENTS.md",
+            "--project",
+            "p",
+            "--db",
+            &db_s,
+        ]))
+        .unwrap();
+        assert_eq!(trust_of(&db, a), "trusted");
+        assert_eq!(
+            trust_of(&db, b),
+            "trusted",
+            "a session check is trusted only this way"
+        );
+        assert_ne!(
+            trust_of(&db, elsewhere),
+            "trusted",
+            "not stated in the file"
+        );
+    }
+
+    #[test]
+    fn accept_refuses_an_argv_that_names_nothing_or_both_things() {
+        let (db, a, ..) = accept_ledger("argv");
+        let db_s = db.to_string_lossy().to_string();
+        assert!(accept(&argv(&["--db", &db_s])).is_err());
+        assert!(accept(&argv(&[
+            "--db",
+            &db_s,
+            "--file",
+            "AGENTS.md",
+            &a.to_string()
+        ]))
+        .is_err());
+        assert!(accept(&argv(&["--db", &db_s, "not-a-number"])).is_err());
+        assert_ne!(trust_of(&db, a), "trusted");
     }
 
     #[test]
