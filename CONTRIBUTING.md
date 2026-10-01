@@ -68,6 +68,10 @@ migration** in `MIGRATIONS`:
    `Co-Authored-By:` trailer.
 5. Open a pull request against `master` saying what and why.
 
+## The `crag check` gate
+
+CI builds the binary and runs `crag check --root .` on Linux, Windows and macOS. It reads the committed `.crag/checks.json` — the checks `AGENTS.md`'s lines yielded, each a repository-relative path, a pattern or key read in it, and whether the check has earned trust — answers each against the pull request's checkout, and fails when a trusted check is stale (the line names something the tree no longer has) or violated (the tree does what the line forbids). Run it locally with `cargo run -p crag --no-default-features -- check --root .`. When it fails, the line it names in `AGENTS.md` and the tree disagree: fix whichever is wrong — edit the line, or restore what the change removed — and if the line itself changed, re-propose its section so crag rewrites `.crag/checks.json`; never edit that file by hand. A rule whose line was rewritten or deleted is no longer gated, an unproven check never fails the gate, and a `judged` or `session` check is never answered by it, so neither can fail CI.
+
 ## Code style
 
 - `rustfmt` decides formatting; clippy with `-D warnings` decides the rest.

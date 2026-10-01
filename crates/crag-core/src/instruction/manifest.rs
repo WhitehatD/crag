@@ -3,10 +3,16 @@
 //! The ledger lives on one machine. CI does not have it, and a pull request
 //! is exactly where a rule breaks — a PR can delete a path an instruction file
 //! names. So every file crag verifies also gets `.crag/checks.json`: the
-//! checks its lines yielded, each with the claim, the spec, the polarity, the
-//! line it is stated on and whether it earned trust. `crag check` reads that
-//! file anywhere the repository is — no ledger, no daemon — and answers every
-//! `repo` check (THE-LOOP §8: CI gates on `repo` checks only).
+//! `repo` checks its lines yielded, each with the claim, the spec, the
+//! polarity, the line it is stated on and whether it earned trust. `crag
+//! check` reads that file anywhere the repository is — no ledger, no daemon —
+//! and answers every entry (THE-LOOP §8: CI gates on `repo` checks only).
+//!
+//! The file is committed, so it holds only what a checkout can answer:
+//! repository-relative paths and the patterns, keys and polarity read in
+//! them. A machine check (an absolute path, a port, a URL, another
+//! repository), a session check and a judged check are left out — no device
+//! path, project name, lane or reading ever reaches it.
 //!
 //! The file is a projection of the ledger, rewritten whenever the status
 //! block is, and deterministic: identical checks produce identical bytes, so
@@ -162,9 +168,10 @@ pub fn read(root: &Path) -> Result<Manifest> {
 }
 
 /// Rewrite `instruction_path`'s entry in the repository's manifest from what
-/// the ledger said ([`crate::instruction::status::Snapshot`]). Other files' entries are
-/// kept as they are. The file is written only when its bytes change, and
-/// whole ([`crate::instruction::status::write_atomic`]).
+/// the ledger said ([`crate::instruction::status::Snapshot`]): its `repo`
+/// checks ([`Entry::is_repo`]), each spec without its `project` key. Other
+/// files' entries are kept as they are. The file is written only when its bytes
+/// change, and whole ([`crate::instruction::status::write_atomic`]).
 pub fn write(
     root: &Path,
     snapshot: &crate::instruction::status::Snapshot,
@@ -201,6 +208,7 @@ pub fn write(
                         == crate::instruction::status::Trust::Trusted,
                 })
         })
+        .filter(Entry::is_repo)
         .collect();
     entries.sort_by(|a, b| (a.line, &a.claim).cmp(&(b.line, &b.claim)));
 
@@ -392,5 +400,102 @@ mod tests {
         );
         let text = serde_json::to_string_pretty(&m).unwrap();
         assert_eq!(serde_json::from_str::<Manifest>(&text).unwrap(), m);
+    }
+
+    /// The manifest is committed: one ledger holding a repository check
+    /// beside machine, session and judged checks writes only the first, and
+    /// nothing in the file names this machine.
+    #[test]
+    fn a_manifest_written_from_a_ledger_carries_no_device_path() {
+        use crate::recall::{attach, CheckDraft};
+        use crate::spec::Spec;
+        let dir = std::env::temp_dir().join(format!("crag-manifest-ledger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let device_file = crate::paths::slash(dir.join("notes.txt"));
+        let device_dir = crate::paths::slash(&dir);
+        let drafts = [
+            (Kind::Path, serde_json::json!({ "path": "src/" })),
+            (Kind::Path, serde_json::json!({ "path": device_dir })),
+            (
+                Kind::FileContains,
+                serde_json::json!({ "path": device_file, "pattern": "x" }),
+            ),
+            (
+                Kind::ConfigKey,
+                serde_json::json!({ "path": "../elsewhere/Cargo.toml", "key": "package.name" }),
+            ),
+            (
+                Kind::Port,
+                serde_json::json!({ "host": "127.0.0.1", "port": 8786 }),
+            ),
+            (
+                Kind::Http,
+                serde_json::json!({ "url": "http://127.0.0.1:8786/health" }),
+            ),
+            (
+                Kind::Session,
+                serde_json::json!({ "rule": "never", "call": { "tool": "Bash", "matches": "rm -rf" } }),
+            ),
+            (Kind::Judged, serde_json::json!({ "every_days": 30 })),
+        ];
+        let text = format!(
+            "# One\n{}",
+            (0..drafts.len())
+                .map(|i| format!("- rule {i}\n"))
+                .collect::<String>()
+        );
+
+        let db = dir.join("engine.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let note = crate::source::find_or_create_repo(&conn, "widget", "AGENTS.md").unwrap();
+        let stated: Vec<(i64, usize)> = drafts
+            .iter()
+            .enumerate()
+            .map(|(i, (kind, spec))| {
+                let draft = CheckDraft {
+                    claim: format!("rule {i}"),
+                    kind: *kind,
+                    spec: Spec(spec.clone()),
+                    label: None,
+                    reads: vec!["the rule's own subject".into()],
+                };
+                (attach(&conn, note, &draft, &|_| None, None).unwrap(), i + 2)
+            })
+            .collect();
+        let section = &crate::instruction::section::split(&text)[0];
+        crate::instruction::site::restate(&conn, note, section, &text, &stated).unwrap();
+
+        let store = crate::store::Store::open_readonly(&db).unwrap();
+        let snapshot = crate::instruction::status::snapshot(&store, note, "dev").unwrap();
+        write(&dir, &snapshot, "AGENTS.md", &text).unwrap();
+
+        let written = std::fs::read_to_string(dir.join(PATH)).unwrap();
+        let m: Manifest = serde_json::from_str(&written).unwrap();
+        let kept = &m.files["AGENTS.md"];
+        assert_eq!(kept.len(), 1, "{written}");
+        assert_eq!(kept[0].spec, serde_json::json!({ "path": "src/" }));
+        assert!(
+            !written.contains(&device_dir) && !written.contains("widget"),
+            "{written}"
+        );
+        // No string anywhere in the file is an absolute path.
+        fn strings(v: &serde_json::Value, out: &mut Vec<String>) {
+            match v {
+                serde_json::Value::String(s) => out.push(s.clone()),
+                serde_json::Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
+                serde_json::Value::Object(o) => o.values().for_each(|v| strings(v, out)),
+                _ => {}
+            }
+        }
+        let mut all = Vec::new();
+        strings(&serde_json::from_str(&written).unwrap(), &mut all);
+        for s in &all {
+            let b = s.as_bytes();
+            let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+            assert!(!s.starts_with('/') && !drive, "{s:?} in {written}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -41,8 +41,12 @@ assets/*
 # `crag compile --target agents-md` as sibling output. Not source.
 .agents/
 
-# crag global cache (written to ~/.claude/crag/ but guard here too)
-.crag/
+# .crag/ is per checkout: `lane` is this checkout's identity token, and
+# `.gitignore` and the write temporaries are the daemon's own. checks.json
+# is the exception: the repo checks AGENTS.md yielded, committed so CI's
+# `crag check` can answer them.
+.crag/*
+!.crag/checks.json
 
 # Backup files created by crag tooling (compile --force, etc.)
 *.bak.*
