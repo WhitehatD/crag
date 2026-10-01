@@ -2532,16 +2532,14 @@ mod tests {
         assert_eq!(trust, "trusted");
     }
 
-    #[tokio::test]
-    async fn a_check_with_no_commit_history_stays_unproven() {
-        // No git repo behind the fixture at all -- corroborate() must decline
-        // rather than guess, and the default `local` trust must never be
-        // read as `trusted` by anything downstream.
+    /// The trust a check `propose` admits on line 2 of the fixture with
+    /// `pattern`, in a directory with no git history to corroborate against.
+    async fn trust_of_a_check_admitted_with_no_history(tag: &str, pattern: &str) -> String {
         let ProposeBed {
             app,
             db,
             section_hash,
-        } = propose_bed("corroborate-none", agents_md_fixture()).await;
+        } = propose_bed(tag, agents_md_fixture()).await;
         let resp = post(
             &app,
             "/propose",
@@ -2550,9 +2548,9 @@ mod tests {
                 "verdicts": [
                     { "line": 1 },
                     { "line": 2, "checks": [{
-                        "claim": "AGENTS.md contains the heading # One",
+                        "claim": format!("AGENTS.md contains {pattern}"),
                         "kind": "file_contains",
-                        "spec": { "path": "AGENTS.md", "pattern": "# One" }
+                        "spec": { "path": "AGENTS.md", "pattern": pattern }
                     }]},
                     { "line": 3 }
                 ]
@@ -2560,17 +2558,30 @@ mod tests {
         )
         .await;
         let check_id = resp["admitted"][0]["check_id"].as_i64().unwrap();
-
-        // propose_bed's fixture directory is never git-initialised, so there
-        // is no history to corroborate against -- this is the graceful
-        // decline path, not a bug in the test's own setup.
         let conn = rusqlite::Connection::open(&db).unwrap();
-        let trust: String = conn
-            .query_row("SELECT trust FROM checks WHERE id = ?1", [check_id], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_ne!(trust, "trusted");
+        conn.query_row("SELECT trust FROM checks WHERE id = ?1", [check_id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_check_whose_birth_read_holds_is_trusted_with_no_history() {
+        // propose_bed's fixture is never git-initialised, so corroboration
+        // declines; the birth read is a measured reading that holds, and that
+        // alone raises trust.
+        assert_eq!(
+            trust_of_a_check_admitted_with_no_history("birth-holds", "# One").await,
+            "trusted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_check_that_never_held_with_no_history_stays_unproven() {
+        assert_eq!(
+            trust_of_a_check_admitted_with_no_history("birth-fails", "# Nowhere").await,
+            "unproven"
+        );
     }
 
     #[tokio::test]
@@ -3227,8 +3238,8 @@ crag · 0 rules
         assert!(
             std::fs::read_to_string(&agents_md)
                 .unwrap()
-                .contains("AGENTS.md exists"),
-            "the block shows the live check"
+                .contains("crag · 1 rules · 1 hold"),
+            "the block counts the live check"
         );
 
         let resp = post(&app, "/retire", serde_json::json!({ "check_id": check_id })).await;

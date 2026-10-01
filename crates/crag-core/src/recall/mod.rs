@@ -275,7 +275,7 @@ pub fn attach(
         "INSERT INTO checks (insight_id, label, asks, proposition_fp, kind, spec_json,
                              reads_json, substrate_fp, host_scope, authored_by, trust,
                              replaces_check_id, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'agent', 'local', ?10, ?11, ?11)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'agent', ?10, ?11, ?12, ?12)",
         params![
             source_id,
             label,
@@ -286,6 +286,7 @@ pub fn attach(
             serde_json::to_string(&reads)?,
             substrate_fp,
             host_scope.as_str(),
+            crate::store::record::trust_at_birth(&spec),
             replaces,
             now,
         ],

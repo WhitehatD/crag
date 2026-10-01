@@ -39,6 +39,7 @@ const MIGRATIONS: &[Migration] = &[
     (2, "holds", holds),
     (3, "embeddings", embeddings),
     (4, "lane_device_index", lane_device_index),
+    (5, "trust_from_history", trust_from_history),
 ];
 
 /// Every row of `insights` is a source with an origin. A note is a `ledger`
@@ -72,6 +73,93 @@ fn lane_device_index(conn: &Connection) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_check_lanes_check_device
              ON check_lanes (check_id, device_id);",
     )?;
+    Ok(())
+}
+
+/// `checks.trust` recomputed under the one trust rule
+/// ([`crate::store::record::raise_trust_if_held`]) from every result already
+/// recorded: a live check is `trusted` when any MEASURED result in any of its
+/// lanes gives the verdict HOLDS, when it is a prohibition, or when it was
+/// already trusted (a corroboration that held, or an acceptance). Every other
+/// check — and every value an older engine wrote, `local` among them — is
+/// `unproven`. Reported answers raise nothing.
+fn trust_from_history(conn: &Connection) -> Result<()> {
+    use crate::reply::{Outcome, PreviousResult, State};
+    use crate::spec::{Expect, Kind, Spec};
+    use crate::store::record::{TRUSTED, UNPROVEN};
+    use crate::verdict::{verdict, Verdict};
+
+    conn.execute(
+        "UPDATE checks SET trust = ?1 WHERE trust != ?2",
+        [UNPROVEN, TRUSTED],
+    )?;
+
+    let mut live: std::collections::HashMap<i64, (Kind, Spec)> = Default::default();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, spec_json FROM checks
+              WHERE retired_at IS NULL AND trust != ?1",
+        )?;
+        let rows = stmt.query_map([TRUSTED], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, kind, spec) = row?;
+            if let (Some(kind), Ok(spec)) = (Kind::parse(&kind), Spec::parse(&spec)) {
+                live.insert(id, (kind, spec));
+            }
+        }
+    }
+
+    let mut trusted: std::collections::BTreeSet<i64> = live
+        .iter()
+        .filter(|(_, (_, spec))| spec.expect() == Expect::Absent)
+        .map(|(id, _)| *id)
+        .collect();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT l.check_id, r.outcome, r.reply, r.state, r.holds
+               FROM check_results r JOIN check_lanes l ON l.id = r.check_lane_id
+              WHERE r.grade = 'measured'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<bool>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (check_id, outcome, reply, state, holds) = row?;
+            if trusted.contains(&check_id) {
+                continue;
+            }
+            let (Some((kind, spec)), Some(outcome)) =
+                (live.get(&check_id), Outcome::parse(&outcome))
+            else {
+                continue;
+            };
+            let reading = PreviousResult {
+                outcome,
+                reply,
+                holds,
+            };
+            if verdict(*kind, spec, Some(&reading), State::parse(&state)) == Verdict::Holds {
+                trusted.insert(check_id);
+            }
+        }
+    }
+
+    let mut raise = conn.prepare("UPDATE checks SET trust = ?1 WHERE id = ?2")?;
+    for id in trusted {
+        raise.execute(rusqlite::params![TRUSTED, id])?;
+    }
     Ok(())
 }
 
@@ -222,7 +310,7 @@ CREATE TABLE IF NOT EXISTS checks (
     substrate_fp      TEXT,
     host_scope        TEXT    NOT NULL DEFAULT 'portable',
     authored_by       TEXT    NOT NULL DEFAULT 'agent',
-    trust             TEXT    NOT NULL DEFAULT 'local',
+    trust             TEXT    NOT NULL DEFAULT 'unproven',
     replaces_check_id INTEGER,
     retired_at        TEXT,
     created_at        TEXT    NOT NULL,
@@ -757,12 +845,26 @@ mod tests {
             "SELECT COUNT(*) FROM insights WHERE type = 'instruction_file'",
         ];
         let before = queries.map(|q| count(&conn, q));
+        let trust_counts = |conn: &Connection| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT trust, COUNT(*) FROM checks WHERE retired_at IS NULL
+                      GROUP BY trust ORDER BY trust",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        eprintln!("live checks by trust before: {:?}", trust_counts(&conn));
         eprintln!("user_version before: {}", user_version(&conn).unwrap());
         for (q, n) in queries.iter().zip(before) {
             eprintln!("before  {n:>8}  {q}");
         }
         ensure(&conn).unwrap();
         let after = queries.map(|q| count(&conn, q));
+        eprintln!("live checks by trust after:  {:?}", trust_counts(&conn));
         eprintln!("user_version after:  {}", user_version(&conn).unwrap());
         for (q, n) in queries.iter().zip(after) {
             eprintln!("after   {n:>8}  {q}");
@@ -832,6 +934,91 @@ mod tests {
                 .filter(|c| *c == "holds")
                 .count(),
             1
+        );
+    }
+
+    /// A ledger at version 4 whose checks carry the trust an older engine
+    /// wrote, each with the history the trust migration reads.
+    fn version_four_with_history() -> Connection {
+        let conn = version_zero_ledger();
+        migrate(&conn, &MIGRATIONS[..4]).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 4);
+        conn.execute_batch(
+            r#"INSERT INTO insights (id, project, type, content, status, created_at, updated_at)
+             VALUES (1, 'crag', 'decision', 'a note', 'active', 't', 't');
+             INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
+                                 reads_json, trust, retired_at, created_at, updated_at)
+             VALUES
+               (1, 1, 'held then gone', 'a', 'f1', 'file_contains',
+                '{"path":"a.rs","pattern":"x"}', '[]', 'local', NULL, 't', 't'),
+               (2, 1, 'never held', 'b', 'f2', 'path',
+                '{"path":"b/"}', '[]', 'local', NULL, 't', 't'),
+               (3, 1, 'reported only', 'c', 'f3', 'judged',
+                '{}', '["src/"]', 'local', NULL, 't', 't'),
+               (4, 1, 'prohibition never read', 'd', 'f4', 'path',
+                '{"path":"pages/api/","expect":"absent"}', '[]', 'local', NULL, 't', 't'),
+               (5, 1, 'corroborated, no results', 'e', 'f5', 'path',
+                '{"path":"e/"}', '[]', 'trusted', NULL, 't', 't'),
+               (6, 1, 'retired, held once', 'f', 'f6', 'path',
+                '{"path":"f/"}', '[]', 'local', 't', 't', 't'),
+               (7, 1, 'held on a second lane', 'g', 'f7', 'path',
+                '{"path":"g/"}', '[]', 'local', NULL, 't', 't');
+             INSERT INTO check_lanes (id, check_id, device_id, binding_desc, created_at)
+             VALUES (11, 1, 'dev', 'b', 't'), (12, 2, 'dev', 'b', 't'),
+                    (13, 3, 'dev', 'b', 't'), (16, 6, 'dev', 'b', 't'),
+                    (17, 7, 'dev', 'b', 't'), (27, 7, 'other', 'b', 't');
+             INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, holds, ran_at)
+             VALUES (11, 1, 'REPLY', 'x here', 'first_look', 'measured', NULL, 't1'),
+                    (11, 2, 'ABSENT', NULL, 'gone', 'measured', NULL, 't2'),
+                    (12, 1, 'ABSENT', NULL, 'gone', 'measured', NULL, 't1'),
+                    (13, 1, 'REPLY', 'yes', 'first_look', 'reported', 1, 't1'),
+                    (16, 1, 'REPLY', 'directory', 'first_look', 'measured', NULL, 't1'),
+                    (17, 1, 'ABSENT', NULL, 'gone', 'measured', NULL, 't1'),
+                    (27, 1, 'REPLY', 'directory', 'first_look', 'measured', NULL, 't1');"#,
+        )
+        .unwrap();
+        conn
+    }
+
+    fn trust(conn: &Connection, id: i64) -> String {
+        conn.query_row("SELECT trust FROM checks WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn the_trust_migration_trusts_what_a_measured_reading_ever_saw_hold() {
+        let conn = version_four_with_history();
+        let results = count(&conn, "SELECT COUNT(*) FROM check_results");
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), latest());
+
+        assert_eq!(trust(&conn, 1), "trusted", "held once, gone since");
+        assert_eq!(trust(&conn, 2), "unproven", "never held");
+        assert_eq!(
+            trust(&conn, 3),
+            "unproven",
+            "a reported answer raises nothing"
+        );
+        assert_eq!(
+            trust(&conn, 4),
+            "trusted",
+            "a prohibition is trusted at birth"
+        );
+        assert_eq!(trust(&conn, 5), "trusted", "trust already granted stays");
+        assert_eq!(
+            trust(&conn, 6),
+            "unproven",
+            "a retired check is only renamed"
+        );
+        assert_eq!(trust(&conn, 7), "trusted", "a hold in any lane counts");
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM checks WHERE trust = 'local'"),
+            0
+        );
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM check_results"),
+            results,
+            "results are read, never written"
         );
     }
 

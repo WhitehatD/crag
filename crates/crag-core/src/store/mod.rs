@@ -33,9 +33,10 @@ pub struct Check {
     /// What the answer depends on. `reads[0]` is the repository or project
     /// reference for a repo-level check; the tail is its narrowing.
     pub reads: Vec<String>,
-    /// `"trusted"` once Corroborate has found this check held when its rule
-    /// was written, or a person has accepted it. Every other value means
-    /// unproven: trust is earned, never assigned by default.
+    /// `"trusted"` once a reading crag took held — at birth, at the commit
+    /// its line was written in, or since — or from birth for a prohibition
+    /// ([`crate::store::record::raise_trust_if_held`]). `"unproven"`
+    /// otherwise.
     pub trust: String,
 }
 
