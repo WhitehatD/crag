@@ -417,7 +417,7 @@ fn try_run(
     let caller = caller_of(harness, &incoming);
     let context = match event {
         Event::SessionStart => {
-            session_start(&store, &here, &caller, incoming.session_id.is_some())?
+            session_start(db, &store, &here, &caller, incoming.session_id.is_some())?
         }
         Event::Prompt => prompt(&store, &here, &caller, incoming.prompt.as_deref())?,
         Event::PostTool => {
@@ -565,6 +565,7 @@ fn repos_to_reconcile(store: &Store, here: &Standing) -> Result<Vec<Reconciled>>
 /// What moved since this checkout was last looked at, which questions might
 /// care, and how the previous session kept its rules.
 fn session_start(
+    db: &Path,
     store: &Store,
     here: &Standing,
     caller: &crag_core::Session,
@@ -580,7 +581,78 @@ fn session_start(
         ended: false,
     });
     let mut out = reconcile_digest(store, here, caller, session.as_ref())?;
-    out.push_str(&questions_digest(store, here)?);
+    let asked = questions(store, here)?;
+    out.push_str(&questions_text(&asked));
+    let already: Vec<i64> = asked.iter().map(|(id, _)| *id).collect();
+    out.push_str(&sweep_digest(db, store, here, &already)?);
+    Ok(out)
+}
+
+/// The most checks a session start lists to prove or kill.
+const SWEEP_AT_START: usize = 5;
+
+/// Days a check listed by a session start's sweep is not listed again.
+const SWEEP_QUIET_DAYS: u64 = 7;
+
+/// The checks of the projects being stood in that need proving or killing
+/// ([`Store::sweep`]) — the ones a recall rarely delivers otherwise — oldest
+/// first, at most [`SWEEP_AT_START`], none listed by a session start in the
+/// last [`SWEEP_QUIET_DAYS`] days and none `already` asked above it:
+///
+/// ```text
+/// crag: N check(s) of this project need proving or killing (K shown):
+///   unproven: <claim> — <found> · fix the check (save source_id=<sid>, replaces=<id>) or retire(<id>)
+///   unanswered: <claim> — answer with report(<id>, reply, holds) or retire(<id>)
+/// ```
+///
+/// N counts every check that needs it, K those listed. Each listed check is
+/// stamped in `sweep_shown`. Empty when nothing is listed.
+fn sweep_digest(db: &Path, store: &Store, here: &Standing, already: &[i64]) -> Result<String> {
+    let all = store.sweep(&here.projects())?;
+    let quiet_since = crag_core::store::record::utc_iso_days_ago(SWEEP_QUIET_DAYS);
+    let listed: Vec<(i64, String)> = all
+        .iter()
+        .filter(|s| !already.contains(&s.delivery.check.id))
+        .filter(|s| s.shown_at.as_deref().is_none_or(|at| *at < *quiet_since))
+        .take(SWEEP_AT_START)
+        .map(|s| {
+            let c = &s.delivery.check;
+            // Kept together so a kind that joins either side moves with them.
+            let line = match c.kind {
+                crag_core::Kind::CommandOutput | crag_core::Kind::Judged => {
+                    unanswered_line(c.id, &c.asks)
+                }
+                _ => unproven_line(
+                    c.source_id,
+                    c.id,
+                    &c.asks,
+                    s.delivery.latest.as_ref().and_then(|l| l.found.as_deref()),
+                ),
+            };
+            (c.id, line)
+        })
+        .collect();
+    if listed.is_empty() {
+        return Ok(String::new());
+    }
+    let conn = rusqlite::Connection::open(db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let now = crag_core::store::record::utcnow_iso();
+    for (id, _) in &listed {
+        conn.execute(
+            "INSERT INTO sweep_shown (check_id, shown_at) VALUES (?1, ?2)
+             ON CONFLICT(check_id) DO UPDATE SET shown_at = excluded.shown_at",
+            rusqlite::params![id, now],
+        )?;
+    }
+    let mut out = format!(
+        "crag: {} check(s) of this project need proving or killing ({} shown):\n",
+        all.len(),
+        listed.len()
+    );
+    for (_, line) in listed {
+        out.push_str(&format!("  {line}\n"));
+    }
     Ok(out)
 }
 
@@ -827,8 +899,9 @@ fn broken_rules_digest(broken: &[(i64, String, String)]) -> String {
 /// Delivered at session start and never per prompt (THE-LOOP §4), at most
 /// [`QUESTIONS_AT_START`] of them, each with its ways out. Only a question
 /// hanging off a note of a project the agent is standing in is delivered.
-/// Never-answered questions come first, oldest first.
-fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
+/// Never-answered questions come first, oldest first. Each line comes with
+/// its check id, so the sweep after it does not list the same check twice.
+fn questions(store: &Store, here: &Standing) -> Result<Vec<(i64, String)>> {
     let projects = here.projects();
     let now = std::time::SystemTime::now();
     let mut never: Vec<(i64, String)> = Vec::new();
@@ -872,14 +945,27 @@ fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
     never.sort_by_key(|(id, _)| *id);
     let lines = never
         .iter()
-        .map(|(id, claim)| unanswered_line(*id, claim))
+        .map(|(id, claim)| (*id, unanswered_line(*id, claim)))
         .chain(owed.iter().map(|(id, claim, why)| {
-            format!("due: {claim} — {why} · answer with report({id}, reply, holds) or retire({id})")
+            (
+                *id,
+                format!(
+                    "due: {claim} — {why} · answer with report({id}, reply, holds) or retire({id})"
+                ),
+            )
         }));
-    Ok(lines
-        .take(QUESTIONS_AT_START)
-        .map(|l| format!("crag: {l}\n"))
-        .collect())
+    Ok(lines.take(QUESTIONS_AT_START).collect())
+}
+
+/// [`questions`]' text: one `crag: <line>` per question.
+fn questions_text(asked: &[(i64, String)]) -> String {
+    asked.iter().map(|(_, l)| format!("crag: {l}\n")).collect()
+}
+
+/// [`questions`] as session start prints them.
+#[cfg(test)]
+fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
+    Ok(questions_text(&questions(store, here)?))
 }
 
 /// How many questions a session start delivers.
@@ -1392,12 +1478,22 @@ fn prove_or_kill(source_id: i64, c: &DeliveredCheck) -> Option<String> {
     if c.trusted {
         return None;
     }
-    let found = c.found.as_deref().unwrap_or("not read yet");
-    Some(format!(
-        "unproven: {} — {found} · fix the check (save source_id={source_id}, replaces={}) \
-         or retire({})",
-        c.claim, c.check_id, c.check_id
+    Some(unproven_line(
+        source_id,
+        c.check_id,
+        &c.claim,
+        c.found.as_deref(),
     ))
+}
+
+/// The line for a check crag reads that it never saw hold; `found` is its
+/// latest reading in one line, `None` when it has none.
+fn unproven_line(source_id: i64, check_id: i64, claim: &str, found: Option<&str>) -> String {
+    let found = found.unwrap_or("not read yet");
+    format!(
+        "unproven: {claim} — {found} · fix the check (save source_id={source_id}, \
+         replaces={check_id}) or retire({check_id})"
+    )
 }
 
 /// The line for a question only the agent answers that nobody has answered.
@@ -2372,6 +2468,110 @@ mod tests {
         let mut never = stale(1, "2026-09-12");
         never.trusted = false;
         assert!(dated_line(&[never]).is_none());
+    }
+
+    /// A note under `project` with one `path` check crag reads, never seen
+    /// to hold, and never read.
+    fn author_unproven_check(db: &Path, project: &str, claim: &str) -> (i64, i64) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let saved =
+            crag_core::recall::save_note(&conn, "a story", Some(project), "decision", None, None)
+                .unwrap();
+        let draft = crag_core::recall::CheckDraft {
+            claim: claim.to_string(),
+            kind: crag_core::Kind::Path,
+            spec: crag_core::spec::Spec(serde_json::json!({ "path": format!("/nowhere/{claim}") })),
+            label: None,
+            reads: Vec::new(),
+        };
+        let id = crag_core::recall::attach(&conn, saved, &draft, &|_| None, None).unwrap();
+        (saved, id)
+    }
+
+    fn sweep_of(db: &Path, project: &str, already: &[i64]) -> String {
+        let store = Store::open_readonly(db).unwrap();
+        sweep_digest(db, &store, &standing_for(project), already).unwrap()
+    }
+
+    #[test]
+    fn the_sweep_lists_five_oldest_with_the_prompt_hooks_exits_and_marks_them_shown() {
+        let db = never_answered_ledger("sweep-cap");
+        let mut checks = Vec::new();
+        for i in 0..4 {
+            checks.push(author_unproven_check(&db, "crag", &format!("p{i}")));
+        }
+        let asked = author_unanswered_check(&db, Some("crag"), "is it fine?");
+        let late = author_unproven_check(&db, "crag", "p5");
+        let out = sweep_of(&db, "crag", &[]);
+        let unproven = |(sid, id): (i64, i64), claim: &str| {
+            format!(
+                "  unproven: {claim} — not read yet · fix the check (save source_id={sid}, \
+                 replaces={id}) or retire({id})\n"
+            )
+        };
+        let mut want =
+            "crag: 6 check(s) of this project need proving or killing (5 shown):\n".to_string();
+        for (i, c) in checks.iter().enumerate() {
+            want.push_str(&unproven(*c, &format!("p{i}")));
+        }
+        want.push_str(&format!(
+            "  unanswered: is it fine? — answer with report({asked}, reply, holds) or \
+             retire({asked})\n"
+        ));
+        assert_eq!(out, want);
+
+        // Shown: within the week only the one not listed is listed.
+        assert_eq!(
+            sweep_of(&db, "crag", &[]),
+            format!(
+                "crag: 6 check(s) of this project need proving or killing (1 shown):\n{}",
+                unproven(late, "p5")
+            )
+        );
+        assert_eq!(sweep_of(&db, "crag", &[]), "", "everything was shown");
+
+        // A week on, they come back, oldest first.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE sweep_shown SET shown_at = ?1",
+                [crag_core::store::record::utc_iso_days_ago(8)],
+            )
+            .unwrap();
+        assert!(sweep_of(&db, "crag", &[]).contains("(5 shown)"));
+    }
+
+    #[test]
+    fn the_sweep_skips_a_question_already_asked_and_another_projects_checks() {
+        let db = never_answered_ledger("sweep-scope");
+        let asked = author_unanswered_check(&db, Some("crag"), "is it fine?");
+        author_unproven_check(&db, "leyoda", "elsewhere");
+        assert_eq!(sweep_of(&db, "crag", &[asked]), "");
+        assert_eq!(sweep_of(&db, "nothing", &[]), "");
+        let n: i64 = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sweep_shown", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "nothing listed, nothing marked");
+    }
+
+    #[test]
+    fn the_sweep_drops_a_check_once_it_holds_or_is_answered() {
+        let db = never_answered_ledger("sweep-proved");
+        let (_, held) = author_unproven_check(&db, "crag", "held");
+        let asked = author_unanswered_check(&db, Some("crag"), "is it fine?");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("UPDATE checks SET trust = 'trusted' WHERE id = ?1", [held])
+            .unwrap();
+        let lane = crag_core::lane_for(&conn, asked, "dev").unwrap();
+        conn.execute(
+            "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)
+             VALUES (?1, 1, 'found', 'yes', 'first', 'reported', '2026-09-01T00:00:00+00:00')",
+            [lane],
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(sweep_of(&db, "crag", &[]), "");
     }
 
     #[test]
