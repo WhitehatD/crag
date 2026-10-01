@@ -219,39 +219,40 @@ impl Harness {
                 mcp_format: McpFormat::Toml,
                 mcp_key: &["mcp_servers", "crag"],
                 shape: Shape::Matcher,
-                // Codex shares Claude Code's SessionStart/UserPromptSubmit/
-                // PostToolUse names, checked against OpenAI's own hook docs.
-                // The fourth is not a rename: Codex's documented lifecycle
-                // hooks are SessionStart, Stop, PreCompact/PostCompact,
-                // Interrupt — there is no whole-session-close event at all.
-                // Codex's `Stop` is turn-scoped (fires every turn, grouped
-                // with PostToolUse/UserPromptSubmit in the docs' own scope
-                // table) — the same relationship Claude Code has between its
-                // OWN separate per-turn `Stop` and whole-session `SessionEnd`
-                // hooks. Mapping crag's session-end moment onto it would not
-                // be a rename, it would change WHEN the moment fires: every
-                // turn instead of never. `None` here is `NoSuchMoment`, not
-                // a gap to fill later.
+                // All four names are Claude Code's, checked against OpenAI's
+                // hook docs (learn.chatgpt.com/docs/hooks, read 2026-10-01):
+                // SessionStart, UserPromptSubmit, PostToolUse, and a
+                // whole-session SessionEnd that fires when a conversation is
+                // archived or deleted, when Codex closes, or after thirty
+                // idle minutes — never for a subagent. Codex's per-turn
+                // `Stop` is a different moment and is not mapped.
                 event_keys: [
                     Some("SessionStart"),
                     Some("UserPromptSubmit"),
                     Some("PostToolUse"),
-                    None,
+                    Some("SessionEnd"),
                 ],
                 reply_at_start: Reply::Text,
                 reply_elsewhere: Reply::Text,
                 session_id_at: &["session_id", "conversation_id"],
                 cwd_at: &["cwd"],
+                // Codex edits through `apply_patch`, whose patch text rides
+                // in `tool_input.command` and names its files on header
+                // lines; `normalize` reads those for that tool (see
+                // `apply_patch_paths`). `file_path` covers any other tool
+                // that names its file in a field.
                 touched_at: &["tool_input.file_path"],
                 prompt_at: &["prompt"],
                 tool_at: &["tool_name", "hook_event_name"],
-                // Not confirmed to carry a project argument on an MCP call —
-                // empty means "not known to", not "never will".
-                project_at: &[],
-                // Codex's post-tool payload is not understood yet: nothing
-                // is logged rather than a shape being guessed.
-                command_at: &[],
-                arguments_at: &[],
+                // An MCP call's arguments ride in `tool_input` like every
+                // other tool's, so a `project` argument is one level deep.
+                project_at: &["tool_input.project"],
+                // `Bash`'s command line is `tool_input.command`; so is
+                // `apply_patch`'s patch text, which `normalize` replaces with
+                // the files it touches. Every tool call reaches PostToolUse,
+                // so the tool log is whole.
+                command_at: &["tool_input.command"],
+                arguments_at: &["tool_input"],
                 detect_by: &["turn_id"],
             },
             Harness::Cursor => Dialect {
@@ -458,15 +459,40 @@ pub fn detect_from_payload(v: &Value) -> Harness {
 /// the session it was supposed to help.
 pub fn normalize(harness: Harness, v: &Value) -> Incoming {
     let d = harness.dialect();
-    let touched: Vec<PathBuf> = first(v, d.touched_at)
-        .map(PathBuf::from)
-        .into_iter()
-        .collect();
     let tool = first(v, d.tool_at);
+    let cwd = first(v, d.cwd_at).map(PathBuf::from);
+    // `apply_patch` names its files inside the patch text rather than in a
+    // field, so the text is read for them: every file of a multi-file patch,
+    // joined onto the payload's cwd when written relative.
+    let patched: Option<Vec<String>> = tool
+        .as_deref()
+        .filter(|t| *t == APPLY_PATCH)
+        .and_then(|_| first(v, d.command_at))
+        .map(|text| apply_patch_paths(&text));
+    let touched: Vec<PathBuf> = match &patched {
+        Some(paths) => paths
+            .iter()
+            .map(|p| match &cwd {
+                Some(cwd) if Path::new(p).is_relative() => cwd.join(p),
+                _ => PathBuf::from(p),
+            })
+            .collect(),
+        None => first(v, d.touched_at)
+            .map(PathBuf::from)
+            .into_iter()
+            .collect(),
+    };
     let call = match (d.arguments_at.iter().find_map(|f| raw_at(v, f)), &tool) {
         (Some(arguments), Some(tool)) => Some(LoggedCall {
             tool: tool.clone(),
-            subject: first(v, d.command_at)
+            // A patch's subject is the files it touched, never the patch
+            // text: a rule about an edit asks which file, and the text would
+            // be cut at the log's cap before a later file was named.
+            subject: patched
+                .as_ref()
+                .map(|paths| paths.join(" "))
+                .filter(|s| !s.is_empty())
+                .or_else(|| first(v, d.command_at))
                 .or_else(|| {
                     touched
                         .first()
@@ -478,13 +504,50 @@ pub fn normalize(harness: Harness, v: &Value) -> Incoming {
     };
     Incoming {
         session_id: first(v, d.session_id_at),
-        cwd: first(v, d.cwd_at).map(PathBuf::from),
+        cwd,
         prompt: first(v, d.prompt_at),
         touched,
         tool,
         project: first(v, d.project_at),
         call,
     }
+}
+
+/// Codex's file-editing tool. Its `tool_input.command` is the patch text,
+/// not a shell command line.
+pub const APPLY_PATCH: &str = "apply_patch";
+
+/// The files one `apply_patch` text touches, in order of first mention,
+/// forward-slash, spelled as the patch spells them.
+///
+/// The format, per OpenAI's docs: `*** Update File: <path>`, `*** Add File:
+/// <path>` and `*** Delete File: <path>` headers, an Update optionally
+/// followed by `*** Move to: <path>` naming where the file went. Every
+/// header counts, the destination of a move included: a rule about a file
+/// is about either spelling of it. Every other line is hunk content.
+pub fn apply_patch_paths(patch: &str) -> Vec<String> {
+    const HEADERS: [&str; 4] = [
+        "*** Update File:",
+        "*** Add File:",
+        "*** Delete File:",
+        "*** Move to:",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    for line in patch.lines() {
+        let Some(path) = HEADERS
+            .iter()
+            .find_map(|h| line.trim_end().strip_prefix(h))
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
+            continue;
+        };
+        let path = path.replace('\\', "/");
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
 }
 
 /// One declared field as the raw JSON it is, at most one level deep — for a
@@ -946,15 +1009,13 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
     let hooks = container.as_object_mut().unwrap();
 
     // Strip crag's own entries from every key this dialect currently does
-    // NOT map an event to, before adding anything. A moment this harness
-    // used to have a key for and no longer does (Codex's session-end,
-    // declared `None` because Codex has no whole-session-close event) would
-    // otherwise leave its old entry installed forever — `install()` only
-    // ever touched keys it was about to write to, so a Dialect narrowing its
-    // own event_keys was invisible to it. Uninstalling everything crag owns
-    // and reinstalling only what is currently declared is what makes
-    // "installing again" mean the SAME thing as "installing after the
-    // Dialect changed".
+    // NOT map an event to, before adding anything. A key this harness used
+    // to install under and no longer declares would otherwise keep its old
+    // entry forever — `install()` only ever touched keys it was about to
+    // write to, so a Dialect narrowing its own event_keys was invisible to
+    // it. Uninstalling everything crag owns and reinstalling only what is
+    // currently declared is what makes "installing again" mean the SAME
+    // thing as "installing after the Dialect changed".
     let current_keys: Vec<&str> = Event::ALL
         .into_iter()
         .filter_map(|e| e.key_for(harness))
@@ -1345,13 +1406,11 @@ mod tests {
             for e in Event::ALL {
                 // A harness declaring `None` for a moment means it has no
                 // equivalent at all (`NoSuchMoment`, checked against its own
-                // docs — see Codex's session-end) — not a gap to fill later.
-                // The ONE known exception is named explicitly, so a second
-                // one appearing anywhere is a surprise this test still
-                // catches rather than silently accepting.
-                let known_absence = h == Harness::Codex && e == Event::SessionEnd;
+                // docs) — not a gap to fill later. Every harness crag knows
+                // today has all four; a `None` appearing anywhere is a
+                // surprise this test catches rather than silently accepts.
                 assert!(
-                    e.key_for(h).is_some() || known_absence,
+                    e.key_for(h).is_some(),
                     "{} has no key for {} — if this is deliberate, name it here",
                     h.name(),
                     e.as_str()
@@ -1613,9 +1672,9 @@ mod tests {
             assert_eq!(r.config_state, ConfigState::Absent);
             assert_eq!(r.events.len(), 4);
             assert!(r.events.iter().all(|e| e.entries == 0));
-            // A moment with no key at all (Codex's session-end) verdicts
-            // NoSuchMoment regardless of what is or isn't installed — it is
-            // checked first, ahead of entries==0. Every OTHER moment, with
+            // A moment with no key at all would verdict NoSuchMoment
+            // regardless of what is or isn't installed — it is checked
+            // first, ahead of entries==0. Every moment WITH a key, with
             // nothing installed, verdicts NotInstalled.
             assert!(r.events.iter().all(|e| {
                 let v = verdict(e, None, false);
@@ -1926,12 +1985,123 @@ url = "https://api.githubcopilot.com/mcp/"
     #[test]
     fn a_harness_that_does_not_declare_its_arguments_logs_no_call() {
         // A log that caught only some calls would make every `never` rule
-        // hold over the calls it missed.
+        // hold over the calls it missed. Cursor fires only on file edits.
         let v = json!({
-            "turn_id": "t", "cwd": "/repo", "tool_name": "shell",
-            "tool_input": { "command": "git push --force" }
+            "conversation_id": "c", "workspace_roots": ["/repo"],
+            "hook_event_name": "afterFileEdit", "file_path": "/repo/a.ts"
         });
-        assert!(normalize(Harness::Codex, &v).call.is_none());
+        assert!(normalize(Harness::Cursor, &v).call.is_none());
+    }
+
+    /// A Codex PostToolUse payload as its docs describe it, around one
+    /// tool's name and input.
+    fn codex_post_tool(tool_name: &str, tool_input: Value) -> Value {
+        json!({
+            "session_id": "s1", "transcript_path": null, "cwd": "/repo",
+            "hook_event_name": "PostToolUse", "model": "gpt-5-codex",
+            "permission_mode": "default", "turn_id": "t1",
+            "tool_name": tool_name, "tool_use_id": "u1",
+            "tool_input": tool_input, "tool_response": { "output": "" }
+        })
+    }
+
+    #[test]
+    fn codex_logs_a_bash_call_by_its_command_line() {
+        let got = normalize(
+            Harness::Codex,
+            &codex_post_tool("Bash", json!({ "command": "cargo test --workspace" })),
+        );
+        assert_eq!(got.session_id.as_deref(), Some("s1"));
+        assert_eq!(got.cwd, Some(PathBuf::from("/repo")));
+        assert!(got.touched.is_empty());
+        let call = got.call.expect("Codex declares where arguments ride");
+        assert_eq!(call.tool, "Bash");
+        assert_eq!(call.subject.as_deref(), Some("cargo test --workspace"));
+    }
+
+    #[test]
+    fn codex_apply_patch_touches_the_file_the_patch_names() {
+        let patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-old\n+new\n*** End Patch\n";
+        let got = normalize(
+            Harness::Codex,
+            &codex_post_tool("apply_patch", json!({ "command": patch })),
+        );
+        assert_eq!(got.touched, vec![PathBuf::from("/repo").join("src/lib.rs")]);
+        let call = got.call.unwrap();
+        assert_eq!(call.tool, "apply_patch");
+        assert_eq!(
+            call.subject.as_deref(),
+            Some("src/lib.rs"),
+            "the subject is the file, never the patch text"
+        );
+    }
+
+    #[test]
+    fn codex_apply_patch_touches_every_file_of_a_multi_file_patch() {
+        let patch = [
+            "*** Begin Patch",
+            "*** Update File: src/a.rs",
+            "@@",
+            "-x",
+            "+y",
+            "*** Add File: docs/new.md",
+            "+# new",
+            "*** Delete File: old.txt",
+            r"*** Update File: src\b.rs",
+            "*** Move to: src/c.rs",
+            "@@",
+            "-1",
+            "+2",
+            "*** End Patch",
+        ]
+        .join("\n");
+        let got = normalize(
+            Harness::Codex,
+            &codex_post_tool("apply_patch", json!({ "command": patch })),
+        );
+        let rel: Vec<String> = got
+            .touched
+            .iter()
+            .map(|p| {
+                p.strip_prefix("/repo")
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            rel,
+            vec!["src/a.rs", "docs/new.md", "old.txt", "src/b.rs", "src/c.rs"]
+        );
+        assert_eq!(
+            got.call.unwrap().subject.as_deref(),
+            Some("src/a.rs docs/new.md old.txt src/b.rs src/c.rs")
+        );
+        // Hunk content that happens to start with a header-like word is not
+        // a path, and a header with nothing after it names nothing.
+        assert_eq!(
+            apply_patch_paths("+*** Update File: not/a/header\n*** Add File:   \n"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn codex_logs_an_mcp_call_by_its_arguments_and_reads_its_project() {
+        let got = normalize(
+            Harness::Codex,
+            &codex_post_tool(
+                "mcp__crag__recall",
+                json!({ "query": "port", "project": "leyoda" }),
+            ),
+        );
+        assert!(got.touched.is_empty());
+        assert_eq!(got.project.as_deref(), Some("leyoda"));
+        let call = got.call.unwrap();
+        assert_eq!(call.tool, "mcp__crag__recall");
+        assert_eq!(
+            call.subject.as_deref(),
+            Some(r#"{"project":"leyoda","query":"port"}"#)
+        );
     }
 
     #[test]
@@ -2070,12 +2240,12 @@ url = "https://api.githubcopilot.com/mcp/"
 
     #[test]
     fn a_moment_the_dialect_no_longer_declares_is_cleaned_up_on_reinstall() {
-        // The exact real-world shape this guards: an OLDER crag installed a
-        // "SessionEnd" hook for Codex before session-end was declared
-        // `NoSuchMoment`. install() only ever touched keys it was about to
-        // write to, so a Dialect narrowing its own event_keys left the old
-        // entry installed forever with nothing to clean it. This asserts the
-        // cleanup pass fixes that.
+        // The shape this guards: a crag entry sitting under a key the
+        // Dialect does not declare — here Codex's per-turn `Stop`, which
+        // crag has never mapped a moment to. install() only ever touched
+        // keys it was about to write to, so a Dialect narrowing its own
+        // event_keys left such an entry installed forever with nothing to
+        // clean it. This asserts the cleanup pass removes it.
         let home = tmphome("stray-moment");
         let cfg = Harness::Codex.config_path(&home);
         std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
@@ -2083,7 +2253,7 @@ url = "https://api.githubcopilot.com/mcp/"
             &cfg,
             json!({
                 "hooks": {
-                    "SessionEnd": [
+                    "Stop": [
                         { "hooks": [{ "type": "command", "command": "/bin/crag hook session-end" }] }
                     ]
                 }
@@ -2095,13 +2265,17 @@ url = "https://api.githubcopilot.com/mcp/"
         let r = install(Harness::Codex, &home, "/bin/crag").unwrap();
         assert!(
             r.replaced >= 1,
-            "the stray session-end entry must be recognised and removed"
+            "the stray entry must be recognised and removed"
         );
 
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert!(
-            v["hooks"].get("SessionEnd").is_none(),
+            v["hooks"].get("Stop").is_none(),
             "a key with nothing left under it is dropped, not left as an empty array"
+        );
+        assert!(
+            v["hooks"].get("SessionEnd").is_some(),
+            "and the moment Codex does declare is installed"
         );
     }
 

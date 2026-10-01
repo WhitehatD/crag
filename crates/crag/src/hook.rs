@@ -241,16 +241,23 @@ fn read_payload() -> Option<serde_json::Value> {
     serde_json::from_str(&raw).ok()
 }
 
+/// Where the daemon answers. One machine, one daemon, one port.
+const DAEMON_URL: &str = "http://127.0.0.1:8786";
+
 /// Run one hook. Always succeeds.
+///
+/// `captures` is where a payload crag could not read is written (see
+/// [`capture_unknown`]); `None` writes nothing.
 pub fn run(
     event: Event,
     harness_name: Option<&str>,
     db: &Path,
     roots: Option<PathBuf>,
+    captures: Option<&Path>,
 ) -> Result<()> {
     // Whatever goes wrong past this point, the session continues.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Err(e) = try_run(event, harness_name, db, roots.clone()) {
+        if let Err(e) = try_run(event, harness_name, db, roots.clone(), captures) {
             // stderr, never stdout: stdout at these moments IS the context.
             eprintln!("crag hook {}: {e}", event.as_str());
         }
@@ -263,6 +270,7 @@ fn try_run(
     harness_name: Option<&str>,
     db: &Path,
     roots_override: Option<PathBuf>,
+    captures: Option<&Path>,
 ) -> Result<()> {
     let Some(payload) = read_payload() else {
         return Ok(());
@@ -286,6 +294,13 @@ fn try_run(
     // that proof is the difference between "crag is quiet because there is
     // nothing to say" and "crag is quiet because it is no longer being called".
     let _ = record_sighting(db, harness, event, &incoming);
+    // A tool call crag could not read is kept whole, so the next unknown
+    // payload shape is captured rather than guessed at.
+    if event == Event::PostTool && parsed_to_nothing(&incoming) {
+        if let Some(dir) = captures {
+            let _ = capture_unknown(dir, harness, event, &payload);
+        }
+    }
 
     let store = Store::open_readonly(db)?;
     let roots = DeviceRoots::load(roots_override.or_else(|| roots_file(db)).as_deref());
@@ -305,7 +320,12 @@ fn try_run(
             post_tool(db, &store, &roots, &here, &incoming)?;
             String::new()
         }
-        Event::SessionEnd => String::new(),
+        Event::SessionEnd => {
+            if incoming.session_id.is_some() {
+                session_end(db, &store, &here, &caller, harness, DAEMON_URL);
+            }
+            String::new()
+        }
     };
 
     let rendered = harness::render_context(harness, event, &context);
@@ -408,16 +428,97 @@ fn session_start(
     let session = (identified && !projects.is_empty()).then(|| SessionAsk {
         id: here.session_id.clone(),
         projects,
+        ended: false,
     });
     let mut out = reconcile_digest(store, here, caller, session.as_ref())?;
     out.push_str(&questions_digest(store, here)?);
     Ok(out)
 }
 
-/// The session a session-start reconcile answers `session` checks for.
+/// The session a reconcile answers `session` checks for.
 struct SessionAsk {
     id: String,
     projects: Vec<String>,
+    /// `false` at a start: `id` is the session starting and the one before
+    /// it is evaluated. `true` at an end: `id` is the session that ended and
+    /// is evaluated itself.
+    ended: bool,
+}
+
+/// What a session's end does: leave its mark in `session_meta`, and have the
+/// daemon answer this session's `session` checks now, from a log that is
+/// complete, instead of waiting for the next session to start. The daemon
+/// records the verdicts and writes them into their instruction files; the
+/// next start delivers them. Prints nothing — stdout at this moment is
+/// noise — and a daemon that is down means nothing happens, as at every
+/// other hook.
+fn session_end(
+    db: &Path,
+    store: &Store,
+    here: &Standing,
+    caller: &crag_core::Session,
+    harness: Harness,
+    daemon_url: &str,
+) -> Option<ReconcileReply> {
+    let _ = mark_session_ended(db, here, harness);
+    let projects: Vec<String> = here.projects().into_iter().map(str::to_string).collect();
+    if projects.is_empty() {
+        return None;
+    }
+    // Nothing to answer means nothing to ask: the daemon is not woken for
+    // a project that has no rule about what its sessions do.
+    let any_session_check = store
+        .live_checks()
+        .map(|checks| checks.iter().any(|c| c.kind == crag_core::Kind::Session))
+        .unwrap_or(false);
+    if !any_session_check {
+        return None;
+    }
+    let ask = SessionAsk {
+        id: here.session_id.clone(),
+        projects,
+        ended: true,
+    };
+    reconcile_via_daemon(daemon_url, &[], caller, Some(&ask))
+}
+
+/// Record in `session_meta` that this session was last seen now, at its end.
+///
+/// One row per session, keyed by the harness's session id and the innermost
+/// project stood in; the row is created here if nothing created it earlier,
+/// with its start taken from the session's first logged call. The table has
+/// no "ended" column and this adds none: `last_seen_at` set at the end IS
+/// the mark, and `source` names the harness that reported it.
+fn mark_session_ended(db: &Path, here: &Standing, harness: Harness) -> Result<()> {
+    let Some(project) = here.projects().first().copied() else {
+        return Ok(());
+    };
+    let conn = rusqlite::Connection::open(db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let now = crag_core::record::utcnow_iso();
+    let started: String = conn
+        .query_row(
+            "SELECT MIN(at) FROM tool_calls WHERE session_id = ?1",
+            [&here.session_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| now.clone());
+    conn.execute(
+        "INSERT INTO session_meta (session_uuid, project, cwd, started_at, last_seen_at, source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(session_uuid) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        rusqlite::params![
+            here.session_id,
+            project,
+            normalize_path_str(here.root()),
+            started,
+            now,
+            harness.name(),
+        ],
+    )?;
+    Ok(())
 }
 
 /// The daemon-driven half of session start: what moved and what was
@@ -481,7 +582,7 @@ fn reconcile_digest(
         here.describe()
     };
 
-    let reply = reconcile_via_daemon(&request, caller, session);
+    let reply = reconcile_via_daemon(DAEMON_URL, &request, caller, session);
     let broken = reply
         .as_ref()
         .map(|r| broken_rules_digest(&r.broken))
@@ -705,6 +806,7 @@ struct ReconcileReply {
 /// Never an error: a session-start hook that cannot reach the daemon still
 /// has to let the session start.
 fn reconcile_via_daemon(
+    daemon_url: &str,
     request: &[(&Reconciled, Vec<i64>)],
     caller: &crag_core::Session,
     session: Option<&SessionAsk>,
@@ -720,14 +822,16 @@ fn reconcile_via_daemon(
             })
         })
         .collect();
-    let resp = declared(ureq::post("http://127.0.0.1:8786/reconcile"), caller)
+    let resp = declared(ureq::post(&format!("{daemon_url}/reconcile")), caller)
         // Reconciling can ask a real filesystem or git each check touches;
         // give it room, but a session must still start within a human's
         // patience even if the daemon is thrashing.
         .timeout(std::time::Duration::from_secs(10))
         .send_json(serde_json::json!({
             "repos": repos,
-            "session": session.map(|s| serde_json::json!({ "id": s.id, "projects": s.projects })),
+            "session": session.map(|s| {
+                serde_json::json!({ "id": s.id, "projects": s.projects, "ended": s.ended })
+            }),
         }))
         .ok()?;
     let v: serde_json::Value = resp.into_json().ok()?;
@@ -946,7 +1050,7 @@ fn recall_via_daemon(
     caller: &crag_core::Session,
 ) -> Option<Vec<Delivered>> {
     let body = serde_json::json!({ "query": query, "project": project, "limit": limit });
-    let resp = declared(ureq::post("http://127.0.0.1:8786/recall"), caller)
+    let resp = declared(ureq::post(&format!("{DAEMON_URL}/recall")), caller)
         // A prompt hook sits between the user pressing enter and the model
         // seeing anything. A budget here is not an optimisation, it is the
         // difference between help and a hang.
@@ -1108,6 +1212,56 @@ fn understood(event: Event, incoming: &harness::Incoming) -> bool {
                     || incoming.call.is_some())
         }
     }
+}
+
+/// Whether a post-tool payload yielded nothing crag can act on: no logged
+/// call, no touched path, no project argued with. The same bar `understood`
+/// sets for the event, less the working directory — a payload shape crag
+/// does not know is one it has to see whole before it can be declared.
+fn parsed_to_nothing(incoming: &harness::Incoming) -> bool {
+    incoming.call.is_none() && incoming.touched.is_empty() && incoming.project.is_none()
+}
+
+/// How many unread payloads are kept. Enough to see a shape several times
+/// over, few enough that a harness crag never learns cannot fill a disk.
+const CAPTURES_KEPT: usize = 20;
+
+/// Write a payload crag could not read to `dir`, scrubbed of anything that
+/// looks like a credential, as `<harness>-<event>-<utc timestamp>.json`, and
+/// drop the oldest captures past [`CAPTURES_KEPT`].
+///
+/// The scrub is the one every reply passes through before it lands in the
+/// ledger: a payload that embeds a live key is replaced whole, not kept with
+/// the key cut out, because the surrounding shape is often enough.
+fn capture_unknown(
+    dir: &Path,
+    harness: Harness,
+    event: Event,
+    payload: &serde_json::Value,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let stamp = crag_core::record::utcnow_iso().replace([':', '.', '+'], "-");
+    let name = format!("{}-{}-{stamp}.json", harness.name(), event.as_str());
+    let path = dir.join(&name);
+    let text = serde_json::to_string_pretty(payload)?;
+    // The cap is the payload's own length: this is a capture, and a cut
+    // capture is a guess about where the interesting part was.
+    let scrubbed = crag_core::scrub::scrub_capped(&text, text.chars().count());
+    std::fs::write(&path, scrubbed)?;
+
+    let mut kept: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    // Within one harness and event the names sort by timestamp; across
+    // them the prefix sorts first. Close enough to pick the oldest to drop
+    // without reading every file's mtime.
+    kept.sort();
+    while kept.len() > CAPTURES_KEPT {
+        let _ = std::fs::remove_file(kept.remove(0));
+    }
+    Ok(path)
 }
 
 /// Tally that this harness dispatched this event, and whether crag could read
@@ -1612,5 +1766,249 @@ mod tests {
             Path::new(r"D:\Playground"),
             Path::new("d:/playground/crag")
         ));
+    }
+    /// Author one `session` check under `project`, so a session's end has
+    /// something to ask about.
+    fn author_session_check(db: &Path, project: &str) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let saved = crag_core::notes::save_note(
+            &conn,
+            "tests before commits",
+            Some(project),
+            "decision",
+            None,
+            None,
+        )
+        .unwrap();
+        let draft = crag_core::notes::CheckDraft {
+            claim: "cargo test runs before every git commit".to_string(),
+            kind: crag_core::Kind::Session,
+            spec: crag_core::spec::Spec(serde_json::json!({
+                "rule": "precedes",
+                "first": { "tool": "Bash", "matches": "cargo test" },
+                "then": { "tool": "Bash", "matches": "git commit" }
+            })),
+            label: None,
+            reads: Vec::new(),
+        };
+        crag_core::notes::attach(&conn, saved, &draft, Some("dev"), &|_| None, None).unwrap();
+    }
+
+    /// A stand-in daemon on an ephemeral loopback port — never 8786 — that
+    /// answers exactly one request with `body` and hands back what it was
+    /// sent: the request line and the JSON body.
+    fn one_shot_daemon(body: &'static str) -> (String, std::thread::JoinHandle<(String, String)>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if rest.len() >= len || n == 0 {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&buf).to_string();
+            let (head, rest) = text.split_once("\r\n\r\n").unwrap();
+            let request_line = head.lines().next().unwrap().to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(reply.as_bytes()).unwrap();
+            (request_line, rest.to_string())
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn a_sessions_end_asks_the_daemon_to_answer_that_session_now() {
+        // The log is complete at the end; the daemon is asked about THIS
+        // session, marked `ended`, so the verdict is recorded before anyone
+        // starts the next one.
+        let db = never_answered_ledger("session-end");
+        author_session_check(&db, "crag");
+        let store = Store::open_readonly(&db).unwrap();
+        let here = standing_for("crag");
+        let (url, daemon) = one_shot_daemon(r#"{"ok":true,"news":[],"broken":[]}"#);
+
+        let reply = session_end(
+            &db,
+            &store,
+            &here,
+            &crag_core::Session::default(),
+            Harness::Codex,
+            &url,
+        );
+        assert!(reply.is_some(), "the daemon answered and was understood");
+
+        let (request_line, body) = daemon.join().unwrap();
+        assert!(
+            request_line.starts_with("POST /reconcile "),
+            "{request_line}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["session"]["id"], "s");
+        assert_eq!(v["session"]["ended"], true);
+        assert_eq!(v["session"]["projects"], serde_json::json!(["crag"]));
+        assert_eq!(
+            v["repos"],
+            serde_json::json!([]),
+            "an end reconciles no git range"
+        );
+    }
+
+    #[test]
+    fn a_sessions_end_marks_the_session_seen_and_survives_a_daemon_that_is_down() {
+        let db = never_answered_ledger("session-end-down");
+        author_session_check(&db, "crag");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        crag_core::session::record_call(&conn, "s", Some("crag"), "Bash", Some("cargo test"))
+            .unwrap();
+        drop(conn);
+        let store = Store::open_readonly(&db).unwrap();
+        let here = standing_for("crag");
+        // A port nothing listens on: bound, then released, so the connect
+        // is refused rather than left hanging.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", free.local_addr().unwrap());
+        drop(free);
+
+        let reply = session_end(
+            &db,
+            &store,
+            &here,
+            &crag_core::Session::default(),
+            Harness::ClaudeCode,
+            &url,
+        );
+        assert!(
+            reply.is_none(),
+            "fail open: nothing answered, nothing raised"
+        );
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (project, cwd, started, seen, source): (String, String, String, String, String) = conn
+            .query_row(
+                "SELECT project, cwd, started_at, last_seen_at, source
+                   FROM session_meta WHERE session_uuid = 's'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(project, "crag");
+        assert_eq!(cwd, "/repo");
+        assert_eq!(source, "claude-code");
+        assert!(
+            started <= seen,
+            "the start is the first call, the end is now"
+        );
+    }
+
+    #[test]
+    fn a_sessions_end_with_no_session_rule_does_not_wake_the_daemon() {
+        let db = never_answered_ledger("session-end-quiet");
+        let store = Store::open_readonly(&db).unwrap();
+        let here = standing_for("crag");
+        // Were the daemon contacted, this URL would be a refused connection
+        // and the result the same — so the listener proves the negative:
+        // it is never accepted from.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let reply = session_end(
+            &db,
+            &store,
+            &here,
+            &crag_core::Session::default(),
+            Harness::Cursor,
+            &url,
+        );
+        assert!(reply.is_none());
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "no connection was attempted"
+        );
+    }
+
+    #[test]
+    fn a_post_tool_payload_crag_cannot_read_is_captured_scrubbed_and_bounded() {
+        let dir = std::env::temp_dir().join(format!("crag-captures-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A shape no dialect declares: a tool name under a key crag does not
+        // read, arguments under another. Nothing parses.
+        let payload = serde_json::json!({
+            "session_id": "s", "cwd": "/repo", "turn_id": "t",
+            "invocation": { "name": "shell", "args": { "cmd": "ls" } }
+        });
+        let incoming = harness::normalize(Harness::Codex, &payload);
+        assert!(parsed_to_nothing(&incoming));
+        assert!(!understood(Event::PostTool, &incoming));
+        let path = capture_unknown(&dir, Harness::Codex, Event::PostTool, &payload).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("codex-post-tool-"), "{name}");
+        assert!(name.ends_with(".json"), "{name}");
+        let kept: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(kept, payload, "the payload is kept whole");
+
+        // A payload that reads as a known shape is not an unknown one.
+        let known = harness::normalize(
+            Harness::Codex,
+            &serde_json::json!({
+                "session_id": "s", "cwd": "/repo", "turn_id": "t",
+                "tool_name": "Bash", "tool_input": { "command": "ls" }
+            }),
+        );
+        assert!(!parsed_to_nothing(&known));
+
+        // A credential in the payload replaces the capture, not just itself.
+        let secret = serde_json::json!({
+            "cwd": "/repo", "env": { "OPENAI_API_KEY": "sk-abcdefghijklmnopqrstuvwxyz0123" }
+        });
+        let path = capture_unknown(&dir, Harness::Codex, Event::PostTool, &secret).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("[redacted:"), "{text}");
+        assert!(!text.contains("abcdefghijkl"));
+
+        // At most CAPTURES_KEPT files survive, the oldest going first.
+        for i in 0..CAPTURES_KEPT + 5 {
+            std::fs::write(
+                dir.join(format!(
+                    "claude-code-post-tool-2000-01-01T00-00-{i:02}.json"
+                )),
+                "{}",
+            )
+            .unwrap();
+        }
+        capture_unknown(&dir, Harness::Cursor, Event::PostTool, &payload).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), CAPTURES_KEPT);
+        assert!(
+            names.iter().all(|n| !n.contains("2000-01-01T00-00-00")),
+            "the oldest capture was dropped"
+        );
+        assert!(names.iter().any(|n| n.starts_with("cursor-")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

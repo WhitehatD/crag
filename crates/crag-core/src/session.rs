@@ -8,6 +8,12 @@
 //! the start of the NEXT session, against the most recent session of the same
 //! project that is not the one starting (THE-LOOP §4, §5).
 //!
+//! A session that ends while a hook can see it is answered at its own end
+//! instead ([`About::Ended`]), so its verdicts reach the ledger and the
+//! instruction file without waiting for anyone to start the next session.
+//! The next start then DELIVERS that answer — reports it once, without
+//! recording it again — which is what `check_results.delivered_at` marks.
+//!
 //! A spec names one of three rules over call matchers:
 //!
 //! | rule | holds when |
@@ -29,7 +35,7 @@
 
 use crate::ask::CachedRoots;
 use crate::record::{utc_iso_days_ago, utcnow_iso, Recorded};
-use crate::reply::{CheckResult, Verdict};
+use crate::reply::{CheckResult, Outcome, Verdict};
 use crate::spec::{Kind, Spec};
 use crate::store::{Check, Store};
 use anyhow::Result;
@@ -319,13 +325,6 @@ fn receipt_for_none(project: &str) -> String {
 /// just closed, never the one starting, which has done nothing yet. With no
 /// such session there is nothing to read: NOT HERE, never a vacuous hold.
 pub fn answer(conn: &Connection, project: &str, current: &str, spec: &Spec) -> CheckResult {
-    let rule = match Rule::parse(spec) {
-        Ok(r) => r,
-        Err(e) => {
-            return CheckResult::unreachable(receipt_for_none(project), "malformed session spec")
-                .with_error(e)
-        }
-    };
     let session = match previous_session(conn, project, current) {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -339,7 +338,20 @@ pub fn answer(conn: &Connection, project: &str, current: &str, spec: &Spec) -> C
                 .with_error(e.to_string())
         }
     };
-    let calls = match calls_of(conn, project, &session) {
+    answer_session(conn, project, &session, spec)
+}
+
+/// Answer one `session` check for `project` against the log of one named
+/// session — the one that just ended, when its own end is what asks.
+pub fn answer_session(conn: &Connection, project: &str, session: &str, spec: &Spec) -> CheckResult {
+    let rule = match Rule::parse(spec) {
+        Ok(r) => r,
+        Err(e) => {
+            return CheckResult::unreachable(receipt_for_none(project), "malformed session spec")
+                .with_error(e)
+        }
+    };
+    let calls = match calls_of(conn, project, session) {
         Ok(c) => c,
         Err(e) => {
             return CheckResult::unreachable(receipt_for_none(project), "tool log unreadable")
@@ -350,12 +362,12 @@ pub fn answer(conn: &Connection, project: &str, current: &str, spec: &Spec) -> C
     let verdict = if held { "holds" } else { "violated" };
     CheckResult::reply(
         format!("{verdict}\n{why}"),
-        receipt_for(&session, calls.len()),
+        receipt_for(session, calls.len()),
         None,
     )
 }
 
-/// One `session` check answered at session start.
+/// One `session` check answered, or handed over, by [`answer_due`].
 #[derive(Debug, Clone)]
 pub struct Answered {
     pub check_id: i64,
@@ -363,29 +375,89 @@ pub struct Answered {
     pub label: String,
     pub verdict: Verdict,
     pub reason: String,
-    pub recorded: Recorded,
+    /// `Some` when this call recorded the answer; `None` when the answer was
+    /// recorded at the session's own end and is only being delivered now.
+    pub recorded: Option<Recorded>,
 }
 
-/// The `read` a check's latest result on this device recorded, if any.
-fn latest_read(store: &Store, check_id: i64, device: &str) -> Result<Option<String>> {
-    let receipt: Option<Option<String>> = store
+/// Which session a call to [`answer_due`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum About<'a> {
+    /// A session is starting: the one evaluated is the most recent OTHER
+    /// session of each project, and whatever is recorded is delivered to the
+    /// agent in the same breath.
+    Previous { current: &'a str },
+    /// A session just ended: it is evaluated itself, now, and the answer
+    /// waits in the ledger — undelivered — for the next start to hand over.
+    Ended { id: &'a str },
+}
+
+/// A check's latest result on this device, as far as deciding whether to
+/// record or deliver again needs to know it.
+struct Latest {
+    lane_id: i64,
+    seq: i64,
+    read: Option<String>,
+    outcome: Outcome,
+    reply: Option<String>,
+    delivered: bool,
+}
+
+fn latest(store: &Store, check_id: i64, device: &str) -> Result<Option<Latest>> {
+    let row = store
         .conn()
         .query_row(
-            "SELECT r.receipt_json FROM check_results r
+            "SELECT r.check_lane_id, r.seq, r.receipt_json, r.outcome, r.reply, r.delivered_at
+               FROM check_results r
                JOIN check_lanes l ON l.id = r.check_lane_id
               WHERE l.check_id = ?1 AND l.device_id = ?2
               ORDER BY r.ran_at DESC, r.id DESC LIMIT 1",
             params![check_id, device],
-            |r| r.get(0),
+            |r| {
+                let receipt: Option<String> = r.get(2)?;
+                let outcome: String = r.get(3)?;
+                let delivered_at: Option<String> = r.get(5)?;
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    receipt,
+                    outcome,
+                    r.get::<_, Option<String>>(4)?,
+                    delivered_at.is_some(),
+                ))
+            },
         )
         .optional()?;
-    Ok(receipt.flatten().and_then(|json| {
-        serde_json::from_str::<serde_json::Value>(&json)
-            .ok()?
-            .get("read")?
-            .as_str()
-            .map(str::to_string)
-    }))
+    Ok(
+        row.and_then(|(lane_id, seq, receipt, outcome, reply, delivered)| {
+            Some(Latest {
+                lane_id,
+                seq,
+                read: receipt.and_then(|json| {
+                    serde_json::from_str::<serde_json::Value>(&json)
+                        .ok()?
+                        .get("read")?
+                        .as_str()
+                        .map(str::to_string)
+                }),
+                // A row whose outcome no longer parses is no latest at all:
+                // guessing one would decide delivery on a fact nothing observed.
+                outcome: Outcome::parse(&outcome)?,
+                reply,
+                delivered,
+            })
+        }),
+    )
+}
+
+/// Stamp one result as put in front of an agent.
+fn mark_delivered(conn: &Connection, lane_id: i64, seq: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE check_results SET delivered_at = ?1
+          WHERE check_lane_id = ?2 AND seq = ?3 AND delivered_at IS NULL",
+        params![utcnow_iso(), lane_id, seq],
+    )?;
+    Ok(())
 }
 
 /// The project a check is scoped by — its note's. A `session` spec names no
@@ -403,20 +475,24 @@ fn note_project(store: &Store, check: &Check) -> Option<String> {
         .flatten()
 }
 
-/// Answer every live `session` check of `projects` once, standing in session
-/// `current`, and record each as crag's own measurement.
+/// Answer every live `session` check of `projects` once, about one session
+/// ([`About`]), and record each as crag's own measurement.
 ///
 /// A check whose latest answer on this device already read exactly the calls
-/// that would be read now — same session, same length — is skipped: a closed
-/// session's log does not change, and recording it again would only restate
-/// the same answer.
+/// that would be read now — same session, same length — is not recorded
+/// again: a closed session's log does not change, and recording it again
+/// would only restate the same answer. At a START, such an answer is still
+/// handed over exactly once if it was recorded at the session's own end and
+/// no start has delivered it yet — the end records, the start reports, and
+/// `delivered_at` is what keeps the report from repeating.
+///
 /// The write mutex is taken per record, never across a read.
 pub fn answer_due(
     store: &Store,
     write: &std::sync::Mutex<Connection>,
     resolver: &CachedRoots<'_>,
     device: &str,
-    current: &str,
+    about: About<'_>,
     projects: &[&str],
     caller: &crate::record::Session,
 ) -> Result<Vec<Answered>> {
@@ -431,13 +507,55 @@ pub fn answer_due(
         if !projects.contains(&project.as_str()) {
             continue;
         }
-        let result = answer(store.conn(), &project, current, &check.spec);
-        if latest_read(store, check.id, device)?.as_deref() == Some(result.receipt.as_str()) {
+        let result = match about {
+            About::Previous { current } => answer(store.conn(), &project, current, &check.spec),
+            About::Ended { id } => answer_session(store.conn(), &project, id, &check.spec),
+        };
+        let last = latest(store, check.id, device)?;
+        if last
+            .as_ref()
+            .is_some_and(|l| l.read.as_deref() == Some(result.receipt.as_str()))
+        {
+            // Already recorded. At a start, an undelivered answer — one the
+            // session's own end recorded — is reported now, once. An end
+            // never reports; it only records.
+            let Some(l) = last.filter(|l| !l.delivered) else {
+                continue;
+            };
+            if matches!(about, About::Ended { .. }) {
+                continue;
+            }
+            {
+                let conn = write.lock().unwrap_or_else(|e| e.into_inner());
+                mark_delivered(&conn, l.lane_id, l.seq)?;
+            }
+            let latest = crate::reply::PreviousResult {
+                outcome: l.outcome,
+                reply: l.reply.clone(),
+            };
+            out.push(Answered {
+                check_id: check.id,
+                insight_id: check.insight_id,
+                label: check.label.clone(),
+                verdict: crate::reply::verdict(check.kind, &check.spec, Some(&latest), None),
+                reason: match &l.reply {
+                    Some(r) => reason(r),
+                    None => result.reason.clone(),
+                },
+                recorded: None,
+            });
             continue;
         }
         let recorded = {
             let conn = write.lock().unwrap_or_else(|e| e.into_inner());
-            crate::ask::record(store, &conn, resolver, device, &check, &result, caller)?
+            let recorded =
+                crate::ask::record(store, &conn, resolver, device, &check, &result, caller)?;
+            // A start reports what it records in the same breath; an end
+            // records and leaves the report to the next start.
+            if matches!(about, About::Previous { .. }) {
+                mark_delivered(&conn, recorded.lane_id, recorded.seq)?;
+            }
+            recorded
         };
         let latest = crate::reply::PreviousResult {
             outcome: result.outcome,
@@ -457,7 +575,7 @@ pub fn answer_due(
                 Some(r) => reason(r),
                 None => result.reason.clone(),
             },
-            recorded,
+            recorded: Some(recorded),
         });
     }
     Ok(out)
@@ -750,7 +868,7 @@ mod tests {
         .unwrap()
     }
 
-    fn answer_now(db: &std::path::Path, current: &str) -> Vec<Answered> {
+    fn answer_about(db: &std::path::Path, about: About<'_>) -> Vec<Answered> {
         let store = Store::open_readonly(db).unwrap();
         let write = std::sync::Mutex::new(Connection::open(db).unwrap());
         let resolver = CachedRoots::new(&store, DeviceRoots::load(None));
@@ -759,11 +877,55 @@ mod tests {
             &write,
             &resolver,
             "dev",
-            current,
+            about,
             &["crag"],
             &crate::record::Session::default(),
         )
         .unwrap()
+    }
+
+    fn answer_now(db: &std::path::Path, current: &str) -> Vec<Answered> {
+        answer_about(db, About::Previous { current })
+    }
+
+    #[test]
+    fn a_session_answered_at_its_own_end_is_delivered_once_by_the_next_start() {
+        // SessionEnd records the verdict the moment the log is complete; the
+        // next start reports it without recording a second result, and a
+        // start after that has nothing left to say.
+        let db = ledger("ended");
+        session_check(&db, "crag");
+        let conn = Connection::open(&db).unwrap();
+        record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit -m x")).unwrap();
+        drop(conn);
+
+        let at_end = answer_about(&db, About::Ended { id: "s1" });
+        assert_eq!(at_end.len(), 1);
+        assert_eq!(at_end[0].verdict, Verdict::Violated);
+        assert!(at_end[0].recorded.is_some(), "the end records");
+
+        // Ending twice (a resume that ends again) records nothing more.
+        assert!(answer_about(&db, About::Ended { id: "s1" }).is_empty());
+
+        let at_start = answer_now(&db, "s2");
+        assert_eq!(at_start.len(), 1, "the start reports what the end recorded");
+        assert_eq!(at_start[0].verdict, Verdict::Violated);
+        assert!(at_start[0].recorded.is_none(), "without recording it again");
+        assert!(answer_now(&db, "s2").is_empty(), "and only once");
+
+        let conn = Connection::open(&db).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "one result per closed session, whoever asked");
+        let delivered: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM check_results WHERE delivered_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(delivered, 1);
     }
 
     #[test]
