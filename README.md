@@ -28,9 +28,9 @@ One static binary. One daemon. Five calls — nothing else is load-bearing.
 
 | Call | What it does |
 |---|---|
-| `save` | Write a note: a story, and optionally checks alongside it. A rejected check costs only itself; the note still saves. |
-| `attach` | Add one check to a note that already exists. |
-| `recall` | Ask what's known. Every hit's local checks are asked again, right then — a stale answer never rides along unverified. |
+| `save` | Write a note: a story, and optionally checks alongside it. Or, with a `source_id`, add checks to a note that already exists. A rejected check costs only itself; the note still saves. |
+| `recall` | Ask what's known. Every hit's local checks are asked again, right then — a stale answer never rides along unverified. Or, with a `check_id`, one check's full story. |
+| `propose` | The instruction files of a project and the checks their lines state: list the files and their sections, then answer a section line by line. crag reconciles, corroborates, and writes the verdict back into the file. |
 | `report` | Hand back a reply obtained for a check the agent had to answer itself (a command's output, a judgment call). |
 | `retire` | Declare a question isn't worth asking again. History stays, in full, forever. |
 

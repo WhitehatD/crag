@@ -226,7 +226,7 @@ fn identity(argv: &[String]) -> Result<()> {
 
 /// Give relative-path checks the project their note was saved under.
 ///
-/// A one-time repair for checks authored before `attach` stamped this in. A
+/// A one-time repair for checks authored before `save` stamped this in. A
 /// relative path is relative to a project, and a check that never said which
 /// cannot be resolved on ANY machine — including the one that wrote it. On
 /// this ledger that was 22 live checks reporting `no_vantage` forever, several

@@ -12,8 +12,9 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
 /// The five calls, described the way a model reads a tool: what it does, what
-/// each field means, when to reach for it. The daemon URL, never the ledger
-/// path — a bridge speaks HTTP to the engine, it does not open the database.
+/// each field means, what its optional argument switches, when to reach for
+/// it. The daemon URL, never the ledger path — a bridge speaks HTTP to the
+/// engine, it does not open the database.
 pub fn run(daemon_url: &str) -> Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -104,69 +105,77 @@ fn initialize() -> Value {
 }
 
 /// One tool per call, described for the model reading the schema rather than
-/// for a person reading source. Five tools, matching the five calls — nothing
-/// absorbed from the 21-tool surface this replaces, because nothing else in
-/// that surface survived THE-LOOP's redesign.
+/// for a person reading source. Five tools, matching the daemon's five
+/// calls exactly — a test holds the two lists equal.
 fn tool_defs() -> Vec<Value> {
+    let check_item = json!({
+        "type": "object",
+        "properties": {
+            "claim": { "type": "string", "description": "The question, self-contained — names its evidence and its criterion." },
+            "kind": { "type": "string", "description": "path | file_contains | config_key | port | http | git_history | session | command_output | judged" },
+            "spec": { "type": "object", "description": "Typed fields for the kind: path {path}; file_contains {path, pattern, mode?: \"regex\", ignore_case?}; config_key {path, key, equals?}; git_history {path?, rev?}; port {port}; http {url}; session {rule: precedes|before_any, first: CALL, then: CALL} or {rule: never, call: CALL} with CALL {tool: regex, matches?: regex}; judged {every_days?}. `expect: \"absent\"` makes the check a prohibition; otherwise omitted." },
+            "label": { "type": "string", "description": "Short display name (optional)." },
+            "reads": { "type": "array", "items": { "type": "string" }, "description": "REQUIRED for command_output and judged: what the answer depends on." },
+            "replaces": { "type": "integer", "description": "Check id this one retires — the question changed shape. Both stay linked; the replacement starts at baseline. Only with source_id." }
+        },
+        "required": ["claim", "kind", "spec"]
+    });
     vec![
         json!({
             "name": "save",
-            "description": "Write a note: a story (never treated as fact) and, optionally, checks authored alongside it. A rejected check costs only itself — the note still saves. Use when something worth remembering just happened: a root cause found, a decision made, a pattern confirmed.",
+            "description": "Write a note, or add checks to one that exists. With `story`: a new note (prose, never treated as fact) and optionally `checks` authored alongside it — use when something worth remembering just happened: a root cause found, a decision made, a pattern confirmed. With `source_id` instead of `story`: add `checks` to that existing note — use the moment you are standing in front of the thing a past note talked about and can now write a real question about it. A rejected check costs only itself; the note still saves. A source_id that names an instruction file is refused: a file's checks come from its lines, through `propose`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "story": { "type": "string", "description": "The prose. What happened and why it matters." },
-                    "project": { "type": "string", "description": "Scope. Defaults to the repo crag detects from where you are standing." },
+                    "story": { "type": "string", "description": "The prose of a new note. What happened and why it matters. Required unless source_id is given." },
+                    "source_id": { "type": "integer", "description": "An existing note to add `checks` to. Given instead of story, never with it." },
+                    "checks": { "type": "array", "description": "Checks authored with the story, or added to the note source_id names.", "items": check_item },
+                    "project": { "type": "string", "description": "Scope of a new note. Defaults to the repo crag detects from where you are standing." },
                     "type": { "type": "string", "description": "decision | pattern | architecture | bug-fix | gotcha | tool | feedback | reference (default: decision)" },
                     "tags": { "type": "string", "description": "Comma-separated." },
-                    "supersedes": { "type": "integer", "description": "Note id this one replaces. The old note stops being delivered on its own; its live checks move to this one, history intact." },
-                    "checks": {
-                        "type": "array",
-                        "description": "Checks authored at the same moment as the story.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "claim": { "type": "string", "description": "The question, self-contained — names its evidence and its criterion." },
-                                "kind": { "type": "string", "description": "path | file_contains | config_key | port | http | git_history | session | command_output | judged" },
-                                "spec": { "type": "object", "description": "Typed fields for the kind, e.g. {path, pattern} for file_contains. For session — a rule about what the agent did, answered from the previous session's tool log — {rule: precedes|before_any, first: CALL, then: CALL} or {rule: never, call: CALL}, where CALL is {tool: regex over the tool name, matches?: regex over its command or path}." },
-                                "label": { "type": "string", "description": "Short display name (optional)." },
-                                "reads": { "type": "array", "items": { "type": "string" }, "description": "REQUIRED for command_output and judged: what the answer depends on." }
-                            },
-                            "required": ["claim", "kind", "spec"]
-                        }
-                    }
+                    "supersedes": { "type": "integer", "description": "Note id this new note replaces. The old note stops being delivered on its own; its live checks move to this one, history intact." }
                 },
-                "required": ["story"]
-            }
-        }),
-        json!({
-            "name": "attach",
-            "description": "Add one check to a note that already exists. Use the moment you are standing in front of the thing a past note talked about and can now write a real question about it.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "note_id": { "type": "integer" },
-                    "claim": { "type": "string" },
-                    "kind": { "type": "string" },
-                    "spec": { "type": "object" },
-                    "label": { "type": "string" },
-                    "reads": { "type": "array", "items": { "type": "string" } },
-                    "replaces": { "type": "integer", "description": "Check id this one retires — the question changed shape. Both stay linked; the replacement starts at baseline." }
-                },
-                "required": ["note_id", "claim", "kind", "spec"]
+                "required": []
             }
         }),
         json!({
             "name": "recall",
-            "description": "Ask what is known about something. Full-text search over saved notes, scoped to the current project by default. Call this before non-trivial work, on any error, or when the user references something from a past session.",
+            "description": "Ask what is known. With `query`: full-text search over saved notes, scoped to the current project by default — call before non-trivial work, on any error, or when the user references something from a past session. With `check_id` instead of `query`: one check's full story — its group (holds/stale/violated/unproven/judged/not_answered_here) and verdict, claim, spec, site (file and current line, or note), what its latest read found, the likely cause when it is stale, and the corroboration result: whether it held at the commit its line was written in, and that commit.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string" },
+                    "query": { "type": "string", "description": "What to search for. Required unless check_id is given." },
+                    "check_id": { "type": "integer", "description": "One check to explain in full. Given instead of query, never with it." },
                     "project": { "type": "string" },
-                    "limit": { "type": "integer", "description": "Default 8." }
+                    "limit": { "type": "integer", "description": "Default 8. Search only." }
                 },
-                "required": ["query"]
+                "required": []
+            }
+        }),
+        json!({
+            "name": "propose",
+            "description": "The instruction files of a project (AGENTS.md, CLAUDE.md, .cursorrules, .github/copilot-instructions.md) and the checks their lines state. Three shapes by what is given. No `path`: every instruction file, each with its sections — heading, the exact `lines` a verdict is owed for (crag's own status block excluded), a content `hash`, and `needs_extraction`, true when that section's current text has not been proposed yet. Never returns file text; read the lines yourself. `path` only: that one file's sections. `path` + `section` + `verdicts`: answer one section — one verdict per line in its `lines`, or the call is refused and names what is missing. A verdict is {line, checks?, ambiguous?}: give `checks` for every line that says something checkable; omit it for headings and blanks; set `ambiguous` to a proposed rewrite when a line says more than one thing. Each check is {claim, kind, spec}; `spec.expect` is \"absent\" for a prohibition (\"never create pages/api/\"), otherwise omitted. crag reconciles by content, admits new checks and reads each once, corroborates each against the commit its line was written in, retires checks the file no longer states, ignores proposals matching a check someone retired, and rewrites the status block. If the file changed since it was listed, list it again. Propose every section with needs_extraction.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "path": { "type": "string", "description": "One instruction file, repo-relative. Omit to list every instruction file's sections." },
+                    "section": { "type": "string", "description": "The section's hash from the listing. With verdicts, submits them; omit to list." },
+                    "verdicts": {
+                        "type": "array",
+                        "description": "One per line of the section. Only with path and section.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "line": { "type": "integer" },
+                                "checks": { "type": "array", "items": { "type": "object" } },
+                                "ambiguous": { "type": "string" }
+                            },
+                            "required": ["line"]
+                        }
+                    }
+                },
+                "required": ["project"]
             }
         }),
         json!({
@@ -184,50 +193,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "retire",
-            "description": "Declare a check is no longer a question worth repeating. No reason, no verdict — it means only that this question should stop being asked. History stays, in full, forever.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "check_id": { "type": "integer" } },
-                "required": ["check_id"]
-            }
-        }),
-        json!({
-            "name": "scan",
-            "description": "Find the instruction files (AGENTS.md, CLAUDE.md, .cursorrules, .github/copilot-instructions.md) in a project's repository. For each file, returns its sections: heading, the exact `lines` a verdict is owed for (crag's own status block excluded), a content `hash`, and `needs_extraction` — true when that section's current text has not been proposed yet. Never returns file text; read the lines yourself. Call before `propose`, and propose every section with needs_extraction.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "project": { "type": "string" } },
-                "required": ["project"]
-            }
-        }),
-        json!({
-            "name": "propose",
-            "description": "Answer one section `scan` returned: one verdict per line in its `lines`, or the call is refused and names what is missing. A verdict is {line, checks?, ambiguous?}. Give `checks` for every line that says something checkable; omit it for headings and blanks; set `ambiguous` to a proposed rewrite when a line says more than one thing. Each check is {claim, kind, spec}: `claim` restates the check in plain words; `spec.expect` is \"absent\" for a prohibition (\"never create pages/api/\"), otherwise omitted. Kinds and specs: path {path} — a file or directory exists (paths repo-relative); file_contains {path, pattern, mode?: \"regex\", ignore_case?}; config_key {path, key, equals?}; git_history {path?, rev?}; session {rule: precedes|before_any, first: CALL, then: CALL} or {rule: never, call: CALL} with CALL {tool: regex, matches?: regex} — for a rule about what the agent does (\"run tests before committing\", \"never force-push\"); judged {every_days?} with reads: [what it depends on] for anything needing judgment. crag reconciles by content, admits new checks and reads each once, corroborates each against the commit its line was written in, retires checks the file no longer states, and rewrites the status block. `section` is the hash from scan; if the file changed, scan again.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "path": { "type": "string" },
-                    "section": { "type": "string", "description": "the section's hash, from scan" },
-                    "verdicts": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "line": { "type": "integer" },
-                                "checks": { "type": "array", "items": { "type": "object" } },
-                                "ambiguous": { "type": "string" }
-                            },
-                            "required": ["line"]
-                        }
-                    }
-                },
-                "required": ["project", "path", "section", "verdicts"]
-            }
-        }),
-        json!({
-            "name": "explain",
-            "description": "One check's full story: its group (holds/stale/violated/unproven/judged/not_answered_here) and verdict, claim, spec, site (file and current line), what its latest read found, the likely cause when it is stale, and the corroboration result — whether it held at the commit its line was written in, and that commit.",
+            "description": "Declare a check is no longer a question worth repeating. No reason, no verdict — it means only that this question should stop being asked. History stays, in full, forever. The same for a note's check and an instruction file's: a retired file check is not admitted again when its line is next proposed, and leaves the status block.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "check_id": { "type": "integer" } },
@@ -245,18 +211,8 @@ fn call_tool(req: &Value, daemon_url: &str, harness: Option<&str>) -> Result<Val
         .unwrap_or_default();
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
 
-    let route = match name {
-        "save" => "/save",
-        "attach" => "/attach",
-        "recall" => "/recall",
-        "report" => "/report",
-        "retire" => "/retire",
-        "scan" => "/scan",
-        "propose" => "/propose",
-        "explain" => "/explain",
-        other => {
-            return Ok(tool_error(format!("unknown tool {other:?}")));
-        }
+    let Some((route, _)) = crate::daemon::CALLS.iter().find(|(_, call)| *call == name) else {
+        return Ok(tool_error(format!("unknown tool {name:?}")));
     };
 
     match post(daemon_url, route, &args, harness) {
@@ -337,31 +293,21 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_surface_contains_the_daemons_five_calls_and_nothing_harness_internal() {
-        // §8 is the AGENT's vocabulary, not the daemon's whole route table.
-        // The daemon also serves /health and /reconcile — one asks which
-        // ledger is open, the other is how a session-start hook asks what
-        // git woke — and neither is a thing an agent may call. §9 adds a
-        // newer, agent-facing interface (`scan` and what follows it) that is
-        // real tool surface without being one of §8's five, so the guard is
-        // no longer exact equality: every one of the five calls must still
-        // be a tool, and no harness-internal route may ever become one.
+    fn the_agent_surface_is_exactly_the_daemons_five_calls() {
+        // The tools ARE the daemon's calls, in the daemon's order. The daemon
+        // also serves /health and /reconcile — one asks which ledger is
+        // open, the other is how a session-start hook asks what git woke —
+        // and neither is a thing an agent may call.
         let names: Vec<String> = tool_defs()
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        for (_, call) in crate::daemon::CALLS {
-            assert!(
-                names.iter().any(|n| n == call),
-                "{call} is one of the daemon's five calls and must stay a tool"
-            );
-        }
-        for internal in ["health", "reconcile"] {
-            assert!(
-                !names.iter().any(|n| n == internal),
-                "{internal} leaked into the tools"
-            );
-        }
+        let calls: Vec<String> = crate::daemon::CALLS
+            .iter()
+            .map(|(_, c)| c.to_string())
+            .collect();
+        assert_eq!(names, calls);
+        assert_eq!(names, ["save", "recall", "propose", "report", "retire"]);
     }
 
     #[test]
@@ -453,13 +399,27 @@ mod tests {
     }
 
     #[test]
-    fn every_tool_declares_a_schema_with_its_required_fields() {
+    fn every_tool_declares_an_object_schema_and_says_what_its_switch_does() {
         for t in tool_defs() {
             assert!(t["inputSchema"]["type"] == "object");
-            assert!(t["inputSchema"]["required"]
-                .as_array()
-                .is_some_and(|r| !r.is_empty()));
+            assert!(t["inputSchema"]["required"].is_array());
             assert!(t["description"].as_str().is_some_and(|d| d.len() > 20));
         }
+        // `save`, `recall` and `propose` each take an optional argument that
+        // changes what the call does; the description must say so where the
+        // model reads it.
+        let by_name = |name: &str| tool_defs().into_iter().find(|t| t["name"] == name).unwrap();
+        let save = by_name("save");
+        assert!(save["description"].as_str().unwrap().contains("source_id"));
+        assert!(
+            save["inputSchema"]["properties"]["checks"]["items"]["properties"]["replaces"]
+                .is_object()
+        );
+        let recall = by_name("recall");
+        assert!(recall["description"].as_str().unwrap().contains("check_id"));
+        let propose = by_name("propose");
+        let d = propose["description"].as_str().unwrap();
+        assert!(d.contains("No `path`") && d.contains("`path` only") && d.contains("verdicts"));
+        assert_eq!(propose["inputSchema"]["required"], json!(["project"]));
     }
 }

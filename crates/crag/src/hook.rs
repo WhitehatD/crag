@@ -777,7 +777,7 @@ fn preview_line(id: i64, project: Option<&str>, note_type: &str, content: &str) 
     let mut line = format!("  [{scope}#{id}] {head}");
     if total > budget {
         line.push_str(&format!(
-            " [TRUNCATED — {total} chars total; call recall(id={id}) or get before acting or citing it]"
+            " [TRUNCATED — {total} chars total; recall a phrase from it for note #{id} in full before acting on or citing it]"
         ));
     }
     line.push('\n');
@@ -1034,7 +1034,7 @@ fn post_tool(
     let now = crag_core::record::utcnow_iso();
     let tool = incoming.tool.as_deref().unwrap_or("unknown");
 
-    // An MCP call (recall/save/attach/report/retire) touches no file, so it
+    // An MCP call (recall/save/report/retire) touches no file, so it
     // never reaches the loop below — but Claude Code's PostToolUse payload
     // for an MCP call carries the project it argued with directly, and that
     // is the only signal a memory-only call into another project's ledger
@@ -1215,7 +1215,7 @@ mod tests {
         let content = "x".repeat(DEFAULT_PREVIEW_CHARS + 50);
         let line = preview_line(2, None, "decision", &content);
         assert!(line.contains("TRUNCATED"));
-        assert!(line.contains("recall(id=2)"));
+        assert!(line.contains("recall a phrase from it for note #2 in full"));
         // The rendered head is bounded to the ordinary budget, not the wider one.
         let head_len = line
             .split('[')

@@ -1,9 +1,9 @@
 //! The daemon — the one process that writes the ledger.
 //!
-//! The agent-facing calls are §8's five (`save`, `attach`, `recall`, `report`,
-//! `retire`) and §9's instruction-file operations (`scan`, `propose`,
-//! `explain`). Every write goes through one connection behind one mutex, which
-//! is what keeps each lane's sequence numbers contiguous.
+//! The agent-facing calls are the five in [`CALLS`]: `save`, `recall`,
+//! `propose`, `report`, `retire`. Every write goes through one connection
+//! behind one mutex, which is what keeps each lane's sequence numbers
+//! contiguous.
 //!
 //! `/health` is not a call: it is how another process asks which ledger this
 //! one has open, so two engines never write to the same lane.
@@ -45,18 +45,20 @@ pub struct Engine {
 
 type App = Arc<Engine>;
 
-/// §8's five calls: the route, and the name a caller knows it by.
+/// The five calls: the route, and the name a caller knows it by.
 ///
-/// One list, read by BOTH the router and `/health`. That is what makes the
-/// health reply a real capability handshake rather than a claim: a caller that
-/// finds a name here can call it, because the same array put the handler on
-/// the router. Another engine answering on this port and lacking these names
-/// is a different engine, and a client can say so instead of discovering it
-/// one 404 at a time.
+/// `save` and `recall` serve a `ledger` source; `propose` serves a `repo`
+/// one; `report` and `retire` serve a check of either. One list, read by
+/// BOTH the router and `/health`. That is what makes the health reply a real
+/// capability handshake rather than a claim: a caller that finds a name here
+/// can call it, because the same array put the handler on the router.
+/// Another engine answering on this port and lacking these names is a
+/// different engine, and a client can say so instead of discovering it one
+/// 404 at a time.
 pub const CALLS: [(&str, &str); 5] = [
     ("/save", "save"),
-    ("/attach", "attach"),
     ("/recall", "recall"),
+    ("/propose", "propose"),
     ("/report", "report"),
     ("/retire", "retire"),
 ];
@@ -91,23 +93,15 @@ pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
             Router::new().route("/health", get(health)),
             |r, (path, _)| match *path {
                 "/save" => r.route(path, post(save)),
-                "/attach" => r.route(path, post(attach)),
                 "/recall" => r.route(path, post(recall)),
+                "/propose" => r.route(path, post(propose)),
                 "/report" => r.route(path, post(report)),
                 "/retire" => r.route(path, post(retire)),
                 other => unreachable!("no handler for declared call {other}"),
             },
         )
-        // Harness-internal, not one of §8's five — see the module doc.
+        // Harness-internal, not one of the five — see the module doc.
         .route("/reconcile", post(reconcile))
-        // §9's newer interface, agent-facing but not one of §8's five either:
-        // those five serve the note product, this serves instruction-file
-        // checking. Not in CALLS/`/health`'s handshake yet — that array is
-        // §8's own closed enumeration, and widening its meaning to cover a
-        // second interface is a separate decision from adding the route.
-        .route("/scan", post(scan))
-        .route("/propose", post(propose))
-        .route("/explain", post(explain))
         .with_state(engine))
 }
 
@@ -229,25 +223,37 @@ struct CheckIn {
     label: Option<String>,
     #[serde(default)]
     reads: Vec<String>,
+    /// A check this one retires — the question changed shape. Both stay
+    /// linked; the replacement starts at baseline.
+    #[serde(default)]
+    replaces: Option<i64>,
 }
 
 impl CheckIn {
-    fn draft(self) -> Result<CheckDraft> {
+    fn draft(self) -> Result<(CheckDraft, Option<i64>)> {
         let kind = Kind::parse(&self.kind)
             .ok_or_else(|| anyhow::anyhow!("unknown kind {:?}", self.kind))?;
-        Ok(CheckDraft {
-            claim: self.claim,
-            kind,
-            spec: Spec(self.spec),
-            label: self.label,
-            reads: self.reads,
-        })
+        Ok((
+            CheckDraft {
+                claim: self.claim,
+                kind,
+                spec: Spec(self.spec),
+                label: self.label,
+                reads: self.reads,
+            },
+            self.replaces,
+        ))
     }
 }
 
 #[derive(Deserialize)]
 struct SaveIn {
-    story: String,
+    /// The story of a new note. Required when `source_id` is absent.
+    #[serde(default)]
+    story: Option<String>,
+    /// An existing note to add `checks` to, instead of writing a new one.
+    #[serde(default)]
+    source_id: Option<i64>,
     #[serde(default)]
     checks: Vec<CheckIn>,
     #[serde(default)]
@@ -264,6 +270,12 @@ fn default_type() -> String {
     "decision".into()
 }
 
+/// Write a note, or add checks to one that exists.
+///
+/// `save` only ever touches a `ledger` source: with a `story` it creates one;
+/// with a `source_id` it adds checks to that one. A `repo` source is refused
+/// by origin — its checks are what its lines say, and arrive through
+/// `propose`. There is no way to name a repo source here otherwise.
 async fn save(
     State(app): State<App>,
     headers: HeaderMap,
@@ -276,18 +288,47 @@ async fn save(
     };
     let roots = DeviceRoots::load(app.roots.as_deref());
     let resolve = |p: &str| roots.resolve(&store, p);
-    let project = project_or_standing(body.project.as_deref(), &headers, &store, &roots);
 
-    let id = match crag_core::save_note(
-        &conn,
-        &body.story,
-        project.as_deref(),
-        &body.r#type,
-        body.tags.as_deref(),
-        body.supersedes,
-    ) {
-        Ok(id) => id,
-        Err(e) => return fail(e).into_response(),
+    let id = match (body.source_id, body.story.as_deref()) {
+        (Some(_), Some(_)) => {
+            return fail(
+                "give a story for a new note or a source_id to add checks to one, not both",
+            )
+            .into_response()
+        }
+        (None, None) => return fail("a new note needs a story").into_response(),
+        (Some(id), None) => match crag_core::source::head(&conn, id) {
+            Ok(Some(src)) if src.origin == crag_core::Origin::Repo => {
+                return fail(format!(
+                    "source {id} is an instruction file ({}); its checks come from its lines — \
+                     propose the section instead",
+                    src.path.unwrap_or_default()
+                ))
+                .into_response();
+            }
+            Ok(Some(_)) => id,
+            Ok(None) => {
+                return fail(format!(
+                    "source {id} does not exist — nothing to add a check to"
+                ))
+                .into_response()
+            }
+            Err(e) => return fail(e).into_response(),
+        },
+        (None, Some(story)) => {
+            let project = project_or_standing(body.project.as_deref(), &headers, &store, &roots);
+            match crag_core::save_note(
+                &conn,
+                story,
+                project.as_deref(),
+                &body.r#type,
+                body.tags.as_deref(),
+                body.supersedes,
+            ) {
+                Ok(id) => id,
+                Err(e) => return fail(e).into_response(),
+            }
+        }
     };
 
     // A rejected check costs the check and never the note. Capture is sacred:
@@ -296,10 +337,9 @@ async fn save(
     let (mut accepted, mut rejected) = (Vec::new(), Vec::new());
     for item in body.checks {
         let claim = item.claim.clone();
-        match item
-            .draft()
-            .and_then(|d| crag_core::attach(&conn, id, &d, Some(&app.device), &resolve, None))
-        {
+        match item.draft().and_then(|(d, replaces)| {
+            crag_core::attach(&conn, id, &d, Some(&app.device), &resolve, replaces)
+        }) {
             Ok(check_id) => accepted.push(check_id),
             Err(e) => rejected.push(serde_json::json!({
                 "claim": claim, "reason": e.to_string()
@@ -308,63 +348,19 @@ async fn save(
     }
 
     Json(serde_json::json!({
-        "ok": true, "insight_id": id, "accepted": accepted, "rejected": rejected
+        "ok": true, "source_id": id, "accepted": accepted, "rejected": rejected
     }))
     .into_response()
 }
 
 #[derive(Deserialize)]
-struct AttachIn {
-    note_id: i64,
-    #[serde(flatten)]
-    check: CheckIn,
-    #[serde(default)]
-    replaces: Option<i64>,
-}
-
-async fn attach(State(app): State<App>, Json(body): Json<AttachIn>) -> impl IntoResponse {
-    let conn = app.write.lock().unwrap();
-    let store = match Store::open_readonly(&app.db) {
-        Ok(s) => s,
-        Err(e) => return fail(e).into_response(),
-    };
-    let roots = DeviceRoots::load(app.roots.as_deref());
-    let resolve = |p: &str| roots.resolve(&store, p);
-
-    // An instruction file's checks are what its lines say, and arrive
-    // through `propose`; only a note takes a check beside its story.
-    match crag_core::source::head(&conn, body.note_id) {
-        Ok(Some(src)) if src.origin == crag_core::Origin::Repo => {
-            return fail(format!(
-                "source {} is an instruction file ({}); its checks come from its lines — \
-                 propose the section instead",
-                body.note_id,
-                src.path.unwrap_or_default()
-            ))
-            .into_response();
-        }
-        Ok(_) => {}
-        Err(e) => return fail(e).into_response(),
-    }
-
-    match body.check.draft().and_then(|d| {
-        crag_core::attach(
-            &conn,
-            body.note_id,
-            &d,
-            Some(&app.device),
-            &resolve,
-            body.replaces,
-        )
-    }) {
-        Ok(id) => Json(serde_json::json!({ "ok": true, "check_id": id })).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
-}
-
-#[derive(Deserialize)]
 struct RecallIn {
-    query: String,
+    /// What to search for. Required when `check_id` is absent.
+    #[serde(default)]
+    query: Option<String>,
+    /// One check to explain in full, instead of searching.
+    #[serde(default)]
+    check_id: Option<i64>,
     #[serde(default)]
     project: Option<String>,
     #[serde(default = "default_limit")]
@@ -389,11 +385,24 @@ fn default_limit() -> usize {
 /// a deliberate ask, in contrast with exactly this kind of automatic one.
 /// Agent-answered kinds are handed over as they last stood, named so the
 /// agent can answer them.
+///
+/// With a `check_id` and no query, this is one check's full story instead
+/// ([`explain`]): a search is what is known about a topic, an explanation is
+/// what is known about one question.
 async fn recall(
     State(app): State<App>,
     headers: HeaderMap,
     Json(body): Json<RecallIn>,
 ) -> impl IntoResponse {
+    let query = match (body.check_id, body.query.as_deref()) {
+        (Some(check_id), None) => return explain(&app, check_id),
+        (Some(_), Some(_)) => {
+            return fail("give a query to search or a check_id to explain, not both")
+                .into_response()
+        }
+        (None, None) => return fail("a search needs a query").into_response(),
+        (None, Some(q)) => q,
+    };
     let session = session_of(&headers);
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
@@ -405,7 +414,7 @@ async fn recall(
         &store,
         &DeviceRoots::load(app.roots.as_deref()),
     );
-    let hits = match crag_core::recall(store.conn(), &body.query, project.as_deref(), body.limit) {
+    let hits = match crag_core::recall(store.conn(), query, project.as_deref(), body.limit) {
         Ok(h) => h,
         Err(e) => return fail(e).into_response(),
     };
@@ -789,12 +798,17 @@ fn write_status_block(store: &Store, roots: &DeviceRoots, device: &str, source_i
 #[derive(Deserialize)]
 struct ProposeIn {
     project: String,
-    path: String,
-    /// The hash `scan` reported for the section these verdicts answer. A
+    /// One instruction file. Absent: every instruction file in the project
+    /// is listed with its sections.
+    #[serde(default)]
+    path: Option<String>,
+    /// The hash a listing reported for the section these verdicts answer. A
     /// section that has changed since then hashes differently and this call
     /// is refused — verdicts about text nobody is looking at any more would
     /// admit checks for lines that no longer say what the agent read.
-    section: String,
+    /// Absent: the file's sections are listed and nothing is submitted.
+    #[serde(default)]
+    section: Option<String>,
     #[serde(default)]
     verdicts: Vec<VerdictIn>,
 }
@@ -812,8 +826,13 @@ struct VerdictIn {
     ambiguous: Option<String>,
 }
 
-/// THE-LOOP §9's `propose`: reconcile one section's extraction against what
-/// that file's note already carries.
+/// THE-LOOP §9's `propose`, in three shapes by what it is given.
+///
+/// No `path`: the project's instruction files, each file's sections with
+/// their hashes and the lines a verdict is owed for, and which sections
+/// need extraction. A `path` alone: that file's sections. A `path` and a
+/// `section`: reconcile that section's verdicts against what the file's
+/// source already carries.
 ///
 /// crag counts, not the caller (§5): the section is re-split from the file on
 /// disk and every line it actually contains must appear among the verdicts,
@@ -837,22 +856,34 @@ async fn propose(
         ))
         .into_response();
     };
-    // Only a file `scan` would find is proposed, and crag writes a block into
-    // what it proposes: anything else is refused before a byte is read.
-    let full = match crag_core::scan::instruction_file(&root, &body.path) {
+    let (path, section_hash) = match (body.path.as_deref(), body.section.as_deref()) {
+        (None, None) if body.verdicts.is_empty() => {
+            return list_sections(&store, &root, &body.project, None)
+        }
+        (Some(path), None) if body.verdicts.is_empty() => {
+            return list_sections(&store, &root, &body.project, Some(path))
+        }
+        (Some(path), Some(section)) => (path, section),
+        (None, Some(_)) => return fail("a section needs the path of its file").into_response(),
+        (_, None) => return fail("verdicts need the section they answer").into_response(),
+    };
+    // Only a file the listing would find is proposed, and crag writes a
+    // block into what it proposes: anything else is refused before a byte
+    // is read.
+    let full = match crag_core::scan::instruction_file(&root, path) {
         Ok(f) => f,
         Err(why) => return fail(why).into_response(),
     };
     let Ok(text) = std::fs::read_to_string(&full) else {
-        return fail(format!("cannot read {}", body.path)).into_response();
+        return fail(format!("cannot read {path}")).into_response();
     };
     let Some(section) = crag_core::section::split(&text)
         .into_iter()
-        .find(|s| s.hash == body.section)
+        .find(|s| s.hash == section_hash)
     else {
         return fail(format!(
-            "no section in {} hashes to {} — it changed since the scan; scan again",
-            body.path, body.section
+            "no section in {path} hashes to {section_hash} — it changed since it was listed; \
+             propose the path again to list it"
         ))
         .into_response();
     };
@@ -920,7 +951,7 @@ async fn propose(
     for v in body.verdicts {
         for c in v.checks {
             let draft = match c.draft() {
-                Ok(d) => d,
+                Ok((d, _)) => d,
                 Err(e) => return fail(e).into_response(),
             };
             let spec = crag_core::notes::stamp_project(draft.kind, draft.spec, Some(&body.project));
@@ -946,11 +977,10 @@ async fn propose(
     let all_sections = crag_core::section::split(&text);
     let (source_id, admit_results, kept, retired, ignored, rejected_lines) = {
         let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-        let source_id =
-            match crag_core::source::find_or_create_repo(&conn, &body.project, &body.path) {
-                Ok(id) => id,
-                Err(e) => return fail(e).into_response(),
-            };
+        let source_id = match crag_core::source::find_or_create_repo(&conn, &body.project, path) {
+            Ok(id) => id,
+            Err(e) => return fail(e).into_response(),
+        };
         let identities = |checks: Vec<crag_core::store::Check>| {
             checks
                 .into_iter()
@@ -1092,8 +1122,7 @@ async fn propose(
         let Some(rule_line) = text.lines().nth(line.saturating_sub(1)) else {
             continue;
         };
-        let finding =
-            crag_core::corroborate::corroborate(&root, &body.path, rule_line, kind, &spec);
+        let finding = crag_core::corroborate::corroborate(&root, path, rule_line, kind, &spec);
         if let crag_core::corroborate::Corroboration::DidNotHoldThen { found, .. } = &finding {
             uncorroborated
                 .push(serde_json::json!({ "check_id": id, "line": line, "found": found }));
@@ -1113,7 +1142,7 @@ async fn propose(
     Json(serde_json::json!({
         "ok": true,
         "source_id": source_id,
-        "section": body.section,
+        "section": section_hash,
         "admitted": admitted,
         "kept": kept.iter().map(|(id, p)| {
             serde_json::json!({ "check_id": id, "line": p.line })
@@ -1130,19 +1159,10 @@ async fn propose(
     .into_response()
 }
 
-#[derive(Deserialize)]
-struct ScanIn {
-    project: String,
-}
-
-#[derive(Deserialize)]
-struct ExplainIn {
-    check_id: i64,
-}
-
-/// THE-LOOP §9's `explain`: one check's group, claim, site, what was found,
-/// and either the candidate cause or the corroboration result.
-async fn explain(State(app): State<App>, Json(body): Json<ExplainIn>) -> impl IntoResponse {
+/// THE-LOOP §9's `explain`, reached through `recall(check_id)`: one check's
+/// group, claim, site, what was found, and either the candidate cause or the
+/// corroboration result.
+fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
@@ -1151,8 +1171,8 @@ async fn explain(State(app): State<App>, Json(body): Json<ExplainIn>) -> impl In
         Ok(c) => c,
         Err(e) => return fail(e).into_response(),
     };
-    let Some(check) = checks.iter().find(|c| c.id == body.check_id) else {
-        return fail(format!("check {} not found or retired", body.check_id)).into_response();
+    let Some(check) = checks.iter().find(|c| c.id == check_id) else {
+        return fail(format!("check {check_id} not found or retired")).into_response();
     };
     let source = match crag_core::source::head(store.conn(), check.source_id) {
         Ok(Some(s)) => s,
@@ -1223,31 +1243,35 @@ async fn explain(State(app): State<App>, Json(body): Json<ExplainIn>) -> impl In
     Json(out).into_response()
 }
 
-/// THE-LOOP §9's `scan`: the instruction files in `project`'s repository,
-/// each file's sections with their hashes and the lines a verdict is owed
+/// THE-LOOP §9's `scan`, reached through `propose` without a section: the
+/// instruction files in `project`'s repository — or just the one at `only`
+/// — each file's sections with their hashes and the lines a verdict is owed
 /// for, and which sections need extraction — those whose current hash has
 /// not been extracted.
 ///
 /// File content is never returned: the caller is an agent with its own Read
 /// tool on the same filesystem.
-async fn scan(State(app): State<App>, Json(body): Json<ScanIn>) -> impl IntoResponse {
-    let store = match Store::open_readonly(&app.db) {
-        Ok(s) => s,
-        Err(e) => return fail(e).into_response(),
-    };
-    let roots = DeviceRoots::load(app.roots.as_deref());
-    let Some(root) = roots.resolve(&store, &body.project) else {
-        return fail(format!(
-            "project {:?} has no known root on this device",
-            body.project
-        ))
-        .into_response();
-    };
-
-    let files: Vec<serde_json::Value> = crag_core::scan::scan(&root)
+fn list_sections(
+    store: &Store,
+    root: &std::path::Path,
+    project: &str,
+    only: Option<&str>,
+) -> axum::response::Response {
+    let found = crag_core::scan::scan(root);
+    if let Some(path) = only {
+        if let Err(why) = crag_core::scan::instruction_file(root, path) {
+            return fail(why).into_response();
+        }
+        if !found.iter().any(|f| f.path == path) {
+            return fail(format!("{path} is not an instruction file of {project:?}"))
+                .into_response();
+        }
+    }
+    let files: Vec<serde_json::Value> = found
         .into_iter()
+        .filter(|f| only.is_none_or(|p| f.path == p))
         .map(|f| {
-            let extracted = crag_core::source::find_repo(store.conn(), &body.project, &f.path)
+            let extracted = crag_core::source::find_repo(store.conn(), project, &f.path)
                 .and_then(|source| crag_core::site::extracted(store.conn(), source).ok())
                 .unwrap_or_default();
             let sections: Vec<serde_json::Value> = f
@@ -1380,7 +1404,145 @@ mod tests {
             .iter()
             .map(|c| c.as_str().unwrap())
             .collect();
-        assert_eq!(calls, vec!["save", "attach", "recall", "report", "retire"]);
+        assert_eq!(calls, vec!["save", "recall", "propose", "report", "retire"]);
+    }
+
+    #[tokio::test]
+    async fn save_with_a_source_id_adds_checks_to_that_note_and_can_replace_one() {
+        let Bed { app, file, .. } = bed("save-source-id");
+        let first = seeded_check(&app, &file, "still says loopback").await;
+        let saved = post(&app, "/save", serde_json::json!({ "story": "x" })).await;
+        let note = saved["source_id"].as_i64().unwrap();
+
+        let added = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "source_id": note,
+                "checks": [{
+                    "claim": "the file still mentions loopback",
+                    "kind": "file_contains",
+                    "spec": {
+                        "path": file.to_string_lossy().replace('\\', "/"),
+                        "pattern": "loopback",
+                    },
+                    "replaces": first,
+                }],
+            }),
+        )
+        .await;
+        assert_eq!(added["ok"], true, "{added}");
+        assert_eq!(added["source_id"], note);
+        let replacement = added["accepted"][0].as_i64().unwrap();
+        assert_ne!(replacement, first);
+
+        let old = post(&app, "/recall", serde_json::json!({ "check_id": first })).await;
+        assert_eq!(old["ok"], false, "replaced means retired: {old}");
+        let new = post(
+            &app,
+            "/recall",
+            serde_json::json!({ "check_id": replacement }),
+        )
+        .await;
+        assert_eq!(new["ok"], true, "{new}");
+        assert_eq!(new["site"]["note"], note);
+    }
+
+    #[tokio::test]
+    async fn save_needs_a_story_or_a_source_id_and_never_both() {
+        let Bed { app, .. } = bed("save-shape");
+        let neither = post(&app, "/save", serde_json::json!({ "checks": [] })).await;
+        assert_eq!(neither["ok"], false, "{neither}");
+        let both = post(
+            &app,
+            "/save",
+            serde_json::json!({ "story": "x", "source_id": 1 }),
+        )
+        .await;
+        assert_eq!(both["ok"], false, "{both}");
+        let missing = post(&app, "/save", serde_json::json!({ "source_id": 999_999 })).await;
+        assert_eq!(missing["ok"], false, "{missing}");
+        assert!(missing["error"].as_str().unwrap().contains("999999"));
+    }
+
+    #[tokio::test]
+    async fn recall_takes_a_query_or_a_check_id_and_never_both() {
+        let Bed { app, .. } = bed("recall-shape");
+        let neither = post(&app, "/recall", serde_json::json!({})).await;
+        assert_eq!(neither["ok"], false, "{neither}");
+        let both = post(
+            &app,
+            "/recall",
+            serde_json::json!({ "query": "x", "check_id": 1 }),
+        )
+        .await;
+        assert_eq!(both["ok"], false, "{both}");
+        let search = post(&app, "/recall", serde_json::json!({ "query": "loopback" })).await;
+        assert_eq!(search["ok"], true, "{search}");
+        assert!(search["hits"].is_array());
+    }
+
+    #[tokio::test]
+    async fn propose_with_a_path_alone_lists_that_file_and_refuses_half_a_submission() {
+        let Bed { app, db, .. } = bed("propose-shapes");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "# One\nbody\n").unwrap();
+        std::fs::write(repo.join("CLAUDE.md"), "# Claude\nbody\n").unwrap();
+        register_project(&db, "widget", &repo);
+
+        let all = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
+        assert_eq!(all["files"].as_array().unwrap().len(), 2, "{all}");
+
+        let one = post(
+            &app,
+            "/propose",
+            serde_json::json!({ "project": "widget", "path": "CLAUDE.md" }),
+        )
+        .await;
+        assert_eq!(one["ok"], true, "{one}");
+        let files = one["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["path"], "CLAUDE.md");
+        let hash = files[0]["sections"][0]["hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let not_one = post(
+            &app,
+            "/propose",
+            serde_json::json!({ "project": "widget", "path": "README.md" }),
+        )
+        .await;
+        assert_eq!(not_one["ok"], false, "{not_one}");
+
+        let no_path = post(
+            &app,
+            "/propose",
+            serde_json::json!({ "project": "widget", "section": hash,
+                                "verdicts": [{ "line": 1 }, { "line": 2 }] }),
+        )
+        .await;
+        assert_eq!(no_path["ok"], false, "{no_path}");
+        let no_section = post(
+            &app,
+            "/propose",
+            serde_json::json!({ "project": "widget", "path": "CLAUDE.md",
+                                "verdicts": [{ "line": 1 }, { "line": 2 }] }),
+        )
+        .await;
+        assert_eq!(no_section["ok"], false, "{no_section}");
+
+        let submitted = post(
+            &app,
+            "/propose",
+            serde_json::json!({ "project": "widget", "path": "CLAUDE.md", "section": hash,
+                                "verdicts": [{ "line": 1 }, { "line": 2 }] }),
+        )
+        .await;
+        assert_eq!(submitted["ok"], true, "{submitted}");
+        assert_eq!(submitted["section"], hash);
     }
 
     #[tokio::test]
@@ -1465,7 +1627,7 @@ mod tests {
         );
         register_project(&db, "widget", &repo);
 
-        let scanned = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let scanned = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
         let section_hash = scanned["files"][0]["sections"][0]["hash"]
             .as_str()
             .unwrap()
@@ -1634,14 +1796,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scan_finds_an_instruction_files_sections_by_project() {
+    async fn propose_without_a_path_lists_an_instruction_files_sections_by_project() {
         let Bed { app, db, .. } = bed("scan");
         let repo = db.parent().unwrap().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::write(repo.join("AGENTS.md"), "# One\nbody\n\n## Two\nmore").unwrap();
         register_project(&db, "widget", &repo);
 
-        let resp = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let resp = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
         assert!(resp["ok"].as_bool().unwrap());
         let files = resp["files"].as_array().unwrap();
         assert_eq!(files.len(), 1);
@@ -1657,11 +1819,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scan_of_an_unknown_project_fails_named_not_silent() {
+    async fn listing_an_unknown_project_fails_named_not_silent() {
         let Bed { app, .. } = bed("scan-unknown");
         let resp = post(
             &app,
-            "/scan",
+            "/propose",
             serde_json::json!({ "project": "never-registered" }),
         )
         .await;
@@ -1672,7 +1834,7 @@ mod tests {
     /// A repo with one instruction file, registered as `widget`, plus the
     /// section hash for its first heading — everything a `/propose` test
     /// needs, gathered the way a real caller would: by actually calling
-    /// `/scan` first.
+    /// `/propose` with no section first.
     struct ProposeBed {
         app: Router,
         db: PathBuf,
@@ -1686,7 +1848,7 @@ mod tests {
         std::fs::write(repo.join("AGENTS.md"), agents_md).unwrap();
         register_project(&db, "widget", &repo);
 
-        let scanned = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let scanned = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
         let section_hash = scanned["files"][0]["sections"][0]["hash"]
             .as_str()
             .unwrap()
@@ -1768,10 +1930,10 @@ mod tests {
         let one_check_id = one["admitted"][0]["check_id"].as_i64().unwrap();
 
         // Admitting One's check already wrote a status block into the file,
-        // so re-scan rather than trust the line numbers from before — the
+        // so list again rather than trust the line numbers from before — the
         // whole point of content-addressed identity is that this is safe to
         // do.
-        let scanned = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let scanned = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
         let two = &scanned["files"][0]["sections"][1];
         let two_hash = two["hash"].as_str().unwrap().to_string();
         let start = two["start_line"].as_u64().unwrap();
@@ -1799,12 +1961,12 @@ mod tests {
             "proposing Two must not retire anything from One: {two}"
         );
 
-        // `/explain` only ever finds a LIVE check (`store.live_checks()`) —
+        // `recall(check_id)` only ever finds a LIVE check (`store.live_checks()`) —
         // a retired one fails named, "not found or retired". Succeeding
         // here is the proof that proposing Two left One's check alone.
         let explained = post(
             &app,
-            "/explain",
+            "/recall",
             serde_json::json!({ "check_id": one_check_id }),
         )
         .await;
@@ -1891,7 +2053,7 @@ mod tests {
         .await;
 
         assert_eq!(resp["ok"].as_bool(), Some(false));
-        assert!(resp["error"].as_str().unwrap().contains("scan again"));
+        assert!(resp["error"].as_str().unwrap().contains("list it"));
     }
 
     #[tokio::test]
@@ -1925,7 +2087,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_check_is_never_attached_directly_to_an_instruction_file() {
+    async fn save_never_adds_a_check_to_an_instruction_file() {
         let ProposeBed {
             app, section_hash, ..
         } = propose_bed("attach-to-file", agents_md_fixture()).await;
@@ -1941,12 +2103,14 @@ mod tests {
         let source_id = proposed["source_id"].as_i64().unwrap();
         let attached = post(
             &app,
-            "/attach",
+            "/save",
             serde_json::json!({
-                "note_id": source_id,
-                "claim": "AGENTS.md contains the word more",
-                "kind": "file_contains",
-                "spec": { "path": "AGENTS.md", "pattern": "more" }
+                "source_id": source_id,
+                "checks": [{
+                    "claim": "AGENTS.md contains the word more",
+                    "kind": "file_contains",
+                    "spec": { "path": "AGENTS.md", "pattern": "more" }
+                }]
             }),
         )
         .await;
@@ -2056,7 +2220,7 @@ mod tests {
         );
         register_project(&db, "widget", &repo);
 
-        let scanned = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let scanned = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
         let section_hash = scanned["files"][0]["sections"][0]["hash"]
             .as_str()
             .unwrap()
@@ -2205,7 +2369,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explain_reports_a_freshly_admitted_checks_corroboration() {
+    async fn recall_by_check_id_reports_a_freshly_admitted_checks_corroboration() {
         // A check whose target is still fine reads FirstLook, not Same or
         // Changed -- there is nothing yet to compare it against -- so its
         // GROUP is correctly unproven even once corroboration has earned it
@@ -2239,7 +2403,7 @@ mod tests {
         );
         register_project(&db, "widget", &repo);
 
-        let scanned = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let scanned = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
         let section_hash = scanned["files"][0]["sections"][0]["hash"]
             .as_str()
             .unwrap()
@@ -2263,12 +2427,7 @@ mod tests {
         .await;
         let check_id = proposed["admitted"][0]["check_id"].as_i64().unwrap();
 
-        let resp = post(
-            &app,
-            "/explain",
-            serde_json::json!({ "check_id": check_id }),
-        )
-        .await;
+        let resp = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert!(resp["ok"].as_bool().unwrap(), "{resp}");
         assert_eq!(resp["claim"], "the entry point is bin/tool.js");
         assert_eq!(
@@ -2282,7 +2441,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explain_reports_stale_for_a_corroborated_rule_whose_target_rotted() {
+    async fn recall_by_check_id_reports_stale_for_a_corroborated_rule_whose_target_rotted() {
         // The real product moment: a rule that was true when written, and
         // is now provably not -- the target is gone in the SAME snapshot
         // /propose reads, so Outcome::Absent needs no prior comparison at
@@ -2330,7 +2489,7 @@ mod tests {
         );
         register_project(&db, "widget", &repo);
 
-        let scanned = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let scanned = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
         let section_hash = scanned["files"][0]["sections"][0]["hash"]
             .as_str()
             .unwrap()
@@ -2354,12 +2513,7 @@ mod tests {
         .await;
         let check_id = proposed["admitted"][0]["check_id"].as_i64().unwrap();
 
-        let resp = post(
-            &app,
-            "/explain",
-            serde_json::json!({ "check_id": check_id }),
-        )
-        .await;
+        let resp = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert!(resp["ok"].as_bool().unwrap(), "{resp}");
         assert_eq!(
             resp["group"], "stale",
@@ -2390,7 +2544,7 @@ mod tests {
         file_index: usize,
         mut checks_for: impl FnMut(usize) -> Vec<serde_json::Value>,
     ) -> Vec<serde_json::Value> {
-        let scanned = post(app, "/scan", serde_json::json!({ "project": project })).await;
+        let scanned = post(app, "/propose", serde_json::json!({ "project": project })).await;
         let file = &scanned["files"][file_index];
         let path = file["path"].as_str().unwrap().to_string();
         let mut out = Vec::new();
@@ -2474,11 +2628,11 @@ mod tests {
             .unwrap()
         };
         assert_eq!(
-            project(&inside["insight_id"]).as_deref(),
+            project(&inside["source_id"]).as_deref(),
             Some("widget"),
             "{inside}"
         );
-        assert_eq!(project(&outside["insight_id"]), None, "{outside}");
+        assert_eq!(project(&outside["source_id"]), None, "{outside}");
     }
 
     #[tokio::test]
@@ -2529,16 +2683,16 @@ crag · 0 rules
     }
 
     #[tokio::test]
-    async fn scan_reports_lines_and_which_sections_await_extraction() {
+    async fn a_listing_reports_lines_and_which_sections_await_extraction() {
         let ProposeBed { app, .. } = propose_bed("scan-lines", agents_md_fixture()).await;
-        let before = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let before = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
         let sections = before["files"][0]["sections"].as_array().unwrap();
         assert_eq!(sections[0]["lines"], serde_json::json!([1, 2, 3]));
         assert!(sections.iter().all(|s| s["needs_extraction"] == true));
 
         let results = propose_all(&app, "widget", 0, |_| Vec::new()).await;
         assert!(results.iter().all(|r| r["ok"] == true), "{results:?}");
-        let after = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let after = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
         assert!(after["files"][0]["sections"]
             .as_array()
             .unwrap()
@@ -2617,7 +2771,7 @@ crag · 0 rules
     }
 
     #[tokio::test]
-    async fn a_judged_check_is_answered_through_report_and_explain_shows_it() {
+    async fn a_judged_check_is_answered_through_report_and_recall_shows_it() {
         // THE-LOOP §9 names `answer` as its own operation. In this codebase
         // it is not one: `report` already takes an agent-supplied reply for
         // ANY kind, judged included, stamping the lane and grade itself,
@@ -2645,12 +2799,7 @@ crag · 0 rules
         assert!(saved["ok"].as_bool().unwrap(), "{saved}");
         let check_id = saved["accepted"][0].as_i64().unwrap();
 
-        let before = post(
-            &app,
-            "/explain",
-            serde_json::json!({ "check_id": check_id }),
-        )
-        .await;
+        let before = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert_eq!(before["group"], "judged");
         assert!(
             before["found"].is_null(),
@@ -2665,12 +2814,7 @@ crag · 0 rules
         .await;
         assert!(reported["ok"].as_bool().unwrap(), "{reported}");
 
-        let after = post(
-            &app,
-            "/explain",
-            serde_json::json!({ "check_id": check_id }),
-        )
-        .await;
+        let after = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert_eq!(after["group"], "judged", "still the agent's to answer");
         assert!(
             after["found"]
@@ -2720,12 +2864,7 @@ crag · 0 rules
         assert_eq!(again[0]["ignored"][0]["check_id"], check_id, "{again:?}");
         assert_eq!(again[0]["ignored"][0]["line"], 2);
 
-        let explained = post(
-            &app,
-            "/explain",
-            serde_json::json!({ "check_id": check_id }),
-        )
-        .await;
+        let explained = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert_eq!(explained["ok"], false, "still retired: {explained}");
         let block = std::fs::read_to_string(&agents_md).unwrap();
         assert!(
@@ -2738,7 +2877,7 @@ crag · 0 rules
     #[tokio::test]
     async fn save_cannot_express_an_instruction_file() {
         // `save` has no origin argument: a story typed `file` with a path for
-        // a story is a note like any other, and `scan` still sees the file
+        // a story is a note like any other, and a listing still sees the file
         // as never extracted.
         let Bed { app, db, .. } = bed("save-file-type");
         let repo = db.parent().unwrap().join("repo");
@@ -2756,7 +2895,7 @@ crag · 0 rules
         let origin: String = conn
             .query_row(
                 "SELECT origin FROM insights WHERE id = ?1",
-                [resp["insight_id"].as_i64().unwrap()],
+                [resp["source_id"].as_i64().unwrap()],
                 |r| r.get(0),
             )
             .unwrap();
@@ -2765,7 +2904,7 @@ crag · 0 rules
             crag_core::source::find_repo(&conn, "widget", "AGENTS.md"),
             None
         );
-        let scanned = post(&app, "/scan", serde_json::json!({ "project": "widget" })).await;
+        let scanned = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
         assert_eq!(scanned["files"][0]["sections"][0]["needs_extraction"], true);
     }
 
@@ -2921,12 +3060,7 @@ crag · 0 rules
             .unwrap()
             .starts_with("1 of 1"));
 
-        let explained = post(
-            &app,
-            "/explain",
-            serde_json::json!({ "check_id": check_id }),
-        )
-        .await;
+        let explained = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert_eq!(explained["group"], "violated", "{explained}");
 
         // The same session starting again has nothing new to say about s1.
@@ -2962,9 +3096,9 @@ crag · 0 rules
     }
 
     #[tokio::test]
-    async fn explain_of_an_unknown_check_fails_named_not_silent() {
+    async fn recall_of_an_unknown_check_id_fails_named_not_silent() {
         let Bed { app, .. } = bed("explain-unknown");
-        let resp = post(&app, "/explain", serde_json::json!({ "check_id": 999_999 })).await;
+        let resp = post(&app, "/recall", serde_json::json!({ "check_id": 999_999 })).await;
         assert_eq!(resp["ok"].as_bool(), Some(false));
         assert!(resp["error"].as_str().unwrap().contains("999999"));
     }

@@ -4,17 +4,21 @@ crag verifies the instruction files coding agents read. It reads AGENTS.md,
 CLAUDE.md, .cursorrules and .github/copilot-instructions.md, turns each claim
 into a check an agent proposes, answers every check itself, and writes the
 verdict back into the file. The design is `docs/THE-LOOP.md` — read it first.
+A check belongs to a source — a note crag holds (`save`, `recall`) or an
+instruction file the repository holds (`propose`) — and the agent has five
+tools: `save`, `recall`, `propose`, `report`, `retire`.
 
 ## Layout
 
 - One Cargo workspace, two crates, one binary named `crag`.
 - `crates/crag-core/` — the library: the ledger, the readers, the verdicts.
 - `crates/crag/` — the binary: daemon, harness hooks, MCP bridge, CLI.
+- `crates/crag-core/src/source.rs` — a source and its origin; `head()` is the one query that reads a source by id.
 - `crates/crag-core/src/files.rs` — the only reader for `path`, `file_contains` and `config_key`; the working tree and a git commit are its two sources.
 - `crates/crag-core/src/reply.rs` — `verdict()`, THE-LOOP §3's table.
-- `crates/crag-core/src/schema.rs` — every table and column crag reads.
+- `crates/crag-core/src/schema.rs` — every table and column crag reads, and the numbered migrations above the base batch.
 - `crates/crag/src/daemon.rs` — the HTTP daemon, the only writer of the ledger.
-- `crates/crag/src/mcp.rs` — the stdio MCP bridge the agent calls.
+- `crates/crag/src/mcp.rs` — the stdio MCP bridge the agent calls; its five tools are the daemon's five calls.
 - `crates/crag/src/check.rs` — `crag check`, the CI gate over `.crag/checks.json`.
 - `study/` — the rot-rate and extraction-precision measurements and their corpus.
 - `npm/` — the download shim that fetches the release binary; it holds no logic.

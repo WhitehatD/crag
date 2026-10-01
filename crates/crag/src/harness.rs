@@ -120,7 +120,7 @@ pub struct Dialect {
     pub tool_at: &'static [&'static str],
     /// Where an MCP tool call's own `project` argument rides, if this
     /// harness's payload carries one. An MCP call touches no file — `crag
-    /// recall`/`save`/`attach`/`report`/`retire` argue with a project slug
+    /// recall`/`save`/`propose`/`report`/`retire` argue with a project slug
     /// instead, and that argument is the only signal a memory-only call into
     /// another project's ledger gives about which project it reached.
     /// EMPTY where a harness's tool-call payload is not known to carry this.
@@ -378,7 +378,7 @@ pub struct Incoming {
     pub touched: Vec<PathBuf>,
     pub tool: Option<String>,
     /// The `project` argument of an MCP tool call, if this harness's payload
-    /// carries one. A memory-only call (recall/save/attach/report/retire)
+    /// carries one. A memory-only call (recall/save/report/retire)
     /// touches no file, so this is the only way it can expand a session's
     /// working set at all.
     pub project: Option<String>,
