@@ -1,148 +1,98 @@
 # Contributing to crag
 
-Thanks for wanting to make crag better. This document is short on purpose — crag is a small tool, and the contribution process should match.
+Thanks for wanting to make crag better. This document is short on purpose.
 
 ## Quick start
 
 ```bash
 git clone https://github.com/WhitehatD/crag.git
 cd crag
-node test/all.js        # all tests should pass (539)
-node bin/crag.js help   # verify CLI works
+cargo test --workspace
+cargo run -p crag -- --help
 ```
 
-No dependencies, no build step, no linter setup. It's just Node.js.
+Rust 1.90 or newer (`rust-version` in `Cargo.toml`). One Cargo workspace,
+two crates: `crates/crag-core` (the library — the ledger, the readers, the
+verdicts) and `crates/crag` (the binary — daemon, hooks, MCP bridge, CLI).
+Read [`docs/THE-LOOP.md`](./docs/THE-LOOP.md) before changing behaviour; it
+is the design, and a change that disagrees with it changes it too.
 
-## What changes are welcome
+## The gate
 
-### Highly welcome
-- **New compile targets** — adding support for another AI coding tool (Tabnine, JetBrains, Void Editor, Kilo, etc.). See `src/compile/` for existing targets as templates.
-- **New workspace types** — adding detection for another monorepo tool. See `src/workspace/detect.js`.
-- **Bug fixes** — anything that reduces false positives in `crag audit --diff`, handles new edge cases in workspace detection, or fixes Windows/Unix portability issues.
-- **Test coverage** — more tests are always welcome, especially for edge cases.
-- **Documentation** — README clarifications, new workflow examples, troubleshooting entries.
+Every commit passes all four, in this order:
 
-### Less welcome (at least for now)
-- **New dependencies.** crag is intentionally zero-dependency. Stick to Node.js built-ins.
-- **Breaking changes to `governance.md` format.** The v2 annotations are additive; the v1 format must keep working.
-- **New runtime requirements.** crag should work on Node 18+ without polyfills.
-- **Vendor-specific features** that don't generalize (e.g., "add a flag specific to my company's internal CI").
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo test --workspace --no-default-features
+```
+
+The last builds crag without the embedding model, where recall is full-text
+only. CI runs the first three on Linux, Windows and macOS.
+
+## The ledger and its migrations
+
+Every table and column crag reads is declared in
+`crates/crag-core/src/store/schema.rs`. A new table goes in the base batch
+there, as `CREATE TABLE IF NOT EXISTS`. Any change to something that already
+exists — a column added, a column dropped, rows rewritten — is a **numbered
+migration** in `MIGRATIONS`:
+
+- the next unused number; a number is never reused, even one reserved and
+  never shipped;
+- an entry is never edited once it has shipped — a ledger at version N has
+  run exactly entries 1..=N, as they were;
+- each runs in its own transaction with the version bump inside it, so a
+  migration that fails leaves the ledger where it was;
+- it must be safe on a ledger an older engine already widened (use
+  `add_column_if_missing`), and it comes with a test that runs it on a
+  fixture ledger and checks the rows it touched.
+
+## Rules for tests
+
+- A test never binds port 8786 and never opens a ledger outside a temp
+  directory: the daemon on 8786 is someone's live memory.
+- Daemon tests drive the router with `Router::oneshot`; they do not start a
+  server.
+- The reason a constraint exists belongs in a test, not in a comment.
 
 ## How to contribute
 
-1. **Open an issue first** for non-trivial changes. A quick discussion prevents wasted work.
-2. **Fork the repo.**
-3. **Create a feature branch:** `git checkout -b feat/my-improvement`
-4. **Make your change.** Keep the commit focused — one logical change per PR.
-5. **Run the gates:** everything in `.claude/governance.md` must pass.
-   ```bash
-   node bin/crag.js check
-   node bin/crag.js diff
-   node test/all.js
-   ```
-6. **Add tests** for any new logic (put them in `test/<module>.test.js`).
-7. **Commit with a conventional commit message:** `feat: add X`, `fix: Y`, `docs: Z`, etc.
-8. **Open a pull request** against `master`. Explain what and why in the PR description.
+1. **Open an issue first** for anything non-trivial.
+2. Fork, branch (`git checkout -b feat/my-improvement`), make one focused
+   change.
+3. Run the gate.
+4. Commit with Conventional Commits: `feat(scope):`, `fix(scope):`,
+   `refactor(scope):`, `docs:`. A commit written with an agent carries a
+   `Co-Authored-By:` trailer.
+5. Open a pull request against `master` saying what and why.
 
 ## Code style
 
-- **Node.js CommonJS** (`require` / `module.exports`) — not ESM.
-- **Zero dependencies** in `package.json`.
-- **2-space indentation.**
-- **Semicolons.**
-- **Single quotes** for strings, backticks for template literals.
-- **'use strict';** at the top of every file.
-- **Comment why, not what.** If the code isn't self-explanatory, refactor rather than comment.
-- **Error handling at boundaries.** Internal modules can assume inputs are valid; public APIs and file I/O must be defensive.
+- `rustfmt` decides formatting; clippy with `-D warnings` decides the rest.
+- Comments say what the code does and why, in the present tense — no dates,
+  incident stories, note numbers or commit hashes.
+- Anything that must answer the same way in two places goes through one
+  function, never two kept in step by hand.
+- No absolute local paths in code, docs or instruction files; paths are
+  repository-relative.
+- No secrets in the tree; `.gitleaks.toml` configures the scan.
 
-## Testing
+## Releases (maintainers)
 
-All tests live in `test/`. Each file exports nothing — it runs assertions directly and updates `process.exitCode` on failure.
-
-To run just one file:
-```bash
-node test/parse.test.js
-```
-
-To run everything:
-```bash
-node test/all.js
-```
-
-## Architecture pointers
-
-- **`bin/crag.js`** — thin dispatcher, requires `src/cli.js`.
-- **`src/cli.js`** — command router + auto-update check.
-- **`src/commands/`** — one file per command. Keep commands thin; push logic into `src/governance/`, `src/workspace/`, etc.
-- **`src/governance/`** — the v2 parser and gate-to-shell conversion.
-- **`src/workspace/`** — workspace detection, member enumeration, hierarchy merge.
-- **`src/compile/`** — one file per compile target. Use `atomicWrite()` from `src/compile/atomic-write.js` for all file writes.
-- **`src/update/`** — version check + frontmatter/hash helpers shared by compile targets.
-
-## Customizing compiled targets
-
-Compiled targets (`.github/workflows/gates.yml`, `.forgejo/workflows/gates.yml`, etc.) are wrapped in `# crag:auto-start` / `# crag:auto-end` comment markers. **Everything between these markers is overwritten on every `crag compile` run.** Content outside the markers is preserved.
-
-To add project-specific CI steps that survive recompilation — such as `paths-ignore` blocks, tool-specific cache steps, or extra environment variables — place them **after** the `# crag:auto-end` line:
-
-```yaml
-# crag:auto-start
-# ... crag-managed content ...
-# crag:auto-end
-
-# Project customizations below are NOT managed by crag and will NOT be overwritten:
-on:
-  push:
-    paths-ignore:
-      - '**/*.md'
-```
-
-For markdown targets (`CLAUDE.md`, `AGENTS.md`, etc.), the same principle applies using `<!-- crag:auto-start -->` / `<!-- crag:auto-end -->` HTML comment markers, with a `<!-- custom:start -->` convention for the preserved section.
-
-## Release process (maintainers)
-
-Releases are fully automated. The maintainer workflow is:
-
-```bash
-# 1. Make your changes, add to CHANGELOG.md under ## [Unreleased]
-# 2. When ready to release, bump the version:
-npm run release:patch    # 0.2.1 → 0.2.2 (bug fixes)
-npm run release:minor    # 0.2.1 → 0.3.0 (new features)
-npm run release:major    # 0.2.1 → 1.0.0 (breaking changes)
-
-# 3. Review the diff (package.json + CHANGELOG.md updated)
-git diff
-
-# 4. Commit and push — everything else is automatic:
-git add -A
-git commit -m "release: v0.2.2"
-git push
-```
-
-That's it. The `release.yml` workflow will:
-1. Run all gates + 539 tests + compile-all smoke test
-2. Detect that the version in `package.json` is new
-3. Publish to npm with SLSA provenance
-4. Create the `v0.2.2` git tag
-5. Create a GitHub release with notes extracted from `CHANGELOG.md`
-6. Verify the package appears on the registry
-
-If the version hasn't changed, the workflow runs tests and exits without publishing. This means every regular commit still goes through CI but only version-bump commits trigger a release.
-
-**Requirements for the maintainer:**
-- `NPM_TOKEN` secret must be set in GitHub repo settings (granular access token with "bypass 2FA" enabled for `@whitehatd/crag`)
-- `GITHUB_TOKEN` is provided automatically
-- No manual `npm publish` or `gh release create` commands needed
-
-**Troubleshooting:**
-- If the workflow fails on the publish step, the package version may already exist. Bump again.
-- If the release fails after publish (rare), the npm publish stands — manually create the GitHub release from the CHANGELOG entry.
-- To force a re-publish of an existing version (e.g. to fix a corrupt release), use the `workflow_dispatch` trigger with `force_publish=true`. Note: npm does not allow overwriting published versions, so you'll need a version bump anyway.
+Bump `version` under `[workspace.package]` in `Cargo.toml` (and
+`npm/package.json`), add the matching `## [X.Y.Z]` section to
+`CHANGELOG.md`, commit, and push a `vX.Y.Z` tag. `.github/workflows/release.yml`
+builds the binary for every target, publishes a GitHub release with
+checksums, and uses that changelog section as the release notes.
 
 ## Security
 
-If you find a security issue, **do not open a public issue**. Email alexc.forbusiness@gmail.com instead.
+If you find a security issue, **do not open a public issue**. Email
+alexc.forbusiness@gmail.com instead.
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the Apache License, Version 2.0.
+By contributing, you agree that your contributions will be licensed under
+the Apache License, Version 2.0.

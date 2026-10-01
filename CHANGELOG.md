@@ -5,6 +5,61 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [25.0.0] — Unreleased
+
+crag is one Rust binary. It keeps, beside every claim an agent can check —
+a line of an instruction file, or a note the agent saved — the answer to
+whether it still holds, and writes that answer where the agent reads it.
+The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
+
+### What it is
+- **One binary, six commands.** `crag init`, `uninstall`, `daemon`, `mcp`,
+  `hook`, `check`. Everything else goes through the agent.
+- **Five tools.** `save`, `recall`, `propose`, `report`, `retire`, over a
+  stdio MCP bridge to one daemon on `127.0.0.1`. The daemon is the one
+  writer of one SQLite ledger.
+- **Two kinds of source, one engine.** A note the agent saves, and an
+  instruction file the repository holds (`AGENTS.md`, `CLAUDE.md`,
+  `.cursorrules`, `.github/copilot-instructions.md`). Their checks are read,
+  recorded and judged the same way.
+- **Eight kinds of check.** `path`, `file_contains` (with an optional
+  `glob` over a directory), `config_key`, `git_history`, `port`, `http`,
+  `session` (a rule about what the agent did, read from the tool log) and
+  `judged` (answered by the agent; may name a `command` the agent runs).
+- **One vocabulary.** A reading is `found`, `missing` or `unreachable`;
+  against the one before it, `first`, `same` or `changed`; and a claim
+  `holds`, is `stale`, `violated`, `unproven` or `not_here`.
+- **Trust is earned.** A check is trusted from the first reading crag took
+  in which it held — at birth, at the commit its line was written in, or
+  later. Prohibitions are trusted at birth. An unproven check is never
+  reported as a finding, and no call accepts one by fiat.
+- **Born failing, resolved on the spot.** Every new check is read once at
+  birth; `save` and `propose` return those that did not hold, with what was
+  found and the ways out. A malformed check is refused at birth, never
+  stored.
+- **The status block.** After every `propose`, crag writes between its own
+  markers in the instruction file: stale lines grouped by the commit that
+  broke them, violated rules, unproven checks, judged answers, uncheckable
+  lines, and the sections edited since they were proposed.
+- **Four moments in the harness.** Session start re-reads what git says
+  moved, answers the previous session's rules, and asks for the questions
+  owed; each prompt recalls what is relevant with its checks read again;
+  every tool call is logged; session end answers the session's rules
+  early. A hook that fails says so in one line and never fails the session.
+- **Recall by words and by meaning**, with a local embedding model and a
+  relevance floor; notes that no longer hold, and older handoffs, rank lower.
+- **CI.** `crag check` answers the committed `.crag/checks.json` in any
+  checkout and fails on a trusted rule that is stale or violated.
+- **Harnesses.** Claude Code, Codex and Cursor, declared once each and
+  watched for drift.
+
+## Retired — the JS CLI, the Python engine and everything before the Rust cutover
+
+Everything below describes the product before 2026-09-06, when the Rust
+binary replaced it: the `crag` Node CLI (`bin/`, `src/`), the Python
+`anchor/` memory engine, and the `gate/` plane. None of it ships. It is kept
+as it was written.
+
 ## [Unreleased]
 
 ### Added

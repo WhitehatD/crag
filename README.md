@@ -2,13 +2,35 @@
 
 **Memory that has to keep proving itself.**
 
-An agent learns something true and writes it down. Weeks later the code has
-changed and the memory hasn't — and it's still retrieved, still believed,
-still acted on. crag attaches an executable check to every fact an agent
-saves — *does this file still say that, does this config key still hold
-this value, does this commit still exist* — and asks the check again every
-time the fact is about to be handed back. What's gone stale gets caught
-before it reaches the model, not after.
+An `AGENTS.md` line says *"the app's configuration lives in
+`config/app.toml`"*. crag turns it into a question — *does `config/app.toml`
+exist?* — asks it, and writes the answer back into the file, beside the
+line, where the agent reads it next session:
+
+```markdown
+<!-- crag:status -->
+crag · 12 rules · 11 hold · 1 stale · 0 violated · 0 unproven · 0 judged · checked 2026-10-01T21:21 · HEAD 86d3bf2
+
+STALE — no longer true. Fix the file.
+  1 gone, likely a1b2c3d "move config under etc/"
+     lines 14 — do not rely on these
+<!-- crag:end -->
+```
+
+A note an agent saves mid-session is checked the same way: *"retry logic
+moved to `src/net/retry.rs`"* carries the check *does `src/net/retry.rs`
+exist?*, and the check is read again every time the note is handed back. A
+fact that has gone stale is caught before it reaches the model, not after.
+
+The agent does all of it, through five calls:
+
+| call | what it does |
+|---|---|
+| `save` | Write a note, with checks beside it — or, with a `source_id`, add checks to a note that exists. Every new check is read at once; any that does not hold comes back in `born_failing`, to be fixed on the spot. |
+| `recall` | Ask what is known. Every hit's local checks are read again right then, so a stale answer never rides along unverified. With a `check_id`, one check's whole story. |
+| `propose` | Turn an instruction file into checks: list its sections, then answer one section with a verdict for every line. crag reconciles, corroborates each rule against the commit it was written in, and writes the status block. |
+| `report` | Answer a `judged` check — a question only the agent can answer — with what came back and whether it holds. |
+| `retire` | Stop asking a question. History stays, in full. |
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/WhitehatD/crag/master/install.sh | sh   # macOS / Linux
@@ -22,30 +44,28 @@ irm https://raw.githubusercontent.com/WhitehatD/crag/master/install.ps1 | iex   
 
 ---
 
-## What it is
+## What a check can ask
 
-One static binary. One daemon. Five calls — nothing else is load-bearing.
-
-| Call | What it does |
-|---|---|
-| `save` | Write a note: a story, and optionally checks alongside it. Or, with a `source_id`, add checks to a note that already exists. A rejected check costs only itself; the note still saves. |
-| `recall` | Ask what's known. Every hit's local checks are asked again, right then — a stale answer never rides along unverified. Or, with a `check_id`, one check's full story. |
-| `propose` | The instruction files of a project and the checks their lines state: list the files and their sections, then answer a section line by line. crag reconciles, corroborates, and writes the verdict back into the file. |
-| `report` | Hand back a reply obtained for a check the agent had to answer itself (a command's output, a judgment call). |
-| `retire` | Declare a question isn't worth asking again. History stays, in full, forever. |
-
-A check names something a check can actually verify: `file_contains`,
-`config_key`, `git_history`, `port`, `http`. crag reads the ones it can read
-itself, the moment a note carrying them is delivered — no fixed schedule, no
-TTL. The one kind only an agent can answer (`judged`: a command it runs, a
-subjective call) waits for `report` instead of being guessed at.
+Eight kinds: `path`, `file_contains` (one file, or every file under a
+directory matching a `glob`), `config_key`, `git_history`, `port`, `http`,
+`session` (a rule about what the agent did, read from the tool log) and
+`judged` (a question only the agent can answer — crag records the answer,
+and never runs the `command` it may name).
 
 Every reading is `found`, `missing` or `unreachable`, and every check says
-one of five things about its claim: `holds`, `stale` (the thing is gone, or
-there without what the claim says), `violated` (a prohibition broken),
-`unproven` (crag has not yet seen it hold) or `not_here` (this machine
-cannot look). Those five words are the same in the hook, the status block
-crag writes into an instruction file, and every reply.
+one of five things about its claim:
+
+| verdict | means | who acts |
+|---|---|---|
+| `holds` | the claim is true | no one |
+| `stale` | the thing is gone, or there without what the claim says | fix the line or the note |
+| `violated` | a prohibition is broken, or a session broke a rule | fix the code |
+| `unproven` | crag has never seen this check hold — it may misread its line | fix or retire the check |
+| `not_here` | this machine cannot look | no one |
+
+Those five words are the same in the hook, the status block, and every
+reply. The design, every rule and every table: [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
+The same, drawn for a person: [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md).
 
 ## Install
 
@@ -63,68 +83,44 @@ checksum; none of them contain product logic of their own — see
 [`npm/`](./npm) if you want to read exactly what runs before you pipe it to
 a shell.
 
-Then:
+Then, from inside a git repository:
 
 ```bash
-crag init      # detects the harness (Claude Code / Codex CLI / Cursor by
-               # config shape), starts the daemon, registers hooks + the
-               # MCP bridge, self-tests the chain end to end. Idempotent.
+crag daemon --db ~/.crag/engine.db   # the one process that records answers; keep it running
+crag init                            # the ledger, every harness's hooks (Claude Code, Codex,
+                                     # Cursor), and the MCP bridge. Idempotent.
 ```
 
-## What ships today
-
-- **The daemon** (`crag daemon`) — one SQLite ledger, one write mutex taken
-  only for the indivisible insert (not for the read that precedes it), five
-  HTTP routes plus `/health` and a harness-internal `/reconcile`.
-- **The MCP bridge** (`crag mcp`) — the five calls above, stdio, nothing
-  more. See [`docs/mcp.md`](./docs/mcp.md).
-- **Hooks** for Claude Code, Codex CLI, and Cursor — session-start,
-  prompt-submit, post-tool, session-end — declared once per product and
-  reported against what's actually observed firing, not just what was
-  installed. See [`docs/harnesses.md`](./docs/harnesses.md).
-- **The git trigger** — a check backed by a file gets asked again the
-  moment `git` says that file moved, not on a poll.
-- **One history per check per machine.** A check's answers on one device
-  form one continuous lane, keyed by the check and the device and nothing
-  else — the ledger's UNIQUE constraint, so two parallel timelines for one
-  question cannot be written.
-
-## What isn't built yet
-
-`recall` is full-text search only (SQLite FTS5) — no embeddings, no cosine
-ranking. The governance compiler that generates `AGENTS.md` from CI and
-stack detection, and the request-time enforcement gateway, both existed in
-a prior JS/Python generation of this product and have not been rebuilt on
-the Rust engine. If you're looking for either, you're early — track
-[`docs/THE-LOOP.md`](./docs/THE-LOOP.md), which is the authoritative design
-doc for where this is going, not just where it's been.
+`crag init` registers the MCP bridge only against a daemon that answers the
+five calls, so start the daemon first.
 
 ## Commands
 
 ```
-crag init                          attach crag to this machine
-crag uninstall                     detach it
-crag daemon    --db <path>         run the engine (usually via crag init)
-crag mcp       [--url <daemon>]    stdio MCP bridge, 5 tools
+crag init      [--db <path>]             attach crag to this machine
+crag uninstall                           detach it; the ledger is untouched
+crag daemon    --db <path>               the one process that records answers, on 127.0.0.1
+crag mcp       [--url <daemon-url>]      stdio MCP bridge, five tools
 crag hook <session-start|prompt|post-tool|session-end>
-crag check     [--root <dir>]      answer .crag/checks.json for CI; exit 1 on a broken trusted rule
+crag check     [--root <dir>] [--json]   answer .crag/checks.json for CI; exit 1 on a broken trusted rule
 ```
 
 Everything else goes through the agent, over the five MCP calls.
 
-## Architecture
+## How it is built
 
 One Cargo workspace, two crates: `crag-core` (the ledger, the readers, the
-lanes and verdicts — a library, never published independently) and `crag`
-(the binary: daemon, hooks, MCP bridge, CLI). No JS, no Python, no second
-implementation wearing the same name.
+verdicts — a library, never published on its own) and `crag` (the binary:
+daemon, hooks, MCP bridge, CLI). One SQLite ledger, written by one daemon.
+`recall` ranks by words and, with the local embedding model, by meaning.
+Hooks for Claude Code, Codex and Cursor — see
+[`docs/harnesses.md`](./docs/harnesses.md); the bridge —
+[`docs/mcp.md`](./docs/mcp.md).
 
 ## Contributing
 
 Issues and PRs at [github.com/WhitehatD/crag](https://github.com/WhitehatD/crag).
-`cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D
-warnings` both have to pass clean — CI runs the same two commands on every
-push, across Windows, Linux, and macOS.
+See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for the gate every commit passes.
 
 ---
 

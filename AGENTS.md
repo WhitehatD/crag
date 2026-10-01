@@ -2,7 +2,7 @@
 
 crag verifies the instruction files coding agents read. It reads AGENTS.md,
 CLAUDE.md, .cursorrules and .github/copilot-instructions.md, turns each claim
-into a check an agent proposes, answers every check itself, and writes the
+into a check an agent proposes, reads every check it can, and writes the
 verdict back into the file. The design is `docs/THE-LOOP.md` — read it first.
 A check belongs to a source — a note crag holds (`save`, `recall`) or an
 instruction file the repository holds (`propose`) — and the agent has five
@@ -26,11 +26,12 @@ tools: `save`, `recall`, `propose`, `report`, `retire`.
 ## Build and test
 
 - Toolchain: Rust 1.90 or newer (`rust-version` in `Cargo.toml`).
-- Before every commit, all three must pass:
+- Before every commit, all four must pass:
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace`
-- CI (`.github/workflows/test.yml`) runs the same three on Linux, Windows and macOS.
+  - `cargo test --workspace --no-default-features`
+- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS.
 
 ## Rules
 
