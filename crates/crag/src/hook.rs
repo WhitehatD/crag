@@ -1158,6 +1158,10 @@ fn prompt(
 /// <evidence>` ([`check_line`]); a check that holds gets none. A check crag
 /// never saw hold, and a question nobody answered, is listed with its ways
 /// out instead ([`prove_or_kill`]). At most [`LINES_PER_NOTE`] of each.
+///
+/// A note whose trusted, readable checks mostly no longer hold is dated
+/// ([`dated_line`]): one line saying so, then at most [`LINES_WHEN_DATED`]
+/// of its check lines.
 fn remembered(hits: &[Delivered], refreshed: bool) -> String {
     let mut out = String::from(if refreshed {
         "crag remembers:\n"
@@ -1182,10 +1186,16 @@ fn remembered(hits: &[Delivered], refreshed: bool) -> String {
                 verdicts.push(line);
             }
         }
-        let lines = verdicts
-            .into_iter()
-            .take(LINES_PER_NOTE)
-            .chain(owed.into_iter().take(LINES_PER_NOTE));
+        let lines: Vec<String> = match dated_line(&h.checks) {
+            Some(dated) => std::iter::once(dated)
+                .chain(verdicts.into_iter().chain(owed).take(LINES_WHEN_DATED))
+                .collect(),
+            None => verdicts
+                .into_iter()
+                .take(LINES_PER_NOTE)
+                .chain(owed.into_iter().take(LINES_PER_NOTE))
+                .collect(),
+        };
         for line in lines {
             out.push_str(&format!("      {line}\n"));
         }
@@ -1195,6 +1205,9 @@ fn remembered(hits: &[Delivered], refreshed: bool) -> String {
 
 /// How many lines of each sort one note's checks get.
 const LINES_PER_NOTE: usize = 3;
+
+/// How many check lines follow a dated note's line.
+const LINES_WHEN_DATED: usize = 2;
 
 /// What a check line says beside its claim: what the latest reading found,
 /// since when the claim has not held, and the commit it stopped holding
@@ -1247,6 +1260,49 @@ fn verdict_line(c: &DeliveredCheck) -> Option<String> {
     };
     let verdict = if said.is_some() { "judged" } else { &c.verdict };
     Some(check_line(verdict, &c.claim, &evidence))
+}
+
+/// One line for a note whose checks mostly no longer hold, or `None`:
+///
+/// `dated since <date>: N of M claims no longer hold — supersede it if you
+/// write a newer one`
+///
+/// M counts the note's trusted checks crag reads that have a reading this
+/// device could take (not `not_here`); N those of them `stale` or
+/// `violated`. Dated when N is at least half of M. The date is the earliest
+/// `since` among them, else the commit one stopped holding across.
+fn dated_line(checks: &[DeliveredCheck]) -> Option<String> {
+    let measured: Vec<&DeliveredCheck> = checks
+        .iter()
+        .filter(|c| c.trusted && !answered_by_agent(c) && c.outcome.is_some())
+        .filter(|c| c.verdict != "not_here")
+        .collect();
+    let failing: Vec<&&DeliveredCheck> = measured
+        .iter()
+        .filter(|c| matches!(c.verdict.as_str(), "stale" | "violated"))
+        .collect();
+    let (n, m) = (failing.len(), measured.len());
+    if n == 0 || 2 * n < m {
+        return None;
+    }
+    let since = failing
+        .iter()
+        .filter_map(|c| c.since.as_deref())
+        .min()
+        .map(str::to_string)
+        .or_else(|| {
+            failing
+                .iter()
+                .find_map(|c| c.cause.as_ref())
+                .map(|c| c.commit.clone())
+        });
+    let head = match since {
+        Some(since) => format!("dated since {since}"),
+        None => "dated".to_string(),
+    };
+    Some(format!(
+        "{head}: {n} of {m} claims no longer hold — supersede it if you write a newer one"
+    ))
 }
 
 /// The verdicts worth interrupting for. Everything else is crag working.
@@ -2160,6 +2216,59 @@ mod tests {
         // A check that holds, or was never read, has no line.
         assert!(verdict_line(&check(11, "path", "holds", Some("found"), true, None)).is_none());
         assert!(verdict_line(&check(12, "path", "unproven", None, true, None)).is_none());
+    }
+
+    #[test]
+    fn a_note_whose_claims_mostly_no_longer_hold_is_dated_with_two_check_lines() {
+        let stale = |id: i64, since: &str| {
+            let mut c = check(
+                id,
+                "path",
+                "stale",
+                Some("missing"),
+                true,
+                Some(&format!("d{id}/ does not exist")),
+            );
+            c.since = Some(since.into());
+            c
+        };
+        let out = remembered(
+            &[note_with(vec![
+                stale(1, "2026-09-12"),
+                stale(2, "2026-09-03"),
+                stale(3, "2026-09-20"),
+                check(4, "path", "holds", Some("found"), true, None),
+                // Neither counts: an answer the agent gives, a reading this
+                // device cannot take.
+                check(5, "judged", "violated", Some("found"), false, None),
+                check(6, "port", "not_here", Some("unreachable"), true, None),
+            ])],
+            true,
+        );
+        assert_eq!(
+            out,
+            "crag remembers:\n  [crag/#42] a note\n      dated since 2026-09-03: 3 of 4 \
+             claims no longer hold — supersede it if you write a newer one\n      stale: \
+             claim 1 — d1/ does not exist · since 2026-09-12\n      stale: claim 2 — d2/ \
+             does not exist · since 2026-09-03\n"
+        );
+
+        // Half is enough; less than half is not.
+        let half = [
+            stale(1, "2026-09-12"),
+            check(2, "path", "holds", Some("found"), true, None),
+        ];
+        assert!(dated_line(&half).is_some());
+        let less = [
+            stale(1, "2026-09-12"),
+            check(2, "path", "holds", Some("found"), true, None),
+            check(3, "path", "holds", Some("found"), true, None),
+        ];
+        assert!(dated_line(&less).is_none());
+        // A claim crag never saw hold is not one that no longer holds.
+        let mut never = stale(1, "2026-09-12");
+        never.trusted = false;
+        assert!(dated_line(&[never]).is_none());
     }
 
     /// A loopback URL nothing listens on: bound, then released, so a connect
