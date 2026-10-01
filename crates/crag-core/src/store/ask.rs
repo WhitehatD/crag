@@ -184,6 +184,13 @@ pub struct Standing {
     /// second round trip.
     pub reply: Option<String>,
     pub ran_at: Option<String>,
+    /// The claim the check asks.
+    pub claim: String,
+    /// Whether crag has seen the check hold ([`crate::store::record::raise_trust_if_held`]).
+    pub trusted: bool,
+    /// The latest reading in one line — what was read and what came back.
+    /// `None` when nothing has been read, and for a kind the agent answers.
+    pub found: Option<String>,
 }
 
 /// Every live check of one note with its latest state, freshest first for
@@ -270,9 +277,11 @@ fn deliver(
     let mut out = Vec::new();
     for d in store.delivery(source_id, device)? {
         let mut latest = d.latest.clone();
+        let mut trusted = d.check.trust == crate::store::record::TRUSTED;
         if is_local_read(d.check.kind, &d.check.spec) {
             if let Some(result) = ask(resolver, &d.check) {
                 let recorded = record(&d, &result)?;
+                trusted = recorded.trusted;
                 // A check with no lane before this answer is shown from the
                 // lane the answer minted.
                 if d.shown_lane.is_none_or(|l| l == recorded.lane_id) {
@@ -280,25 +289,29 @@ fn deliver(
                         state: recorded.state.as_str(),
                         reply: result.reply.clone(),
                         ran_at: recorded.ran_at,
+                        found: Some(result.gist(d.check.kind, &d.check.spec)),
                     });
                 }
             }
         }
-        out.push(standing_of(&d.check, latest));
+        out.push(standing_of(&d.check, latest, trusted));
     }
     Ok(out)
 }
 
-fn standing_of(check: &Check, latest: Option<Latest>) -> Standing {
-    let (state, reply, ran_at) = match latest {
-        Some(l) => (l.state, l.reply, Some(l.ran_at)),
-        None if check.kind.is_readable() => (State::FirstLook.as_str(), None, None),
-        None => (State::Unanswered.as_str(), None, None),
+fn standing_of(check: &Check, latest: Option<Latest>, trusted: bool) -> Standing {
+    let (state, reply, ran_at, found) = match latest {
+        Some(l) => (l.state, l.reply, Some(l.ran_at), l.found),
+        None if check.kind.is_readable() => (State::FirstLook.as_str(), None, None, None),
+        None => (State::Unanswered.as_str(), None, None, None),
     };
     Standing {
         check_id: check.id,
         label: check.label.clone(),
         kind: check.kind.as_str(),
+        claim: check.asks.clone(),
+        trusted,
+        found,
         state,
         reply: reply.map(|r| {
             r.lines()
@@ -445,6 +458,45 @@ mod tests {
         // observed.
         std::fs::write(&bed.file, "the daemon binds loopback only\n").unwrap();
         assert_eq!(ask_all(&bed, id)[0].state, "first_look");
+    }
+
+    #[test]
+    fn a_delivered_check_carries_its_claim_its_trust_and_what_was_found() {
+        let bed = bed("trust-found");
+        let conn = Connection::open(&bed.db).unwrap();
+        let id = save_note(&conn, "a note", Some("crag"), "decision", None, None).unwrap();
+        let mut never = draft(&bed, "does it say 0.0.0.0");
+        never.spec.0["pattern"] = "0.0.0.0".into();
+        crate::attach(&conn, id, &never, Some("dev"), &no_roots, None).unwrap();
+        crate::attach(
+            &conn,
+            id,
+            &draft(&bed, "does it say loopback"),
+            Some("dev"),
+            &no_roots,
+            None,
+        )
+        .unwrap();
+        drop(conn);
+
+        let got = ask_all(&bed, id);
+        let path = bed.file.to_string_lossy().replace('\\', "/");
+        assert_eq!(got[0].claim, "does it say 0.0.0.0");
+        assert!(!got[0].trusted, "never seen to hold");
+        assert_eq!(
+            got[0].found.as_deref(),
+            Some(format!("not found in {path}: \"0.0.0.0\"").as_str())
+        );
+        assert!(got[1].trusted, "held when it was just read");
+
+        // Read back from the ledger rather than from this delivery's read.
+        std::fs::remove_file(&bed.file).unwrap();
+        let store = Store::open_readonly(&bed.db).unwrap();
+        let stored = store.delivery(id, "dev").unwrap();
+        assert_eq!(
+            stored[0].latest.as_ref().unwrap().found.as_deref(),
+            Some(format!("not found in {path}: \"0.0.0.0\"").as_str())
+        );
     }
 
     #[test]

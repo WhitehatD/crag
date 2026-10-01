@@ -78,6 +78,10 @@ pub struct Latest {
     pub state: &'static str,
     pub reply: Option<String>,
     pub ran_at: String,
+    /// What was read and what came back, in one line
+    /// ([`crate::reply::CheckResult::gist`]); `None` for an answer the agent
+    /// gave and for a row whose outcome no longer parses.
+    pub found: Option<String>,
 }
 
 /// The `checks` columns a [`Check`] is read from, in [`CheckRow::read`]'s order.
@@ -130,7 +134,7 @@ fn delivery_sql() -> String {
     format!(
         "SELECT {CHECK_COLUMNS_OF_C},
                 (SELECT MIN(id) FROM check_lanes WHERE check_id = c.id),
-                l.id, r.state, r.reply, r.ran_at
+                l.id, r.state, r.reply, r.ran_at, r.outcome, r.receipt_json
            FROM checks c
            LEFT JOIN check_lanes l
              ON l.id = COALESCE(
@@ -143,6 +147,36 @@ fn delivery_sql() -> String {
           WHERE c.insight_id = ?1 AND c.retired_at IS NULL
           ORDER BY c.id"
     )
+}
+
+/// [`crate::reply::CheckResult::gist`] of a stored reading of `check`: its
+/// outcome, its reply, and the `read` and `reason` its receipt recorded.
+/// `None` for a kind the agent answers, or an outcome that no longer parses.
+fn stored_gist(
+    check: &Check,
+    outcome: Option<&str>,
+    reply: &Option<String>,
+    receipt_json: Option<&str>,
+) -> Option<String> {
+    if !check.kind.is_readable() {
+        return None;
+    }
+    let outcome = Outcome::parse(outcome?)?;
+    let receipt: serde_json::Value = receipt_json
+        .and_then(|r| serde_json::from_str(r).ok())
+        .unwrap_or_default();
+    let field = |k: &str| receipt[k].as_str().unwrap_or_default().to_string();
+    let result = crate::reply::CheckResult {
+        outcome,
+        reply: reply.clone(),
+        receipt: field("read"),
+        reason: field("reason"),
+        duration_ms: 0,
+        error: None,
+        locations: None,
+        holds: None,
+    };
+    Some(result.gist(check.kind, &check.spec))
 }
 
 /// One `checks` row as stored, before its kind and spec are parsed.
@@ -289,17 +323,22 @@ impl Store {
             let state: Option<String> = r.get(CheckRow::WIDTH + 2)?;
             let reply: Option<String> = r.get(CheckRow::WIDTH + 3)?;
             let ran_at: Option<String> = r.get(CheckRow::WIDTH + 4)?;
-            Ok((check, first_lane, shown_lane, state, reply, ran_at))
+            let outcome: Option<String> = r.get(CheckRow::WIDTH + 5)?;
+            let receipt: Option<String> = r.get(CheckRow::WIDTH + 6)?;
+            Ok((
+                check, first_lane, shown_lane, state, reply, ran_at, outcome, receipt,
+            ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (check, first_lane, shown_lane, state, reply, ran_at) = row?;
+            let (check, first_lane, shown_lane, state, reply, ran_at, outcome, receipt) = row?;
             let Some(check) = check.parse() else {
                 continue;
             };
             let latest = match (state, ran_at) {
                 (Some(state), Some(ran_at)) => Some(Latest {
                     state: State::parse(&state).map_or("unknown", State::as_str),
+                    found: stored_gist(&check, outcome.as_deref(), &reply, receipt.as_deref()),
                     reply,
                     ran_at,
                 }),
