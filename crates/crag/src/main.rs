@@ -1175,9 +1175,10 @@ fn reconcile(argv: &[String]) -> Result<()> {
 /// view over a history nobody refreshed is a claim about the past wearing the
 /// present tense.
 ///
-/// Local reads refresh here, every time, with no floor and no batch — opening a
-/// file is not expensive. Remote ones keep to their own cadence, so an inbox
-/// never turns into 55 network round trips.
+/// Local reads — a file, a config, git, this device's own loopback — refresh
+/// here, every time, with no floor and no batch: opening one is not expensive
+/// and bothers nobody else. Reads of another host keep to their own cadence,
+/// so an inbox never turns into 55 network round trips.
 fn inbox(argv: &[String]) -> Result<()> {
     let args = parse_args(argv)?;
     let store = Store::open_readonly(&args.db)?;
@@ -1210,7 +1211,7 @@ fn inbox(argv: &[String]) -> Result<()> {
         for lane in lanes {
             let mut history = store.lane_history(lane.id)?;
 
-            if check.kind.is_local_read() {
+            if crag_core::spec::is_local_read(check.kind, &check.spec) {
                 if let Some(result) = reader::read(check.kind, &check.spec, &ctx) {
                     let previous = store.latest_result(lane.id)?;
                     let state =

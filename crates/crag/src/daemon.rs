@@ -392,11 +392,13 @@ fn default_limit() -> usize {
 /// REFRESH ON DELIVERY. A story is never handed over without its checks'
 /// latest replies, because a note delivered with a stale answer beside it is
 /// exactly the thing crag exists to prevent: it reads as verified and is not.
-/// The local reads — file, config, git — are asked NOW, at the moment of
-/// delivery, which is the only moment their answer is known to be current.
+/// The local reads — file, config, git, a socket to this device's own
+/// loopback — are asked NOW, at the moment of delivery, which is the only
+/// moment their answer is known to be current.
 ///
 /// This endpoint is called by the harness prompt hook on every user turn,
-/// unattended — network reads keep their own cadence and are NOT asked here:
+/// unattended — reads of another host keep their own cadence and are NOT
+/// asked here:
 /// THE-LOOP §5's "explicit recall" and §12's "the moment someone asks" name
 /// a deliberate ask, in contrast with exactly this kind of automatic one.
 /// Agent-answered kinds are handed over as they last stood, named so the

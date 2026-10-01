@@ -10,6 +10,7 @@
 use crate::reader::{self, ExecContext, ResolveRoot};
 use crate::record::{lane_for, record_result, Binding, Grade, Recorded, Session, World};
 use crate::reply::{CheckResult, State};
+use crate::spec::is_local_read;
 use crate::store::{Check, DeviceRoots, Store};
 use anyhow::Result;
 use rusqlite::Connection;
@@ -132,9 +133,10 @@ pub fn ask_and_record(
 /// `ask_and_record`, but taking the write mutex only for the record step.
 ///
 /// The read (`ask`) never needs the write lock: SQLite serializes writes on
-/// its own, and `is_local_read` already keeps a network kind off this path,
-/// so the only cost a read can impose here is a slow disk or a slow `git
-/// log`, never a slow socket. Holding the mutex across that read anyway
+/// its own, and `is_local_read` already keeps a read of another host off
+/// this path, so the only cost a read can impose here is a slow disk, a slow
+/// `git log` or this device's own loopback, never a round trip somewhere
+/// else. Holding the mutex across that read anyway
 /// would queue every other write in the daemon behind one slow filesystem
 /// call for no correctness reason — the lock exists to serialize the write,
 /// not to protect the read, so it is taken only around the write.
@@ -171,9 +173,10 @@ pub struct Standing {
 /// Every live check of one note with its latest state, freshest first for
 /// anything that reads locally.
 ///
-/// This is refresh-on-delivery. Local reads — file, config, git — are asked
-/// NOW, because they cost a filesystem access and the answer is the whole
-/// point of handing the note over. Network reads keep their own cadence:
+/// This is refresh-on-delivery. Local reads — file, config, git, and a
+/// socket to this device's own loopback — are asked NOW, because they cost
+/// this device alone and the answer is the whole point of handing the note
+/// over. Reads of another host keep their own cadence:
 /// this function is called from the prompt hook's automatic recall on EVERY
 /// user turn, which is exactly the load-generator case THE-LOOP §5 and §12
 /// warn against — "the moment someone asks" names a deliberate, explicit
@@ -196,7 +199,7 @@ pub fn deliver_checks(
 ) -> Result<Vec<Standing>> {
     let mut out = Vec::new();
     for check in store.live_checks_for(insight_id)? {
-        if check.kind.is_local_read() {
+        if is_local_read(check.kind, &check.spec) {
             let _ = ask_and_record(store, conn, resolver, device, &check, session)?;
         }
         out.push(standing_of(store, conn, device, &check)?);
@@ -220,7 +223,7 @@ pub fn deliver_checks_locked(
 ) -> Result<Vec<Standing>> {
     let mut out = Vec::new();
     for check in store.live_checks_for(insight_id)? {
-        if check.kind.is_local_read() {
+        if is_local_read(check.kind, &check.spec) {
             let _ = ask_and_record_locked(store, write, resolver, device, &check, session)?;
         }
         out.push(standing_of(store, store.conn(), device, &check)?);
@@ -425,8 +428,13 @@ mod tests {
         // 60 delivered turns against the real corpus, including live SSH
         // probes and a rate-limited GitHub API call, plus a multi-second
         // block on one unreachable host. Reverted. This guards the revert.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        //
+        // The host is RFC 5737 TEST-NET-1: another machine by every rule,
+        // routable by none, so a delivery that wrongly asked it would record
+        // an UNREACHABLE result and fail the count below without reaching
+        // anything. (It was loopback once; loopback is a local read now, and
+        // the sibling test below covers it.)
+        let port = 9;
 
         let bed = bed("remote-delivery");
         let conn = Connection::open(&bed.db).unwrap();
@@ -443,11 +451,11 @@ mod tests {
             claim: "is the daemon's port open".into(),
             kind: Kind::Port,
             spec: Spec::parse(
-                &serde_json::json!({ "host": "127.0.0.1", "port": port }).to_string(),
+                &serde_json::json!({ "host": "192.0.2.1", "port": port }).to_string(),
             )
             .unwrap(),
             label: None,
-            reads: vec!["127.0.0.1".to_string()],
+            reads: vec!["192.0.2.1".to_string()],
         };
         crate::attach(&conn, id, &draft, Some("dev"), &no_roots, None).unwrap();
         drop(conn);
@@ -466,8 +474,77 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0, "delivery must not have touched the network at all");
+    }
 
-        drop(listener);
+    #[test]
+    fn a_loopback_read_is_asked_by_a_delivery_like_a_file_is() {
+        // #4902: THE-LOOP counts a socket to this device's own loopback as a
+        // local read — it costs nobody else's latency, rate limit or audit
+        // log — so it refreshes on delivery like a file does. Before the
+        // split looked at the host, every `http` check on the daemon's own
+        // /health sat at `first_look` forever between explicit refreshes.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // One request, one answer, then the thread ends.
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let mut got = Vec::new();
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+            )
+            .unwrap();
+        });
+
+        let bed = bed("loopback-delivery");
+        let conn = Connection::open(&bed.db).unwrap();
+        let id = save_note(
+            &conn,
+            "the daemon answers /health",
+            Some("crag"),
+            "decision",
+            None,
+            None,
+        )
+        .unwrap();
+        let draft = CheckDraft {
+            claim: "does the daemon still answer /health".into(),
+            kind: Kind::Http,
+            spec: Spec::parse(
+                &serde_json::json!({
+                    "url": format!("http://127.0.0.1:{port}/health"),
+                    "expect_status": 200,
+                })
+                .to_string(),
+            )
+            .unwrap(),
+            label: None,
+            reads: vec!["127.0.0.1".to_string()],
+        };
+        crate::attach(&conn, id, &draft, Some("dev"), &no_roots, None).unwrap();
+        drop(conn);
+
+        let delivered = ask_all(&bed, id);
+        server.join().unwrap();
+        assert_eq!(delivered.len(), 1);
+        // `first_look` is also what a never-asked check renders as; the reply
+        // and the result count are what prove this delivery asked.
+        assert_eq!(delivered[0].state, "first_look");
+        assert_eq!(delivered[0].reply.as_deref(), Some("status 200"));
+
+        let n: i64 = Connection::open(&bed.db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "one delivery, one loopback read, one result");
     }
 
     #[test]
