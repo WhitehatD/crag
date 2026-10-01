@@ -1218,10 +1218,11 @@ struct ProposeIn {
     verdicts: Vec<VerdictIn>,
 }
 
-/// One line's answer. `checks` empty means the line yields none — THE-LOOP
-/// §5's `skip` and `ambiguous` both reach reconciliation the same way, as a
-/// line that produced no check; `ambiguous` additionally carries the rewrite
-/// the agent proposes, which is reported back untouched and never applied.
+/// One line's answer. `checks` empty means the line yields none, and then
+/// THE-LOOP §5 wants it said why: `ambiguous` carries the rewrite the agent
+/// proposes, which is reported back untouched and never applied; otherwise
+/// `reason` names why no check is possible, and `why` says it in a sentence
+/// when the reason is `uncheckable`.
 #[derive(Deserialize)]
 struct VerdictIn {
     line: usize,
@@ -1229,6 +1230,10 @@ struct VerdictIn {
     checks: Vec<CheckIn>,
     #[serde(default)]
     ambiguous: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    why: Option<String>,
 }
 
 /// THE-LOOP §9's `propose`, in three shapes by what it is given.
@@ -1297,13 +1302,12 @@ async fn propose(
         body.verdicts
             .iter()
             .map(|v| {
-                let verdict = if !v.checks.is_empty() {
-                    crag_core::instruction::propose::LineVerdict::Checks(v.checks.len())
-                } else if v.ambiguous.is_some() {
-                    crag_core::instruction::propose::LineVerdict::Ambiguous
-                } else {
-                    crag_core::instruction::propose::LineVerdict::Skip
-                };
+                let verdict = crag_core::instruction::propose::LineVerdict::of(
+                    v.checks.len(),
+                    v.ambiguous.is_some(),
+                    v.reason.as_deref(),
+                    v.why.as_deref(),
+                );
                 (v.line, verdict)
             })
             .collect();
@@ -1314,6 +1318,18 @@ async fn propose(
             "ok": false,
             "error": "incomplete: every line of the section needs a verdict",
             "missing_lines": missing,
+        }))
+        .into_response();
+    }
+
+    // A line that yields no check must say why. Without this a claim the
+    // agent could not check would read the same as a heading.
+    let unexplained = crag_core::instruction::propose::unexplained_lines(&answered);
+    if !unexplained.is_empty() {
+        return Json(serde_json::json!({
+            "ok": false,
+            "error": "unexplained: a line with no checks and no ambiguous rewrite needs a reason — structural, example, conditional, or uncheckable with a why",
+            "reasonless_lines": unexplained,
         }))
         .into_response();
     }
@@ -1350,6 +1366,19 @@ async fn propose(
             v.ambiguous
                 .as_ref()
                 .map(|rewrite| serde_json::json!({ "line": v.line, "rewrite": rewrite }))
+        })
+        .collect();
+    let reasons: Vec<(
+        usize,
+        crag_core::instruction::propose::LineReason,
+        Option<String>,
+    )> = body
+        .verdicts
+        .iter()
+        .filter(|v| v.checks.is_empty() && v.ambiguous.is_none())
+        .filter_map(|v| {
+            let reason = crag_core::instruction::propose::LineReason::parse(v.reason.as_deref()?)?;
+            Some((v.line, reason, v.why.clone()))
         })
         .collect();
     let mut proposed = Vec::new();
@@ -1466,6 +1495,7 @@ async fn propose(
         let result = (|| -> anyhow::Result<Vec<i64>> {
             let touched = crag_core::instruction::site::stated_in(&conn, source_id, &section.hash)?;
             crag_core::instruction::site::restate(&conn, source_id, &section, &text, &stated)?;
+            crag_core::instruction::site::restate_reasons(&conn, source_id, &section, &reasons)?;
             let gone =
                 crag_core::instruction::site::settle(&conn, source_id, &all_sections, &touched)?;
             let mut retired = Vec::new();
@@ -2000,7 +2030,7 @@ mod tests {
             &app,
             "/propose",
             serde_json::json!({ "project": "widget", "section": hash,
-                                "verdicts": [{ "line": 1 }, { "line": 2 }] }),
+                                "verdicts": [{ "line": 1, "reason": "structural" }, { "line": 2, "reason": "structural" }] }),
         )
         .await;
         assert_eq!(no_path["ok"], false, "{no_path}");
@@ -2008,7 +2038,7 @@ mod tests {
             &app,
             "/propose",
             serde_json::json!({ "project": "widget", "path": "CLAUDE.md",
-                                "verdicts": [{ "line": 1 }, { "line": 2 }] }),
+                                "verdicts": [{ "line": 1, "reason": "structural" }, { "line": 2, "reason": "structural" }] }),
         )
         .await;
         assert_eq!(no_section["ok"], false, "{no_section}");
@@ -2017,7 +2047,7 @@ mod tests {
             &app,
             "/propose",
             serde_json::json!({ "project": "widget", "path": "CLAUDE.md", "section": hash,
-                                "verdicts": [{ "line": 1 }, { "line": 2 }] }),
+                                "verdicts": [{ "line": 1, "reason": "structural" }, { "line": 2, "reason": "structural" }] }),
         )
         .await;
         assert_eq!(submitted["ok"], true, "{submitted}");
@@ -2155,13 +2185,13 @@ mod tests {
             serde_json::json!({
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
                 "verdicts": [
-                    { "line": 1 },
+                    { "line": 1, "reason": "structural" },
                     { "line": 2, "checks": [{
                         "claim": "the entry point is bin/tool.js",
                         "kind": "file_contains",
                         "spec": { "path": "bin/tool.js", "pattern": "console.log" }
                     }]},
-                    { "line": 3 }
+                    { "line": 3, "reason": "structural" }
                 ]
             }),
         )
@@ -2393,13 +2423,13 @@ mod tests {
             serde_json::json!({
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
                 "verdicts": [
-                    { "line": 1 },
+                    { "line": 1, "reason": "structural" },
                     { "line": 2, "checks": [{
                         "claim": "AGENTS.md contains the heading # One",
                         "kind": "file_contains",
                         "spec": { "path": "AGENTS.md", "pattern": "# One" }
                     }]},
-                    { "line": 3 }
+                    { "line": 3, "reason": "structural" }
                 ]
             }),
         )
@@ -2427,13 +2457,13 @@ mod tests {
             serde_json::json!({
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
                 "verdicts": [
-                    { "line": 1 },
+                    { "line": 1, "reason": "structural" },
                     { "line": 2, "checks": [{
                         "claim": "AGENTS.md has a heading # Nowhere",
                         "kind": "file_contains",
                         "spec": { "path": "AGENTS.md", "pattern": "# Nowhere" }
                     }]},
-                    { "line": 3 }
+                    { "line": 3, "reason": "structural" }
                 ]
             }),
         )
@@ -2474,13 +2504,13 @@ mod tests {
             serde_json::json!({
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
                 "verdicts": [
-                    { "line": 1 },
+                    { "line": 1, "reason": "structural" },
                     { "line": 2, "checks": [{
                         "claim": "AGENTS.md contains the heading # One",
                         "kind": "file_contains",
                         "spec": { "path": "AGENTS.md", "pattern": "# One" }
                     }]},
-                    { "line": 3 }
+                    { "line": 3, "reason": "structural" }
                 ]
             }),
         )
@@ -2497,7 +2527,7 @@ mod tests {
         let start = two["start_line"].as_u64().unwrap();
         let end = two["end_line"].as_u64().unwrap();
         let verdicts: Vec<_> = (start..=end)
-            .map(|l| serde_json::json!({ "line": l }))
+            .map(|l| serde_json::json!({ "line": l, "reason": "structural" }))
             .collect();
 
         // Section Two answered with no checks at all — the sharpest form of
@@ -2557,7 +2587,7 @@ mod tests {
             serde_json::json!({
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
                 "verdicts": [
-                    { "line": 1 }, { "line": 2 }, { "line": 3 },
+                    { "line": 1, "reason": "structural" }, { "line": 2, "reason": "structural" }, { "line": 3, "reason": "structural" },
                     { "line": 999, "checks": [{
                         "claim": "AGENTS.md contains the heading # One",
                         "kind": "file_contains",
@@ -2587,13 +2617,126 @@ mod tests {
             "/propose",
             serde_json::json!({
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
-                "verdicts": [ { "line": 1 } ]
+                "verdicts": [ { "line": 1, "reason": "structural" } ]
             }),
         )
         .await;
 
         assert_eq!(resp["ok"].as_bool(), Some(false));
         assert_eq!(resp["missing_lines"], serde_json::json!([2, 3]));
+    }
+
+    #[tokio::test]
+    async fn a_checkless_line_with_no_reason_is_refused_and_named() {
+        let ProposeBed {
+            app,
+            db,
+            section_hash,
+        } = propose_bed("propose-reasonless", agents_md_fixture()).await;
+
+        let resp = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [
+                    { "line": 1, "reason": "structural" },
+                    { "line": 2 },
+                    { "line": 3, "reason": "uncheckable" }
+                ]
+            }),
+        )
+        .await;
+
+        assert_eq!(resp["ok"].as_bool(), Some(false), "{resp}");
+        assert_eq!(
+            resp["error"],
+            "unexplained: a line with no checks and no ambiguous rewrite needs a reason — \
+             structural, example, conditional, or uncheckable with a why"
+        );
+        assert_eq!(resp["reasonless_lines"], serde_json::json!([2, 3]));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let stored: i64 = conn
+            .query_row("SELECT COUNT(*) FROM line_reasons", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, 0, "a refused section stores nothing");
+    }
+
+    fn line_reasons(db: &Path) -> Vec<(i64, String, Option<String>)> {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT line_offset, reason, why FROM line_reasons ORDER BY line_offset")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn line_reasons_are_stored_and_replaced_on_re_propose() {
+        let ProposeBed {
+            app,
+            db,
+            section_hash,
+        } = propose_bed("propose-reasons", agents_md_fixture()).await;
+        let agents_md = db.parent().unwrap().join("repo").join("AGENTS.md");
+        let body = |line2: serde_json::Value| {
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [ { "line": 1, "reason": "structural" }, line2,
+                              { "line": 3, "reason": "structural" } ]
+            })
+        };
+
+        let resp = post(
+            &app,
+            "/propose",
+            body(serde_json::json!({
+                "line": 2, "reason": "uncheckable", "why": "a matter of taste"
+            })),
+        )
+        .await;
+        assert!(resp["ok"].as_bool().unwrap(), "{resp}");
+        assert_eq!(
+            line_reasons(&db),
+            vec![
+                (0, "structural".into(), None),
+                (1, "uncheckable".into(), Some("a matter of taste".into())),
+                (2, "structural".into(), None),
+            ]
+        );
+        let block = std::fs::read_to_string(&agents_md).unwrap();
+        assert!(
+            block.contains("· 0 judged · 1 uncheckable · checked "),
+            "{block}"
+        );
+        assert!(
+            block.contains(
+                "UNCHECKABLE — stated, but nothing crag can read answers it.\n  \
+                 line 2    the file AGENTS.md contains \"# One\" — a matter of taste\n"
+            ),
+            "{block}"
+        );
+
+        let resp = post(
+            &app,
+            "/propose",
+            body(serde_json::json!({ "line": 2, "reason": "example" })),
+        )
+        .await;
+        assert!(resp["ok"].as_bool().unwrap(), "{resp}");
+        assert_eq!(
+            line_reasons(&db),
+            vec![
+                (0, "structural".into(), None),
+                (1, "example".into(), None),
+                (2, "structural".into(), None),
+            ]
+        );
+        let block = std::fs::read_to_string(&agents_md).unwrap();
+        assert!(!block.contains("uncheckable"), "{block}");
+        assert!(!block.contains("UNCHECKABLE"), "{block}");
     }
 
     #[tokio::test]
@@ -2605,7 +2748,7 @@ mod tests {
             "/propose",
             serde_json::json!({
                 "project": "widget", "path": "AGENTS.md", "section": "not-a-real-hash",
-                "verdicts": [ { "line": 1 }, { "line": 2 }, { "line": 3 } ]
+                "verdicts": [ { "line": 1, "reason": "structural" }, { "line": 2, "reason": "structural" }, { "line": 3, "reason": "structural" } ]
             }),
         )
         .await;
@@ -2620,13 +2763,13 @@ mod tests {
             app, section_hash, ..
         } = propose_bed("propose-idempotent", agents_md_fixture()).await;
         let verdicts = serde_json::json!([
-            { "line": 1 },
+            { "line": 1, "reason": "structural" },
             { "line": 2, "checks": [{
                 "claim": "AGENTS.md contains the heading # One",
                 "kind": "file_contains",
                 "spec": { "path": "AGENTS.md", "pattern": "# One" }
             }]},
-            { "line": 3 }
+            { "line": 3, "reason": "structural" }
         ]);
         let body = serde_json::json!({
             "project": "widget", "path": "AGENTS.md", "section": section_hash,
@@ -2654,7 +2797,7 @@ mod tests {
             "/propose",
             serde_json::json!({
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
-                "verdicts": [ { "line": 1 }, { "line": 2 }, { "line": 3 } ]
+                "verdicts": [ { "line": 1, "reason": "structural" }, { "line": 2, "reason": "structural" }, { "line": 3, "reason": "structural" } ]
             }),
         )
         .await;
@@ -2695,7 +2838,7 @@ mod tests {
                 "/propose",
                 serde_json::json!({
                     "project": "widget", "path": path, "section": section_hash,
-                    "verdicts": [ { "line": 1 }, { "line": 2 } ]
+                    "verdicts": [ { "line": 1, "reason": "structural" }, { "line": 2, "reason": "structural" } ]
                 }),
             )
             .await;
@@ -2716,13 +2859,13 @@ mod tests {
         let with_check = serde_json::json!({
             "project": "widget", "path": "AGENTS.md", "section": section_hash,
             "verdicts": [
-                { "line": 1 },
+                { "line": 1, "reason": "structural" },
                 { "line": 2, "checks": [{
                     "claim": "AGENTS.md contains the heading # One",
                     "kind": "file_contains",
                     "spec": { "path": "AGENTS.md", "pattern": "# One" }
                 }]},
-                { "line": 3 }
+                { "line": 3, "reason": "structural" }
             ]
         });
         let first = post(&app, "/propose", with_check).await;
@@ -2730,7 +2873,7 @@ mod tests {
 
         let without_check = serde_json::json!({
             "project": "widget", "path": "AGENTS.md", "section": section_hash,
-            "verdicts": [ { "line": 1 }, { "line": 2 }, { "line": 3 } ]
+            "verdicts": [ { "line": 1, "reason": "structural" }, { "line": 2, "reason": "structural" }, { "line": 3, "reason": "structural" } ]
         });
         let second = post(&app, "/propose", without_check).await;
         assert_eq!(second["retired"], serde_json::json!([id]));
@@ -2790,13 +2933,13 @@ mod tests {
             serde_json::json!({
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
                 "verdicts": [
-                    { "line": 1 },
+                    { "line": 1, "reason": "structural" },
                     { "line": 2, "checks": [{
                         "claim": "the entry point is bin/tool.js",
                         "kind": "file_contains",
                         "spec": { "path": "bin/tool.js", "pattern": "console.log" }
                     }]},
-                    { "line": 3 }
+                    { "line": 3, "reason": "structural" }
                 ]
             }),
         )
@@ -2827,13 +2970,13 @@ mod tests {
             serde_json::json!({
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
                 "verdicts": [
-                    { "line": 1 },
+                    { "line": 1, "reason": "structural" },
                     { "line": 2, "checks": [{
                         "claim": format!("AGENTS.md contains {pattern}"),
                         "kind": "file_contains",
                         "spec": { "path": "AGENTS.md", "pattern": pattern }
                     }]},
-                    { "line": 3 }
+                    { "line": 3, "reason": "structural" }
                 ]
             }),
         )
@@ -2882,13 +3025,13 @@ mod tests {
             serde_json::json!({
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
                 "verdicts": [
-                    { "line": 1 },
+                    { "line": 1, "reason": "structural" },
                     { "line": 2, "checks": [{
                         "claim": "AGENTS.md contains the heading # One",
                         "kind": "file_contains",
                         "spec": { "path": "AGENTS.md", "pattern": "# One" }
                     }]},
-                    { "line": 3 }
+                    { "line": 3, "reason": "structural" }
                 ]
             }),
         )
@@ -2917,13 +3060,13 @@ mod tests {
         let body = serde_json::json!({
             "project": "widget", "path": "AGENTS.md", "section": section_hash,
             "verdicts": [
-                { "line": 1 },
+                { "line": 1, "reason": "structural" },
                 { "line": 2, "checks": [{
                     "claim": "AGENTS.md contains the heading # One",
                     "kind": "file_contains",
                     "spec": { "path": "AGENTS.md", "pattern": "# One" }
                 }]},
-                { "line": 3 }
+                { "line": 3, "reason": "structural" }
             ]
         });
         // Twice: the first write creates the block, the second replaces it
@@ -2971,13 +3114,13 @@ mod tests {
         let body = serde_json::json!({
             "project": "widget", "path": "AGENTS.md", "section": section_hash,
             "verdicts": [
-                { "line": 1 },
+                { "line": 1, "reason": "structural" },
                 { "line": 2, "checks": [{
                     "claim": "AGENTS.md contains the heading # One",
                     "kind": "file_contains",
                     "spec": { "path": "AGENTS.md", "pattern": "# One" }
                 }]},
-                { "line": 3 }
+                { "line": 3, "reason": "structural" }
             ]
         });
         let first = post(&app, "/propose", body.clone()).await;
@@ -3035,13 +3178,13 @@ mod tests {
             serde_json::json!({
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
                 "verdicts": [
-                    { "line": 1 },
+                    { "line": 1, "reason": "structural" },
                     { "line": 2, "checks": [{
                         "claim": "the entry point is bin/tool.js",
                         "kind": "file_contains",
                         "spec": { "path": "bin/tool.js", "pattern": "console.log" }
                     }]},
-                    { "line": 3 }
+                    { "line": 3, "reason": "structural" }
                 ]
             }),
         )
@@ -3121,13 +3264,13 @@ mod tests {
             serde_json::json!({
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
                 "verdicts": [
-                    { "line": 1 },
+                    { "line": 1, "reason": "structural" },
                     { "line": 2, "checks": [{
                         "claim": "the entry point is bin/tool.js",
                         "kind": "file_contains",
                         "spec": { "path": "bin/tool.js", "pattern": "console.log" }
                     }]},
-                    { "line": 3 }
+                    { "line": 3, "reason": "structural" }
                 ]
             }),
         )
@@ -3176,7 +3319,12 @@ mod tests {
                 .iter()
                 .map(|l| {
                     let l = l.as_u64().unwrap() as usize;
-                    serde_json::json!({ "line": l, "checks": checks_for(l) })
+                    let checks = checks_for(l);
+                    if checks.is_empty() {
+                        serde_json::json!({ "line": l, "reason": "structural" })
+                    } else {
+                        serde_json::json!({ "line": l, "checks": checks })
+                    }
                 })
                 .collect();
             out.push(

@@ -131,6 +131,109 @@ pub fn restate(
     Ok(())
 }
 
+/// Why one check-less line of an extracted section yields no check, stored
+/// against the section's hash and the line's offset among its lines, like a
+/// site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reason {
+    pub section_hash: String,
+    pub line_offset: usize,
+    pub reason: String,
+    pub why: Option<String>,
+}
+
+/// Replace every reason `source_id` holds for `section` with `reasons` — the
+/// (absolute line, reason, why) triples this extraction of the section gave.
+pub fn restate_reasons(
+    conn: &Connection,
+    source_id: i64,
+    section: &Section,
+    reasons: &[(
+        usize,
+        crate::instruction::propose::LineReason,
+        Option<String>,
+    )],
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM line_reasons WHERE source_id = ?1 AND section_hash = ?2",
+        params![source_id, section.hash],
+    )?;
+    for (line, reason, why) in reasons {
+        let Some(offset) = section.lines.iter().position(|l| l == line) else {
+            continue;
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO line_reasons
+               (source_id, section_hash, line_offset, reason, why)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![source_id, section.hash, offset as i64, reason.as_str(), why],
+        )?;
+    }
+    Ok(())
+}
+
+/// Every stored reason on `source_id`, under any section hash.
+pub fn reasons_for_source(conn: &Connection, source_id: i64) -> Result<Vec<Reason>> {
+    let mut stmt = conn.prepare(
+        "SELECT section_hash, line_offset, reason, why FROM line_reasons
+          WHERE source_id = ?1 ORDER BY section_hash, line_offset",
+    )?;
+    let rows = stmt.query_map([source_id], |r| {
+        Ok(Reason {
+            section_hash: r.get(0)?,
+            line_offset: r.get::<_, i64>(1)? as usize,
+            reason: r.get(2)?,
+            why: r.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// One `uncheckable` line of the file as it stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Uncheckable {
+    pub line: usize,
+    pub text: String,
+    pub why: String,
+}
+
+/// What the status block says about the file's lines beyond its checks: the
+/// lines the agent called uncheckable.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Coverage {
+    /// Uncheckable lines in sections whose hash is unchanged, ascending.
+    pub uncheckable: Vec<Uncheckable>,
+}
+
+/// [`Coverage`] of `text`, from what the ledger holds for its source.
+///
+/// An uncheckable reason resolves only through its section's hash: a line
+/// whose section changed is not listed, because its offset no longer names
+/// the line the agent judged.
+pub fn coverage(reasons: &[Reason], sections: &[Section], text: &str) -> Coverage {
+    let file_lines: Vec<&str> = text.lines().collect();
+    let by_hash: HashMap<&str, &Section> = sections.iter().map(|s| (s.hash.as_str(), s)).collect();
+
+    let mut uncheckable: Vec<Uncheckable> = reasons
+        .iter()
+        .filter(|r| r.reason == crate::instruction::propose::LineReason::Uncheckable.as_str())
+        .filter_map(|r| {
+            let line = *by_hash
+                .get(r.section_hash.as_str())?
+                .lines
+                .get(r.line_offset)?;
+            Some(Uncheckable {
+                line,
+                text: file_lines.get(line - 1)?.trim().to_string(),
+                why: r.why.clone().unwrap_or_default(),
+            })
+        })
+        .collect();
+    uncheckable.sort_by_key(|u| u.line);
+
+    Coverage { uncheckable }
+}
+
 /// The hashes of `source_id`'s sections that have been extracted.
 pub fn extracted(conn: &Connection, source_id: i64) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare("SELECT section_hash FROM extractions WHERE note_id = ?1")?;
@@ -145,8 +248,8 @@ pub fn extracted(conn: &Connection, source_id: i64) -> Result<HashSet<String>> {
 /// still there — the edited section has simply not been re-read yet — so
 /// those sites are kept and nothing they hold is retired. Once every current
 /// section is extracted, such sites describe text the file no longer has:
-/// they are dropped, along with extraction records for sections that no
-/// longer exist.
+/// they are dropped, along with the extraction records and line reasons of
+/// sections that no longer exist.
 ///
 /// `touched` are the checks that held a site in the section just restated.
 /// While the file is incomplete, only those of them left with no site are
@@ -176,6 +279,10 @@ pub fn settle(
             )?;
             conn.execute(
                 "DELETE FROM extractions WHERE note_id = ?1 AND section_hash = ?2",
+                params![source_id, hash],
+            )?;
+            conn.execute(
+                "DELETE FROM line_reasons WHERE source_id = ?1 AND section_hash = ?2",
                 params![source_id, hash],
             )?;
         }
@@ -273,6 +380,39 @@ use bin/x.js
         let s = site(1, &split(before)[0], 1, "the entry is bin/x.js");
         let after = "# B\nsomething else entirely\n";
         assert!(current_lines(&[s], &split(after), after).is_empty());
+    }
+
+    fn reason(section: &Section, offset: usize, reason: &str, why: Option<&str>) -> Reason {
+        Reason {
+            section_hash: section.hash.clone(),
+            line_offset: offset,
+            reason: reason.into(),
+            why: why.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn an_uncheckable_line_is_listed_only_while_its_section_is_unchanged() {
+        let before = "# A\nkeep it simple\n\n# B\nprefer clarity\n";
+        let sections = split(before);
+        let reasons = vec![
+            reason(&sections[0], 0, "structural", None),
+            reason(&sections[0], 1, "uncheckable", Some("taste")),
+            reason(&sections[1], 1, "uncheckable", Some("intent")),
+        ];
+        let after = "# A\nkeep it simple, always\nand short\n\n# B\nprefer clarity\n";
+        let now = split(after);
+        assert_eq!(now[1].hash, sections[1].hash, "B did not change");
+        let c = coverage(&reasons, &now, after);
+        assert_eq!(
+            c.uncheckable,
+            vec![Uncheckable {
+                line: 6,
+                text: "prefer clarity".into(),
+                why: "intent".into()
+            }],
+            "A changed, so its offset names nothing; B moved and is found by hash"
+        );
     }
 
     #[test]

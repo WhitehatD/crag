@@ -154,7 +154,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "propose",
-            "description": "The instruction files of a project (AGENTS.md, CLAUDE.md, .cursorrules, .github/copilot-instructions.md) and the checks their lines state. Three shapes by what is given. No `path`: every instruction file, each with its sections — heading, the exact `lines` a verdict is owed for (crag's own status block excluded), a content `hash`, and `needs_extraction`, true when that section's current text has not been proposed yet. Never returns file text; read the lines yourself. `path` only: that one file's sections. `path` + `section` + `verdicts`: answer one section — one verdict per line in its `lines`, or the call is refused and names what is missing. A verdict is {line, checks?, ambiguous?}: give `checks` for every line that says something checkable; omit it for headings and blanks; set `ambiguous` to a proposed rewrite when a line says more than one thing. Each check is {claim, kind, spec}; `spec.expect` is \"absent\" for a prohibition (\"never create pages/api/\"), otherwise omitted. crag reconciles by content, admits new checks and reads each once, corroborates each against the commit its line was written in, retires checks the file no longer states, ignores proposals matching a check someone retired, and rewrites the status block. The reply's `born_failing` lists each new check whose first reading did not hold — {check_id, claim, found, exits} — and each must be resolved before you move on: propose the section again with the check corrected, edit the line if the claim is stale, or retire it. If the file changed since it was listed, list it again. Propose every section with needs_extraction.",
+            "description": "The instruction files of a project (AGENTS.md, CLAUDE.md, .cursorrules, .github/copilot-instructions.md) and the checks their lines state. Three shapes by what is given. No `path`: every instruction file, each with its sections — heading, the exact `lines` a verdict is owed for (crag's own status block excluded), a content `hash`, and `needs_extraction`, true when that section's current text has not been proposed yet. Never returns file text; read the lines yourself. `path` only: that one file's sections. `path` + `section` + `verdicts`: answer one section — one verdict per line in its `lines`, or the call is refused and names what is missing. A verdict is {line, checks?, ambiguous?, reason?, why?}: give `checks` for every line that says something checkable; set `ambiguous` to a proposed rewrite when a line says more than one thing; otherwise give `reason`, one of four. `structural`: a heading, blank or fence that states nothing. `example`: an illustration (\"e.g. src/foo.ts\"), not a rule about the repository. `conditional`: a rule that applies only when something holds (\"if a .env exists\"). `uncheckable`: a real claim nothing crag reads can answer, with `why` saying what is missing in a few words; the status block lists it as stated but unchecked. A line with no checks, no rewrite and no reason refuses the whole section and names the line. Each check is {claim, kind, spec}; `spec.expect` is \"absent\" for a prohibition (\"never create pages/api/\"), otherwise omitted. crag reconciles by content, admits new checks and reads each once, corroborates each against the commit its line was written in, retires checks the file no longer states, ignores proposals matching a check someone retired, and rewrites the status block. The reply's `born_failing` lists each new check whose first reading did not hold — {check_id, claim, found, exits} — and each must be resolved before you move on: propose the section again with the check corrected, edit the line if the claim is stale, or retire it. If the file changed since it was listed, list it again. Propose every section with needs_extraction.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -169,7 +169,9 @@ fn tool_defs() -> Vec<Value> {
                             "properties": {
                                 "line": { "type": "integer" },
                                 "checks": { "type": "array", "items": { "type": "object" } },
-                                "ambiguous": { "type": "string" }
+                                "ambiguous": { "type": "string" },
+                                "reason": { "type": "string", "enum": ["structural", "example", "conditional", "uncheckable"], "description": "Why a line with no checks and no rewrite yields none." },
+                                "why": { "type": "string", "description": "With reason uncheckable: what no reader can see, in a few words." }
                             },
                             "required": ["line"]
                         }
@@ -420,6 +422,12 @@ mod tests {
         let propose = by_name("propose");
         let d = propose["description"].as_str().unwrap();
         assert!(d.contains("No `path`") && d.contains("`path` only") && d.contains("verdicts"));
+        for reason in ["structural", "example", "conditional", "uncheckable"] {
+            assert!(d.contains(&format!("`{reason}`: ")), "{reason}");
+        }
+        let verdict = &propose["inputSchema"]["properties"]["verdicts"]["items"]["properties"];
+        assert_eq!(verdict["reason"]["enum"].as_array().unwrap().len(), 4);
+        assert!(verdict["why"].is_object());
         assert_eq!(propose["inputSchema"]["required"], json!(["project"]));
     }
 }
