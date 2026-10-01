@@ -304,7 +304,7 @@ async fn semantic_start(app: App, models: PathBuf) {
                 return;
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
     if done > 0 {
         eprintln!(

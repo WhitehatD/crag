@@ -34,23 +34,23 @@ pub const LIST: usize = 50;
 /// `1 / (RRF_K + r)`, ranks counted from 1.
 pub const RRF_K: f64 = 60.0;
 
-/// The least cosine similarity a [`MODEL`] vector needs to join the meaning
-/// list at all.
+/// The relevance floor: the least cosine similarity at which a [`MODEL`]
+/// vector counts as on topic for a query.
 ///
-/// A query always has nearest neighbours, however unrelated, so the cosine
-/// list carries no "nothing matches" of its own; this is it. Measured with
-/// [`MODEL`] on a copy of a real ledger (3.4K notes): nonsense queries'
-/// nearest note scored at most 0.50 and unrelated English (a cake recipe, a
-/// football score) at most 0.54, while 20 topical queries' intended notes
-/// scored 0.62 to 0.83.
-pub const MIN_SIMILARITY: f32 = 0.58;
-
-/// The least fused score a hit needs to be returned.
+/// A query always has nearest neighbours, however unrelated, and full-text
+/// coverage cannot say "nothing matches" either (a long note contains most
+/// ordinary words), so recall needs a floor the model itself supplies. It is
+/// on cosine similarity rather than on the fused score because a fused score
+/// is made of ranks: the first hit of a junk list scores exactly what the
+/// first hit of a good list does.
 ///
-/// With [`RRF_K`] = 60 this keeps a note ranked in the top 20 of either list
-/// (`1/80`), or anywhere in the top [`LIST`] of both. Below it a note was
-/// found by one list only and far down it.
-pub const MIN_FUSED: f64 = 1.0 / (RRF_K + 20.0);
+/// Measured with [`MODEL`] on a copy of a real ledger (3.7K notes), see
+/// `bench_on_a_copy_of_a_real_ledger`: the best note for an unrelated or
+/// nonsense query scored at most 0.626 (gibberish, which the model embeds as
+/// a generic vector), while the intended note of each of 20 real questions
+/// scored 0.634 to 0.851. 0.63 sits in that gap, which is narrow: a real
+/// question whose best note is a loose fit can fall under it.
+pub const MIN_SIMILARITY: f32 = 0.63;
 
 /// How many sources the backfill embeds per batch.
 pub const BACKFILL_BATCH: usize = 64;
@@ -77,9 +77,8 @@ impl Ranking {
 pub trait TextEmbedder: Send + Sync {
     /// The model's name, as stored in `source_embeddings.model`.
     fn model(&self) -> &str;
-    /// The least cosine similarity at which this model's nearest note is
-    /// related to the query at all. A property of the model: each spreads
-    /// unrelated texts over a different range.
+    /// The relevance floor (see [`MIN_SIMILARITY`]). A property of the
+    /// model: each spreads unrelated texts over a different range.
     fn min_similarity(&self) -> f32 {
         MIN_SIMILARITY
     }
@@ -286,10 +285,15 @@ pub fn pending(conn: &Connection, model: &str, limit: usize) -> Result<Vec<Pendi
 
 /// Embed one batch of pending sources. No connection is involved: this is the
 /// slow part, and it runs without any lock held.
+///
+/// Texts go to the model shortest first: it pads each chunk to its longest
+/// text, so chunks of alike length waste the least.
 pub fn embed_batch(sem: &Semantic, batch: &[Pending]) -> Result<Vec<(i64, Vec<f32>)>> {
-    let texts: Vec<String> = batch.iter().map(|p| p.text.clone()).collect();
+    let mut order: Vec<&Pending> = batch.iter().collect();
+    order.sort_by_key(|p| p.text.len());
+    let texts: Vec<String> = order.iter().map(|p| p.text.clone()).collect();
     let vectors = sem.embed(&texts)?;
-    Ok(batch.iter().map(|p| p.id).zip(vectors).collect())
+    Ok(order.iter().map(|p| p.id).zip(vectors).collect())
 }
 
 /// Write a batch of vectors in one transaction, then hold them in memory.
@@ -329,11 +333,12 @@ pub struct Recalled {
 
 /// Ask what is known about something.
 ///
-/// With a model and a query vector (`meaning`), the full-text top [`LIST`]
-/// and the cosine top [`LIST`] (only notes at or above the model's
-/// [`TextEmbedder::min_similarity`])
-/// are fused by reciprocal rank; hits below [`MIN_FUSED`] are dropped and the
-/// rest are returned best first, at most `limit`. Without one — or with no
+/// With a model and a query vector (`meaning`): the full-text top [`LIST`]
+/// and the cosine top [`LIST`] are each cut to the notes the model finds on
+/// topic (similarity at or above [`TextEmbedder::min_similarity`]; a note
+/// with no vector yet is judged by words alone and stays), then fused by
+/// reciprocal rank, best first, at most `limit`. A query nothing in the
+/// ledger is about therefore returns nothing. Without a model — or with no
 /// stored vectors yet — this is [`notes::recall`] exactly, and says
 /// [`Ranking::Fts`].
 ///
@@ -359,15 +364,22 @@ pub fn recall(
         });
     }
     let project = project.filter(|p| !p.is_empty());
+    let floor = sem.embedder.min_similarity();
 
-    let words = notes::ranked(conn, query, project, LIST * 4, LIST)?;
+    // Words: the full-text candidates the model does not rule out.
+    let mut words = notes::ranked(conn, query, project, LIST * 4, LIST * 4)?;
+    for h in &mut words {
+        h.similarity = sem.similarity(qv, h.id);
+    }
+    words.retain(|h| h.similarity.is_none_or(|s| s >= floor));
+    words.truncate(LIST);
 
-    // The nearest vectors over the whole ledger, then only those recall may
+    // Meaning: the nearest vectors on topic, then only those recall may
     // return (active, current, in scope), then the first LIST of them.
     let near: Vec<(i64, f32)> = sem
         .nearest(qv, LIST * 20)
         .into_iter()
-        .filter(|(_, s)| *s >= sem.embedder.min_similarity())
+        .filter(|(_, s)| *s >= floor)
         .collect();
     let mut eligible = recallable(conn, query, &near, project)?;
     let near: Vec<(i64, f32)> = near
@@ -385,19 +397,18 @@ pub fn recall(
     }
 
     let mut hits: Vec<Hit> = words;
-    for (id, _) in &near {
+    for (id, similarity) in &near {
         if hits.iter().any(|h| h.id == *id) {
             continue;
         }
-        if let Some(h) = eligible.remove(id) {
+        if let Some(mut h) = eligible.remove(id) {
+            h.similarity = Some(*similarity);
             hits.push(h);
         }
     }
     for h in &mut hits {
         h.fused = fused.get(&h.id).copied();
-        h.similarity = sem.similarity(qv, h.id);
     }
-    hits.retain(|h| h.fused.unwrap_or(0.0) >= MIN_FUSED);
     hits.sort_by(|a, b| {
         b.fused
             .unwrap_or(0.0)
@@ -695,6 +706,27 @@ mod tests {
     }
 
     #[test]
+    fn a_word_match_the_model_finds_off_topic_is_dropped() {
+        // One shared word in a long note: full-text finds it, the model puts
+        // it below the floor, so recall returns nothing rather than a hit
+        // that merely contains the word.
+        let conn = ledger();
+        note(
+            &conn,
+            "daemon alpha bravo charlie delta echo foxtrot golf hotel india juliet              kilo lima mike november oscar papa quebec romeo sierra tango",
+            None,
+        );
+        let sem = embedded(&conn);
+        assert_eq!(notes::recall(&conn, "daemon", None, 8).unwrap().len(), 1);
+        let r = ask(&conn, &sem, "daemon");
+        assert!(
+            r.hits.is_empty(),
+            "{:?}",
+            r.hits.iter().map(|h| h.similarity).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn without_vectors_recall_is_full_text_and_says_so() {
         let conn = ledger();
         let id = note(&conn, "the daemon binds loopback", None);
@@ -742,5 +774,193 @@ mod tests {
         assert!(!ids.contains(&other), "{ids:?}");
         assert!(!ids.contains(&old), "{ids:?}");
         let _ = new;
+    }
+
+    /// The measurement behind [`MIN_SIMILARITY`], run by hand against the
+    /// real model.
+    #[cfg(feature = "embed")]
+    mod bench {
+        use super::*;
+
+        /// Twenty questions a person might ask, each written from the topic of
+        /// one note in a real ledger — in ordinary words, not the note's tags.
+        const BENCH: [(i64, &str); 20] = [
+            (
+                2370,
+                "forgejo lint job ignoring rules that differ from the settings file",
+            ),
+            (
+                1143,
+                "how do I publish a new university page on the studio domain",
+            ),
+            (
+                2680,
+                "iphone says the calendar profile is duplicated when importing",
+            ),
+            (
+                3959,
+                "how was finding duplicate contacts implemented in the crm",
+            ),
+            (600, "where is the password vault in the crm"),
+            (
+                737,
+                "what happens when an investor clicks the call to action",
+            ),
+            (5150, "is anyone actually using the calendar in production"),
+            (
+                2555,
+                "tests pass on synthetic fixtures but the real thing is wrong",
+            ),
+            (
+                3474,
+                "edit tools write to the wrong directory inside an isolated worktree",
+            ),
+            (654, "mockito error when mixing matchers and plain values"),
+            (
+                1463,
+                "task status values differ between frontend and backend",
+            ),
+            (
+                535,
+                "which audience do access tokens carry for the crm client",
+            ),
+            (2847, "why did the control plane alert fire after a deploy"),
+            (
+                2777,
+                "how was ssh admin access made permanent on the production servers",
+            ),
+            (
+                715,
+                "user cannot bet again after a refund unique constraint",
+            ),
+            (
+                2001,
+                "calendar feed not compliant with the ical standard fixes",
+            ),
+            (
+                3339,
+                "cost limits and choosing model providers for grounding",
+            ),
+            (2806, "moving k3s from flannel to cilium networking"),
+            (
+                3156,
+                "which metrics are real for the metrichost case study on the site",
+            ),
+            (
+                3276,
+                "what are the operators linkedin and contact details for applications",
+            ),
+        ];
+
+        const UNRELATED: [&str; 16] = [
+            "xqzv plorth wimble",
+            "qqq zzz kkk jjj",
+            "asdf ghjk lmno",
+            "blorf snazzle quibbet frondle",
+            "zzxy wvut srqp",
+            "chocolate cake recipe with vanilla frosting",
+            "who won the football match last night",
+            "weather forecast for tomorrow in lisbon",
+            "how many moons does jupiter have",
+            "best way to train a puppy to sit",
+            "capital city of australia",
+            "symptoms of the common cold",
+            "translate good morning into japanese",
+            "how tall is mount everest",
+            "knitting pattern for a wool scarf",
+            "history of the roman empire",
+        ];
+
+        /// The top similarity, how far it stands above the rest (in standard
+        /// deviations), and the gap to the tenth.
+        fn spread(all: &[(i64, f32)]) -> String {
+            let n = all.len() as f32;
+            let mean = all.iter().map(|x| x.1).sum::<f32>() / n;
+            let sd = (all.iter().map(|x| (x.1 - mean).powi(2)).sum::<f32>() / n).sqrt();
+            format!(
+                "top {:.3} mean {mean:.3} sd {sd:.3} z1 {:.2} z10 {:.2} gap1-10 {:.3}",
+                all[0].1,
+                (all[0].1 - mean) / sd,
+                (all[9].1 - mean) / sd,
+                all[0].1 - all[9].1
+            )
+        }
+
+        /// Measures recall on a COPY of a real ledger with the real model.
+        /// `CRAG_BENCH_DB` names the copy (never the live file); `CRAG_MODELS`
+        /// where the model is cached. Prints backfill time, hits@5 for full-text
+        /// alone and fused, each question's rank in both, and the similarities
+        /// that fix [`MIN_SIMILARITY`].
+        #[test]
+        #[ignore]
+        fn bench_on_a_copy_of_a_real_ledger() {
+            let Ok(path) = std::env::var("CRAG_BENCH_DB") else {
+                eprintln!("CRAG_BENCH_DB not set; nothing to measure");
+                return;
+            };
+            let models = std::env::var_os("CRAG_MODELS")
+                .map_or_else(|| std::path::PathBuf::from("target/models"), Into::into);
+            let conn = Connection::open(&path).unwrap();
+            crate::schema::ensure(&conn).unwrap();
+
+            let t = std::time::Instant::now();
+            let sem = Semantic::open(&models).unwrap();
+            eprintln!("model opened in {} ms", t.elapsed().as_millis());
+            sem.load(&conn).unwrap();
+            let before = sem.len();
+            let t = std::time::Instant::now();
+            let n = backfill(&conn, &sem).unwrap();
+            eprintln!(
+                "backfill: {n} sources ({before} already) in {:.1} s",
+                t.elapsed().as_secs_f64()
+            );
+
+            let (mut fts_hits, mut fused_hits) = (0, 0);
+            let (mut fts_rr, mut fused_rr) = (0.0, 0.0);
+            for (id, q) in BENCH {
+                let words = notes::recall(&conn, q, None, 5).unwrap();
+                let fts_rank = words.iter().position(|h| h.id == id);
+                let qv = sem.embed_query(q).unwrap();
+                let fused = recall(&conn, Some((&sem, &qv)), q, None, 5).unwrap();
+                let fused_rank = fused.hits.iter().position(|h| h.id == id);
+                let sim = sem.similarity(&qv, id);
+                fts_hits += usize::from(fts_rank.is_some());
+                fused_hits += usize::from(fused_rank.is_some());
+                fts_rr += fts_rank.map_or(0.0, |r| 1.0 / (r as f64 + 1.0));
+                fused_rr += fused_rank.map_or(0.0, |r| 1.0 / (r as f64 + 1.0));
+                let score = fused_rank.and_then(|r| fused.hits[r].fused);
+                let all = sem.nearest(&qv, usize::MAX);
+                let cos_rank = all.iter().position(|(i, _)| *i == id);
+                eprintln!("       cosine rank {cos_rank:?}  {}", spread(&all));
+                eprintln!(
+                    "{id:>5}  fts {:>4}  fused {:>4}  sim {:>6}  fused-score {:>7}  {q}",
+                    fts_rank.map_or("-".into(), |r| (r + 1).to_string()),
+                    fused_rank.map_or("-".into(), |r| (r + 1).to_string()),
+                    sim.map_or("-".into(), |s| format!("{s:.3}")),
+                    score.map_or("-".into(), |s| format!("{s:.4}")),
+                );
+            }
+            eprintln!("hits@5: fts {fts_hits}/20, fused {fused_hits}/20");
+            eprintln!(
+                "MRR@5: fts {:.3}, fused {:.3}",
+                fts_rr / 20.0,
+                fused_rr / 20.0
+            );
+
+            for q in UNRELATED {
+                let qv = sem.embed_query(q).unwrap();
+                let all = sem.nearest(&qv, usize::MAX);
+                let top = all[0].1;
+                eprintln!("       {}", spread(&all));
+                let r = recall(&conn, Some((&sem, &qv)), q, None, 8).unwrap();
+                let words = notes::recall(&conn, q, None, 8).unwrap();
+                eprintln!(
+                    "unrelated {q:?}: top sim {top:.3}, fused returns {}, fts alone returns {} (best coverage {:.2})",
+                    r.hits.len(),
+                    words.len(),
+                    words.first().map_or(0.0, |h| h.score)
+                );
+            }
+        }
     }
 }
