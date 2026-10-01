@@ -508,11 +508,9 @@ mod tests {
 
     #[test]
     fn a_loopback_read_is_asked_by_a_delivery_like_a_file_is() {
-        // #4902: THE-LOOP counts a socket to this device's own loopback as a
-        // local read — it costs nobody else's latency, rate limit or audit
-        // log — so it refreshes on delivery like a file does. Before the
-        // split looked at the host, every `http` check on the daemon's own
-        // /health sat at `first_look` forever between explicit refreshes.
+        // THE-LOOP counts a socket to this device's own loopback as a local
+        // read — it costs nobody else's latency, rate limit or audit log —
+        // so it refreshes on delivery like a file does.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         // One request, one answer, then the thread ends.

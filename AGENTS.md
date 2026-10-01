@@ -45,18 +45,21 @@ tools: `save`, `recall`, `propose`, `report`, `retire`.
 - Never write an absolute local path into an instruction file or a doc; paths are repository-relative.
 
 <!-- crag:status -->
-crag · 28 rules · 19 hold · 0 stale · 0 violated · 1 unproven · 8 judged · checked 2026-09-23T03:12 · HEAD 22ca99f
+crag · 33 rules · 24 hold · 0 stale · 0 violated · 6 unproven · 3 judged · checked 2026-10-01T03:24 · HEAD 49a691e
 
 UNPROVEN — crag cannot yet confirm these read their lines.
-  line 25   cargo test runs before every git commit
+  line 3    crag scans AGENTS.md as an instruction file
+            did not hold when the line was written: crates/crag-core/src/instruction/mod.rs did not exist at 22ca99f
+  line 4    CLAUDE.md, .cursorrules and copilot-instructions.md are instruction files
+            did not hold when the line was written: crates/crag-core/src/instruction/mod.rs did not exist at 22ca99f
+  line 17   read/file.rs is the file reader
+            did not hold when the line was written: crates/crag-core/src/read/file.rs did not match at d770c98
+  line 29   cargo test runs before every git commit
+  line 37   no test binds port 8786
+  line 42   commits follow Conventional Commits
 
 JUDGED — last answered by the agent.
-  line 33   no test binds port 8786 or opens a ledger outside a temp directory — holds, answered 2026-09-23
-  line 34   daemon tests use Router::oneshot and start no server — holds, answered 2026-09-23
-  line 35   logic that must agree in two places lives in one function — holds, answered 2026-09-23
-  line 36   every table and column the code reads is declared in schema.rs — holds, answered 2026-09-23
-  line 37   code comments carry no dates, incident stories, note numbers or commit hashes — holds, answered 2026-09-23
-  line 38   recent commits follow Conventional Commits — holds, answered 2026-09-23
-  line 39   agent-written commits carry a Co-Authored-By trailer — holds, answered 2026-09-23
-  line 41   no instruction file or doc contains an absolute local path — holds, answered 2026-09-23
+  line 39   one function answers in two places — never answered
+  line 41   comments carry no incident stories — never answered
+  line 43   agent commits carry a Co-Authored-By trailer — never answered
 <!-- crag:end -->

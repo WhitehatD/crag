@@ -401,9 +401,8 @@ mod tests {
 
     #[test]
     fn a_socket_to_loopback_is_a_local_read_and_any_other_host_is_remote() {
-        // #4902: THE-LOOP calls a loopback socket a local read. The daemon's
-        // own health check was never refreshed on delivery because the
-        // split was decided by kind alone.
+        // THE-LOOP calls a loopback socket a local read: the split looks at
+        // the host, not the kind alone.
         for host in ["127.0.0.1", "localhost", "LOCALHOST", "::1", "[::1]"] {
             let p = spec(serde_json::json!({ "host": host, "port": 1 }));
             assert!(is_local_read(Kind::Port, &p), "port {host}");

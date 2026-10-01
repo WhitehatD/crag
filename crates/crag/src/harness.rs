@@ -2421,9 +2421,8 @@ inherit = "core"
             doc["mcp_servers"]["crag"]["args"].as_array().unwrap().len(),
             3
         );
-        // The exact live incident this guards: crag's OWN entry is UPDATED,
-        // not replaced — a stale command/args must not take a trust setting
-        // down with it. approval_mode governs whether Codex asks before
+        // crag's OWN entry is UPDATED, not replaced — a stale command/args
+        // must not take a trust setting down with it. approval_mode governs whether Codex asks before
         // running this tool; silently deleting it is a behavior change, not
         // housekeeping.
         assert_eq!(
