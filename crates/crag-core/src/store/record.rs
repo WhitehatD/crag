@@ -27,9 +27,7 @@ use rusqlite::{params, Connection};
 pub enum Grade {
     /// crag read it itself.
     Measured,
-    /// The harness witnessed the agent obtain it.
-    Witnessed,
-    /// The agent reported it, unwitnessed.
+    /// The agent reported it.
     Reported,
 }
 
@@ -37,7 +35,6 @@ impl Grade {
     pub fn as_str(self) -> &'static str {
         match self {
             Grade::Measured => "measured",
-            Grade::Witnessed => "witnessed",
             Grade::Reported => "reported",
         }
     }

@@ -711,11 +711,6 @@ async fn recall(
 struct ReportIn {
     check_id: i64,
     reply: String,
-    /// Whether the harness witnessed the agent obtain this. The AGENT cannot
-    /// set it — the harness does, out of band. If the claimant could grade its
-    /// own testimony the grade would mean nothing.
-    #[serde(default)]
-    witnessed: bool,
     /// The agent's conclusion about the claim: true when what it found
     /// satisfies it, false when it does not, absent when it only observed.
     #[serde(default)]
@@ -782,11 +777,9 @@ async fn report(
         body.check_id,
         lane_id,
         &result,
-        if body.witnessed {
-            Grade::Witnessed
-        } else {
-            Grade::Reported
-        },
+        // The agent's answer is always graded `reported`: nothing the caller
+        // sends can raise it.
+        Grade::Reported,
         &World::default(),
         &session,
     ) {
@@ -3463,6 +3456,41 @@ crag · 0 rules
                 ("undeclared".to_string(), None, None),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_report_is_graded_reported_whatever_the_caller_sends() {
+        let Bed { app, db, .. } = bed("grade");
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "a question only the agent can answer",
+                "project": "crag",
+                "checks": [{
+                    "claim": "are the error messages user-friendly",
+                    "kind": "judged", "spec": {}, "reads": ["src/errors/"]
+                }],
+            }),
+        )
+        .await;
+        let check_id = saved["accepted"][0].as_i64().unwrap();
+        let r = post(
+            &app,
+            "/report",
+            serde_json::json!({ "check_id": check_id, "reply": "yes", "witnessed": true }),
+        )
+        .await;
+        assert!(r["ok"].as_bool().unwrap(), "{r}");
+        let grade: String = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT grade FROM check_results WHERE reply = 'yes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(grade, "reported");
     }
 
     #[test]

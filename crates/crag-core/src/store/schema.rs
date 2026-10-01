@@ -39,6 +39,11 @@ const MIGRATIONS: &[Migration] = &[
     (2, "holds", holds),
     (3, "embeddings", embeddings),
     (4, "lane_device_index", lane_device_index),
+    (
+        6,
+        "drop_host_scope_and_witnessed",
+        drop_host_scope_and_witnessed,
+    ),
 ];
 
 /// Every row of `insights` is a source with an origin. A note is a `ledger`
@@ -71,6 +76,17 @@ fn lane_device_index(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_check_lanes_check_device
              ON check_lanes (check_id, device_id);",
+    )?;
+    Ok(())
+}
+
+/// A result's grade is `measured` (crag read it) or `reported` (the agent
+/// answered). Rows graded `witnessed` — a grade no caller can set any more —
+/// become `measured`.
+fn drop_host_scope_and_witnessed(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE check_results SET grade = 'measured' WHERE grade = 'witnessed'",
+        [],
     )?;
     Ok(())
 }
@@ -833,6 +849,26 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_witnessed_result_becomes_measured_and_nothing_else_moves() {
+        let conn = version_zero_corpus();
+        conn.execute_batch(
+            "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)
+             VALUES (100, 2, 'REPLY', 'x', 'same', 'witnessed', 't2'),
+                    (100, 3, 'REPLY', 'x', 'same', 'reported', 't3');",
+        )
+        .unwrap();
+        ensure(&conn).unwrap();
+        let grades: Vec<String> = conn
+            .prepare("SELECT grade FROM check_results ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(grades, vec!["measured", "measured", "reported"]);
     }
 
     #[test]

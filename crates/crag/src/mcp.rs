@@ -186,8 +186,7 @@ fn tool_defs() -> Vec<Value> {
                 "properties": {
                     "check_id": { "type": "integer" },
                     "reply": { "type": "string", "description": "What came back, verbatim." },
-                    "holds": { "type": "boolean", "description": "True when what you found satisfies the claim, false when it does not; omit if you only observed and did not judge." },
-                    "witnessed": { "type": "boolean", "description": "True only if the harness itself observed you obtain this — never set this yourself to claim more trust than the call deserves." }
+                    "holds": { "type": "boolean", "description": "True when what you found satisfies the claim, false when it does not; omit if you only observed and did not judge." }
                 },
                 "required": ["check_id", "reply"]
             }
