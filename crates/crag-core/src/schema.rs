@@ -34,7 +34,7 @@ pub type Migration = (u32, &'static str, fn(&Connection) -> Result<()>);
 /// ledger's recorded version. A number is never reused and an entry is never
 /// edited after it ships: a ledger at version N has run exactly entries 1..=N
 /// as they were when it ran them.
-const MIGRATIONS: &[Migration] = &[(1, "sources", sources)];
+const MIGRATIONS: &[Migration] = &[(1, "sources", sources), (2, "holds", holds)];
 
 /// Every row of `insights` is a source with an origin. A note is a `ledger`
 /// source; the rows that stood for instruction files become `repo` sources
@@ -50,6 +50,14 @@ fn sources(conn: &Connection) -> Result<()> {
              ON insights (project, path) WHERE origin = 'repo';",
     )?;
     Ok(())
+}
+
+/// What the agent concluded about the claim, beside what it answered: 1 for
+/// "what I found satisfies the claim", 0 for "it does not", NULL for an answer
+/// that stated no conclusion (every row written before this, and every reading
+/// crag took itself).
+fn holds(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "check_results", "holds", "INTEGER")
 }
 
 /// The schema version this binary brings a ledger to.
@@ -742,6 +750,36 @@ mod tests {
                 path.unwrap_or_default()
             );
         }
+    }
+
+    #[test]
+    fn the_holds_migration_keeps_every_existing_result_and_leaves_it_unstated() {
+        let conn = version_zero_corpus();
+        conn.execute_batch(
+            "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)
+             VALUES (100, 2, 'REPLY', 'x', 'same', 'reported', 't2');",
+        )
+        .unwrap();
+        ensure(&conn).unwrap();
+        assert!(columns(&conn, "check_results").contains(&"holds".to_string()));
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM check_results"), 2);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM check_results WHERE holds IS NULL"
+            ),
+            2,
+            "an answer given before the column existed stated no conclusion"
+        );
+        // A second ensure is a no-op and keeps the column once.
+        ensure(&conn).unwrap();
+        assert_eq!(
+            columns(&conn, "check_results")
+                .iter()
+                .filter(|c| *c == "holds")
+                .count(),
+            1
+        );
     }
 
     #[test]

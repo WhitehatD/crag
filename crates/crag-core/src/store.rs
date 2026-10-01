@@ -189,7 +189,7 @@ impl Store {
     /// highest `seq` in that lane and never a global ordering.
     pub fn latest_result(&self, lane_id: i64) -> Result<Option<PreviousResult>> {
         let mut stmt = self.conn.prepare(
-            "SELECT outcome, reply FROM check_results
+            "SELECT outcome, reply, holds FROM check_results
               WHERE check_lane_id = ?1 ORDER BY seq DESC LIMIT 1",
         )?;
         let mut rows = stmt.query([lane_id])?;
@@ -203,6 +203,7 @@ impl Store {
         Ok(Some(PreviousResult {
             outcome,
             reply: row.get(1)?,
+            holds: row.get(2)?,
         }))
     }
 
@@ -216,7 +217,7 @@ impl Store {
         device: &str,
     ) -> Result<Option<(PreviousResult, State)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT r.outcome, r.reply, r.state
+            "SELECT r.outcome, r.reply, r.state, r.holds
                FROM check_results r JOIN check_lanes l ON l.id = r.check_lane_id
               WHERE l.check_id = ?1 AND l.device_id = ?2
               ORDER BY r.ran_at DESC, r.id DESC LIMIT 1",
@@ -225,12 +226,19 @@ impl Store {
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
-        let (outcome, reply, state): (String, Option<String>, String) =
-            (row.get(0)?, row.get(1)?, row.get(2)?);
+        let (outcome, reply, state, holds): (String, Option<String>, String, Option<bool>) =
+            (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
         let (Some(outcome), Some(state)) = (Outcome::parse(&outcome), State::parse(&state)) else {
             return Ok(None);
         };
-        Ok(Some((PreviousResult { outcome, reply }, state)))
+        Ok(Some((
+            PreviousResult {
+                outcome,
+                reply,
+                holds,
+            },
+            state,
+        )))
     }
 
     /// When a check was last answered, on any device — for a check only the
@@ -252,7 +260,7 @@ impl Store {
     /// did. Walks readings newest first and stops at the first that holds.
     pub fn last_held_on_device(&self, check: &Check, device: &str) -> Result<Option<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT r.outcome, r.reply, r.state, r.ran_at
+            "SELECT r.outcome, r.reply, r.state, r.ran_at, r.holds
                FROM check_results r JOIN check_lanes l ON l.id = r.check_lane_id
               WHERE l.check_id = ?1 AND l.device_id = ?2
               ORDER BY r.ran_at DESC, r.id DESC LIMIT 200",
@@ -263,15 +271,20 @@ impl Store {
                 r.get::<_, Option<String>>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, Option<bool>>(4)?,
             ))
         })?;
         for row in rows {
-            let (outcome, reply, state, ran_at) = row?;
+            let (outcome, reply, state, ran_at, holds) = row?;
             let (Some(outcome), Some(state)) = (Outcome::parse(&outcome), State::parse(&state))
             else {
                 continue;
             };
-            let reading = PreviousResult { outcome, reply };
+            let reading = PreviousResult {
+                outcome,
+                reply,
+                holds,
+            };
             if crate::reply::verdict(check.kind, &check.spec, Some(&reading), Some(state))
                 == crate::reply::Verdict::Holds
             {

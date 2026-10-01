@@ -532,6 +532,7 @@ pub fn answer_due(
             let latest = crate::reply::PreviousResult {
                 outcome: l.outcome,
                 reply: l.reply.clone(),
+                holds: None,
             };
             out.push(Answered {
                 check_id: check.id,
@@ -560,6 +561,7 @@ pub fn answer_due(
         let latest = crate::reply::PreviousResult {
             outcome: result.outcome,
             reply: result.reply.clone(),
+            holds: None,
         };
         out.push(Answered {
             check_id: check.id,

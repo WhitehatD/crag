@@ -63,6 +63,7 @@ fn holds(kind: Kind, spec: &Spec, reading: Option<&crate::reply::CheckResult>) -
     let reading = PreviousResult {
         outcome: r.outcome,
         reply: r.reply.clone(),
+        holds: None,
     };
     match verdict(kind, spec, Some(&reading), None) {
         Verdict::Holds => Some(true),

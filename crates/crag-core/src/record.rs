@@ -141,7 +141,12 @@ pub fn record_result(
         )
         .ok()
         .and_then(|(outcome, reply)| {
-            Outcome::parse(&outcome).map(|outcome| PreviousResult { outcome, reply })
+            // Drift compares replies alone; the conclusion is not read here.
+            Outcome::parse(&outcome).map(|outcome| PreviousResult {
+                outcome,
+                reply,
+                holds: None,
+            })
         });
 
     let state = derive_state(result.outcome, result.reply.as_deref(), previous.as_ref());
@@ -177,8 +182,8 @@ pub fn record_result(
         "INSERT INTO check_results
            (check_lane_id, seq, outcome, reply, state, grade, receipt_json,
             world_commit, world_dirty, session_id, harness, answering_model,
-            ran_at, duration_ms, locations_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            ran_at, duration_ms, locations_json, holds)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             lane_id,
             seq,
@@ -195,6 +200,7 @@ pub fn record_result(
             utcnow_iso(),
             result.duration_ms as i64,
             locations_json,
+            result.holds.map(i64::from),
         ],
     )?;
 

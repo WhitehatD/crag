@@ -128,7 +128,9 @@ impl Occasion {
             Occasion::NowhereToLook { .. } => {
                 "can this question resolve on any machine, as written?"
             }
-            Occasion::NeverAnswered | Occasion::Due { .. } => "run this and report what came back",
+            Occasion::NeverAnswered | Occasion::Due { .. } => {
+                "run this and report what came back, with whether it holds"
+            }
         }
     }
 }
