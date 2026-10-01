@@ -411,13 +411,16 @@ mod tests {
     #[test]
     fn a_file_in_this_repository_gets_the_decomposed_form() {
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let target = here.join("src").join("author.rs");
+        let target = here.join("src").join("identity").join("author.rs");
         let spec = Spec::parse(r#"{"path":"x"}"#).unwrap();
         let fp = file_substrate_fp(&target.to_string_lossy(), &spec, &|_| None);
         let Some(anchor) = identity::anchor_for(here) else {
             return;
         };
-        assert_eq!(fp, format!("file:{anchor}:crates/crag-core/src/author.rs"));
+        assert_eq!(
+            fp,
+            format!("file:{anchor}:crates/crag-core/src/identity/author.rs")
+        );
     }
 
     #[test]

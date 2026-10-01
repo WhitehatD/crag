@@ -13,7 +13,7 @@
 //! into its own trigger — every time crag wrote an answer, the next scan
 //! would see the section as changed and re-extract it, forever.
 
-use crate::author::{hex, sha256};
+use crate::identity::author::{hex, sha256};
 
 const STATUS_START: &str = "<!-- crag:status -->";
 const STATUS_END: &str = "<!-- crag:end -->";

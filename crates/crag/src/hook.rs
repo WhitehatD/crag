@@ -548,7 +548,7 @@ fn reconcile_digest(
         let mut ids = Vec::new();
         for check in &checks {
             let check_project = check.spec.project().map(str::to_string);
-            let picked = if crag_core::trigger::fingerprint_is_surface(check.kind) {
+            let picked = if crag_core::identity::trigger::fingerprint_is_surface(check.kind) {
                 check
                     .substrate_fp
                     .as_deref()

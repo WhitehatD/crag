@@ -397,7 +397,7 @@ fn respecify_relative_checks(args: &Args, conn: &rusqlite::Connection, write: bo
         let Some(path) = check.spec.str("path") else {
             continue;
         };
-        if check.spec.project().is_some() || crag_core::author::is_device_path(path) {
+        if check.spec.project().is_some() || crag_core::identity::author::is_device_path(path) {
             continue;
         }
         // The note's project, which is what "relative" was relative to.
@@ -1118,7 +1118,7 @@ fn reconcile(argv: &[String]) -> Result<()> {
     let mut selected: Vec<(i64, String, &'static str)> = Vec::new();
     for check in store.live_checks()? {
         let check_project = check.spec.project().map(str::to_string);
-        let picked = if crag_core::trigger::fingerprint_is_surface(check.kind) {
+        let picked = if crag_core::identity::trigger::fingerprint_is_surface(check.kind) {
             check
                 .substrate_fp
                 .as_deref()

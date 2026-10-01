@@ -8,7 +8,7 @@
 pub mod due;
 pub mod embed;
 
-use crate::author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
+use crate::identity::author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
 use crate::spec::{Kind, Spec};
 use crate::store::record::utcnow_iso;
 use anyhow::{bail, Result};
@@ -37,7 +37,7 @@ pub fn stamp_project(kind: Kind, mut spec: Spec, note_project: Option<&str>) -> 
         && spec.project().is_none()
         && spec
             .str("path")
-            .is_some_and(|p| !crate::author::is_device_path(p));
+            .is_some_and(|p| !crate::identity::author::is_device_path(p));
     if !applies {
         return spec;
     }
@@ -231,7 +231,7 @@ pub fn attach(
             let path = spec.str("path").unwrap_or_default();
             (
                 file_substrate_fp(path, &spec, resolve_root),
-                crate::author::is_device_path(path),
+                crate::identity::author::is_device_path(path),
             )
         }
         Kind::Port => {
@@ -241,7 +241,7 @@ pub fn attach(
                     "port:{host}:{}",
                     spec.0.get("port").and_then(|p| p.as_u64()).unwrap_or(0)
                 ),
-                crate::author::is_device_host(host),
+                crate::identity::author::is_device_host(host),
             )
         }
         Kind::Http => (

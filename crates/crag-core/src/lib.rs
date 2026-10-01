@@ -14,7 +14,6 @@
 //! * it never decides a judgment — that is the agent's; crag owns no model
 //! * it never weighs anything: every verdict is the table in THE-LOOP §3
 
-pub mod author;
 pub mod identity;
 pub mod instruction;
 pub mod markup;
@@ -27,9 +26,9 @@ pub mod sighting;
 pub mod source;
 pub mod spec;
 pub mod store;
-pub mod trigger;
 
-pub use author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
+pub use identity::author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
+pub use identity::trigger::{parse_surface, ChangeSet, Surface};
 pub use identity::{
     anchor_for, changed_since, decompose, device_id, head_commit, lane_binding, standing_binding,
 };
@@ -44,4 +43,3 @@ pub use store::ask::{
     ask_and_record, ask_and_record_locked, deliver_checks, deliver_checks_locked, CachedRoots,
 };
 pub use store::record::{lane_for, record_result, retire_check, Binding, Grade, Session, World};
-pub use trigger::{parse_surface, ChangeSet, Surface};

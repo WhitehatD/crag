@@ -13,6 +13,9 @@
 //! on any operating system, and unrenameable. The location inside it is
 //! relative and forward-slash, the way git itself says it.
 
+pub mod author;
+pub mod trigger;
+
 use std::path::{Path, PathBuf};
 
 /// Root commits are joined with this. A repository with more than one root —
@@ -506,12 +509,12 @@ mod tests {
     #[test]
     fn a_path_decomposes_into_which_repo_and_where_inside_it() {
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let file = here.join("src").join("identity.rs");
+        let file = here.join("src").join("identity").join("mod.rs");
         let Some((anchor, rel)) = decompose(&file, Some(here)) else {
             return;
         };
         assert_eq!(anchor_for(here).as_deref(), Some(anchor.as_str()));
-        assert_eq!(rel, "crates/crag-core/src/identity.rs");
+        assert_eq!(rel, "crates/crag-core/src/identity/mod.rs");
         assert!(
             !rel.contains('\\'),
             "git speaks forward slashes on every OS"
