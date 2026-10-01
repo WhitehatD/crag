@@ -1,6 +1,6 @@
 //! Asking a check about a past commit.
 //!
-//! THE-LOOP §4's "can read the past" column: `path`, `file_contains` and
+//! THE-LOOP §2's "can read the past" column: `path`, `file_contains` and
 //! `config_key` read a file's state, and a file's state at any commit is an
 //! object in the repository. Each answer is produced by the SAME function the
 //! present reader uses once the bytes are in hand ([`crate::read::file::answer`]),

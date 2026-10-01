@@ -14,7 +14,7 @@ use crate::reply::Verdict;
 pub const START: &str = "<!-- crag:status -->";
 pub const END: &str = "<!-- crag:end -->";
 
-/// THE-LOOP §2's trust axis: whether crag has established that a check reads
+/// THE-LOOP §3's trust: whether crag has established that a check reads
 /// the line it claims to. Distinct from the verdict — a check can be
 /// perfectly true about the world and still unproven as a reading of its
 /// line — and read FIRST, because §6 puts an unproven check in the unproven
@@ -89,9 +89,11 @@ impl Group {
 
 /// Judged is read first, then trust, then the verdict.
 ///
-/// A judged check's answers are reported, never measured, so the trust rule
-/// never raises it: read trust first and every judged check would sit in the
-/// unproven group and never show as judged.
+/// Trust says nothing about a judged check — crag never reads one, and a
+/// reported answer never raises trust. It is born `trusted` so the column
+/// does not lie, but a row an older engine wrote may still say `unproven`;
+/// reading judged first keeps every judged check out of the unproven group
+/// and its count.
 ///
 /// For every OTHER kind, trust is read before the verdict: an unproven
 /// check appears only in the unproven group, because a stale or violated
@@ -223,7 +225,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
         out.push('\n');
     }
 
-    // §6: "When everything holds the block is one line" — two, when a
+    // §6: "When everything holds, the block is one line" — two, when a
     // section has been edited since its checks were written.
     if stale.is_empty()
         && violated.is_empty()
@@ -793,17 +795,29 @@ mod tests {
 
     #[test]
     fn a_judged_check_reaches_its_own_group_with_the_default_untrusted_state() {
-        // The realistic case, not the convenient one: nothing marks a
-        // judged check trusted (corroboration is scoped to file_contains
-        // alone), so every judged check is admitted with Trust::Unproven
-        // and stays there forever. Reading trust before judged made this
-        // group unreachable in practice — every judged check, answered or
-        // not, would read as unproven.
+        // A judged check is born trusted, but a ledger an older engine wrote
+        // holds judged rows stored unproven. Judged is read before trust, so
+        // those reach their own group too and never count as unproven.
         let e = entry(46, Verdict::Unproven, Trust::Unproven);
         assert!(matches!(
             group_of(&Entry { judged: true, ..e }),
             Group::Judged
         ));
+    }
+
+    #[test]
+    fn a_judged_line_never_counts_as_unproven_whatever_its_trust_column_says() {
+        let mut judged = entry(46, Verdict::Unproven, Trust::Unproven);
+        judged.judged = true;
+        judged.note = Some("never answered".into());
+        let out = render(
+            &[judged, entry(47, Verdict::Stale, Trust::Unproven)],
+            "20:52",
+            "abc1234",
+        );
+        assert!(out.contains(" · 1 unproven · 1 judged"), "{out}");
+        let unproven = &out[out.find("UNPROVEN").unwrap()..out.find("JUDGED").unwrap()];
+        assert!(!unproven.contains("line 46"), "{out}");
     }
 
     #[test]
@@ -1156,29 +1170,6 @@ the daemon binds loopback only
         let block = render(&entries, "20:52", "abc1234");
         assert!(block.contains("UNPROVEN"));
         assert!(!block.contains("STALE"));
-    }
-
-    #[test]
-    fn an_accepted_entry_leaves_the_unproven_group_and_says_a_person_trusted_it() {
-        // THE-LOOP §3: trust is raised by corroboration or by a person
-        // accepting. The block reads the trust column, so acceptance moves
-        // the line out of UNPROVEN the same way a corroboration would.
-        let (db, note) = answered_ledger("accepted");
-        let store = crate::store::Store::open_readonly(&db).unwrap();
-        let check = store.live_checks_for(note).unwrap()[0].id;
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        crate::instruction::corroborate::accept(&conn, check).unwrap();
-
-        let store = crate::store::Store::open_readonly(&db).unwrap();
-        let entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
-        assert_eq!(entries[0].trust, Trust::Trusted);
-        assert_eq!(group_of(&entries[0]), Group::Hidden, "holds, and trusted");
-        let block = render(&entries, "20:52", "abc1234");
-        assert!(!block.contains("UNPROVEN"), "{block}");
-        assert!(crate::instruction::corroborate::stored(&conn, check)
-            .unwrap()
-            .describe()
-            .starts_with("trusted by acceptance on "),);
     }
 
     const JUDGED_FILE: &str = "# One\nerror messages are user-friendly\n";

@@ -418,7 +418,8 @@ impl Store {
     /// Every check of `projects` that needs proving or killing, oldest
     /// first, in ONE statement: the live checks on active, current ledger
     /// notes of those projects that crag reads and never saw hold (`trust =
-    /// unproven`), and those only the agent answers that have no answer.
+    /// unproven`), and those only the agent answers that have no answer —
+    /// a judged check by its answer alone, never by its trust column.
     /// Each carries its latest reading from its lowest-id lane, and when a
     /// session start last listed it.
     pub fn sweep(&self, projects: &[&str]) -> Result<Vec<Swept>> {
@@ -1147,6 +1148,38 @@ mod tests {
             },
             &|_| None,
             None,
+        )
+        .unwrap();
+        // A judged question an older engine stored `unproven`, answered: it
+        // needs nothing, whatever its trust column says.
+        let answered = crate::attach(
+            &conn,
+            here,
+            &crate::CheckDraft {
+                claim: "is it still fine".into(),
+                kind: Kind::Judged,
+                spec: Spec(serde_json::json!({})),
+                label: None,
+                reads: vec!["the story".into()],
+            },
+            &|_| None,
+            None,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE checks SET trust = 'unproven' WHERE id = ?1",
+            [answered],
+        )
+        .unwrap();
+        let lane = crate::store::record::lane_for(&conn, answered, "dev").unwrap();
+        crate::store::record::record_result(
+            &conn,
+            answered,
+            lane,
+            &crate::CheckResult::found("yes".into(), "report".into(), None).with_holds(Some(true)),
+            crate::store::record::Grade::Reported,
+            &Default::default(),
+            &Default::default(),
         )
         .unwrap();
         path(note("leyoda"), "c");

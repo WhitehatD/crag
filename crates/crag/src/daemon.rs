@@ -49,9 +49,44 @@ pub struct Engine {
     /// then, and for good when no model can be had: recall is full-text only
     /// and says so.
     semantic: OnceLock<Arc<Semantic>>,
+    /// The loopback port this daemon listens on, once it is bound. An `http`
+    /// check addressed to `127.0.0.1:<this port>` is answered in-process
+    /// ([`Engine::resolver`]) — never over a socket to itself.
+    port: OnceLock<u16>,
 }
 
 type App = Arc<Engine>;
+
+impl Engine {
+    /// The resolver every read this daemon takes goes through: the device's
+    /// roots, and — once the port is known — this daemon's own address
+    /// answered from its own state.
+    ///
+    /// The daemon asks checks inside its request handlers (a note's delivery,
+    /// a check's birth read, the remote sweep). A check on its own address
+    /// read over a socket would wait for the process that is waiting on it
+    /// and time out reading its own `/health` while saving. So an `http`
+    /// check on loopback at this daemon's port gets what a `GET` would: for
+    /// `/health`, status 200 and the body `/health` returns; for another
+    /// route of the daemon, 405 (they take `POST`); for any other path, 404.
+    /// The receipt says `in-process`. Every other loopback port keeps its
+    /// socket read.
+    fn resolver<'a>(&'a self, store: &'a Store) -> crag_core::CachedRoots<'a> {
+        let resolver = crag_core::CachedRoots::new(store, DeviceRoots::load(self.roots.as_deref()));
+        match self.port.get() {
+            Some(port) => resolver.answering_itself(*port, move |path| match path {
+                "/health" => (200, health_body(self).to_string()),
+                p if CALLS.iter().any(|(route, _)| *route == p)
+                    || matches!(p, "/reconcile" | "/touch") =>
+                {
+                    (405, String::new())
+                }
+                _ => (404, String::new()),
+            }),
+            None => resolver,
+        }
+    }
+}
 
 /// The five calls: the route, and the name a caller knows it by.
 ///
@@ -79,6 +114,16 @@ pub const CALLS: [(&str, &str); 5] = [
 #[cfg(test)]
 pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
     Ok(router(engine(db, roots)?))
+}
+
+/// [`build`] for a daemon that says it listens on loopback `port` — no
+/// socket is bound; the port is what a check on its own address is matched
+/// against.
+#[cfg(test)]
+pub fn build_on(db: PathBuf, roots: Option<PathBuf>, port: u16) -> Result<Router> {
+    let engine = engine(db, roots)?;
+    let _ = engine.port.set(port);
+    Ok(router(engine))
 }
 
 /// [`build`], with `semantic` already loaded — recall fuses meaning from the
@@ -112,6 +157,7 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
         write: Mutex::new(conn),
         started: std::time::Instant::now(),
         semantic: OnceLock::new(),
+        port: OnceLock::new(),
     });
     Ok(engine)
 }
@@ -190,6 +236,7 @@ pub fn serve(
     models: Option<PathBuf>,
 ) -> Result<()> {
     let engine = engine(db, roots)?;
+    let _ = engine.port.set(port);
     let app = router(engine.clone());
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
@@ -421,8 +468,7 @@ async fn sweep_remote(app: &App) {
         let (app2, check) = (app.clone(), check.clone());
         let asked = tokio::task::spawn_blocking(move || -> Result<bool> {
             let store = Store::open_readonly(&app2.db)?;
-            let resolver =
-                crag_core::CachedRoots::new(&store, DeviceRoots::load(app2.roots.as_deref()));
+            let resolver = app2.resolver(&store);
             let answered = crag_core::ask_and_record_locked(
                 &app2.write,
                 &resolver,
@@ -467,7 +513,13 @@ async fn vector_for(app: &App, text: String, query: bool) -> Option<Vec<f32>> {
 }
 
 async fn health(State(app): State<App>) -> impl IntoResponse {
-    Json(serde_json::json!({
+    Json(health_body(&app))
+}
+
+/// What `/health` returns — also what an `http` check on this daemon's own
+/// address reads ([`Engine::resolver`]).
+fn health_body(app: &Engine) -> serde_json::Value {
+    serde_json::json!({
         "ok": true,
         "db_path": app.db.display().to_string(),
         "engine": "rust",
@@ -477,7 +529,7 @@ async fn health(State(app): State<App>) -> impl IntoResponse {
         "calls": CALLS.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
         "device_id": app.device,
         "uptime_seconds": app.started.elapsed().as_secs(),
-    }))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -640,7 +692,7 @@ async fn save(
             crag_core::instruction::propose::check_id(&c.asks, c.kind, &c.spec, c.spec.expect())
         })
         .collect();
-    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
+    let resolver = app.resolver(&store);
     let mut rejected = Vec::new();
     let mut born = Vec::new();
     for item in body.checks {
@@ -805,8 +857,8 @@ fn default_limit() -> usize {
 /// This endpoint is called by the harness prompt hook on every user turn,
 /// unattended — reads of another host keep their own cadence and are NOT
 /// asked here:
-/// THE-LOOP §5's "explicit recall" and §12's "the moment someone asks" name
-/// a deliberate ask, in contrast with exactly this kind of automatic one.
+/// THE-LOOP §9: checks that reach another host are never read on delivery;
+/// the daemon's sweep reads them (§10).
 /// Agent-answered kinds are handed over as they last stood, named so the
 /// agent can answer them.
 ///
@@ -859,7 +911,7 @@ async fn recall(
     // read: `deliver_checks_locked` takes it only per check, for the record
     // step, so a slow filesystem stat on one note's check no longer queues
     // every other request sharing this daemon behind it.
-    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
+    let resolver = app.resolver(&store);
 
     let mut out = Vec::with_capacity(hits.len());
     for h in &hits {
@@ -1075,7 +1127,7 @@ struct ReconcileIn {
 
 /// Ask what git triggered, and only then say the watermark has moved.
 ///
-/// Not one of §8's five: an agent never calls this, only a `session-start`
+/// Not one of §5's five: an agent never calls this, only a `session-start`
 /// hook does, once per checkout per session. It exists because the git
 /// trigger is a write with the same seq-allocating shape as `report`. The
 /// "single consistent snapshot of what just moved" this reconciles against
@@ -1095,7 +1147,7 @@ async fn reconcile(
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
     };
-    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
+    let resolver = app.resolver(&store);
 
     let checks = match store.live_checks() {
         Ok(c) => c,
@@ -1105,7 +1157,7 @@ async fn reconcile(
     let mut news = Vec::new();
     // Every note with at least one newsworthy answer this call, so its
     // status block gets rewritten once reconcile is done — the fast loop's
-    // half of THE-LOOP §5's promise that a verdict lands in the file, not
+    // half of THE-LOOP §6's promise that a verdict lands in the file, not
     // just in the ledger. Not every note reconcile touches: a quiet
     // check that came back `same` produces no reason to write, and writing
     // anyway would put a changed "checked at" timestamp in the file on
@@ -1176,7 +1228,7 @@ async fn reconcile(
             }
         }
     }
-    // THE-LOOP §5: at a session's start, every `session` check of the
+    // THE-LOOP §4: at a session's start, every `session` check of the
     // projects it stands in is answered against the session before it; at a
     // session's end, against the session that just ended, so the verdict
     // reaches its file without waiting for the next start. Each newly
@@ -1328,7 +1380,7 @@ struct ProposeIn {
 }
 
 /// One line's answer. `checks` empty means the line yields none, and then
-/// THE-LOOP §5 wants it said why: `ambiguous` carries the rewrite the agent
+/// THE-LOOP §6 wants it said why: `ambiguous` carries the rewrite the agent
 /// proposes, which is reported back untouched and never applied; otherwise
 /// `reason` names why no check is possible, and `why` says it in a sentence
 /// when the reason is `uncheckable`.
@@ -1357,7 +1409,7 @@ enum Proposing {
 const NOTE_CORROBORATION: &str =
     "skipped: a note's lines were written in no commit; trust comes from the birth read";
 
-/// THE-LOOP §9's `propose`, in three shapes by what it is given.
+/// THE-LOOP §5's `propose`, in three shapes by what it is given.
 ///
 /// No `path`: the project's instruction files, each file's sections with
 /// their hashes and the lines a verdict is owed for, and which sections
@@ -1371,7 +1423,7 @@ const NOTE_CORROBORATION: &str =
 /// corroboration, and writes no status block — nothing on disk holds the
 /// story; its coverage is returned instead.
 ///
-/// crag counts, not the caller (§5): the section is re-split from the text
+/// crag counts, not the caller (§6): the section is re-split from the text
 /// and every line it actually contains must appear among the verdicts, or
 /// nothing is admitted and the missing lines are named. A caller cannot buy
 /// a partial admission by answering only the lines it found interesting.
@@ -1615,7 +1667,7 @@ async fn propose(
     // retired, is not born and is not read here; one whose reader found its
     // target and could not read it as its kind is refused on its line with
     // the reader's reason, never admitted.
-    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
+    let resolver = app.resolver(&store);
     let content_id = |claim: &str, kind: Kind, spec: &Spec| {
         crag_core::instruction::propose::check_id(claim, kind, spec, spec.expect())
     };
@@ -1827,7 +1879,7 @@ async fn propose(
         to_corroborate.push((*id, p.line, p.kind, p.spec.clone()));
     }
 
-    // THE-LOOP §5's Corroborate: find when the rule's line entered the file
+    // THE-LOOP §6's Corroborate: find when the rule's line entered the file
     // and read the check at that commit. Shells out to git, so it runs with
     // no lock held; each finding is stored under the lock, and one that held
     // raises trust by the same rule as any measured reading. A note's story
@@ -1897,7 +1949,7 @@ async fn propose(
     Json(reply).into_response()
 }
 
-/// THE-LOOP §9's `explain`, reached through `recall(check_id)`: one check's
+/// THE-LOOP §5's `recall(check_id)`: one check's
 /// group, claim, site, what was found, and either the candidate cause or the
 /// corroboration result.
 fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
@@ -1997,15 +2049,14 @@ fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
             "outcome": c.outcome(),
             "commit": c.commit(),
             "found": c.found(),
-            // One line a person reads: "trusted by acceptance on <date>" for
-            // an accepted check, the finding otherwise.
+            // One line a person reads: where it held, or what was found.
             "says": c.describe(),
         });
     }
     Json(out).into_response()
 }
 
-/// THE-LOOP §9's `scan`, reached through `propose` without a section: the
+/// THE-LOOP §6's Sections, reached through `propose` without a section: the
 /// instruction files in `project`'s repository — or just the one at `only`
 /// — each file's sections with their hashes and the lines a verdict is owed
 /// for, and which sections need extraction — those whose current hash has
@@ -2521,7 +2572,7 @@ mod tests {
     #[tokio::test]
     async fn reconcile_alone_rewrites_a_stale_status_block_with_no_second_propose() {
         // `/propose` writing the block covers the SLOW loop. This is the
-        // FAST loop, THE-LOOP §5's other half: a rule that held when it was
+        // FAST loop, THE-LOOP §6's other half: a rule that held when it was
         // admitted rots between two session-starts, nobody re-runs `/propose`
         // on it, and `/reconcile` alone is what has to put STALE in the file.
         let Bed { app, db, .. } = bed("reconcile-writes-block");
@@ -3707,6 +3758,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_check_on_a_file_over_the_read_cap_is_refused_at_birth_as_too_large() {
+        // Could not read, never "is not there": the file exists, and no
+        // reader will open it, so the check is refused with that reason.
+        let Bed { app, file, .. } = bed("too-large");
+        let big = file.with_file_name("cli.js");
+        std::fs::write(&big, vec![b'x'; crag_core::read::FILE_READ_CAP + 1]).unwrap();
+        let path = big.to_string_lossy().replace('\\', "/");
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "the bundle carries its banner",
+                "project": "crag",
+                "checks": [
+                    { "claim": "cli.js has the banner", "kind": "file_contains",
+                      "spec": { "path": path, "pattern": "#!/usr/bin/env node" } },
+                    { "claim": "cli.js exists", "kind": "path", "spec": { "path": path } },
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(saved["accepted"].as_array().unwrap().len(), 1, "{saved}");
+        let reason = saved["rejected"][0]["reason"].as_str().unwrap();
+        assert!(reason.ends_with("too large: 9 MB > 8 MB cap"), "{reason}");
+        assert_eq!(
+            saved["born_failing"],
+            serde_json::json!([]),
+            "the path holds"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_check_on_the_daemons_own_address_is_answered_in_process() {
+        // A port nothing listens on: had the read used a socket it would
+        // have come back unreachable. The daemon says it listens there, and
+        // answers a check on its own address from its own state.
+        let (port, other) = {
+            let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            (
+                a.local_addr().unwrap().port(),
+                b.local_addr().unwrap().port(),
+            )
+        };
+        let dir = std::env::temp_dir().join(format!("crag-daemon-itself-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        let app = build_on(db.clone(), None, port).unwrap();
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "the daemon answers its own health",
+                "project": "crag",
+                "checks": [
+                    {
+                        "claim": "the daemon serves /health",
+                        "kind": "http",
+                        "spec": {
+                            "url": format!("http://127.0.0.1:{port}/health"),
+                            "expect_status": 200,
+                            "body_matches": "\"engine\":\"rust\"",
+                        },
+                    },
+                    {
+                        "claim": "something else serves /health",
+                        "kind": "http",
+                        "spec": { "url": format!("http://127.0.0.1:{other}/health"), "expect_status": 200 },
+                    },
+                ],
+            }),
+        )
+        .await;
+        let ids = saved["accepted"].as_array().unwrap();
+        assert_eq!(ids.len(), 2, "{saved}");
+        let failing = saved["born_failing"].as_array().unwrap();
+        assert_eq!(failing.len(), 1, "only the other port: {saved}");
+        assert_eq!(failing[0]["check_id"], ids[1]);
+        assert_eq!(failing[0]["verdict"], "not_here", "a socket, refused");
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (outcome, reply, receipt): (String, String, String) = conn
+            .query_row(
+                "SELECT r.outcome, r.reply, r.receipt_json FROM check_results r
+                   JOIN check_lanes l ON l.id = r.check_lane_id WHERE l.check_id = ?1",
+                [ids[0].as_i64().unwrap()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(outcome, "found");
+        assert!(reply.contains("status 200"), "{reply}");
+        assert!(reply.contains(": yes"), "{reply}");
+        assert!(
+            receipt.contains(&format!(
+                "http GET http://127.0.0.1:{port}/health (in-process)"
+            )),
+            "{receipt}"
+        );
+
+        let explained = post(&app, "/recall", serde_json::json!({ "check_id": ids[0] })).await;
+        assert_eq!(explained["verdict"], "holds", "{explained}");
+    }
+
+    #[tokio::test]
     async fn a_check_whose_birth_read_holds_is_trusted_with_no_history() {
         // propose_bed's fixture is never git-initialised, so corroboration
         // declines; the birth read is a measured reading that holds, and that
@@ -4258,14 +4414,10 @@ crag · 0 rules
 
     #[tokio::test]
     async fn a_judged_check_is_answered_through_report_and_recall_shows_it() {
-        // THE-LOOP §9 names `answer` as its own operation. In this codebase
-        // it is not one: `report` already takes an agent-supplied reply for
-        // ANY kind, judged included, stamping the lane and grade itself,
-        // and the session-start digest already surfaces judged checks
-        // nobody has answered. A third path would be a second way to do one
-        // thing. This test is what makes that claim checkable rather than
-        // asserted — the whole judged round trip, through the ops that
-        // exist.
+        // THE-LOOP §5: a `judged` check is answered through `report`, which
+        // stamps the lane and grade itself, and the session start surfaces
+        // judged checks nobody has answered (§4). This test is the whole
+        // judged round trip, through the calls that exist.
         let Bed { app, .. } = bed("judged-answer");
         let saved = post(
             &app,
@@ -4585,7 +4737,7 @@ crag · 0 rules
 
     #[tokio::test]
     async fn reconcile_answers_the_previous_sessions_rules_once_and_reports_a_trusted_break() {
-        // THE-LOOP §5: a `session` check is answered at the NEXT session's
+        // THE-LOOP §4: a `session` check is answered at the NEXT session's
         // start, against the log the one before left behind — and only once
         // per closed session, however many times a session starts.
         let Bed { app, db, .. } = bed("session-rules");
@@ -4620,8 +4772,8 @@ crag · 0 rules
             Some("git commit -m x"),
         )
         .unwrap();
-        // Unproven until a person accepts it — session rules cannot be
-        // corroborated. Accepted here, so its break is a finding.
+        // A session rule is unproven until a reading of it holds, and this
+        // log only breaks it. Trusted directly here, so its break is a finding.
         conn.execute(
             "UPDATE checks SET trust = 'trusted' WHERE id = ?1",
             [check_id],

@@ -308,6 +308,16 @@ pub fn http(spec: &Spec) -> CheckResult {
     CheckResult::unreachable(receipt, &format!("no response ({last_err})"))
 }
 
+/// An `http` reading answered without a socket, by the process the URL
+/// addresses: `status` and `body` are what that process would have sent.
+/// The reply is shaped exactly as a fetched response's is (`http_reply`);
+/// the receipt says `in-process`, so it never passes for a network read.
+pub fn http_in_process(spec: &Spec, status: u16, body: &str) -> CheckResult {
+    let url = spec.str("url").unwrap_or_default();
+    let receipt = format!("http GET {url} (in-process)");
+    http_reply(status, body.as_bytes(), spec, receipt)
+}
+
 /// The reply is the ANSWER TO THE QUESTION THE SPEC ASKS, not the response.
 ///
 /// A spec saying `expect_status: 200` is asking "does it still answer 200?".
@@ -544,6 +554,8 @@ mod tests {
         let r = config_key(&s, &ctx);
         let _ = fs::remove_dir_all(&d);
         assert_eq!(r.outcome, Outcome::Unreachable, "{r:?}");
+        assert!(r.malformed, "refused at birth");
+        assert_eq!(r.reason, "too large: 9 MB > 8 MB cap");
     }
 
     #[test]

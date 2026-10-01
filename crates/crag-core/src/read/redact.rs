@@ -1,5 +1,5 @@
-//! The one exception to "crag never concludes": a security boundary, not an
-//! epistemic one (THE-LOOP §7).
+//! The one exception to "crag judges nothing" (THE-LOOP §11): a security
+//! boundary, not an epistemic one.
 //!
 //! A check that reads a config file can trivially pull a live credential into
 //! its reply, and a reply lands in the ledger verbatim. When the scanner

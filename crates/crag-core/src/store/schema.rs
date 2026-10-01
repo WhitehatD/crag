@@ -59,7 +59,28 @@ const MIGRATIONS: &[Migration] = &[
         "conversations_and_subjectless",
         conversations_and_subjectless,
     ),
+    // 15 is reserved for a concurrent change; 16 keeps its number.
+    (16, "no_acceptance", no_acceptance),
 ];
+
+/// No acceptance survives, and no judged check reads `unproven`.
+///
+/// `crag accept` once wrote a `corroborations` row with outcome `accepted`
+/// and set trust directly; both the command and the outcome are gone, so
+/// those rows are deleted. Trust is otherwise left as it is: a check that
+/// held in a measured reading is trusted by that reading, and one trusted
+/// only by acceptance keeps the trust it was given.
+///
+/// Every `judged` check is set `trusted`, the value it is now born with
+/// ([`crate::store::record::trust_at_birth`]): crag never reads one, so
+/// `unproven` said nothing true about it.
+fn no_acceptance(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DELETE FROM corroborations WHERE outcome = 'accepted';
+         UPDATE checks SET trust = 'trusted' WHERE kind = 'judged' AND trust != 'trusted';",
+    )?;
+    Ok(())
+}
 
 /// One kind the agent answers, and `reads_json` stored only for it.
 ///
@@ -126,7 +147,7 @@ fn conversations_and_subjectless(conn: &Connection) -> Result<()> {
 }
 
 /// Why each check-less line of an extracted section yields no check
-/// (THE-LOOP §5's Extract), keyed like a site: by the section's hash and the
+/// (THE-LOOP §6's Extract), keyed like a site: by the section's hash and the
 /// line's offset among its lines. A section's rows are replaced each time it
 /// is proposed.
 ///
@@ -443,7 +464,7 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
 /// ([`crate::store::record::raise_trust_if_held`]) from every result already
 /// recorded: a live check is `trusted` when any MEASURED result in any of its
 /// lanes gives the verdict HOLDS, when it is a prohibition, or when it was
-/// already trusted (a corroboration that held, or an acceptance). Every other
+/// already trusted (a corroboration that held). Every other
 /// check — and every value an older engine wrote, `local` among them — is
 /// `unproven`. Reported answers raise nothing.
 fn trust_from_history(conn: &Connection) -> Result<()> {
@@ -733,7 +754,22 @@ CREATE TABLE IF NOT EXISTS check_lanes (
 );
 
 -- What came back, every time. Append-only: nothing here is ever updated to a
--- newer truth, because the diff between consecutive rows IS the signal.
+-- newer truth, because the diff between consecutive rows IS the signal. The
+-- one column ever set after the insert is `delivered_at`, below.
+--
+-- `delivered_at` — when a `session` check's answer was reported to an agent
+-- at a session start. Only `session` rows carry it, and only
+-- read/tool_log.rs touches it:
+--   written by `mark_delivered`, from `answer_due` at a START — on the row
+--     the start records (reported in the same breath), and on a row the
+--     session's own END recorded, the first time a start reports it;
+--   read by `latest`, for `answer_due` — an end-recorded answer whose
+--     `delivered_at` is NULL is reported by the next start, once.
+-- Nothing else writes it: the prompt hook stamps nothing on a result, and
+-- the session-start sweep keeps its own `sweep_shown` table. No other
+-- kind's row can become a session check's latest, so no other delivery
+-- can defeat the once-only report. `idx_check_results_undelivered` is read
+-- by no query today.
 CREATE TABLE IF NOT EXISTS check_results (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     check_lane_id   INTEGER NOT NULL,
@@ -1658,8 +1694,8 @@ mod tests {
     fn the_trust_migration_trusts_what_a_measured_reading_ever_saw_hold() {
         let conn = version_four_with_history();
         let results = count(&conn, "SELECT COUNT(*) FROM check_results");
-        ensure(&conn).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), latest());
+        let before: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 < 16).collect();
+        migrate(&conn, &before).unwrap();
 
         assert_eq!(trust(&conn, 1), "trusted", "held once, gone since");
         assert_eq!(trust(&conn, 2), "unproven", "never held");
@@ -1668,6 +1704,9 @@ mod tests {
             "unproven",
             "a reported answer raises nothing"
         );
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), latest());
+        assert_eq!(trust(&conn, 3), "trusted", "v16: a judged check is trusted");
         assert_eq!(
             trust(&conn, 4),
             "trusted",
@@ -1843,6 +1882,42 @@ mod tests {
             "[]",
             "a readable kind's reads come from its spec"
         );
+    }
+
+    #[test]
+    fn the_no_acceptance_migration_deletes_acceptances_and_trusts_every_judged_check() {
+        let conn = version_zero_ledger();
+        let before: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 < 16).collect();
+        migrate(&conn, &before).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
+                                 reads_json, trust, created_at, updated_at)
+             VALUES (1, 1, 'l', 'a', 'f1', 'path', '{"path":"a"}', '[]', 'trusted', 't', 't'),
+                    (2, 1, 'l', 'b', 'f2', 'path', '{"path":"b"}', '[]', 'trusted', 't', 't'),
+                    (3, 1, 'l', 'c', 'f3', 'judged', '{}', '["src/"]', 'unproven', 't', 't'),
+                    (4, 1, 'l', 'd', 'f4', 'path', '{"path":"d"}', '[]', 'unproven', 't', 't');
+             INSERT INTO corroborations (check_id, outcome, commit_sha, found, at)
+             VALUES (1, 'accepted', NULL, NULL, 't'),
+                    (2, 'held_then', 'abc', NULL, 't');"#,
+        )
+        .unwrap();
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), latest());
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM corroborations WHERE outcome = 'accepted'"
+            ),
+            0
+        );
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM corroborations"), 1);
+        let trust_of = |id: i64| -> String {
+            conn.query_row("SELECT trust FROM checks WHERE id = ?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(trust_of(1), "trusted", "an accepted check keeps its trust");
+        assert_eq!(trust_of(3), "trusted", "a judged check is never unproven");
+        assert_eq!(trust_of(4), "unproven", "a readable check is untouched");
     }
 
     #[test]

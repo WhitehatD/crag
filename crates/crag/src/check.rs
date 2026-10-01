@@ -2,9 +2,9 @@
 //!
 //! Reads `.crag/checks.json`, answers every `repo` check against the checkout
 //! and exits non-zero when a trusted one is stale or violated. Needs no ledger
-//! and no daemon: CI has neither. THE-LOOP §8: "CI gates on `repo` checks
-//! only" — a pull request can delete a path in the repository; it cannot
-//! delete one on a laptop.
+//! and no daemon: CI has neither. THE-LOOP §8: CI answers only `repo` checks
+//! — a pull request can delete a path in the repository; it cannot delete
+//! one on a laptop.
 
 use anyhow::{Context, Result};
 use crag_core::instruction::manifest::{self, Finding};

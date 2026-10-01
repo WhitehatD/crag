@@ -88,7 +88,7 @@ impl Kind {
     }
 
     /// Whether this kind's reader can be asked about a past commit — THE-LOOP
-    /// §4's "can read the past" column, and the gate on corroboration.
+    /// §2's "can read the past" column, and the gate on corroboration.
     pub fn reads_the_past(self) -> bool {
         matches!(self, Kind::Path | Kind::FileContains | Kind::ConfigKey)
     }
@@ -362,6 +362,32 @@ pub fn validate(kind: Kind, spec: &Spec) -> Result<(), String> {
     }
 }
 
+/// Every spec field read for `kind`, beyond [`COMMON_FIELDS`]. A static list
+/// beside [`validate`] rather than derived from it, because `validate` checks
+/// only the fields that can make a check unanswerable; this is everything the
+/// readers take — `read/mod.rs` (`timeout_s`, `repo`, `matches`), `read/file.rs`
+/// and `read/glob.rs` (`ignore_case`, `glob`), `read/tool_log.rs` (the session
+/// rule), `verdict.rs` (`expect_status`, `body_matches`) and the judged cadence
+/// (`every_days`). The MCP tool text is tested against it, so a field a reader
+/// gains without the agent being told fails a test.
+pub fn fields(kind: Kind) -> &'static [&'static str] {
+    match kind {
+        Kind::Path => &["path"],
+        Kind::FileContains => &["path", "pattern", "mode", "ignore_case", "glob"],
+        Kind::ConfigKey => &["path", "key"],
+        Kind::GitHistory => &["path", "rev", "matches", "mode", "repo"],
+        Kind::Port => &["host", "port", "timeout_s"],
+        Kind::Http => &["url", "expect_status", "body_matches", "timeout_s"],
+        Kind::Session => &["rule", "first", "then", "call"],
+        Kind::Judged => &["every_days", "command"],
+    }
+}
+
+/// The spec fields read for every kind: `expect` (the claim's polarity,
+/// [`Spec::expect`]) and `equals` (the reply must equal it,
+/// `verdict::matches`).
+pub const COMMON_FIELDS: &[&str] = &["expect", "equals"];
+
 /// Whether a check of `kind` declares the read surface it needs. The two
 /// kinds the agent answers name what they look at, because the gate that
 /// decides when they are asked again has nothing else to compare; every kind
@@ -387,6 +413,17 @@ fn url_host(url: &str) -> Option<String> {
     }
     let host = parsed.host_str()?;
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// The port an `http` URL addresses on this device's loopback, or `None` when
+/// its host is not loopback ([`is_loopback_host`]) or it does not parse. The
+/// scheme's default port when the URL names none.
+pub fn loopback_port(url: &str) -> Option<u16> {
+    let host = url_host(url)?;
+    if !is_loopback_host(&host) {
+        return None;
+    }
+    url::Url::parse(url).ok()?.port_or_known_default()
 }
 
 /// Whether a host name is this device's loopback interface — exactly one of

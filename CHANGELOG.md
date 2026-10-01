@@ -53,6 +53,23 @@ The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
 - **Harnesses.** Claude Code, Codex and Cursor, declared once each and
   watched for drift.
 
+### Since the entry above
+- No acceptance survives: the engine's `accept`, the `accepted`
+  corroboration and its "trusted by acceptance" line are gone; migration 16
+  deletes the stored acceptances.
+- `save` and `propose` name every spec field each reader takes, and
+  `born_failing` carries `verdict`; a test holds the text to the readers.
+- Code comments cite THE-LOOP's sections by their current numbers.
+- A `judged` check is never `unproven`: it is born trusted (migration 16
+  rewrites older rows), counted only as judged, swept only when unanswered,
+  and a note's `dated` weighs its last answer.
+- An `http` check on the daemon's own loopback port is answered in-process,
+  so a save no longer times out reading the daemon's own `/health`.
+- A file over the 8 MB read cap reads `unreachable` — "too large" — never
+  `missing`, and a check on its content is refused at birth.
+- `check_results.delivered_at` is documented: one writer and one reader,
+  both for `session` answers.
+
 ## Retired — the JS CLI, the Python engine and everything before the Rust cutover
 
 Everything below describes the product before 2026-09-06, when the Rust

@@ -6,7 +6,7 @@
 //! the ordered tool calls of one session, and the harness hook records every
 //! call into `tool_calls`. The engine evaluates the predicate — no model — at
 //! the start of the NEXT session, against the most recent session of the same
-//! project that is not the one starting (THE-LOOP §4, §5).
+//! project that is not the one starting (THE-LOOP §2, §4).
 //!
 //! A session that ends while a hook can see it is answered at its own end
 //! instead ([`About::Ended`]), so its verdicts reach the ledger and the
@@ -569,7 +569,9 @@ fn latest(store: &Store, check_id: i64, device: &str) -> Result<Option<Latest>> 
     )
 }
 
-/// Stamp one result as put in front of an agent.
+/// Stamp one `session` result as reported to an agent at a session start —
+/// the only writer of `check_results.delivered_at` (the column's comment in
+/// `store/schema.rs` lists its one reader, [`latest`]).
 fn mark_delivered(conn: &Connection, lane_id: i64, seq: i64) -> Result<()> {
     conn.execute(
         "UPDATE check_results SET delivered_at = ?1

@@ -88,8 +88,13 @@ pub const UNPROVEN: &str = "unproven";
 /// (`expect: absent`) is `trusted` from birth — the forbidden thing need not
 /// exist for the check to read its line — and every other check `unproven`
 /// until [`raise_trust_if_held`] sees it hold.
-pub fn trust_at_birth(spec: &crate::spec::Spec) -> &'static str {
-    if spec.expect() == crate::spec::Expect::Absent {
+///
+/// A `judged` check is stored `trusted` too: crag never reads it, so there
+/// is no reading of its line to establish, and its standing is the agent's
+/// last answer — never `unproven`. Without this the column would say
+/// `unproven` forever about a check trust says nothing of.
+pub fn trust_at_birth(kind: crate::spec::Kind, spec: &crate::spec::Spec) -> &'static str {
+    if kind == crate::spec::Kind::Judged || spec.expect() == crate::spec::Expect::Absent {
         TRUSTED
     } else {
         UNPROVEN
@@ -351,17 +356,6 @@ pub fn retire_check(conn: &Connection, check_id: i64) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// Trust written by a person through `crag accept`, outside the trust rule.
-/// Its only caller is `corroborate::accept`, which `crag accept` reaches; both
-/// go when that command does.
-pub fn mark_trusted(conn: &Connection, check_id: i64) -> Result<()> {
-    conn.execute(
-        "UPDATE checks SET trust = ?1, updated_at = ?2 WHERE id = ?3",
-        params![TRUSTED, utcnow_iso(), check_id],
-    )?;
-    Ok(())
-}
-
 /// `json.dumps(..., sort_keys=True)` — the exact form already stored.
 fn canonical_json(v: &serde_json::Value) -> String {
     let mut out = String::new();
@@ -573,10 +567,26 @@ mod tests {
 
     #[test]
     fn a_reported_answer_that_holds_never_raises_trust() {
-        let (conn, check, lane) = ledger_with(crate::Kind::Judged, serde_json::json!({}));
-        let answer = CheckResult::found("yes".into(), "report".into(), None).with_holds(Some(true));
+        let (conn, check, lane) = ledger_with(
+            crate::Kind::FileContains,
+            serde_json::json!({"path": "a.rs", "pattern": "x"}),
+        );
+        let answer = CheckResult::found("x".into(), "report".into(), None).with_holds(Some(true));
         assert!(!put(&conn, check, lane, &answer, Grade::Reported));
         assert_eq!(stored_trust(&conn, check), UNPROVEN);
+    }
+
+    #[test]
+    fn a_judged_check_is_trusted_at_birth_because_trust_says_nothing_of_it() {
+        let (conn, check, lane) = ledger_with(crate::Kind::Judged, serde_json::json!({}));
+        assert_eq!(stored_trust(&conn, check), TRUSTED, "never unproven");
+        let no = CheckResult::found("no".into(), "report".into(), None).with_holds(Some(false));
+        put(&conn, check, lane, &no, Grade::Reported);
+        assert_eq!(
+            stored_trust(&conn, check),
+            TRUSTED,
+            "an answer lowers nothing"
+        );
     }
 
     #[test]

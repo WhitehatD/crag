@@ -1,6 +1,6 @@
 //! Which commit made a claim stop holding.
 //!
-//! THE-LOOP §5: crag records the commits that touched the target since the
+//! THE-LOOP §6's Cause: crag records the commits that touched the target since the
 //! claim last held — candidates, not the cause — and names a cause only when
 //! the state flipped across one of them: the claim held at that commit's
 //! first parent and does not at the commit.

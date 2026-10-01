@@ -20,8 +20,24 @@ use crate::spec::{Kind, MatchMode, Spec};
 use regex::RegexBuilder;
 use std::path::{Path, PathBuf};
 
-/// Bytes of a file read before the read counts as truncated.
+/// The largest file a reader opens. A larger one is never read in part: a
+/// match in its first part would say nothing of the rest, and a document
+/// read in part is a different document. It reads `unreachable`, "too
+/// large" ([`too_large`]) — could not read, never "is not there".
 pub const FILE_READ_CAP: usize = 8 * 1024 * 1024;
+
+const MIB: u64 = 1024 * 1024;
+
+/// Why a file of `len` bytes was not read: `too large: 19 MB > 8 MB cap`.
+/// Megabytes are rounded up, so a file one byte over the cap never reads as
+/// the cap itself.
+pub fn too_large(len: u64) -> String {
+    format!(
+        "too large: {} MB > {} MB cap",
+        len.div_ceil(MIB),
+        FILE_READ_CAP as u64 / MIB
+    )
+}
 
 /// The reply shaper's cap for every line-oriented reader.
 pub(crate) const MAX_MATCH_LINES: usize = 20;
@@ -99,6 +115,8 @@ pub enum Found {
     Missing,
     Directory,
     File(Vec<u8>),
+    /// A file over [`FILE_READ_CAP`], of this many bytes, left unread.
+    TooLarge(u64),
     /// The source could not be read here — a directory on the way could not
     /// be listed, the file could not be opened.
     Unreadable(String),
@@ -130,7 +148,8 @@ pub fn find_now(root: &Path, rel: &str) -> Found {
     find_at(&at)
 }
 
-/// What this machine's filesystem holds at `path`, as given.
+/// What this machine's filesystem holds at `path`, as given. A file over
+/// [`FILE_READ_CAP`] is sized, never read.
 pub fn find_at(path: &Path) -> Found {
     if path.is_dir() {
         return Found::Directory;
@@ -138,27 +157,32 @@ pub fn find_at(path: &Path) -> Found {
     if !path.exists() {
         return Found::Missing;
     }
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() > FILE_READ_CAP as u64 => return Found::TooLarge(m.len()),
+        Ok(_) => {}
+        Err(e) => return Found::Unreadable(e.to_string()),
+    }
     match std::fs::read(path) {
         Ok(bytes) => Found::File(bytes),
         Err(e) => Found::Unreadable(e.to_string()),
     }
 }
 
-/// A file's text as every reader sees it: at most [`FILE_READ_CAP`] bytes,
-/// and when the file is longer, only up to the last whole line before the cap
-/// — a line cut in two reads as a line that says something else (`n = 12345`
-/// as `n = 12`). Lossy, deliberately: a reader must answer about a file with
-/// one bad byte in it, and U+FFFD is stable, so the reply stays diffable.
-pub fn capped_text(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, bool) {
-    if bytes.len() <= FILE_READ_CAP {
-        return (String::from_utf8_lossy(bytes), false);
+/// What a source found, with a file's bytes over [`FILE_READ_CAP`] — a blob
+/// a commit holds, which comes whole — turned into [`Found::TooLarge`], so
+/// every source answers an over-cap file the same way.
+pub fn sized(found: Found) -> Found {
+    match found {
+        Found::File(bytes) if bytes.len() > FILE_READ_CAP => Found::TooLarge(bytes.len() as u64),
+        other => other,
     }
-    let head = &bytes[..FILE_READ_CAP];
-    let whole = head
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(&head[..0], |i| &head[..=i]);
-    (String::from_utf8_lossy(whole), true)
+}
+
+/// A file's text as every reader sees it. Lossy, deliberately: a reader must
+/// answer about a file with one bad byte in it, and U+FFFD is stable, so the
+/// reply stays diffable.
+pub fn text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(bytes)
 }
 
 /// The receipt for reading `spec` of `kind` at `location`.
@@ -187,6 +211,11 @@ pub fn receipt(kind: Kind, spec: &Spec, location: &str) -> String {
 /// The answer to a `path`, `file_contains` or `config_key` check, given what
 /// its source found at its target. The only place any of the three is
 /// answered.
+///
+/// A file over [`FILE_READ_CAP`] exists — a `path` check reads `file` — but
+/// its content is never read: a `file_contains` or `config_key` check on it
+/// is `unreachable`, "too large", and flagged malformed, because the check
+/// points at something no reader will open; at birth that refuses it.
 pub fn answer(
     kind: Kind,
     spec: &Spec,
@@ -194,12 +223,16 @@ pub fn answer(
     found: Found,
     receipt: String,
 ) -> CheckResult {
-    match found {
+    match sized(found) {
         Found::Unreadable(why) => CheckResult::unreachable(receipt, &why),
         Found::Missing => CheckResult::missing(receipt, "no such file or directory"),
-        Found::File(_) if target.directory() => {
+        Found::File(_) | Found::TooLarge(_) if target.directory() => {
             CheckResult::missing(receipt, "a file, where the path names a directory")
         }
+        Found::TooLarge(len) => match kind {
+            Kind::Path => CheckResult::found("file".into(), receipt, None),
+            _ => CheckResult::malformed(receipt, &too_large(len)),
+        },
         Found::Directory => match kind {
             Kind::Path => CheckResult::found("directory".into(), receipt, None),
             // The path resolved and names a directory, which no file reader
@@ -208,14 +241,10 @@ pub fn answer(
         },
         Found::File(bytes) => match kind {
             Kind::Path => CheckResult::found("file".into(), receipt, None),
-            Kind::FileContains => {
-                let (text, truncated) = capped_text(&bytes);
-                contains_in(&text, truncated, spec, receipt)
-            }
+            Kind::FileContains => contains_in(&text(&bytes), spec, receipt),
             Kind::ConfigKey => {
-                let (text, truncated) = capped_text(&bytes);
                 let name = spec_path(spec).unwrap_or_default();
-                config_in(Path::new(name), &text, truncated, spec, receipt)
+                config_in(Path::new(name), &text(&bytes), spec, receipt)
             }
             _ => CheckResult::malformed(receipt, "not a file check"),
         },
@@ -224,7 +253,7 @@ pub fn answer(
 
 /// The `file_contains` answer for a file's text, whichever source it came
 /// from.
-fn contains_in(text: &str, truncated: bool, spec: &Spec, receipt: String) -> CheckResult {
+fn contains_in(text: &str, spec: &Spec, receipt: String) -> CheckResult {
     let pattern = spec.str("pattern").unwrap_or_default();
     let mode = spec.match_mode();
     let matches = match matches_with_lineno(text, pattern, mode, spec.bool("ignore_case")) {
@@ -232,47 +261,13 @@ fn contains_in(text: &str, truncated: bool, spec: &Spec, receipt: String) -> Che
         Err(e) => return CheckResult::malformed(receipt, "bad pattern").with_error(e),
     };
 
-    if truncated && matches.is_empty() {
-        // No representation of the WHOLE file was obtained — a no-match under
-        // truncation could still be sitting in the unread remainder, so this is
-        // not a trustworthy empty `found`.
-        return CheckResult::unreachable(
-            receipt,
-            &format!(
-                "file exceeds the {}MB read cap; no match in the portion read, \
-                 but the rest is unsearched",
-                FILE_READ_CAP / (1024 * 1024)
-            ),
-        );
-    }
-
     let (reply, locations) = line_match_reply(&matches);
     CheckResult::found(reply, receipt, locations)
 }
 
 /// The `config_key` answer for a file's text, whichever source it came from.
-fn config_in(
-    path: &Path,
-    text: &str,
-    truncated: bool,
-    spec: &Spec,
-    receipt: String,
-) -> CheckResult {
+fn config_in(path: &Path, text: &str, spec: &Spec, receipt: String) -> CheckResult {
     let key = spec.str("key").unwrap_or_default();
-    // A key's value is a property of the whole document: a table cut by the
-    // cap reads as a smaller table, and in formats where a later assignment
-    // wins, the winning one may be past the cut. A document not read whole
-    // answers nothing about its keys — neither their absence nor their value.
-    if truncated {
-        return CheckResult::unreachable(
-            receipt,
-            &format!(
-                "file exceeds the {}MB read cap; a configuration document is only \
-                 read whole",
-                FILE_READ_CAP / (1024 * 1024)
-            ),
-        );
-    }
     let doc = match config::load(path, text) {
         config::Loaded::Ok(doc) => doc,
         // The file is there but could not be read AS a document: no
@@ -450,12 +445,33 @@ mod tests {
     }
 
     #[test]
-    fn a_line_cut_by_the_cap_is_dropped_whole() {
-        let mut bytes = vec![b'#'; FILE_READ_CAP - 3];
-        bytes.extend_from_slice(b"\nn = 12345\n");
-        let (text, truncated) = capped_text(&bytes);
-        assert!(truncated);
-        assert!(text.ends_with('\n') && !text.contains("12"));
+    fn a_file_over_the_cap_could_not_be_read_and_is_never_missing() {
+        let receipt = || "r".to_string();
+        let target = Target::Relative {
+            rel: "dist/cli.js".into(),
+            directory: false,
+        };
+        let big = 19 * MIB + 5;
+        let spec = Spec(serde_json::json!({"path": "dist/cli.js", "pattern": "x", "key": "k"}));
+        for kind in [Kind::FileContains, Kind::ConfigKey] {
+            let r = answer(kind, &spec, &target, Found::TooLarge(big), receipt());
+            assert_eq!(r.outcome, crate::reply::Outcome::Unreachable, "{kind:?}");
+            assert!(r.malformed, "refused at birth");
+            assert_eq!(r.reason, "too large: 20 MB > 8 MB cap");
+        }
+        let exists = answer(Kind::Path, &spec, &target, Found::TooLarge(big), receipt());
+        assert_eq!(exists.reply.as_deref(), Some("file"), "it is there");
+        // A blob a commit holds comes whole; over the cap it answers the same.
+        let blob = vec![b'x'; FILE_READ_CAP + 1];
+        let r = answer(
+            Kind::FileContains,
+            &spec,
+            &target,
+            Found::File(blob),
+            receipt(),
+        );
+        assert_eq!(r.reason, "too large: 9 MB > 8 MB cap");
+        assert_eq!(too_large(19 * MIB), "too large: 19 MB > 8 MB cap");
     }
 
     #[test]

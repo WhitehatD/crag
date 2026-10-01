@@ -72,7 +72,7 @@ pub struct Saved {
     pub rejected: Vec<(String, String)>,
 }
 
-/// Only the columns §8 defines. The table carries thirty more from three
+/// Only the columns docs/ARCHITECTURE.md §3 names. The table carries thirty more from three
 /// earlier design generations; writing to one of those would be reviving it.
 pub fn save_note(
     conn: &Connection,
@@ -148,7 +148,8 @@ pub fn attach(
     crate::spec::validate(draft.kind, &draft.spec).map_err(anyhow::Error::msg)?;
     crate::spec::validate_reads(draft.kind, &draft.reads).map_err(anyhow::Error::msg)?;
 
-    // §8: attach "adds one check to a note that ALREADY EXISTS". The schema
+    // THE-LOOP §5: `save` with `source_id` adds checks to a note that
+    // ALREADY EXISTS. The schema
     // carries no foreign keys, so nothing downstream would ever notice an
     // orphan — it would sit in the ledger answering a question attached to
     // nothing, delivered by no note, forever.
@@ -278,7 +279,7 @@ pub fn attach(
             serde_json::to_string(&spec.0)?,
             serde_json::to_string(&stored_reads)?,
             substrate_fp,
-            crate::store::record::trust_at_birth(&spec),
+            crate::store::record::trust_at_birth(draft.kind, &spec),
             replaces,
             now,
         ],
@@ -395,7 +396,9 @@ pub fn recall(
 /// weighed; the rest are left unmarked).
 ///
 /// Dated is decided by [`crate::verdict::dated`] over each note's live
-/// trusted checks, each judged from the latest reading of its first lane —
+/// trusted checks crag reads and its judged checks (weighed by their last
+/// answer, whatever the trust column says), each from the latest reading of
+/// its first lane —
 /// the lane a delivery shows on a device that has none of its own. Recall
 /// takes no device, and a check has one lane per device that read it.
 pub(crate) fn standing(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
@@ -420,7 +423,7 @@ pub(crate) fn standing(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
             AND r.seq = (SELECT MAX(seq) FROM check_results WHERE check_lane_id = l.id)
           WHERE c.insight_id IN ({marks})
             AND c.retired_at IS NULL
-            AND c.trust = ?{n}",
+            AND (c.trust = ?{n} OR c.kind = 'judged')",
         n = ids.len() + 1
     );
     let mut args = ids.clone();

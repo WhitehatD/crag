@@ -26,9 +26,9 @@
 //!   that was down: the hook does that work itself, by design.
 //!
 //! A tally, never a log. One row per pair, forever, so this costs a bounded
-//! dozen rows regardless of how many sessions run — and it is crag observing
-//! its own attachment, not observing the user's work, which is the line §14
-//! draws.
+//! dozen rows regardless of how many sessions run — and it is crag counting
+//! its own failures (THE-LOOP §4, "When a hook fails"), never observing the
+//! user's work.
 
 use anyhow::Result;
 use rusqlite::{params, Connection};
