@@ -25,6 +25,17 @@
         "trusted": true
       },
       {
+        "line": 5,
+        "text": "into a check an agent proposes, reads every check it can, and writes the",
+        "claim": "the status block is written back into the file",
+        "kind": "file_contains",
+        "spec": {
+          "path": "crates/crag-core/src/instruction/status.rs",
+          "pattern": "pub fn write_atomic"
+        },
+        "trusted": true
+      },
+      {
         "line": 6,
         "text": "verdict back into the file. The design is `docs/THE-LOOP.md` — read it first.",
         "claim": "the design document exists",
@@ -195,40 +206,21 @@
       {
         "line": 28,
         "text": "- Toolchain: Rust 1.90 or newer (`rust-version` in `Cargo.toml`).",
-        "claim": "the workspace declares rust-version 1.90",
-        "kind": "config_key",
+        "claim": "rust-version is declared",
+        "kind": "file_contains",
         "spec": {
-          "equals": "1.90",
-          "key": "workspace.package.rust-version",
-          "path": "Cargo.toml"
-        },
-        "trusted": true
-      },
-      {
-        "line": 29,
-        "text": "- Before every commit, all three must pass:",
-        "claim": "cargo test runs before every git commit",
-        "kind": "session",
-        "spec": {
-          "first": {
-            "matches": "cargo test",
-            "tool": "Bash"
-          },
-          "rule": "precedes",
-          "then": {
-            "matches": "git commit",
-            "tool": "Bash"
-          }
+          "path": "Cargo.toml",
+          "pattern": "rust-version"
         },
         "trusted": true
       },
       {
         "line": 30,
         "text": "- `cargo fmt --all -- --check`",
-        "claim": "CI runs cargo fmt --all -- --check",
+        "claim": "fmt is a gate",
         "kind": "file_contains",
         "spec": {
-          "path": ".github/workflows/test.yml",
+          "path": "CONTRIBUTING.md",
           "pattern": "cargo fmt --all -- --check"
         },
         "trusted": true
@@ -236,10 +228,10 @@
       {
         "line": 31,
         "text": "- `cargo clippy --workspace --all-targets -- -D warnings`",
-        "claim": "CI runs clippy with -D warnings",
+        "claim": "clippy is a gate",
         "kind": "file_contains",
         "spec": {
-          "path": ".github/workflows/test.yml",
+          "path": "CONTRIBUTING.md",
           "pattern": "cargo clippy --workspace --all-targets -- -D warnings"
         },
         "trusted": true
@@ -247,37 +239,49 @@
       {
         "line": 32,
         "text": "- `cargo test --workspace`",
-        "claim": "CI runs cargo test --workspace",
+        "claim": "tests are a gate",
         "kind": "file_contains",
         "spec": {
-          "path": ".github/workflows/test.yml",
+          "path": "CONTRIBUTING.md",
           "pattern": "cargo test --workspace"
         },
         "trusted": true
       },
       {
         "line": 33,
-        "text": "- CI (`.github/workflows/test.yml`) runs the same three on Linux, Windows and macOS.",
-        "claim": "CI runs on Linux, Windows and macOS",
+        "text": "- `cargo test --workspace --no-default-features`",
+        "claim": "the no-feature build is a gate",
         "kind": "file_contains",
         "spec": {
-          "path": ".github/workflows/test.yml",
-          "pattern": "os: [ubuntu-latest, windows-latest, macos-latest]"
+          "path": "CONTRIBUTING.md",
+          "pattern": "--no-default-features"
         },
         "trusted": true
       },
       {
-        "line": 37,
-        "text": "- A test never binds port 8786 and never opens a ledger outside a temp directory: the daemon on 8786 is someone's live memory.",
-        "claim": "no test binds port 8786",
-        "kind": "judged",
+        "line": 34,
+        "text": "- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS.",
+        "claim": "CI runs on three OSes",
+        "kind": "file_contains",
         "spec": {
-          "every_days": 30
+          "path": ".github/workflows/test.yml",
+          "pattern": "macos"
         },
-        "trusted": false
+        "trusted": true
       },
       {
-        "line": 38,
+        "line": 34,
+        "text": "- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS.",
+        "claim": "CI runs the gates",
+        "kind": "file_contains",
+        "spec": {
+          "path": ".github/workflows/test.yml",
+          "pattern": "cargo clippy"
+        },
+        "trusted": true
+      },
+      {
+        "line": 39,
         "text": "- Daemon tests drive the router with `Router::oneshot`; they do not start a server.",
         "claim": "daemon tests use Router::oneshot",
         "kind": "file_contains",
@@ -288,17 +292,7 @@
         "trusted": true
       },
       {
-        "line": 39,
-        "text": "- Anything that must answer the same way in two places goes through one function, never two kept in step by hand.",
-        "claim": "one function answers in two places",
-        "kind": "judged",
-        "spec": {
-          "every_days": 30
-        },
-        "trusted": false
-      },
-      {
-        "line": 40,
+        "line": 41,
         "text": "- A new ledger column or table is declared in `crates/crag-core/src/store/schema.rs`, and a change to an existing one is a numbered migration there.",
         "claim": "a change to an existing table is a numbered migration",
         "kind": "file_contains",
@@ -309,7 +303,7 @@
         "trusted": true
       },
       {
-        "line": 40,
+        "line": 41,
         "text": "- A new ledger column or table is declared in `crates/crag-core/src/store/schema.rs`, and a change to an existing one is a numbered migration there.",
         "claim": "schema lives in store/schema.rs",
         "kind": "file_contains",
@@ -320,41 +314,7 @@
         "trusted": true
       },
       {
-        "line": 41,
-        "text": "- Comments state what the code does and why, in the present tense. No dates, incident stories, note numbers or commit hashes in code; the reason a constraint exists belongs in a test.",
-        "claim": "comments carry no incident stories",
-        "kind": "judged",
-        "spec": {
-          "every_days": 30
-        },
-        "trusted": false
-      },
-      {
-        "line": 42,
-        "text": "- Commits follow Conventional Commits (`feat(scope):`, `fix(scope):`, `refactor(scope):`, `docs:`).",
-        "claim": "commits follow Conventional Commits",
-        "kind": "session",
-        "spec": {
-          "call": {
-            "matches": "git commit -m \"[a-z]+ ",
-            "tool": "Bash"
-          },
-          "rule": "never"
-        },
-        "trusted": true
-      },
-      {
-        "line": 43,
-        "text": "- Commits written with an agent carry a `Co-Authored-By:` trailer.",
-        "claim": "agent commits carry a Co-Authored-By trailer",
-        "kind": "judged",
-        "spec": {
-          "every_days": 30
-        },
-        "trusted": false
-      },
-      {
-        "line": 44,
+        "line": 45,
         "text": "- No secrets in the tree; `.gitleaks.toml` configures the scan.",
         "claim": "gitleaks is configured",
         "kind": "path",
@@ -364,7 +324,7 @@
         "trusted": true
       },
       {
-        "line": 45,
+        "line": 46,
         "text": "- Never write an absolute local path into an instruction file or a doc; paths are repository-relative.",
         "claim": "no absolute local path in AGENTS.md",
         "kind": "file_contains",

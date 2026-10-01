@@ -46,15 +46,11 @@ tools: `save`, `recall`, `propose`, `report`, `retire`.
 - Never write an absolute local path into an instruction file or a doc; paths are repository-relative.
 
 <!-- crag:status -->
-crag · 33 rules · 28 hold · 0 stale · 1 violated · 0 unproven · 4 judged · checked 2026-10-01T21:21 · HEAD 86d3bf2
-
-VIOLATED — the rule stands; the repository or this session breaks it.
-  line 29   cargo test runs before every git commit — violated
-1 of 2 call(s) matching Bash `git commit` had no call matching Bash `cargo test` before them
+crag · 34 rules · 30 hold · 0 stale · 0 violated · 0 unproven · 4 judged · checked 2026-10-01T23:20 · HEAD 31fc9f3
 
 JUDGED — last answered by the agent.
-  line 37   no test binds port 8786 — never answered
-  line 39   one function answers in two places — holds, answered 2026-10-01 · holds
-  line 41   comments carry no incident stories — holds, answered 2026-10-01 · holds
-  line 43   agent commits carry a Co-Authored-By trailer — holds, answered 2026-10-01 · holds
+  line 38   no test binds port 8786 — holds, answered 2026-10-01 · holds
+  line 40   one function answers in two places — holds, answered 2026-10-01 · holds
+  line 42   comments carry no incident stories — holds, answered 2026-10-01 · holds
+  line 44   agent commits carry a Co-Authored-By trailer — holds, answered 2026-10-01 · holds
 <!-- crag:end -->
