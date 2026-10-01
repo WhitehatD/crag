@@ -251,36 +251,175 @@ pub struct FileView<'a> {
     pub text: &'a str,
 }
 
-/// Gather one note's live checks into the entries the block reports.
-///
-/// Only checks the file states as it stands are reported: each check's line
-/// is re-resolved from its sites ([`crate::site::current_lines`]), and a
-/// check whose line is no longer in the file is left out — it points at
-/// nothing a reader could find, and retires at the next complete extraction.
+/// What the ledger says about one source's live checks on one device, read
+/// in one go so everything after it — reading the file, attributing a stale
+/// check to a commit, placing the block — runs with no connection at all.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub source_id: i64,
+    /// Every site of every live check of the source.
+    pub sites: Vec<crate::site::Site>,
+    /// Each live check with what its entry is computed from, in id order.
+    pub checks: Vec<Recorded>,
+}
+
+/// One live check and the ledger rows its entry is computed from.
+#[derive(Debug, Clone)]
+pub struct Recorded {
+    pub check: crate::store::Check,
+    /// The latest reading on this device, with its drift state.
+    pub latest: Option<(crate::reply::PreviousResult, crate::reply::State)>,
+    pub corroboration: Option<crate::corroborate::Corroboration>,
+    /// For a judged check: when it was last answered, on any device.
+    pub answered_at: Option<String>,
+    /// For a trusted stale check that reads a path: when this device last
+    /// read it holding.
+    pub held_after: Option<String>,
+}
+
+impl Recorded {
+    /// Read one check's rows. Only the rows its entry can use are read: the
+    /// last answer of a judged check, the last holding reading of a trusted
+    /// stale one.
+    pub fn read(
+        store: &crate::store::Store,
+        check: &crate::store::Check,
+        device: &str,
+    ) -> anyhow::Result<Self> {
+        // The lane on this device that answered most recently. A check can
+        // hold more than one lane here (one per checkout it was asked from);
+        // the current answer is whichever of them spoke last, never whichever
+        // was minted first.
+        let latest = store.latest_on_device(check.id, device)?;
+        let judged = !check.kind.is_readable();
+        let answered_at = if judged {
+            store.latest_answer_at(check.id)?
+        } else {
+            None
+        };
+        let verdict = crate::reply::verdict(
+            check.kind,
+            &check.spec,
+            latest.as_ref().map(|(r, _)| r),
+            latest.as_ref().map(|(_, s)| *s),
+        );
+        let held_after = if !judged
+            && check.trust == "trusted"
+            && matches!(verdict, Verdict::Gone | Verdict::Changed)
+            && check.kind.reads_a_path()
+        {
+            store.last_held_on_device(check, device)?
+        } else {
+            None
+        };
+        Ok(Self {
+            check: check.clone(),
+            latest,
+            corroboration: crate::corroborate::stored(store.conn(), check.id),
+            answered_at,
+            held_after,
+        })
+    }
+}
+
+/// Read everything a [`Snapshot`] holds for `source_id` on `device`.
+pub fn snapshot(
+    store: &crate::store::Store,
+    source_id: i64,
+    device: &str,
+) -> anyhow::Result<Snapshot> {
+    let sites = crate::site::sites_for_source(store.conn(), source_id)?;
+    let checks = store
+        .live_checks_for(source_id)?
+        .iter()
+        .map(|c| Recorded::read(store, c, device))
+        .collect::<anyhow::Result<_>>()?;
+    Ok(Snapshot {
+        source_id,
+        sites,
+        checks,
+    })
+}
+
+impl Snapshot {
+    /// Every line each live check is stated on in `text`.
+    pub fn current_lines(&self, text: &str) -> std::collections::HashMap<i64, Vec<usize>> {
+        let sections = crate::section::split(text);
+        crate::site::current_lines(&self.sites, &sections, text)
+    }
+
+    /// The entries the block reports for `file`.
+    ///
+    /// Only checks the file states as it stands are reported: each check's
+    /// line is re-resolved from its sites ([`crate::site::current_lines`]),
+    /// and a check whose line is no longer in the file is left out — it
+    /// points at nothing a reader could find, and retires at the next
+    /// complete extraction.
+    pub fn entries(&self, file: &FileView) -> Vec<Entry> {
+        let lines = self.current_lines(file.text);
+        let mut out = Vec::new();
+        for r in &self.checks {
+            let Some(at) = lines.get(&r.check.id) else {
+                continue;
+            };
+            // One entry per line the claim is stated on: the verdict is the
+            // check's, and every line stating it is read by the agent.
+            let entry = entry_of(r, at[0], Some(file.root));
+            for &line in at {
+                out.push(Entry {
+                    line,
+                    ..entry.clone()
+                });
+            }
+        }
+        out.sort_by(|a, b| (a.line, &a.claim).cmp(&(b.line, &b.claim)));
+        out
+    }
+
+    /// `file` with the block for `entries` in it, every line number in the
+    /// block counted in the text returned.
+    ///
+    /// Entries are computed against the file as it was read. Writing the
+    /// block can change the file's length above the lines it names — a block
+    /// that sits mid-file and grows or shrinks moves everything beneath it —
+    /// so each check's lines are resolved again against the text the block
+    /// is placed in, until the text no longer changes. Rendering depends on
+    /// lines only through their numbers, so this settles on the second pass.
+    pub fn place(&self, file: &str, entries: &[Entry], checked: &str, head: &str) -> String {
+        let mut placed = upsert(file, &render(entries, checked, head));
+        for _ in 0..3 {
+            let lines = self.current_lines(&placed);
+            let mut templates: Vec<&Entry> = Vec::new();
+            for e in entries {
+                if !templates.iter().any(|t| t.check_id == e.check_id) {
+                    templates.push(e);
+                }
+            }
+            let mut relined: Vec<Entry> = Vec::new();
+            for t in templates {
+                for &line in lines.get(&t.check_id).into_iter().flatten() {
+                    relined.push(Entry { line, ..t.clone() });
+                }
+            }
+            relined.sort_by(|a, b| (a.line, &a.claim).cmp(&(b.line, &b.claim)));
+            let next = upsert(file, &render(&relined, checked, head));
+            if next == placed {
+                break;
+            }
+            placed = next;
+        }
+        placed
+    }
+}
+
+/// [`Snapshot::entries`] read straight from the ledger.
 pub fn entries_for(
     store: &crate::store::Store,
     source_id: i64,
     device: &str,
     file: &FileView,
 ) -> anyhow::Result<Vec<Entry>> {
-    let lines = current_lines(store, source_id, file.text)?;
-    let mut out = Vec::new();
-    for check in store.live_checks_for(source_id)? {
-        let Some(at) = lines.get(&check.id) else {
-            continue;
-        };
-        // One entry per line the claim is stated on: the verdict is the
-        // check's, and every line stating it is read by the agent.
-        let entry = entry_for(store, &check, device, at[0], Some(file.root))?;
-        for &line in at {
-            out.push(Entry {
-                line,
-                ..entry.clone()
-            });
-        }
-    }
-    out.sort_by(|a, b| (a.line, &a.claim).cmp(&(b.line, &b.claim)));
-    Ok(out)
+    Ok(snapshot(store, source_id, device)?.entries(file))
 }
 
 /// Every line each live check is stated on in `text`, the file `source_id` stands for.
@@ -294,9 +433,9 @@ pub fn current_lines(
     Ok(crate::site::current_lines(&sites, &sections, text))
 }
 
-/// One check's entry — the unit [`entries_for`] repeats and `explain` looks
-/// up on its own, so a single check's report and its place in the whole
-/// file's block are never computed two different ways.
+/// One check's entry — the unit [`Snapshot::entries`] repeats and `explain`
+/// looks up on its own, so a single check's report and its place in the
+/// whole file's block are never computed two different ways.
 ///
 /// Trust is the stored `trust` column: `Trust::Trusted` only for the literal
 /// `"trusted"`, which only Corroborate and a person accepting ever write.
@@ -309,12 +448,13 @@ pub fn entry_for(
     line: usize,
     root: Option<&std::path::Path>,
 ) -> anyhow::Result<Entry> {
-    // The lane on this device that answered most recently. A check can hold
-    // more than one lane here (one per checkout it was asked from); the
-    // current answer is whichever of them spoke last, never whichever was
-    // minted first.
-    let latest = store.latest_on_device(check.id, device)?;
-    let (latest, drift) = match &latest {
+    Ok(entry_of(&Recorded::read(store, check, device)?, line, root))
+}
+
+/// [`entry_for`] from rows already read.
+fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry {
+    let check = &r.check;
+    let (latest, drift) = match &r.latest {
         Some((result, state)) => (Some(result), Some(*state)),
         // Never asked anywhere on this device: an absence of asking, not of
         // truth.
@@ -328,17 +468,17 @@ pub fn entry_for(
         Trust::Unproven
     };
     let judged = !check.kind.is_readable();
-    let corroboration = crate::corroborate::stored(store.conn(), check.id);
+    let corroboration = &r.corroboration;
 
     let note = if judged {
-        Some(match store.latest_answer_at(check.id)? {
+        Some(match &r.answered_at {
             Some(at) => format!("{}, answered {}", verdict.as_str(), &at[..at.len().min(10)]),
             None => "never answered".to_string(),
         })
     } else if trust == Trust::Unproven {
         // §6: an unproven line says what Corroborate found when the rule was
         // written, when it found the rule did not hold then.
-        match &corroboration {
+        match corroboration {
             Some(crate::corroborate::Corroboration::DidNotHoldThen { found: then, .. }) => {
                 Some(format!("did not hold when the line was written: {then}"))
             }
@@ -351,16 +491,13 @@ pub fn entry_for(
             "changed"
         };
         let cause = match root {
-            Some(root) if check.kind.reads_a_path() => {
-                let held_after = store.last_held_on_device(check, device)?;
-                crate::cause::attribute(
-                    root,
-                    check.kind,
-                    &check.spec,
-                    corroboration.as_ref().and_then(|c| c.commit()),
-                    held_after.as_deref(),
-                )
-            }
+            Some(root) if check.kind.reads_a_path() => crate::cause::attribute(
+                root,
+                check.kind,
+                &check.spec,
+                corroboration.as_ref().and_then(|c| c.commit()),
+                r.held_after.as_deref(),
+            ),
             _ => crate::cause::Cause::Unknown,
         };
         Some(cause.label(what))
@@ -368,7 +505,7 @@ pub fn entry_for(
         None
     };
 
-    Ok(Entry {
+    Entry {
         check_id: check.id,
         line,
         claim: check.asks.clone(),
@@ -377,49 +514,37 @@ pub fn entry_for(
         judged,
         found,
         note,
-    })
+    }
 }
 
-/// `file` with the block for `entries` in it, every line number in the block
-/// counted in the text returned.
-///
-/// Entries are computed against the file as it was read. Writing the block
-/// can change the file's length above the lines it names — a block that sits
-/// mid-file and grows or shrinks moves everything beneath it — so each
-/// check's lines are resolved again against the text the block is placed in,
-/// until the text no longer changes. Rendering depends on lines only through
-/// their numbers, so this settles on the second pass.
-pub fn place(
-    store: &crate::store::Store,
-    source_id: i64,
-    file: &str,
-    entries: &[Entry],
-    checked: &str,
-    head: &str,
-) -> anyhow::Result<String> {
-    let mut placed = upsert(file, &render(entries, checked, head));
-    for _ in 0..3 {
-        let lines = current_lines(store, source_id, &placed)?;
-        let mut templates: Vec<&Entry> = Vec::new();
-        for e in entries {
-            if !templates.iter().any(|t| t.check_id == e.check_id) {
-                templates.push(e);
-            }
-        }
-        let mut relined: Vec<Entry> = Vec::new();
-        for t in templates {
-            for &line in lines.get(&t.check_id).into_iter().flatten() {
-                relined.push(Entry { line, ..t.clone() });
-            }
-        }
-        relined.sort_by(|a, b| (a.line, &a.claim).cmp(&(b.line, &b.claim)));
-        let next = upsert(file, &render(&relined, checked, head));
-        if next == placed {
-            break;
-        }
-        placed = next;
+/// Write `contents` to `path` whole or not at all: into a temporary file in
+/// the same directory, then renamed over `path`, so a reader never sees half
+/// a file and a failed write leaves the old one in place. Where the rename
+/// cannot replace the target — on Windows, a file another process holds open
+/// without delete sharing — the contents are written to `path` directly.
+/// The temporary file never outlives the call.
+pub fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = dir.join(format!(
+        ".{name}.crag-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    if let Err(e) = std::fs::write(&temp, contents) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
     }
-    Ok(placed)
+    if std::fs::rename(&temp, path).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&temp);
+    std::fs::write(path, contents)
 }
 
 /// Put `block` into `file` between the markers, appending the markers once if
@@ -632,6 +757,71 @@ mod tests {
         assert!(after.contains("\r\n"));
     }
 
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("crag-atomic-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut n: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        n.sort();
+        n
+    }
+
+    #[test]
+    fn an_atomic_write_over_an_existing_file_equals_a_direct_write_and_leaves_no_temp_file() {
+        let dir = scratch("over");
+        let target = dir.join("AGENTS.md");
+        let direct = dir.join("direct.md");
+        std::fs::write(
+            &target,
+            "# old
+longer than what replaces it
+",
+        )
+        .unwrap();
+        let next = "# One
+
+<!-- crag:status -->
+block
+<!-- crag:end -->
+";
+
+        write_atomic(&target, next).unwrap();
+        std::fs::write(&direct, next).unwrap();
+
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            std::fs::read(&direct).unwrap()
+        );
+        assert_eq!(names(&dir), vec!["AGENTS.md", "direct.md"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_atomic_write_creates_a_missing_file_and_fails_cleanly_into_a_missing_directory() {
+        let dir = scratch("create");
+        let target = dir.join("new.md");
+        write_atomic(
+            &target, "x
+",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "x
+"
+        );
+        assert!(write_atomic(&dir.join("absent").join("f.md"), "y").is_err());
+        assert_eq!(names(&dir), vec!["new.md"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn an_empty_file_gets_just_the_block() {
         let out = upsert("", "only this");
@@ -716,7 +906,9 @@ a person's new line
 # One
 the daemon binds loopback only
 ";
-        let placed = place(&store, note, edited, &entries, "t", "h").unwrap();
+        let placed = snapshot(&store, note, "dev")
+            .unwrap()
+            .place(edited, &entries, "t", "h");
         assert!(placed.starts_with(edited), "{placed}");
         assert!(
             placed.contains("line 5    AGENTS.md still says loopback"),

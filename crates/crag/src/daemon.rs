@@ -761,7 +761,7 @@ async fn reconcile(
 
     let roots = DeviceRoots::load(app.roots.as_deref());
     for source_id in sources_to_refresh {
-        write_status_block(&store, &roots, &app.device, source_id);
+        write_status_block(&store, &app.write, &roots, &app.device, source_id);
     }
     Json(serde_json::json!({ "ok": true, "news": news, "broken": broken })).into_response()
 }
@@ -774,36 +774,58 @@ async fn reconcile(
 /// actually moved this call — see the comment at that call site for why
 /// "every reconcile" would be wrong. A `ledger` source has no file and is
 /// skipped.
-fn write_status_block(store: &Store, roots: &DeviceRoots, device: &str, source_id: i64) -> bool {
+///
+/// What the ledger says about the source is read under the write mutex, so
+/// no answer lands between two of those reads; the mutex is released before
+/// the root is resolved, the file is read, a stale check's cause is
+/// attributed in git, and the block is written. The file is replaced whole,
+/// never left half-written.
+fn write_status_block(
+    store: &Store,
+    write: &Mutex<rusqlite::Connection>,
+    roots: &DeviceRoots,
+    device: &str,
+    source_id: i64,
+) -> bool {
+    let gathered = {
+        let _writer = write.lock().unwrap_or_else(|e| e.into_inner());
+        (|| -> Option<_> {
+            let src = crag_core::source::head(store.conn(), source_id).ok()??;
+            let path = match src.origin {
+                crag_core::Origin::Repo => src.path?,
+                crag_core::Origin::Ledger => return None,
+            };
+            let project = src.project?;
+            let snapshot = crag_core::status::snapshot(store, source_id, device).ok()?;
+            Some((project, path, snapshot))
+        })()
+    };
+    let Some((project, path, snapshot)) = gathered else {
+        return false;
+    };
     (|| -> Option<()> {
-        let src = crag_core::source::head(store.conn(), source_id).ok()??;
-        let path = match src.origin {
-            crag_core::Origin::Repo => src.path?,
-            crag_core::Origin::Ledger => return None,
-        };
-        let root = roots.resolve(store, src.project.as_deref()?)?;
+        // Resolving the root touches the filesystem, so it waits for the
+        // mutex to be released too.
+        let root = roots.resolve(store, &project)?;
         let full = root.join(&path);
         let read = std::fs::read_to_string(&full).ok()?;
-        let view = crag_core::status::FileView {
+        // The slow part — attributing stale checks to a commit — runs
+        // against the file as read.
+        let entries = snapshot.entries(&crag_core::status::FileView {
             root: &root,
             text: &read,
-        };
-        // The slow part — reading every check, attributing stale ones to a
-        // commit — runs against the file as read.
-        let entries = crag_core::status::entries_for(store, source_id, device, &view).ok()?;
+        });
         let checked = crag_core::record::utcnow_iso();
         let head = crag_core::identity::head_short(&root).unwrap_or_default();
         // The block goes into the file as it is NOW: a person may have edited
         // it while the entries were computed, and nothing outside the markers
         // is crag's to write.
         let current = std::fs::read_to_string(&full).ok()?;
-        let next =
-            crag_core::status::place(store, source_id, &current, &entries, &checked[..16], &head)
-                .ok()?;
+        let next = snapshot.place(&current, &entries, &checked[..16], &head);
         if next != current {
-            std::fs::write(&full, &next).ok()?;
+            crag_core::status::write_atomic(&full, &next).ok()?;
         }
-        crag_core::manifest::write(store, &root, source_id, &path, &next).ok()
+        crag_core::manifest::write(&root, &snapshot, &path, &next).ok()
     })()
     .is_some()
 }
@@ -1144,7 +1166,7 @@ async fn propose(
         let _ = crag_core::corroborate::record(&conn, id, &finding);
     }
 
-    let block_written = write_status_block(&store, &roots, &app.device, source_id);
+    let block_written = write_status_block(&store, &app.write, &roots, &app.device, source_id);
     let extracted = crag_core::site::extracted(store.conn(), source_id).unwrap_or_default();
     let remaining: Vec<&str> = all_sections
         .iter()
@@ -2349,6 +2371,56 @@ mod tests {
             after.starts_with("# One\n"),
             "the original content survives; the block only appends"
         );
+    }
+
+    #[tokio::test]
+    async fn a_status_block_rewrite_leaves_no_temporary_file_and_is_the_block_placed_in_the_file() {
+        let ProposeBed {
+            app,
+            db,
+            section_hash,
+        } = propose_bed("write-block-atomic", agents_md_fixture()).await;
+        let repo = db.parent().unwrap().join("repo");
+        let agents_md = repo.join("AGENTS.md");
+        let before = std::fs::read_to_string(&agents_md).unwrap();
+        let body = serde_json::json!({
+            "project": "widget", "path": "AGENTS.md", "section": section_hash,
+            "verdicts": [
+                { "line": 1 },
+                { "line": 2, "checks": [{
+                    "claim": "AGENTS.md contains the heading # One",
+                    "kind": "file_contains",
+                    "spec": { "path": "AGENTS.md", "pattern": "# One" }
+                }]},
+                { "line": 3 }
+            ]
+        });
+        // Twice: the first write creates the block, the second replaces it
+        // over a file that already exists.
+        for _ in 0..2 {
+            let resp = post(&app, "/propose", body.clone()).await;
+            assert_eq!(resp["status_block_written"], true, "{resp}");
+        }
+
+        let leftovers: Vec<String> = [repo.clone(), repo.join(".crag")]
+            .iter()
+            .flat_map(|d| std::fs::read_dir(d).unwrap())
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        // What is on disk is exactly the file as it was with the block
+        // placed into it — what a direct write of the same text leaves.
+        let after = std::fs::read_to_string(&agents_md).unwrap();
+        let start = after.find(crag_core::status::START).unwrap() + crag_core::status::START.len();
+        let end = after.find(crag_core::status::END).unwrap();
+        assert_eq!(
+            after,
+            crag_core::status::upsert(&before, after[start..end].trim_matches('\n'))
+        );
+        let manifest = std::fs::read_to_string(repo.join(crag_core::manifest::PATH)).unwrap();
+        assert!(manifest.contains("# One"), "{manifest}");
     }
 
     #[tokio::test]
