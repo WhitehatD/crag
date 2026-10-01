@@ -83,6 +83,16 @@ const CHECK_COLUMNS: &str = "id, insight_id, label, asks, proposition_fp, kind, 
 const CHECK_COLUMNS_OF_C: &str = "c.id, c.insight_id, c.label, c.asks, c.proposition_fp, \
      c.kind, c.spec_json, c.host_scope, c.retired_at, c.substrate_fp, c.reads_json, c.trust";
 
+/// The kind of check `check_id`, retired or not. `None` when there is no
+/// such check or its kind no longer parses.
+pub fn kind_of(conn: &Connection, check_id: i64) -> Option<Kind> {
+    conn.query_row("SELECT kind FROM checks WHERE id = ?1", [check_id], |r| {
+        r.get::<_, String>(0)
+    })
+    .ok()
+    .and_then(|k| Kind::parse(&k))
+}
+
 /// The latest recorded result in one lane — what the next answer is
 /// compared against. Results are sequenced PER LANE, so "latest" is the
 /// highest `seq` in that lane and never a global ordering. `None` for a lane
@@ -657,6 +667,23 @@ mod tests {
         )
         .unwrap();
         conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn kind_of_reads_a_checks_kind_live_or_retired_and_nothing_for_no_check() {
+        let (_db, write) = ledger("kind-of");
+        let live = insert_check(&write, 1, "live", false);
+        let retired = insert_check(&write, 1, "retired", true);
+        assert_eq!(kind_of(&write, live), Some(Kind::Path));
+        assert_eq!(kind_of(&write, retired), Some(Kind::Path));
+        assert_eq!(kind_of(&write, 9_999), None);
+        write
+            .execute(
+                "UPDATE checks SET kind = 'no_such_kind' WHERE id = ?1",
+                [live],
+            )
+            .unwrap();
+        assert_eq!(kind_of(&write, live), None);
     }
 
     #[test]

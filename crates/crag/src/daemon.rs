@@ -488,14 +488,7 @@ async fn report(
     // itself. For a kind crag reads, the reading is the answer: a reported
     // "no such file" recorded as a reading of a `path` check would read as the
     // path being there.
-    let kind: Option<String> = conn
-        .query_row(
-            "SELECT kind FROM checks WHERE id = ?1",
-            [body.check_id],
-            |r| r.get(0),
-        )
-        .ok();
-    if let Some(kind) = kind.as_deref().and_then(Kind::parse) {
+    if let Some(kind) = crag_core::store::kind_of(&conn, body.check_id) {
         if kind.is_readable() {
             return fail(format!(
                 "check {} is a `{}` check, which crag reads itself — its answer is \
