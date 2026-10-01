@@ -71,7 +71,7 @@ pub enum Group {
     Violated,
     Unproven,
     Judged,
-    NotAnsweredHere,
+    NotHere,
 }
 
 impl Group {
@@ -82,7 +82,7 @@ impl Group {
             Group::Violated => "violated",
             Group::Unproven => "unproven",
             Group::Judged => "judged",
-            Group::NotAnsweredHere => "not_answered_here",
+            Group::NotHere => "not_here",
         }
     }
 }
@@ -106,9 +106,9 @@ pub fn group_of(e: &Entry) -> Group {
     }
     match e.verdict {
         Verdict::Holds => Group::Hidden,
-        Verdict::Changed | Verdict::Gone => Group::Stale,
+        Verdict::Stale => Group::Stale,
         Verdict::Violated => Group::Violated,
-        Verdict::NotHere => Group::NotAnsweredHere,
+        Verdict::NotHere => Group::NotHere,
         Verdict::Unproven => Group::Unproven,
     }
 }
@@ -191,7 +191,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
             Group::Violated => violated.push(e),
             Group::Unproven => unproven.push(e),
             Group::Judged => judged.push(e),
-            Group::NotAnsweredHere => away.push(e),
+            Group::NotHere => away.push(e),
         }
     }
 
@@ -233,7 +233,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
     {
         if elsewhere > 0 {
             out.push_str(&format!(
-                "\nNOT ANSWERED HERE — {elsewhere} rule(s) this machine cannot read.\n"
+                "\nNOT HERE — {elsewhere} rule(s) this machine cannot read.\n"
             ));
         }
         return out;
@@ -280,7 +280,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
     }
     if elsewhere > 0 {
         out.push_str(&format!(
-            "\nNOT ANSWERED HERE — {elsewhere} rule(s) this machine cannot read.\n"
+            "\nNOT HERE — {elsewhere} rule(s) this machine cannot read.\n"
         ));
     }
     out
@@ -370,7 +370,7 @@ impl Recorded {
         );
         let held_after = if !judged
             && Trust::parse(&check.trust) == Trust::Trusted
-            && matches!(verdict, Verdict::Gone | Verdict::Changed)
+            && verdict == Verdict::Stale
             && check.kind.reads_a_path()
         {
             store.last_held_on_device(check, device)?
@@ -575,12 +575,8 @@ fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry 
             }) => Some(format!("did not hold when the line was written: {then}")),
             _ => None,
         }
-    } else if matches!(verdict, Verdict::Gone | Verdict::Changed) {
-        let what = if verdict == Verdict::Gone {
-            "gone"
-        } else {
-            "changed"
-        };
+    } else if verdict == Verdict::Stale {
+        let what = latest.map_or("changed", |r| crate::verdict::stale_detail(r.outcome));
         let cause = match root {
             Some(root) if check.kind.reads_a_path() => crate::instruction::cause::attribute(
                 root,
@@ -779,7 +775,7 @@ mod tests {
     fn trust_is_read_before_the_verdict() {
         // An unproven check appears in the unproven group even though its
         // verdict alone would file it as stale.
-        let entries = vec![entry(9, Verdict::Gone, Trust::Unproven)];
+        let entries = vec![entry(9, Verdict::Stale, Trust::Unproven)];
         let out = render(&entries, "20:52", "abc1234");
         assert!(out.contains("UNPROVEN"));
         assert!(!out.contains("STALE"), "trust outranks the verdict");
@@ -787,7 +783,7 @@ mod tests {
 
     #[test]
     fn a_judged_check_is_never_filed_as_stale() {
-        let mut e = entry(46, Verdict::Changed, Trust::Trusted);
+        let mut e = entry(46, Verdict::Stale, Trust::Trusted);
         e.judged = true;
         e.note = Some("held, 6 days ago".into());
         let out = render(&[e], "20:52", "abc1234");
@@ -814,7 +810,7 @@ mod tests {
     fn the_groups_are_never_merged() {
         let mut violated = entry(70, Verdict::Violated, Trust::Trusted);
         violated.found = Some("it exists".into());
-        let entries = vec![entry(33, Verdict::Gone, Trust::Trusted), violated];
+        let entries = vec![entry(33, Verdict::Stale, Trust::Trusted), violated];
         let out = render(&entries, "20:52", "abc1234");
         assert!(out.contains("STALE"));
         assert!(out.contains("VIOLATED"));
@@ -835,7 +831,7 @@ mod tests {
         let entries: Vec<Entry> = lines
             .iter()
             .map(|&l| {
-                let mut e = entry(l, Verdict::Gone, Trust::Trusted);
+                let mut e = entry(l, Verdict::Stale, Trust::Trusted);
                 e.note = Some(cause.to_string());
                 e
             })
@@ -847,9 +843,9 @@ mod tests {
 
     #[test]
     fn two_causes_produce_two_stale_groups() {
-        let mut a = entry(10, Verdict::Gone, Trust::Trusted);
+        let mut a = entry(10, Verdict::Stale, Trust::Trusted);
         a.note = Some("cause A".into());
-        let mut b = entry(20, Verdict::Changed, Trust::Trusted);
+        let mut b = entry(20, Verdict::Stale, Trust::Trusted);
         b.note = Some("cause B".into());
         let out = render(&[a, b], "20:52", "abc1234");
         assert!(out.contains("1 cause A"));
@@ -871,7 +867,7 @@ mod tests {
     fn not_here_is_counted_but_never_reported_as_a_fault() {
         let entries = vec![entry(5, Verdict::NotHere, Trust::Trusted)];
         let out = render(&entries, "20:52", "abc1234");
-        assert!(out.contains("NOT ANSWERED HERE"));
+        assert!(out.contains("NOT HERE"));
         assert!(!out.contains("STALE"));
         assert!(!out.contains("VIOLATED"));
     }
@@ -1127,7 +1123,7 @@ the daemon binds loopback only
     }
 
     #[test]
-    fn a_target_deleted_after_the_last_reading_reads_gone_not_unproven() {
+    fn a_target_deleted_after_the_last_reading_reads_stale_not_unproven() {
         use rusqlite::Connection;
         let (db, note) = answered_ledger("gone");
         let subject = db.parent().unwrap().join("AGENTS.md");
@@ -1146,7 +1142,7 @@ the daemon binds loopback only
         .unwrap();
 
         let entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
-        assert_eq!(entries[0].verdict, Verdict::Gone);
+        assert_eq!(entries[0].verdict, Verdict::Stale);
     }
 
     #[test]
@@ -1154,7 +1150,7 @@ the daemon binds loopback only
         let (db, note) = answered_ledger_with("trust", "0.0.0.0");
         let store = crate::store::Store::open_readonly(&db).unwrap();
         let entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
-        assert_eq!(entries[0].verdict, Verdict::Changed);
+        assert_eq!(entries[0].verdict, Verdict::Stale);
         assert!(entries.iter().all(|e| e.trust == Trust::Unproven));
 
         let block = render(&entries, "20:52", "abc1234");
@@ -1211,7 +1207,7 @@ the daemon binds loopback only
             .unwrap();
         let lane = crate::lane_for(&conn, check, "dev").unwrap();
         let answer =
-            crate::CheckResult::reply("checked".into(), "report".into(), None).with_holds(holds);
+            crate::CheckResult::found("checked".into(), "report".into(), None).with_holds(holds);
         crate::record_result(
             &conn,
             check,

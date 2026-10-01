@@ -87,8 +87,10 @@ pub struct Finding {
     pub trusted: bool,
     /// Whether this finding fails the gate: a trusted check that is stale
     /// or violated. An unproven check is never a finding (THE-LOOP §3), and
-    /// NOT HERE is a statement about the vantage, not the repository.
+    /// `not_here` is a statement about the vantage, not the repository.
     pub fails: bool,
+    /// What was read and what came back, in one line
+    /// ([`crate::reply::CheckResult::gist`]).
     pub found: Option<String>,
 }
 
@@ -138,8 +140,7 @@ pub fn evaluate(root: &Path, manifest: &Manifest) -> Vec<Finding> {
                 holds: None,
             };
             let v = verdict(kind, &spec, Some(&reading), None);
-            let fails =
-                e.trusted && matches!(v, Verdict::Gone | Verdict::Changed | Verdict::Violated);
+            let fails = e.trusted && matches!(v, Verdict::Stale | Verdict::Violated);
             out.push(Finding {
                 file: file.clone(),
                 line: at,
@@ -148,10 +149,7 @@ pub fn evaluate(root: &Path, manifest: &Manifest) -> Vec<Finding> {
                 verdict: v.as_str(),
                 trusted: e.trusted,
                 fails,
-                found: result
-                    .reply
-                    .or(Some(result.reason))
-                    .filter(|s| !s.is_empty()),
+                found: Some(result.gist(kind, &spec)),
             });
         }
     }
@@ -298,8 +296,17 @@ mod tests {
         let found = evaluate(&root, &m);
         assert_eq!(found.len(), 2);
         assert!(!found[0].fails, "src/ holds");
-        assert_eq!(found[1].verdict, "gone");
+        assert_eq!(found[1].verdict, "stale");
         assert!(found[1].fails);
+        assert!(
+            found[1]
+                .found
+                .as_deref()
+                .unwrap()
+                .ends_with(" does not exist"),
+            "{:?}",
+            found[1].found
+        );
     }
 
     #[test]
@@ -336,7 +343,7 @@ mod tests {
         let mut e = entry("path", serde_json::json!({"path": "bin/crag.js"}));
         e.trusted = false;
         let found = evaluate(&root, &manifest(&root, vec![e]));
-        assert_eq!(found[0].verdict, "gone");
+        assert_eq!(found[0].verdict, "stale");
         assert!(!found[0].fails);
     }
 

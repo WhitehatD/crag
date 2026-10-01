@@ -193,16 +193,16 @@ pub fn answer(
 ) -> CheckResult {
     match found {
         Found::Unreadable(why) => CheckResult::unreachable(receipt, &why),
-        Found::Missing => CheckResult::absent(receipt, "no such file or directory"),
+        Found::Missing => CheckResult::missing(receipt, "no such file or directory"),
         Found::File(_) if target.directory() => {
-            CheckResult::absent(receipt, "a file, where the path names a directory")
+            CheckResult::missing(receipt, "a file, where the path names a directory")
         }
         Found::Directory => match kind {
-            Kind::Path => CheckResult::reply("directory".into(), receipt, None),
+            Kind::Path => CheckResult::found("directory".into(), receipt, None),
             _ => CheckResult::unreachable(receipt, "target is a directory"),
         },
         Found::File(bytes) => match kind {
-            Kind::Path => CheckResult::reply("file".into(), receipt, None),
+            Kind::Path => CheckResult::found("file".into(), receipt, None),
             Kind::FileContains => {
                 let (text, truncated) = capped_text(&bytes);
                 contains_in(&text, truncated, spec, receipt)
@@ -230,7 +230,7 @@ fn contains_in(text: &str, truncated: bool, spec: &Spec, receipt: String) -> Che
     if truncated && matches.is_empty() {
         // No representation of the WHOLE file was obtained — a no-match under
         // truncation could still be sitting in the unread remainder, so this is
-        // not a trustworthy empty REPLY.
+        // not a trustworthy empty `found`.
         return CheckResult::unreachable(
             receipt,
             &format!(
@@ -242,7 +242,7 @@ fn contains_in(text: &str, truncated: bool, spec: &Spec, receipt: String) -> Che
     }
 
     let (reply, locations) = line_match_reply(&matches);
-    CheckResult::reply(reply, receipt, locations)
+    CheckResult::found(reply, receipt, locations)
 }
 
 /// The `config_key` answer for a file's text, whichever source it came from.
@@ -271,15 +271,15 @@ fn config_in(
     let doc = match config::load(path, text) {
         config::Loaded::Ok(doc) => doc,
         // The file is there but could not be read AS a document: no
-        // representation was obtained, so this is UNREACHABLE, not ABSENT.
+        // representation was obtained, so this is `unreachable`, not `missing`.
         config::Loaded::ParseFailed(why) | config::Loaded::Unsupported(why) => {
             return CheckResult::unreachable(receipt, &why)
         }
     };
 
     match config::dig(&doc, key) {
-        Some(value) => CheckResult::reply(scrub(&config::render(value)), receipt, None),
-        None => CheckResult::absent(receipt, "key not present"),
+        Some(value) => CheckResult::found(scrub(&config::render(value)), receipt, None),
+        None => CheckResult::missing(receipt, "key not present"),
     }
 }
 

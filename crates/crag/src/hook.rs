@@ -32,7 +32,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Preview budget for a note whose type carries no special weight.
-const DEFAULT_PREVIEW_CHARS: usize = 240;
+const DEFAULT_PREVIEW_CHARS: usize = 400;
 
 /// Preview budget for a process correction (feedback/principle). This is the
 /// class where a stub is dangerous — the operative detail (the exact
@@ -744,11 +744,18 @@ fn reconcile_digest(
     if request.is_empty() {
         return Ok(broken);
     }
-    let digest = match reply.map(|r| r.news) {
+    // A reading that moved and still holds is crag working, not news.
+    let news = reply.map(|r| {
+        r.news
+            .into_iter()
+            .filter(|n| n.verdict != "holds")
+            .collect::<Vec<_>>()
+    });
+    let digest = match news {
         Some(news) if news.is_empty() => {
-            // Everything asked came back `same` or `baseline` — the ordinary
-            // case, and worth exactly one quiet line: the watermark moved,
-            // nothing needs the agent's eye.
+            // Everything asked came back holding, or `same` or `first` — the
+            // ordinary case, and worth exactly one quiet line: the watermark
+            // moved, nothing needs the agent's eye.
             Ok(format!(
                 "crag: {moved} file(s) moved in {where_}; {total_selected} question(s) \
                  re-checked, all consistent.\n"
@@ -760,9 +767,16 @@ fn reconcile_digest(
                  changed answer.\n",
                 news.len()
             );
-            for (id, state) in news.iter().take(12) {
-                let label = labels.get(id).map(String::as_str).unwrap_or("?");
-                out.push_str(&format!("  ({state}) #{id} {label}\n"));
+            for n in news.iter().take(12) {
+                let evidence = Evidence {
+                    found: n.found.as_deref(),
+                    since: None,
+                    cause: None,
+                };
+                out.push_str(&format!(
+                    "  {}\n",
+                    check_line(&n.verdict, &n.claim, &evidence)
+                ));
             }
             Ok(out)
         }
@@ -795,8 +809,13 @@ fn broken_rules_digest(broken: &[(i64, String, String)]) -> String {
         "crag: the previous session broke {} rule(s):\n",
         broken.len()
     );
-    for (id, label, reason) in broken.iter().take(12) {
-        out.push_str(&format!("  #{id} {label} — {reason}\n"));
+    for (_, claim, reason) in broken.iter().take(12) {
+        let evidence = Evidence {
+            found: Some(reason.as_str()).filter(|r| !r.is_empty()),
+            since: None,
+            cause: None,
+        };
+        out.push_str(&format!("  {}\n", check_line("violated", claim, &evidence)));
     }
     out
 }
@@ -810,8 +829,6 @@ fn broken_rules_digest(broken: &[(i64, String, String)]) -> String {
 /// hanging off a note of a project the agent is standing in is delivered.
 /// Never-answered questions come first, oldest first.
 fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
-    use crag_core::recall::due::{due, DueBecause, Occasion, DEFAULT_CADENCE_DAYS};
-
     let projects = here.projects();
     let now = std::time::SystemTime::now();
     let mut never: Vec<(i64, String)> = Vec::new();
@@ -847,17 +864,7 @@ fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
         });
         let target_changed =
             root.is_some_and(|r| reads_changed_since(&r, &check.reads, &answered_at));
-        let cadence = check
-            .spec
-            .0
-            .get("every_days")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(DEFAULT_CADENCE_DAYS);
-        if let Some(Occasion::Due { why }) = due(check.kind, age_days, target_changed, cadence) {
-            let why = match why {
-                DueBecause::TargetChanged => "what it reads changed since the last answer".into(),
-                DueBecause::Cadence { days } => format!("last answered {days} days ago"),
-            };
+        if let Some(why) = due(&check.spec, age_days, target_changed) {
             owed.push((check.id, check.asks.clone(), why));
         }
     }
@@ -877,6 +884,31 @@ fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
 
 /// How many questions a session start delivers.
 const QUESTIONS_AT_START: usize = 3;
+
+/// Days after its last answer that an agent-answered question is asked
+/// again, when its spec names no `every_days`.
+const DEFAULT_EVERY_DAYS: u64 = 7;
+
+/// Why an answered question is due again, or `None` when it is not:
+/// something it reads changed since the answer, or the answer is at least
+/// `every_days` (default [`DEFAULT_EVERY_DAYS`]) whole days old. `age_days`
+/// is `None` when the answer's date does not parse — never due on age then.
+fn due(
+    spec: &crag_core::spec::Spec,
+    age_days: Option<u64>,
+    target_changed: bool,
+) -> Option<String> {
+    if target_changed {
+        return Some("what it reads changed since the last answer".into());
+    }
+    let every = spec
+        .0
+        .get("every_days")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(DEFAULT_EVERY_DAYS);
+    let days = age_days?;
+    (days >= every).then(|| format!("last answered {days} days ago"))
+}
 
 /// Whether any declared read under `root` has a commit after `since`, or an
 /// uncommitted change. Reads that are not repository paths are ignored.
@@ -921,12 +953,19 @@ fn parse_iso(s: &str) -> Option<std::time::SystemTime> {
         .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
 }
 
+/// One git-selected check whose reading moved, as `/reconcile` reported it.
+struct News {
+    verdict: String,
+    claim: String,
+    found: Option<String>,
+}
+
 /// What `/reconcile` answered.
 struct ReconcileReply {
-    /// Git-selected checks whose answer moved: `(check_id, state)`.
-    news: Vec<(i64, String)>,
+    /// Git-selected checks whose reading moved.
+    news: Vec<News>,
     /// Trusted `session` checks the previous session broke:
-    /// `(check_id, label, reason)`.
+    /// `(check_id, claim, reason)`.
     broken: Vec<(i64, String, String)>,
 }
 
@@ -974,7 +1013,13 @@ fn reconcile_via_daemon(
     Asked::Answered(ReconcileReply {
         news: news
             .iter()
-            .filter_map(|n| Some((n["check_id"].as_i64()?, n["state"].as_str()?.to_string())))
+            .filter_map(|n| {
+                Some(News {
+                    verdict: n["verdict"].as_str()?.to_string(),
+                    claim: n["claim"].as_str().unwrap_or_default().to_string(),
+                    found: n["found"].as_str().map(str::to_string),
+                })
+            })
             .collect(),
         broken: v["broken"]
             .as_array()
@@ -983,7 +1028,7 @@ fn reconcile_via_daemon(
             .filter_map(|n| {
                 Some((
                     n["check_id"].as_i64()?,
-                    n["label"].as_str()?.to_string(),
+                    n["claim"].as_str().or(n["label"].as_str())?.to_string(),
                     n["reason"].as_str().unwrap_or_default().to_string(),
                 ))
             })
@@ -991,33 +1036,81 @@ fn reconcile_via_daemon(
     })
 }
 
-/// What is worth putting in front of the agent, given what it just asked.
 /// Render one delivered note as a line of the "crag remembers" preview.
 ///
-/// A truncated preview is where the failure lives: the elided region is
+/// A cut preview is where the failure lives: the elided region is
 /// disproportionately likely to hold the operative instruction of a process
-/// note (the exact command, the flag, the precise condition), and a bare
-/// cutoff gives no signal that anything was cut — an agent then has nothing
-/// telling it the stub might not be the whole rule. Two mitigations, not
-/// one: a wider budget alone still cuts eventually, and a marker alone still
-/// shows a stub as if it were complete. Process corrections (feedback /
-/// principle) get a wider budget, AND every cut, at any budget, says so.
+/// note, and a bare cutoff gives no signal that anything was cut. So the
+/// excerpt ends at a sentence boundary ([`excerpt`]), process corrections
+/// (feedback / principle) get a wider budget, and every cut says so and
+/// names the call that returns the whole note.
 fn preview_line(id: i64, project: Option<&str>, note_type: &str, content: &str) -> String {
     let budget = match note_type {
         "feedback" | "principle" => OPERATIVE_PREVIEW_CHARS,
         _ => DEFAULT_PREVIEW_CHARS,
     };
-    let total = content.chars().count();
-    let head: String = content.chars().take(budget).collect();
+    let head = excerpt(content, budget);
     let scope = project.map(|p| format!("{p}/")).unwrap_or_default();
     let mut line = format!("  [{scope}#{id}] {head}");
-    if total > budget {
+    if head.len() < content.trim_end().len() {
+        let total = content.chars().count();
+        let query = pointer_words(content);
+        let project = project
+            .map(|p| format!(", project=\"{p}\""))
+            .unwrap_or_default();
         line.push_str(&format!(
-            " [TRUNCATED — {total} chars total; recall a phrase from it for note #{id} in full before acting on or citing it]"
+            " [cut — {total} chars; read the rest before acting on it: \
+             recall(query=\"{query}\"{project})]"
         ));
     }
     line.push('\n');
     line
+}
+
+/// `content` whole when it fits in `budget` chars, else cut at the last
+/// sentence boundary — `. `, `! `, `? ` (the mark kept) or a newline — that
+/// ends within the budget; with none, at the last whitespace; with no
+/// whitespace either, at the budget. Never mid-word unless a single word is
+/// longer than the budget.
+fn excerpt(content: &str, budget: usize) -> &str {
+    let content = content.trim_end();
+    let end = content
+        .char_indices()
+        .nth(budget)
+        .map_or(content.len(), |(i, _)| i);
+    if end == content.len() {
+        return content;
+    }
+    let window = &content[..end];
+    // A mark is a boundary when whitespace follows it, and that whitespace
+    // may be the first char past the window.
+    let next = content[end..].chars().next();
+    let mut cut = None;
+    for (i, c) in window.char_indices() {
+        let after = window[i + c.len_utf8()..].chars().next().or(next);
+        match c {
+            '\n' => cut = Some(i),
+            '.' | '!' | '?' if after.is_some_and(char::is_whitespace) => {
+                cut = Some(i + c.len_utf8())
+            }
+            _ => {}
+        }
+    }
+    let cut = cut
+        .filter(|&i| i > 0)
+        .or_else(|| window.rfind(char::is_whitespace).filter(|&i| i > 0))
+        .unwrap_or(end);
+    content[..cut].trim_end()
+}
+
+/// The first five significant words of a note, as a query that recalls it:
+/// stopwords and one-letter words dropped ([`crag_core::recall::query_terms`]).
+fn pointer_words(content: &str) -> String {
+    crag_core::recall::query_terms(content)
+        .into_iter()
+        .take(5)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn prompt(
@@ -1109,11 +1202,14 @@ fn prompt(
 /// The "crag remembers" block: each note's preview, then what its checks need
 /// from the agent.
 ///
-/// A check crag never saw hold, and a question nobody answered, is listed
-/// with its ways out ([`prove_or_kill`]), at most [`PROVE_OR_KILL_PER_NOTE`]
-/// per note. Any other check is shown only when its state is news ([`NEWS`]):
-/// `same` is the promise being kept, and `first_look` is a question asked
-/// once with nothing yet to compare.
+/// Each check that does not hold gets one line, `<verdict>: <claim> —
+/// <evidence>` ([`check_line`]); a check that holds gets none. A check crag
+/// never saw hold, and a question nobody answered, is listed with its ways
+/// out instead ([`prove_or_kill`]). At most [`LINES_PER_NOTE`] of each.
+///
+/// A note whose trusted, readable checks mostly no longer hold is dated
+/// ([`dated_line`]): one line saying so, then at most [`LINES_WHEN_DATED`]
+/// of its check lines.
 fn remembered(hits: &[Delivered], refreshed: bool) -> String {
     let mut out = String::from(if refreshed {
         "crag remembers:\n"
@@ -1129,27 +1225,141 @@ fn remembered(hits: &[Delivered], refreshed: bool) -> String {
             &h.note_type,
             &h.content,
         ));
+        let mut verdicts = Vec::new();
         let mut owed = Vec::new();
         for c in &h.checks {
             if let Some(line) = prove_or_kill(h.id, c) {
                 owed.push(line);
-            } else if NEWS.contains(&c.state.as_str()) {
-                let reply = c.reply.as_deref().unwrap_or("");
-                out.push_str(&format!("      ({}) {} — {}\n", c.state, c.label, reply));
+            } else if let Some(line) = verdict_line(c) {
+                verdicts.push(line);
             }
         }
-        for line in owed.into_iter().take(PROVE_OR_KILL_PER_NOTE) {
+        let lines: Vec<String> = match dated_line(&h.checks) {
+            Some(dated) => std::iter::once(dated)
+                .chain(verdicts.into_iter().chain(owed).take(LINES_WHEN_DATED))
+                .collect(),
+            None => verdicts
+                .into_iter()
+                .take(LINES_PER_NOTE)
+                .chain(owed.into_iter().take(LINES_PER_NOTE))
+                .collect(),
+        };
+        for line in lines {
             out.push_str(&format!("      {line}\n"));
         }
     }
     out
 }
 
-/// The states worth interrupting for. Everything else is crag working.
-const NEWS: [&str; 4] = ["changed", "gone", "not_here", "unanswered"];
+/// How many lines of each sort one note's checks get.
+const LINES_PER_NOTE: usize = 3;
 
-/// How many checks of one note are listed with their ways out.
-const PROVE_OR_KILL_PER_NOTE: usize = 3;
+/// How many check lines follow a dated note's line.
+const LINES_WHEN_DATED: usize = 2;
+
+/// What a check line says beside its claim: what the latest reading found,
+/// since when the claim has not held, and the commit it stopped holding
+/// across.
+struct Evidence<'a> {
+    found: Option<&'a str>,
+    since: Option<&'a str>,
+    cause: Option<&'a DeliveredCause>,
+}
+
+/// `<verdict>: <claim> — <found> · since <date> · in <commit> "<subject>"`,
+/// each part of the evidence only when known.
+fn check_line(verdict: &str, claim: &str, evidence: &Evidence) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(found) = evidence.found {
+        parts.push(found.to_string());
+    }
+    if let Some(since) = evidence.since {
+        parts.push(format!("since {since}"));
+    }
+    if let Some(c) = evidence.cause {
+        parts.push(format!("in {} \"{}\"", c.commit, c.subject));
+    }
+    if parts.is_empty() {
+        format!("{verdict}: {claim}")
+    } else {
+        format!("{verdict}: {claim} — {}", parts.join(" · "))
+    }
+}
+
+/// The line for a check whose latest reading does not hold, or `None` when
+/// it holds or has no reading. A question the agent answers renders as
+/// `judged`: `does not hold` when its answer says so, `its answer changed`
+/// when the answer moved and stated nothing.
+fn verdict_line(c: &DeliveredCheck) -> Option<String> {
+    if c.outcome.is_none() || !NEWS.contains(&c.verdict.as_str()) {
+        return None;
+    }
+    let said = answered_by_agent(c).then(|| match c.verdict.as_str() {
+        "violated" => "does not hold".to_string(),
+        _ => format!("its answer changed: {}", c.reply.as_deref().unwrap_or("")),
+    });
+    let evidence = Evidence {
+        found: said
+            .as_deref()
+            .or(c.found.as_deref())
+            .or(c.reply.as_deref()),
+        since: c.since.as_deref(),
+        cause: c.cause.as_ref(),
+    };
+    let verdict = if said.is_some() { "judged" } else { &c.verdict };
+    Some(check_line(verdict, &c.claim, &evidence))
+}
+
+/// One line for a note whose checks mostly no longer hold, or `None`:
+///
+/// `dated since <date>: N of M claims no longer hold — supersede it if you
+/// write a newer one`
+///
+/// M counts the note's trusted checks crag reads that have a reading this
+/// device could take (not `not_here`); N those of them `stale` or
+/// `violated`. Dated when N is at least half of M. The date is the earliest
+/// `since` among them, else the commit one stopped holding across.
+fn dated_line(checks: &[DeliveredCheck]) -> Option<String> {
+    let measured: Vec<&DeliveredCheck> = checks
+        .iter()
+        .filter(|c| c.trusted && !answered_by_agent(c) && c.outcome.is_some())
+        .filter(|c| c.verdict != "not_here")
+        .collect();
+    let failing: Vec<&&DeliveredCheck> = measured
+        .iter()
+        .filter(|c| matches!(c.verdict.as_str(), "stale" | "violated"))
+        .collect();
+    let (n, m) = (failing.len(), measured.len());
+    if n == 0 || 2 * n < m {
+        return None;
+    }
+    let since = failing
+        .iter()
+        .filter_map(|c| c.since.as_deref())
+        .min()
+        .map(str::to_string)
+        .or_else(|| {
+            failing
+                .iter()
+                .find_map(|c| c.cause.as_ref())
+                .map(|c| c.commit.clone())
+        });
+    let head = match since {
+        Some(since) => format!("dated since {since}"),
+        None => "dated".to_string(),
+    };
+    Some(format!(
+        "{head}: {n} of {m} claims no longer hold — supersede it if you write a newer one"
+    ))
+}
+
+/// The verdicts worth interrupting for. Everything else is crag working.
+const NEWS: [&str; 3] = ["stale", "violated", "not_here"];
+
+/// Whether the agent answers this check rather than crag reading it.
+fn answered_by_agent(c: &DeliveredCheck) -> bool {
+    matches!(c.kind.as_str(), "command_output" | "judged")
+}
 
 /// The line for a check of note `source_id` that the agent must prove or
 /// kill, or `None` for one that needs nothing:
@@ -1159,9 +1369,11 @@ const PROVE_OR_KILL_PER_NOTE: usize = 3;
 /// * a check crag reads that it never saw hold —
 ///   `unproven: <claim> — <found> · fix the check (save source_id=<sid>, replaces=<id>) or retire(<id>)`
 fn prove_or_kill(source_id: i64, c: &DeliveredCheck) -> Option<String> {
-    let answered_by_agent = matches!(c.kind.as_str(), "command_output" | "judged");
-    if answered_by_agent {
-        return (c.state == "unanswered").then(|| unanswered_line(c.check_id, &c.claim));
+    if answered_by_agent(c) {
+        return c
+            .outcome
+            .is_none()
+            .then(|| unanswered_line(c.check_id, &c.claim));
     }
     if c.trusted {
         return None;
@@ -1220,10 +1432,15 @@ struct Delivered {
 struct DeliveredCheck {
     #[serde(default)]
     check_id: i64,
-    label: String,
     #[serde(default)]
     kind: String,
-    state: String,
+    /// `holds`, `stale`, `violated`, `unproven` or `not_here`.
+    #[serde(default = "unproven")]
+    verdict: String,
+    /// `found`, `missing` or `unreachable`; `None` when nothing has been
+    /// read or answered.
+    #[serde(default)]
+    outcome: Option<String>,
     #[serde(default)]
     reply: Option<String>,
     #[serde(default)]
@@ -1234,10 +1451,27 @@ struct DeliveredCheck {
     trusted: bool,
     #[serde(default)]
     found: Option<String>,
+    /// The date the current run of readings that do not hold began.
+    #[serde(default)]
+    since: Option<String>,
+    /// The commit the claim stopped holding across, when attributed.
+    #[serde(default)]
+    cause: Option<DeliveredCause>,
+}
+
+/// A commit a delivered check's claim stopped holding across.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct DeliveredCause {
+    commit: String,
+    subject: String,
 }
 
 fn trusted_by_default() -> bool {
     true
+}
+
+fn unproven() -> String {
+    "unproven".into()
 }
 
 /// Ask the daemon to recall. A daemon that is not there is
@@ -1610,50 +1844,73 @@ mod tests {
     }
 
     #[test]
-    fn a_preview_under_budget_carries_no_truncation_marker() {
+    fn a_preview_under_budget_is_whole_and_carries_no_pointer() {
         let line = preview_line(1, Some("crag"), "decision", "short story");
-        assert!(line.contains("short story"));
-        assert!(!line.contains("TRUNCATED"));
+        assert_eq!(line, "  [crag/#1] short story\n");
     }
 
     #[test]
-    fn an_ordinary_note_over_budget_is_cut_and_says_so() {
-        let content = "x".repeat(DEFAULT_PREVIEW_CHARS + 50);
-        let line = preview_line(2, None, "decision", &content);
-        assert!(line.contains("TRUNCATED"));
-        assert!(line.contains("recall a phrase from it for note #2 in full"));
-        // The rendered head is bounded to the ordinary budget, not the wider one.
-        let head_len = line
-            .split('[')
-            .nth(1)
-            .unwrap()
-            .split(']')
-            .nth(1)
-            .unwrap()
-            .split(" [TRUNCATED")
-            .next()
-            .unwrap()
-            .trim()
-            .chars()
-            .count();
-        assert_eq!(head_len, DEFAULT_PREVIEW_CHARS);
+    fn an_excerpt_ends_at_the_last_sentence_boundary_within_the_budget() {
+        let text = "One two. Three four! Five six? Seven eight nine";
+        // Budget 30 reaches into "Seven eight": the last boundary is `? `.
+        assert_eq!(excerpt(text, 30), "One two. Three four! Five six?");
+        // A boundary whose space is the first char past the budget counts.
+        assert_eq!(excerpt(text, 8), "One two.");
+        // A newline is a boundary.
+        assert_eq!(excerpt("first line\nsecond line", 15), "first line");
+        // A dot inside a word is not a boundary: `v1.2` is never cut after.
+        assert_eq!(excerpt("see crag v1.2 for this", 12), "see crag");
+        // No boundary at all: the last whitespace, never mid-word.
+        assert_eq!(excerpt("alpha beta gamma delta", 13), "alpha beta");
+        // One word longer than the budget: cut at the budget.
+        assert_eq!(excerpt("abcdefghij", 4), "abcd");
+        // Whole when it fits.
+        assert_eq!(excerpt("fits. ", 10), "fits.");
+    }
+
+    #[test]
+    fn an_ordinary_note_over_budget_is_cut_at_a_sentence_and_points_at_itself() {
+        // 380 chars of one sentence, then a second that crosses 400.
+        let first = format!(
+            "The daemon binds loopback only, {}.",
+            "always ".repeat(49).trim_end()
+        );
+        assert_eq!(first.chars().count(), 375);
+        let content =
+            format!("{first} Its port is 8786, and nothing outside this machine reads it.");
+        let total = content.chars().count();
+        assert_eq!(
+            preview_line(2, Some("crag"), "decision", &content),
+            format!(
+                "  [crag/#2] {first} [cut — {total} chars; read the rest before acting on \
+                 it: recall(query=\"daemon binds loopback only always\", project=\"crag\")]\n"
+            )
+        );
+        // Without a project the pointer names none.
+        assert!(preview_line(3, None, "decision", &content)
+            .ends_with("recall(query=\"daemon binds loopback only always\")]\n"));
+    }
+
+    #[test]
+    fn a_pointer_is_the_first_five_significant_words() {
+        assert_eq!(
+            pointer_words("The wave-1 merge: it is what moved the trust rule into record.rs."),
+            "wave-1 merge moved trust rule"
+        );
     }
 
     #[test]
     fn a_process_correction_gets_the_wider_budget_before_it_is_marked_cut() {
         // A correction's operative instruction is often past the default
         // budget. A feedback note of this length renders whole, unmarked.
-        let content = "x".repeat(DEFAULT_PREVIEW_CHARS + 50);
-        let feedback_line = preview_line(3, None, "feedback", &content);
-        assert!(!feedback_line.contains("TRUNCATED"));
-
-        let principle_line = preview_line(4, None, "principle", &content);
-        assert!(!principle_line.contains("TRUNCATED"));
+        let content = "word ".repeat(DEFAULT_PREVIEW_CHARS / 5 + 50);
+        assert!(!preview_line(3, None, "feedback", &content).contains("[cut"));
+        assert!(!preview_line(4, None, "principle", &content).contains("[cut"));
+        assert!(preview_line(5, None, "decision", &content).contains("[cut"));
 
         // But even a process correction is marked once it exceeds ITS budget.
-        let long_content = "x".repeat(OPERATIVE_PREVIEW_CHARS + 50);
-        let cut_feedback = preview_line(5, None, "feedback", &long_content);
-        assert!(cut_feedback.contains("TRUNCATED"));
+        let long_content = "word ".repeat(OPERATIVE_PREVIEW_CHARS / 5 + 50);
+        assert!(preview_line(5, None, "feedback", &long_content).contains("[cut"));
     }
 
     /// A ledger of its own per test, same pattern as store/mod.rs's tests: tests
@@ -1671,7 +1928,7 @@ mod tests {
     }
 
     /// Saves a note under `project` and attaches one judged (agent-only)
-    /// check to it — the only kind class `never_answered` fires for.
+    /// check to it — the only kind [`questions_digest`] puts to the agent.
     fn author_unanswered_check(db: &Path, project: Option<&str>, claim: &str) -> i64 {
         let conn = rusqlite::Connection::open(db).unwrap();
         let saved = crag_core::recall::save_note(&conn, "a story", project, "decision", None, None)
@@ -1835,7 +2092,7 @@ mod tests {
             let lane = crag_core::lane_for(&conn, id, "dev").unwrap();
             conn.execute(
                 "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)
-                 VALUES (?1, 1, 'REPLY', 'yes', 'first_look', 'reported', ?2)",
+                 VALUES (?1, 1, 'found', 'yes', 'first', 'reported', ?2)",
                 rusqlite::params![lane, iso],
             )
             .unwrap();
@@ -1867,22 +2124,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_answer_is_due_when_its_target_moves_or_its_every_days_elapse() {
+        let none = crag_core::spec::Spec(serde_json::json!({}));
+        let every_two = crag_core::spec::Spec(serde_json::json!({"every_days": 2}));
+        assert_eq!(
+            due(&none, Some(1), true).as_deref(),
+            Some("what it reads changed since the last answer")
+        );
+        assert_eq!(
+            due(&none, Some(7), false).as_deref(),
+            Some("last answered 7 days ago")
+        );
+        assert_eq!(due(&none, Some(6), false), None);
+        assert_eq!(
+            due(&every_two, Some(2), false).as_deref(),
+            Some("last answered 2 days ago")
+        );
+        assert_eq!(due(&every_two, None, false), None, "an unparsed date");
+    }
+
+    /// A delivered check: `verdict` of its latest reading, `outcome` `None`
+    /// for one never read or answered.
     fn check(
         id: i64,
         kind: &str,
-        state: &str,
+        verdict: &str,
+        outcome: Option<&str>,
         trusted: bool,
         found: Option<&str>,
     ) -> DeliveredCheck {
         DeliveredCheck {
             check_id: id,
-            label: format!("label {id}"),
             kind: kind.to_string(),
-            state: state.to_string(),
+            verdict: verdict.to_string(),
+            outcome: outcome.map(str::to_string),
             reply: Some("r".to_string()),
             claim: format!("claim {id}"),
             trusted,
             found: found.map(str::to_string),
+            since: None,
+            cause: None,
         }
     }
 
@@ -1903,24 +2185,47 @@ mod tests {
     fn a_recalled_note_lists_what_to_prove_or_kill_with_the_ways_out() {
         let out = remembered(
             &[note_with(vec![
-                check(1, "file_contains", "same", true, Some("found in a.rs: x")),
-                check(2, "path", "gone", true, Some("b/ does not exist")),
+                check(
+                    1,
+                    "file_contains",
+                    "holds",
+                    Some("found"),
+                    true,
+                    Some("found in a.rs: x"),
+                ),
+                check(
+                    2,
+                    "path",
+                    "stale",
+                    Some("missing"),
+                    true,
+                    Some("b/ does not exist"),
+                ),
                 check(
                     3,
                     "file_contains",
-                    "same",
+                    "stale",
+                    Some("found"),
                     false,
                     Some(r#"not found in c.rs: "y""#),
                 ),
-                check(4, "judged", "unanswered", false, None),
-                check(5, "judged", "same", false, None),
-                check(6, "port", "first_look", false, None),
+                check(4, "judged", "unproven", None, false, None),
+                check(5, "judged", "holds", Some("found"), false, None),
+                check(6, "port", "unproven", None, false, None),
+                check(
+                    7,
+                    "path",
+                    "holds",
+                    Some("found"),
+                    true,
+                    Some("d/ is a directory"),
+                ),
             ])],
             true,
         );
         assert_eq!(
             out,
-            "crag remembers:\n  [crag/#42] a note\n      (gone) label 2 — r\n      \
+            "crag remembers:\n  [crag/#42] a note\n      stale: claim 2 — b/ does not exist\n      \
              unproven: claim 3 — not found in c.rs: \"y\" · fix the check (save source_id=42, \
              replaces=3) or retire(3)\n      unanswered: claim 4 — answer with report(4, reply, \
              holds) or retire(4)\n      unproven: claim 6 — not read yet · fix the check \
@@ -1931,7 +2236,16 @@ mod tests {
     #[test]
     fn at_most_three_checks_of_one_note_are_listed_to_prove_or_kill() {
         let checks = (1..=5)
-            .map(|i| check(i, "path", "changed", false, Some("x/ does not exist")))
+            .map(|i| {
+                check(
+                    i,
+                    "path",
+                    "stale",
+                    Some("missing"),
+                    false,
+                    Some("x/ does not exist"),
+                )
+            })
             .collect();
         let out = remembered(&[note_with(checks)], true);
         assert_eq!(out.matches("unproven: ").count(), 3, "{out}");
@@ -1939,7 +2253,93 @@ mod tests {
             out.contains("retire(3)") && !out.contains("retire(4)"),
             "{out}"
         );
-        assert!(!out.contains("(changed)"), "{out}");
+        assert!(!out.contains("(stale)"), "{out}");
+    }
+
+    #[test]
+    fn a_failing_check_line_names_what_was_found_since_when_and_the_commit() {
+        let mut c = check(
+            9,
+            "path",
+            "stale",
+            Some("missing"),
+            true,
+            Some("crates/x.rs does not exist"),
+        );
+        c.claim = "crates/x.rs holds the reader".into();
+        c.since = Some("2026-09-30".into());
+        c.cause = Some(DeliveredCause {
+            commit: "49a691e".into(),
+            subject: "merge: one-direction file reader".into(),
+        });
+        assert_eq!(
+            verdict_line(&c).unwrap(),
+            "stale: crates/x.rs holds the reader — crates/x.rs does not exist · since \
+             2026-09-30 · in 49a691e \"merge: one-direction file reader\""
+        );
+        // A question the agent answered renders as judged.
+        let mut j = check(10, "judged", "violated", Some("found"), false, None);
+        j.since = Some("2026-09-29".into());
+        assert_eq!(
+            verdict_line(&j).unwrap(),
+            "judged: claim 10 — does not hold · since 2026-09-29"
+        );
+        // A check that holds, or was never read, has no line.
+        assert!(verdict_line(&check(11, "path", "holds", Some("found"), true, None)).is_none());
+        assert!(verdict_line(&check(12, "path", "unproven", None, true, None)).is_none());
+    }
+
+    #[test]
+    fn a_note_whose_claims_mostly_no_longer_hold_is_dated_with_two_check_lines() {
+        let stale = |id: i64, since: &str| {
+            let mut c = check(
+                id,
+                "path",
+                "stale",
+                Some("missing"),
+                true,
+                Some(&format!("d{id}/ does not exist")),
+            );
+            c.since = Some(since.into());
+            c
+        };
+        let out = remembered(
+            &[note_with(vec![
+                stale(1, "2026-09-12"),
+                stale(2, "2026-09-03"),
+                stale(3, "2026-09-20"),
+                check(4, "path", "holds", Some("found"), true, None),
+                // Neither counts: an answer the agent gives, a reading this
+                // device cannot take.
+                check(5, "judged", "violated", Some("found"), false, None),
+                check(6, "port", "not_here", Some("unreachable"), true, None),
+            ])],
+            true,
+        );
+        assert_eq!(
+            out,
+            "crag remembers:\n  [crag/#42] a note\n      dated since 2026-09-03: 3 of 4 \
+             claims no longer hold — supersede it if you write a newer one\n      stale: \
+             claim 1 — d1/ does not exist · since 2026-09-12\n      stale: claim 2 — d2/ \
+             does not exist · since 2026-09-03\n"
+        );
+
+        // Half is enough; less than half is not.
+        let half = [
+            stale(1, "2026-09-12"),
+            check(2, "path", "holds", Some("found"), true, None),
+        ];
+        assert!(dated_line(&half).is_some());
+        let less = [
+            stale(1, "2026-09-12"),
+            check(2, "path", "holds", Some("found"), true, None),
+            check(3, "path", "holds", Some("found"), true, None),
+        ];
+        assert!(dated_line(&less).is_none());
+        // A claim crag never saw hold is not one that no longer holds.
+        let mut never = stale(1, "2026-09-12");
+        never.trusted = false;
+        assert!(dated_line(&[never]).is_none());
     }
 
     /// A loopback URL nothing listens on: bound, then released, so a connect

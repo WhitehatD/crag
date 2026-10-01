@@ -5,7 +5,6 @@
 //! than extracted from it: crag owns no model and never decides what a
 //! paragraph meant.
 
-pub mod due;
 pub mod embed;
 pub mod markup;
 
@@ -273,7 +272,7 @@ pub fn attach(
 
     // `replaces` is retire plus attach plus a lineage link, done as one call
     // because the common case is a question changing shape, not disappearing.
-    // Every lane of the replacement starts at baseline, because a new question
+    // Every lane of the replacement starts with no reading, because a new question
     // has no history behind it — and crag never asserts two questions are one.
     if let Some(old) = replaces {
         crate::store::record::retire_check(conn, old)?;
@@ -435,7 +434,7 @@ const STOPWORDS: &[&str] = &[
 /// that would leave nothing, in which case the unfiltered terms stand so a
 /// query made only of stopwords still searches. Distinct by lowercase form,
 /// first spelling kept.
-fn query_terms(query: &str) -> Vec<String> {
+pub fn query_terms(query: &str) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     for t in query
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')

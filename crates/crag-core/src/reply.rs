@@ -6,17 +6,16 @@
 
 pub use crate::verdict::{matches, verdict, Verdict};
 
-/// The three outcomes of the reader contract (THE-LOOP §4). Not a verdict:
-/// this says whether the attempt got an answer, never whether the answer is
-/// good.
+/// The three outcomes of one reading (THE-LOOP §4). Not a verdict: this says
+/// whether the attempt got an answer, never whether the answer is good.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     /// The read happened and something came back. An empty reply is still a
     /// reply — the thing was opened and said nothing matching.
-    Reply,
+    Found,
     /// Positive evidence of absence: the binding was reachable, the target is
     /// not there.
-    Absent,
+    Missing,
     /// No vantage. The repo is not on this device, the port refused, the
     /// reader faulted. A repo you do not have can never make a claim false
     /// here.
@@ -24,19 +23,24 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// `check_results.outcome` as stored: `found`, `missing`, `unreachable`.
     pub fn as_str(self) -> &'static str {
         match self {
-            Outcome::Reply => "REPLY",
-            Outcome::Absent => "ABSENT",
-            Outcome::Unreachable => "UNREACHABLE",
+            Outcome::Found => "found",
+            Outcome::Missing => "missing",
+            Outcome::Unreachable => "unreachable",
         }
     }
 
+    /// Reads the stored words, and for one release the uppercase ones
+    /// migration v9 (`vocabulary`) rewrites — `REPLY`, `ABSENT`,
+    /// `UNREACHABLE` — so a row an older engine writes into a migrated
+    /// ledger still parses.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "REPLY" => Some(Outcome::Reply),
-            "ABSENT" => Some(Outcome::Absent),
-            "UNREACHABLE" => Some(Outcome::Unreachable),
+            "found" | "REPLY" => Some(Outcome::Found),
+            "missing" | "ABSENT" => Some(Outcome::Missing),
+            "unreachable" | "UNREACHABLE" => Some(Outcome::Unreachable),
             _ => None,
         }
     }
@@ -54,12 +58,12 @@ pub struct Location {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckResult {
     pub outcome: Outcome,
-    /// `None` for ABSENT/UNREACHABLE — there is nothing to store. For REPLY it
-    /// is the verbatim (scrubbed, capped) text that came back.
+    /// `None` for `missing`/`unreachable` — there is nothing to store. For
+    /// `found` it is the verbatim (scrubbed, capped) text that came back.
     pub reply: Option<String>,
     /// The exact read that was attempted.
     pub receipt: String,
-    /// Machine-readable why, especially for ABSENT/UNREACHABLE.
+    /// Machine-readable why, especially for `missing`/`unreachable`.
     pub reason: String,
     pub duration_ms: u64,
     /// Reader-fault detail (timeout, OS refusal, bad pattern).
@@ -75,9 +79,9 @@ pub struct CheckResult {
 }
 
 impl CheckResult {
-    pub fn reply(reply: String, receipt: String, locations: Option<Vec<Location>>) -> Self {
+    pub fn found(reply: String, receipt: String, locations: Option<Vec<Location>>) -> Self {
         Self {
-            outcome: Outcome::Reply,
+            outcome: Outcome::Found,
             reply: Some(reply),
             receipt,
             reason: String::new(),
@@ -88,9 +92,9 @@ impl CheckResult {
         }
     }
 
-    pub fn absent(receipt: String, reason: &str) -> Self {
+    pub fn missing(receipt: String, reason: &str) -> Self {
         Self {
-            outcome: Outcome::Absent,
+            outcome: Outcome::Missing,
             reply: None,
             receipt,
             reason: reason.to_string(),
@@ -143,16 +147,16 @@ impl CheckResult {
             (Outcome::Unreachable, _) => {
                 format!("could not read here — {}: {}", self.receipt, self.reason)
             }
-            (Outcome::Absent, Some(path)) if kind != Kind::ConfigKey => {
+            (Outcome::Missing, Some(path)) if kind != Kind::ConfigKey => {
                 format!("{path} does not exist")
             }
-            (Outcome::Absent, Some(path)) => format!(
+            (Outcome::Missing, Some(path)) => format!(
                 "{}: {} in {path}",
                 spec.str("key").unwrap_or_default(),
                 self.reason
             ),
-            (Outcome::Absent, None) => format!("{}: {}", self.receipt, self.reason),
-            (Outcome::Reply, Some(path)) if kind == Kind::FileContains => {
+            (Outcome::Missing, None) => format!("{}: {}", self.receipt, self.reason),
+            (Outcome::Found, Some(path)) if kind == Kind::FileContains => {
                 match self
                     .reply
                     .as_deref()
@@ -166,7 +170,7 @@ impl CheckResult {
                     Some(r) => format!("found in {path}: {}", first_line(r)),
                 }
             }
-            (Outcome::Reply, _) => match self.reply.as_deref().map(str::trim) {
+            (Outcome::Found, _) => match self.reply.as_deref().map(str::trim) {
                 Some(r) if !r.is_empty() => format!("{} returned: {}", self.receipt, first_line(r)),
                 _ => format!("{} returned nothing", self.receipt),
             },
@@ -174,87 +178,47 @@ impl CheckResult {
     }
 }
 
-/// The six states (THE-LOOP §5) — the tree for one refresh ATTEMPT.
+/// How one reading compares with the reading before it in the same lane —
+/// THE-LOOP §5. Not a verdict: a reworded line that still matches is
+/// `changed` and still holds.
 ///
-/// **None of these is stored as a current state.** crag stores events and
-/// observations; a state is a view computed over them at read, so there is no
-/// `current_state` column to drift. The `state` recorded beside a result is
-/// what that one attempt was, which is an observation like any other.
-///
-/// Three are observations — baseline, same, different — and three are the
-/// reasons no observation was produced, each naming its boundary: capability
-/// ([`NeedsTheAgent`](State::Unanswered)), vantage
-/// ([`NotOnThisMachine`](State::NotHere)), address
-/// ([`Gone`](State::Gone)). Every branch of the tree ends in one of the six, so
-/// there is no seventh.
+/// Stored beside each result as what that one reading was; nothing stores a
+/// current state. A check with no reading yet has no state at all (`None`),
+/// never a fourth value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
-    /// The first time crag looked in this lane — either ever, or the first
-    /// look after an absence broke continuity. Named for what happened rather
-    /// than for what it produced: there is no earlier reply to compare
-    /// against, so this answer is not evidence of anything staying or moving.
-    FirstLook,
+    /// Nothing earlier to compare against: the lane's first reading, or the
+    /// first `found` after a `missing` or `unreachable` one — comparing
+    /// across that gap would assert a continuity nobody observed.
+    First,
+    /// The same outcome, and for `found` the same reply in canonical form.
     Same,
+    /// A different outcome, or for `found` a different reply.
     Changed,
-    /// No answer, because crag may not run a command or make a judgment. This
-    /// is the CAPABILITY boundary, and it clears when the agent answers.
-    ///
-    /// Never produced by [`derive_state`]: it is a delivery-time fact about a
-    /// check that was not run, and no result row is ever written for it.
-    Unanswered,
-    /// UNREACHABLE — could not look from here. The VANTAGE boundary; clears
-    /// when the binding is back in reach.
-    NotHere,
-    /// ABSENT — the binding was reached and the addressed thing was absent.
-    /// The ADDRESS boundary.
-    ///
-    /// An observation, never a retirement: crag has no basis for deciding an
-    /// absence is terminal. A gone check stays eligible and answers again the
-    /// moment its address does.
-    Gone,
 }
 
 impl State {
+    /// `check_results.state` as stored: `first`, `same`, `changed`.
     pub fn as_str(self) -> &'static str {
         match self {
-            State::FirstLook => "first_look",
+            State::First => "first",
             State::Same => "same",
             State::Changed => "changed",
-            State::Unanswered => "unanswered",
-            State::NotHere => "not_here",
-            State::Gone => "gone",
         }
     }
 
-    /// Reads the current vocabulary AND the one it replaced.
-    ///
-    /// The migration rewrites every stored `state` in one pass, so nothing in
-    /// a migrated ledger still says `baseline`. This still accepts the old
-    /// words because a ledger is not the only place they occur: a row read
-    /// mid-migration, if it is ever interrupted, would otherwise parse as
-    /// `None` and render as "unknown" — turning a real recorded answer into a
-    /// non-answer. Cheap to accept; the alternative failure is invisible.
+    /// Reads the stored words, and for one release the ones migration v9
+    /// (`vocabulary`) rewrites: `first_look` and `baseline` are `first`,
+    /// `different` is `changed`. `gone`, `not_here` and `unanswered` were
+    /// outcomes or the absence of a row, never a comparison; they parse as
+    /// `None`, which every reader treats as "no drift known".
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
-            "first_look" | "baseline" => State::FirstLook,
+            "first" | "first_look" | "baseline" => State::First,
             "same" => State::Same,
             "changed" | "different" => State::Changed,
-            "unanswered" | "needs_the_agent" => State::Unanswered,
-            "not_here" | "not_on_this_machine" => State::NotHere,
-            "gone" => State::Gone,
             _ => return None,
         })
-    }
-
-    /// Whether this state is put in front of the agent on its own.
-    ///
-    /// `same` is not surfaced because it is the promise being kept, and
-    /// `baseline` has nothing to compare. `not on this machine` and `gone` are
-    /// silent because neither is news about the world — one is news about this
-    /// vantage, the other is an address that will answer again when it comes
-    /// back.
-    pub fn is_surfaced(self) -> bool {
-        matches!(self, State::Changed | State::Unanswered)
     }
 }
 
@@ -294,36 +258,30 @@ pub struct PreviousResult {
     pub holds: Option<bool>,
 }
 
-/// §5 "The six states" — the tree for one refresh attempt.
+/// How a reading compares with `previous`, the reading before it in the SAME
+/// lane (`None` when the lane has none):
 ///
-/// `previous` is the previous result in the SAME lane, or `None` if this lane
-/// has never answered.
+/// * no previous reading — `first`
+/// * `found` after a `found` — `same` when the replies agree in canonical
+///   form, else `changed`
+/// * `found` after `missing` or `unreachable` — `first`: the epoch rule
+///   (§5 "an epoch is the stretch between absences")
+/// * `missing` or `unreachable` — `same` after the same outcome, else
+///   `changed`
 pub fn derive_state(
     outcome: Outcome,
     reply: Option<&str>,
     previous: Option<&PreviousResult>,
 ) -> State {
-    match outcome {
-        Outcome::Unreachable => return State::NotHere,
-        Outcome::Absent => return State::Gone,
-        Outcome::Reply => {}
-    }
-
-    // The epoch rule: the first REPLY after no history, or after a gone /
-    // not-on-this-machine attempt, is a baseline — never a `same`. Comparing
-    // across the gap would assert a continuity nobody observed (§5: "an epoch
-    // is the stretch between absences").
     let Some(previous) = previous else {
-        return State::FirstLook;
+        return State::First;
     };
-    if previous.outcome != Outcome::Reply {
-        return State::FirstLook;
-    }
-
-    if canonical(reply) == canonical(previous.reply.as_deref()) {
-        State::Same
-    } else {
-        State::Changed
+    match outcome {
+        Outcome::Found if previous.outcome != Outcome::Found => State::First,
+        Outcome::Found if canonical(reply) == canonical(previous.reply.as_deref()) => State::Same,
+        Outcome::Found => State::Changed,
+        _ if previous.outcome == outcome => State::Same,
+        _ => State::Changed,
     }
 }
 
@@ -346,61 +304,84 @@ mod tests {
     }
 
     #[test]
-    fn unreachable_and_absent_never_compare() {
-        let prev = PreviousResult {
-            outcome: Outcome::Reply,
+    fn missing_and_unreachable_compare_by_outcome_only() {
+        let found = PreviousResult {
+            outcome: Outcome::Found,
             reply: Some("x".into()),
             holds: None,
         };
+        let missing = PreviousResult {
+            outcome: Outcome::Missing,
+            reply: None,
+            holds: None,
+        };
         assert_eq!(
-            derive_state(Outcome::Unreachable, None, Some(&prev)),
-            State::NotHere
+            derive_state(Outcome::Unreachable, None, Some(&found)),
+            State::Changed
         );
         assert_eq!(
-            derive_state(Outcome::Absent, None, Some(&prev)),
-            State::Gone
+            derive_state(Outcome::Missing, None, Some(&found)),
+            State::Changed
         );
+        assert_eq!(
+            derive_state(Outcome::Missing, None, Some(&missing)),
+            State::Same
+        );
+        assert_eq!(derive_state(Outcome::Missing, None, None), State::First);
     }
 
     #[test]
-    fn first_answer_is_a_baseline_not_a_same() {
-        assert_eq!(
-            derive_state(Outcome::Reply, Some("x"), None),
-            State::FirstLook
-        );
+    fn the_stored_words_and_the_ones_v9_rewrites_both_parse() {
+        for (old, new) in [
+            ("REPLY", Outcome::Found),
+            ("ABSENT", Outcome::Missing),
+            ("UNREACHABLE", Outcome::Unreachable),
+        ] {
+            assert_eq!(Outcome::parse(old), Some(new));
+            assert_eq!(Outcome::parse(new.as_str()), Some(new));
+        }
+        assert_eq!(State::parse("first_look"), Some(State::First));
+        assert_eq!(State::parse("first"), Some(State::First));
+        assert_eq!(State::parse("gone"), None);
+        assert_eq!(State::parse("not_here"), None);
     }
 
     #[test]
-    fn first_reply_after_an_absence_is_a_baseline() {
+    fn the_first_reading_is_first_not_same() {
+        assert_eq!(derive_state(Outcome::Found, Some("x"), None), State::First);
+    }
+
+    #[test]
+    fn the_first_found_after_an_absence_is_first() {
         // The epoch rule. Even though the reply is byte-identical to the last
-        // REPLY, an absence happened in between and nobody observed continuity
+        // `found`, an absence happened in between and nobody observed continuity
         // across it.
-        for gap in [Outcome::Absent, Outcome::Unreachable] {
+        for gap in [Outcome::Missing, Outcome::Unreachable] {
             let prev = PreviousResult {
                 outcome: gap,
                 reply: None,
                 holds: None,
             };
             assert_eq!(
-                derive_state(Outcome::Reply, Some("x"), Some(&prev)),
-                State::FirstLook
+                derive_state(Outcome::Found, Some("x"), Some(&prev)),
+                State::First
             );
         }
     }
 
     #[test]
-    fn same_and_different_compare_canonical_forms() {
+    fn same_and_changed_compare_canonical_forms() {
         let prev = PreviousResult {
-            outcome: Outcome::Reply,
+            outcome: Outcome::Found,
             reply: Some("a\nb".into()),
             holds: None,
         };
         assert_eq!(
-            derive_state(Outcome::Reply, Some("a\r\nb"), Some(&prev)),
+            derive_state(Outcome::Found, Some("a\r\nb"), Some(&prev)),
             State::Same
         );
         assert_eq!(
-            derive_state(Outcome::Reply, Some("a\nc"), Some(&prev)),
+            derive_state(Outcome::Found, Some("a\nc"), Some(&prev)),
             State::Changed
         );
     }
@@ -415,16 +396,16 @@ mod tests {
         assert_ne!(canonical(Some("a\n")), canonical(Some("a")));
 
         let ends_with_newline = PreviousResult {
-            outcome: Outcome::Reply,
+            outcome: Outcome::Found,
             reply: Some("a\nb\n".into()),
             holds: None,
         };
         assert_eq!(
-            derive_state(Outcome::Reply, Some("a\nb\n\n\n"), Some(&ends_with_newline)),
+            derive_state(Outcome::Found, Some("a\nb\n\n\n"), Some(&ends_with_newline)),
             State::Same
         );
         assert_eq!(
-            derive_state(Outcome::Reply, Some("a\nb"), Some(&ends_with_newline)),
+            derive_state(Outcome::Found, Some("a\nb"), Some(&ends_with_newline)),
             State::Changed
         );
     }
@@ -434,11 +415,11 @@ mod tests {
         use crate::spec::{Kind, Spec};
         let contains = Spec(serde_json::json!({"path": "src/a.rs", "pattern": "fn x"}));
         assert_eq!(
-            CheckResult::reply(String::new(), "r".into(), None).gist(Kind::FileContains, &contains),
+            CheckResult::found(String::new(), "r".into(), None).gist(Kind::FileContains, &contains),
             r#"not found in src/a.rs: "fn x""#
         );
         assert_eq!(
-            CheckResult::reply(
+            CheckResult::found(
                 "fn x() {}
 more"
                     .into(),
@@ -449,18 +430,18 @@ more"
             "found in src/a.rs: fn x() {}"
         );
         assert_eq!(
-            CheckResult::absent("r".into(), "no such file or directory")
+            CheckResult::missing("r".into(), "no such file or directory")
                 .gist(Kind::FileContains, &contains),
             "src/a.rs does not exist"
         );
         let key = Spec(serde_json::json!({"path": "package.json", "key": "type"}));
         assert_eq!(
-            CheckResult::absent("r".into(), "key not present").gist(Kind::ConfigKey, &key),
+            CheckResult::missing("r".into(), "key not present").gist(Kind::ConfigKey, &key),
             "type: key not present in package.json"
         );
         let port = Spec(serde_json::json!({"host": "127.0.0.1", "port": 1}));
         assert_eq!(
-            CheckResult::reply("closed".into(), "port 127.0.0.1:1".into(), None)
+            CheckResult::found("closed".into(), "port 127.0.0.1:1".into(), None)
                 .gist(Kind::Port, &port),
             "port 127.0.0.1:1 returned: closed"
         );
@@ -473,12 +454,12 @@ more"
     #[test]
     fn an_empty_reply_is_a_reply_and_can_be_same() {
         let prev = PreviousResult {
-            outcome: Outcome::Reply,
+            outcome: Outcome::Found,
             reply: Some(String::new()),
             holds: None,
         };
         assert_eq!(
-            derive_state(Outcome::Reply, Some(""), Some(&prev)),
+            derive_state(Outcome::Found, Some(""), Some(&prev)),
             State::Same
         );
     }

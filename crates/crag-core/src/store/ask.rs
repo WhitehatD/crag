@@ -8,7 +8,7 @@
 //! is decided in one place and cannot drift between the callers.
 
 use crate::read::{self, ExecContext, ResolveRoot};
-use crate::reply::{CheckResult, State};
+use crate::reply::{CheckResult, PreviousResult};
 use crate::spec::is_local_read;
 use crate::store::record::{lane_for, record_result, Grade, Recorded, Session, World};
 use crate::store::{Check, Delivery, DeviceRoots, Latest, Store};
@@ -144,10 +144,17 @@ pub struct Standing {
     pub check_id: i64,
     pub label: String,
     pub kind: &'static str,
-    /// The derived state of the latest result in this device's lane, or
-    /// `needs_the_agent` for a kind crag cannot read that has no result yet.
-    pub state: &'static str,
-    /// The latest reply's first line, so a `different` can be read without a
+    /// `holds`, `stale`, `violated`, `unproven` or `not_here`, of the latest
+    /// reading shown ([`crate::verdict::verdict`]); `unproven` when there is
+    /// none.
+    pub verdict: &'static str,
+    /// The latest reading's outcome — `found`, `missing`, `unreachable` —
+    /// or `None` when nothing has been read or answered.
+    pub outcome: Option<&'static str>,
+    /// How the latest reading compares with the one before it — `first`,
+    /// `same`, `changed` — or `None` when there is no reading.
+    pub state: Option<&'static str>,
+    /// The latest reply's first line, so a change can be read without a
     /// second round trip.
     pub reply: Option<String>,
     pub ran_at: Option<String>,
@@ -158,6 +165,22 @@ pub struct Standing {
     /// The latest reading in one line — what was read and what came back.
     /// `None` when nothing has been read, and for a kind the agent answers.
     pub found: Option<String>,
+    /// The agent's stated conclusion with its latest answer, for a kind it
+    /// answers: `true` "it holds", `false` "it does not".
+    pub holds: Option<bool>,
+    /// The date (`YYYY-MM-DD`) the current run of readings that do not hold
+    /// began; `None` when the check holds or has no reading.
+    pub since: Option<String>,
+    /// The commit across which a `stale` claim stopped holding, when
+    /// [`crate::instruction::cause`] can attribute one.
+    pub cause: Option<StandingCause>,
+}
+
+/// A commit a claim stopped holding across.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StandingCause {
+    pub commit: String,
+    pub subject: String,
 }
 
 /// Every live check of one note with its latest state, freshest first for
@@ -228,33 +251,84 @@ fn deliver(
     let mut out = Vec::new();
     for d in store.delivery(source_id, device)? {
         let mut latest = d.latest.clone();
+        let mut recorded_lane = None;
         let mut trusted = d.check.trust == crate::store::record::TRUSTED;
         if is_local_read(d.check.kind, &d.check.spec) {
             if let Some(result) = ask(resolver, &d.check) {
                 let recorded = record(&d, &result)?;
                 trusted = recorded.trusted;
+                recorded_lane = Some(recorded.lane_id);
                 // A check with no lane before this answer is shown from the
                 // lane the answer minted.
                 if d.shown_lane.is_none_or(|l| l == recorded.lane_id) {
                     latest = Some(Latest {
-                        state: recorded.state.as_str(),
+                        outcome: result.outcome,
+                        state: Some(recorded.state),
                         reply: result.reply.clone(),
+                        holds: result.holds,
                         ran_at: recorded.ran_at,
                         found: Some(result.gist(d.check.kind, &d.check.spec)),
                     });
                 }
             }
         }
-        out.push(standing_of(&d.check, latest, trusted));
+        let lane = latest.as_ref().and(d.shown_lane.or(recorded_lane));
+        out.push(standing_of(
+            store, resolver, &d.check, latest, trusted, lane,
+        ));
     }
     Ok(out)
 }
 
-fn standing_of(check: &Check, latest: Option<Latest>, trusted: bool) -> Standing {
-    let (state, reply, ran_at, found) = match latest {
-        Some(l) => (l.state, l.reply, Some(l.ran_at), l.found),
-        None if check.kind.is_readable() => (State::FirstLook.as_str(), None, None, None),
-        None => (State::Unanswered.as_str(), None, None, None),
+/// One check's standing: its latest reading judged, and — when it does not
+/// hold — since when, and across which commit.
+fn standing_of(
+    store: &Store,
+    resolver: &CachedRoots<'_>,
+    check: &Check,
+    latest: Option<Latest>,
+    trusted: bool,
+    lane: Option<i64>,
+) -> Standing {
+    let verdict = crate::verdict::verdict(
+        check.kind,
+        &check.spec,
+        latest
+            .as_ref()
+            .map(|l| PreviousResult {
+                outcome: l.outcome,
+                reply: l.reply.clone(),
+                holds: l.holds,
+            })
+            .as_ref(),
+        latest.as_ref().and_then(|l| l.state),
+    );
+    use crate::verdict::Verdict;
+    let run = lane
+        .filter(|_| {
+            matches!(
+                verdict,
+                Verdict::Stale | Verdict::Violated | Verdict::NotHere
+            )
+        })
+        .and_then(|lane| store.non_holding_run(check, lane).ok().flatten());
+    let since = run
+        .as_ref()
+        .map(|r| r.since.chars().take(10).collect::<String>());
+    let cause = run
+        .as_ref()
+        .filter(|_| verdict == Verdict::Stale && trusted)
+        .and_then(|run| cause_of(resolver, check, run));
+    let (outcome, state, reply, ran_at, found, holds) = match latest {
+        Some(l) => (
+            Some(l.outcome.as_str()),
+            l.state.map(|s| s.as_str()),
+            l.reply,
+            Some(l.ran_at),
+            l.found,
+            l.holds,
+        ),
+        None => (None, None, None, None, None, None),
     };
     Standing {
         check_id: check.id,
@@ -263,6 +337,11 @@ fn standing_of(check: &Check, latest: Option<Latest>, trusted: bool) -> Standing
         claim: check.asks.clone(),
         trusted,
         found,
+        holds,
+        since,
+        cause,
+        verdict: verdict.as_str(),
+        outcome,
         state,
         reply: reply.map(|r| {
             r.lines()
@@ -273,6 +352,34 @@ fn standing_of(check: &Check, latest: Option<Latest>, trusted: bool) -> Standing
                 .collect()
         }),
         ran_at,
+    }
+}
+
+/// The commit a stale claim stopped holding across, for a check that reads a
+/// path in a repository this device has: the commit the claim last held at —
+/// the repository as it stood when the last holding reading was taken — is
+/// where the search starts ([`crate::instruction::cause::attribute`]).
+fn cause_of(
+    resolver: &CachedRoots<'_>,
+    check: &Check,
+    run: &crate::store::Run,
+) -> Option<StandingCause> {
+    use crate::instruction::cause::{attribute, commit_at, Cause};
+    let last_held = run.last_held.as_deref()?;
+    if !check.kind.reads_the_past() {
+        return None;
+    }
+    let root = resolver.root_for(check.spec.project()?)?;
+    let held_at = commit_at(&root, last_held)?;
+    match attribute(
+        &root,
+        check.kind,
+        &check.spec,
+        Some(&held_at),
+        Some(last_held),
+    ) {
+        Cause::Likely { commit, subject } => Some(StandingCause { commit, subject }),
+        _ => None,
     }
 }
 
@@ -378,36 +485,123 @@ mod tests {
         let first = ask_all(&bed, id);
         assert_eq!(first.len(), 1);
         assert_eq!(
-            first[0].state, "first_look",
-            "first delivery establishes the baseline"
+            (first[0].state, first[0].outcome, first[0].verdict),
+            (Some("first"), Some("found"), "holds"),
+            "the first delivery is the first reading"
         );
         assert!(first[0].reply.as_deref().unwrap().contains("loopback"));
 
         // Deliver again with the world unchanged: the promise is being kept.
-        assert_eq!(ask_all(&bed, id)[0].state, "same");
+        assert_eq!(ask_all(&bed, id)[0].state, Some("same"));
 
         // Now the world moves, and the very next delivery says so — not the
         // next scheduled sweep, not the next session.
         std::fs::write(&bed.file, "the daemon binds 0.0.0.0\n").unwrap();
         let after = ask_all(&bed, id);
-        // `different`, not `gone`: the file is right there and answered, it
-        // just answered nothing. `gone` is reserved for positive evidence of
-        // ABSENCE — the file itself not existing — and conflating the two
+        // `found`, not `missing`: the file is right there and answered, it
+        // just answered nothing. `missing` is reserved for positive evidence
+        // of absence — the file itself not existing — and conflating the two
         // would report an edit as a disappearance.
-        assert_eq!(after[0].state, "changed");
+        assert_eq!(
+            (after[0].state, after[0].outcome, after[0].verdict),
+            (Some("changed"), Some("found"), "stale")
+        );
 
         std::fs::remove_file(&bed.file).unwrap();
+        let gone = ask_all(&bed, id);
         assert_eq!(
-            ask_all(&bed, id)[0].state,
-            "gone",
+            (gone[0].state, gone[0].outcome, gone[0].verdict),
+            (Some("changed"), Some("missing"), "stale"),
             "now it is actually absent"
         );
 
-        // And back: the first reply after an absence is a BASELINE, never a
+        // And back: the first `found` after an absence is `first`, never
         // `same`. Comparing across the gap would assert a continuity nobody
         // observed.
         std::fs::write(&bed.file, "the daemon binds loopback only\n").unwrap();
-        assert_eq!(ask_all(&bed, id)[0].state, "first_look");
+        assert_eq!(ask_all(&bed, id)[0].state, Some("first"));
+    }
+
+    #[test]
+    fn a_stale_claim_carries_since_when_and_the_commit_it_stopped_holding_across() {
+        use std::process::Command;
+        let bed = bed("since-cause");
+        let repo = bed.dir.join("repo");
+        std::fs::create_dir_all(repo.join("bin")).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("bin/tool.js"), "x").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "add the tool"]);
+        let roots = bed.dir.join("roots.toml");
+        std::fs::write(
+            &roots,
+            format!(
+                "[roots]\nwidget = \"{}\"\n",
+                repo.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+
+        let conn = Connection::open(&bed.db).unwrap();
+        let id = save_note(
+            &conn,
+            "the tool is there",
+            Some("widget"),
+            "decision",
+            None,
+            None,
+        )
+        .unwrap();
+        let draft = CheckDraft {
+            claim: "bin/tool.js exists".into(),
+            kind: Kind::Path,
+            spec: Spec::parse(r#"{"path":"bin/tool.js"}"#).unwrap(),
+            label: None,
+            reads: Vec::new(),
+        };
+        crate::attach(&conn, id, &draft, &|_| Some(repo.clone()), None).unwrap();
+        drop(conn);
+
+        let deliver = || {
+            let store = Store::open_readonly(&bed.db).unwrap();
+            let conn = Connection::open(&bed.db).unwrap();
+            let resolver = CachedRoots::new(&store, DeviceRoots::load(Some(&roots)));
+            deliver_checks(&store, &conn, &resolver, "dev", id, &Session::default())
+                .unwrap()
+                .remove(0)
+        };
+        let held = deliver();
+        assert_eq!(
+            (held.verdict, held.since, held.cause),
+            ("holds", None, None)
+        );
+
+        // Commit times have whole-second resolution: keep the removal clear
+        // of the reading that saw the file there.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::remove_file(repo.join("bin/tool.js")).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "retire the tool"]);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        let stale = deliver();
+        assert_eq!((stale.verdict, stale.outcome), ("stale", Some("missing")));
+        assert_eq!(
+            stale.since.as_deref(),
+            stale.ran_at.as_deref().map(|t| &t[..10]),
+            "the run began with this reading"
+        );
+        let cause = stale.cause.expect("the removal is attributed");
+        assert_eq!(cause.subject, "retire the tool");
     }
 
     #[test]
@@ -462,7 +656,7 @@ mod tests {
         //
         // The host is RFC 5737 TEST-NET-1: another machine by every rule,
         // routable by none, so a delivery that wrongly asked it would record
-        // an UNREACHABLE result and fail the count below without reaching
+        // an `unreachable` result and fail the count below without reaching
         // anything. (It was loopback once; loopback is a local read now, and
         // the sibling test below covers it.)
         let port = 9;
@@ -493,11 +687,15 @@ mod tests {
 
         let delivered = ask_all(&bed, id);
         assert_eq!(delivered.len(), 1);
-        // `first_look` here is the "readable, no result yet" default a
-        // never-asked readable check renders as — it does NOT mean this
-        // delivery asked it. The result-count assertion below is what
-        // actually proves that.
-        assert_eq!(delivered[0].state, "first_look");
+        // Never read: no outcome, no state, and the verdict `unproven`.
+        assert_eq!(
+            (
+                delivered[0].outcome,
+                delivered[0].state,
+                delivered[0].verdict
+            ),
+            (None, None, "unproven")
+        );
         assert_eq!(delivered[0].reply, None);
 
         let n: i64 = Connection::open(&bed.db)
@@ -564,9 +762,7 @@ mod tests {
         let delivered = ask_all(&bed, id);
         server.join().unwrap();
         assert_eq!(delivered.len(), 1);
-        // `first_look` is also what a never-asked check renders as; the reply
-        // and the result count are what prove this delivery asked.
-        assert_eq!(delivered[0].state, "first_look");
+        assert_eq!(delivered[0].state, Some("first"));
         assert_eq!(delivered[0].reply.as_deref(), Some("status 200"));
 
         let n: i64 = Connection::open(&bed.db)
@@ -579,8 +775,8 @@ mod tests {
     #[test]
     fn every_delivery_appends_exactly_one_result_to_the_one_lane() {
         // Refresh-on-delivery must not mint a lane per delivery: that would
-        // restart the comparison at baseline every time and the state would
-        // never leave `baseline`.
+        // restart the comparison every time and the state would never leave
+        // `first`.
         let bed = bed("one-lane");
         let conn = Connection::open(&bed.db).unwrap();
         let id = save_note(&conn, "a note", Some("crag"), "decision", None, None).unwrap();
@@ -633,7 +829,11 @@ mod tests {
         let got = ask_all(&bed, id);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].kind, "command_output");
-        assert_eq!(got[0].state, "unanswered");
+        assert_eq!(
+            (got[0].outcome, got[0].state, got[0].verdict),
+            (None, None, "unproven"),
+            "never answered: no reading at all"
+        );
         assert!(got[0].reply.is_none());
         let n: i64 = Connection::open(&bed.db)
             .unwrap()
@@ -809,9 +1009,9 @@ mod tests {
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
         let first = deliver(&mut reads, &mut writes);
         assert_eq!(first.len(), 10);
-        assert!(first.iter().all(|s| s.state == "first_look"));
+        assert!(first.iter().all(|s| s.state == Some("first")));
         let second = deliver(&mut reads, &mut writes);
-        assert!(second.iter().all(|s| s.state == "same"), "{second:?}");
+        assert!(second.iter().all(|s| s.state == Some("same")), "{second:?}");
         eprintln!(
             "one delivery of 10 checks: {} reads, {} write-path statements",
             reads.len(),

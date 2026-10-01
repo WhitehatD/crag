@@ -492,7 +492,7 @@ struct CheckIn {
     #[serde(default)]
     reads: Vec<String>,
     /// A check this one retires — the question changed shape. Both stay
-    /// linked; the replacement starts at baseline.
+    /// linked; the replacement starts with no reading.
     #[serde(default)]
     replaces: Option<i64>,
 }
@@ -666,8 +666,8 @@ async fn save(
 }
 
 /// Record the birth reading of a check just admitted, and return its verdict
-/// with — when that verdict is not HOLDS — its `born_failing` entry:
-/// `{check_id, claim, found, exits}`.
+/// with — when that verdict is not `holds` — its `born_failing` entry:
+/// `{check_id, claim, verdict, found, exits}`.
 fn birth_record(
     app: &Engine,
     session: &Session,
@@ -694,6 +694,7 @@ fn birth_record(
         serde_json::json!({
             "check_id": check.id,
             "claim": check.asks,
+            "verdict": verdict.as_str(),
             "found": reading.gist(check.kind, &check.spec),
             "exits": born_failing_exits(origin, check.source_id, check.id),
         })
@@ -878,7 +879,7 @@ async fn report(
         Err(e) => return fail(e).into_response(),
     };
 
-    let result = crag_core::CheckResult::reply(
+    let result = crag_core::CheckResult::found(
         body.reply,
         format!("report(check_id={})", body.check_id),
         None,
@@ -898,7 +899,8 @@ async fn report(
     ) {
         Ok(r) => Json(serde_json::json!({
             "ok": true, "check_id": r.check_id, "lane_id": r.lane_id,
-            "seq": r.seq, "state": r.state.as_str(),
+            "seq": r.seq, "verdict": r.verdict.as_str(),
+            "outcome": r.outcome.as_str(), "state": r.state.as_str(),
         }))
         .into_response(),
         Err(e) => fail(e).into_response(),
@@ -913,7 +915,7 @@ struct RetireIn {
 /// Declare a check is no longer a question worth repeating.
 ///
 /// No reason, confidence or status — the call is the whole content. It makes no
-/// truth claim: not `gone`, not a verdict, not a correction. It means only that
+/// truth claim: not `stale`, not a verdict, not a correction. It means only that
 /// the intelligence decided this is no longer a question it wants asked again.
 /// History stays, in full, forever. The same for either origin: an
 /// instruction file's retired check is not admitted again when its line is
@@ -1005,7 +1007,7 @@ async fn reconcile(
         // Advanced LAST, and only if every check asked for this repo actually
         // got recorded. `ask_and_record` returns `Err` only on a DATABASE
         // failure while writing the answer — never on the check's own reader
-        // finding nothing, which is a normal `gone`/`different` outcome inside
+        // finding nothing, which is a normal `missing` or `stale` reading inside
         // `Ok(Some(_))`. A DB failure means this check was NOT recorded, so
         // advancing the watermark past it would retire the question that
         // triggered this reconcile in the first place without it ever having
@@ -1023,36 +1025,27 @@ async fn reconcile(
                 &session,
             ) {
                 Ok(Some(recorded)) => {
-                    // `same` is the promise being kept; `baseline` is a
-                    // question asked once with nothing to compare yet.
-                    // Neither is news — only what actually moved is worth a
-                    // hook printing into a transcript.
-                    if matches!(
-                        recorded.state,
-                        crag_core::State::Changed
-                            | crag_core::State::Gone
-                            | crag_core::State::NotHere
-                    ) {
+                    // Only a reading that moved is news: `same` is the
+                    // promise being kept, and `first` has nothing to compare.
+                    if recorded.state == crag_core::State::Changed {
                         news.push(serde_json::json!({
                             "check_id": check.id, "label": check.label,
+                            "claim": check.asks,
+                            "verdict": recorded.verdict.as_str(),
+                            "outcome": recorded.outcome.as_str(),
                             "state": recorded.state.as_str(),
+                            "found": recorded.found,
                         }));
                     }
                     // The file is refreshed on a wider set than the
-                    // transcript is: `reply.rs`'s epoch rule records a
-                    // returning address as `FirstLook`, not `Changed`, so a
-                    // target that was `Gone` (and rendered STALE) coming
-                    // back is silent in `news` but still has to clear STALE
-                    // from the file — otherwise the block can assert rot and
-                    // never retract it, waiting on a `/propose` that nothing
-                    // here would ever trigger.
-                    if matches!(
-                        recorded.state,
-                        crag_core::State::Changed
-                            | crag_core::State::Gone
-                            | crag_core::State::NotHere
-                            | crag_core::State::FirstLook
-                    ) {
+                    // transcript is: the epoch rule records a returning
+                    // address as `first`, not `changed`, so a target that
+                    // was `missing` (and rendered STALE) coming back is
+                    // silent in `news` but still has to clear STALE from the
+                    // file — otherwise the block can assert rot and never
+                    // retract it, waiting on a `/propose` that nothing here
+                    // would ever trigger.
+                    if recorded.state != crag_core::State::Same {
                         sources_to_refresh.insert(check.source_id);
                     }
                 }
@@ -1103,12 +1096,13 @@ async fn reconcile(
             sources_to_refresh.insert(a.source_id);
             // A broken rule is news only when crag trusts the check reads
             // its line — an unproven check is never a finding (§3).
-            let trusted = checks
-                .iter()
-                .any(|c| c.id == a.check_id && c.trust == "trusted");
+            let check = checks.iter().find(|c| c.id == a.check_id);
+            let trusted = check.is_some_and(|c| c.trust == "trusted");
             if trusted && a.verdict == crag_core::reply::Verdict::Violated {
                 broken.push(serde_json::json!({
-                    "check_id": a.check_id, "label": a.label, "reason": a.reason,
+                    "check_id": a.check_id, "label": a.label,
+                    "claim": check.map_or(a.label.as_str(), |c| c.asks.as_str()),
+                    "verdict": a.verdict.as_str(), "reason": a.reason,
                 }));
             }
         }
@@ -1930,12 +1924,14 @@ mod tests {
                 {
                     "check_id": ids[1],
                     "claim": "says 0.0.0.0",
+                    "verdict": "stale",
                     "found": format!("not found in {path}: \"0.0.0.0\""),
                     "exits": exits(ids[1]),
                 },
                 {
                     "check_id": ids[2],
                     "claim": "the old file is there",
+                    "verdict": "stale",
                     "found": format!("{missing} does not exist"),
                     "exits": exits(ids[2]),
                 },
@@ -2098,7 +2094,7 @@ mod tests {
         let Bed { app, file, .. } = bed("basic");
         let same_check = seeded_check(&app, &file, "still says loopback").await;
 
-        // First ask establishes the baseline — never news on its own.
+        // The first reading has nothing to compare — never news on its own.
         let first = post(
             &app,
             "/reconcile",
@@ -2141,6 +2137,8 @@ mod tests {
         assert_eq!(news.len(), 1, "{third}");
         assert_eq!(news[0]["check_id"].as_i64().unwrap(), same_check);
         assert_eq!(news[0]["state"].as_str().unwrap(), "changed");
+        assert_eq!(news[0]["outcome"].as_str().unwrap(), "found");
+        assert_eq!(news[0]["verdict"].as_str().unwrap(), "stale");
     }
 
     #[tokio::test]
@@ -2221,7 +2219,11 @@ mod tests {
         .await;
         let news = reconciled["news"].as_array().unwrap();
         assert_eq!(news.len(), 1, "{reconciled}");
-        assert_eq!(news[0]["state"].as_str().unwrap(), "gone");
+        assert_eq!(
+            (news[0]["verdict"].as_str(), news[0]["outcome"].as_str()),
+            (Some("stale"), Some("missing")),
+            "{reconciled}"
+        );
 
         let after_reconcile = std::fs::read_to_string(&agents_md).unwrap();
         assert!(
@@ -2231,7 +2233,7 @@ mod tests {
 
         // The tool comes back — a branch switch, a revert, anything that
         // makes the address answer again. `reply.rs`'s epoch rule records
-        // this as `FirstLook`, not `Changed`, because nothing was observed
+        // this as `first`, not `changed`, because nothing was observed
         // across the gap. `news` stays quiet (this is not a fact worth a
         // transcript line), but the file must still stop asserting rot that
         // is no longer true — a block frozen on STALE forever, waiting on a
@@ -2471,13 +2473,14 @@ mod tests {
         .await;
         assert!(resp["ok"].as_bool().unwrap(), "{resp}");
         let id = resp["admitted"][0]["check_id"].as_i64().unwrap();
-        assert_eq!(resp["admitted"][0]["verdict"], "changed");
+        assert_eq!(resp["admitted"][0]["verdict"], "stale");
         assert!(resp.get("uncorroborated").is_none(), "{resp}");
         assert_eq!(
             resp["born_failing"],
             serde_json::json!([{
                 "check_id": id,
                 "claim": "AGENTS.md has a heading # Nowhere",
+                "verdict": "stale",
                 "found": "not found in AGENTS.md: \"# Nowhere\"",
                 "exits": format!(
                     "fix the check: propose the section again with the check corrected \
@@ -3220,8 +3223,8 @@ mod tests {
 
     #[tokio::test]
     async fn recall_by_check_id_reports_a_freshly_admitted_checks_corroboration() {
-        // A check whose target is still fine reads FirstLook, not Same or
-        // Changed -- there is nothing yet to compare it against -- so its
+        // A check whose target is still fine reads `first`, not `same` or
+        // `changed` -- there is nothing yet to compare it against -- so its
         // GROUP is correctly unproven even once corroboration has earned it
         // trust. Trust answers "did this rule ever hold"; group answers
         // "does the live read agree with something", and a first-ever read
@@ -3294,7 +3297,7 @@ mod tests {
     async fn recall_by_check_id_reports_stale_for_a_corroborated_rule_whose_target_rotted() {
         // The real product moment: a rule that was true when written, and
         // is now provably not -- the target is gone in the SAME snapshot
-        // /propose reads, so Outcome::Absent needs no prior comparison at
+        // /propose reads, so Outcome::Missing needs no prior comparison at
         // all (unlike a match, Gone is unconditional) and the check is
         // simultaneously trusted (it held at the commit) and stale (it does
         // not hold now).

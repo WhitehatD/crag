@@ -426,7 +426,7 @@ pub fn answer_session(conn: &Connection, project: &str, session: &str, spec: &Sp
     };
     let (held, why) = rule.evaluate(&calls);
     let verdict = if held { "holds" } else { "violated" };
-    CheckResult::reply(
+    CheckResult::found(
         format!("{verdict}\n{why}"),
         receipt_for(session, calls.len()),
         None,

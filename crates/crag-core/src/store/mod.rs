@@ -8,7 +8,6 @@ pub mod ask;
 pub mod record;
 pub mod schema;
 
-use crate::recall::due::Attempt;
 use crate::reply::{Outcome, PreviousResult, State};
 use crate::spec::{Kind, Spec};
 use anyhow::{Context, Result};
@@ -55,6 +54,18 @@ pub struct Lane {
     pub device_id: String,
 }
 
+/// How many readings [`Store::non_holding_run`] walks back at most.
+const RUN_WALK: i64 = 1000;
+
+/// A stretch of readings that did not hold, ending at the latest one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    /// `ran_at` of the oldest reading of the stretch.
+    pub since: String,
+    /// `ran_at` of the newest reading before it that held, if any did.
+    pub last_held: Option<String>,
+}
+
 /// One check as a delivery of its source finds it.
 #[derive(Debug, Clone)]
 pub struct Delivery {
@@ -70,9 +81,13 @@ pub struct Delivery {
 /// The latest result in one lane, as delivered beside its check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Latest {
-    /// The stored state, or `"unknown"` when it no longer parses.
-    pub state: &'static str,
+    pub outcome: Outcome,
+    /// How it compares with the reading before it; `None` when the stored
+    /// word no longer parses.
+    pub state: Option<State>,
     pub reply: Option<String>,
+    /// The agent's stated conclusion, for an answer that carried one.
+    pub holds: Option<bool>,
     pub ran_at: String,
     /// What was read and what came back, in one line
     /// ([`crate::reply::CheckResult::gist`]); `None` for an answer the agent
@@ -129,7 +144,7 @@ pub fn latest_result(conn: &Connection, lane_id: i64) -> Result<Option<PreviousR
 fn delivery_sql() -> String {
     format!(
         "SELECT {CHECK_COLUMNS_OF_C},
-                l.id, r.state, r.reply, r.ran_at, r.outcome, r.receipt_json
+                l.id, r.state, r.reply, r.ran_at, r.outcome, r.receipt_json, r.holds
            FROM checks c
            LEFT JOIN check_lanes l
              ON l.id = COALESCE(
@@ -315,19 +330,26 @@ impl Store {
             let ran_at: Option<String> = r.get(CheckRow::WIDTH + 3)?;
             let outcome: Option<String> = r.get(CheckRow::WIDTH + 4)?;
             let receipt: Option<String> = r.get(CheckRow::WIDTH + 5)?;
-            Ok((check, shown_lane, state, reply, ran_at, outcome, receipt))
+            let holds: Option<bool> = r.get(CheckRow::WIDTH + 6)?;
+            Ok((
+                check, shown_lane, state, reply, ran_at, outcome, receipt, holds,
+            ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (check, shown_lane, state, reply, ran_at, outcome, receipt) = row?;
+            let (check, shown_lane, state, reply, ran_at, outcome, receipt, holds) = row?;
             let Some(check) = check.parse() else {
                 continue;
             };
-            let latest = match (state, ran_at) {
-                (Some(state), Some(ran_at)) => Some(Latest {
-                    state: State::parse(&state).map_or("unknown", State::as_str),
+            // A row whose outcome no longer parses is shown as no reading
+            // rather than guessed at.
+            let latest = match (outcome.as_deref().and_then(Outcome::parse), ran_at) {
+                (Some(parsed), Some(ran_at)) => Some(Latest {
+                    outcome: parsed,
+                    state: state.as_deref().and_then(State::parse),
                     found: stored_gist(&check, outcome.as_deref(), &reply, receipt.as_deref()),
                     reply,
+                    holds,
                     ran_at,
                 }),
                 _ => None,
@@ -449,6 +471,60 @@ impl Store {
         Ok(None)
     }
 
+    /// The run of readings that do not hold which the lane's latest reading
+    /// ends, or `None` when it holds (or the lane has no reading): where the
+    /// run began, and when the claim last held before it.
+    ///
+    /// Walks readings newest first, each judged by [`crate::reply::verdict`]
+    /// against its own drift, and stops at the first that holds. A claim that
+    /// never held has `last_held: None` and its run begins at its first
+    /// reading. At most [`RUN_WALK`] readings are walked: a longer run is
+    /// dated by the oldest one seen.
+    pub fn non_holding_run(&self, check: &Check, lane_id: i64) -> Result<Option<Run>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT outcome, reply, state, ran_at, holds FROM check_results
+              WHERE check_lane_id = ?1 ORDER BY seq DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![lane_id, RUN_WALK], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<bool>>(4)?,
+            ))
+        })?;
+        let mut since: Option<String> = None;
+        for row in rows {
+            let (outcome, reply, state, ran_at, holds) = row?;
+            let Some(outcome) = Outcome::parse(&outcome) else {
+                continue;
+            };
+            let reading = PreviousResult {
+                outcome,
+                reply,
+                holds,
+            };
+            let verdict = crate::verdict::verdict(
+                check.kind,
+                &check.spec,
+                Some(&reading),
+                State::parse(&state),
+            );
+            if verdict == crate::verdict::Verdict::Holds {
+                return Ok(since.map(|since| Run {
+                    since,
+                    last_held: Some(ran_at),
+                }));
+            }
+            since = Some(ran_at);
+        }
+        Ok(since.map(|since| Run {
+            since,
+            last_held: None,
+        }))
+    }
+
     /// Count of every result ever recorded in a lane.
     pub fn result_count(&self, lane_id: i64) -> Result<i64> {
         Ok(self.conn.query_row(
@@ -467,24 +543,6 @@ impl Store {
         )?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
-    /// Every attempt recorded in a lane, NEWEST FIRST — the history the derived
-    /// views read. Nothing here is a stored state: each row is what one attempt
-    /// was, and the occasions are computed over the sequence at read.
-    pub fn lane_history(&self, lane_id: i64) -> Result<Vec<Attempt>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT state FROM check_results WHERE check_lane_id = ?1 ORDER BY seq DESC",
-        )?;
-        let rows = stmt.query_map([lane_id], |r| r.get::<_, String>(0))?;
-        Ok(rows
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .iter()
-            // A row whose state no longer parses is dropped rather than
-            // guessed at: inventing a state would put a fact into a run
-            // length that nothing ever observed.
-            .filter_map(|s| State::parse(s).map(|state| Attempt { state }))
-            .collect())
     }
 
     /// The most recently seen working directories for a project, newest first.
@@ -579,7 +637,7 @@ impl Store {
 /// Map a stored cwd string to a real directory on THIS filesystem, or `None`.
 ///
 /// The device check is the whole point: a path that does not resolve here means
-/// UNREACHABLE, and a check bound to it must stay silent rather than report an
+/// `unreachable`, and a check bound to it must stay silent rather than report an
 /// absence it has no standing to report.
 pub fn normalize_root(raw: &str) -> Option<PathBuf> {
     let s = raw.trim();
@@ -751,7 +809,7 @@ mod tests {
     fn insert_result(conn: &Connection, lane: i64, seq: i64, state: &str, reply: &str) {
         conn.execute(
             "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)
-             VALUES (?1, ?2, 'present', ?3, ?4, 'measured', ?5)",
+             VALUES (?1, ?2, 'found', ?3, ?4, 'measured', ?5)",
             rusqlite::params![lane, seq, reply, state, format!("t{seq}")],
         )
         .unwrap();
@@ -768,12 +826,12 @@ mod tests {
         insert_check(&write, 2, "another source", false);
 
         let l_here = insert_lane(&write, here, "dev");
-        insert_result(&write, l_here, 1, "baseline", "first");
+        insert_result(&write, l_here, 1, "first", "first");
         insert_result(&write, l_here, 2, "same", "second");
         let l_away = insert_lane(&write, away, "other");
-        insert_result(&write, l_away, 1, "baseline", "theirs");
+        insert_result(&write, l_away, 1, "first", "theirs");
         let l_both_other = insert_lane(&write, both, "other");
-        insert_result(&write, l_both_other, 1, "baseline", "other device");
+        insert_result(&write, l_both_other, 1, "first", "other device");
         let l_both_here = insert_lane(&write, both, "dev");
         insert_result(&write, l_both_here, 1, "changed", "this device");
 
@@ -793,7 +851,7 @@ mod tests {
                 latest.reply.as_deref(),
                 latest.ran_at.as_str()
             ),
-            ("same", Some("second"), "t2"),
+            (Some(State::Same), Some("second"), "t2"),
             "the highest seq of the lane"
         );
 
@@ -807,7 +865,59 @@ mod tests {
         // On both: shown from this device's lane, not the other device's.
         assert_ne!(l_both_other, l_both_here);
         assert_eq!(by(both).shown_lane, Some(l_both_here));
-        assert_eq!(by(both).latest.clone().unwrap().state, "changed");
+        assert_eq!(by(both).latest.clone().unwrap().state, Some(State::Changed));
+    }
+
+    #[test]
+    fn a_run_of_readings_that_do_not_hold_is_dated_by_its_oldest_and_its_last_holder() {
+        let (db, write) = ledger("run");
+        let check = insert_check(&write, 1, "c", false);
+        let lane = insert_lane(&write, check, "dev");
+        let results = [
+            (1, "found", "x here"),
+            (2, "found", "x here"),
+            (3, "found", ""),
+            (4, "missing", ""),
+            (5, "found", ""),
+        ];
+        for (seq, outcome, reply) in results {
+            write
+                .execute(
+                    "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)
+                     VALUES (?1, ?2, ?3, ?4, 'same', 'measured', ?5)",
+                    rusqlite::params![lane, seq, outcome, reply, format!("t{seq}")],
+                )
+                .unwrap();
+        }
+        let store = Store::open_readonly(&db).unwrap();
+        // The claim reads `x` in a file: rows 1-2 hold, 3-5 do not.
+        let mut c = store.live_checks_for(1).unwrap().remove(0);
+        c.kind = Kind::FileContains;
+        c.spec = Spec(serde_json::json!({"path": "a", "pattern": "x"}));
+        assert_eq!(
+            store.non_holding_run(&c, lane).unwrap(),
+            Some(Run {
+                since: "t3".into(),
+                last_held: Some("t2".into())
+            })
+        );
+        // A claim that never held is dated by its first reading.
+        write
+            .execute("UPDATE check_results SET reply = '' WHERE seq < 3", [])
+            .unwrap();
+        assert_eq!(
+            store.non_holding_run(&c, lane).unwrap(),
+            Some(Run {
+                since: "t1".into(),
+                last_held: None
+            })
+        );
+        // A latest reading that holds has no run; a lane with no reading none.
+        write
+            .execute("UPDATE check_results SET reply = 'x' WHERE seq = 5", [])
+            .unwrap();
+        assert_eq!(store.non_holding_run(&c, lane).unwrap(), None);
+        assert_eq!(store.non_holding_run(&c, lane + 1).unwrap(), None);
     }
 
     #[test]
