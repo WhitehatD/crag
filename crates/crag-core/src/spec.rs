@@ -268,8 +268,8 @@ pub fn is_loopback_host(host: &str) -> bool {
 /// This is the split behind refresh-on-delivery: a local read refreshes on
 /// EVERY delivery with no floor, no batch and no interval, because opening a
 /// file or a loopback socket is not expensive and bothers nobody else. A
-/// remote one refreshes on its own published cadence — session start and an
-/// explicit recall — because it is, and does.
+/// remote one is asked by the daemon's remote sweep, on its own cadence,
+/// because it is, and does.
 ///
 /// `port` and `http` are local exactly when their host is loopback
 /// ([`is_loopback_host`]). A spec that names no host, or a URL with none, is
@@ -287,7 +287,7 @@ pub fn is_local_read(kind: Kind, spec: &Spec) -> bool {
 /// A remote read is never asked on delivery. Delivery runs on every user
 /// turn, and a network read on every turn costs someone else's latency and
 /// rate limit and writes into someone else's audit log; delivery sites filter
-/// to `is_local_read`.
+/// to `is_local_read`, and the daemon's remote sweep asks these instead.
 pub fn is_remote_read(kind: Kind, spec: &Spec) -> bool {
     kind.opens_a_socket() && !is_local_read(kind, spec)
 }

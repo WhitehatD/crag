@@ -151,6 +151,7 @@ pub fn serve(
     let app = router(engine.clone());
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
+        tokio::spawn(remote_sweeps(engine.clone()));
         if let Some(models) = models {
             tokio::spawn(semantic_start(engine, models));
         }
@@ -317,6 +318,93 @@ async fn semantic_start(app: App, models: PathBuf) {
             started.elapsed().as_secs()
         );
     }
+}
+
+/// How long after boot the first remote sweep runs.
+const REMOTE_FIRST_SWEEP: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long between remote sweeps after the first.
+const REMOTE_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+/// How long a sweep waits for one remote check before it moves on.
+const REMOTE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The live checks a remote sweep asks: every one whose read crosses to
+/// another host ([`crag_core::spec::is_remote_read`]) — `http` and `port`
+/// checks whose host is not this device's loopback.
+fn remote_checks(store: &Store) -> Result<Vec<crag_core::store::Check>> {
+    Ok(store
+        .live_checks()?
+        .into_iter()
+        .filter(|c| crag_core::spec::is_remote_read(c.kind, &c.spec))
+        .collect())
+}
+
+/// Ask every remote check on a cadence: [`REMOTE_FIRST_SWEEP`] after boot,
+/// then every [`REMOTE_SWEEP_EVERY`].
+///
+/// Delivery never asks a remote check (it runs on every user turn, and a
+/// network read there costs another host's latency and rate limit), so this
+/// is the one place remote checks are asked.
+async fn remote_sweeps(app: App) {
+    tokio::time::sleep(REMOTE_FIRST_SWEEP).await;
+    loop {
+        sweep_remote(&app).await;
+        tokio::time::sleep(REMOTE_SWEEP_EVERY).await;
+    }
+}
+
+/// One sweep: the remote checks one at a time, each through
+/// `ask_and_record_locked` on a blocking thread, so the network read holds
+/// no lock and only the record takes the write mutex. The sweep waits at most
+/// [`REMOTE_READ_WAIT`] for each; a read still running then finishes on its
+/// own thread and records when it does. Prints one line with the counts.
+async fn sweep_remote(app: &App) {
+    let started = std::time::Instant::now();
+    let listed = {
+        let app = app.clone();
+        tokio::task::spawn_blocking(move || remote_checks(&Store::open_readonly(&app.db)?)).await
+    };
+    let checks = match listed {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            eprintln!("crag: remote sweep could not list checks: {e:#}");
+            return;
+        }
+        Err(e) => {
+            eprintln!("crag: remote sweep could not list checks: {e}");
+            return;
+        }
+    };
+    let (mut recorded, mut late, mut failed) = (0usize, 0usize, 0usize);
+    for check in &checks {
+        let (app2, check) = (app.clone(), check.clone());
+        let asked = tokio::task::spawn_blocking(move || -> Result<bool> {
+            let store = Store::open_readonly(&app2.db)?;
+            let resolver =
+                crag_core::CachedRoots::new(&store, DeviceRoots::load(app2.roots.as_deref()));
+            let answered = crag_core::ask_and_record_locked(
+                &store,
+                &app2.write,
+                &resolver,
+                &app2.device,
+                &check,
+                &Session::default(),
+            )?;
+            Ok(answered.is_some())
+        });
+        match tokio::time::timeout(REMOTE_READ_WAIT, asked).await {
+            Ok(Ok(Ok(true))) => recorded += 1,
+            Ok(Ok(Ok(false))) => {}
+            Ok(Ok(Err(_)) | Err(_)) => failed += 1,
+            Err(_) => late += 1,
+        }
+    }
+    eprintln!(
+        "crag: remote sweep — {} remote check(s): {recorded} recorded, {late} still reading \
+         after {} s, {failed} failed, in {} s",
+        checks.len(),
+        REMOTE_READ_WAIT.as_secs(),
+        started.elapsed().as_secs()
+    );
 }
 
 /// The vector for `text`, computed off the async workers — or `None` when no
@@ -3643,5 +3731,55 @@ crag · 0 rules
         .await;
         assert_eq!(r["ranking"], "fts+embed", "{r}");
         assert!(r["hits"].as_array().unwrap().is_empty(), "{r}");
+    }
+
+    #[tokio::test]
+    async fn a_remote_sweep_picks_live_remote_reads_and_nothing_else() {
+        let Bed { app, file, db } = bed("sweep-select");
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "what the sweep may and may not ask",
+                "project": "crag",
+                "checks": [
+                    { "claim": "the site answers", "kind": "http",
+                      "spec": { "url": "https://example.invalid/health" } },
+                    { "claim": "the database host listens", "kind": "port",
+                      "spec": { "host": "db.example.invalid", "port": 5432 } },
+                    { "claim": "the local daemon answers", "kind": "http",
+                      "spec": { "url": "http://127.0.0.1:1/health" } },
+                    { "claim": "the local port is open", "kind": "port",
+                      "spec": { "host": "localhost", "port": 1 } },
+                    { "claim": "the file says loopback", "kind": "file_contains",
+                      "spec": { "path": file.to_string_lossy().replace('\\', "/"),
+                                "pattern": "loopback" } },
+                    { "claim": "the retired site answers", "kind": "http",
+                      "spec": { "url": "https://retired.example.invalid/" } },
+                ],
+            }),
+        )
+        .await;
+        let ids: Vec<i64> = saved["accepted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 6, "{saved}");
+        let retired = post(&app, "/retire", serde_json::json!({ "check_id": ids[5] })).await;
+        assert!(retired["ok"].as_bool().unwrap(), "{retired}");
+
+        let store = Store::open_readonly(&db).unwrap();
+        let picked: Vec<i64> = remote_checks(&store)
+            .unwrap()
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(
+            picked,
+            vec![ids[0], ids[1]],
+            "the two live checks that cross to another host, in id order"
+        );
     }
 }
