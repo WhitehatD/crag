@@ -7,7 +7,7 @@
 //! delete one on a laptop.
 
 use anyhow::{Context, Result};
-use crag_core::manifest::{self, Finding};
+use crag_core::instruction::manifest::{self, Finding};
 use std::path::{Path, PathBuf};
 
 pub fn run(argv: &[String]) -> Result<i32> {

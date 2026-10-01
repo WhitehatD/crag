@@ -973,7 +973,8 @@ fn write_status_block(
                 crag_core::Origin::Ledger => return None,
             };
             let project = src.project?;
-            let snapshot = crag_core::status::snapshot(store, source_id, device).ok()?;
+            let snapshot =
+                crag_core::instruction::status::snapshot(store, source_id, device).ok()?;
             Some((project, path, snapshot))
         })()
     };
@@ -988,7 +989,7 @@ fn write_status_block(
         let read = std::fs::read_to_string(&full).ok()?;
         // The slow part — attributing stale checks to a commit — runs
         // against the file as read.
-        let entries = snapshot.entries(&crag_core::status::FileView {
+        let entries = snapshot.entries(&crag_core::instruction::status::FileView {
             root: &root,
             text: &read,
         });
@@ -1000,9 +1001,9 @@ fn write_status_block(
         let current = std::fs::read_to_string(&full).ok()?;
         let next = snapshot.place(&current, &entries, &checked[..16], &head);
         if next != current {
-            crag_core::status::write_atomic(&full, &next).ok()?;
+            crag_core::instruction::status::write_atomic(&full, &next).ok()?;
         }
-        crag_core::manifest::write(&root, &snapshot, &path, &next).ok()
+        crag_core::instruction::manifest::write(&root, &snapshot, &path, &next).ok()
     })()
     .is_some()
 }
@@ -1082,14 +1083,14 @@ async fn propose(
     // Only a file the listing would find is proposed, and crag writes a
     // block into what it proposes: anything else is refused before a byte
     // is read.
-    let full = match crag_core::scan::instruction_file(&root, path) {
+    let full = match crag_core::instruction::instruction_file(&root, path) {
         Ok(f) => f,
         Err(why) => return fail(why).into_response(),
     };
     let Ok(text) = std::fs::read_to_string(&full) else {
         return fail(format!("cannot read {path}")).into_response();
     };
-    let Some(section) = crag_core::section::split(&text)
+    let Some(section) = crag_core::instruction::section::split(&text)
         .into_iter()
         .find(|s| s.hash == section_hash)
     else {
@@ -1100,22 +1101,22 @@ async fn propose(
         .into_response();
     };
 
-    let answered: std::collections::BTreeMap<usize, crag_core::propose::LineVerdict> = body
-        .verdicts
-        .iter()
-        .map(|v| {
-            let verdict = if !v.checks.is_empty() {
-                crag_core::propose::LineVerdict::Checks(v.checks.len())
-            } else if v.ambiguous.is_some() {
-                crag_core::propose::LineVerdict::Ambiguous
-            } else {
-                crag_core::propose::LineVerdict::Skip
-            };
-            (v.line, verdict)
-        })
-        .collect();
+    let answered: std::collections::BTreeMap<usize, crag_core::instruction::propose::LineVerdict> =
+        body.verdicts
+            .iter()
+            .map(|v| {
+                let verdict = if !v.checks.is_empty() {
+                    crag_core::instruction::propose::LineVerdict::Checks(v.checks.len())
+                } else if v.ambiguous.is_some() {
+                    crag_core::instruction::propose::LineVerdict::Ambiguous
+                } else {
+                    crag_core::instruction::propose::LineVerdict::Skip
+                };
+                (v.line, verdict)
+            })
+            .collect();
 
-    let missing = crag_core::propose::missing_lines(&section.lines, &answered);
+    let missing = crag_core::instruction::propose::missing_lines(&section.lines, &answered);
     if !missing.is_empty() {
         return Json(serde_json::json!({
             "ok": false,
@@ -1168,7 +1169,7 @@ async fn propose(
             };
             let spec =
                 crag_core::recall::stamp_project(draft.kind, draft.spec, Some(&body.project));
-            proposed.push(crag_core::propose::Proposed {
+            proposed.push(crag_core::instruction::propose::Proposed {
                 expect: spec.expect(),
                 claim: draft.claim,
                 kind: draft.kind,
@@ -1187,7 +1188,7 @@ async fn propose(
     // retired only when no section of the file states it any more
     // (`site::settle`). The write lock is released before any check is
     // read, because reading takes it again for its own record step.
-    let all_sections = crag_core::section::split(&text);
+    let all_sections = crag_core::instruction::section::split(&text);
     let (source_id, admit_results, kept, retired, ignored, rejected_lines) = {
         let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
         let source_id = match crag_core::source::find_or_create_repo(&conn, &body.project, path) {
@@ -1197,8 +1198,8 @@ async fn propose(
         let identities = |checks: Vec<crag_core::store::Check>| {
             checks
                 .into_iter()
-                .map(|c| crag_core::propose::Existing {
-                    content_id: crag_core::propose::check_id(
+                .map(|c| crag_core::instruction::propose::Existing {
+                    content_id: crag_core::instruction::propose::check_id(
                         &c.asks,
                         c.kind,
                         &c.spec,
@@ -1221,21 +1222,24 @@ async fn propose(
         let lines_of: std::collections::HashMap<String, Vec<usize>> = proposed
             .iter()
             .map(|p| {
-                let id = crag_core::propose::check_id(&p.claim, p.kind, &p.spec, p.expect);
+                let id =
+                    crag_core::instruction::propose::check_id(&p.claim, p.kind, &p.spec, p.expect);
                 (id, p.line)
             })
             .fold(Default::default(), |mut m, (id, line)| {
                 m.entry(id).or_default().push(line);
                 m
             });
-        let outcome = crag_core::propose::reconcile(existing, retired_before, proposed);
+        let outcome =
+            crag_core::instruction::propose::reconcile(existing, retired_before, proposed);
         let resolve = |p: &str| roots.resolve(&store, p);
 
         let mut stated: Vec<(i64, usize)> = Vec::new();
         let mut admit_results = Vec::new();
         let mut rejected_lines = Vec::new();
         for p in outcome.admitted {
-            let id_key = crag_core::propose::check_id(&p.claim, p.kind, &p.spec, p.expect);
+            let id_key =
+                crag_core::instruction::propose::check_id(&p.claim, p.kind, &p.spec, p.expect);
             let (kind, spec, line) = (p.kind, p.spec.clone(), p.line);
             let draft = CheckDraft {
                 claim: p.claim,
@@ -1260,16 +1264,18 @@ async fn propose(
             }
         }
         for (id, p) in &outcome.kept {
-            let id_key = crag_core::propose::check_id(&p.claim, p.kind, &p.spec, p.expect);
+            let id_key =
+                crag_core::instruction::propose::check_id(&p.claim, p.kind, &p.spec, p.expect);
             for &l in lines_of.get(&id_key).into_iter().flatten() {
                 stated.push((*id, l));
             }
         }
 
         let result = (|| -> anyhow::Result<Vec<i64>> {
-            let touched = crag_core::site::stated_in(&conn, source_id, &section.hash)?;
-            crag_core::site::restate(&conn, source_id, &section, &text, &stated)?;
-            let gone = crag_core::site::settle(&conn, source_id, &all_sections, &touched)?;
+            let touched = crag_core::instruction::site::stated_in(&conn, source_id, &section.hash)?;
+            crag_core::instruction::site::restate(&conn, source_id, &section, &text, &stated)?;
+            let gone =
+                crag_core::instruction::site::settle(&conn, source_id, &all_sections, &touched)?;
             let mut retired = Vec::new();
             for id in gone {
                 if crag_core::store::record::retire_check(&conn, id)? {
@@ -1344,17 +1350,22 @@ async fn propose(
         let Some(rule_line) = text.lines().nth(line.saturating_sub(1)) else {
             continue;
         };
-        let finding = crag_core::corroborate::corroborate(&root, path, rule_line, kind, &spec);
-        if let crag_core::corroborate::Corroboration::DidNotHoldThen { found, .. } = &finding {
+        let finding =
+            crag_core::instruction::corroborate::corroborate(&root, path, rule_line, kind, &spec);
+        if let crag_core::instruction::corroborate::Corroboration::DidNotHoldThen {
+            found, ..
+        } = &finding
+        {
             uncorroborated
                 .push(serde_json::json!({ "check_id": id, "line": line, "found": found }));
         }
         let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = crag_core::corroborate::record(&conn, id, &finding);
+        let _ = crag_core::instruction::corroborate::record(&conn, id, &finding);
     }
 
     let block_written = write_status_block(&store, &app.write, &roots, &app.device, source_id);
-    let extracted = crag_core::site::extracted(store.conn(), source_id).unwrap_or_default();
+    let extracted =
+        crag_core::instruction::site::extracted(store.conn(), source_id).unwrap_or_default();
     let remaining: Vec<&str> = all_sections
         .iter()
         .filter(|s| !extracted.contains(&s.hash))
@@ -1416,7 +1427,7 @@ fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
             std::fs::read_to_string(root.join(path))
                 .ok()
                 .and_then(|text| {
-                    crag_core::status::current_lines(&store, check.source_id, &text)
+                    crag_core::instruction::status::current_lines(&store, check.source_id, &text)
                         .ok()?
                         .remove(&check.id)
                 })
@@ -1424,7 +1435,7 @@ fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
         _ => None,
     };
 
-    let entry = match crag_core::status::entry_for(
+    let entry = match crag_core::instruction::status::entry_for(
         &store,
         check,
         &app.device,
@@ -1434,7 +1445,7 @@ fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
         Ok(e) => e,
         Err(e) => return fail(e).into_response(),
     };
-    let group = crag_core::status::group_of(&entry);
+    let group = crag_core::instruction::status::group_of(&entry);
     let site = match source.origin {
         crag_core::Origin::Repo => serde_json::json!({
             "path": source.path.unwrap_or_default(), "lines": line.unwrap_or_default()
@@ -1456,7 +1467,7 @@ fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
         "note": entry.note,
         "trust": check.trust,
     });
-    if let Some(c) = crag_core::corroborate::stored(store.conn(), check.id) {
+    if let Some(c) = crag_core::instruction::corroborate::stored(store.conn(), check.id) {
         out["corroboration"] = serde_json::json!({
             "outcome": c.outcome(),
             "commit": c.commit(),
@@ -1483,9 +1494,9 @@ fn list_sections(
     project: &str,
     only: Option<&str>,
 ) -> axum::response::Response {
-    let found = crag_core::scan::scan(root);
+    let found = crag_core::instruction::scan(root);
     if let Some(path) = only {
-        if let Err(why) = crag_core::scan::instruction_file(root, path) {
+        if let Err(why) = crag_core::instruction::instruction_file(root, path) {
             return fail(why).into_response();
         }
         if !found.iter().any(|f| f.path == path) {
@@ -1498,7 +1509,9 @@ fn list_sections(
         .filter(|f| only.is_none_or(|p| f.path == p))
         .map(|f| {
             let extracted = crag_core::source::find_repo(store.conn(), project, &f.path)
-                .and_then(|source| crag_core::site::extracted(store.conn(), source).ok())
+                .and_then(|source| {
+                    crag_core::instruction::site::extracted(store.conn(), source).ok()
+                })
                 .unwrap_or_default();
             let sections: Vec<serde_json::Value> = f
                 .sections
@@ -2639,13 +2652,15 @@ mod tests {
         // What is on disk is exactly the file as it was with the block
         // placed into it — what a direct write of the same text leaves.
         let after = std::fs::read_to_string(&agents_md).unwrap();
-        let start = after.find(crag_core::status::START).unwrap() + crag_core::status::START.len();
-        let end = after.find(crag_core::status::END).unwrap();
+        let start = after.find(crag_core::instruction::status::START).unwrap()
+            + crag_core::instruction::status::START.len();
+        let end = after.find(crag_core::instruction::status::END).unwrap();
         assert_eq!(
             after,
-            crag_core::status::upsert(&before, after[start..end].trim_matches('\n'))
+            crag_core::instruction::status::upsert(&before, after[start..end].trim_matches('\n'))
         );
-        let manifest = std::fs::read_to_string(repo.join(crag_core::manifest::PATH)).unwrap();
+        let manifest =
+            std::fs::read_to_string(repo.join(crag_core::instruction::manifest::PATH)).unwrap();
         assert!(manifest.contains("# One"), "{manifest}");
     }
 

@@ -15,24 +15,17 @@
 //! * it never weighs anything: every verdict is the table in THE-LOOP §3
 
 pub mod author;
-pub mod cause;
-pub mod corroborate;
 pub mod identity;
-pub mod manifest;
+pub mod instruction;
 pub mod markup;
 pub mod paths;
-pub mod propose;
 pub mod prune;
 pub mod read;
 pub mod recall;
 pub mod reply;
-pub mod scan;
-pub mod section;
 pub mod sighting;
-pub mod site;
 pub mod source;
 pub mod spec;
-pub mod status;
 pub mod store;
 pub mod trigger;
 

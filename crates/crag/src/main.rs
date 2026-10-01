@@ -848,15 +848,15 @@ fn accept(argv: &[String]) -> Result<()> {
 
     let mut accepted = 0usize;
     for id in ids {
-        match crag_core::corroborate::accept(&conn, id)? {
-            crag_core::corroborate::Acceptance::Accepted { at } => {
+        match crag_core::instruction::corroborate::accept(&conn, id)? {
+            crag_core::instruction::corroborate::Acceptance::Accepted { at } => {
                 accepted += 1;
                 println!("#{id:<5} accepted — trusted by acceptance on {}", &at[..10]);
             }
-            crag_core::corroborate::Acceptance::NoSuchCheck => {
+            crag_core::instruction::corroborate::Acceptance::NoSuchCheck => {
                 println!("#{id:<5} refused — no check has this id");
             }
-            crag_core::corroborate::Acceptance::Retired { at } => {
+            crag_core::instruction::corroborate::Acceptance::Retired { at } => {
                 println!(
                     "#{id:<5} refused — retired on {}, no longer asked",
                     &at[..at.len().min(10)]
@@ -882,7 +882,7 @@ fn checks_stated_in(
         return Ok(None);
     };
     let sited: std::collections::HashSet<i64> =
-        crag_core::site::sites_for_source(store.conn(), source)?
+        crag_core::instruction::site::sites_for_source(store.conn(), source)?
             .into_iter()
             .map(|s| s.check_id)
             .collect();
@@ -2282,8 +2282,9 @@ mod tests {
             None,
         )
         .unwrap();
-        let section = &crag_core::section::split(FILE)[0];
-        crag_core::site::restate(&conn, note, section, FILE, &[(a, 2), (b, 3)]).unwrap();
+        let section = &crag_core::instruction::section::split(FILE)[0];
+        crag_core::instruction::site::restate(&conn, note, section, FILE, &[(a, 2), (b, 3)])
+            .unwrap();
         let elsewhere = seed_check(&conn);
         (db, a, b, elsewhere)
     }
@@ -2318,8 +2319,11 @@ mod tests {
 
         assert_eq!(trust_of(&db, a), "trusted");
         assert_ne!(trust_of(&db, b), "trusted", "retired: refused, continued");
-        let stored =
-            crag_core::corroborate::stored(&rusqlite::Connection::open(&db).unwrap(), a).unwrap();
+        let stored = crag_core::instruction::corroborate::stored(
+            &rusqlite::Connection::open(&db).unwrap(),
+            a,
+        )
+        .unwrap();
         assert!(stored.describe().starts_with("trusted by acceptance on 20"));
         assert_eq!(stored.outcome(), "accepted");
     }

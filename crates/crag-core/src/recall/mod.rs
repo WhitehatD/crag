@@ -170,7 +170,8 @@ pub fn attach(
     // keeps its history — instead of starting a parallel one. A replacement
     // is always a new check: it retires the one it names.
     if replaces.is_none() {
-        let id = crate::propose::check_id(&draft.claim, draft.kind, &spec, spec.expect());
+        let id =
+            crate::instruction::propose::check_id(&draft.claim, draft.kind, &spec, spec.expect());
         let mut stmt = conn.prepare(
             "SELECT id, asks, kind, spec_json FROM checks
               WHERE insight_id = ?1 AND retired_at IS NULL AND kind = ?2",
@@ -185,8 +186,9 @@ pub fn attach(
             })?
             .filter_map(std::result::Result::ok)
             .find(|(_, asks, spec_json)| {
-                crate::spec::Spec::parse(spec_json)
-                    .is_ok_and(|s| crate::propose::check_id(asks, draft.kind, &s, s.expect()) == id)
+                crate::spec::Spec::parse(spec_json).is_ok_and(|s| {
+                    crate::instruction::propose::check_id(asks, draft.kind, &s, s.expect()) == id
+                })
             });
         if let Some((existing_id, _, _)) = existing {
             return Ok(existing_id);

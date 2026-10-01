@@ -12,7 +12,7 @@
 //! its sites remains, and retires only when a complete extraction of the file
 //! as it stands no longer states it anywhere.
 
-use crate::section::Section;
+use crate::instruction::section::Section;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
@@ -207,7 +207,7 @@ pub fn stated_in(conn: &Connection, source_id: i64, hash: &str) -> Result<HashSe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::section::split;
+    use crate::instruction::section::split;
 
     fn site(check_id: i64, section: &Section, offset: usize, text: &str) -> Site {
         Site {

@@ -11,7 +11,15 @@
 //! would extract into hundreds of checks nobody asked for. These four are the
 //! files the harnesses themselves load.
 
-use crate::section::{self, Section};
+pub mod cause;
+pub mod corroborate;
+pub mod manifest;
+pub mod propose;
+pub mod section;
+pub mod site;
+pub mod status;
+
+use crate::instruction::section::Section;
 use std::path::{Path, PathBuf};
 
 /// The files an agent is handed before it does anything, in the spelling each

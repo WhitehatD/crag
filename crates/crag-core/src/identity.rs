@@ -154,7 +154,7 @@ pub fn lane_binding(project_root: Option<&Path>) -> String {
 /// whatever else `.crag/.gitignore` says.
 ///
 /// The lane token is per checkout and never committed; `checks.json` is what
-/// CI reads (see [`crate::manifest`]) and must be. A project's own lines are
+/// CI reads (see [`crate::instruction::manifest`]) and must be. A project's own lines are
 /// kept, in its own line endings, except an ignore-everything `*`, which
 /// would hide `checks.json`. The two lines crag needs are kept last, so the
 /// negation outranks any broader rule above it. The project's top-level

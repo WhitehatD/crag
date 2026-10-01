@@ -261,7 +261,7 @@ pub struct FileView<'a> {
 pub struct Snapshot {
     pub source_id: i64,
     /// Every site of every live check of the source.
-    pub sites: Vec<crate::site::Site>,
+    pub sites: Vec<crate::instruction::site::Site>,
     /// Each live check with what its entry is computed from, in id order.
     pub checks: Vec<Recorded>,
 }
@@ -272,7 +272,7 @@ pub struct Recorded {
     pub check: crate::store::Check,
     /// The latest reading on this device, with its drift state.
     pub latest: Option<(crate::reply::PreviousResult, crate::reply::State)>,
-    pub corroboration: Option<crate::corroborate::Corroboration>,
+    pub corroboration: Option<crate::instruction::corroborate::Corroboration>,
     /// For a judged check: when it was last answered, on any device.
     pub answered_at: Option<String>,
     /// For a trusted stale check that reads a path: when this device last
@@ -318,7 +318,7 @@ impl Recorded {
         Ok(Self {
             check: check.clone(),
             latest,
-            corroboration: crate::corroborate::stored(store.conn(), check.id),
+            corroboration: crate::instruction::corroborate::stored(store.conn(), check.id),
             answered_at,
             held_after,
         })
@@ -331,7 +331,7 @@ pub fn snapshot(
     source_id: i64,
     device: &str,
 ) -> anyhow::Result<Snapshot> {
-    let sites = crate::site::sites_for_source(store.conn(), source_id)?;
+    let sites = crate::instruction::site::sites_for_source(store.conn(), source_id)?;
     let checks = store
         .live_checks_for(source_id)?
         .iter()
@@ -347,14 +347,14 @@ pub fn snapshot(
 impl Snapshot {
     /// Every line each live check is stated on in `text`.
     pub fn current_lines(&self, text: &str) -> std::collections::HashMap<i64, Vec<usize>> {
-        let sections = crate::section::split(text);
-        crate::site::current_lines(&self.sites, &sections, text)
+        let sections = crate::instruction::section::split(text);
+        crate::instruction::site::current_lines(&self.sites, &sections, text)
     }
 
     /// The entries the block reports for `file`.
     ///
     /// Only checks the file states as it stands are reported: each check's
-    /// line is re-resolved from its sites ([`crate::site::current_lines`]),
+    /// line is re-resolved from its sites ([`crate::instruction::site::current_lines`]),
     /// and a check whose line is no longer in the file is left out — it
     /// points at nothing a reader could find, and retires at the next
     /// complete extraction.
@@ -431,9 +431,11 @@ pub fn current_lines(
     source_id: i64,
     text: &str,
 ) -> anyhow::Result<std::collections::HashMap<i64, Vec<usize>>> {
-    let sites = crate::site::sites_for_source(store.conn(), source_id)?;
-    let sections = crate::section::split(text);
-    Ok(crate::site::current_lines(&sites, &sections, text))
+    let sites = crate::instruction::site::sites_for_source(store.conn(), source_id)?;
+    let sections = crate::instruction::section::split(text);
+    Ok(crate::instruction::site::current_lines(
+        &sites, &sections, text,
+    ))
 }
 
 /// One check's entry — the unit [`Snapshot::entries`] repeats and `explain`
@@ -490,9 +492,10 @@ fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry 
         // §6: an unproven line says what Corroborate found when the rule was
         // written, when it found the rule did not hold then.
         match corroboration {
-            Some(crate::corroborate::Corroboration::DidNotHoldThen { found: then, .. }) => {
-                Some(format!("did not hold when the line was written: {then}"))
-            }
+            Some(crate::instruction::corroborate::Corroboration::DidNotHoldThen {
+                found: then,
+                ..
+            }) => Some(format!("did not hold when the line was written: {then}")),
             _ => None,
         }
     } else if matches!(verdict, Verdict::Gone | Verdict::Changed) {
@@ -502,14 +505,14 @@ fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry 
             "changed"
         };
         let cause = match root {
-            Some(root) if check.kind.reads_a_path() => crate::cause::attribute(
+            Some(root) if check.kind.reads_a_path() => crate::instruction::cause::attribute(
                 root,
                 check.kind,
                 &check.spec,
                 corroboration.as_ref().and_then(|c| c.commit()),
                 r.held_after.as_deref(),
             ),
-            _ => crate::cause::Cause::Unknown,
+            _ => crate::instruction::cause::Cause::Unknown,
         };
         Some(cause.label(what))
     } else {
@@ -880,8 +883,8 @@ block
         };
         let check =
             crate::recall::attach(&conn, note, &draft, Some("dev"), &|_| None, None).unwrap();
-        let section = &crate::section::split(FILE)[0];
-        crate::site::restate(&conn, note, section, FILE, &[(check, 2)]).unwrap();
+        let section = &crate::instruction::section::split(FILE)[0];
+        crate::instruction::site::restate(&conn, note, section, FILE, &[(check, 2)]).unwrap();
 
         let store = crate::store::Store::open_readonly(&db).unwrap();
         let resolver = crate::CachedRoots::new(&store, crate::store::DeviceRoots::load(None));
@@ -1008,7 +1011,7 @@ the daemon binds loopback only
         let store = crate::store::Store::open_readonly(&db).unwrap();
         let check = store.live_checks_for(note).unwrap()[0].id;
         let conn = rusqlite::Connection::open(&db).unwrap();
-        crate::corroborate::accept(&conn, check).unwrap();
+        crate::instruction::corroborate::accept(&conn, check).unwrap();
 
         let store = crate::store::Store::open_readonly(&db).unwrap();
         let entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
@@ -1016,7 +1019,7 @@ the daemon binds loopback only
         assert_eq!(group_of(&entries[0]), Group::Hidden, "holds, and trusted");
         let block = render(&entries, "20:52", "abc1234");
         assert!(!block.contains("UNPROVEN"), "{block}");
-        assert!(crate::corroborate::stored(&conn, check)
+        assert!(crate::instruction::corroborate::stored(&conn, check)
             .unwrap()
             .describe()
             .starts_with("trusted by acceptance on "),);
@@ -1044,8 +1047,9 @@ the daemon binds loopback only
         };
         let check =
             crate::recall::attach(&conn, note, &draft, Some("dev"), &|_| None, None).unwrap();
-        let section = &crate::section::split(JUDGED_FILE)[0];
-        crate::site::restate(&conn, note, section, JUDGED_FILE, &[(check, 2)]).unwrap();
+        let section = &crate::instruction::section::split(JUDGED_FILE)[0];
+        crate::instruction::site::restate(&conn, note, section, JUDGED_FILE, &[(check, 2)])
+            .unwrap();
         let lane = crate::lane_for(
             &conn,
             check,

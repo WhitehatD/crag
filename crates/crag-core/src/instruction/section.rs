@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn appending_the_status_block_leaves_every_sections_hash_unchanged() {
         let before = "# One\nalpha\n\n## Two\nbeta";
-        let after = crate::status::upsert(before, "crag · 0 rules");
+        let after = crate::instruction::status::upsert(before, "crag · 0 rules");
         let (a, b) = (split(before), split(&after));
         assert_eq!(a.len(), b.len());
         for (x, y) in a.iter().zip(&b) {

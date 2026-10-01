@@ -146,7 +146,7 @@ pub enum LineVerdict {
 
 /// THE-LOOP §5: "crag counts; a section of forty lines needs forty verdicts
 /// or it is returned incomplete." The lines named come from
-/// [`crate::section::Section::lines`] — the lines an agent was actually
+/// [`crate::instruction::section::Section::lines`] — the lines an agent was actually
 /// shown after the status block was excised — never from `start_line..
 /// end_line`, which would demand a verdict on a line nobody was asked about.
 pub fn missing_lines(
