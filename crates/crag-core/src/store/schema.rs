@@ -49,6 +49,7 @@ const MIGRATIONS: &[Migration] = &[
     ),
     (7, "lane_is_check_x_device", lane_is_check_x_device),
     (8, "sightings_errored", sightings_errored),
+    (9, "vocabulary", vocabulary),
 ];
 
 /// How often a hook of each (harness, event) printed `crag: <event> hook
@@ -61,6 +62,70 @@ fn sightings_errored(conn: &Connection) -> Result<()> {
         "errored",
         "INTEGER NOT NULL DEFAULT 0",
     )
+}
+
+/// One vocabulary for what a reading was ([`Outcome`]) and how it compares
+/// with the one before it ([`crate::reply::State`]).
+///
+/// `outcome`: `REPLY` → `found`, `ABSENT` → `missing`, `UNREACHABLE` →
+/// `unreachable`.
+///
+/// `state` is derived again for every row whose outcome parses, lane by lane
+/// in `seq` order, through the same [`derive_state`] a live append uses — so
+/// `first_look` becomes `first`, and the old `gone` and `not_here`, which
+/// restated the outcome, become `changed` or `same` against the row before.
+/// No row was ever written as `unanswered` (that word named a check with no
+/// row); one that says so is derived like any other. A row whose outcome does
+/// not parse keeps a translated state (`first_look`/`baseline` → `first`,
+/// `different`/`gone`/`not_here`/`unanswered` → `changed`) and is never the
+/// predecessor of the row after it.
+fn vocabulary(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "UPDATE check_results SET outcome = CASE outcome
+             WHEN 'REPLY' THEN 'found'
+             WHEN 'ABSENT' THEN 'missing'
+             ELSE 'unreachable' END
+          WHERE outcome IN ('REPLY', 'ABSENT', 'UNREACHABLE');",
+    )?;
+    let rows: Vec<(i64, i64, String, Option<String>, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, check_lane_id, outcome, reply, state FROM check_results
+              ORDER BY check_lane_id, seq",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut set = conn.prepare("UPDATE check_results SET state = ?1 WHERE id = ?2")?;
+    let mut lane = None;
+    let mut previous: Option<PreviousResult> = None;
+    for (id, lane_id, outcome, reply, stored) in rows {
+        if lane != Some(lane_id) {
+            lane = Some(lane_id);
+            previous = None;
+        }
+        let state = match Outcome::parse(&outcome) {
+            Some(outcome) => {
+                let state = derive_state(outcome, reply.as_deref(), previous.as_ref());
+                previous = Some(PreviousResult {
+                    outcome,
+                    reply,
+                    holds: None,
+                });
+                state.as_str()
+            }
+            None => match stored.as_str() {
+                "first" | "first_look" | "baseline" => "first",
+                "same" => "same",
+                _ => "changed",
+            },
+        };
+        if state != stored {
+            set.execute(params![state, id])?;
+        }
+    }
+    Ok(())
 }
 
 /// Every row of `insights` is a source with an origin. A note is a `ledger`
@@ -1089,6 +1154,25 @@ mod tests {
                                     GROUP BY check_id, device_id HAVING COUNT(*) > 1)",
             "SELECT COUNT(*) FROM check_results WHERE grade = 'witnessed'",
         ];
+        let vocabulary = |conn: &Connection| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT outcome, state, COUNT(*) FROM check_results
+                      GROUP BY outcome, state ORDER BY outcome, state",
+                )
+                .unwrap();
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        eprintln!("outcome × state before: {:?}", vocabulary(&conn));
         let lanes_before = lanes.map(|q| count(&conn, q));
         for (q, n) in lanes.iter().zip(lanes_before) {
             eprintln!("before  {n:>8}  {q}");
@@ -1118,6 +1202,7 @@ mod tests {
         for (q, n) in queries.iter().zip(after) {
             eprintln!("after   {n:>8}  {q}");
         }
+        eprintln!("outcome × state after:  {:?}", vocabulary(&conn));
         let lanes_after = lanes.map(|q| count(&conn, q));
         for (q, n) in lanes.iter().zip(lanes_after) {
             eprintln!("after   {n:>8}  {q}");
@@ -1336,7 +1421,7 @@ mod tests {
         assert_eq!(
             lane_rows(&conn, 100),
             vec![
-                (1, 1, "A".into(), "first_look".into()),
+                (1, 1, "A".into(), "first".into()),
                 (2, 2, "A".into(), "same".into()),
                 (3, 3, "A".into(), "same".into()),
                 // Compared against row 3, its true predecessor.
@@ -1347,7 +1432,7 @@ mod tests {
         );
         assert_eq!(
             lane_rows(&conn, 101),
-            vec![(6, 1, "A".into(), "first_look".into())]
+            vec![(6, 1, "A".into(), "first".into())]
         );
         assert_eq!(
             count(
@@ -1389,8 +1474,8 @@ mod tests {
         assert_eq!(rows.len(), 5);
         assert_eq!(
             rows[1],
-            (2, 2, "A".into(), "first_look".into()),
-            "stored state kept"
+            (2, 2, "A".into(), "first".into()),
+            "stored state kept, in the current word"
         );
         assert_eq!(
             rows[2].3, "same",
@@ -1480,6 +1565,78 @@ mod tests {
             count(&conn, "SELECT COUNT(*) FROM check_results"),
             results,
             "results are read, never written"
+        );
+    }
+
+    fn outcome_state(conn: &Connection, lane: i64) -> Vec<(String, String)> {
+        conn.prepare(
+            "SELECT outcome, state FROM check_results WHERE check_lane_id = ?1 ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([lane], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn the_vocabulary_migration_rewrites_outcomes_and_derives_every_state_again() {
+        let conn = version_zero_ledger();
+        let before: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 < 9).collect();
+        migrate(&conn, &before).unwrap();
+        conn.execute_batch(
+            "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)
+             VALUES (1, 1, 'REPLY', 'a', 'first_look', 'measured', 't1'),
+                    (1, 2, 'ABSENT', NULL, 'gone', 'measured', 't2'),
+                    (1, 3, 'ABSENT', NULL, 'gone', 'measured', 't3'),
+                    (1, 4, 'UNREACHABLE', NULL, 'not_here', 'measured', 't4'),
+                    (1, 5, 'REPLY', 'a', 'first_look', 'measured', 't5'),
+                    (1, 6, 'REPLY', 'b', 'changed', 'measured', 't6'),
+                    (2, 1, 'UNREACHABLE', NULL, 'not_here', 'measured', 't1'),
+                    (2, 2, 'REPLY', 'x', 'unanswered', 'reported', 't2'),
+                    (2, 3, 'REPLY', 'x', 'same', 'reported', 't3'),
+                    (3, 1, 'present', 'p', 'gone', 'measured', 't1');",
+        )
+        .unwrap();
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), latest());
+        let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            outcome_state(&conn, 1),
+            pairs(&[
+                ("found", "first"),
+                ("missing", "changed"),
+                ("missing", "same"),
+                ("unreachable", "changed"),
+                ("found", "first"),
+                ("found", "changed"),
+            ])
+        );
+        assert_eq!(
+            outcome_state(&conn, 2),
+            pairs(&[
+                ("unreachable", "first"),
+                ("found", "first"),
+                ("found", "same")
+            ])
+        );
+        assert_eq!(
+            outcome_state(&conn, 3),
+            pairs(&[("present", "changed")]),
+            "an outcome that does not parse keeps a translated state"
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM check_results
+                  WHERE outcome IN ('REPLY', 'ABSENT', 'UNREACHABLE')
+                     OR state NOT IN ('first', 'same', 'changed')"
+            ),
+            0
         );
     }
 

@@ -10,30 +10,46 @@ use crate::reply::{canonical, Outcome, PreviousResult, State};
 /// Whether the claim holds — THE-LOOP §3's first question, as opposed to
 /// [`State`], which answers only whether the world looks the same as the last
 /// time it was read. The two are independent: a file whose matching line was
-/// reworded is `Changed` as a state and still `Holds` as a verdict.
+/// reworded is `changed` as a state and still `holds` as a verdict.
+///
+/// These five are the only words a person is shown about a check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Holds,
+    /// The claim no longer describes the world: its target is missing, or
+    /// is there without what the claim says — the file without the pattern,
+    /// the key with another value, the port closed. Which of the two is
+    /// [`stale_detail`] of the reading's outcome.
+    Stale,
+    /// A prohibition whose forbidden thing is there, a session rule broken,
+    /// or an answer that says the claim does not hold.
     Violated,
-    /// Found, but not what the claim says — the file exists without the
-    /// pattern, the key has a different value, the port is closed.
-    Changed,
-    Gone,
-    NotHere,
     /// Nothing has been read yet on this device.
     Unproven,
+    /// The latest reading was `unreachable`: this device cannot look.
+    NotHere,
 }
 
 impl Verdict {
     pub fn as_str(self) -> &'static str {
         match self {
             Verdict::Holds => "holds",
+            Verdict::Stale => "stale",
             Verdict::Violated => "violated",
-            Verdict::Changed => "changed",
-            Verdict::Gone => "gone",
-            Verdict::NotHere => "not_here",
             Verdict::Unproven => "unproven",
+            Verdict::NotHere => "not_here",
         }
+    }
+}
+
+/// What a `stale` verdict's reading found, for a renderer that names it:
+/// `gone` when the target was `missing`, `changed` when it was found without
+/// what the claim says.
+pub fn stale_detail(outcome: Outcome) -> &'static str {
+    if outcome == Outcome::Missing {
+        "gone"
+    } else {
+        "changed"
     }
 }
 
@@ -87,22 +103,22 @@ pub fn matches(
 /// THE-LOOP §3's table, a pure function of the latest reading and the
 /// claim's polarity:
 ///
-/// | reader returned | `present` | `absent` |
+/// | reading           | `present`  | `absent`   |
 /// |---|---|---|
-/// | found, matches    | HOLDS   | VIOLATED |
-/// | found, no match   | CHANGED | HOLDS    |
-/// | missing           | GONE    | HOLDS    |
-/// | unreachable       | NOT HERE | NOT HERE |
+/// | found, matches    | `holds`    | `violated` |
+/// | found, no match   | `stale`    | `holds`    |
+/// | missing           | `stale`    | `holds`    |
+/// | unreachable       | `not_here` | `not_here` |
 ///
-/// `None` — nothing read on this device yet — is `Unproven`: no reading, no
+/// `None` — nothing read on this device yet — is `unproven`: no reading, no
 /// verdict.
 ///
-/// A `session` rule that did not hold is VIOLATED, never CHANGED: its reply
+/// A `session` rule that did not hold is `violated`, never `stale`: its reply
 /// is about what an agent did, not about a target that may have been
 /// reworded, so a miss is a broken rule and never a stale line.
 ///
 /// A `command_output` or `judged` answer that carries `holds` is decided by
-/// it, never by drift: under `present` true is HOLDS and false VIOLATED;
+/// it, never by drift: under `present` true is `holds` and false `violated`;
 /// under `absent` the two swap. Without `holds` the drift rule in
 /// [`matches`] decides, as it did before `holds` existed.
 pub fn verdict(
@@ -118,9 +134,9 @@ pub fn verdict(
     let present = spec.expect() == Expect::Present;
     match latest.outcome {
         Outcome::Unreachable => Verdict::NotHere,
-        Outcome::Absent if present => Verdict::Gone,
-        Outcome::Absent => Verdict::Holds,
-        Outcome::Reply => {
+        Outcome::Missing if present => Verdict::Stale,
+        Outcome::Missing => Verdict::Holds,
+        Outcome::Found => {
             use crate::spec::Kind;
             if let (Kind::CommandOutput | Kind::Judged, Some(h)) = (kind, latest.holds) {
                 return if h == present {
@@ -134,7 +150,7 @@ pub fn verdict(
                 (true, true) => Verdict::Holds,
                 (true, false) => Verdict::Violated,
                 (false, true) if kind == crate::spec::Kind::Session => Verdict::Violated,
-                (false, true) => Verdict::Changed,
+                (false, true) => Verdict::Stale,
                 (false, false) => Verdict::Holds,
             }
         }
@@ -151,14 +167,14 @@ mod tests {
     }
     fn found(reply: &str) -> PreviousResult {
         PreviousResult {
-            outcome: Outcome::Reply,
+            outcome: Outcome::Found,
             reply: Some(reply.into()),
             holds: None,
         }
     }
     fn missing() -> PreviousResult {
         PreviousResult {
-            outcome: Outcome::Absent,
+            outcome: Outcome::Missing,
             reply: None,
             holds: None,
         }
@@ -182,7 +198,7 @@ mod tests {
                 Kind::Path,
                 &s,
                 Some(&found("directory")),
-                Some(State::FirstLook)
+                Some(State::First)
             ),
             Verdict::Holds
         );
@@ -193,8 +209,8 @@ mod tests {
         let s = spec(serde_json::json!({"path": "a.md", "pattern": "x"}));
         let k = Kind::FileContains;
         assert_eq!(verdict(k, &s, Some(&found("x here")), None), Verdict::Holds);
-        assert_eq!(verdict(k, &s, Some(&found("")), None), Verdict::Changed);
-        assert_eq!(verdict(k, &s, Some(&missing()), None), Verdict::Gone);
+        assert_eq!(verdict(k, &s, Some(&found("")), None), Verdict::Stale);
+        assert_eq!(verdict(k, &s, Some(&missing()), None), Verdict::Stale);
         assert_eq!(verdict(k, &s, Some(&unreachable()), None), Verdict::NotHere);
         assert_eq!(verdict(k, &s, None, None), Verdict::Unproven);
     }
@@ -240,7 +256,7 @@ mod tests {
         );
         assert_eq!(
             verdict(Kind::ConfigKey, &s, Some(&found("commonjs")), None),
-            Verdict::Changed
+            Verdict::Stale
         );
     }
 
@@ -253,7 +269,7 @@ mod tests {
         );
         assert_eq!(
             verdict(Kind::Port, &s, Some(&found("closed")), None),
-            Verdict::Changed
+            Verdict::Stale
         );
     }
 
@@ -279,7 +295,7 @@ mod tests {
                 Some(&found("status 503\nbody_matches \"ok\": yes")),
                 None
             ),
-            Verdict::Changed
+            Verdict::Stale
         );
         assert_eq!(
             verdict(
@@ -288,16 +304,16 @@ mod tests {
                 Some(&found("status 200\nbody_matches \"ok\": no")),
                 None
             ),
-            Verdict::Changed
+            Verdict::Stale
         );
     }
 
     #[test]
     fn a_session_rule_holds_or_is_violated_never_stale() {
         // A broken behavioural rule is a fault in the session, not rot in
-        // the file. Reporting it as CHANGED would route it to STALE and
-        // tell the reader to fix the instruction file for an agent's
-        // lapse — laundering a defect into policy.
+        // the file. Reporting it as `stale` would tell the reader to fix the
+        // instruction file for an agent's lapse — laundering a defect into
+        // policy.
         let s = spec(serde_json::json!({
             "rule": "never", "call": {"tool": "Bash", "matches": "push --force"}
         }));
@@ -328,14 +344,11 @@ mod tests {
         let s = spec(serde_json::json!({"command": "cargo test"}));
         let k = Kind::CommandOutput;
         let r = found("ok. 57 passed");
-        assert_eq!(
-            verdict(k, &s, Some(&r), Some(State::FirstLook)),
-            Verdict::Holds
-        );
+        assert_eq!(verdict(k, &s, Some(&r), Some(State::First)), Verdict::Holds);
         assert_eq!(verdict(k, &s, Some(&r), Some(State::Same)), Verdict::Holds);
         assert_eq!(
             verdict(k, &s, Some(&r), Some(State::Changed)),
-            Verdict::Changed
+            Verdict::Stale
         );
     }
 
@@ -353,7 +366,7 @@ mod tests {
             // Whatever the drift: the agent's stated conclusion decides.
             for drift in [
                 None,
-                Some(State::FirstLook),
+                Some(State::First),
                 Some(State::Same),
                 Some(State::Changed),
             ] {
@@ -368,12 +381,12 @@ mod tests {
     #[test]
     fn an_answer_that_says_the_claim_does_not_hold_is_violated_under_present() {
         // The defect this replaces: the same "no" twice in a row read as
-        // Same, and Same read as HOLDS.
+        // `same`, and `same` read as `holds`.
         for k in [Kind::Judged, Kind::CommandOutput] {
             let s = spec(serde_json::json!({"target": "src/errors/"}));
             for drift in [
                 None,
-                Some(State::FirstLook),
+                Some(State::First),
                 Some(State::Same),
                 Some(State::Changed),
             ] {
@@ -416,7 +429,7 @@ mod tests {
             assert_eq!(verdict(k, &s, Some(&r), Some(State::Same)), Verdict::Holds);
             assert_eq!(
                 verdict(k, &s, Some(&r), Some(State::Changed)),
-                Verdict::Changed
+                Verdict::Stale
             );
         }
     }
@@ -426,7 +439,7 @@ mod tests {
         let s = spec(serde_json::json!({"path": "a.md", "pattern": "x"}));
         assert_eq!(
             verdict(Kind::FileContains, &s, Some(&answered("", true)), None),
-            Verdict::Changed
+            Verdict::Stale
         );
         assert_eq!(
             verdict(Kind::FileContains, &s, Some(&answered("x", false)), None),

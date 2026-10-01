@@ -78,7 +78,7 @@ pub fn git_toplevel(path: &Path) -> Option<PathBuf> {
 ///
 /// Windows' `canonicalize` returns a VERBATIM path (`\\?\D:\...`), and the
 /// prefix appears only when the target exists. A check on a file that is not
-/// there — which is a perfectly ordinary check, since ABSENT is an answer —
+/// there — which is a perfectly ordinary check, since `missing` is an answer —
 /// then has a plain path on one side of a prefix comparison and a verbatim one
 /// on the other, and the two never match. That silently drops the decomposed
 /// fingerprint for exactly the checks whose answer is "it is not there".
@@ -302,7 +302,7 @@ fn parse_porcelain_paths(text: &str) -> Vec<String> {
 /// Two sources are unioned, because "what moved" means everything this checkout
 /// can currently see differently, not only what got committed. Untracked files
 /// are included on purpose: a check reading a not-yet-tracked file answers
-/// ABSENT, and the moment that file exists is exactly the moment the trigger
+/// `missing`, and the moment that file exists is exactly the moment the trigger
 /// should notice. Working-tree state has no "since" of its own — `git status`
 /// always reports the full current delta — so it is asked unconditionally on
 /// every call, first look or not.
@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn a_file_that_is_not_there_still_decomposes() {
-        // ABSENT is an answer, so a check on a missing file is ordinary and
+        // `missing` is an answer, so a check on a missing file is ordinary and
         // must keep its decomposed fingerprint. On Windows the existing
         // directory canonicalizes to a verbatim \\?\ path while the missing
         // file does not, and comparing the two silently drops the anchor for

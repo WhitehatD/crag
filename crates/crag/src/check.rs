@@ -57,10 +57,10 @@ fn report(root: &Path, findings: &[Finding], github: bool) -> String {
         root.display()
     );
     for f in &failing {
+        let found = f.found.as_deref().unwrap_or("nothing read");
         let what = match f.verdict {
-            "violated" => "violated — the rule stands; the repository breaks it",
-            "gone" => "stale — no longer true; fix the file",
-            _ => "stale — found, but not what the line says; fix the file",
+            "violated" => format!("violated: {found} — the rule stands; the repository breaks it"),
+            _ => format!("stale: {found} — fix the file"),
         };
         out.push_str(&format!(
             "  {}:{}  {}\n      {what}\n",

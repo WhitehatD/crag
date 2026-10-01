@@ -116,14 +116,14 @@ fn tool_defs() -> Vec<Value> {
             "spec": { "type": "object", "description": "Typed fields for the kind: path {path}; file_contains {path, pattern, mode?: \"regex\", ignore_case?}; config_key {path, key, equals?}; git_history {path?, rev?}; port {port}; http {url}; session {rule: precedes|before_any, first: CALL, then: CALL} or {rule: never, call: CALL} with CALL {tool: regex, matches?: regex}; judged {every_days?}. `expect: \"absent\"` makes the check a prohibition; otherwise omitted." },
             "label": { "type": "string", "description": "Short display name (optional)." },
             "reads": { "type": "array", "items": { "type": "string" }, "description": "REQUIRED for command_output and judged: what the answer depends on." },
-            "replaces": { "type": "integer", "description": "Check id this one retires — the question changed shape. Both stay linked; the replacement starts at baseline. Only with source_id." }
+            "replaces": { "type": "integer", "description": "Check id this one retires — the question changed shape. Both stay linked; the replacement starts with no reading. Only with source_id." }
         },
         "required": ["claim", "kind", "spec"]
     });
     vec![
         json!({
             "name": "save",
-            "description": "Write a note, or add checks to one that exists. With `story`: a new note (prose, never treated as fact) and optionally `checks` authored alongside it — use when something worth remembering just happened: a root cause found, a decision made, a pattern confirmed. With `source_id` instead of `story`: add `checks` to that existing note — use the moment you are standing in front of the thing a past note talked about and can now write a real question about it. A rejected check costs only itself; the note still saves. Every new check crag can read is read once, now; the reply's `born_failing` lists each one whose reading did not hold — {check_id, claim, found, exits} — and each must be resolved before you move on: fix the check (save with `replaces`), supersede the note if the claim is stale, or retire it. A source_id that names an instruction file is refused: a file's checks come from its lines, through `propose`.",
+            "description": "Write a note, or add checks to one that exists. With `story`: a new note (prose, never treated as fact) and optionally `checks` authored alongside it — use when something worth remembering just happened: a root cause found, a decision made, a pattern confirmed. With `source_id` instead of `story`: add `checks` to that existing note — use the moment you are standing in front of the thing a past note talked about and can now write a real question about it. A rejected check costs only itself; the note still saves. Every new check crag can read is read once, now; the reply's `born_failing` lists each one whose reading did not hold — {check_id, claim, verdict, found, exits} — and each must be resolved before you move on: fix the check (save with `replaces`), supersede the note if the claim is stale, or retire it. A source_id that names an instruction file is refused: a file's checks come from its lines, through `propose`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -140,7 +140,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "recall",
-            "description": "Ask what is known. With `query`: full-text search over saved notes, scoped to the current project by default — call before non-trivial work, on any error, or when the user references something from a past session. With `check_id` instead of `query`: one check's full story — its group (holds/stale/violated/unproven/judged/not_answered_here) and verdict, claim, spec, site (file and current line, or note), what its latest read found, the likely cause when it is stale, and the corroboration result: whether it held at the commit its line was written in, and that commit.",
+            "description": "Ask what is known. With `query`: full-text search over saved notes, scoped to the current project by default — call before non-trivial work, on any error, or when the user references something from a past session. Each hit carries its checks, each with `verdict` (holds · stale · violated · unproven · not_here), the latest reading's `outcome` (found · missing · unreachable) and `state` against the reading before it (first · same · changed), and `found`, what was read and what came back. With `check_id` instead of `query`: one check's full story — its group (holds · stale · violated · unproven · judged · not_here) and verdict, claim, spec, site (file and current line, or note), what its latest read found, the likely cause when it is stale, and the corroboration result: whether it held at the commit its line was written in, and that commit.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -180,7 +180,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "report",
-            "description": "Hand back a reply you obtained for a check — the only thing you supply. crag stamps the lane, the world and the grade itself; you never state where the reply came from. Use after running a command or making a judgment a check asked for; pass `holds` with it.",
+            "description": "Hand back a reply you obtained for a check — the only thing you supply. crag stamps the lane, the world and the grade itself; you never state where the reply came from. Use after running a command or making a judgment a check asked for; pass `holds` with it. The reply gives the `verdict` your answer yields, its `outcome` and its `state` against your previous answer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -193,13 +193,16 @@ pub fn corroborate(
             // The reading says which was missing: the file, or only the key
             // in a file that was there.
             let key_missing = then.reason == "key not present";
+            let missing = then.outcome == crate::reply::Outcome::Missing;
             let found = match (other, kind) {
-                (Verdict::Gone, Kind::ConfigKey) if key_missing => format!(
+                (Verdict::Stale, Kind::ConfigKey) if missing && key_missing => format!(
                     "{} had no key {} at {at}",
                     target(spec),
                     spec.str("key").unwrap_or_default()
                 ),
-                (Verdict::Gone, _) => format!("{} did not exist at {at}", target(spec)),
+                (Verdict::Stale, _) if missing => {
+                    format!("{} did not exist at {at}", target(spec))
+                }
                 (Verdict::Violated, _) => format!("{} already broke it at {at}", target(spec)),
                 _ => format!("{} did not match at {at}", target(spec)),
             };

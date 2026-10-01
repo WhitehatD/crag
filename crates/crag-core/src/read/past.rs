@@ -279,7 +279,7 @@ mod tests {
         let r = read_at(&dir, &first, Kind::Path, &tree).unwrap();
         assert_eq!(r.reply.as_deref(), Some("directory"));
         let r = read_at(&dir, &second, Kind::Path, &file).unwrap();
-        assert_eq!(r.outcome, Outcome::Absent);
+        assert_eq!(r.outcome, Outcome::Missing);
     }
 
     #[test]
@@ -336,9 +336,9 @@ mod tests {
                 "{name}"
             );
             let expected = if name == "my big tool.js" {
-                Outcome::Reply
+                Outcome::Found
             } else {
-                Outcome::Absent
+                Outcome::Missing
             };
             assert_eq!(r[1].as_ref().unwrap().outcome, expected, "{name}");
         }

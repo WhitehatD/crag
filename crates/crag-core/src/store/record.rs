@@ -70,6 +70,13 @@ pub struct Recorded {
     /// Whether the check is `trusted` once this result is in — already, or
     /// raised by this very result ([`raise_trust_if_held`]).
     pub trusted: bool,
+    /// The verdict this result gives the check; `unproven` when the check's
+    /// kind or spec no longer parses.
+    pub verdict: crate::verdict::Verdict,
+    /// What was read and what came back, in one line
+    /// ([`CheckResult::gist`]); `None` when the kind or spec no longer
+    /// parses.
+    pub found: Option<String>,
 }
 
 /// `checks.trust` for a check crag has seen read its line.
@@ -118,14 +125,15 @@ pub fn raise_trust_if_held(
         .is_some_and(|t| t == TRUSTED))
 }
 
-/// The verdict `result` gives the check `check_id`, read from its stored
-/// kind and spec; `None` when the check's kind or spec no longer parses.
+/// The verdict `result` gives the check `check_id` and its one-line gist,
+/// read from the check's stored kind and spec; `None` when the check's kind
+/// or spec no longer parses.
 fn verdict_of(
     conn: &Connection,
     check_id: i64,
     result: &CheckResult,
     state: State,
-) -> Result<Option<crate::verdict::Verdict>> {
+) -> Result<Option<(crate::verdict::Verdict, String)>> {
     let row: Option<(String, String)> = conn
         .query_row(
             "SELECT kind, spec_json FROM checks WHERE id = ?1",
@@ -147,11 +155,9 @@ fn verdict_of(
         reply: result.reply.clone(),
         holds: result.holds,
     };
-    Ok(Some(crate::verdict::verdict(
-        kind,
-        &spec,
-        Some(&reading),
-        Some(state),
+    Ok(Some((
+        crate::verdict::verdict(kind, &spec, Some(&reading), Some(state)),
+        result.gist(kind, &spec),
     )))
 }
 
@@ -277,16 +283,11 @@ pub fn record_result(
     )?;
 
     // A reading crag took that holds raises trust; anything else leaves it.
-    let verdict = match grade {
-        Grade::Measured => verdict_of(conn, check_id, result, state)?,
-        _ => None,
+    let (verdict, found) = match verdict_of(conn, check_id, result, state)? {
+        Some((verdict, found)) => (verdict, Some(found)),
+        None => (crate::verdict::Verdict::Unproven, None),
     };
-    let trusted = raise_trust_if_held(
-        conn,
-        check_id,
-        verdict.unwrap_or(crate::verdict::Verdict::Unproven),
-        grade,
-    )?;
+    let trusted = raise_trust_if_held(conn, check_id, verdict, grade)?;
 
     Ok(Recorded {
         check_id,
@@ -296,6 +297,8 @@ pub fn record_result(
         outcome: result.outcome,
         ran_at,
         trusted,
+        verdict,
+        found,
     })
 }
 
@@ -548,17 +551,17 @@ mod tests {
             serde_json::json!({"path": "a.rs", "pattern": "x"}),
         );
         assert_eq!(stored_trust(&conn, check), UNPROVEN, "born unproven");
-        let missed = CheckResult::reply(String::new(), "r".into(), None);
+        let missed = CheckResult::found(String::new(), "r".into(), None);
         assert!(!put(&conn, check, lane, &missed, Grade::Measured));
         assert_eq!(
             stored_trust(&conn, check),
             UNPROVEN,
             "a miss raises nothing"
         );
-        let held = CheckResult::reply("x here".into(), "r".into(), None);
+        let held = CheckResult::found("x here".into(), "r".into(), None);
         assert!(put(&conn, check, lane, &held, Grade::Measured));
         assert_eq!(stored_trust(&conn, check), TRUSTED);
-        let gone = CheckResult::absent("r".into(), "no such file");
+        let gone = CheckResult::missing("r".into(), "no such file");
         assert!(put(&conn, check, lane, &gone, Grade::Measured));
         assert_eq!(stored_trust(&conn, check), TRUSTED, "held once is enough");
     }
@@ -566,7 +569,7 @@ mod tests {
     #[test]
     fn a_reported_answer_that_holds_never_raises_trust() {
         let (conn, check, lane) = ledger_with(crate::Kind::Judged, serde_json::json!({}));
-        let answer = CheckResult::reply("yes".into(), "report".into(), None).with_holds(Some(true));
+        let answer = CheckResult::found("yes".into(), "report".into(), None).with_holds(Some(true));
         assert!(!put(&conn, check, lane, &answer, Grade::Reported));
         assert_eq!(stored_trust(&conn, check), UNPROVEN);
     }

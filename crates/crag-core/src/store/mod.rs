@@ -69,9 +69,13 @@ pub struct Delivery {
 /// The latest result in one lane, as delivered beside its check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Latest {
-    /// The stored state, or `"unknown"` when it no longer parses.
-    pub state: &'static str,
+    pub outcome: Outcome,
+    /// How it compares with the reading before it; `None` when the stored
+    /// word no longer parses.
+    pub state: Option<State>,
     pub reply: Option<String>,
+    /// The agent's stated conclusion, for an answer that carried one.
+    pub holds: Option<bool>,
     pub ran_at: String,
     /// What was read and what came back, in one line
     /// ([`crate::reply::CheckResult::gist`]); `None` for an answer the agent
@@ -128,7 +132,7 @@ pub fn latest_result(conn: &Connection, lane_id: i64) -> Result<Option<PreviousR
 fn delivery_sql() -> String {
     format!(
         "SELECT {CHECK_COLUMNS_OF_C},
-                l.id, r.state, r.reply, r.ran_at, r.outcome, r.receipt_json
+                l.id, r.state, r.reply, r.ran_at, r.outcome, r.receipt_json, r.holds
            FROM checks c
            LEFT JOIN check_lanes l
              ON l.id = COALESCE(
@@ -314,19 +318,26 @@ impl Store {
             let ran_at: Option<String> = r.get(CheckRow::WIDTH + 3)?;
             let outcome: Option<String> = r.get(CheckRow::WIDTH + 4)?;
             let receipt: Option<String> = r.get(CheckRow::WIDTH + 5)?;
-            Ok((check, shown_lane, state, reply, ran_at, outcome, receipt))
+            let holds: Option<bool> = r.get(CheckRow::WIDTH + 6)?;
+            Ok((
+                check, shown_lane, state, reply, ran_at, outcome, receipt, holds,
+            ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (check, shown_lane, state, reply, ran_at, outcome, receipt) = row?;
+            let (check, shown_lane, state, reply, ran_at, outcome, receipt, holds) = row?;
             let Some(check) = check.parse() else {
                 continue;
             };
-            let latest = match (state, ran_at) {
-                (Some(state), Some(ran_at)) => Some(Latest {
-                    state: State::parse(&state).map_or("unknown", State::as_str),
+            // A row whose outcome no longer parses is shown as no reading
+            // rather than guessed at.
+            let latest = match (outcome.as_deref().and_then(Outcome::parse), ran_at) {
+                (Some(parsed), Some(ran_at)) => Some(Latest {
+                    outcome: parsed,
+                    state: state.as_deref().and_then(State::parse),
                     found: stored_gist(&check, outcome.as_deref(), &reply, receipt.as_deref()),
                     reply,
+                    holds,
                     ran_at,
                 }),
                 _ => None,
@@ -560,7 +571,7 @@ impl Store {
 /// Map a stored cwd string to a real directory on THIS filesystem, or `None`.
 ///
 /// The device check is the whole point: a path that does not resolve here means
-/// UNREACHABLE, and a check bound to it must stay silent rather than report an
+/// `unreachable`, and a check bound to it must stay silent rather than report an
 /// absence it has no standing to report.
 pub fn normalize_root(raw: &str) -> Option<PathBuf> {
     let s = raw.trim();
@@ -732,7 +743,7 @@ mod tests {
     fn insert_result(conn: &Connection, lane: i64, seq: i64, state: &str, reply: &str) {
         conn.execute(
             "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)
-             VALUES (?1, ?2, 'present', ?3, ?4, 'measured', ?5)",
+             VALUES (?1, ?2, 'found', ?3, ?4, 'measured', ?5)",
             rusqlite::params![lane, seq, reply, state, format!("t{seq}")],
         )
         .unwrap();
@@ -749,12 +760,12 @@ mod tests {
         insert_check(&write, 2, "another source", false);
 
         let l_here = insert_lane(&write, here, "dev");
-        insert_result(&write, l_here, 1, "baseline", "first");
+        insert_result(&write, l_here, 1, "first", "first");
         insert_result(&write, l_here, 2, "same", "second");
         let l_away = insert_lane(&write, away, "other");
-        insert_result(&write, l_away, 1, "baseline", "theirs");
+        insert_result(&write, l_away, 1, "first", "theirs");
         let l_both_other = insert_lane(&write, both, "other");
-        insert_result(&write, l_both_other, 1, "baseline", "other device");
+        insert_result(&write, l_both_other, 1, "first", "other device");
         let l_both_here = insert_lane(&write, both, "dev");
         insert_result(&write, l_both_here, 1, "changed", "this device");
 
@@ -774,7 +785,7 @@ mod tests {
                 latest.reply.as_deref(),
                 latest.ran_at.as_str()
             ),
-            ("same", Some("second"), "t2"),
+            (Some(State::Same), Some("second"), "t2"),
             "the highest seq of the lane"
         );
 
@@ -788,7 +799,7 @@ mod tests {
         // On both: shown from this device's lane, not the other device's.
         assert_ne!(l_both_other, l_both_here);
         assert_eq!(by(both).shown_lane, Some(l_both_here));
-        assert_eq!(by(both).latest.clone().unwrap().state, "changed");
+        assert_eq!(by(both).latest.clone().unwrap().state, Some(State::Changed));
     }
 
     #[test]

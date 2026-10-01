@@ -746,7 +746,7 @@ fn reconcile_digest(
     }
     let digest = match reply.map(|r| r.news) {
         Some(news) if news.is_empty() => {
-            // Everything asked came back `same` or `baseline` — the ordinary
+            // Everything asked came back `same` or `first` — the ordinary
             // case, and worth exactly one quiet line: the watermark moved,
             // nothing needs the agent's eye.
             Ok(format!(
@@ -760,9 +760,9 @@ fn reconcile_digest(
                  changed answer.\n",
                 news.len()
             );
-            for (id, state) in news.iter().take(12) {
+            for (id, verdict) in news.iter().take(12) {
                 let label = labels.get(id).map(String::as_str).unwrap_or("?");
-                out.push_str(&format!("  ({state}) #{id} {label}\n"));
+                out.push_str(&format!("  ({verdict}) #{id} {label}\n"));
             }
             Ok(out)
         }
@@ -936,7 +936,7 @@ fn parse_iso(s: &str) -> Option<std::time::SystemTime> {
 
 /// What `/reconcile` answered.
 struct ReconcileReply {
-    /// Git-selected checks whose answer moved: `(check_id, state)`.
+    /// Git-selected checks whose reading moved: `(check_id, verdict)`.
     news: Vec<(i64, String)>,
     /// Trusted `session` checks the previous session broke:
     /// `(check_id, label, reason)`.
@@ -987,7 +987,7 @@ fn reconcile_via_daemon(
     Asked::Answered(ReconcileReply {
         news: news
             .iter()
-            .filter_map(|n| Some((n["check_id"].as_i64()?, n["state"].as_str()?.to_string())))
+            .filter_map(|n| Some((n["check_id"].as_i64()?, n["verdict"].as_str()?.to_string())))
             .collect(),
         broken: v["broken"]
             .as_array()
@@ -1124,9 +1124,8 @@ fn prompt(
 ///
 /// A check crag never saw hold, and a question nobody answered, is listed
 /// with its ways out ([`prove_or_kill`]), at most [`PROVE_OR_KILL_PER_NOTE`]
-/// per note. Any other check is shown only when its state is news ([`NEWS`]):
-/// `same` is the promise being kept, and `first_look` is a question asked
-/// once with nothing yet to compare.
+/// per note. Any other check is shown only when its verdict is news
+/// ([`NEWS`]): a check that holds is the promise being kept.
 fn remembered(hits: &[Delivered], refreshed: bool) -> String {
     let mut out = String::from(if refreshed {
         "crag remembers:\n"
@@ -1146,9 +1145,9 @@ fn remembered(hits: &[Delivered], refreshed: bool) -> String {
         for c in &h.checks {
             if let Some(line) = prove_or_kill(h.id, c) {
                 owed.push(line);
-            } else if NEWS.contains(&c.state.as_str()) {
+            } else if NEWS.contains(&c.verdict.as_str()) {
                 let reply = c.reply.as_deref().unwrap_or("");
-                out.push_str(&format!("      ({}) {} — {}\n", c.state, c.label, reply));
+                out.push_str(&format!("      ({}) {} — {}\n", c.verdict, c.label, reply));
             }
         }
         for line in owed.into_iter().take(PROVE_OR_KILL_PER_NOTE) {
@@ -1158,8 +1157,8 @@ fn remembered(hits: &[Delivered], refreshed: bool) -> String {
     out
 }
 
-/// The states worth interrupting for. Everything else is crag working.
-const NEWS: [&str; 4] = ["changed", "gone", "not_here", "unanswered"];
+/// The verdicts worth interrupting for. Everything else is crag working.
+const NEWS: [&str; 3] = ["stale", "violated", "not_here"];
 
 /// How many checks of one note are listed with their ways out.
 const PROVE_OR_KILL_PER_NOTE: usize = 3;
@@ -1174,7 +1173,10 @@ const PROVE_OR_KILL_PER_NOTE: usize = 3;
 fn prove_or_kill(source_id: i64, c: &DeliveredCheck) -> Option<String> {
     let answered_by_agent = matches!(c.kind.as_str(), "command_output" | "judged");
     if answered_by_agent {
-        return (c.state == "unanswered").then(|| unanswered_line(c.check_id, &c.claim));
+        return c
+            .outcome
+            .is_none()
+            .then(|| unanswered_line(c.check_id, &c.claim));
     }
     if c.trusted {
         return None;
@@ -1236,7 +1238,13 @@ struct DeliveredCheck {
     label: String,
     #[serde(default)]
     kind: String,
-    state: String,
+    /// `holds`, `stale`, `violated`, `unproven` or `not_here`.
+    #[serde(default = "unproven")]
+    verdict: String,
+    /// `found`, `missing` or `unreachable`; `None` when nothing has been
+    /// read or answered.
+    #[serde(default)]
+    outcome: Option<String>,
     #[serde(default)]
     reply: Option<String>,
     #[serde(default)]
@@ -1251,6 +1259,10 @@ struct DeliveredCheck {
 
 fn trusted_by_default() -> bool {
     true
+}
+
+fn unproven() -> String {
+    "unproven".into()
 }
 
 /// Ask the daemon to recall. A daemon that is not there is
@@ -1848,7 +1860,7 @@ mod tests {
             let lane = crag_core::lane_for(&conn, id, "dev").unwrap();
             conn.execute(
                 "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)
-                 VALUES (?1, 1, 'REPLY', 'yes', 'first_look', 'reported', ?2)",
+                 VALUES (?1, 1, 'found', 'yes', 'first', 'reported', ?2)",
                 rusqlite::params![lane, iso],
             )
             .unwrap();
@@ -1900,10 +1912,13 @@ mod tests {
         assert_eq!(due(&every_two, None, false), None, "an unparsed date");
     }
 
+    /// A delivered check: `verdict` of its latest reading, `outcome` `None`
+    /// for one never read or answered.
     fn check(
         id: i64,
         kind: &str,
-        state: &str,
+        verdict: &str,
+        outcome: Option<&str>,
         trusted: bool,
         found: Option<&str>,
     ) -> DeliveredCheck {
@@ -1911,7 +1926,8 @@ mod tests {
             check_id: id,
             label: format!("label {id}"),
             kind: kind.to_string(),
-            state: state.to_string(),
+            verdict: verdict.to_string(),
+            outcome: outcome.map(str::to_string),
             reply: Some("r".to_string()),
             claim: format!("claim {id}"),
             trusted,
@@ -1936,24 +1952,39 @@ mod tests {
     fn a_recalled_note_lists_what_to_prove_or_kill_with_the_ways_out() {
         let out = remembered(
             &[note_with(vec![
-                check(1, "file_contains", "same", true, Some("found in a.rs: x")),
-                check(2, "path", "gone", true, Some("b/ does not exist")),
+                check(
+                    1,
+                    "file_contains",
+                    "holds",
+                    Some("found"),
+                    true,
+                    Some("found in a.rs: x"),
+                ),
+                check(
+                    2,
+                    "path",
+                    "stale",
+                    Some("missing"),
+                    true,
+                    Some("b/ does not exist"),
+                ),
                 check(
                     3,
                     "file_contains",
-                    "same",
+                    "stale",
+                    Some("found"),
                     false,
                     Some(r#"not found in c.rs: "y""#),
                 ),
-                check(4, "judged", "unanswered", false, None),
-                check(5, "judged", "same", false, None),
-                check(6, "port", "first_look", false, None),
+                check(4, "judged", "unproven", None, false, None),
+                check(5, "judged", "holds", Some("found"), false, None),
+                check(6, "port", "unproven", None, false, None),
             ])],
             true,
         );
         assert_eq!(
             out,
-            "crag remembers:\n  [crag/#42] a note\n      (gone) label 2 — r\n      \
+            "crag remembers:\n  [crag/#42] a note\n      (stale) label 2 — r\n      \
              unproven: claim 3 — not found in c.rs: \"y\" · fix the check (save source_id=42, \
              replaces=3) or retire(3)\n      unanswered: claim 4 — answer with report(4, reply, \
              holds) or retire(4)\n      unproven: claim 6 — not read yet · fix the check \
@@ -1964,7 +1995,16 @@ mod tests {
     #[test]
     fn at_most_three_checks_of_one_note_are_listed_to_prove_or_kill() {
         let checks = (1..=5)
-            .map(|i| check(i, "path", "changed", false, Some("x/ does not exist")))
+            .map(|i| {
+                check(
+                    i,
+                    "path",
+                    "stale",
+                    Some("missing"),
+                    false,
+                    Some("x/ does not exist"),
+                )
+            })
             .collect();
         let out = remembered(&[note_with(checks)], true);
         assert_eq!(out.matches("unproven: ").count(), 3, "{out}");
@@ -1972,7 +2012,7 @@ mod tests {
             out.contains("retire(3)") && !out.contains("retire(4)"),
             "{out}"
         );
-        assert!(!out.contains("(changed)"), "{out}");
+        assert!(!out.contains("(stale)"), "{out}");
     }
 
     /// A loopback URL nothing listens on: bound, then released, so a connect

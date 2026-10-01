@@ -272,7 +272,7 @@ pub fn attach(
 
     // `replaces` is retire plus attach plus a lineage link, done as one call
     // because the common case is a question changing shape, not disappearing.
-    // Every lane of the replacement starts at baseline, because a new question
+    // Every lane of the replacement starts with no reading, because a new question
     // has no history behind it — and crag never asserts two questions are one.
     if let Some(old) = replaces {
         crate::store::record::retire_check(conn, old)?;

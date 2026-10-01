@@ -2,11 +2,11 @@
 //!
 //! Every reader returns one of three outcomes and never a verdict:
 //!
-//! * REPLY — the read happened. An EMPTY reply is still a reply: the thing was
+//! * `found` — the read happened. An EMPTY reply is still a reply: the thing was
 //!   opened and said nothing matching. That is an answer, not a failure.
-//! * ABSENT — the binding was reachable and the target is not there. Positive
+//! * `missing` — the binding was reachable and the target is not there. Positive
 //!   evidence of absence.
-//! * UNREACHABLE — no vantage. A repo you do not have can never make a claim
+//! * `unreachable` — no vantage. A repo you do not have can never make a claim
 //!   false here.
 //!
 //! Reachability is settled BEFORE existence, everywhere. "I could not look" and
@@ -74,7 +74,7 @@ fn order_v4_first(addrs: &mut [std::net::SocketAddr]) {
 }
 
 /// Resolves a project slug to a directory ON THIS DEVICE, or `None` when the
-/// repo simply is not here — which is UNREACHABLE, never ABSENT.
+/// repo simply is not here — which is `unreachable`, never `missing`.
 pub trait ResolveRoot {
     fn root_for(&self, project: &str) -> Option<PathBuf>;
 }
@@ -201,10 +201,10 @@ pub fn config_key(spec: &Spec, ctx: &ExecContext) -> CheckResult {
 /// tell" is the whole reader contract in miniature.
 ///
 /// A REFUSAL means the host answered: it is reachable and nothing is listening.
-/// That is an observation, and `closed` is a valid definitive REPLY. Silence (a
+/// That is an observation, and `closed` is a valid definitive `found`. Silence (a
 /// timeout, an unroutable network) and a name that does not resolve here are
 /// statements about this machine's vantage point, not about the world, so they
-/// are UNREACHABLE.
+/// are `unreachable`.
 pub fn port(spec: &Spec) -> CheckResult {
     use std::net::TcpStream;
 
@@ -230,9 +230,9 @@ pub fn port(spec: &Spec) -> CheckResult {
     let mut detail = String::from("timed out");
     for attempt in 0..2 {
         match TcpStream::connect_timeout(addr, timeout) {
-            Ok(_) => return CheckResult::reply("open".into(), receipt, None),
+            Ok(_) => return CheckResult::found("open".into(), receipt, None),
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                return CheckResult::reply("closed".into(), receipt, None)
+                return CheckResult::found("closed".into(), receipt, None)
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => detail = "timed out".into(),
             Err(e) => detail = format!("unreachable: {e}"),
@@ -252,8 +252,8 @@ pub fn port(spec: &Spec) -> CheckResult {
 /// GET only, no request body, size-capped.
 ///
 /// An application error is an observation, not a failure to observe: a 403 or a
-/// 500 WITH a body is a REPLY and gets recorded verbatim. Only the absence of
-/// any HTTP response at all — DNS, connect, timeout, TLS — is UNREACHABLE.
+/// 500 WITH a body is `found` and gets recorded verbatim. Only the absence of
+/// any HTTP response at all — DNS, connect, timeout, TLS — is `unreachable`.
 pub fn http(spec: &Spec) -> CheckResult {
     let url = spec.str("url").unwrap_or_default();
     let receipt = format!("http GET {url}");
@@ -334,7 +334,7 @@ fn http_reply(status: u16, body: impl std::io::Read, spec: &Spec, receipt: Strin
     } else {
         parts.join("\n")
     };
-    CheckResult::reply(scrub_capped(&reply, 2000), receipt, None)
+    CheckResult::found(scrub_capped(&reply, 2000), receipt, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -438,7 +438,7 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
         // Reachability is already settled (repo is here, git is here), so a
         // nonzero exit means the ADDRESS itself — the rev, the path at that rev
         // — is not there: positive absence.
-        return CheckResult::absent(receipt, "rev/path not found in this repository");
+        return CheckResult::missing(receipt, "rev/path not found in this repository");
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -461,7 +461,7 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
                 .map(|(i, l)| (i + 1, l.to_string()))
                 .collect();
             let (reply, locations) = line_match_reply(&matches);
-            CheckResult::reply(reply, receipt, locations)
+            CheckResult::found(reply, receipt, locations)
         }
         GitMode::Log => {
             // `git log` orders newest-first, so a matched commit's POSITION
@@ -485,7 +485,7 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
             } else {
                 scrub(&lines.join("\n"))
             };
-            CheckResult::reply(reply, receipt, None)
+            CheckResult::found(reply, receipt, None)
         }
     }
 }
@@ -623,7 +623,7 @@ mod tests {
             &spec(r#"{"path":"nope.rs","pattern":"x","project":"p"}"#),
             &ctx,
         );
-        assert_eq!(r.outcome, Outcome::Absent);
+        assert_eq!(r.outcome, Outcome::Missing);
     }
 
     #[test]
@@ -640,7 +640,7 @@ mod tests {
             &spec(r#"{"path":"a.rs","pattern":"zzz","project":"p"}"#),
             &ctx,
         );
-        assert_eq!(r.outcome, Outcome::Reply);
+        assert_eq!(r.outcome, Outcome::Found);
         assert_eq!(r.reply.as_deref(), Some(""));
         assert_eq!(r.locations, None);
     }
