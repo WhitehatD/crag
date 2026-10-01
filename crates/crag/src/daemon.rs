@@ -601,14 +601,18 @@ struct ReconcileRepo {
     check_ids: Vec<i64>,
 }
 
-/// The session starting, for answering `session` checks about the one before.
+/// The session a `/reconcile` answers `session` checks for.
 #[derive(Deserialize)]
 struct ReconcileSession {
-    /// The session that is starting — never the one evaluated.
+    /// At a start, the session starting — never the one evaluated, which is
+    /// the one before it. At an end (`ended: true`), the session that just
+    /// ended, evaluated itself.
     id: String,
     /// The projects the agent is standing in; their `session` checks are
     /// answered.
     projects: Vec<String>,
+    #[serde(default)]
+    ended: bool,
 }
 
 #[derive(Deserialize)]
@@ -733,17 +737,24 @@ async fn reconcile(
         }
     }
     // THE-LOOP §5: at a session's start, every `session` check of the
-    // projects it stands in is answered against the session before it. Each
-    // newly recorded answer is a verdict that belongs in its file.
+    // projects it stands in is answered against the session before it; at a
+    // session's end, against the session that just ended, so the verdict
+    // reaches its file without waiting for the next start. Each newly
+    // recorded answer is a verdict that belongs in its file.
     let mut broken = Vec::new();
     if let Some(asked) = &body.session {
         let projects: Vec<&str> = asked.projects.iter().map(String::as_str).collect();
+        let about = if asked.ended {
+            crag_core::session::About::Ended { id: &asked.id }
+        } else {
+            crag_core::session::About::Previous { current: &asked.id }
+        };
         let answered = match crag_core::session::answer_due(
             &store,
             &app.write,
             &resolver,
             &app.device,
-            &asked.id,
+            about,
             &projects,
             &session,
         ) {
@@ -2893,6 +2904,73 @@ crag · 0 rules
             .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1, "one answer per closed session");
+    }
+
+    #[tokio::test]
+    async fn a_sessions_own_end_answers_its_rules_and_the_next_start_reports_them_once() {
+        // The session-end hook asks about the session that just ended,
+        // `ended: true`; the verdict is recorded then. The next start
+        // reports that verdict without recording it again, and only once.
+        let Bed { app, db, .. } = bed("session-ended");
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "tests run before every commit",
+                "project": "crag",
+                "checks": [{
+                    "claim": "cargo test runs before every git commit",
+                    "kind": "session",
+                    "spec": {
+                        "rule": "precedes",
+                        "first": {"tool": "Bash", "matches": "cargo test"},
+                        "then": {"tool": "Bash", "matches": "git commit"},
+                    },
+                }],
+            }),
+        )
+        .await;
+        let check_id = saved["accepted"][0].as_i64().unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        crag_core::session::record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit -m x"))
+            .unwrap();
+        conn.execute(
+            "UPDATE checks SET trust = 'trusted' WHERE id = ?1",
+            [check_id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let end = serde_json::json!({
+            "session": { "id": "s1", "projects": ["crag"], "ended": true }
+        });
+        let got = post(&app, "/reconcile", end.clone()).await;
+        assert!(got["ok"].as_bool().unwrap(), "{got}");
+        assert_eq!(got["broken"][0]["check_id"], check_id, "{got}");
+        let explained = post(
+            &app,
+            "/explain",
+            serde_json::json!({ "check_id": check_id }),
+        )
+        .await;
+        assert_eq!(explained["group"], "violated", "{explained}");
+
+        // Ending again (a resumed session ending a second time) is quiet.
+        let again = post(&app, "/reconcile", end).await;
+        assert!(again["broken"].as_array().unwrap().is_empty(), "{again}");
+
+        // The next start reports the break the end recorded — once.
+        let start = serde_json::json!({ "session": { "id": "s2", "projects": ["crag"] } });
+        let got = post(&app, "/reconcile", start.clone()).await;
+        assert_eq!(got["broken"][0]["check_id"], check_id, "{got}");
+        let again = post(&app, "/reconcile", start).await;
+        assert!(again["broken"].as_array().unwrap().is_empty(), "{again}");
+
+        let n: i64 = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "one answer per closed session, whichever hook asked");
     }
 
     #[tokio::test]

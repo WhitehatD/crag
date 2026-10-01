@@ -88,6 +88,7 @@ fn main() -> Result<()> {
                 flag(&args[2..], "--harness").as_deref(),
                 &db,
                 flag(&args[2..], "--roots").map(PathBuf::from),
+                Some(&captures_dir()),
             )
         }
         Some("daemon") => {
@@ -1226,6 +1227,15 @@ fn crag_home() -> PathBuf {
 /// The file that records which ledger this machine uses.
 fn config_file() -> PathBuf {
     crag_home().join("config.toml")
+}
+
+/// Where a hook keeps a payload it could not read, so an unknown harness
+/// shape is seen whole rather than guessed at. `CRAG_CAPTURES` moves it,
+/// which is how a test keeps a hook out of the real home.
+fn captures_dir() -> PathBuf {
+    std::env::var_os("CRAG_CAPTURES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crag_home().join("captures"))
 }
 
 /// Where the ledger lives when nobody says otherwise.
