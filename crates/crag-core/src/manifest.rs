@@ -101,7 +101,7 @@ pub struct Finding {
 /// the remedy the gate names, and it must clear the gate. Relative paths in
 /// specs resolve against `root`.
 pub fn evaluate(root: &Path, manifest: &Manifest) -> Vec<Finding> {
-    use crate::reader::{read, ExecContext};
+    use crate::read::{read, ExecContext};
     use crate::reply::{verdict, PreviousResult, Verdict};
 
     const PROJECT: &str = "checkout";

@@ -3,8 +3,8 @@
 //! THE-LOOP §4's "can read the past" column: `path`, `file_contains` and
 //! `config_key` read a file's state, and a file's state at any commit is an
 //! object in the repository. Each answer is produced by the SAME function the
-//! present reader uses once the bytes are in hand ([`crate::reader::contains_in`],
-//! [`crate::reader::config_in`]), so "held then" and "holds now" can never
+//! present reader uses once the bytes are in hand ([`crate::read::contains_in`],
+//! [`crate::read::config_in`]), so "held then" and "holds now" can never
 //! mean two different things.
 //!
 //! Objects are read in batches through one `git cat-file` process, so asking
@@ -32,7 +32,7 @@ pub fn objects(repo: &Path, names: &[String], contents: bool) -> Option<Vec<Obje
     if names.is_empty() {
         return Some(Vec::new());
     }
-    let mut child = crate::git::spawn_piped(
+    let mut child = crate::read::git::spawn_piped(
         &[
             "cat-file",
             if contents { "--batch" } else { "--batch-check" },
@@ -95,7 +95,7 @@ pub fn object_ids(repo: &Path, names: &[String]) -> Option<Vec<Option<String>>> 
         return Some(Vec::new());
     }
     let mut child =
-        crate::git::spawn_piped(&["cat-file", "--batch-check=%(objectname)"], repo).ok()?;
+        crate::read::git::spawn_piped(&["cat-file", "--batch-check=%(objectname)"], repo).ok()?;
     // An empty line is not a valid object name; a sentinel that never
     // resolves stands in for it, so answers stay aligned with names.
     let input: String = names
@@ -134,7 +134,7 @@ pub fn object_ids(repo: &Path, names: &[String]) -> Option<Vec<Option<String>>> 
 /// with a trailing slash — `""` at the top level.
 pub fn prefix(repo: &Path) -> Option<String> {
     Some(
-        crate::git::stdout(&["rev-parse", "--show-prefix"], repo)?
+        crate::read::git::stdout(&["rev-parse", "--show-prefix"], repo)?
             .trim()
             .to_string(),
     )
@@ -148,8 +148,8 @@ pub fn at(commit: &str, prefix: &str, rel: &str) -> String {
 /// The repo-relative path a spec reads, when it reads one inside the
 /// repository — the only kind of path a commit can be asked about.
 pub fn target(spec: &Spec) -> Option<String> {
-    match crate::files::target(crate::files::spec_path(spec)?)? {
-        crate::files::Target::Relative { rel, .. } if !rel.is_empty() => Some(rel),
+    match crate::read::file::target(crate::read::file::spec_path(spec)?)? {
+        crate::read::file::Target::Relative { rel, .. } if !rel.is_empty() => Some(rel),
         _ => None,
     }
 }
@@ -167,7 +167,7 @@ pub fn read_at(repo: &Path, commit: &str, kind: Kind, spec: &Spec) -> Option<Che
 }
 
 /// [`read_at`] for many commits through one git process, answers in order.
-/// The answer itself is [`crate::files::answer`]'s — the same function the
+/// The answer itself is [`crate::read::file::answer`]'s — the same function the
 /// present reader uses — so a check reads alike now and at any commit.
 pub fn read_many(
     repo: &Path,
@@ -178,10 +178,10 @@ pub fn read_many(
     if !kind.reads_the_past() {
         return None;
     }
-    let raw = crate::files::spec_path(spec)?;
-    let target = crate::files::target(raw)?;
+    let raw = crate::read::file::spec_path(spec)?;
+    let target = crate::read::file::target(raw)?;
     let rel = match &target {
-        crate::files::Target::Relative { rel, .. } if !rel.is_empty() => rel.clone(),
+        crate::read::file::Target::Relative { rel, .. } if !rel.is_empty() => rel.clone(),
         _ => return None,
     };
     let prefix = prefix(repo)?;
@@ -199,15 +199,15 @@ pub fn read_many(
             .map(|(c, pair)| {
                 (pair[0] != Object::Missing).then(|| {
                     let found = match &pair[1] {
-                        Object::Missing => crate::files::Found::Missing,
-                        Object::Tree => crate::files::Found::Directory,
+                        Object::Missing => crate::read::file::Found::Missing,
+                        Object::Tree => crate::read::file::Found::Directory,
                         Object::Blob(bytes) => {
-                            crate::files::Found::File(bytes.clone().unwrap_or_default())
+                            crate::read::file::Found::File(bytes.clone().unwrap_or_default())
                         }
                     };
                     let location = format!("{rel} @ {}", short(c));
-                    let receipt = crate::files::receipt(kind, spec, &location);
-                    crate::files::answer(kind, spec, &target, found, receipt)
+                    let receipt = crate::read::file::receipt(kind, spec, &location);
+                    crate::read::file::answer(kind, spec, &target, found, receipt)
                 })
             })
             .collect(),
@@ -379,7 +379,7 @@ mod tests {
         std::fs::write(dir.join("src/tool.js"), "x\n").unwrap();
         let c = commit(&dir, "add");
         let resolve = |_: &str| Some(dir.clone());
-        let ctx = crate::reader::ExecContext {
+        let ctx = crate::read::ExecContext {
             resolve_root: &resolve,
         };
         for (kind, raw) in [
@@ -395,7 +395,7 @@ mod tests {
             (Kind::Path, "src/."),
         ] {
             let s = spec(serde_json::json!({ "path": raw, "pattern": "x", "project": "p" }));
-            let now = crate::reader::read(kind, &s, &ctx).unwrap();
+            let now = crate::read::read(kind, &s, &ctx).unwrap();
             let then = read_at(&dir, &c, kind, &s).unwrap();
             assert_eq!(
                 then.outcome, now.outcome,

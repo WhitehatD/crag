@@ -891,11 +891,11 @@ async fn reconcile(
     if let Some(asked) = &body.session {
         let projects: Vec<&str> = asked.projects.iter().map(String::as_str).collect();
         let about = if asked.ended {
-            crag_core::session::About::Ended { id: &asked.id }
+            crag_core::read::tool_log::About::Ended { id: &asked.id }
         } else {
-            crag_core::session::About::Previous { current: &asked.id }
+            crag_core::read::tool_log::About::Previous { current: &asked.id }
         };
-        let answered = match crag_core::session::answer_due(
+        let answered = match crag_core::read::tool_log::answer_due(
             &store,
             &app.write,
             &resolver,
@@ -934,10 +934,10 @@ async fn reconcile(
 /// write mutex, in one transaction.
 async fn touch(
     State(app): State<App>,
-    Json(body): Json<crag_core::session::Touch>,
+    Json(body): Json<crag_core::read::tool_log::Touch>,
 ) -> impl IntoResponse {
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    match crag_core::session::record_touch(&conn, &body) {
+    match crag_core::read::tool_log::record_touch(&conn, &body) {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => fail(e).into_response(),
     }
@@ -1781,7 +1781,7 @@ mod tests {
         assert_eq!(resp["ok"], true, "{resp}");
 
         let conn = rusqlite::Connection::open(&db).unwrap();
-        let calls = crag_core::session::calls_of(&conn, "crag", "s").unwrap();
+        let calls = crag_core::read::tool_log::calls_of(&conn, "crag", "s").unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].tool, "Edit");
         let rows: Vec<(Option<String>, String)> = conn
@@ -3396,8 +3396,14 @@ crag · 0 rules
             .expect("session check admitted");
 
         let conn = rusqlite::Connection::open(&db).unwrap();
-        crag_core::session::record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit -m x"))
-            .unwrap();
+        crag_core::read::tool_log::record_call(
+            &conn,
+            "s1",
+            Some("crag"),
+            "Bash",
+            Some("git commit -m x"),
+        )
+        .unwrap();
         // Unproven until a person accepts it — session rules cannot be
         // corroborated. Accepted here, so its break is a finding.
         conn.execute(
@@ -3456,8 +3462,14 @@ crag · 0 rules
         .await;
         let check_id = saved["accepted"][0].as_i64().unwrap();
         let conn = rusqlite::Connection::open(&db).unwrap();
-        crag_core::session::record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit -m x"))
-            .unwrap();
+        crag_core::read::tool_log::record_call(
+            &conn,
+            "s1",
+            Some("crag"),
+            "Bash",
+            Some("git commit -m x"),
+        )
+        .unwrap();
         conn.execute(
             "UPDATE checks SET trust = 'trusted' WHERE id = ?1",
             [check_id],

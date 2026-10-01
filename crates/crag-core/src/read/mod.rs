@@ -13,16 +13,21 @@
 //! "I looked and it is gone" are different facts and collapsing them is how a
 //! memory system starts lying.
 
-use crate::config;
+pub mod config;
+pub mod file;
+pub mod git;
+pub mod past;
+pub mod redact;
+pub mod tool_log;
+
+use crate::read::redact::{scrub, scrub_capped};
 use crate::reply::{CheckResult, Location};
-use crate::scrub::{scrub, scrub_capped};
 use crate::spec::{GitMode, MatchMode, Spec};
 use regex::{Regex, RegexBuilder};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::files;
-pub use crate::files::FILE_READ_CAP;
+pub use crate::read::file::FILE_READ_CAP;
 
 /// Bytes pulled from an HTTP body.
 const READ_CAP: usize = 64 * 1024;
@@ -99,7 +104,7 @@ impl ExecContext<'_> {
 /// Ask one check's reader. The single dispatch from a kind to the function
 /// that reads it; `None` for the kinds whose answer is not in the world —
 /// `command_output` and `judged`, which the agent answers, and `session`,
-/// which [`crate::session::answer`] answers from the tool log.
+/// which [`crate::read::tool_log::answer`] answers from the tool log.
 pub fn read(kind: crate::spec::Kind, spec: &Spec, ctx: &ExecContext) -> Option<CheckResult> {
     use crate::spec::Kind;
     Some(match kind {
@@ -258,41 +263,41 @@ fn line_match_reply(matches: &[(usize, String)]) -> (String, Option<Vec<Location
 /// A file check, read from this machine's working tree. Everything but the
 /// fetching is [`files`]'s, shared with the past reader.
 fn read_now(kind: crate::spec::Kind, spec: &Spec, ctx: &ExecContext) -> CheckResult {
-    let Some(raw) = files::spec_path(spec) else {
+    let Some(raw) = file::spec_path(spec) else {
         return CheckResult::unreachable(kind.as_str().into(), "spec has no path");
     };
-    let Some(target) = files::target(raw) else {
+    let Some(target) = file::target(raw) else {
         return CheckResult::unreachable(
-            files::receipt(kind, spec, raw),
+            file::receipt(kind, spec, raw),
             "the path holds a control character",
         );
     };
     let (location, found) = match &target {
-        files::Target::Outside { path, .. }
+        file::Target::Outside { path, .. }
             if path.has_root() || is_drive_absolute(raw) || Path::new(raw).is_absolute() =>
         {
-            (receipt_path(path), files::find_at(path))
+            (receipt_path(path), file::find_at(path))
         }
-        files::Target::Outside { .. } | files::Target::Relative { .. } => {
+        file::Target::Outside { .. } | file::Target::Relative { .. } => {
             let Some(root) = ctx.root_for(spec.project()) else {
                 return CheckResult::unreachable(
-                    files::receipt(kind, spec, raw),
+                    file::receipt(kind, spec, raw),
                     "relative path and no project root on this device",
                 );
             };
             match &target {
-                files::Target::Relative { rel, .. } => {
-                    (receipt_path(&root.join(rel)), files::find_now(&root, rel))
+                file::Target::Relative { rel, .. } => {
+                    (receipt_path(&root.join(rel)), file::find_now(&root, rel))
                 }
                 _ => {
                     let full = root.join(raw);
-                    (receipt_path(&full), files::find_at(&full))
+                    (receipt_path(&full), file::find_at(&full))
                 }
             }
         }
     };
-    let receipt = files::receipt(kind, spec, &location);
-    files::answer(kind, spec, &target, found, receipt)
+    let receipt = file::receipt(kind, spec, &location);
+    file::answer(kind, spec, &target, found, receipt)
 }
 
 /// A file or directory exists. The reply is which of the two it is — the one
@@ -610,7 +615,7 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
     );
 
     let args: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let out = match crate::git::run(&args, &repo) {
+    let out = match crate::read::git::run(&args, &repo) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return CheckResult::unreachable(receipt, "git is not installed here")
         }

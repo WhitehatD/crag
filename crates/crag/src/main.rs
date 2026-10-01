@@ -12,7 +12,7 @@ mod hook;
 mod mcp;
 
 use anyhow::{bail, Result};
-use crag_core::reader::{self, ExecContext, ResolveRoot};
+use crag_core::read::{self, ExecContext, ResolveRoot};
 use crag_core::store::{DeviceRoots, Store};
 use crag_core::{derive_state, ChangeSet, Kind, Occasion, Outcome};
 use std::collections::HashMap;
@@ -1211,7 +1211,7 @@ fn inbox(argv: &[String]) -> Result<()> {
             let mut history = store.lane_history(lane.id)?;
 
             if crag_core::spec::is_local_read(check.kind, &check.spec) {
-                if let Some(result) = reader::read(check.kind, &check.spec, &ctx) {
+                if let Some(result) = read::read(check.kind, &check.spec, &ctx) {
                     let previous = store.latest_result(lane.id)?;
                     let state =
                         derive_state(result.outcome, result.reply.as_deref(), previous.as_ref());
@@ -1328,7 +1328,7 @@ fn parity(argv: &[String]) -> Result<()> {
             continue;
         }
 
-        let Some(result) = reader::read(check.kind, &check.spec, &ctx) else {
+        let Some(result) = read::read(check.kind, &check.spec, &ctx) else {
             continue;
         };
 

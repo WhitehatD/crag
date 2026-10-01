@@ -348,7 +348,7 @@ pub fn matches(
                     .any(|l| l.starts_with("body_matches") && l.trim_end().ends_with(": yes"));
             status_ok && body_ok
         }
-        Kind::Session => crate::session::holds(reply),
+        Kind::Session => crate::read::tool_log::holds(reply),
         Kind::CommandOutput | Kind::Judged => drift != Some(State::Changed),
     }
 }

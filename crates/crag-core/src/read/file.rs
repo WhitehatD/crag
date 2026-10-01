@@ -5,8 +5,8 @@
 //! two *sources*, and nothing else differs between them: how a spec's path is
 //! spelled, whether it names a directory, how much of a file is read, what
 //! "contains" and "has key" mean — all of it is decided here, once, by
-//! [`target`] and [`answer`]. The present reader ([`crate::reader`]) and the
-//! past reader ([`crate::past`]) only fetch what a [`Target`] names and hand
+//! [`target`] and [`answer`]. The present reader ([`crate::read`]) and the
+//! past reader ([`crate::read::past`]) only fetch what a [`Target`] names and hand
 //! the [`Found`] to [`answer`], so the two cannot disagree about a spelling,
 //! a size, or a match.
 
@@ -196,12 +196,12 @@ pub fn answer(
             Kind::Path => CheckResult::reply("file".into(), receipt, None),
             Kind::FileContains => {
                 let (text, truncated) = capped_text(&bytes);
-                crate::reader::contains_in(&text, truncated, spec, receipt)
+                crate::read::contains_in(&text, truncated, spec, receipt)
             }
             Kind::ConfigKey => {
                 let (text, truncated) = capped_text(&bytes);
                 let name = spec_path(spec).unwrap_or_default();
-                crate::reader::config_in(Path::new(name), &text, truncated, spec, receipt)
+                crate::read::config_in(Path::new(name), &text, truncated, spec, receipt)
             }
             _ => CheckResult::unreachable(receipt, "not a file check"),
         },

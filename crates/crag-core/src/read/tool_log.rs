@@ -252,7 +252,7 @@ pub fn record_call(
     subject: Option<&str>,
 ) -> Result<i64> {
     let subject = subject
-        .map(|s| crate::scrub::scrub_capped(s, SUBJECT_CAP))
+        .map(|s| crate::read::redact::scrub_capped(s, SUBJECT_CAP))
         .filter(|s| !s.is_empty());
     conn.execute(
         "INSERT INTO tool_calls (session_id, project, seq, tool, subject, at)

@@ -7,7 +7,7 @@
 //! mint a second one beside it — is decided in one place and cannot drift
 //! between the two callers.
 
-use crate::reader::{self, ExecContext, ResolveRoot};
+use crate::read::{self, ExecContext, ResolveRoot};
 use crate::record::{lane_for, record_result, Binding, Grade, Recorded, Session, World};
 use crate::reply::{CheckResult, State};
 use crate::spec::is_local_read;
@@ -63,7 +63,7 @@ pub fn ask(resolver: &CachedRoots<'_>, check: &Check) -> Option<CheckResult> {
     let ctx = ExecContext {
         resolve_root: resolver,
     };
-    reader::read(check.kind, &check.spec, &ctx)
+    read::read(check.kind, &check.spec, &ctx)
 }
 
 /// The write half: find-or-mint the lane, append the result. No I/O beyond

@@ -112,7 +112,7 @@ pub fn is_device_host(h: &str) -> bool {
 /// spec — exactly what the reader will open.
 ///
 /// `session` reads the tool log and nothing else: its surface is the fixed
-/// name [`crate::session::SURFACE`], never a file, so no edit and no commit
+/// name [`crate::read::tool_log::SURFACE`], never a file, so no edit and no commit
 /// selects it — it is asked only at session start.
 ///
 /// `None` for `command_output` and `judged`: crag cannot ask either, so there
@@ -137,7 +137,7 @@ pub fn derive_reads(kind: Kind, spec: &Spec) -> Option<Vec<String>> {
             }
             reads
         }
-        Kind::Session => vec![crate::session::SURFACE.to_string()],
+        Kind::Session => vec![crate::read::tool_log::SURFACE.to_string()],
         Kind::CommandOutput | Kind::Judged => return None,
     })
 }

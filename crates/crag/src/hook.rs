@@ -747,7 +747,8 @@ fn reads_changed_since(root: &Path, reads: &[String], since: &str) -> bool {
     if paths.is_empty() {
         return false;
     }
-    let git = |args: &[&str]| crag_core::git::stdout(args, root).is_some_and(|o| !o.is_empty());
+    let git =
+        |args: &[&str]| crag_core::read::git::stdout(args, root).is_some_and(|o| !o.is_empty());
     let since_arg = format!("--since={since}");
     let mut log = vec!["log", "-1", "--format=%H", since_arg.as_str(), "--"];
     log.extend(&paths);
@@ -1114,7 +1115,7 @@ fn post_tool(
     }
     let conn = rusqlite::Connection::open(db)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    crag_core::session::record_touch(&conn, &touch)
+    crag_core::read::tool_log::record_touch(&conn, &touch)
 }
 
 /// What one tool call left behind, read from the payload; nothing is written.
@@ -1123,12 +1124,12 @@ fn touch_of(
     roots: &DeviceRoots,
     here: &Standing,
     incoming: &Incoming,
-) -> crag_core::session::Touch {
+) -> crag_core::read::tool_log::Touch {
     let call = incoming
         .call
         .as_ref()
         .filter(|_| incoming.session_id.is_some())
-        .map(|call| crag_core::session::LoggedCall {
+        .map(|call| crag_core::read::tool_log::LoggedCall {
             project: here.projects().first().map(|p| p.to_string()),
             tool: call.tool.clone(),
             subject: call.subject.clone(),
@@ -1145,7 +1146,7 @@ fn touch_of(
     // alone (see `touched_projects`), never on path plus project together.
     if incoming.touched.is_empty() {
         if let Some(project) = &incoming.project {
-            touched.push(crag_core::session::Touched {
+            touched.push(crag_core::read::tool_log::Touched {
                 project: Some(project.clone()),
                 path: String::new(),
                 tool: tool.clone(),
@@ -1178,14 +1179,14 @@ fn touch_of(
                     .and_then(|c| c.project.clone())
                     .or_else(|| project_of(store, roots, &repo))
             });
-        touched.push(crag_core::session::Touched {
+        touched.push(crag_core::read::tool_log::Touched {
             project: owner,
             path: rel,
             tool: tool.clone(),
         });
     }
 
-    crag_core::session::Touch {
+    crag_core::read::tool_log::Touch {
         session_id: here.session_id.clone(),
         call,
         touched,
@@ -1200,7 +1201,7 @@ fn touch_of(
 /// answered: it may have recorded the call already, and recording it a
 /// second time would put one call in the session's log twice. Never an
 /// error: the session continues either way.
-fn touch_via_daemon(daemon_url: &str, touch: &crag_core::session::Touch) -> bool {
+fn touch_via_daemon(daemon_url: &str, touch: &crag_core::read::tool_log::Touch) -> bool {
     let sent = ureq::post(&format!("{daemon_url}/touch"))
         // Runs after every tool call, between the tool and the model.
         .timeout(std::time::Duration::from_secs(3))
@@ -1272,7 +1273,7 @@ fn capture_unknown(
     let text = serde_json::to_string_pretty(payload)?;
     // The cap is the payload's own length: this is a capture, and a cut
     // capture is a guess about where the interesting part was.
-    let scrubbed = crag_core::scrub::scrub_capped(&text, text.chars().count());
+    let scrubbed = crag_core::read::redact::scrub_capped(&text, text.chars().count());
     std::fs::write(&path, scrubbed)?;
 
     let mut kept: Vec<PathBuf> = std::fs::read_dir(dir)?
@@ -1647,7 +1648,7 @@ mod tests {
 
         let (request_line, body) = daemon.join().unwrap();
         assert!(request_line.starts_with("POST /touch "), "{request_line}");
-        let sent: crag_core::session::Touch = serde_json::from_str(&body).unwrap();
+        let sent: crag_core::read::tool_log::Touch = serde_json::from_str(&body).unwrap();
         assert_eq!(sent.session_id, "s");
         let call = sent.call.unwrap();
         assert_eq!(
@@ -1660,7 +1661,7 @@ mod tests {
         );
         let conn = rusqlite::Connection::open(&db).unwrap();
         assert!(
-            crag_core::session::calls_of(&conn, "crag", "s")
+            crag_core::read::tool_log::calls_of(&conn, "crag", "s")
                 .unwrap()
                 .is_empty(),
             "the daemon is the writer; the hook recorded nothing of its own"
@@ -1791,7 +1792,7 @@ Connection: close
         post_tool(&db, &store, &roots, &here, &incoming, &no_daemon()).unwrap();
 
         let conn = rusqlite::Connection::open(&db).unwrap();
-        let got = crag_core::session::calls_of(&conn, "crag", "s").unwrap();
+        let got = crag_core::read::tool_log::calls_of(&conn, "crag", "s").unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].tool, "Bash");
         assert_eq!(got[0].subject.as_deref(), Some("cargo test --workspace"));
@@ -1997,8 +1998,14 @@ Connection: close
         let db = never_answered_ledger("session-end-down");
         author_session_check(&db, "crag");
         let conn = rusqlite::Connection::open(&db).unwrap();
-        crag_core::session::record_call(&conn, "s", Some("crag"), "Bash", Some("cargo test"))
-            .unwrap();
+        crag_core::read::tool_log::record_call(
+            &conn,
+            "s",
+            Some("crag"),
+            "Bash",
+            Some("cargo test"),
+        )
+        .unwrap();
         drop(conn);
         let store = Store::open_readonly(&db).unwrap();
         let here = standing_for("crag");
