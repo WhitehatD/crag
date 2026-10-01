@@ -654,7 +654,7 @@ fn broken_rules_digest(broken: &[(i64, String, String)]) -> String {
 /// count with the remainder stated, so running out is visible rather than
 /// assumed. Never-answered questions come first, oldest first.
 fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
-    use crag_core::occasion::{due, DueBecause, Occasion, DEFAULT_CADENCE_DAYS};
+    use crag_core::recall::due::{due, DueBecause, Occasion, DEFAULT_CADENCE_DAYS};
     const LIMIT: usize = 3;
 
     let projects = here.projects();
@@ -1449,16 +1449,16 @@ mod tests {
     /// check to it — the only kind class `never_answered` fires for.
     fn author_unanswered_check(db: &Path, project: Option<&str>, claim: &str) {
         let conn = rusqlite::Connection::open(db).unwrap();
-        let saved =
-            crag_core::notes::save_note(&conn, "a story", project, "decision", None, None).unwrap();
-        let draft = crag_core::notes::CheckDraft {
+        let saved = crag_core::recall::save_note(&conn, "a story", project, "decision", None, None)
+            .unwrap();
+        let draft = crag_core::recall::CheckDraft {
             claim: claim.to_string(),
             kind: crag_core::Kind::Judged,
             spec: crag_core::spec::Spec(serde_json::json!({})),
             label: None,
             reads: vec!["the story".to_string()],
         };
-        crag_core::notes::attach(&conn, saved, &draft, None, &|_| None, None).unwrap();
+        crag_core::recall::attach(&conn, saved, &draft, None, &|_| None, None).unwrap();
     }
 
     fn standing_for(project: &str) -> Standing {
@@ -1891,7 +1891,7 @@ Connection: close
     /// something to ask about.
     fn author_session_check(db: &Path, project: &str) {
         let conn = rusqlite::Connection::open(db).unwrap();
-        let saved = crag_core::notes::save_note(
+        let saved = crag_core::recall::save_note(
             &conn,
             "tests before commits",
             Some(project),
@@ -1900,7 +1900,7 @@ Connection: close
             None,
         )
         .unwrap();
-        let draft = crag_core::notes::CheckDraft {
+        let draft = crag_core::recall::CheckDraft {
             claim: "cargo test runs before every git commit".to_string(),
             kind: crag_core::Kind::Session,
             spec: crag_core::spec::Spec(serde_json::json!({
@@ -1911,7 +1911,7 @@ Connection: close
             label: None,
             reads: Vec::new(),
         };
-        crag_core::notes::attach(&conn, saved, &draft, Some("dev"), &|_| None, None).unwrap();
+        crag_core::recall::attach(&conn, saved, &draft, Some("dev"), &|_| None, None).unwrap();
     }
 
     /// A stand-in daemon on an ephemeral loopback port — never 8786 — that

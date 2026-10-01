@@ -14,7 +14,7 @@
 //! Vectors are stored little-endian `f32`, normalised to unit length, so the
 //! cosine of two of them is their dot product.
 
-use crate::notes::{self, Hit};
+use crate::recall::{self, Hit};
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -339,7 +339,7 @@ pub struct Recalled {
 /// with no vector yet is judged by words alone and stays), then fused by
 /// reciprocal rank, best first, at most `limit`. A query nothing in the
 /// ledger is about therefore returns nothing. Without a model — or with no
-/// stored vectors yet — this is [`notes::recall`] exactly, and says
+/// stored vectors yet — this is [`recall::recall`] exactly, and says
 /// [`Ranking::Fts`].
 ///
 /// Each hit's `score`, `matched` and `terms` are its full-text coverage
@@ -353,7 +353,7 @@ pub fn recall(
 ) -> Result<Recalled> {
     let Some((sem, qv)) = meaning.filter(|(s, _)| !s.is_empty()) else {
         return Ok(Recalled {
-            hits: notes::recall(conn, query, project, limit)?,
+            hits: recall::recall(conn, query, project, limit)?,
             ranking: Ranking::Fts,
         });
     };
@@ -367,7 +367,7 @@ pub fn recall(
     let floor = sem.embedder.min_similarity();
 
     // Words: the full-text candidates the model does not rule out.
-    let mut words = notes::ranked(conn, query, project, LIST * 4, LIST * 4)?;
+    let mut words = recall::ranked(conn, query, project, LIST * 4, LIST * 4)?;
     for h in &mut words {
         h.similarity = sem.similarity(qv, h.id);
     }
@@ -468,7 +468,7 @@ fn recallable(
         .map(|(id, project, note_type, content, tags)| {
             (
                 id,
-                notes::hit_of(query, id, project, note_type, content, tags),
+                recall::hit_of(query, id, project, note_type, content, tags),
             )
         })
         .collect())
@@ -572,7 +572,7 @@ mod tests {
     }
 
     fn note(conn: &Connection, story: &str, tags: Option<&str>) -> i64 {
-        notes::save_note(conn, story, Some("crag"), "decision", tags, None).unwrap()
+        recall::save_note(conn, story, Some("crag"), "decision", tags, None).unwrap()
     }
 
     #[test]
@@ -588,7 +588,7 @@ mod tests {
         let a = note(&conn, "the daemon binds loopback", Some("network"));
         let b = note(&conn, "the ledger is one sqlite file", None);
         let old = note(&conn, "an old story", None);
-        notes::save_note(
+        recall::save_note(
             &conn,
             "a new story",
             Some("crag"),
@@ -717,7 +717,7 @@ mod tests {
             None,
         );
         let sem = embedded(&conn);
-        assert_eq!(notes::recall(&conn, "daemon", None, 8).unwrap().len(), 1);
+        assert_eq!(recall::recall(&conn, "daemon", None, 8).unwrap().len(), 1);
         let r = ask(&conn, &sem, "daemon");
         assert!(
             r.hits.is_empty(),
@@ -747,7 +747,7 @@ mod tests {
     #[test]
     fn meaning_respects_project_scope_and_supersession() {
         let conn = ledger();
-        let other = notes::save_note(
+        let other = recall::save_note(
             &conn,
             "loopback daemon",
             Some("elsewhere"),
@@ -759,7 +759,7 @@ mod tests {
         let old = note(&conn, "loopback daemon old", None);
         let sem = embedded(&conn);
         // Embedded while current; superseded after.
-        let new = notes::save_note(
+        let new = recall::save_note(
             &conn,
             "bind address",
             Some("crag"),
@@ -918,7 +918,7 @@ mod tests {
             let (mut fts_hits, mut fused_hits) = (0, 0);
             let (mut fts_rr, mut fused_rr) = (0.0, 0.0);
             for (id, q) in BENCH {
-                let words = notes::recall(&conn, q, None, 5).unwrap();
+                let words = recall::recall(&conn, q, None, 5).unwrap();
                 let fts_rank = words.iter().position(|h| h.id == id);
                 let qv = sem.embed_query(q).unwrap();
                 let fused = recall(&conn, Some((&sem, &qv)), q, None, 5).unwrap();
@@ -953,7 +953,7 @@ mod tests {
                 let top = all[0].1;
                 eprintln!("       {}", spread(&all));
                 let r = recall(&conn, Some((&sem, &qv)), q, None, 8).unwrap();
-                let words = notes::recall(&conn, q, None, 8).unwrap();
+                let words = recall::recall(&conn, q, None, 8).unwrap();
                 eprintln!(
                     "unrelated {q:?}: top sim {top:.3}, fused returns {}, fts alone returns {} (best coverage {:.2})",
                     r.hits.len(),

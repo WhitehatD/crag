@@ -5,6 +5,9 @@
 //! than extracted from it: crag owns no model and never decides what a
 //! paragraph meant.
 
+pub mod due;
+pub mod embed;
+
 use crate::author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
 use crate::spec::{Kind, Spec};
 use crate::store::record::utcnow_iso;
@@ -328,7 +331,7 @@ const RECALL_POOL_CAP: usize = 200;
 ///
 /// Full-text only: this is the ranking a process with no embedding model
 /// loaded uses (the prompt hook's fallback when the daemon is down), and the
-/// full-text half of [`crate::embed::recall`].
+/// full-text half of [`crate::recall::embed::recall`].
 ///
 /// Results are ordered by coverage (see [`Hit::score`]), then by bm25 rank.
 /// A pool several times `limit` is drawn from the index first, so the hits
@@ -903,7 +906,7 @@ mod tests {
         let stamped = attach(
             &conn,
             id,
-            &file_check("crates/crag-core/src/notes.rs", None),
+            &file_check("crates/crag-core/src/recall/mod.rs", None),
             None,
             &resolve,
             None,
@@ -922,7 +925,10 @@ mod tests {
         // repository's own, asked of the same function the trigger uses, so
         // the assertion cannot drift from the thing it describes.
         let anchor = crate::anchor_for(&repo).expect("this repository has root commits");
-        assert_eq!(fp, format!("file:{anchor}:crates/crag-core/src/notes.rs"));
+        assert_eq!(
+            fp,
+            format!("file:{anchor}:crates/crag-core/src/recall/mod.rs")
+        );
 
         // And the control: the same path with no project resolvable falls
         // back to the fused form. That is the state every one of those
@@ -930,7 +936,7 @@ mod tests {
         let fused = attach(
             &conn,
             id,
-            &file_check("crates/crag-core/src/reader.rs", None),
+            &file_check("crates/crag-core/src/read/mod.rs", None),
             None,
             &|_| None,
             None,
@@ -943,7 +949,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(fp, "file:crates/crag-core/src/reader.rs");
+        assert_eq!(fp, "file:crates/crag-core/src/read/mod.rs");
     }
 
     #[test]

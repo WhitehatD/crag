@@ -315,7 +315,7 @@ fn standing_of(check: &Check, latest: Option<Latest>) -> Standing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notes::{save_note, CheckDraft};
+    use crate::recall::{save_note, CheckDraft};
     use crate::spec::Spec;
     use crate::Kind;
 

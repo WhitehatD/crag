@@ -171,7 +171,7 @@ pub fn supersedable(conn: &Connection, old: i64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notes::save_note;
+    use crate::recall::save_note;
 
     fn ledger() -> Connection {
         let conn = Connection::open_in_memory().unwrap();

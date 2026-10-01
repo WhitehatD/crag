@@ -648,7 +648,7 @@ pub fn answer_due(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notes::{save_note, CheckDraft};
+    use crate::recall::{save_note, CheckDraft};
     use crate::store::DeviceRoots;
     use serde_json::json;
 

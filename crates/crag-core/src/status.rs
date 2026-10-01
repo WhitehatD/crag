@@ -868,7 +868,7 @@ block
         let conn = Connection::open(&db).unwrap();
         crate::store::schema::ensure(&conn).unwrap();
         let note = crate::source::find_or_create_repo(&conn, "widget", "AGENTS.md").unwrap();
-        let draft = crate::notes::CheckDraft {
+        let draft = crate::recall::CheckDraft {
             claim: "AGENTS.md still says loopback".into(),
             kind: crate::Kind::FileContains,
             spec: crate::spec::Spec(serde_json::json!({
@@ -879,7 +879,7 @@ block
             reads: Vec::new(),
         };
         let check =
-            crate::notes::attach(&conn, note, &draft, Some("dev"), &|_| None, None).unwrap();
+            crate::recall::attach(&conn, note, &draft, Some("dev"), &|_| None, None).unwrap();
         let section = &crate::section::split(FILE)[0];
         crate::site::restate(&conn, note, section, FILE, &[(check, 2)]).unwrap();
 
@@ -1035,7 +1035,7 @@ the daemon binds loopback only
         let conn = Connection::open(&db).unwrap();
         crate::store::schema::ensure(&conn).unwrap();
         let note = crate::source::find_or_create_repo(&conn, "widget", "AGENTS.md").unwrap();
-        let draft = crate::notes::CheckDraft {
+        let draft = crate::recall::CheckDraft {
             claim: "error messages are user-friendly".into(),
             kind: crate::Kind::Judged,
             spec: crate::spec::Spec(serde_json::json!({})),
@@ -1043,7 +1043,7 @@ the daemon binds loopback only
             reads: vec!["src/errors/".into()],
         };
         let check =
-            crate::notes::attach(&conn, note, &draft, Some("dev"), &|_| None, None).unwrap();
+            crate::recall::attach(&conn, note, &draft, Some("dev"), &|_| None, None).unwrap();
         let section = &crate::section::split(JUDGED_FILE)[0];
         crate::site::restate(&conn, note, section, JUDGED_FILE, &[(check, 2)]).unwrap();
         let lane = crate::lane_for(

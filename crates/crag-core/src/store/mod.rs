@@ -8,7 +8,7 @@ pub mod ask;
 pub mod record;
 pub mod schema;
 
-use crate::occasion::Attempt;
+use crate::recall::due::Attempt;
 use crate::reply::{Outcome, PreviousResult, State};
 use crate::spec::{Kind, Spec};
 use anyhow::{Context, Result};

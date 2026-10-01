@@ -23,7 +23,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use crag_core::embed::{self, Semantic};
+use crag_core::recall::embed::{self, Semantic};
 use crag_core::spec::Spec;
 use crag_core::store::record::Binding;
 use crag_core::store::{DeviceRoots, Store};
@@ -1166,7 +1166,8 @@ async fn propose(
                 Ok((d, _)) => d,
                 Err(e) => return fail(e).into_response(),
             };
-            let spec = crag_core::notes::stamp_project(draft.kind, draft.spec, Some(&body.project));
+            let spec =
+                crag_core::recall::stamp_project(draft.kind, draft.spec, Some(&body.project));
             proposed.push(crag_core::propose::Proposed {
                 expect: spec.expect(),
                 claim: draft.claim,

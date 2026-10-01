@@ -189,7 +189,7 @@ pub fn repair_note(
             .map_err(anyhow::Error::from)
             .and_then(LeakedCheck::draft);
         match draft
-            .and_then(|d| crate::notes::attach(conn, note_id, &d, device, resolve_root, None))
+            .and_then(|d| crate::recall::attach(conn, note_id, &d, device, resolve_root, None))
         {
             Ok(_) => out.checks_attached += 1,
             Err(e) => out.skipped.push(format!("check: {e}")),
@@ -210,10 +210,10 @@ struct LeakedCheck {
 }
 
 impl LeakedCheck {
-    fn draft(self) -> anyhow::Result<crate::notes::CheckDraft> {
+    fn draft(self) -> anyhow::Result<crate::recall::CheckDraft> {
         let kind = crate::Kind::parse(&self.kind)
             .ok_or_else(|| anyhow::anyhow!("unknown kind {:?}", self.kind))?;
-        Ok(crate::notes::CheckDraft {
+        Ok(crate::recall::CheckDraft {
             claim: self.claim,
             kind,
             spec: crate::spec::Spec(self.spec),
