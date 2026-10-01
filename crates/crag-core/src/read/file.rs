@@ -199,7 +199,9 @@ pub fn answer(
         }
         Found::Directory => match kind {
             Kind::Path => CheckResult::found("directory".into(), receipt, None),
-            _ => CheckResult::unreachable(receipt, "target is a directory"),
+            // The path resolved and names a directory, which no file reader
+            // can read: the check points at the wrong thing.
+            _ => CheckResult::malformed(receipt, "target is a directory"),
         },
         Found::File(bytes) => match kind {
             Kind::Path => CheckResult::found("file".into(), receipt, None),
@@ -212,7 +214,7 @@ pub fn answer(
                 let name = spec_path(spec).unwrap_or_default();
                 config_in(Path::new(name), &text, truncated, spec, receipt)
             }
-            _ => CheckResult::unreachable(receipt, "not a file check"),
+            _ => CheckResult::malformed(receipt, "not a file check"),
         },
     }
 }
@@ -224,7 +226,7 @@ fn contains_in(text: &str, truncated: bool, spec: &Spec, receipt: String) -> Che
     let mode = spec.match_mode();
     let matches = match matches_with_lineno(text, pattern, mode, spec.bool("ignore_case")) {
         Ok(m) => m,
-        Err(e) => return CheckResult::unreachable(receipt, "bad pattern").with_error(e),
+        Err(e) => return CheckResult::malformed(receipt, "bad pattern").with_error(e),
     };
 
     if truncated && matches.is_empty() {
@@ -272,9 +274,10 @@ fn config_in(
         config::Loaded::Ok(doc) => doc,
         // The file is there but could not be read AS a document: no
         // representation was obtained, so this is `unreachable`, not `missing`.
-        config::Loaded::ParseFailed(why) | config::Loaded::Unsupported(why) => {
-            return CheckResult::unreachable(receipt, &why)
-        }
+        // A document that does not parse may parse after the next edit; a
+        // format crag has no parser for never will.
+        config::Loaded::ParseFailed(why) => return CheckResult::unreachable(receipt, &why),
+        config::Loaded::Unsupported(why) => return CheckResult::malformed(receipt, &why),
     };
 
     match config::dig(&doc, key) {

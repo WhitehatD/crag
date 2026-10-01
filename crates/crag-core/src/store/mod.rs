@@ -185,6 +185,7 @@ fn stored_gist(
         error: None,
         locations: None,
         holds: None,
+        malformed: false,
     };
     Some(result.gist(check.kind, &check.spec))
 }

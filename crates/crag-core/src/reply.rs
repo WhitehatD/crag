@@ -76,6 +76,14 @@ pub struct CheckResult {
     /// `Some(true)` "what I found satisfies the spec", `Some(false)` "it does
     /// not", `None` when it stated none. Always `None` for a reading crag took.
     pub holds: Option<bool>,
+    /// Set only on an `unreachable` reading whose reader found where to look
+    /// and could not read what is there as this kind: a directory handed to
+    /// a file reader, a pattern that does not compile, a config format crag
+    /// does not parse, a URL the client refuses before connecting. The CHECK
+    /// is wrong, not this device's view — a root that does not resolve here,
+    /// git or the network missing, a permission refused all leave it unset.
+    /// Read at birth only, where such a check is refused instead of admitted.
+    pub malformed: bool,
 }
 
 impl CheckResult {
@@ -89,6 +97,7 @@ impl CheckResult {
             error: None,
             locations,
             holds: None,
+            malformed: false,
         }
     }
 
@@ -102,6 +111,7 @@ impl CheckResult {
             error: None,
             locations: None,
             holds: None,
+            malformed: false,
         }
     }
 
@@ -115,6 +125,16 @@ impl CheckResult {
             error: None,
             locations: None,
             holds: None,
+            malformed: false,
+        }
+    }
+
+    /// An `unreachable` reading of a check that cannot be read as its kind
+    /// where it points — see [`CheckResult::malformed`].
+    pub fn malformed(receipt: String, reason: &str) -> Self {
+        Self {
+            malformed: true,
+            ..Self::unreachable(receipt, reason)
         }
     }
 

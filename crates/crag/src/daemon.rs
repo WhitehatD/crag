@@ -617,43 +617,93 @@ async fn save(
         }
     };
 
+    let note_project = crag_core::source::head(&conn, id)
+        .ok()
+        .flatten()
+        .and_then(|s| s.project);
+    drop(conn);
+
     // A rejected check costs the check and never the note. Capture is sacred:
     // a memory that refuses to save because one question was malformed is a
     // memory that teaches you not to save.
-    let existed: std::collections::HashSet<i64> = store
-        .live_checks_for(id)
-        .unwrap_or_default()
+    //
+    // THE-LOOP §5: every new check runs once, now. The read happens before
+    // the check is stored and outside the lock: a check whose reader found
+    // its target and could not read it as its kind is refused with the
+    // reader's reason, never admitted. A check this note already asks is
+    // not born again and is not read.
+    let live_before = store.live_checks_for(id).unwrap_or_default();
+    let existed: std::collections::HashSet<i64> = live_before.iter().map(|c| c.id).collect();
+    let asked: std::collections::HashSet<String> = live_before
         .iter()
-        .map(|c| c.id)
+        .map(|c| {
+            crag_core::instruction::propose::check_id(&c.asks, c.kind, &c.spec, c.spec.expect())
+        })
         .collect();
-    let (mut accepted, mut rejected) = (Vec::new(), Vec::new());
+    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
+    let mut rejected = Vec::new();
+    let mut born = Vec::new();
     for item in body.checks {
         let claim = item.claim.clone();
-        match item
-            .draft()
-            .and_then(|(d, replaces)| crag_core::attach(&conn, id, &d, &resolve, replaces))
-        {
-            Ok(check_id) => accepted.push(check_id),
-            Err(e) => rejected.push(serde_json::json!({
-                "claim": claim, "reason": e.to_string()
-            })),
+        let (draft, replaces) = match item.draft() {
+            Ok(d) => d,
+            Err(e) => {
+                rejected.push(serde_json::json!({ "claim": claim, "reason": e.to_string() }));
+                continue;
+            }
+        };
+        let spec = crag_core::recall::stamp_project(
+            draft.kind,
+            draft.spec.clone(),
+            note_project.as_deref(),
+        );
+        let content_id = crag_core::instruction::propose::check_id(
+            &draft.claim,
+            draft.kind,
+            &spec,
+            spec.expect(),
+        );
+        let reading = if replaces.is_none() && asked.contains(&content_id) {
+            None
+        } else {
+            match crag_core::store::ask::birth(&resolver, draft.kind, &spec) {
+                Ok(reading) => reading,
+                Err(reason) => {
+                    rejected.push(serde_json::json!({ "claim": claim, "reason": reason }));
+                    continue;
+                }
+            }
+        };
+        born.push((claim, draft, replaces, reading));
+    }
+
+    let mut accepted = Vec::new();
+    let mut first_readings = std::collections::HashMap::new();
+    {
+        let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+        for (claim, draft, replaces, reading) in born {
+            match crag_core::attach(&conn, id, &draft, &resolve, replaces) {
+                Ok(check_id) => {
+                    accepted.push(check_id);
+                    if let Some(r) = reading {
+                        first_readings.entry(check_id).or_insert(r);
+                    }
+                }
+                Err(e) => rejected.push(serde_json::json!({
+                    "claim": claim, "reason": e.to_string()
+                })),
+            }
         }
     }
-    drop(conn);
 
-    // THE-LOOP §5: every new check runs once, now — the read outside the
-    // lock, the record step under it. One whose birth read does not hold is
-    // returned with what was found and the ways out.
-    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
+    // The birth reading is recorded under the lock; one that does not hold
+    // is returned with what was found and the ways out.
     let live = store.live_checks_for(id).unwrap_or_default();
     let mut born_failing = Vec::new();
-    for check in live
-        .iter()
-        .filter(|c| accepted.contains(&c.id) && !existed.contains(&c.id))
-    {
-        if let Some(reading) = crag_core::store::ask::ask(&resolver, check) {
+    for check in live.iter().filter(|c| !existed.contains(&c.id)) {
+        if let Some(reading) = first_readings.get(&check.id) {
             let (_, failing) =
-                birth_record(&app, &session, crag_core::Origin::Ledger, check, &reading);
+                birth_record(&app, &session, crag_core::Origin::Ledger, check, reading);
             born_failing.extend(failing);
         }
     }
@@ -1396,6 +1446,48 @@ async fn propose(
         }
     }
 
+    // THE-LOOP §5: every new check runs once, now — read before it is stored
+    // and outside the lock. A proposal the file already asks, or one someone
+    // retired, is not born and is not read here; one whose reader found its
+    // target and could not read it as its kind is refused on its line with
+    // the reader's reason, never admitted.
+    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
+    let content_id = |claim: &str, kind: Kind, spec: &Spec| {
+        crag_core::instruction::propose::check_id(claim, kind, spec, spec.expect())
+    };
+    let known: std::collections::HashSet<String> =
+        match crag_core::source::find_repo(store.conn(), &body.project, path) {
+            Some(sid) => store
+                .live_checks_for(sid)
+                .unwrap_or_default()
+                .into_iter()
+                .chain(store.retired_checks_for(sid).unwrap_or_default())
+                .map(|c| content_id(&c.asks, c.kind, &c.spec))
+                .collect(),
+            None => Default::default(),
+        };
+    let mut first_readings: std::collections::HashMap<String, crag_core::CheckResult> =
+        Default::default();
+    let mut refused_lines = Vec::new();
+    proposed.retain(|p| {
+        let id = content_id(&p.claim, p.kind, &p.spec);
+        if known.contains(&id) || first_readings.contains_key(&id) {
+            return true;
+        }
+        match crag_core::store::ask::birth(&resolver, p.kind, &p.spec) {
+            Ok(reading) => {
+                if let Some(r) = reading {
+                    first_readings.insert(id, r);
+                }
+                true
+            }
+            Err(reason) => {
+                refused_lines.push(serde_json::json!({ "line": p.line, "rejected": reason }));
+                false
+            }
+        }
+    });
+
     // Admission. Identity is matched against every live check the file has
     // (THE-LOOP §2: content, never position), so a claim restated in a
     // second section, or attached directly, is kept rather than admitted
@@ -1515,18 +1607,20 @@ async fn propose(
         )
     };
 
-    // THE-LOOP §5: every new check runs once, now. The read happens outside
-    // the lock; the record step takes it.
-    let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(app.roots.as_deref()));
+    // The birth reading taken above is recorded under the lock.
     let live = store.live_checks_for(source_id).unwrap_or_default();
-    let mut admitted = rejected_lines;
+    let mut admitted = refused_lines;
+    admitted.extend(rejected_lines);
     let mut born_failing = Vec::new();
     let mut to_corroborate: Vec<(i64, usize, Kind, Spec)> = Vec::new();
     for (id, line, kind, spec) in admit_results {
         let Some(check) = live.iter().find(|c| c.id == id) else {
             continue;
         };
-        let reading = crag_core::store::ask::ask(&resolver, check);
+        let reading = match first_readings.get(&content_id(&check.asks, check.kind, &check.spec)) {
+            Some(r) => Some(r.clone()),
+            None => crag_core::store::ask::ask(&resolver, check),
+        };
         let verdict = reading.as_ref().map(|r| {
             let (verdict, failing) =
                 birth_record(&app, &session, crag_core::Origin::Repo, check, r);
@@ -4156,6 +4250,94 @@ crag · 0 rules
         );
         assert_eq!(reasons[3].1, "judged needs a non-empty \"reads\"");
         assert_eq!(reasons.len(), 4, "{reasons:?}");
+    }
+
+    #[tokio::test]
+    async fn a_check_that_reads_a_directory_as_a_file_is_refused_at_birth_where_the_root_resolves()
+    {
+        let Bed { app, db, .. } = bed("save-birth-malformed");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(repo.join("crates")).unwrap();
+        register_project(&db, "widget", &repo);
+        let save = |project: &'static str| {
+            let app = app.clone();
+            async move {
+                post(
+                    &app,
+                    "/save",
+                    serde_json::json!({
+                        "story": "the crates mention x",
+                        "project": project,
+                        "checks": [{ "claim": "crates mention x", "kind": "file_contains",
+                                     "spec": { "path": "crates", "pattern": "x" } }],
+                    }),
+                )
+                .await
+            }
+        };
+
+        // The root resolves and the path names a directory: the check is
+        // wrong, so it is never stored.
+        let here = save("widget").await;
+        assert_eq!(here["ok"], true, "{here}");
+        assert!(here["accepted"].as_array().unwrap().is_empty(), "{here}");
+        let reason = here["rejected"][0]["reason"].as_str().unwrap();
+        let dir = repo.join("crates").to_string_lossy().replace('\\', "/");
+        assert!(reason.contains(&dir), "{reason}");
+        assert!(reason.contains("target is a directory"), "{reason}");
+        let stored: i64 = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM checks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, 0);
+
+        // The same spec where the project does not resolve on this device:
+        // this device cannot look, and that is all it says.
+        let elsewhere = save("elsewhere").await;
+        assert_eq!(
+            elsewhere["accepted"].as_array().unwrap().len(),
+            1,
+            "{elsewhere}"
+        );
+        assert!(elsewhere["rejected"].as_array().unwrap().is_empty());
+        assert_eq!(
+            elsewhere["born_failing"][0]["verdict"], "not_here",
+            "{elsewhere}"
+        );
+    }
+
+    #[tokio::test]
+    async fn propose_refuses_a_check_that_reads_a_directory_as_a_file() {
+        let ProposeBed {
+            app,
+            db,
+            section_hash,
+        } = propose_bed("propose-birth-malformed", agents_md_fixture()).await;
+        std::fs::create_dir_all(db.parent().unwrap().join("repo/crates")).unwrap();
+        let resp = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [
+                    { "line": 1, "reason": "structural" },
+                    { "line": 2, "checks": [{
+                        "claim": "the crates mention # One",
+                        "kind": "file_contains",
+                        "spec": { "path": "crates", "pattern": "# One" }
+                    }]},
+                    { "line": 3, "reason": "structural" }
+                ]
+            }),
+        )
+        .await;
+        assert!(resp["ok"].as_bool().unwrap(), "{resp}");
+        assert_eq!(resp["admitted"].as_array().unwrap().len(), 1, "{resp}");
+        assert_eq!(resp["admitted"][0]["line"], 2);
+        let reason = resp["admitted"][0]["rejected"].as_str().unwrap();
+        assert!(reason.contains("crates"), "{reason}");
+        assert!(reason.contains("target is a directory"), "{reason}");
+        assert_eq!(resp["born_failing"], serde_json::json!([]));
     }
 
     #[tokio::test]
