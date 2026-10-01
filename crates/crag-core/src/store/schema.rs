@@ -722,7 +722,22 @@ CREATE TABLE IF NOT EXISTS check_lanes (
 );
 
 -- What came back, every time. Append-only: nothing here is ever updated to a
--- newer truth, because the diff between consecutive rows IS the signal.
+-- newer truth, because the diff between consecutive rows IS the signal. The
+-- one column ever set after the insert is `delivered_at`, below.
+--
+-- `delivered_at` — when a `session` check's answer was reported to an agent
+-- at a session start. Only `session` rows carry it, and only
+-- read/tool_log.rs touches it:
+--   written by `mark_delivered`, from `answer_due` at a START — on the row
+--     the start records (reported in the same breath), and on a row the
+--     session's own END recorded, the first time a start reports it;
+--   read by `latest`, for `answer_due` — an end-recorded answer whose
+--     `delivered_at` is NULL is reported by the next start, once.
+-- Nothing else writes it: the prompt hook stamps nothing on a result, and
+-- the session-start sweep keeps its own `sweep_shown` table. No other
+-- kind's row can become a session check's latest, so no other delivery
+-- can defeat the once-only report. `idx_check_results_undelivered` is read
+-- by no query today.
 CREATE TABLE IF NOT EXISTS check_results (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     check_lane_id   INTEGER NOT NULL,

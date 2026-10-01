@@ -516,7 +516,9 @@ fn latest(store: &Store, check_id: i64, device: &str) -> Result<Option<Latest>> 
     )
 }
 
-/// Stamp one result as put in front of an agent.
+/// Stamp one `session` result as reported to an agent at a session start —
+/// the only writer of `check_results.delivered_at` (the column's comment in
+/// `store/schema.rs` lists its one reader, [`latest`]).
 fn mark_delivered(conn: &Connection, lane_id: i64, seq: i64) -> Result<()> {
     conn.execute(
         "UPDATE check_results SET delivered_at = ?1
