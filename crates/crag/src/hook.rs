@@ -744,11 +744,18 @@ fn reconcile_digest(
     if request.is_empty() {
         return Ok(broken);
     }
-    let digest = match reply.map(|r| r.news) {
+    // A reading that moved and still holds is crag working, not news.
+    let news = reply.map(|r| {
+        r.news
+            .into_iter()
+            .filter(|n| n.verdict != "holds")
+            .collect::<Vec<_>>()
+    });
+    let digest = match news {
         Some(news) if news.is_empty() => {
-            // Everything asked came back `same` or `first` — the ordinary
-            // case, and worth exactly one quiet line: the watermark moved,
-            // nothing needs the agent's eye.
+            // Everything asked came back holding, or `same` or `first` — the
+            // ordinary case, and worth exactly one quiet line: the watermark
+            // moved, nothing needs the agent's eye.
             Ok(format!(
                 "crag: {moved} file(s) moved in {where_}; {total_selected} question(s) \
                  re-checked, all consistent.\n"
@@ -760,9 +767,16 @@ fn reconcile_digest(
                  changed answer.\n",
                 news.len()
             );
-            for (id, verdict) in news.iter().take(12) {
-                let label = labels.get(id).map(String::as_str).unwrap_or("?");
-                out.push_str(&format!("  ({verdict}) #{id} {label}\n"));
+            for n in news.iter().take(12) {
+                let evidence = Evidence {
+                    found: n.found.as_deref(),
+                    since: None,
+                    cause: None,
+                };
+                out.push_str(&format!(
+                    "  {}\n",
+                    check_line(&n.verdict, &n.claim, &evidence)
+                ));
             }
             Ok(out)
         }
@@ -795,8 +809,13 @@ fn broken_rules_digest(broken: &[(i64, String, String)]) -> String {
         "crag: the previous session broke {} rule(s):\n",
         broken.len()
     );
-    for (id, label, reason) in broken.iter().take(12) {
-        out.push_str(&format!("  #{id} {label} — {reason}\n"));
+    for (_, claim, reason) in broken.iter().take(12) {
+        let evidence = Evidence {
+            found: Some(reason.as_str()).filter(|r| !r.is_empty()),
+            since: None,
+            cause: None,
+        };
+        out.push_str(&format!("  {}\n", check_line("violated", claim, &evidence)));
     }
     out
 }
@@ -934,12 +953,19 @@ fn parse_iso(s: &str) -> Option<std::time::SystemTime> {
         .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
 }
 
+/// One git-selected check whose reading moved, as `/reconcile` reported it.
+struct News {
+    verdict: String,
+    claim: String,
+    found: Option<String>,
+}
+
 /// What `/reconcile` answered.
 struct ReconcileReply {
-    /// Git-selected checks whose reading moved: `(check_id, verdict)`.
-    news: Vec<(i64, String)>,
+    /// Git-selected checks whose reading moved.
+    news: Vec<News>,
     /// Trusted `session` checks the previous session broke:
-    /// `(check_id, label, reason)`.
+    /// `(check_id, claim, reason)`.
     broken: Vec<(i64, String, String)>,
 }
 
@@ -987,7 +1013,13 @@ fn reconcile_via_daemon(
     Asked::Answered(ReconcileReply {
         news: news
             .iter()
-            .filter_map(|n| Some((n["check_id"].as_i64()?, n["verdict"].as_str()?.to_string())))
+            .filter_map(|n| {
+                Some(News {
+                    verdict: n["verdict"].as_str()?.to_string(),
+                    claim: n["claim"].as_str().unwrap_or_default().to_string(),
+                    found: n["found"].as_str().map(str::to_string),
+                })
+            })
             .collect(),
         broken: v["broken"]
             .as_array()
@@ -996,7 +1028,7 @@ fn reconcile_via_daemon(
             .filter_map(|n| {
                 Some((
                     n["check_id"].as_i64()?,
-                    n["label"].as_str()?.to_string(),
+                    n["claim"].as_str().or(n["label"].as_str())?.to_string(),
                     n["reason"].as_str().unwrap_or_default().to_string(),
                 ))
             })
@@ -1122,10 +1154,10 @@ fn prompt(
 /// The "crag remembers" block: each note's preview, then what its checks need
 /// from the agent.
 ///
-/// A check crag never saw hold, and a question nobody answered, is listed
-/// with its ways out ([`prove_or_kill`]), at most [`PROVE_OR_KILL_PER_NOTE`]
-/// per note. Any other check is shown only when its verdict is news
-/// ([`NEWS`]): a check that holds is the promise being kept.
+/// Each check that does not hold gets one line, `<verdict>: <claim> —
+/// <evidence>` ([`check_line`]); a check that holds gets none. A check crag
+/// never saw hold, and a question nobody answered, is listed with its ways
+/// out instead ([`prove_or_kill`]). At most [`LINES_PER_NOTE`] of each.
 fn remembered(hits: &[Delivered], refreshed: bool) -> String {
     let mut out = String::from(if refreshed {
         "crag remembers:\n"
@@ -1141,27 +1173,89 @@ fn remembered(hits: &[Delivered], refreshed: bool) -> String {
             &h.note_type,
             &h.content,
         ));
+        let mut verdicts = Vec::new();
         let mut owed = Vec::new();
         for c in &h.checks {
             if let Some(line) = prove_or_kill(h.id, c) {
                 owed.push(line);
-            } else if NEWS.contains(&c.verdict.as_str()) {
-                let reply = c.reply.as_deref().unwrap_or("");
-                out.push_str(&format!("      ({}) {} — {}\n", c.verdict, c.label, reply));
+            } else if let Some(line) = verdict_line(c) {
+                verdicts.push(line);
             }
         }
-        for line in owed.into_iter().take(PROVE_OR_KILL_PER_NOTE) {
+        let lines = verdicts
+            .into_iter()
+            .take(LINES_PER_NOTE)
+            .chain(owed.into_iter().take(LINES_PER_NOTE));
+        for line in lines {
             out.push_str(&format!("      {line}\n"));
         }
     }
     out
 }
 
+/// How many lines of each sort one note's checks get.
+const LINES_PER_NOTE: usize = 3;
+
+/// What a check line says beside its claim: what the latest reading found,
+/// since when the claim has not held, and the commit it stopped holding
+/// across.
+struct Evidence<'a> {
+    found: Option<&'a str>,
+    since: Option<&'a str>,
+    cause: Option<&'a DeliveredCause>,
+}
+
+/// `<verdict>: <claim> — <found> · since <date> · in <commit> "<subject>"`,
+/// each part of the evidence only when known.
+fn check_line(verdict: &str, claim: &str, evidence: &Evidence) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(found) = evidence.found {
+        parts.push(found.to_string());
+    }
+    if let Some(since) = evidence.since {
+        parts.push(format!("since {since}"));
+    }
+    if let Some(c) = evidence.cause {
+        parts.push(format!("in {} \"{}\"", c.commit, c.subject));
+    }
+    if parts.is_empty() {
+        format!("{verdict}: {claim}")
+    } else {
+        format!("{verdict}: {claim} — {}", parts.join(" · "))
+    }
+}
+
+/// The line for a check whose latest reading does not hold, or `None` when
+/// it holds or has no reading. A question the agent answers renders as
+/// `judged`: `does not hold` when its answer says so, `its answer changed`
+/// when the answer moved and stated nothing.
+fn verdict_line(c: &DeliveredCheck) -> Option<String> {
+    if c.outcome.is_none() || !NEWS.contains(&c.verdict.as_str()) {
+        return None;
+    }
+    let said = answered_by_agent(c).then(|| match c.verdict.as_str() {
+        "violated" => "does not hold".to_string(),
+        _ => format!("its answer changed: {}", c.reply.as_deref().unwrap_or("")),
+    });
+    let evidence = Evidence {
+        found: said
+            .as_deref()
+            .or(c.found.as_deref())
+            .or(c.reply.as_deref()),
+        since: c.since.as_deref(),
+        cause: c.cause.as_ref(),
+    };
+    let verdict = if said.is_some() { "judged" } else { &c.verdict };
+    Some(check_line(verdict, &c.claim, &evidence))
+}
+
 /// The verdicts worth interrupting for. Everything else is crag working.
 const NEWS: [&str; 3] = ["stale", "violated", "not_here"];
 
-/// How many checks of one note are listed with their ways out.
-const PROVE_OR_KILL_PER_NOTE: usize = 3;
+/// Whether the agent answers this check rather than crag reading it.
+fn answered_by_agent(c: &DeliveredCheck) -> bool {
+    matches!(c.kind.as_str(), "command_output" | "judged")
+}
 
 /// The line for a check of note `source_id` that the agent must prove or
 /// kill, or `None` for one that needs nothing:
@@ -1171,8 +1265,7 @@ const PROVE_OR_KILL_PER_NOTE: usize = 3;
 /// * a check crag reads that it never saw hold —
 ///   `unproven: <claim> — <found> · fix the check (save source_id=<sid>, replaces=<id>) or retire(<id>)`
 fn prove_or_kill(source_id: i64, c: &DeliveredCheck) -> Option<String> {
-    let answered_by_agent = matches!(c.kind.as_str(), "command_output" | "judged");
-    if answered_by_agent {
+    if answered_by_agent(c) {
         return c
             .outcome
             .is_none()
@@ -1235,7 +1328,6 @@ struct Delivered {
 struct DeliveredCheck {
     #[serde(default)]
     check_id: i64,
-    label: String,
     #[serde(default)]
     kind: String,
     /// `holds`, `stale`, `violated`, `unproven` or `not_here`.
@@ -1255,6 +1347,19 @@ struct DeliveredCheck {
     trusted: bool,
     #[serde(default)]
     found: Option<String>,
+    /// The date the current run of readings that do not hold began.
+    #[serde(default)]
+    since: Option<String>,
+    /// The commit the claim stopped holding across, when attributed.
+    #[serde(default)]
+    cause: Option<DeliveredCause>,
+}
+
+/// A commit a delivered check's claim stopped holding across.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct DeliveredCause {
+    commit: String,
+    subject: String,
 }
 
 fn trusted_by_default() -> bool {
@@ -1924,7 +2029,6 @@ mod tests {
     ) -> DeliveredCheck {
         DeliveredCheck {
             check_id: id,
-            label: format!("label {id}"),
             kind: kind.to_string(),
             verdict: verdict.to_string(),
             outcome: outcome.map(str::to_string),
@@ -1932,6 +2036,8 @@ mod tests {
             claim: format!("claim {id}"),
             trusted,
             found: found.map(str::to_string),
+            since: None,
+            cause: None,
         }
     }
 
@@ -1979,12 +2085,20 @@ mod tests {
                 check(4, "judged", "unproven", None, false, None),
                 check(5, "judged", "holds", Some("found"), false, None),
                 check(6, "port", "unproven", None, false, None),
+                check(
+                    7,
+                    "path",
+                    "holds",
+                    Some("found"),
+                    true,
+                    Some("d/ is a directory"),
+                ),
             ])],
             true,
         );
         assert_eq!(
             out,
-            "crag remembers:\n  [crag/#42] a note\n      (stale) label 2 — r\n      \
+            "crag remembers:\n  [crag/#42] a note\n      stale: claim 2 — b/ does not exist\n      \
              unproven: claim 3 — not found in c.rs: \"y\" · fix the check (save source_id=42, \
              replaces=3) or retire(3)\n      unanswered: claim 4 — answer with report(4, reply, \
              holds) or retire(4)\n      unproven: claim 6 — not read yet · fix the check \
@@ -2013,6 +2127,39 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("(stale)"), "{out}");
+    }
+
+    #[test]
+    fn a_failing_check_line_names_what_was_found_since_when_and_the_commit() {
+        let mut c = check(
+            9,
+            "path",
+            "stale",
+            Some("missing"),
+            true,
+            Some("crates/x.rs does not exist"),
+        );
+        c.claim = "crates/x.rs holds the reader".into();
+        c.since = Some("2026-09-30".into());
+        c.cause = Some(DeliveredCause {
+            commit: "49a691e".into(),
+            subject: "merge: one-direction file reader".into(),
+        });
+        assert_eq!(
+            verdict_line(&c).unwrap(),
+            "stale: crates/x.rs holds the reader — crates/x.rs does not exist · since \
+             2026-09-30 · in 49a691e \"merge: one-direction file reader\""
+        );
+        // A question the agent answered renders as judged.
+        let mut j = check(10, "judged", "violated", Some("found"), false, None);
+        j.since = Some("2026-09-29".into());
+        assert_eq!(
+            verdict_line(&j).unwrap(),
+            "judged: claim 10 — does not hold · since 2026-09-29"
+        );
+        // A check that holds, or was never read, has no line.
+        assert!(verdict_line(&check(11, "path", "holds", Some("found"), true, None)).is_none());
+        assert!(verdict_line(&check(12, "path", "unproven", None, true, None)).is_none());
     }
 
     /// A loopback URL nothing listens on: bound, then released, so a connect

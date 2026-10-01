@@ -1096,12 +1096,13 @@ async fn reconcile(
             sources_to_refresh.insert(a.source_id);
             // A broken rule is news only when crag trusts the check reads
             // its line — an unproven check is never a finding (§3).
-            let trusted = checks
-                .iter()
-                .any(|c| c.id == a.check_id && c.trust == "trusted");
+            let check = checks.iter().find(|c| c.id == a.check_id);
+            let trusted = check.is_some_and(|c| c.trust == "trusted");
             if trusted && a.verdict == crag_core::reply::Verdict::Violated {
                 broken.push(serde_json::json!({
-                    "check_id": a.check_id, "label": a.label, "reason": a.reason,
+                    "check_id": a.check_id, "label": a.label,
+                    "claim": check.map_or(a.label.as_str(), |c| c.asks.as_str()),
+                    "verdict": a.verdict.as_str(), "reason": a.reason,
                 }));
             }
         }

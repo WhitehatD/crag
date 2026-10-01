@@ -23,6 +23,18 @@ use crate::reply::{verdict, PreviousResult, Verdict};
 use crate::spec::{Kind, Spec};
 use std::path::Path;
 
+/// The commit HEAD's first-parent line stood at, at the instant `at` (an ISO
+/// timestamp): the newest commit committed no later than `at`. For a check
+/// with no corroboration commit this is the point it last held at, taken
+/// from the time of the last reading that held.
+pub fn commit_at(repo: &Path, at: &str) -> Option<String> {
+    let before = format!("--before={at}");
+    let out =
+        crate::read::git::stdout(&["rev-list", "-1", "--first-parent", &before, "HEAD"], repo)?;
+    let commit = out.trim();
+    (!commit.is_empty()).then(|| commit.to_string())
+}
+
 /// First-parent commits examined, newest first, before the walk stops.
 const HISTORY_LIMIT: usize = 5000;
 
@@ -283,6 +295,15 @@ mod tests {
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         run(&dir, &["init", "-q"]);
         dir
+    }
+
+    #[test]
+    fn the_commit_at_an_instant_is_the_newest_committed_by_then() {
+        let dir = repo("at");
+        std::fs::write(dir.join("a"), "1").unwrap();
+        let first = commit(&dir, "one");
+        assert_eq!(commit_at(&dir, "2037-01-01T00:00:00+00:00"), Some(first));
+        assert_eq!(commit_at(&dir, "1971-01-01T00:00:00Z"), None);
     }
 
     #[test]

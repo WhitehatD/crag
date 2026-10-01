@@ -165,6 +165,22 @@ pub struct Standing {
     /// The latest reading in one line — what was read and what came back.
     /// `None` when nothing has been read, and for a kind the agent answers.
     pub found: Option<String>,
+    /// The agent's stated conclusion with its latest answer, for a kind it
+    /// answers: `true` "it holds", `false` "it does not".
+    pub holds: Option<bool>,
+    /// The date (`YYYY-MM-DD`) the current run of readings that do not hold
+    /// began; `None` when the check holds or has no reading.
+    pub since: Option<String>,
+    /// The commit across which a `stale` claim stopped holding, when
+    /// [`crate::instruction::cause`] can attribute one.
+    pub cause: Option<StandingCause>,
+}
+
+/// A commit a claim stopped holding across.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StandingCause {
+    pub commit: String,
+    pub subject: String,
 }
 
 /// Every live check of one note with its latest state, freshest first for
@@ -235,11 +251,13 @@ fn deliver(
     let mut out = Vec::new();
     for d in store.delivery(source_id, device)? {
         let mut latest = d.latest.clone();
+        let mut recorded_lane = None;
         let mut trusted = d.check.trust == crate::store::record::TRUSTED;
         if is_local_read(d.check.kind, &d.check.spec) {
             if let Some(result) = ask(resolver, &d.check) {
                 let recorded = record(&d, &result)?;
                 trusted = recorded.trusted;
+                recorded_lane = Some(recorded.lane_id);
                 // A check with no lane before this answer is shown from the
                 // lane the answer minted.
                 if d.shown_lane.is_none_or(|l| l == recorded.lane_id) {
@@ -254,12 +272,24 @@ fn deliver(
                 }
             }
         }
-        out.push(standing_of(&d.check, latest, trusted));
+        let lane = latest.as_ref().and(d.shown_lane.or(recorded_lane));
+        out.push(standing_of(
+            store, resolver, &d.check, latest, trusted, lane,
+        ));
     }
     Ok(out)
 }
 
-fn standing_of(check: &Check, latest: Option<Latest>, trusted: bool) -> Standing {
+/// One check's standing: its latest reading judged, and — when it does not
+/// hold — since when, and across which commit.
+fn standing_of(
+    store: &Store,
+    resolver: &CachedRoots<'_>,
+    check: &Check,
+    latest: Option<Latest>,
+    trusted: bool,
+    lane: Option<i64>,
+) -> Standing {
     let verdict = crate::verdict::verdict(
         check.kind,
         &check.spec,
@@ -273,15 +303,32 @@ fn standing_of(check: &Check, latest: Option<Latest>, trusted: bool) -> Standing
             .as_ref(),
         latest.as_ref().and_then(|l| l.state),
     );
-    let (outcome, state, reply, ran_at, found) = match latest {
+    use crate::verdict::Verdict;
+    let run = lane
+        .filter(|_| {
+            matches!(
+                verdict,
+                Verdict::Stale | Verdict::Violated | Verdict::NotHere
+            )
+        })
+        .and_then(|lane| store.non_holding_run(check, lane).ok().flatten());
+    let since = run
+        .as_ref()
+        .map(|r| r.since.chars().take(10).collect::<String>());
+    let cause = run
+        .as_ref()
+        .filter(|_| verdict == Verdict::Stale && trusted)
+        .and_then(|run| cause_of(resolver, check, run));
+    let (outcome, state, reply, ran_at, found, holds) = match latest {
         Some(l) => (
             Some(l.outcome.as_str()),
             l.state.map(|s| s.as_str()),
             l.reply,
             Some(l.ran_at),
             l.found,
+            l.holds,
         ),
-        None => (None, None, None, None, None),
+        None => (None, None, None, None, None, None),
     };
     Standing {
         check_id: check.id,
@@ -290,6 +337,9 @@ fn standing_of(check: &Check, latest: Option<Latest>, trusted: bool) -> Standing
         claim: check.asks.clone(),
         trusted,
         found,
+        holds,
+        since,
+        cause,
         verdict: verdict.as_str(),
         outcome,
         state,
@@ -302,6 +352,34 @@ fn standing_of(check: &Check, latest: Option<Latest>, trusted: bool) -> Standing
                 .collect()
         }),
         ran_at,
+    }
+}
+
+/// The commit a stale claim stopped holding across, for a check that reads a
+/// path in a repository this device has: the commit the claim last held at —
+/// the repository as it stood when the last holding reading was taken — is
+/// where the search starts ([`crate::instruction::cause::attribute`]).
+fn cause_of(
+    resolver: &CachedRoots<'_>,
+    check: &Check,
+    run: &crate::store::Run,
+) -> Option<StandingCause> {
+    use crate::instruction::cause::{attribute, commit_at, Cause};
+    let last_held = run.last_held.as_deref()?;
+    if !check.kind.reads_the_past() {
+        return None;
+    }
+    let root = resolver.root_for(check.spec.project()?)?;
+    let held_at = commit_at(&root, last_held)?;
+    match attribute(
+        &root,
+        check.kind,
+        &check.spec,
+        Some(&held_at),
+        Some(last_held),
+    ) {
+        Cause::Likely { commit, subject } => Some(StandingCause { commit, subject }),
+        _ => None,
     }
 }
 
@@ -442,6 +520,88 @@ mod tests {
         // observed.
         std::fs::write(&bed.file, "the daemon binds loopback only\n").unwrap();
         assert_eq!(ask_all(&bed, id)[0].state, Some("first"));
+    }
+
+    #[test]
+    fn a_stale_claim_carries_since_when_and_the_commit_it_stopped_holding_across() {
+        use std::process::Command;
+        let bed = bed("since-cause");
+        let repo = bed.dir.join("repo");
+        std::fs::create_dir_all(repo.join("bin")).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("bin/tool.js"), "x").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "add the tool"]);
+        let roots = bed.dir.join("roots.toml");
+        std::fs::write(
+            &roots,
+            format!(
+                "[roots]\nwidget = \"{}\"\n",
+                repo.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+
+        let conn = Connection::open(&bed.db).unwrap();
+        let id = save_note(
+            &conn,
+            "the tool is there",
+            Some("widget"),
+            "decision",
+            None,
+            None,
+        )
+        .unwrap();
+        let draft = CheckDraft {
+            claim: "bin/tool.js exists".into(),
+            kind: Kind::Path,
+            spec: Spec::parse(r#"{"path":"bin/tool.js"}"#).unwrap(),
+            label: None,
+            reads: Vec::new(),
+        };
+        crate::attach(&conn, id, &draft, &|_| Some(repo.clone()), None).unwrap();
+        drop(conn);
+
+        let deliver = || {
+            let store = Store::open_readonly(&bed.db).unwrap();
+            let conn = Connection::open(&bed.db).unwrap();
+            let resolver = CachedRoots::new(&store, DeviceRoots::load(Some(&roots)));
+            deliver_checks(&store, &conn, &resolver, "dev", id, &Session::default())
+                .unwrap()
+                .remove(0)
+        };
+        let held = deliver();
+        assert_eq!(
+            (held.verdict, held.since, held.cause),
+            ("holds", None, None)
+        );
+
+        // Commit times have whole-second resolution: keep the removal clear
+        // of the reading that saw the file there.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::remove_file(repo.join("bin/tool.js")).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "retire the tool"]);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        let stale = deliver();
+        assert_eq!((stale.verdict, stale.outcome), ("stale", Some("missing")));
+        assert_eq!(
+            stale.since.as_deref(),
+            stale.ran_at.as_deref().map(|t| &t[..10]),
+            "the run began with this reading"
+        );
+        let cause = stale.cause.expect("the removal is attributed");
+        assert_eq!(cause.subject, "retire the tool");
     }
 
     #[test]
