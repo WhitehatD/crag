@@ -173,7 +173,9 @@ pub fn render(entries: &[Entry], checked: &str, head: &str) -> String {
 /// stays a pure function of what it is given.
 ///
 /// `coverage` adds what the checks cannot say: the lines the agent called
-/// uncheckable.
+/// uncheckable, and the sections edited since their checks were written —
+/// whose checks are absent from the groups below until the section is
+/// proposed again.
 pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head: &str) -> String {
     let mut stale = Vec::new();
     let mut violated = Vec::new();
@@ -216,8 +218,13 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
         out.push_str(&format!(" · {uncheckable} uncheckable"));
     }
     out.push_str(&format!(" · checked {checked} · HEAD {head}\n"));
+    if let Some(line) = edited_line(coverage) {
+        out.push_str(&line);
+        out.push('\n');
+    }
 
-    // §6: "When everything holds the block is one line."
+    // §6: "When everything holds the block is one line" — two, when a
+    // section has been edited since its checks were written.
     if stale.is_empty()
         && violated.is_empty()
         && unproven.is_empty()
@@ -279,6 +286,25 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
     out
 }
 
+/// The line under the status line naming the sections edited since their
+/// checks were written, or `None` when there are none. Sections never
+/// proposed at all are counted after them.
+fn edited_line(coverage: &Coverage) -> Option<String> {
+    if coverage.edited.is_empty() {
+        return None;
+    }
+    let headings: Vec<String> = coverage.edited.iter().map(|h| format!("\"{h}\"")).collect();
+    let mut line = format!(
+        "{} section(s) edited since their checks were written — propose {}",
+        coverage.edited.len(),
+        headings.join(", ")
+    );
+    if coverage.never_proposed > 0 {
+        line.push_str(&format!(" and {} never proposed", coverage.never_proposed));
+    }
+    Some(line)
+}
+
 /// The instruction file a block is written into, as it stands on disk.
 pub struct FileView<'a> {
     /// The project root the file's path is relative to.
@@ -298,6 +324,8 @@ pub struct Snapshot {
     pub checks: Vec<Recorded>,
     /// Why each check-less line of an extracted section yields no check.
     pub reasons: Vec<crate::instruction::site::Reason>,
+    /// Each extracted section's hash with the heading it had then.
+    pub extractions: Vec<(String, Option<String>)>,
 }
 
 /// One live check and the ledger rows its entry is computed from.
@@ -376,6 +404,7 @@ pub fn snapshot(
         sites,
         checks,
         reasons: crate::instruction::site::reasons_for_source(store.conn(), source_id)?,
+        extractions: crate::instruction::site::extraction_headings(store.conn(), source_id)?,
     })
 }
 
@@ -389,7 +418,9 @@ impl Snapshot {
     /// What the block says about `text`'s lines beyond its checks.
     pub fn coverage(&self, text: &str) -> Coverage {
         crate::instruction::site::coverage(
+            &self.sites,
             &self.reasons,
+            &self.extractions,
             &crate::instruction::section::split(text),
             text,
         )
@@ -693,6 +724,7 @@ mod tests {
                     why: "no reader sees intent".into(),
                 },
             ],
+            ..Coverage::default()
         };
         let entries = vec![entry(1, Verdict::Holds, Trust::Trusted)];
         assert_eq!(
@@ -707,6 +739,39 @@ mod tests {
         assert!(
             !render(&entries, "20:52", "abc1234").contains("uncheckable"),
             "no count when there are none"
+        );
+    }
+
+    #[test]
+    fn edited_sections_are_named_right_under_the_status_line() {
+        let mut coverage = Coverage {
+            edited: vec!["## Build".into(), "## Layout".into()],
+            ..Coverage::default()
+        };
+        let entries = vec![entry(1, Verdict::Holds, Trust::Trusted)];
+        assert_eq!(
+            render_block(&entries, &coverage, "20:52", "abc1234"),
+            "crag · 1 rules · 1 hold · 0 stale · 0 violated · 0 unproven · 0 judged \
+             · checked 20:52 · HEAD abc1234\n\
+             2 section(s) edited since their checks were written — propose \"## Build\", \
+             \"## Layout\"\n"
+        );
+        coverage.never_proposed = 3;
+        let out = render_block(&entries, &coverage, "20:52", "abc1234");
+        assert_eq!(
+            out.lines().nth(1),
+            Some(
+                "2 section(s) edited since their checks were written — propose \"## Build\", \
+                 \"## Layout\" and 3 never proposed"
+            )
+        );
+        coverage.edited.clear();
+        assert_eq!(
+            render_block(&entries, &coverage, "20:52", "abc1234")
+                .lines()
+                .count(),
+            1,
+            "sections never proposed alone are not edited"
         );
     }
 

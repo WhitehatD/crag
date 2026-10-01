@@ -1496,6 +1496,7 @@ async fn propose(
             let touched = crag_core::instruction::site::stated_in(&conn, source_id, &section.hash)?;
             crag_core::instruction::site::restate(&conn, source_id, &section, &text, &stated)?;
             crag_core::instruction::site::restate_reasons(&conn, source_id, &section, &reasons)?;
+            crag_core::instruction::site::name_extractions(&conn, source_id, &all_sections)?;
             let gone =
                 crag_core::instruction::site::settle(&conn, source_id, &all_sections, &touched)?;
             let mut retired = Vec::new();
@@ -2737,6 +2738,91 @@ mod tests {
         let block = std::fs::read_to_string(&agents_md).unwrap();
         assert!(!block.contains("uncheckable"), "{block}");
         assert!(!block.contains("UNCHECKABLE"), "{block}");
+    }
+
+    #[tokio::test]
+    async fn an_edited_checked_line_names_its_section_until_it_is_proposed_again() {
+        let ProposeBed {
+            app,
+            db,
+            section_hash,
+        } = propose_bed("propose-edited", agents_md_fixture()).await;
+        let repo = db.parent().unwrap().join("repo");
+        let agents_md = repo.join("AGENTS.md");
+        std::fs::write(repo.join("one.txt"), "x").unwrap();
+        let check = serde_json::json!({
+            "claim": "one.txt exists", "kind": "path", "spec": { "path": "one.txt" }
+        });
+        let resp = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [ { "line": 1, "reason": "structural" },
+                              { "line": 2, "checks": [check.clone()] },
+                              { "line": 3, "reason": "structural" } ]
+            }),
+        )
+        .await;
+        assert!(resp["ok"].as_bool().unwrap(), "{resp}");
+        let block = std::fs::read_to_string(&agents_md).unwrap();
+        assert!(!block.contains("edited since"), "{block}");
+
+        // A person rewrites the very line the check is anchored to.
+        let edited = block.replacen(
+            "the file AGENTS.md contains \"# One\"",
+            "one.txt must exist",
+            1,
+        );
+        std::fs::write(&agents_md, &edited).unwrap();
+
+        let listed = post(
+            &app,
+            "/propose",
+            serde_json::json!({ "project": "widget", "path": "AGENTS.md" }),
+        )
+        .await;
+        let sections = listed["files"][0]["sections"].as_array().unwrap();
+        assert_eq!(sections[0]["needs_extraction"], true, "{listed}");
+        let new_hash = sections[0]["hash"].as_str().unwrap().to_string();
+        let two_hash = sections[1]["hash"].as_str().unwrap().to_string();
+
+        // Proposing the other section rewrites the block: it now names the
+        // edited one.
+        let resp = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": two_hash,
+                "verdicts": [ { "line": 4, "reason": "structural" },
+                              { "line": 5, "reason": "example" } ]
+            }),
+        )
+        .await;
+        assert!(resp["ok"].as_bool().unwrap(), "{resp}");
+        let block = std::fs::read_to_string(&agents_md).unwrap();
+        assert!(
+            block.contains(
+                "\n1 section(s) edited since their checks were written — propose \"# One\"\n"
+            ),
+            "{block}"
+        );
+        assert!(!block.contains("never proposed"), "{block}");
+
+        let resp = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": new_hash,
+                "verdicts": [ { "line": 1, "reason": "structural" },
+                              { "line": 2, "checks": [check] },
+                              { "line": 3, "reason": "structural" } ]
+            }),
+        )
+        .await;
+        assert!(resp["ok"].as_bool().unwrap(), "{resp}");
+        let block = std::fs::read_to_string(&agents_md).unwrap();
+        assert!(!block.contains("edited since"), "{block}");
     }
 
     #[tokio::test]

@@ -57,6 +57,11 @@ const MIGRATIONS: &[Migration] = &[
 /// (THE-LOOP §5's Extract), keyed like a site: by the section's hash and the
 /// line's offset among its lines. A section's rows are replaced each time it
 /// is proposed.
+///
+/// `extractions.heading` is the heading the section had when it was
+/// extracted — `''` for a section with none, NULL for a row written before
+/// this migration — so a section whose text has changed since can be
+/// recognised as that section edited rather than a new one.
 fn line_reasons(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS line_reasons (
@@ -68,7 +73,7 @@ fn line_reasons(conn: &Connection) -> Result<()> {
              PRIMARY KEY (source_id, section_hash, line_offset)
          );",
     )?;
-    Ok(())
+    add_column_if_missing(conn, "extractions", "heading", "TEXT")
 }
 
 /// How often a hook of each (harness, event) printed `crag: <event> hook
