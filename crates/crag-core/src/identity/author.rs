@@ -18,34 +18,6 @@ use crate::identity;
 use crate::spec::{Kind, Spec};
 use std::path::{Path, PathBuf};
 
-/// The verdict on one authored spec.
-pub struct Authored {
-    pub normalized: serde_json::Value,
-    pub substrate_fp: String,
-    pub reads: Vec<String>,
-    pub host_scope: HostScope,
-    pub advisories: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostScope {
-    Portable,
-    /// A check naming a device-absolute path is exactly right HERE and
-    /// meaningless elsewhere. Scoping it is not a rejection — it makes the
-    /// check answer `not on this machine` on other hosts instead of making a
-    /// false claim there.
-    Device(String),
-}
-
-impl HostScope {
-    pub fn as_str(&self) -> String {
-        match self {
-            HostScope::Portable => "portable".into(),
-            HostScope::Device(id) => format!("device:{id}"),
-        }
-    }
-}
-
 /// Stable identity for a proposition — CASE-FOLD, collapse whitespace, sha256,
 /// first 32 hex characters.
 ///
@@ -89,23 +61,6 @@ pub fn is_device_path(p: &str) -> bool {
         .iter()
         .any(|pre| p == *pre || p.starts_with(&format!("{pre}/")));
     drive || user_home || p.starts_with("\\\\")
-}
-
-pub fn is_device_host(h: &str) -> bool {
-    let h = h.trim().to_ascii_lowercase();
-    let h = h.trim_start_matches('[').trim_end_matches(']');
-    if h == "localhost" || h == "::1" {
-        return true;
-    }
-    let octets: Vec<&str> = h.split('.').collect();
-    if octets.len() != 4 || !octets.iter().all(|o| o.parse::<u8>().is_ok()) {
-        return false;
-    }
-    let (a, b) = (
-        octets[0].parse::<u8>().unwrap(),
-        octets[1].parse::<u8>().unwrap(),
-    );
-    a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b))
 }
 
 /// The read surface for the five kinds crag reads itself, derived from the
@@ -352,24 +307,6 @@ mod tests {
         assert!(!is_device_path(""));
         // A prefix match must not swallow an unrelated directory.
         assert!(!is_device_path("/homework/notes"));
-    }
-
-    #[test]
-    fn a_private_host_only_means_something_here() {
-        for h in [
-            "localhost",
-            "127.0.0.1",
-            "10.1.2.3",
-            "192.168.1.1",
-            "172.16.0.1",
-            "::1",
-            "[::1]",
-        ] {
-            assert!(is_device_host(h), "{h}");
-        }
-        for h in ["example.com", "8.8.8.8", "172.32.0.1", "193.168.1.1", ""] {
-            assert!(!is_device_host(h), "{h}");
-        }
     }
 
     #[test]

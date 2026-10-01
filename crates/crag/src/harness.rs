@@ -13,9 +13,7 @@
 //!
 //! That is the whole extension story. Supporting a fourth product is adding a
 //! variant and one `Dialect`; surviving a third-party update that renames an
-//! event is editing one string. `crag harness` then prints the declaration
-//! beside what is actually true on the machine, so the edit can be checked
-//! rather than believed.
+//! event is editing one string.
 //!
 //! # Three rules earned the hard way, encoded here
 //!
@@ -30,8 +28,8 @@
 //! * **An event that stops firing must be visible.** A harness update that
 //!   renames `beforeSubmitPrompt` breaks crag silently: the config still holds
 //!   a valid entry under a key nothing dispatches. Every hook therefore records
-//!   a SIGHTING, and `crag harness` reports an installed event that has never
-//!   been seen as exactly that.
+//!   a SIGHTING: a tally per harness and moment of how often it fired and
+//!   how often crag understood the payload.
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -73,8 +71,7 @@ pub enum Reply {
 /// on every OS; they are joined against the real home directory at use.
 #[derive(Debug, Clone, Copy)]
 pub struct Dialect {
-    /// crag's own name for it, used in `--harness`, in the ledger and in
-    /// `crag harness` output.
+    /// crag's own name for it, used in `--harness` and in the ledger.
     pub name: &'static str,
     /// The directory whose existence means this product is installed here.
     pub marker_dir: &'static str,
@@ -149,11 +146,6 @@ pub struct Dialect {
     /// Exactly one harness may declare that, and it becomes the fallback.
     pub detect_by: &'static [&'static str],
 }
-
-/// The harness name an operator command records under. Not a [`Harness`]:
-/// nothing about a terminal has a dialect, a payload or a hook moment — it is
-/// only a name for "a person ran `crag` directly".
-pub const CLI: &str = "cli";
 
 /// Which product.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -620,9 +612,7 @@ fn entry_for(harness: Harness, exe: &str, event: Event) -> Option<(String, Value
         // there. Claude Code documents UserPromptSubmit as having no matcher
         // support at all, and an omitted matcher as the match-everything
         // shape for every event. Writing `"matcher": "*"` onto the three
-        // tool-less moments left them installed and never dispatched, which
-        // `crag harness` reported as NOT ARRIVING beside a PostToolUse that
-        // had fired 71 times from the same file.
+        // tool-less moments left them installed and never dispatched.
         Shape::Matcher if event == Event::PostTool => (
             key.to_string(),
             json!({ "matcher": "*", "hooks": [{ "type": "command", "command": command }] }),
@@ -706,253 +696,6 @@ pub struct Installed {
     pub path: PathBuf,
     pub events: Vec<Event>,
     pub replaced: usize,
-}
-
-// ---- Looking at what is actually there ----------------------------------
-//
-// Everything above writes. Everything below only reads, and reads exactly the
-// same things `install` writes, so a disagreement between the two is a fact
-// crag can state rather than a mystery a user has to debug by hand.
-
-/// What crag can see of one harness's config on this machine.
-#[derive(Debug, Clone)]
-pub struct Report {
-    pub harness: Harness,
-    pub present: bool,
-    pub config: PathBuf,
-    pub config_state: ConfigState,
-    pub events: Vec<EventReport>,
-    pub mcp: Option<McpReport>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfigState {
-    /// The harness is here but has never been configured.
-    Absent,
-    /// Present and parsed.
-    Read,
-    /// Present and NOT parseable. crag will not touch it — a settings file
-    /// holds permissions and other tools' hooks, and half-understanding one is
-    /// not a licence to rewrite it.
-    Unreadable(String),
-}
-
-#[derive(Debug, Clone)]
-pub struct EventReport {
-    pub event: Event,
-    /// What this harness calls the moment, per the declaration.
-    pub key: Option<&'static str>,
-    /// How many of crag's entries sit under that key. Anything but 0 or 1 is
-    /// a bug that would fire crag twice per event.
-    pub entries: usize,
-    pub command: Option<String>,
-    /// Whether the binary that command names is still on disk. A crag that was
-    /// moved or rebuilt elsewhere leaves entries pointing at nothing, and the
-    /// harness reports that as a silent hook failure, if at all.
-    pub binary_exists: bool,
-    /// Whether it names the binary asking the question.
-    pub is_running_binary: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct McpReport {
-    pub path: PathBuf,
-    pub command: Option<String>,
-    pub args: Vec<String>,
-    pub binary_exists: bool,
-    pub is_running_binary: bool,
-}
-
-/// Read one harness's config and say what is there, without changing anything.
-///
-/// `exe` is the binary doing the asking, so the report can distinguish "an
-/// entry pointing at a crag" from "an entry pointing at THIS crag" — the
-/// difference between a working install and one left behind by a build in
-/// another directory.
-pub fn inspect(harness: Harness, home: &Path, exe: &str) -> Report {
-    let config = harness.config_path(home);
-    let (config_state, root) = match std::fs::read_to_string(&config) {
-        Err(_) => (ConfigState::Absent, Value::Null),
-        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(v) => (ConfigState::Read, v),
-            Err(e) => (ConfigState::Unreadable(e.to_string()), Value::Null),
-        },
-    };
-
-    let hooks = root.get("hooks").and_then(Value::as_object);
-    let events = Event::ALL
-        .into_iter()
-        .map(|event| {
-            let key = event.key_for(harness);
-            let found: Vec<String> = key
-                .and_then(|k| hooks.and_then(|h| h.get(k)))
-                .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(crag_command).collect())
-                .unwrap_or_default();
-            let command = found.first().cloned();
-            EventReport {
-                event,
-                key,
-                entries: found.len(),
-                binary_exists: command.as_deref().is_some_and(binary_of_exists),
-                is_running_binary: command.as_deref().is_some_and(|c| names_binary(c, exe)),
-                command,
-            }
-        })
-        .collect();
-
-    let mcp = harness.mcp_config_path(home).map(|path| {
-        let raw = std::fs::read_to_string(&path).unwrap_or_default();
-        // The document's own serialization, not JSON assumed — Codex's MCP
-        // registrations are TOML, in a file its hooks.json is not. Once
-        // parsed, `toml::Value` reindexes exactly like `serde_json::Value`
-        // (it implements Serialize), so everything below this point is
-        // format-agnostic.
-        let root: Value = match harness.dialect().mcp_format {
-            McpFormat::Json => serde_json::from_str(&raw).unwrap_or(Value::Null),
-            McpFormat::Toml => raw
-                .parse::<toml::Value>()
-                .ok()
-                .and_then(|t| serde_json::to_value(t).ok())
-                .unwrap_or(Value::Null),
-        };
-        let mut entry = &root;
-        for key in harness.dialect().mcp_key {
-            entry = &entry[*key];
-        }
-        let command = entry["command"].as_str().map(str::to_string);
-        let args = entry["args"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        McpReport {
-            binary_exists: command.as_deref().is_some_and(|c| Path::new(c).exists()),
-            is_running_binary: command.as_deref().is_some_and(|c| same_binary(c, exe)),
-            command,
-            args,
-            path,
-        }
-    });
-
-    Report {
-        harness,
-        present: harness.is_present(home),
-        config,
-        config_state,
-        events,
-        mcp,
-    }
-}
-
-/// Whether the binary a hook command spawns is on disk.
-fn binary_of_exists(command: &str) -> bool {
-    split_command(command).is_some_and(|(b, _)| Path::new(&b).exists())
-}
-
-/// Whether a hook command spawns this exact binary.
-fn names_binary(command: &str, exe: &str) -> bool {
-    split_command(command).is_some_and(|(b, _)| same_binary(&b, exe))
-}
-
-/// Two spellings of one binary. Slashes are normalised because a config may
-/// hold either, and case is ignored because Windows paths are.
-fn same_binary(a: &str, b: &str) -> bool {
-    let norm = |s: &str| crag_core::paths::slash(s.trim_matches('"')).to_lowercase();
-    norm(a) == norm(b)
-}
-
-/// What one installed event is actually doing.
-///
-/// Ordered by how much it should worry someone: the first arm that applies is
-/// the answer, so a duplicated entry pointing at a missing binary reports the
-/// missing binary, which is the thing to fix first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    /// crag never installed here.
-    NotInstalled,
-    /// The harness has no equivalent of this moment.
-    NoSuchMoment,
-    /// Installed, pointing at a binary that is not on disk.
-    Dangling,
-    /// Installed more than once. Two entries mean two runs per event.
-    Duplicated,
-    /// Installed, but the harness has never dispatched it, though it HAS
-    /// dispatched others. That asymmetry is the tell: the harness is running,
-    /// crag is attached, and this one moment is not arriving — which is what a
-    /// renamed event looks like from the inside.
-    NeverSeen,
-    /// Installed, and nothing from this harness has ever been seen. Not a
-    /// fault: an installed product that has not been used yet looks exactly
-    /// like this, and crag has no way to tell the two apart until it runs.
-    Idle,
-    /// Dispatched, and never once carrying what crag needed to read. The
-    /// event name is right and the PAYLOAD moved.
-    Unreadable,
-    /// Installed, dispatched, understood.
-    Firing,
-}
-
-impl Verdict {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Verdict::NotInstalled => "not installed",
-            Verdict::NoSuchMoment => "no such moment",
-            Verdict::Dangling => "dangling binary",
-            Verdict::Duplicated => "duplicated",
-            Verdict::NeverSeen => "NOT ARRIVING",
-            Verdict::Unreadable => "PAYLOAD MOVED",
-            Verdict::Idle => "idle",
-            Verdict::Firing => "firing",
-        }
-    }
-
-    /// Whether this is something to act on.
-    ///
-    /// `NoSuchMoment` is not: a harness with no session-end is not broken, it
-    /// is smaller. Neither is `Idle`: an installed product nobody has opened
-    /// yet is indistinguishable from a working one, and reporting that as a
-    /// fault would make the surface cry wolf on every fresh machine — which is
-    /// the fastest way to teach someone to stop reading it.
-    pub fn is_trouble(self) -> bool {
-        !matches!(
-            self,
-            Verdict::Firing | Verdict::NoSuchMoment | Verdict::Idle
-        )
-    }
-}
-
-/// Join what is installed with what has actually been seen.
-///
-/// `harness_ever_seen` is what separates "this moment is not arriving" from
-/// "nothing from this product ever arrives". Both look like silence at one
-/// event; only the first is a fault, and only the comparison tells them apart.
-pub fn verdict(
-    e: &EventReport,
-    seen: Option<&crag_core::harness::Sighting>,
-    harness_ever_seen: bool,
-) -> Verdict {
-    if e.key.is_none() {
-        return Verdict::NoSuchMoment;
-    }
-    if e.entries == 0 {
-        return Verdict::NotInstalled;
-    }
-    if !e.binary_exists {
-        return Verdict::Dangling;
-    }
-    if e.entries > 1 {
-        return Verdict::Duplicated;
-    }
-    match seen {
-        None if harness_ever_seen => Verdict::NeverSeen,
-        None => Verdict::Idle,
-        Some(s) if s.is_unreadable() => Verdict::Unreadable,
-        Some(_) => Verdict::Firing,
-    }
 }
 
 /// Merge crag's hooks into one harness's user config.
@@ -1595,126 +1338,6 @@ mod tests {
         }
     }
 
-    // ---- What the report says about what is there ------------------------
-
-    use crag_core::harness::Sighting;
-
-    fn seen(n: i64, understood: i64) -> Sighting {
-        Sighting {
-            harness: "h".into(),
-            event: "e".into(),
-            seen: n,
-            understood,
-            errored: 0,
-            first_seen_at: "t".into(),
-            last_seen_at: "t".into(),
-            last_cwd: None,
-            last_session: None,
-        }
-    }
-
-    fn installed(entries: usize, binary_exists: bool) -> EventReport {
-        EventReport {
-            event: Event::Prompt,
-            key: Some("UserPromptSubmit"),
-            entries,
-            command: Some("/bin/crag hook prompt".into()),
-            binary_exists,
-            is_running_binary: true,
-        }
-    }
-
-    #[test]
-    fn silence_from_a_product_in_use_is_not_the_same_as_silence_from_one_that_is_not() {
-        // THE distinction the surface exists to draw. One event quiet while
-        // its siblings fire is a rename; a whole product quiet is a product
-        // nobody opened. Reporting both as faults would make the surface cry
-        // wolf on every fresh machine.
-        let e = installed(1, true);
-        assert_eq!(verdict(&e, None, true), Verdict::NeverSeen);
-        assert_eq!(verdict(&e, None, false), Verdict::Idle);
-        assert!(verdict(&e, None, true).is_trouble());
-        assert!(!verdict(&e, None, false).is_trouble());
-    }
-
-    #[test]
-    fn an_event_that_fires_and_is_never_readable_is_a_moved_field_not_a_rename() {
-        let e = installed(1, true);
-        assert_eq!(verdict(&e, Some(&seen(40, 0)), true), Verdict::Unreadable);
-        // One readable payload among forty is a payload, not a drift.
-        assert_eq!(verdict(&e, Some(&seen(40, 1)), true), Verdict::Firing);
-    }
-
-    #[test]
-    fn the_verdict_names_the_thing_to_fix_first() {
-        // A dangling binary that is ALSO duplicated reports the binary: fixing
-        // the duplicate would leave one entry that still cannot run.
-        let mut e = installed(3, false);
-        assert_eq!(verdict(&e, Some(&seen(1, 1)), true), Verdict::Dangling);
-        e.binary_exists = true;
-        assert_eq!(verdict(&e, Some(&seen(1, 1)), true), Verdict::Duplicated);
-        e.entries = 0;
-        assert_eq!(verdict(&e, None, true), Verdict::NotInstalled);
-        e.key = None;
-        assert_eq!(verdict(&e, None, true), Verdict::NoSuchMoment);
-        assert!(!Verdict::NoSuchMoment.is_trouble());
-    }
-
-    #[test]
-    fn inspecting_a_machine_with_nothing_installed_says_so_without_failing() {
-        let home = tmphome("inspect-empty");
-        for h in Harness::ALL {
-            let r = inspect(h, &home, "/bin/crag");
-            assert!(!r.present);
-            assert_eq!(r.config_state, ConfigState::Absent);
-            assert_eq!(r.events.len(), 4);
-            assert!(r.events.iter().all(|e| e.entries == 0));
-            // A moment with no key at all would verdict NoSuchMoment
-            // regardless of what is or isn't installed — it is checked
-            // first, ahead of entries==0. Every moment WITH a key, with
-            // nothing installed, verdicts NotInstalled.
-            assert!(r.events.iter().all(|e| {
-                let v = verdict(e, None, false);
-                if e.key.is_none() {
-                    v == Verdict::NoSuchMoment
-                } else {
-                    v == Verdict::NotInstalled
-                }
-            }));
-        }
-    }
-
-    #[test]
-    fn inspect_reads_back_exactly_what_install_wrote() {
-        // The two halves of the module held to each other. If `install`
-        // changes shape and `inspect` does not, this fails rather than
-        // quietly reporting a working install as missing.
-        for h in Harness::ALL {
-            let home = tmphome(&format!("roundtrip-{}", h.name()));
-            let exe = home.join("crag.exe");
-            std::fs::write(&exe, b"binary").unwrap();
-            let exe = exe.to_string_lossy().to_string();
-            install(h, &home, &exe).unwrap();
-
-            let r = inspect(h, &home, &exe);
-            assert_eq!(r.config_state, ConfigState::Read, "{}", h.name());
-            for e in &r.events {
-                // A moment with no key was never written by install and has
-                // nothing to read back — every OTHER moment round-trips.
-                if e.key.is_none() {
-                    assert_eq!(e.entries, 0, "{} {}", h.name(), e.event.as_str());
-                    assert_eq!(verdict(e, None, false), Verdict::NoSuchMoment);
-                    continue;
-                }
-                assert_eq!(e.entries, 1, "{} {}", h.name(), e.event.as_str());
-                assert!(e.binary_exists, "{} {}", h.name(), e.event.as_str());
-                assert!(e.is_running_binary, "{} {}", h.name(), e.event.as_str());
-                assert!(e.command.as_ref().unwrap().contains(e.event.as_str()));
-                assert_eq!(verdict(e, None, false), Verdict::Idle);
-            }
-        }
-    }
-
     #[test]
     fn exactly_one_harness_is_the_fallback_and_the_rest_have_a_tell() {
         // detect_from_payload needs exactly one `unwrap_or_else` target. Two
@@ -1783,154 +1406,6 @@ mod tests {
                 assert!(group.get("matcher").is_none(), "{key} has no tool to match");
             }
         }
-    }
-
-    #[test]
-    fn installing_twice_still_reads_back_as_one_entry() {
-        let home = tmphome("roundtrip-twice");
-        let exe = home.join("crag.exe");
-        std::fs::write(&exe, b"binary").unwrap();
-        let exe = exe.to_string_lossy().to_string();
-        install(Harness::ClaudeCode, &home, &exe).unwrap();
-        install(Harness::ClaudeCode, &home, &exe).unwrap();
-        let r = inspect(Harness::ClaudeCode, &home, &exe);
-        assert!(
-            r.events.iter().all(|e| e.entries == 1),
-            "an install doubled a hook"
-        );
-    }
-
-    #[test]
-    fn a_hook_left_by_another_crag_is_reported_as_pointing_elsewhere() {
-        // A rebuild in a different directory leaves entries naming a binary
-        // that may or may not still exist. Both cases are reportable facts,
-        // and neither raises an error anywhere else in the system.
-        let home = tmphome("elsewhere");
-        // Named `crag.exe` in another directory, which is what a rebuild
-        // elsewhere actually leaves behind — an entry is recognised as crag's
-        // by the binary's NAME, so a differently-named file is not crag's at
-        // all and would not be reported here in the first place.
-        let old_dir = home.join("old-build");
-        std::fs::create_dir_all(&old_dir).unwrap();
-        let old = old_dir.join("crag.exe");
-        std::fs::write(&old, b"binary").unwrap();
-        let old = old.to_string_lossy().to_string();
-        install(Harness::ClaudeCode, &home, &old).unwrap();
-
-        let r = inspect(Harness::ClaudeCode, &home, "D:/new/crag.exe");
-        let e = &r.events[0];
-        assert!(e.binary_exists, "the old binary is still on disk");
-        assert!(!e.is_running_binary, "but it is not the one asking");
-        assert_eq!(verdict(e, None, false), Verdict::Idle);
-
-        std::fs::remove_file(&old).unwrap();
-        let r = inspect(Harness::ClaudeCode, &home, "D:/new/crag.exe");
-        assert!(!r.events[0].binary_exists);
-        assert_eq!(verdict(&r.events[0], None, false), Verdict::Dangling);
-    }
-
-    #[test]
-    fn a_config_that_does_not_parse_is_reported_not_rewritten() {
-        let home = tmphome("broken-config");
-        let path = Harness::ClaudeCode.config_path(&home);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "{ not json").unwrap();
-        let r = inspect(Harness::ClaudeCode, &home, "/bin/crag");
-        assert!(matches!(r.config_state, ConfigState::Unreadable(_)));
-        // Untouched: a settings file holds permissions and other tools' hooks.
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
-    }
-
-    #[test]
-    fn a_second_entry_under_one_key_is_counted_as_the_double_fire_it_is() {
-        let home = tmphome("doubled");
-        let exe = home.join("crag.exe");
-        std::fs::write(&exe, b"binary").unwrap();
-        let exe = exe.to_string_lossy().to_string();
-        install(Harness::Cursor, &home, &exe).unwrap();
-
-        // Hand-add a second entry the way an older installer would have.
-        let path = Harness::Cursor.config_path(&home);
-        let mut root: Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        root["hooks"]["sessionStart"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({ "command": format!("{} hook session-start", exe.replace('\\', "/")) }));
-        std::fs::write(&path, root.to_string()).unwrap();
-
-        let r = inspect(Harness::Cursor, &home, &exe);
-        let start = r
-            .events
-            .iter()
-            .find(|e| e.event == Event::SessionStart)
-            .unwrap();
-        assert_eq!(start.entries, 2);
-        assert_eq!(verdict(start, Some(&seen(9, 9)), true), Verdict::Duplicated);
-    }
-
-    #[test]
-    fn the_mcp_registration_is_reported_from_the_file_not_from_having_written_it() {
-        let home = tmphome("mcp-report");
-        let exe = home.join("crag.exe");
-        std::fs::write(&exe, b"binary").unwrap();
-        let exe = exe.to_string_lossy().to_string();
-
-        let before = inspect(Harness::ClaudeCode, &home, &exe);
-        assert!(
-            before.mcp.as_ref().unwrap().command.is_none(),
-            "nothing registered yet"
-        );
-
-        register_mcp(Harness::ClaudeCode, &home, &exe, "http://127.0.0.1:8786").unwrap();
-        let after = inspect(Harness::ClaudeCode, &home, &exe).mcp.unwrap();
-        assert!(after.binary_exists);
-        assert!(after.is_running_binary);
-        assert_eq!(after.args, vec!["mcp", "--url", "http://127.0.0.1:8786"]);
-
-        // A harness with no established shape reports none rather than
-        // guessing one and writing a file it would ignore.
-        assert!(inspect(Harness::Cursor, &home, &exe).mcp.is_none());
-    }
-
-    #[test]
-    fn codexs_toml_mcp_registration_reports_a_dangling_binary_same_as_claudes_json_one() {
-        // A TOML registration pointing at a binary that no longer exists is
-        // reported as dangling, exactly as a JSON one is.
-        let home = tmphome("codex-mcp-toml");
-        let exe = home.join("crag.exe");
-        std::fs::write(&exe, b"binary").unwrap();
-        let exe = exe.to_string_lossy().to_string();
-
-        let cfg = Harness::Codex.mcp_config_path(&home).unwrap();
-        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
-        std::fs::write(
-            &cfg,
-            r#"
-[mcp_servers.node_repl]
-command = "C:/some/other/tool.exe"
-
-[mcp_servers.crag]
-command = "D:/playground/crag/.venv/Scripts/crag-anchor-mcp.exe"
-
-[mcp_servers.crag.env]
-CRAG_ANCHOR_URL = "http://127.0.0.1:8786"
-
-[mcp_servers.github]
-url = "https://api.githubcopilot.com/mcp/"
-"#,
-        )
-        .unwrap();
-
-        let r = inspect(Harness::Codex, &home, &exe).mcp.unwrap();
-        assert_eq!(
-            r.command.as_deref(),
-            Some("D:/playground/crag/.venv/Scripts/crag-anchor-mcp.exe")
-        );
-        assert!(
-            !r.binary_exists,
-            "that binary was deleted with the Python plane"
-        );
     }
 
     fn tmphome(tag: &str) -> PathBuf {

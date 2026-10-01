@@ -2,11 +2,14 @@
 //!
 //! Two identities, and neither is inferred from a name.
 //!
-//! A LANE is a vantage — one checkout on one machine. Its token is MINTED at
-//! binding and persisted, never derived from a path, a directory name, a remote
-//! or a branch, because equivalence is identity and not inference. Two clones
-//! of the same repository are two vantages that can legitimately disagree, and
-//! anything derived from what they have in common would collapse them into one.
+//! A CHECKOUT is a vantage — one working tree on one machine. Its token
+//! ([`lane_binding`]) is MINTED on first use and persisted, never derived from
+//! a path, a directory name, a remote or a branch, because equivalence is
+//! identity and not inference. Two clones of the same repository are two
+//! vantages that can legitimately disagree, and anything derived from what they
+//! have in common would collapse them into one. The token keys where git last
+//! looked from that checkout (the watermark); a check's answers are kept per
+//! device, in its lane.
 //!
 //! A PATH is two facts: WHICH REPOSITORY, and WHERE INSIDE IT. The repository
 //! is named by its root commits — sorted, joined, identical across every clone
@@ -118,7 +121,7 @@ pub fn decompose(abs_path: &Path, repo_root: Option<&Path>) -> Option<(String, S
 }
 
 /// This checkout's opaque vantage token, minted and persisted on first use at
-/// `<project_root>/.crag/lane`.
+/// `<project_root>/.crag/lane`. It keys the checkout's git watermark.
 ///
 /// A checkout that cannot persist one still gets a token for this process, with
 /// the honest consequence that the next process will mint a different one.
@@ -235,19 +238,6 @@ pub fn device_id(db_path: &Path) -> String {
     let token = fresh_token();
     let _ = std::fs::write(&path, &token);
     token
-}
-
-/// The lane a check answers in on this device: the vantage token of the
-/// checkout its project resolves to, or `"local"` when it resolves nowhere.
-///
-/// The fallback is the literal every pre-item-2 lane row already used, so an
-/// unattributed check keeps landing in the SAME lane it always has rather than
-/// scattering across fresh tokens on every call.
-pub fn standing_binding(project_root: Option<&Path>) -> String {
-    match project_root {
-        Some(root) => lane_binding(Some(root)),
-        None => "local".to_string(),
-    }
 }
 
 /// The current HEAD sha, or `None` when this machine cannot answer.

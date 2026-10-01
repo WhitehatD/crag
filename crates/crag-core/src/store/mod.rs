@@ -26,7 +26,6 @@ pub struct Check {
     pub proposition_fp: String,
     pub kind: Kind,
     pub spec: Spec,
-    pub host_scope: String,
     pub retired_at: Option<String>,
     /// The read surface as fingerprinted when this check was authored.
     pub substrate_fp: Option<String>,
@@ -46,26 +45,23 @@ impl Check {
     }
 }
 
-/// A vantage: which machine, and which binding on it. Identity is MINTED at
-/// binding and persisted, never derived from a path or a name — equivalence is
-/// identity, not inference.
+/// One check's history on one device. A check has at most one lane per
+/// device (`UNIQUE(check_id, device_id)`), so every answer this device gives
+/// it is compared against the answer before it, in one sequence.
 #[derive(Debug, Clone)]
 pub struct Lane {
     pub id: i64,
     pub check_id: i64,
     pub device_id: String,
-    pub binding_desc: Option<String>,
 }
 
 /// One check as a delivery of its source finds it.
 #[derive(Debug, Clone)]
 pub struct Delivery {
     pub check: Check,
-    /// The lowest-id lane bound to this check on any device — the lane a new
-    /// answer is recorded in. `None` when the check has never been asked.
-    pub first_lane: Option<i64>,
-    /// The lane the check's standing is shown from: this device's lowest-id
-    /// lane, else `first_lane`.
+    /// The lane the check's standing is shown from: this device's lane, else
+    /// the lowest-id lane it has on any device. `None` when it has never been
+    /// asked.
     pub shown_lane: Option<i64>,
     /// `shown_lane`'s latest result.
     pub latest: Option<Latest>,
@@ -86,11 +82,11 @@ pub struct Latest {
 
 /// The `checks` columns a [`Check`] is read from, in [`CheckRow::read`]'s order.
 const CHECK_COLUMNS: &str = "id, insight_id, label, asks, proposition_fp, kind, spec_json, \
-     host_scope, retired_at, substrate_fp, reads_json, trust";
+     retired_at, substrate_fp, reads_json, trust";
 
 /// [`CHECK_COLUMNS`] qualified by the alias `c`.
 const CHECK_COLUMNS_OF_C: &str = "c.id, c.insight_id, c.label, c.asks, c.proposition_fp, \
-     c.kind, c.spec_json, c.host_scope, c.retired_at, c.substrate_fp, c.reads_json, c.trust";
+     c.kind, c.spec_json, c.retired_at, c.substrate_fp, c.reads_json, c.trust";
 
 /// The kind of check `check_id`, retired or not. `None` when there is no
 /// such check or its kind no longer parses.
@@ -133,7 +129,6 @@ pub fn latest_result(conn: &Connection, lane_id: i64) -> Result<Option<PreviousR
 fn delivery_sql() -> String {
     format!(
         "SELECT {CHECK_COLUMNS_OF_C},
-                (SELECT MIN(id) FROM check_lanes WHERE check_id = c.id),
                 l.id, r.state, r.reply, r.ran_at, r.outcome, r.receipt_json
            FROM checks c
            LEFT JOIN check_lanes l
@@ -188,7 +183,6 @@ struct CheckRow {
     proposition_fp: String,
     kind: String,
     spec_json: String,
-    host_scope: String,
     retired_at: Option<String>,
     substrate_fp: Option<String>,
     reads_json: String,
@@ -197,7 +191,7 @@ struct CheckRow {
 
 impl CheckRow {
     /// How many columns [`CHECK_COLUMNS`] spans.
-    const WIDTH: usize = 12;
+    const WIDTH: usize = 11;
 
     fn read(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -208,11 +202,10 @@ impl CheckRow {
             proposition_fp: r.get(at + 4)?,
             kind: r.get(at + 5)?,
             spec_json: r.get(at + 6)?,
-            host_scope: r.get(at + 7)?,
-            retired_at: r.get(at + 8)?,
-            substrate_fp: r.get(at + 9)?,
-            reads_json: r.get(at + 10)?,
-            trust: r.get(at + 11)?,
+            retired_at: r.get(at + 7)?,
+            substrate_fp: r.get(at + 8)?,
+            reads_json: r.get(at + 9)?,
+            trust: r.get(at + 10)?,
         })
     }
 
@@ -231,7 +224,6 @@ impl CheckRow {
             proposition_fp: self.proposition_fp,
             kind,
             spec,
-            host_scope: self.host_scope,
             retired_at: self.retired_at,
             substrate_fp: self.substrate_fp,
             reads: serde_json::from_str(&self.reads_json).unwrap_or_default(),
@@ -307,31 +299,27 @@ impl Store {
     }
 
     /// Everything one delivery of a source reads, in ONE query: each live
-    /// check, the first lane it was ever bound to (the lane an answer is
-    /// recorded in), and the lane it is shown from — this device's first lane,
-    /// else its first lane anywhere — with that lane's latest result.
+    /// check and the lane it is shown from — this device's lane, else its
+    /// lowest-id lane anywhere — with that lane's latest result.
     ///
-    /// The lanes are found through `idx_check_lanes_check_device` and the
-    /// latest result through `idx_check_results_lane`, so the cost is one
+    /// The lane is found through the `UNIQUE(check_id, device_id)` index and
+    /// the latest result through `idx_check_results_lane`, so the cost is one
     /// statement per delivered source however many checks it carries.
     pub fn delivery(&self, source_id: i64, device: &str) -> Result<Vec<Delivery>> {
         let mut stmt = self.conn.prepare(&delivery_sql())?;
         let rows = stmt.query_map(rusqlite::params![source_id, device], |r| {
             let check = CheckRow::read(r, 0)?;
-            let first_lane: Option<i64> = r.get(CheckRow::WIDTH)?;
-            let shown_lane: Option<i64> = r.get(CheckRow::WIDTH + 1)?;
-            let state: Option<String> = r.get(CheckRow::WIDTH + 2)?;
-            let reply: Option<String> = r.get(CheckRow::WIDTH + 3)?;
-            let ran_at: Option<String> = r.get(CheckRow::WIDTH + 4)?;
-            let outcome: Option<String> = r.get(CheckRow::WIDTH + 5)?;
-            let receipt: Option<String> = r.get(CheckRow::WIDTH + 6)?;
-            Ok((
-                check, first_lane, shown_lane, state, reply, ran_at, outcome, receipt,
-            ))
+            let shown_lane: Option<i64> = r.get(CheckRow::WIDTH)?;
+            let state: Option<String> = r.get(CheckRow::WIDTH + 1)?;
+            let reply: Option<String> = r.get(CheckRow::WIDTH + 2)?;
+            let ran_at: Option<String> = r.get(CheckRow::WIDTH + 3)?;
+            let outcome: Option<String> = r.get(CheckRow::WIDTH + 4)?;
+            let receipt: Option<String> = r.get(CheckRow::WIDTH + 5)?;
+            Ok((check, shown_lane, state, reply, ran_at, outcome, receipt))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (check, first_lane, shown_lane, state, reply, ran_at, outcome, receipt) = row?;
+            let (check, shown_lane, state, reply, ran_at, outcome, receipt) = row?;
             let Some(check) = check.parse() else {
                 continue;
             };
@@ -346,7 +334,6 @@ impl Store {
             };
             out.push(Delivery {
                 check,
-                first_lane,
                 shown_lane,
                 latest,
             });
@@ -357,7 +344,7 @@ impl Store {
     /// Every lane bound to a check.
     pub fn lanes_for(&self, check_id: i64) -> Result<Vec<Lane>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, check_id, device_id, binding_desc
+            "SELECT id, check_id, device_id
                FROM check_lanes WHERE check_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map([check_id], |r| {
@@ -365,7 +352,6 @@ impl Store {
                 id: r.get(0)?,
                 check_id: r.get(1)?,
                 device_id: r.get(2)?,
-                binding_desc: r.get(3)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -677,24 +663,6 @@ impl DeviceRoots {
             .iter()
             .find_map(|c| normalize_root(c))
     }
-
-    /// The one project under whose root `relative` exists — or `None` if it
-    /// exists under none, or under more than one.
-    ///
-    /// A MEASUREMENT, not a guess. A check with a relative path and no
-    /// project anywhere cannot be resolved as written; but if that path is
-    /// present under exactly one configured root on this device, the project
-    /// is determined by the filesystem rather than inferred from prose.
-    /// Ambiguity (`README.md`, `Cargo.toml`) is reported as `None` and the
-    /// question stays open — placing it would be a guess dressed as a repair.
-    pub fn sole_owner_of(&self, relative: &str) -> Option<String> {
-        let mut owners = self.overrides.iter().filter_map(|(slug, root)| {
-            let root = normalize_root(root)?;
-            root.join(relative).exists().then(|| slug.clone())
-        });
-        let first = owners.next()?;
-        owners.next().is_none().then_some(first)
-    }
 }
 
 #[cfg(test)]
@@ -770,11 +738,11 @@ mod tests {
             .all(|c| c.source_id == 1 && !c.is_retired()));
     }
 
-    fn insert_lane(conn: &Connection, check: i64, device: &str, desc: &str) -> i64 {
+    fn insert_lane(conn: &Connection, check: i64, device: &str) -> i64 {
         conn.execute(
-            "INSERT INTO check_lanes (check_id, device_id, binding_desc, created_at)
-             VALUES (?1, ?2, ?3, 't')",
-            rusqlite::params![check, device, desc],
+            "INSERT INTO check_lanes (check_id, device_id, created_at)
+             VALUES (?1, ?2, 't')",
+            rusqlite::params![check, device],
         )
         .unwrap();
         conn.last_insert_rowid()
@@ -799,14 +767,14 @@ mod tests {
         insert_check(&write, 1, "retired", true);
         insert_check(&write, 2, "another source", false);
 
-        let l_here = insert_lane(&write, here, "dev", "b");
+        let l_here = insert_lane(&write, here, "dev");
         insert_result(&write, l_here, 1, "baseline", "first");
         insert_result(&write, l_here, 2, "same", "second");
-        let l_away = insert_lane(&write, away, "other", "b");
+        let l_away = insert_lane(&write, away, "other");
         insert_result(&write, l_away, 1, "baseline", "theirs");
-        let l_both_other = insert_lane(&write, both, "other", "b");
+        let l_both_other = insert_lane(&write, both, "other");
         insert_result(&write, l_both_other, 1, "baseline", "other device");
-        let l_both_here = insert_lane(&write, both, "dev", "b");
+        let l_both_here = insert_lane(&write, both, "dev");
         insert_result(&write, l_both_here, 1, "changed", "this device");
 
         let store = Store::open_readonly(&db).unwrap();
@@ -814,10 +782,10 @@ mod tests {
         let by = |id: i64| rows.iter().find(|d| d.check.id == id).unwrap();
         assert_eq!(rows.len(), 4, "live checks of this source only");
 
-        assert_eq!((by(never).first_lane, by(never).shown_lane), (None, None));
+        assert_eq!(by(never).shown_lane, None);
         assert_eq!(by(never).latest, None);
 
-        assert_eq!(by(here).first_lane, Some(l_here));
+        assert_eq!(by(here).shown_lane, Some(l_here));
         let latest = by(here).latest.clone().unwrap();
         assert_eq!(
             (
@@ -836,8 +804,8 @@ mod tests {
             Some("theirs")
         );
 
-        // On both: recorded into the first lane, shown from this device's.
-        assert_eq!(by(both).first_lane, Some(l_both_other));
+        // On both: shown from this device's lane, not the other device's.
+        assert_ne!(l_both_other, l_both_here);
         assert_eq!(by(both).shown_lane, Some(l_both_here));
         assert_eq!(by(both).latest.clone().unwrap().state, "changed");
     }
@@ -854,7 +822,7 @@ mod tests {
             .unwrap();
         let uses = |index: &str| plan.iter().any(|d| d.contains(index));
         assert!(uses("idx_checks_live"), "{plan:#?}");
-        assert!(uses("idx_check_lanes_check_device"), "{plan:#?}");
+        assert!(uses("sqlite_autoindex_check_lanes_1"), "{plan:#?}");
         assert!(uses("idx_check_results_lane"), "{plan:#?}");
         assert!(
             !plan.iter().any(|d| d.starts_with("SCAN")),
@@ -964,41 +932,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(path, "D:/playground/crag");
-    }
-
-    #[test]
-    fn a_path_under_exactly_one_root_names_its_project() {
-        // The rule that lets `crag repair` place an orphan check without
-        // guessing: present under one root is a measurement; present under
-        // two is not, and must stay unplaced.
-        let dir = std::env::temp_dir().join(format!("crag-owner-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        for p in ["alpha/src", "beta/src"] {
-            std::fs::create_dir_all(dir.join(p)).unwrap();
-        }
-        std::fs::write(dir.join("alpha/src/only-here.rs"), "x").unwrap();
-        std::fs::write(dir.join("alpha/README.md"), "x").unwrap();
-        std::fs::write(dir.join("beta/README.md"), "x").unwrap();
-
-        let file = dir.join(".project-roots.toml");
-        let d = dir.display().to_string().replace('\\', "/");
-        std::fs::write(
-            &file,
-            format!("[roots]\nalpha = \"{d}/alpha\"\nbeta = \"{d}/beta\"\n"),
-        )
-        .unwrap();
-        let roots = DeviceRoots::load(Some(&file));
-
-        assert_eq!(
-            roots.sole_owner_of("src/only-here.rs").as_deref(),
-            Some("alpha")
-        );
-        assert_eq!(
-            roots.sole_owner_of("README.md"),
-            None,
-            "ambiguous stays unplaced"
-        );
-        assert_eq!(roots.sole_owner_of("nowhere/at/all.rs"), None);
     }
 
     #[test]

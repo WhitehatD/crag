@@ -28,7 +28,8 @@ pub mod read;
 // The ledger: its shape, its queries, and the one way an answer is written.
 pub mod store;
 
-// Notes, recall by words and by meaning, and what is due.
+// Notes, recall by words and by meaning, what is due, and the leaked
+// tool-call markup a story is refused for.
 pub mod recall;
 
 // The instruction-file loop: find, split, propose, corroborate, explain,
@@ -41,17 +42,12 @@ pub mod identity;
 // Whether the harness attachment is still being called.
 pub mod harness;
 
-// What a ledger may need repaired: schema nothing reads, leaked markup.
-pub mod repair;
-
 // The one spelling of a path.
 pub mod paths;
 
-pub use identity::author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
+pub use identity::author::{derive_reads, file_substrate_fp, proposition_fp};
 pub use identity::trigger::{parse_surface, ChangeSet, Surface};
-pub use identity::{
-    anchor_for, changed_since, decompose, device_id, head_commit, lane_binding, standing_binding,
-};
+pub use identity::{anchor_for, changed_since, decompose, device_id, head_commit, lane_binding};
 pub use recall::due::{
     never_answered, occasions_for_lane, run_length, Attempt, Occasion, UNSETTLED_RUN,
 };
@@ -62,4 +58,4 @@ pub use spec::Kind;
 pub use store::ask::{
     ask_and_record, ask_and_record_locked, deliver_checks, deliver_checks_locked, CachedRoots,
 };
-pub use store::record::{lane_for, record_result, retire_check, Binding, Grade, Session, World};
+pub use store::record::{lane_for, record_result, retire_check, Grade, Session, World};

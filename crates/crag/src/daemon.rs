@@ -25,7 +25,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use crag_core::recall::embed::{self, Semantic};
 use crag_core::spec::Spec;
-use crag_core::store::record::Binding;
 use crag_core::store::{DeviceRoots, Store};
 use crag_core::{CheckDraft, Grade, Kind, Session, World};
 use serde::Deserialize;
@@ -194,6 +193,7 @@ pub fn serve(
     let app = router(engine.clone());
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
+        tokio::spawn(remote_sweeps(engine.clone()));
         if let Some(models) = models {
             tokio::spawn(semantic_start(engine, models));
         }
@@ -208,8 +208,8 @@ pub fn serve(
 }
 
 /// The header naming which harness is speaking — `claude-code`, `codex`,
-/// `cursor`, `cli`, or an MCP client's own name verbatim when crag has no
-/// canonical name for it.
+/// `cursor`, or an MCP client's own name verbatim when crag has no canonical
+/// name for it.
 pub const HARNESS_HEADER: &str = "x-crag-harness";
 /// The header carrying the harness's own session id, when the caller has one.
 pub const SESSION_HEADER: &str = "x-crag-session";
@@ -360,6 +360,92 @@ async fn semantic_start(app: App, models: PathBuf) {
             started.elapsed().as_secs()
         );
     }
+}
+
+/// How long after boot the first remote sweep runs.
+const REMOTE_FIRST_SWEEP: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long between remote sweeps after the first.
+const REMOTE_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+/// How long a sweep waits for one remote check before it moves on.
+const REMOTE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The live checks a remote sweep asks: every one whose read crosses to
+/// another host ([`crag_core::spec::is_remote_read`]) — `http` and `port`
+/// checks whose host is not this device's loopback.
+fn remote_checks(store: &Store) -> Result<Vec<crag_core::store::Check>> {
+    Ok(store
+        .live_checks()?
+        .into_iter()
+        .filter(|c| crag_core::spec::is_remote_read(c.kind, &c.spec))
+        .collect())
+}
+
+/// Ask every remote check on a cadence: [`REMOTE_FIRST_SWEEP`] after boot,
+/// then every [`REMOTE_SWEEP_EVERY`].
+///
+/// Delivery never asks a remote check (it runs on every user turn, and a
+/// network read there costs another host's latency and rate limit), so this
+/// is the one place remote checks are asked.
+async fn remote_sweeps(app: App) {
+    tokio::time::sleep(REMOTE_FIRST_SWEEP).await;
+    loop {
+        sweep_remote(&app).await;
+        tokio::time::sleep(REMOTE_SWEEP_EVERY).await;
+    }
+}
+
+/// One sweep: the remote checks one at a time, each through
+/// `ask_and_record_locked` on a blocking thread, so the network read holds
+/// no lock and only the record takes the write mutex. The sweep waits at most
+/// [`REMOTE_READ_WAIT`] for each; a read still running then finishes on its
+/// own thread and records when it does. Prints one line with the counts.
+async fn sweep_remote(app: &App) {
+    let started = std::time::Instant::now();
+    let listed = {
+        let app = app.clone();
+        tokio::task::spawn_blocking(move || remote_checks(&Store::open_readonly(&app.db)?)).await
+    };
+    let checks = match listed {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            eprintln!("crag: remote sweep could not list checks: {e:#}");
+            return;
+        }
+        Err(e) => {
+            eprintln!("crag: remote sweep could not list checks: {e}");
+            return;
+        }
+    };
+    let (mut recorded, mut late, mut failed) = (0usize, 0usize, 0usize);
+    for check in &checks {
+        let (app2, check) = (app.clone(), check.clone());
+        let asked = tokio::task::spawn_blocking(move || -> Result<bool> {
+            let store = Store::open_readonly(&app2.db)?;
+            let resolver =
+                crag_core::CachedRoots::new(&store, DeviceRoots::load(app2.roots.as_deref()));
+            let answered = crag_core::ask_and_record_locked(
+                &app2.write,
+                &resolver,
+                &app2.device,
+                &check,
+                &Session::default(),
+            )?;
+            Ok(answered.is_some())
+        });
+        match tokio::time::timeout(REMOTE_READ_WAIT, asked).await {
+            Ok(Ok(Ok(true))) => recorded += 1,
+            Ok(Ok(Ok(false))) => {}
+            Ok(Ok(Err(_)) | Err(_)) => failed += 1,
+            Err(_) => late += 1,
+        }
+    }
+    eprintln!(
+        "crag: remote sweep — {} remote check(s): {recorded} recorded, {late} still reading \
+         after {} s, {failed} failed, in {} s",
+        checks.len(),
+        REMOTE_READ_WAIT.as_secs(),
+        started.elapsed().as_secs()
+    );
 }
 
 /// The vector for `text`, computed off the async workers — or `None` when no
@@ -543,9 +629,10 @@ async fn save(
     let (mut accepted, mut rejected) = (Vec::new(), Vec::new());
     for item in body.checks {
         let claim = item.claim.clone();
-        match item.draft().and_then(|(d, replaces)| {
-            crag_core::attach(&conn, id, &d, Some(&app.device), &resolve, replaces)
-        }) {
+        match item
+            .draft()
+            .and_then(|(d, replaces)| crag_core::attach(&conn, id, &d, &resolve, replaces))
+        {
             Ok(check_id) => accepted.push(check_id),
             Err(e) => rejected.push(serde_json::json!({
                 "claim": claim, "reason": e.to_string()
@@ -565,15 +652,8 @@ async fn save(
         .filter(|c| accepted.contains(&c.id) && !existed.contains(&c.id))
     {
         if let Some(reading) = crag_core::store::ask::ask(&resolver, check) {
-            let (_, failing) = birth_record(
-                &app,
-                &store,
-                &resolver,
-                &session,
-                crag_core::Origin::Ledger,
-                check,
-                &reading,
-            );
+            let (_, failing) =
+                birth_record(&app, &session, crag_core::Origin::Ledger, check, &reading);
             born_failing.extend(failing);
         }
     }
@@ -590,8 +670,6 @@ async fn save(
 /// `{check_id, claim, found, exits}`.
 fn birth_record(
     app: &Engine,
-    store: &Store,
-    resolver: &crag_core::CachedRoots<'_>,
     session: &Session,
     origin: crag_core::Origin,
     check: &crag_core::store::Check,
@@ -599,8 +677,7 @@ fn birth_record(
 ) -> (crag_core::reply::Verdict, Option<serde_json::Value>) {
     let recorded = {
         let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-        crag_core::store::ask::record(store, &conn, resolver, &app.device, check, reading, session)
-            .ok()
+        crag_core::store::ask::record(&conn, &app.device, check, reading, session).ok()
     };
     let latest = crag_core::PreviousResult {
         outcome: reading.outcome,
@@ -755,11 +832,6 @@ async fn recall(
 struct ReportIn {
     check_id: i64,
     reply: String,
-    /// Whether the harness witnessed the agent obtain this. The AGENT cannot
-    /// set it — the harness does, out of band. If the claimant could grade its
-    /// own testimony the grade would mean nothing.
-    #[serde(default)]
-    witnessed: bool,
     /// The agent's conclusion about the claim: true when what it found
     /// satisfies it, false when it does not, absent when it only observed.
     #[serde(default)]
@@ -796,20 +868,12 @@ async fn report(
         }
     }
 
-    // The lane this check's own project resolves to on this device — the SAME
-    // one its refresh already writes into, so a reported answer and a measured
-    // one stay comparable. Landing a report in a different lane would restart
-    // the comparison at baseline every time the agent answered.
-    let binding = match binding_for_check(&app, body.check_id) {
-        Ok(b) => b,
-        Err(e) => return fail(e).into_response(),
-    };
-
-    // The askability guard runs FIRST and unconditionally. Reaching for an
-    // existing lane before it would let a report land on a retired check
-    // simply because that check had answered before — which is precisely the
-    // case retirement exists to stop.
-    let lane_id = match crag_core::lane_for(&conn, body.check_id, &app.device, &binding) {
+    // This device's lane for the check — the SAME one a measured reading
+    // writes into, so a reported answer and a measured one stay comparable.
+    // The askability guard inside `lane_for` runs before any lane is found: a
+    // report must not land on a retired check because that check had
+    // answered before, which is precisely the case retirement exists to stop.
+    let lane_id = match crag_core::lane_for(&conn, body.check_id, &app.device) {
         Ok(id) => id,
         Err(e) => return fail(e).into_response(),
     };
@@ -826,11 +890,9 @@ async fn report(
         body.check_id,
         lane_id,
         &result,
-        if body.witnessed {
-            Grade::Witnessed
-        } else {
-            Grade::Reported
-        },
+        // The agent's answer is always graded `reported`: nothing the caller
+        // sends can raise it.
+        Grade::Reported,
         &World::default(),
         &session,
     ) {
@@ -866,8 +928,8 @@ async fn retire(State(app): State<App>, Json(body): Json<RetireIn>) -> impl Into
 
 #[derive(Deserialize)]
 struct ReconcileRepo {
-    /// This checkout's lane — the same token `session-start` uses to read the
-    /// watermark, so the watermark this call writes is the one the next
+    /// This checkout's token ([`crag_core::lane_binding`]) — the same token
+    /// `session-start` uses to read the watermark, so the watermark this call writes is the one the next
     /// session-start reads.
     lane: String,
     repo_path: String,
@@ -954,7 +1016,6 @@ async fn reconcile(
                 continue;
             };
             match crag_core::ask_and_record_locked(
-                &store,
                 &app.write,
                 &resolver,
                 &app.device,
@@ -1030,7 +1091,6 @@ async fn reconcile(
         let answered = match crag_core::read::tool_log::answer_due(
             &store,
             &app.write,
-            &resolver,
             &app.device,
             about,
             &projects,
@@ -1380,7 +1440,7 @@ async fn propose(
                 label: p.label,
                 reads: p.reads,
             };
-            match crag_core::attach(&conn, source_id, &draft, Some(&app.device), &resolve, None) {
+            match crag_core::attach(&conn, source_id, &draft, &resolve, None) {
                 Ok(id) => {
                     for &l in lines_of.get(&id_key).into_iter().flatten() {
                         stated.push((id, l));
@@ -1443,15 +1503,8 @@ async fn propose(
         };
         let reading = crag_core::store::ask::ask(&resolver, check);
         let verdict = reading.as_ref().map(|r| {
-            let (verdict, failing) = birth_record(
-                &app,
-                &store,
-                &resolver,
-                &session,
-                crag_core::Origin::Repo,
-                check,
-                r,
-            );
+            let (verdict, failing) =
+                birth_record(&app, &session, crag_core::Origin::Repo, check, r);
             born_failing.extend(failing);
             verdict.as_str()
         });
@@ -1654,24 +1707,6 @@ fn list_sections(
 fn roots_file(db: &std::path::Path) -> Option<PathBuf> {
     let f = db.parent()?.join(".project-roots.toml");
     f.exists().then_some(f)
-}
-
-/// Where a reported answer belongs: the lane this check already answers in,
-/// or — for a brand-new lane — the checkout its project resolves to.
-fn binding_for_check(app: &Engine, check_id: i64) -> Result<Binding> {
-    let store = Store::open_readonly(&app.db)?;
-    let existing = store.lanes_for(check_id)?.first().map(|l| l.id);
-    let project: Option<String> = store
-        .live_checks()?
-        .into_iter()
-        .find(|c| c.id == check_id)
-        .and_then(|c| c.spec.project().map(str::to_string));
-    let roots = DeviceRoots::load(app.roots.as_deref());
-    let root = project.as_deref().and_then(|p| roots.resolve(&store, p));
-    Ok(Binding {
-        existing,
-        desc: crag_core::standing_binding(root.as_deref()),
-    })
 }
 
 #[cfg(test)]
@@ -3634,6 +3669,41 @@ crag · 0 rules
         );
     }
 
+    #[tokio::test]
+    async fn a_report_is_graded_reported_whatever_the_caller_sends() {
+        let Bed { app, db, .. } = bed("grade");
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "a question only the agent can answer",
+                "project": "crag",
+                "checks": [{
+                    "claim": "are the error messages user-friendly",
+                    "kind": "judged", "spec": {}, "reads": ["src/errors/"]
+                }],
+            }),
+        )
+        .await;
+        let check_id = saved["accepted"][0].as_i64().unwrap();
+        let r = post(
+            &app,
+            "/report",
+            serde_json::json!({ "check_id": check_id, "reply": "yes", "witnessed": true }),
+        )
+        .await;
+        assert!(r["ok"].as_bool().unwrap(), "{r}");
+        let grade: String = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT grade FROM check_results WHERE reply = 'yes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(grade, "reported");
+    }
+
     #[test]
     fn a_declared_value_is_trimmed_bounded_and_header_safe() {
         assert_eq!(sanitise_provenance("  codex \t").as_deref(), Some("codex"));
@@ -3900,5 +3970,55 @@ crag · 0 rules
         .await;
         assert_eq!(r["ranking"], "fts+embed", "{r}");
         assert!(r["hits"].as_array().unwrap().is_empty(), "{r}");
+    }
+
+    #[tokio::test]
+    async fn a_remote_sweep_picks_live_remote_reads_and_nothing_else() {
+        let Bed { app, file, db } = bed("sweep-select");
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "what the sweep may and may not ask",
+                "project": "crag",
+                "checks": [
+                    { "claim": "the site answers", "kind": "http",
+                      "spec": { "url": "https://example.invalid/health" } },
+                    { "claim": "the database host listens", "kind": "port",
+                      "spec": { "host": "db.example.invalid", "port": 5432 } },
+                    { "claim": "the local daemon answers", "kind": "http",
+                      "spec": { "url": "http://127.0.0.1:1/health" } },
+                    { "claim": "the local port is open", "kind": "port",
+                      "spec": { "host": "localhost", "port": 1 } },
+                    { "claim": "the file says loopback", "kind": "file_contains",
+                      "spec": { "path": file.to_string_lossy().replace('\\', "/"),
+                                "pattern": "loopback" } },
+                    { "claim": "the retired site answers", "kind": "http",
+                      "spec": { "url": "https://retired.example.invalid/" } },
+                ],
+            }),
+        )
+        .await;
+        let ids: Vec<i64> = saved["accepted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 6, "{saved}");
+        let retired = post(&app, "/retire", serde_json::json!({ "check_id": ids[5] })).await;
+        assert!(retired["ok"].as_bool().unwrap(), "{retired}");
+
+        let store = Store::open_readonly(&db).unwrap();
+        let picked: Vec<i64> = remote_checks(&store)
+            .unwrap()
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(
+            picked,
+            vec![ids[0], ids[1]],
+            "the two live checks that cross to another host, in id order"
+        );
     }
 }

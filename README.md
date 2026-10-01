@@ -77,12 +77,10 @@ crag init      # detects the harness (Claude Code / Codex CLI / Cursor by
   installed. See [`docs/harnesses.md`](./docs/harnesses.md).
 - **The git trigger** — a check backed by a file gets asked again the
   moment `git` says that file moved, not on a poll.
-- **Lane history that survives a rename.** A check's question is answered
-  in the same continuous history even if the label describing *where it's
-  being asked from* changes underneath it — the exact bug class that once
-  silently split answers into two disconnected timelines is now a repair
-  command (`crag repair`) and a standing invariant, not a recurring
-  incident.
+- **One history per check per machine.** A check's answers on one device
+  form one continuous lane, keyed by the check and the device and nothing
+  else — the ledger's UNIQUE constraint, so two parallel timelines for one
+  question cannot be written.
 
 ## What isn't built yet
 
@@ -102,16 +100,10 @@ crag uninstall                     detach it
 crag daemon    --db <path>         run the engine (usually via crag init)
 crag mcp       [--url <daemon>]    stdio MCP bridge, 5 tools
 crag hook <session-start|prompt|post-tool|session-end>
-crag standing  [--cwd <path>]      what crag knows about the checkout you're in
-crag harness   [--json]            what each harness declares, vs. what's observed firing
-crag inbox     --db <path>         what needs a human — no writes, no asks
-crag parity    --db <path>         ask every readable check, for diffing implementations
-crag refresh   --db <path>         re-ask readable checks on demand
-crag repair    --db <path>         fix relative-path checks / rejoin split lane histories
-crag identity  --repo <path>       what changed in a repo since a commit
-crag reconcile --db <path>         harness-internal: ask what git woke, advance the watermark
-crag fingerprint --db <path>       the substrate fingerprint a check was authored against
+crag check     [--root <dir>]      answer .crag/checks.json for CI; exit 1 on a broken trusted rule
 ```
+
+Everything else goes through the agent, over the five MCP calls.
 
 ## Architecture
 

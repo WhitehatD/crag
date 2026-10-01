@@ -888,8 +888,7 @@ block
             label: None,
             reads: Vec::new(),
         };
-        let check =
-            crate::recall::attach(&conn, note, &draft, Some("dev"), &|_| None, None).unwrap();
+        let check = crate::recall::attach(&conn, note, &draft, &|_| None, None).unwrap();
         let section = &crate::instruction::section::split(FILE)[0];
         crate::instruction::site::restate(&conn, note, section, FILE, &[(check, 2)]).unwrap();
 
@@ -897,7 +896,6 @@ block
         let resolver = crate::CachedRoots::new(&store, crate::store::DeviceRoots::load(None));
         let live = store.live_checks_for(note).unwrap();
         crate::ask_and_record(
-            &store,
             &conn,
             &resolver,
             "dev",
@@ -997,7 +995,6 @@ the daemon binds loopback only
         let resolver = crate::CachedRoots::new(&store, crate::store::DeviceRoots::load(None));
         let live = store.live_checks_for(note).unwrap();
         crate::ask_and_record(
-            &store,
             &conn,
             &resolver,
             "dev",
@@ -1066,21 +1063,11 @@ the daemon binds loopback only
             label: None,
             reads: vec!["src/errors/".into()],
         };
-        let check =
-            crate::recall::attach(&conn, note, &draft, Some("dev"), &|_| None, None).unwrap();
+        let check = crate::recall::attach(&conn, note, &draft, &|_| None, None).unwrap();
         let section = &crate::instruction::section::split(JUDGED_FILE)[0];
         crate::instruction::site::restate(&conn, note, section, JUDGED_FILE, &[(check, 2)])
             .unwrap();
-        let lane = crate::lane_for(
-            &conn,
-            check,
-            "dev",
-            &crate::Binding {
-                existing: None,
-                desc: "local".into(),
-            },
-        )
-        .unwrap();
+        let lane = crate::lane_for(&conn, check, "dev").unwrap();
         let answer =
             crate::CheckResult::reply("checked".into(), "report".into(), None).with_holds(holds);
         crate::record_result(

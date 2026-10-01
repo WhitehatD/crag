@@ -35,7 +35,6 @@
 
 use crate::reply::{CheckResult, Outcome, Verdict};
 use crate::spec::{Kind, Spec};
-use crate::store::ask::CachedRoots;
 use crate::store::record::{utc_iso_days_ago, utcnow_iso, Recorded};
 use crate::store::{Check, Store};
 use anyhow::Result;
@@ -552,7 +551,6 @@ fn note_project(store: &Store, check: &Check) -> Option<String> {
 pub fn answer_due(
     store: &Store,
     write: &std::sync::Mutex<Connection>,
-    resolver: &CachedRoots<'_>,
     device: &str,
     about: About<'_>,
     projects: &[&str],
@@ -611,8 +609,7 @@ pub fn answer_due(
         }
         let recorded = {
             let conn = write.lock().unwrap_or_else(|e| e.into_inner());
-            let recorded =
-                crate::store::ask::record(store, &conn, resolver, device, &check, &result, caller)?;
+            let recorded = crate::store::ask::record(&conn, device, &check, &result, caller)?;
             // A start reports what it records in the same breath; an end
             // records and leaves the report to the next start.
             if matches!(about, About::Previous { .. }) {
@@ -649,7 +646,6 @@ pub fn answer_due(
 mod tests {
     use super::*;
     use crate::recall::{save_note, CheckDraft};
-    use crate::store::DeviceRoots;
     use serde_json::json;
 
     fn rule(v: serde_json::Value) -> Rule {
@@ -925,7 +921,6 @@ mod tests {
                 label: None,
                 reads: Vec::new(),
             },
-            Some("dev"),
             &|_| None,
             None,
         )
@@ -935,11 +930,9 @@ mod tests {
     fn answer_about(db: &std::path::Path, about: About<'_>) -> Vec<Answered> {
         let store = Store::open_readonly(db).unwrap();
         let write = std::sync::Mutex::new(Connection::open(db).unwrap());
-        let resolver = CachedRoots::new(&store, DeviceRoots::load(None));
         answer_due(
             &store,
             &write,
-            &resolver,
             "dev",
             about,
             &["crag"],
@@ -1023,7 +1016,6 @@ mod tests {
                 label: None,
                 reads: Vec::new(),
             },
-            Some("dev"),
             &|_| None,
             None,
         )

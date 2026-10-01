@@ -27,9 +27,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 pub enum Grade {
     /// crag read it itself.
     Measured,
-    /// The harness witnessed the agent obtain it.
-    Witnessed,
-    /// The agent reported it, unwitnessed.
+    /// The agent reported it.
     Reported,
 }
 
@@ -37,7 +35,6 @@ impl Grade {
     pub fn as_str(self) -> &'static str {
         match self {
             Grade::Measured => "measured",
-            Grade::Witnessed => "witnessed",
             Grade::Reported => "reported",
         }
     }
@@ -302,38 +299,13 @@ pub fn record_result(
     })
 }
 
-/// Find or mint the lane a check answers in on this vantage.
+/// Find or mint this device's lane for a check.
 ///
-/// Lanes are minted at binding and never inferred, so this looks one up by its
-/// exact triple and creates it only when the binding is genuinely new.
-/// Where an answer to this check belongs on this device.
-///
-/// `existing` is the lane it already answers in, if any — a lane is minted once
-/// and then FOUND, and its binding is whatever was recorded when the check was
-/// first bound, including labels an older engine used. `desc` binds a brand-new
-/// lane only.
-#[derive(Debug, Clone, Default)]
-pub struct Binding {
-    pub existing: Option<i64>,
-    pub desc: String,
-}
-
-pub fn lane_for(
-    conn: &Connection,
-    check_id: i64,
-    device_id: &str,
-    binding: &Binding,
-) -> Result<i64> {
-    let binding_desc = Some(binding.desc.as_str());
-    // Never NULL. SQLite's UNIQUE treats every NULL as distinct, so two
-    // get-or-mint calls racing on a NULL binding would each insert a fresh
-    // lane instead of sharing one — and two lanes for one vantage means the
-    // comparison silently restarts at baseline.
-    let binding_desc = binding_desc
-        .map(str::trim)
-        .filter(|b| !b.is_empty())
-        .unwrap_or("default");
-
+/// A lane is a check's history on one device: `UNIQUE(check_id, device_id)`
+/// makes the lane minted the first time this device answers a check the one
+/// every later answer is found in, so each answer is compared against the
+/// previous answer in one sequence.
+pub fn lane_for(conn: &Connection, check_id: i64, device_id: &str) -> Result<i64> {
     // A lane is a vantage ON A QUESTION. Minting one for a check that does not
     // exist creates a vantage on nothing, and since the schema carries no
     // foreign keys nothing downstream would ever notice. A retired check is
@@ -348,28 +320,16 @@ pub fn lane_for(
         anyhow::bail!("check {check_id} not found (or retired)");
     }
 
-    // Found, not recomputed: reuse whatever lane this check already answers in.
-    if let Some(id) = binding.existing {
-        return Ok(id);
-    }
-
-    let existing: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM check_lanes
-              WHERE check_id = ?1 AND device_id = ?2 AND binding_desc = ?3",
-            params![check_id, device_id, binding_desc],
-            |r| r.get(0),
-        )
-        .ok();
-    if let Some(id) = existing {
-        return Ok(id);
-    }
     conn.execute(
-        "INSERT INTO check_lanes (check_id, device_id, binding_desc, created_at)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![check_id, device_id, binding_desc, utcnow_iso()],
+        "INSERT INTO check_lanes (check_id, device_id, created_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (check_id, device_id) DO NOTHING",
+        params![check_id, device_id, utcnow_iso()],
     )?;
-    Ok(conn.last_insert_rowid())
+    Ok(conn.query_row(
+        "SELECT id FROM check_lanes WHERE check_id = ?1 AND device_id = ?2",
+        params![check_id, device_id],
+        |r| r.get(0),
+    )?)
 }
 
 /// Stop offering a check. Never a delete: every result it ever recorded stays
@@ -468,7 +428,8 @@ mod tests {
             "CREATE TABLE checks (id INTEGER PRIMARY KEY AUTOINCREMENT, insight_id INTEGER,
                                   retired_at TEXT, updated_at TEXT);
              CREATE TABLE check_lanes (id INTEGER PRIMARY KEY AUTOINCREMENT, check_id INTEGER,
-                                       device_id TEXT, binding_desc TEXT, created_at TEXT);
+                                       device_id TEXT, created_at TEXT,
+                                       UNIQUE(check_id, device_id));
              CREATE TABLE check_results (id INTEGER PRIMARY KEY AUTOINCREMENT,
                                          check_lane_id INTEGER, seq INTEGER);
              INSERT INTO checks (id, insight_id) VALUES (1, 100);",
@@ -477,23 +438,14 @@ mod tests {
         conn
     }
 
-    fn fresh(desc: &str) -> Binding {
-        Binding {
-            existing: None,
-            desc: desc.into(),
-        }
-    }
-
     #[test]
     fn a_lane_is_never_minted_for_a_question_that_does_not_exist() {
         // The schema carries no foreign keys, so an orphan lane would sit in
         // the ledger as a vantage on nothing and nothing downstream would
         // notice.
         let conn = scratch_ledger();
-        assert!(lane_for(&conn, 1, "dev", &fresh("local")).is_ok());
-        let err = lane_for(&conn, 999_999, "dev", &fresh("local"))
-            .unwrap_err()
-            .to_string();
+        assert!(lane_for(&conn, 1, "dev").is_ok());
+        let err = lane_for(&conn, 999_999, "dev").unwrap_err().to_string();
         assert!(err.contains("999999"), "{err}");
         assert!(err.contains("not found"), "{err}");
     }
@@ -501,19 +453,14 @@ mod tests {
     #[test]
     fn a_retired_question_is_not_asked_again_even_where_it_already_has_a_lane() {
         // Retiring means the agent decided this is no longer a question it
-        // wants asked. The guard has to run BEFORE any existing lane is
+        // wants asked. The guard has to run BEFORE the existing lane is
         // reached for — otherwise a check that had answered before could keep
         // taking reports after retirement, which is precisely the case
         // retirement exists to stop.
         let conn = scratch_ledger();
-        let lane = lane_for(&conn, 1, "dev", &fresh("local")).unwrap();
+        let lane = lane_for(&conn, 1, "dev").unwrap();
         assert!(retire_check(&conn, 1).unwrap());
-        let with_existing = Binding {
-            existing: Some(lane),
-            desc: "local".into(),
-        };
-        assert!(lane_for(&conn, 1, "dev", &with_existing).is_err());
-        assert!(lane_for(&conn, 1, "dev", &fresh("local")).is_err());
+        assert!(lane_for(&conn, 1, "dev").is_err());
         // And retiring is not a delete: the lane and its history are untouched.
         let still_there: i64 = conn
             .query_row(
@@ -530,44 +477,18 @@ mod tests {
     }
 
     #[test]
-    fn an_existing_lane_is_found_whatever_it_was_called() {
-        // A lane is minted once and then FOUND. Its binding is whatever was
-        // recorded when the check was first bound — including the labels an
-        // older engine used — and recomputing one from the project instead
-        // mints a second lane beside the first and restarts the comparison at
-        // baseline. Measured on the live ledger: 129 new lanes and 43 extra
-        // baselines across 200 checks.
+    fn one_check_on_one_device_is_one_lane_however_often_it_is_asked_for() {
         let conn = scratch_ledger();
-        conn.execute(
-            "INSERT INTO check_lanes (id, check_id, device_id, binding_desc)              VALUES (77, 1, 'dev', 'migrated from v2 assertions substrate')",
-            [],
-        )
-        .unwrap();
-        let b = Binding {
-            existing: Some(77),
-            desc: "225202b9ff0b4e7887c6eadf834e9642".into(),
-        };
-        assert_eq!(lane_for(&conn, 1, "dev", &b).unwrap(), 77);
+        let a = lane_for(&conn, 1, "dev").unwrap();
+        let b = lane_for(&conn, 1, "dev").unwrap();
+        assert_eq!(a, b, "a lane is minted once and then found");
+        // Another device is another lane.
+        let c = lane_for(&conn, 1, "other-device").unwrap();
+        assert_ne!(a, c);
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM check_lanes", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(n, 1, "no second lane");
-    }
-
-    #[test]
-    fn one_binding_is_one_lane_however_often_it_is_asked_for() {
-        let conn = scratch_ledger();
-        let a = lane_for(&conn, 1, "dev", &fresh("local")).unwrap();
-        let b = lane_for(&conn, 1, "dev", &fresh("local")).unwrap();
-        assert_eq!(a, b, "a lane is minted once and then found");
-        // A different binding on the same machine is a different vantage.
-        let c = lane_for(&conn, 1, "dev", &fresh("other-worktree")).unwrap();
-        assert_ne!(a, c);
-        // An empty binding never becomes NULL — SQLite treats every NULL as
-        // distinct under UNIQUE, so two racing mints would each succeed.
-        let d = lane_for(&conn, 1, "dev", &fresh("")).unwrap();
-        let e = lane_for(&conn, 1, "dev", &fresh("   ")).unwrap();
-        assert_eq!(d, e);
+        assert_eq!(n, 2);
     }
 
     #[test]
@@ -594,8 +515,8 @@ mod tests {
             label: None,
             reads: vec!["src/".into()],
         };
-        let check = crate::attach(&conn, note, &draft, Some("dev"), &|_| None, None).unwrap();
-        let lane = lane_for(&conn, check, "dev", &fresh("b")).unwrap();
+        let check = crate::attach(&conn, note, &draft, &|_| None, None).unwrap();
+        let lane = lane_for(&conn, check, "dev").unwrap();
         (conn, check, lane)
     }
 
