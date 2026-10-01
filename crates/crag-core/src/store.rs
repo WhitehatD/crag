@@ -532,6 +532,67 @@ mod tests {
         (db, conn)
     }
 
+    /// A check row on `source`, live unless retired.
+    fn insert_check(conn: &Connection, source: i64, label: &str, retired: bool) -> i64 {
+        conn.execute(
+            "INSERT INTO checks (insight_id, label, asks, proposition_fp, kind, spec_json,
+                                 reads_json, retired_at, created_at, updated_at)
+             VALUES (?1, ?2, ?2, ?2, 'path', '{\"path\":\"a\"}', '[]', ?3, 't', 't')",
+            rusqlite::params![source, label, retired.then_some("t")],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn live_checks_for_returns_only_that_sources_live_checks() {
+        let (db, write) = ledger("live-for");
+        let a1 = insert_check(&write, 1, "a1", false);
+        let a2 = insert_check(&write, 1, "a2", false);
+        insert_check(&write, 1, "a-retired", true);
+        let b1 = insert_check(&write, 2, "b1", false);
+        let store = Store::open_readonly(&db).unwrap();
+
+        let ids = |source| -> Vec<i64> {
+            store
+                .live_checks_for(source)
+                .unwrap()
+                .iter()
+                .map(|c| c.id)
+                .collect()
+        };
+        assert_eq!(ids(1), vec![a1, a2], "its live checks, in id order");
+        assert_eq!(ids(2), vec![b1]);
+        assert!(ids(3).is_empty());
+        assert!(store
+            .live_checks_for(1)
+            .unwrap()
+            .iter()
+            .all(|c| c.source_id == 1 && !c.is_retired()));
+    }
+
+    #[test]
+    fn live_checks_for_is_one_search_of_the_live_index() {
+        // The plan, not the timing: a lookup of one source's checks must never
+        // scan every check in the ledger.
+        let (_db, write) = ledger("live-plan");
+        let plan: Vec<String> = write
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT id FROM checks
+                  WHERE insight_id = ?1 AND retired_at IS NULL ORDER BY id",
+            )
+            .unwrap()
+            .query_map([1], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("SEARCH") && d.contains("idx_checks_live")),
+            "{plan:?}"
+        );
+    }
+
     #[test]
     fn a_fresh_lane_has_no_watermark() {
         let (db, _write) = ledger("fresh");
