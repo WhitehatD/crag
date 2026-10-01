@@ -141,6 +141,11 @@ pub fn attach(
     if draft.claim.trim().is_empty() {
         bail!("a check with no question asks nothing");
     }
+    // The one door every authoring path (save, propose) goes through, so a
+    // malformed check is refused here with the field it lacks instead of
+    // answering `not_here` forever.
+    crate::spec::validate(draft.kind, &draft.spec).map_err(anyhow::Error::msg)?;
+    crate::spec::validate_reads(draft.kind, &draft.reads).map_err(anyhow::Error::msg)?;
 
     // §8: attach "adds one check to a note that ALREADY EXISTS". The schema
     // carries no foreign keys, so nothing downstream would ever notice an
@@ -194,20 +199,12 @@ pub fn attach(
         }
     }
 
-    // A session rule is checked for shape here, at the one door every
-    // authoring path (save, attach, propose) goes through, so a malformed
-    // one is refused with its reason instead of answering `not here` forever.
-    if draft.kind == Kind::Session {
-        crate::read::tool_log::Rule::parse(&spec)
-            .map_err(|e| anyhow::anyhow!("session spec: {e}"))?;
-    }
-
     let reads = match derive_reads(draft.kind, &spec) {
         Some(reads) => reads,
         None => {
             // The gate that decides when these are asked again has nothing else
-            // to compare, so the surface must be declared. This costs the
-            // check, never the note.
+            // to compare, so the surface is the declared one — for the kinds
+            // the agent answers, never empty ([`crate::spec::validate_reads`]).
             let declared: Vec<String> = draft
                 .reads
                 .iter()

@@ -4115,6 +4115,93 @@ crag · 0 rules
     }
 
     #[tokio::test]
+    async fn save_rejects_a_malformed_check_naming_its_kind_and_field() {
+        let Bed { app, file, .. } = bed("save-validate");
+        let path = file.to_string_lossy().replace('\\', "/");
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "a note with one good check and four malformed ones",
+                "checks": [
+                    { "claim": "good", "kind": "file_contains",
+                      "spec": { "path": path, "pattern": "loopback" } },
+                    { "claim": "no pattern", "kind": "file_contains",
+                      "spec": { "path": path } },
+                    { "claim": "bad port", "kind": "port",
+                      "spec": { "host": "127.0.0.1", "port": 70000 } },
+                    { "claim": "no scheme", "kind": "http",
+                      "spec": { "url": "localhost:8786/health" } },
+                    { "claim": "answers nothing", "kind": "judged", "spec": {} },
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert_eq!(saved["accepted"].as_array().unwrap().len(), 1, "{saved}");
+        let reasons: Vec<(&str, &str)> = saved["rejected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["claim"].as_str().unwrap(), r["reason"].as_str().unwrap()))
+            .collect();
+        assert_eq!(reasons[0].1, "file_contains needs a non-empty \"pattern\"");
+        assert!(
+            reasons[1].1.starts_with("port needs a \"port\""),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons[2].1 == "http \"url\" must be http or https, not \"localhost\"",
+            "{reasons:?}"
+        );
+        assert_eq!(reasons[3].1, "judged needs a non-empty \"reads\"");
+        assert_eq!(reasons.len(), 4, "{reasons:?}");
+    }
+
+    #[tokio::test]
+    async fn propose_rejects_a_malformed_check_on_its_line_and_admits_the_rest() {
+        let ProposeBed {
+            app, section_hash, ..
+        } = propose_bed("propose-validate", agents_md_fixture()).await;
+        let resp = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [
+                    { "line": 1, "reason": "structural" },
+                    { "line": 2, "checks": [
+                        { "claim": "AGENTS.md contains the heading # One",
+                          "kind": "file_contains",
+                          "spec": { "path": "AGENTS.md", "pattern": "# One" } },
+                        { "claim": "AGENTS.md has a regex",
+                          "kind": "file_contains",
+                          "spec": { "path": "AGENTS.md", "pattern": "(", "mode": "regex" } },
+                    ]},
+                    { "line": 3, "reason": "structural" }
+                ]
+            }),
+        )
+        .await;
+        assert!(resp["ok"].as_bool().unwrap(), "{resp}");
+        let admitted = resp["admitted"].as_array().unwrap();
+        let rejected: Vec<_> = admitted
+            .iter()
+            .filter(|a| a.get("rejected").is_some())
+            .collect();
+        assert_eq!(rejected.len(), 1, "{resp}");
+        assert_eq!(rejected[0]["line"], 2);
+        assert!(
+            rejected[0]["rejected"]
+                .as_str()
+                .unwrap()
+                .starts_with("file_contains \"pattern\" is not a regex"),
+            "{resp}"
+        );
+        assert_eq!(admitted.len() - rejected.len(), 1, "{resp}");
+    }
+
+    #[tokio::test]
     async fn recall_of_an_unknown_check_id_fails_named_not_silent() {
         let Bed { app, .. } = bed("explain-unknown");
         let resp = post(&app, "/recall", serde_json::json!({ "check_id": 999_999 })).await;

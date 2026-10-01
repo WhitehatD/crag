@@ -225,6 +225,13 @@ impl Spec {
         Expect::parse(self.str("expect").unwrap_or("present"))
     }
 
+    /// A `file_contains` check's `glob`: the files under `path` (a directory)
+    /// it searches, as a pattern relative to `path`. `None` when the check
+    /// reads one file.
+    pub fn glob(&self) -> Option<&str> {
+        self.non_empty("glob")
+    }
+
     /// The host a socket-opening check connects to, lower-cased: `host` for
     /// `port`, the authority's host for `http`'s `url`. `None` when the spec
     /// names none, or names a URL with no host in it.
@@ -234,6 +241,129 @@ impl Spec {
             Kind::Http => url_host(self.non_empty("url")?),
             _ => None,
         }
+    }
+}
+
+/// Whether a check of `kind` with this `spec` can be asked at all — the shape
+/// every admission path checks before anything is stored, so a malformed
+/// check is refused with the field it lacks instead of reading `not_here`
+/// forever. The message names the kind and the field:
+/// `file_contains needs a non-empty "pattern"`.
+///
+/// Only the fields a reader uses are checked; any other field is left alone.
+/// `reads`, which lives beside the spec and not in it, is
+/// [`validate_reads`]'s.
+pub fn validate(kind: Kind, spec: &Spec) -> Result<(), String> {
+    let k = kind.as_str();
+    let Some(obj) = spec.0.as_object() else {
+        return Err(format!("{k} needs a spec that is a JSON object"));
+    };
+    let field = |name: &str| obj.get(name).filter(|v| !v.is_null());
+    let need = |name: &str| -> Result<&str, String> {
+        match field(name) {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Ok(s.as_str()),
+            _ => Err(format!("{k} needs a non-empty \"{name}\"")),
+        }
+    };
+    let optional_str = |name: &str| -> Result<Option<&str>, String> {
+        match field(name) {
+            None => Ok(None),
+            Some(serde_json::Value::String(s)) => Ok(Some(s.as_str())),
+            Some(_) => Err(format!("{k} \"{name}\" must be a string")),
+        }
+    };
+    let regex_compiles = |name: &str, pattern: &str| -> Result<(), String> {
+        regex::RegexBuilder::new(pattern)
+            .case_insensitive(spec.bool("ignore_case"))
+            .build()
+            .map(|_| ())
+            .map_err(|e| format!("{k} \"{name}\" is not a regex: {e}"))
+    };
+    let a_path = || -> Result<(), String> {
+        let path = need("path")?;
+        if path.chars().any(char::is_control) {
+            return Err(format!("{k} \"path\" holds a control character"));
+        }
+        Ok(())
+    };
+
+    match kind {
+        Kind::Path => a_path(),
+        Kind::FileContains => {
+            a_path()?;
+            let pattern = need("pattern")?;
+            match optional_str("mode")? {
+                None | Some("substring") => {}
+                Some("regex") => regex_compiles("pattern", pattern)?,
+                Some(other) => {
+                    return Err(format!(
+                        "{k} \"mode\" must be \"substring\" or \"regex\", not {other:?}"
+                    ))
+                }
+            }
+            optional_str("glob").map(|_| ())
+        }
+        Kind::ConfigKey => {
+            a_path()?;
+            need("key").map(|_| ())
+        }
+        Kind::GitHistory => {
+            if spec.non_empty("rev").is_none() && spec.non_empty("path").is_none() {
+                return Err(format!("{k} needs a non-empty \"rev\" or \"path\""));
+            }
+            if let Some(matches) = optional_str("matches")? {
+                regex::Regex::new(matches)
+                    .map_err(|e| format!("{k} \"matches\" is not a regex: {e}"))?;
+            }
+            Ok(())
+        }
+        Kind::Port => {
+            need("host")?;
+            match field("port").and_then(serde_json::Value::as_u64) {
+                Some(1..=65535) => Ok(()),
+                _ => Err(format!(
+                    "{k} needs a \"port\" that is an integer in 1..=65535"
+                )),
+            }
+        }
+        Kind::Http => {
+            let url = need("url")?;
+            let parsed =
+                url::Url::parse(url).map_err(|e| format!("{k} \"url\" is not a URL: {e}"))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(format!(
+                    "{k} \"url\" must be http or https, not {:?}",
+                    parsed.scheme()
+                ));
+            }
+            if url_host(url).is_none() {
+                return Err(format!("{k} \"url\" names no host"));
+            }
+            if let Some(status) = field("expect_status") {
+                if status.as_u64().is_none() {
+                    return Err(format!("{k} \"expect_status\" must be an integer"));
+                }
+            }
+            optional_str("body_matches").map(|_| ())
+        }
+        Kind::Session => crate::read::tool_log::Rule::parse(spec)
+            .map(|_| ())
+            .map_err(|e| format!("session spec: {e}")),
+        // What the agent answers is described by `reads`, beside the spec.
+        Kind::CommandOutput | Kind::Judged => Ok(()),
+    }
+}
+
+/// Whether a check of `kind` declares the read surface it needs. The two
+/// kinds the agent answers name what they look at, because the gate that
+/// decides when they are asked again has nothing else to compare; every kind
+/// crag reads derives its surface from the spec and needs none.
+pub fn validate_reads(kind: Kind, reads: &[String]) -> Result<(), String> {
+    match kind {
+        Kind::CommandOutput | Kind::Judged if reads.iter().all(|r| r.trim().is_empty()) => {
+            Err(format!("{} needs a non-empty \"reads\"", kind.as_str()))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -559,6 +689,182 @@ mod tests {
             Expect::Present,
             "an unrecognised value is not entitled to invert the claim's polarity"
         );
+    }
+
+    #[test]
+    fn every_kind_admits_a_well_formed_spec() {
+        for (kind, s) in [
+            (Kind::Path, serde_json::json!({ "path": "src/" })),
+            (
+                Kind::FileContains,
+                serde_json::json!({ "path": "a.rs", "pattern": "fn main" }),
+            ),
+            (
+                Kind::FileContains,
+                serde_json::json!({ "path": "a.rs", "pattern": "fn \\w+", "mode": "regex" }),
+            ),
+            (
+                Kind::FileContains,
+                serde_json::json!({ "path": "crates", "pattern": "x", "glob": "**/*.rs" }),
+            ),
+            (
+                Kind::ConfigKey,
+                serde_json::json!({ "path": "package.json", "key": "type" }),
+            ),
+            (Kind::GitHistory, serde_json::json!({ "rev": "HEAD" })),
+            (Kind::GitHistory, serde_json::json!({ "path": "src/a.rs" })),
+            (
+                Kind::Port,
+                serde_json::json!({ "host": "127.0.0.1", "port": 8786 }),
+            ),
+            (
+                Kind::Http,
+                serde_json::json!({ "url": "https://example.com/health",
+                                    "expect_status": 200, "body_matches": "ok" }),
+            ),
+            (
+                Kind::Session,
+                serde_json::json!({ "rule": "never", "call": { "tool": "Bash" } }),
+            ),
+            (Kind::Judged, serde_json::json!({})),
+            (
+                Kind::CommandOutput,
+                serde_json::json!({ "command": "cargo test" }),
+            ),
+        ] {
+            assert_eq!(validate(kind, &Spec(s.clone())), Ok(()), "{kind:?} {s}");
+        }
+        assert_eq!(validate_reads(Kind::Judged, &["src/".into()]), Ok(()));
+        assert_eq!(validate_reads(Kind::Path, &[]), Ok(()));
+    }
+
+    #[test]
+    fn a_malformed_spec_is_refused_with_its_kind_and_field_named() {
+        for (kind, s, want) in [
+            (
+                Kind::Path,
+                serde_json::json!({}),
+                "path needs a non-empty \"path\"",
+            ),
+            (
+                Kind::Path,
+                serde_json::json!({ "path": "   " }),
+                "path needs a non-empty \"path\"",
+            ),
+            (
+                Kind::Path,
+                serde_json::json!({ "path": 3 }),
+                "path needs a non-empty \"path\"",
+            ),
+            (
+                Kind::FileContains,
+                serde_json::json!({ "path": "a.rs" }),
+                "file_contains needs a non-empty \"pattern\"",
+            ),
+            (
+                Kind::FileContains,
+                serde_json::json!({ "pattern": "x" }),
+                "file_contains needs a non-empty \"path\"",
+            ),
+            (
+                Kind::FileContains,
+                serde_json::json!({ "path": "a.rs", "pattern": "[unclosed", "mode": "regex" }),
+                "file_contains \"pattern\" is not a regex",
+            ),
+            (
+                Kind::FileContains,
+                serde_json::json!({ "path": "a.rs", "pattern": "x", "mode": "glob" }),
+                "file_contains \"mode\" must be \"substring\" or \"regex\"",
+            ),
+            (
+                Kind::FileContains,
+                serde_json::json!({ "path": "crates", "pattern": "x", "glob": 7 }),
+                "file_contains \"glob\" must be a string",
+            ),
+            (
+                Kind::ConfigKey,
+                serde_json::json!({ "path": "package.json" }),
+                "config_key needs a non-empty \"key\"",
+            ),
+            (
+                Kind::GitHistory,
+                serde_json::json!({ "matches": "fix" }),
+                "git_history needs a non-empty \"rev\" or \"path\"",
+            ),
+            (
+                Kind::GitHistory,
+                serde_json::json!({ "rev": "HEAD", "matches": "(" }),
+                "git_history \"matches\" is not a regex",
+            ),
+            (
+                Kind::Port,
+                serde_json::json!({ "port": 22 }),
+                "port needs a non-empty \"host\"",
+            ),
+            (
+                Kind::Port,
+                serde_json::json!({ "host": "h", "port": 0 }),
+                "port needs a \"port\" that is an integer in 1..=65535",
+            ),
+            (
+                Kind::Port,
+                serde_json::json!({ "host": "h", "port": 70000 }),
+                "port needs a \"port\" that is an integer in 1..=65535",
+            ),
+            (
+                Kind::Port,
+                serde_json::json!({ "host": "h", "port": "22" }),
+                "port needs a \"port\" that is an integer in 1..=65535",
+            ),
+            (
+                Kind::Http,
+                serde_json::json!({}),
+                "http needs a non-empty \"url\"",
+            ),
+            (
+                Kind::Http,
+                serde_json::json!({ "url": "not a url" }),
+                "http \"url\" is not a URL",
+            ),
+            (
+                Kind::Http,
+                serde_json::json!({ "url": "ftp://example.com/" }),
+                "http \"url\" must be http or https",
+            ),
+            (
+                Kind::Http,
+                serde_json::json!({ "url": "https://example.com/", "expect_status": "200" }),
+                "http \"expect_status\" must be an integer",
+            ),
+            (
+                Kind::Http,
+                serde_json::json!({ "url": "https://example.com/", "body_matches": true }),
+                "http \"body_matches\" must be a string",
+            ),
+            (
+                Kind::Session,
+                serde_json::json!({ "rule": "never" }),
+                "session spec: `call` must be an object",
+            ),
+            (
+                Kind::Judged,
+                serde_json::json!("a string"),
+                "judged needs a spec that is a JSON object",
+            ),
+        ] {
+            let Err(err) = validate(kind, &Spec(s.clone())) else {
+                panic!("{kind:?} {s} was admitted");
+            };
+            assert!(err.starts_with(want), "{kind:?} {s}: {err}");
+        }
+        for kind in [Kind::Judged, Kind::CommandOutput] {
+            for reads in [vec![], vec!["  ".to_string()]] {
+                assert_eq!(
+                    validate_reads(kind, &reads),
+                    Err(format!("{} needs a non-empty \"reads\"", kind.as_str()))
+                );
+            }
+        }
     }
 
     #[test]
