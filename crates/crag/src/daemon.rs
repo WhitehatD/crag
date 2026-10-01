@@ -3130,12 +3130,7 @@ crag · 0 rules
         let got = post(&app, "/reconcile", end.clone()).await;
         assert!(got["ok"].as_bool().unwrap(), "{got}");
         assert_eq!(got["broken"][0]["check_id"], check_id, "{got}");
-        let explained = post(
-            &app,
-            "/explain",
-            serde_json::json!({ "check_id": check_id }),
-        )
-        .await;
+        let explained = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert_eq!(explained["group"], "violated", "{explained}");
 
         // Ending again (a resumed session ending a second time) is quiet.

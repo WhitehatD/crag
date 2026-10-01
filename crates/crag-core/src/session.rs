@@ -535,7 +535,7 @@ pub fn answer_due(
             };
             out.push(Answered {
                 check_id: check.id,
-                insight_id: check.insight_id,
+                source_id: check.source_id,
                 label: check.label.clone(),
                 verdict: crate::reply::verdict(check.kind, &check.spec, Some(&latest), None),
                 reason: match &l.reply {
