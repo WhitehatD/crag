@@ -9,7 +9,7 @@ pub mod due;
 pub mod embed;
 pub mod markup;
 
-use crate::identity::author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
+use crate::identity::author::{derive_reads, file_substrate_fp, proposition_fp};
 use crate::spec::{Kind, Spec};
 use crate::store::record::utcnow_iso;
 use anyhow::{bail, Result};
@@ -136,7 +136,6 @@ pub fn attach(
     conn: &Connection,
     source_id: i64,
     draft: &CheckDraft,
-    device_id: Option<&str>,
     resolve_root: &dyn Fn(&str) -> Option<PathBuf>,
     replaces: Option<i64>,
 ) -> Result<i64> {
@@ -227,40 +226,19 @@ pub fn attach(
         }
     };
 
-    let (substrate_fp, device_specific) = match draft.kind {
+    let substrate_fp = match draft.kind {
         Kind::Path | Kind::FileContains | Kind::ConfigKey => {
-            let path = spec.str("path").unwrap_or_default();
-            (
-                file_substrate_fp(path, &spec, resolve_root),
-                crate::identity::author::is_device_path(path),
-            )
+            file_substrate_fp(spec.str("path").unwrap_or_default(), &spec, resolve_root)
         }
-        Kind::Port => {
-            let host = spec.str("host").unwrap_or_default();
-            (
-                format!(
-                    "port:{host}:{}",
-                    spec.0.get("port").and_then(|p| p.as_u64()).unwrap_or(0)
-                ),
-                crate::identity::author::is_device_host(host),
-            )
-        }
-        Kind::Http => (
-            format!("http:{}", spec.str("url").unwrap_or_default()),
-            false,
+        Kind::Port => format!(
+            "port:{}:{}",
+            spec.str("host").unwrap_or_default(),
+            spec.0.get("port").and_then(|p| p.as_u64()).unwrap_or(0)
         ),
-        Kind::GitHistory => (format!("git:{}", reads[0]), false),
-        Kind::Session => (crate::read::tool_log::SURFACE.to_string(), false),
-        Kind::CommandOutput | Kind::Judged => (format!("declared:{}", reads.join("|")), false),
-    };
-
-    // Not a rejection: a check naming a device-absolute path is exactly right
-    // HERE and meaningless elsewhere. Scoping makes it answer `not on this
-    // machine` on other hosts instead of making a false claim there.
-    let host_scope = if device_specific {
-        HostScope::Device(device_id.unwrap_or("unknown").to_string())
-    } else {
-        HostScope::Portable
+        Kind::Http => format!("http:{}", spec.str("url").unwrap_or_default()),
+        Kind::GitHistory => format!("git:{}", reads[0]),
+        Kind::Session => crate::read::tool_log::SURFACE.to_string(),
+        Kind::CommandOutput | Kind::Judged => format!("declared:{}", reads.join("|")),
     };
 
     let label = draft
@@ -274,9 +252,9 @@ pub fn attach(
     let now = utcnow_iso();
     conn.execute(
         "INSERT INTO checks (insight_id, label, asks, proposition_fp, kind, spec_json,
-                             reads_json, substrate_fp, host_scope, authored_by, trust,
+                             reads_json, substrate_fp, authored_by, trust,
                              replaces_check_id, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'agent', 'local', ?10, ?11, ?11)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'agent', 'local', ?9, ?10, ?10)",
         params![
             source_id,
             label,
@@ -286,7 +264,6 @@ pub fn attach(
             serde_json::to_string(&spec.0)?,
             serde_json::to_string(&reads)?,
             substrate_fp,
-            host_scope.as_str(),
             replaces,
             now,
         ],
@@ -826,7 +803,6 @@ mod tests {
             &conn,
             id,
             &file_check("crates/crag/src/main.rs", None),
-            None,
             &|_| None,
             None,
         )
@@ -845,7 +821,6 @@ mod tests {
             &conn,
             id,
             &file_check("src/lib.rs", Some("infra")),
-            None,
             &|_| None,
             None,
         )
@@ -863,7 +838,6 @@ mod tests {
             &conn,
             id,
             &file_check(r"D:\playground\crag\x.txt", None),
-            None,
             &|_| None,
             None,
         )
@@ -875,15 +849,7 @@ mod tests {
     fn a_note_with_no_project_stamps_nothing() {
         let conn = ledger("noproject");
         let id = save_note(&conn, "a story", None, "decision", None, None).unwrap();
-        let check = attach(
-            &conn,
-            id,
-            &file_check("src/lib.rs", None),
-            None,
-            &|_| None,
-            None,
-        )
-        .unwrap();
+        let check = attach(&conn, id, &file_check("src/lib.rs", None), &|_| None, None).unwrap();
         assert!(stored_spec(&conn, check).get("project").is_none());
     }
 
@@ -910,7 +876,6 @@ mod tests {
             &conn,
             id,
             &file_check("crates/crag-core/src/recall/mod.rs", None),
-            None,
             &resolve,
             None,
         )
@@ -940,7 +905,6 @@ mod tests {
             &conn,
             id,
             &file_check("crates/crag-core/src/read/mod.rs", None),
-            None,
             &|_| None,
             None,
         )
@@ -967,7 +931,7 @@ mod tests {
             label: None,
             reads: Vec::new(),
         };
-        let check = attach(&conn, file, &draft, None, &|_| None, None).unwrap();
+        let check = attach(&conn, file, &draft, &|_| None, None).unwrap();
 
         let superseding = save_note(&conn, "replace it", Some("p"), "decision", None, Some(file));
         assert!(superseding.is_err(), "the file's source is not superseded");

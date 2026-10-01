@@ -10,7 +10,7 @@
 use crate::read::{self, ExecContext, ResolveRoot};
 use crate::reply::{CheckResult, State};
 use crate::spec::is_local_read;
-use crate::store::record::{lane_for, record_result, Binding, Grade, Recorded, Session, World};
+use crate::store::record::{lane_for, record_result, Grade, Recorded, Session, World};
 use crate::store::{Check, Delivery, DeviceRoots, Latest, Store};
 use anyhow::Result;
 use rusqlite::Connection;
@@ -66,53 +66,22 @@ pub fn ask(resolver: &CachedRoots<'_>, check: &Check) -> Option<CheckResult> {
     read::read(check.kind, &check.spec, &ctx)
 }
 
-/// The write half: find-or-mint the lane, append the result. No I/O beyond
-/// the ledger itself, so this is the only part that needs the write lock.
+/// The write half: find-or-mint this device's lane for the check, append the
+/// result. No I/O beyond the ledger itself, so this is the only part that
+/// needs the write lock.
 ///
 /// `session` is who asked — the harness and session the caller's transport
 /// declared — and is stamped onto the result exactly as given. A caller that
 /// declared nothing passes `Session::default()` and the result carries
 /// nothing; no harness is ever filled in on a caller's behalf.
 pub fn record(
-    store: &Store,
     conn: &Connection,
-    resolver: &CachedRoots<'_>,
     device: &str,
     check: &Check,
     result: &CheckResult,
     session: &Session,
 ) -> Result<Recorded> {
-    let existing = store.lanes_for(check.id)?.first().map(|l| l.id);
-    record_in(conn, resolver, device, check, existing, result, session)
-}
-
-/// [`record`] for a caller that already knows the check's first lane.
-///
-/// The existing lane, whatever its binding is called. A lane is minted once
-/// and then found: recomputing a binding would mint a second lane beside the
-/// first and restart the comparison at a first look. Only a check with no
-/// lane at all (`existing` is `None`) gets one, bound to the checkout its
-/// project resolves to.
-fn record_in(
-    conn: &Connection,
-    resolver: &CachedRoots<'_>,
-    device: &str,
-    check: &Check,
-    existing: Option<i64>,
-    result: &CheckResult,
-    session: &Session,
-) -> Result<Recorded> {
-    let binding = Binding {
-        existing,
-        desc: crate::standing_binding(
-            check
-                .spec
-                .project()
-                .and_then(|p| resolver.root_for(p))
-                .as_deref(),
-        ),
-    };
-    let lane_id = lane_for(conn, check.id, device, &binding)?;
+    let lane_id = lane_for(conn, check.id, device)?;
 
     record_result(
         conn,
@@ -129,10 +98,10 @@ fn record_in(
 /// Ask one check crag can read itself, and append the answer to its lane.
 ///
 /// Composes `ask` and `record` for a caller that owns its connection
-/// exclusively and so has no reason to split them. The daemon, which shares one connection behind a mutex
-/// across concurrent requests, uses `ask_and_record_locked` instead.
+/// exclusively and so has no reason to split them. The daemon, which shares
+/// one connection behind a mutex across concurrent requests, uses
+/// `ask_and_record_locked` instead.
 pub fn ask_and_record(
-    store: &Store,
     conn: &Connection,
     resolver: &CachedRoots<'_>,
     device: &str,
@@ -142,7 +111,7 @@ pub fn ask_and_record(
     let Some(result) = ask(resolver, check) else {
         return Ok(None);
     };
-    record(store, conn, resolver, device, check, &result, session).map(Some)
+    record(conn, device, check, &result, session).map(Some)
 }
 
 /// `ask_and_record`, but taking the write mutex only for the record step.
@@ -156,7 +125,6 @@ pub fn ask_and_record(
 /// call for no correctness reason — the lock exists to serialize the write,
 /// not to protect the read, so it is taken only around the write.
 pub fn ask_and_record_locked(
-    store: &Store,
     write: &std::sync::Mutex<Connection>,
     resolver: &CachedRoots<'_>,
     device: &str,
@@ -167,7 +135,7 @@ pub fn ask_and_record_locked(
         return Ok(None);
     };
     let conn = write.lock().unwrap_or_else(|e| e.into_inner());
-    record(store, &conn, resolver, device, check, &result, session).map(Some)
+    record(&conn, device, check, &result, session).map(Some)
 }
 
 /// What one check last answered, as delivered beside its note.
@@ -213,15 +181,7 @@ pub fn deliver_checks(
     session: &Session,
 ) -> Result<Vec<Standing>> {
     deliver(store, resolver, device, source_id, |d, result| {
-        record_in(
-            conn,
-            resolver,
-            device,
-            &d.check,
-            d.first_lane,
-            result,
-            session,
-        )
+        record(conn, device, &d.check, result, session)
     })
 }
 
@@ -241,15 +201,7 @@ pub fn deliver_checks_locked(
 ) -> Result<Vec<Standing>> {
     deliver(store, resolver, device, source_id, |d, result| {
         let conn = write.lock().unwrap_or_else(|e| e.into_inner());
-        record_in(
-            &conn,
-            resolver,
-            device,
-            &d.check,
-            d.first_lane,
-            result,
-            session,
-        )
+        record(&conn, device, &d.check, result, session)
     })
 }
 
@@ -397,7 +349,6 @@ mod tests {
             &conn,
             id,
             &draft(&bed, "does it still say loopback"),
-            Some("dev"),
             &no_roots,
             None,
         )
@@ -486,7 +437,7 @@ mod tests {
             label: None,
             reads: vec!["192.0.2.1".to_string()],
         };
-        crate::attach(&conn, id, &draft, Some("dev"), &no_roots, None).unwrap();
+        crate::attach(&conn, id, &draft, &no_roots, None).unwrap();
         drop(conn);
 
         let delivered = ask_all(&bed, id);
@@ -556,7 +507,7 @@ mod tests {
             label: None,
             reads: vec!["127.0.0.1".to_string()],
         };
-        crate::attach(&conn, id, &draft, Some("dev"), &no_roots, None).unwrap();
+        crate::attach(&conn, id, &draft, &no_roots, None).unwrap();
         drop(conn);
 
         let delivered = ask_all(&bed, id);
@@ -582,15 +533,7 @@ mod tests {
         let bed = bed("one-lane");
         let conn = Connection::open(&bed.db).unwrap();
         let id = save_note(&conn, "a note", Some("crag"), "decision", None, None).unwrap();
-        crate::attach(
-            &conn,
-            id,
-            &draft(&bed, "claim"),
-            Some("dev"),
-            &no_roots,
-            None,
-        )
-        .unwrap();
+        crate::attach(&conn, id, &draft(&bed, "claim"), &no_roots, None).unwrap();
         drop(conn);
 
         for _ in 0..5 {
@@ -630,7 +573,6 @@ mod tests {
                 label: None,
                 reads: vec!["crates/".into()],
             },
-            Some("dev"),
             &no_roots,
             None,
         )
@@ -658,15 +600,7 @@ mod tests {
         let bed = bed("session");
         let conn = Connection::open(&bed.db).unwrap();
         let id = save_note(&conn, "a note", Some("crag"), "decision", None, None).unwrap();
-        crate::attach(
-            &conn,
-            id,
-            &draft(&bed, "claim"),
-            Some("dev"),
-            &no_roots,
-            None,
-        )
-        .unwrap();
+        crate::attach(&conn, id, &draft(&bed, "claim"), &no_roots, None).unwrap();
         drop(conn);
 
         let store = Store::open_readonly(&bed.db).unwrap();
@@ -678,10 +612,10 @@ mod tests {
             harness: Some("claude-code".into()),
             answering_model: None,
         };
-        ask_and_record(&store, &conn, &resolver, "dev", &check, &declared)
+        ask_and_record(&conn, &resolver, "dev", &check, &declared)
             .unwrap()
             .unwrap();
-        ask_and_record(&store, &conn, &resolver, "dev", &check, &Session::default())
+        ask_and_record(&conn, &resolver, "dev", &check, &Session::default())
             .unwrap()
             .unwrap();
 
@@ -723,15 +657,7 @@ mod tests {
         let bed = bed("retired");
         let conn = Connection::open(&bed.db).unwrap();
         let id = save_note(&conn, "a note", Some("crag"), "decision", None, None).unwrap();
-        let check = crate::attach(
-            &conn,
-            id,
-            &draft(&bed, "claim"),
-            Some("dev"),
-            &no_roots,
-            None,
-        )
-        .unwrap();
+        let check = crate::attach(&conn, id, &draft(&bed, "claim"), &no_roots, None).unwrap();
         drop(conn);
 
         ask_all(&bed, id);
@@ -808,7 +734,6 @@ mod tests {
                 &conn,
                 id,
                 &draft(&bed, &format!("claim {i}")),
-                Some("dev"),
                 &no_roots,
                 None,
             )
@@ -866,15 +791,7 @@ mod tests {
         .unwrap();
         let conn = Connection::open(&bed.db).unwrap();
         let id = save_note(&conn, "a note", Some("crag"), "decision", None, None).unwrap();
-        crate::attach(
-            &conn,
-            id,
-            &draft(&bed, "claim"),
-            Some("dev"),
-            &no_roots,
-            None,
-        )
-        .unwrap();
+        crate::attach(&conn, id, &draft(&bed, "claim"), &no_roots, None).unwrap();
         drop(conn);
 
         let got = ask_all(&bed, id);

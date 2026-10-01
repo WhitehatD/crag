@@ -45,11 +45,9 @@ pub mod harness;
 // The one spelling of a path.
 pub mod paths;
 
-pub use identity::author::{derive_reads, file_substrate_fp, proposition_fp, HostScope};
+pub use identity::author::{derive_reads, file_substrate_fp, proposition_fp};
 pub use identity::trigger::{parse_surface, ChangeSet, Surface};
-pub use identity::{
-    anchor_for, changed_since, decompose, device_id, head_commit, lane_binding, standing_binding,
-};
+pub use identity::{anchor_for, changed_since, decompose, device_id, head_commit, lane_binding};
 pub use recall::due::{
     never_answered, occasions_for_lane, run_length, Attempt, Occasion, UNSETTLED_RUN,
 };
@@ -60,4 +58,4 @@ pub use spec::Kind;
 pub use store::ask::{
     ask_and_record, ask_and_record_locked, deliver_checks, deliver_checks_locked, CachedRoots,
 };
-pub use store::record::{lane_for, record_result, retire_check, Binding, Grade, Session, World};
+pub use store::record::{lane_for, record_result, retire_check, Grade, Session, World};

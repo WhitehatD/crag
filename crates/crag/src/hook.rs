@@ -1455,7 +1455,7 @@ mod tests {
             label: None,
             reads: vec!["the story".to_string()],
         };
-        crag_core::recall::attach(&conn, saved, &draft, None, &|_| None, None).unwrap();
+        crag_core::recall::attach(&conn, saved, &draft, &|_| None, None).unwrap();
     }
 
     fn standing_for(project: &str) -> Standing {
@@ -1582,16 +1582,7 @@ mod tests {
             .unwrap();
         assert!(parse_iso(&iso).is_some(), "{iso}");
         for id in ids {
-            let lane = crag_core::lane_for(
-                &conn,
-                id,
-                "dev",
-                &crag_core::Binding {
-                    existing: None,
-                    desc: "test".into(),
-                },
-            )
-            .unwrap();
+            let lane = crag_core::lane_for(&conn, id, "dev").unwrap();
             conn.execute(
                 "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)
                  VALUES (?1, 1, 'REPLY', 'yes', 'first_look', 'reported', ?2)",
@@ -1893,7 +1884,7 @@ mod tests {
             label: None,
             reads: Vec::new(),
         };
-        crag_core::recall::attach(&conn, saved, &draft, Some("dev"), &|_| None, None).unwrap();
+        crag_core::recall::attach(&conn, saved, &draft, &|_| None, None).unwrap();
     }
 
     /// A stand-in daemon on an ephemeral loopback port — never 8786 — that

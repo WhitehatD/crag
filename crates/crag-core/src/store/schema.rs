@@ -18,8 +18,10 @@
 //! `PRAGMA user_version` records the last one applied; `ensure` runs every
 //! migration above it, each in its own transaction, after the batch.
 
+use crate::reply::{derive_state, Outcome, PreviousResult};
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
+use std::collections::BTreeMap;
 
 /// Bring a connection's ledger up to the shape crag reads. Idempotent.
 pub fn ensure(conn: &Connection) -> Result<()> {
@@ -44,6 +46,7 @@ const MIGRATIONS: &[Migration] = &[
         "drop_host_scope_and_witnessed",
         drop_host_scope_and_witnessed,
     ),
+    (7, "lane_is_check_x_device", lane_is_check_x_device),
 ];
 
 /// Every row of `insights` is a source with an origin. A note is a `ledger`
@@ -71,7 +74,9 @@ fn holds(conn: &Connection) -> Result<()> {
 }
 
 /// Delivery finds a check's lane on this device by `(check_id, device_id)`;
-/// the index makes that a search however many lanes the ledger holds.
+/// the index makes that a search however many lanes the ledger holds. v7
+/// drops it again: its `UNIQUE(check_id, device_id)` index serves the same
+/// lookup.
 fn lane_device_index(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_check_lanes_check_device
@@ -80,15 +85,183 @@ fn lane_device_index(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// A result's grade is `measured` (crag read it) or `reported` (the agent
-/// answered). Rows graded `witnessed` — a grade no caller can set any more —
-/// become `measured`.
+/// Two things no code reads any more. `checks.host_scope` is dropped, and a
+/// result graded `witnessed` — a grade no caller can set now — becomes
+/// `measured`, so a grade is `measured` (crag read it) or `reported` (the
+/// agent answered).
+///
+/// `DROP COLUMN` needs SQLite 3.35; the bundled library is newer
+/// (`the_bundled_sqlite_can_drop_a_column` holds that).
 fn drop_host_scope_and_witnessed(conn: &Connection) -> Result<()> {
+    if has_column(conn, "checks", "host_scope")? {
+        conn.execute_batch("ALTER TABLE checks DROP COLUMN host_scope")?;
+    }
     conn.execute(
         "UPDATE check_results SET grade = 'measured' WHERE grade = 'witnessed'",
         [],
     )?;
     Ok(())
+}
+
+/// A lane is a check's history on one device: `UNIQUE(check_id, device_id)`.
+///
+/// A ledger written while a lane was also keyed by a binding description can
+/// hold several lanes for one (check, device), each a slice of one history.
+/// They are merged into the lowest lane id ([`merge_lanes`]) and the
+/// description column is dropped by rebuilding the table. The two indexes the
+/// new constraint's own index makes redundant are dropped too.
+fn lane_is_check_x_device(conn: &Connection) -> Result<()> {
+    if has_column(conn, "check_lanes", "binding_desc")? {
+        merge_lanes(conn)?;
+        // AUTOINCREMENT's high-water mark, carried over so a new lane never
+        // takes the id of one merged away.
+        let high: Option<i64> = conn
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'check_lanes'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        conn.execute_batch(
+            "CREATE TABLE check_lanes_merged (
+                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                 check_id   INTEGER NOT NULL,
+                 device_id  TEXT    NOT NULL,
+                 created_at TEXT    NOT NULL,
+                 UNIQUE(check_id, device_id)
+             );
+             INSERT INTO check_lanes_merged (id, check_id, device_id, created_at)
+                  SELECT id, check_id, device_id, created_at FROM check_lanes ORDER BY id;
+             DROP TABLE check_lanes;
+             ALTER TABLE check_lanes_merged RENAME TO check_lanes;",
+        )?;
+        if let Some(high) = high {
+            conn.execute(
+                "UPDATE sqlite_sequence SET seq = MAX(seq, ?1) WHERE name = 'check_lanes'",
+                [high],
+            )?;
+        }
+    }
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_check_lanes_check;
+         DROP INDEX IF EXISTS idx_check_lanes_check_device;",
+    )?;
+    Ok(())
+}
+
+/// What [`merge_lanes`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Merged {
+    /// (check, device) pairs that had more than one lane.
+    pub groups: usize,
+    /// Lanes folded into a survivor and deleted.
+    pub lanes_removed: usize,
+    /// Results moved into a survivor and renumbered.
+    pub results_renumbered: usize,
+}
+
+/// Fold every (check, device) that has several lanes into its lowest lane id.
+///
+/// LOSSLESS. Every result row survives with its reply, receipt, grade and
+/// timestamp untouched; only two columns change, and both are corrections.
+/// `seq` is renumbered into true chronological order (`ran_at`, then row id,
+/// so two answers recorded in one instant keep the order they were written
+/// in), and `state` is re-derived against the predecessor that now precedes
+/// each row, through the same [`derive_state`] a live append uses.
+///
+/// TWO PASSES, because `seq` is UNIQUE per lane and every lane numbers its own
+/// history from 1: moving rows one at a time collides the moment an incoming
+/// seq lands on one the survivor already has. The first pass parks every row
+/// of the group on a NEGATIVE seq, which no real result holds, so the space is
+/// free; the second lays down the true order.
+///
+/// A row whose outcome does not parse is renumbered like any other and keeps
+/// its stored state; it is never the predecessor of the row after it.
+fn merge_lanes(conn: &Connection) -> Result<Merged> {
+    let mut lanes: BTreeMap<(i64, String), Vec<i64>> = BTreeMap::new();
+    {
+        let mut stmt =
+            conn.prepare("SELECT id, check_id, device_id FROM check_lanes ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (lane, check, device) = row?;
+            lanes.entry((check, device)).or_default().push(lane);
+        }
+    }
+
+    let mut merged = Merged::default();
+    for group in lanes.values().filter(|g| g.len() > 1) {
+        let keep = group[0];
+        let ids = group
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let history: Vec<(i64, String, Option<String>, String)> = {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT id, outcome, reply, state FROM check_results
+                  WHERE check_lane_id IN ({ids}) ORDER BY ran_at, id"
+            ))?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+
+        let mut previous: Option<PreviousResult> = None;
+        let mut plan: Vec<(i64, i64, String)> = Vec::with_capacity(history.len());
+        for (n, (row, outcome, reply, stored_state)) in history.into_iter().enumerate() {
+            let state = match Outcome::parse(&outcome) {
+                Some(outcome) => {
+                    let state = derive_state(outcome, reply.as_deref(), previous.as_ref());
+                    previous = Some(PreviousResult {
+                        outcome,
+                        reply,
+                        holds: None,
+                    });
+                    state.as_str().to_string()
+                }
+                None => stored_state,
+            };
+            plan.push((row, n as i64 + 1, state));
+        }
+
+        for (row, seq, _) in &plan {
+            conn.execute(
+                "UPDATE check_results SET check_lane_id = ?1, seq = ?2 WHERE id = ?3",
+                params![keep, -seq, row],
+            )?;
+        }
+        for (row, seq, state) in &plan {
+            conn.execute(
+                "UPDATE check_results SET seq = ?1, state = ?2 WHERE id = ?3",
+                params![seq, state, row],
+            )?;
+        }
+        conn.execute(
+            &format!("DELETE FROM check_lanes WHERE id IN ({ids}) AND id != ?1"),
+            [keep],
+        )?;
+
+        merged.groups += 1;
+        merged.lanes_removed += group.len() - 1;
+        merged.results_renumbered += plan.len();
+    }
+    Ok(merged)
+}
+
+/// Whether `table` has a column called `column`.
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let present: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        [table, column],
+        |r| r.get(0),
+    )?;
+    Ok(present > 0)
 }
 
 /// One vector per ledger source, from one named model, for recall by meaning
@@ -144,12 +317,7 @@ pub fn add_column_if_missing(
     column: &str,
     definition: &str,
 ) -> Result<()> {
-    let present: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
-        [table, column],
-        |r| r.get(0),
-    )?;
-    if present == 0 {
+    if !has_column(conn, table, column)? {
         conn.execute_batch(&format!(
             "ALTER TABLE {table} ADD COLUMN {column} {definition}"
         ))?;
@@ -236,7 +404,6 @@ CREATE TABLE IF NOT EXISTS checks (
     spec_json         TEXT    NOT NULL,
     reads_json        TEXT    NOT NULL,
     substrate_fp      TEXT,
-    host_scope        TEXT    NOT NULL DEFAULT 'portable',
     authored_by       TEXT    NOT NULL DEFAULT 'agent',
     trust             TEXT    NOT NULL DEFAULT 'local',
     replaces_check_id INTEGER,
@@ -285,18 +452,18 @@ CREATE TABLE IF NOT EXISTS corroborations (
     at         TEXT    NOT NULL
 );
 
--- One question, asked from one place. The UNIQUE is the whole mechanism: a
--- lane is minted once for a binding and FOUND every time after, which is what
--- keeps two checkouts of the same repository from diverging into two histories.
+-- One question, on one device. The UNIQUE is the whole mechanism: a lane is
+-- minted the first time a device answers a check and FOUND every time after,
+-- so a device's answers to a check are one sequence, each compared against the
+-- one before it. The constraint's own index serves lookups by check and by
+-- check and device.
 CREATE TABLE IF NOT EXISTS check_lanes (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    check_id     INTEGER NOT NULL,
-    device_id    TEXT    NOT NULL,
-    binding_desc TEXT,
-    created_at   TEXT    NOT NULL,
-    UNIQUE(check_id, device_id, binding_desc)
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    check_id   INTEGER NOT NULL,
+    device_id  TEXT    NOT NULL,
+    created_at TEXT    NOT NULL,
+    UNIQUE(check_id, device_id)
 );
-CREATE INDEX IF NOT EXISTS idx_check_lanes_check ON check_lanes (check_id);
 
 -- What came back, every time. Append-only: nothing here is ever updated to a
 -- newer truth, because the diff between consecutive rows IS the signal.
@@ -326,8 +493,9 @@ CREATE INDEX IF NOT EXISTS idx_check_results_ran_at ON check_results (ran_at);
 CREATE INDEX IF NOT EXISTS idx_check_results_undelivered
     ON check_results (ran_at) WHERE delivered_at IS NULL;
 
--- Where one checkout last looked. Keyed by lane, not by path, because the
--- same directory on two machines is two vantages onto one repository.
+-- Where one checkout last looked. Keyed by the checkout's own token, not by
+-- path, because the same directory on two machines is two vantages onto one
+-- repository.
 CREATE TABLE IF NOT EXISTS git_watermarks (
     lane_id    TEXT PRIMARY KEY,
     repo_path  TEXT,
@@ -521,12 +689,53 @@ mod tests {
         assert!(is_established(&conn));
     }
 
+    /// `checks` and `check_lanes` as every ledger before v6 held them:
+    /// `checks.host_scope`, and a lane keyed by a binding description too.
+    const PRE_V6_CHECKS_AND_LANES: &str = "
+        CREATE TABLE checks (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            insight_id        INTEGER NOT NULL,
+            label             TEXT    NOT NULL,
+            asks              TEXT    NOT NULL,
+            proposition_fp    TEXT    NOT NULL,
+            kind              TEXT    NOT NULL,
+            spec_json         TEXT    NOT NULL,
+            reads_json        TEXT    NOT NULL,
+            substrate_fp      TEXT,
+            host_scope        TEXT    NOT NULL DEFAULT 'portable',
+            authored_by       TEXT    NOT NULL DEFAULT 'agent',
+            trust             TEXT    NOT NULL DEFAULT 'local',
+            replaces_check_id INTEGER,
+            retired_at        TEXT,
+            created_at        TEXT    NOT NULL,
+            updated_at        TEXT    NOT NULL
+        );
+        CREATE TABLE check_lanes (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            check_id     INTEGER NOT NULL,
+            device_id    TEXT    NOT NULL,
+            binding_desc TEXT,
+            created_at   TEXT    NOT NULL,
+            UNIQUE(check_id, device_id, binding_desc)
+        );
+        CREATE INDEX idx_check_lanes_check ON check_lanes (check_id);";
+
     /// A ledger as the base batch alone made it, before any migration: what
-    /// every installed ledger looked like at version 0.
+    /// every installed ledger looked like at version 0, `checks` and
+    /// `check_lanes` in the shape they had then.
     fn version_zero_ledger() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(PRE_V6_CHECKS_AND_LANES).unwrap();
         conn.execute_batch(SCHEMA).unwrap();
         assert_eq!(user_version(&conn).unwrap(), 0);
+        conn
+    }
+
+    /// A version-0 ledger brought up to v5: the shape v6 and v7 start from.
+    fn version_five_ledger() -> Connection {
+        let conn = version_zero_ledger();
+        let before: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 < 6).collect();
+        migrate(&conn, &before).unwrap();
         conn
     }
 
@@ -600,7 +809,7 @@ mod tests {
             .unwrap();
         assert!(
             plan.iter()
-                .any(|d| d.contains("idx_check_lanes_check_device")),
+                .any(|d| d.contains("SEARCH") && d.contains("sqlite_autoindex_check_lanes_1")),
             "{plan:?}"
         );
     }
@@ -869,6 +1078,170 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(grades, vec!["measured", "measured", "reported"]);
+    }
+
+    #[test]
+    fn the_bundled_sqlite_can_drop_a_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        let version: String = conn
+            .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+            .unwrap();
+        let parts: Vec<u32> = version.split('.').map(|p| p.parse().unwrap()).collect();
+        assert!(
+            (parts[0], parts[1]) >= (3, 35),
+            "ALTER TABLE DROP COLUMN needs SQLite 3.35, bundled is {version}"
+        );
+    }
+
+    #[test]
+    fn host_scope_is_dropped_and_every_check_survives_with_its_columns() {
+        let conn = version_zero_corpus();
+        let before = count(&conn, "SELECT COUNT(*) FROM checks");
+        ensure(&conn).unwrap();
+        assert!(!columns(&conn, "checks").contains(&"host_scope".to_string()));
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM checks"), before);
+        let (label, kind): (String, String) = conn
+            .query_row("SELECT label, kind FROM checks WHERE id = 10", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(
+            (label.as_str(), kind.as_str()),
+            ("note check", "file_contains")
+        );
+        // A fresh ledger never had the column, and ensuring it is a no-op.
+        let fresh = Connection::open_in_memory().unwrap();
+        ensure(&fresh).unwrap();
+        assert!(!columns(&fresh, "checks").contains(&"host_scope".to_string()));
+    }
+
+    /// Two lanes for one (check, device) — the old `local` and a checkout
+    /// token — with answers interleaved in time between them, and a third lane
+    /// on another device.
+    fn split_lanes_ledger() -> Connection {
+        let conn = version_five_ledger();
+        conn.execute_batch(
+            "INSERT INTO insights (id, project, type, content, status, created_at, updated_at)
+             VALUES (1, 'crag', 'decision', 'a note', 'active', 't', 't');
+             INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
+                                 reads_json, created_at, updated_at)
+             VALUES (10, 1, 'c', 'does it say x', 'fp', 'file_contains',
+                     '{\"path\":\"x.txt\",\"pattern\":\"x\"}', '[]', 't', 't');
+             INSERT INTO check_lanes (id, check_id, device_id, binding_desc, created_at)
+             VALUES (100, 10, 'dev', 'local', 't'),
+                    (101, 10, 'other', 'local', 't'),
+                    (102, 10, 'dev', '225202b9ff0b4e7887c6eadf834e9642', 't');
+             INSERT INTO check_results (id, check_lane_id, seq, outcome, reply, state, grade, ran_at)
+             VALUES (1, 100, 1, 'REPLY', 'A', 'first_look', 'measured', '2026-08-24T20:50:58Z'),
+                    (2, 102, 1, 'REPLY', 'A', 'first_look', 'measured', '2026-08-25T00:30:46Z'),
+                    (3, 102, 2, 'REPLY', 'A', 'same',       'measured', '2026-08-26T00:56:43Z'),
+                    (4, 100, 2, 'REPLY', 'B', 'changed',    'measured', '2026-09-05T20:30:53Z'),
+                    (5, 102, 3, 'REPLY', 'B', 'changed',    'measured', '2026-09-06T00:00:00Z'),
+                    (6, 101, 1, 'REPLY', 'A', 'first_look', 'measured', '2026-08-25T00:00:00Z');",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn lane_rows(conn: &Connection, lane: i64) -> Vec<(i64, i64, String, String)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, seq, reply, state FROM check_results
+                  WHERE check_lane_id = ?1 ORDER BY seq",
+            )
+            .unwrap();
+        stmt.query_map([lane], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn split_lanes_become_one_lane_per_check_and_device_in_true_time_order() {
+        let conn = split_lanes_ledger();
+        let results = count(&conn, "SELECT COUNT(*) FROM check_results");
+        ensure(&conn).unwrap();
+
+        let lanes: Vec<(i64, String)> = conn
+            .prepare("SELECT id, device_id FROM check_lanes WHERE check_id = 10 ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            lanes,
+            vec![(100, "dev".to_string()), (101, "other".to_string())],
+            "the lowest lane id survives; the other device keeps its own"
+        );
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM check_results"),
+            results,
+            "no row lost"
+        );
+        assert_eq!(
+            lane_rows(&conn, 100),
+            vec![
+                (1, 1, "A".into(), "first_look".into()),
+                (2, 2, "A".into(), "same".into()),
+                (3, 3, "A".into(), "same".into()),
+                // Compared against row 3, its true predecessor.
+                (4, 4, "B".into(), "changed".into()),
+                (5, 5, "B".into(), "same".into()),
+            ],
+            "seq contiguous and chronological, each state against its true predecessor"
+        );
+        assert_eq!(
+            lane_rows(&conn, 101),
+            vec![(6, 1, "A".into(), "first_look".into())]
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM check_results r
+                  WHERE NOT EXISTS (SELECT 1 FROM check_lanes l WHERE l.id = r.check_lane_id)"
+            ),
+            0
+        );
+
+        // The description is gone and a second lane for one (check, device)
+        // cannot be written.
+        assert!(!columns(&conn, "check_lanes").contains(&"binding_desc".to_string()));
+        assert!(conn
+            .execute(
+                "INSERT INTO check_lanes (check_id, device_id, created_at) VALUES (10, 'dev', 't')",
+                [],
+            )
+            .is_err());
+        // A new lane does not reuse the id of one that was merged away.
+        conn.execute(
+            "INSERT INTO check_lanes (check_id, device_id, created_at) VALUES (10, 'third', 't')",
+            [],
+        )
+        .unwrap();
+        assert!(conn.last_insert_rowid() > 102);
+    }
+
+    #[test]
+    fn a_row_whose_outcome_does_not_parse_is_renumbered_and_kept() {
+        let conn = split_lanes_ledger();
+        conn.execute(
+            "UPDATE check_results SET outcome = 'present' WHERE id = 2",
+            [],
+        )
+        .unwrap();
+        ensure(&conn).unwrap();
+        let rows = lane_rows(&conn, 100);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(
+            rows[1],
+            (2, 2, "A".into(), "first_look".into()),
+            "stored state kept"
+        );
+        assert_eq!(
+            rows[2].3, "same",
+            "compared against row 1, the last parsed one"
+        );
     }
 
     #[test]
