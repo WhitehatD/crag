@@ -822,6 +822,7 @@ async fn recall(
             "content": h.content, "tags": h.tags, "score": h.score,
             "matched": h.matched, "terms": h.terms,
             "similarity": h.similarity, "fused": h.fused,
+            "dated": h.dated, "superseded_by_newer": h.superseded_by_newer,
             "checks": checks,
         }));
     }
@@ -4151,6 +4152,43 @@ crag · 0 rules
         .await;
         assert_eq!(r["ranking"], "fts", "{r}");
         assert_eq!(r["hits"].as_array().unwrap().len(), 1, "{r}");
+    }
+
+    #[tokio::test]
+    async fn a_recall_hit_says_whether_it_is_dated_and_which_handoff_is_current() {
+        let Bed { app, db, .. } = bed("ranking-demoted");
+        let mut ids = Vec::new();
+        for (story, at) in [
+            ("SESSION HANDOFF one — the daemon port", "2026-09-01"),
+            ("SESSION HANDOFF two — the daemon port", "2026-10-01"),
+        ] {
+            let saved = post(
+                &app,
+                "/save",
+                serde_json::json!({"story": story, "project": "crag", "type": "reference"}),
+            )
+            .await;
+            let id = saved["source_id"].as_i64().unwrap();
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute(
+                    "UPDATE insights SET created_at = ?1 WHERE id = ?2",
+                    rusqlite::params![format!("{at}T00:00:00.000000+00:00"), id],
+                )
+                .unwrap();
+            ids.push(id);
+        }
+        let r = post(
+            &app,
+            "/recall",
+            serde_json::json!({"query": "daemon port", "project": "crag"}),
+        )
+        .await;
+        let hits = r["hits"].as_array().unwrap();
+        assert_eq!(hits[0]["id"].as_i64(), Some(ids[1]), "{r}");
+        assert_eq!(hits[0]["dated"], false, "{r}");
+        assert!(hits[0]["superseded_by_newer"].is_null(), "{r}");
+        assert_eq!(hits[1]["superseded_by_newer"].as_i64(), Some(ids[1]), "{r}");
     }
 
     #[tokio::test]
