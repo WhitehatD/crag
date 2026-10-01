@@ -66,14 +66,11 @@ impl Kind {
         !matches!(self, Kind::CommandOutput | Kind::Judged)
     }
 
-    /// Whether reading this costs a filesystem access rather than a network
-    /// round trip.
-    ///
-    /// This is the split behind refresh-on-delivery: a local read refreshes on
-    /// EVERY delivery with no floor, no batch and no interval, because opening
-    /// a file is not expensive. A remote one refreshes on its own published
-    /// cadence — session start and an explicit recall — because it is.
-    pub fn is_local_read(self) -> bool {
+    /// Whether this kind reads this device and nothing else, whatever its
+    /// spec says: a file, a config document, the repository's history.
+    /// `port` and `http` are not here — where they read depends on the host
+    /// the spec names, which is [`is_local_read`]'s question.
+    fn reads_this_device(self) -> bool {
         matches!(
             self,
             Kind::Path | Kind::FileContains | Kind::ConfigKey | Kind::GitHistory
@@ -93,17 +90,9 @@ impl Kind {
         matches!(self, Kind::Path | Kind::FileContains | Kind::ConfigKey)
     }
 
-    /// Whether reading this crosses to another host — the other half of the
-    /// `is_local_read` split; the two together cover every kind that reads the
-    /// world. `session` is neither: it reads crag's own tool log and is
-    /// answered at session start.
-    ///
-    /// A remote read is never asked on delivery. Delivery runs on every user
-    /// turn, and a network read on every turn costs someone else's latency and
-    /// rate limit and writes into someone else's audit log; delivery sites
-    /// filter to `is_local_read`. A remote check is asked by `crag refresh`,
-    /// on request.
-    pub fn is_remote_read(self) -> bool {
+    /// Whether this kind opens a socket — `port` and `http`. Which side of
+    /// the local/remote split the read falls on is then the host's to say.
+    fn opens_a_socket(self) -> bool {
         matches!(self, Kind::Port | Kind::Http)
     }
 
@@ -235,6 +224,76 @@ impl Spec {
     pub fn expect(&self) -> Expect {
         Expect::parse(self.str("expect").unwrap_or("present"))
     }
+
+    /// The host a socket-opening check connects to, lower-cased: `host` for
+    /// `port`, the authority's host for `http`'s `url`. `None` when the spec
+    /// names none, or names a URL with no host in it.
+    pub fn host(&self, kind: Kind) -> Option<String> {
+        match kind {
+            Kind::Port => self.non_empty("host").map(str::to_ascii_lowercase),
+            Kind::Http => url_host(self.non_empty("url")?),
+            _ => None,
+        }
+    }
+}
+
+/// The host of a URL, by the grammar and not by substring: the authority is
+/// what sits between `://` and the first `/`, `?` or `#`; userinfo before `@`
+/// is dropped; a bracketed IPv6 literal keeps its brackets; a trailing `:port`
+/// is dropped. `None` for a URL with no scheme or an empty host.
+fn url_host(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if hostport.starts_with('[') {
+        let close = hostport.find(']')?;
+        &hostport[..=close]
+    } else {
+        hostport.rsplit_once(':').map_or(hostport, |(h, _)| h)
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// Whether a host name is this device's loopback interface — exactly one of
+/// the four spellings, never a name that merely begins with one.
+/// `localhost.evil.com` and `127.0.0.1.nip.io` are someone else's machine.
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+    )
+}
+
+/// Whether reading this check costs this device alone — a filesystem access,
+/// a `git` call, or a socket to its own loopback — rather than a round trip
+/// to another host.
+///
+/// This is the split behind refresh-on-delivery: a local read refreshes on
+/// EVERY delivery with no floor, no batch and no interval, because opening a
+/// file or a loopback socket is not expensive and bothers nobody else. A
+/// remote one refreshes on its own published cadence — session start and an
+/// explicit recall — because it is, and does.
+///
+/// `port` and `http` are local exactly when their host is loopback
+/// ([`is_loopback_host`]). A spec that names no host, or a URL with none, is
+/// treated as remote: nothing is asked on every turn on a guess.
+pub fn is_local_read(kind: Kind, spec: &Spec) -> bool {
+    kind.reads_this_device()
+        || (kind.opens_a_socket() && spec.host(kind).is_some_and(|h| is_loopback_host(&h)))
+}
+
+/// Whether reading this check crosses to another host — the other half of
+/// the [`is_local_read`] split; the two together cover every kind that reads
+/// the world. `session` is neither: it reads crag's own tool log and is
+/// answered at session start.
+///
+/// A remote read is never asked on delivery. Delivery runs on every user
+/// turn, and a network read on every turn costs someone else's latency and
+/// rate limit and writes into someone else's audit log; delivery sites filter
+/// to `is_local_read`. A remote check is asked by `crag refresh`, on request.
+pub fn is_remote_read(kind: Kind, spec: &Spec) -> bool {
+    kind.opens_a_socket() && !is_local_read(kind, spec)
 }
 
 #[cfg(test)]
@@ -278,25 +337,40 @@ mod tests {
         }
     }
 
+    fn spec(v: serde_json::Value) -> Spec {
+        Spec(v)
+    }
+
     #[test]
     fn every_readable_kind_is_exactly_local_or_remote_never_both_never_neither() {
-        for kind in [
-            Kind::FileContains,
-            Kind::ConfigKey,
-            Kind::GitHistory,
-            Kind::Port,
-            Kind::Http,
+        let file = spec(serde_json::json!({ "path": "x" }));
+        let far = spec(
+            serde_json::json!({ "host": "example.com", "port": 443, "url": "https://example.com/" }),
+        );
+        let near = spec(
+            serde_json::json!({ "host": "127.0.0.1", "port": 1, "url": "http://127.0.0.1:1/" }),
+        );
+        for (kind, s) in [
+            (Kind::FileContains, &file),
+            (Kind::ConfigKey, &file),
+            (Kind::GitHistory, &file),
+            (Kind::Port, &far),
+            (Kind::Http, &far),
+            (Kind::Port, &near),
+            (Kind::Http, &near),
         ] {
             assert_ne!(
-                kind.is_local_read(),
-                kind.is_remote_read(),
+                is_local_read(kind, s),
+                is_remote_read(kind, s),
                 "{} must be exactly one of local or remote",
                 kind.as_str()
             );
         }
         // The two kinds crag cannot read at all belong to neither split.
-        assert!(!Kind::CommandOutput.is_remote_read());
-        assert!(!Kind::Judged.is_remote_read());
+        assert!(!is_remote_read(Kind::CommandOutput, &file));
+        assert!(!is_remote_read(Kind::Judged, &file));
+        assert!(!is_local_read(Kind::CommandOutput, &near));
+        assert!(!is_local_read(Kind::Judged, &near));
     }
 
     #[test]
@@ -306,20 +380,126 @@ mod tests {
         // it, the git trigger must not select it, and corroboration has no
         // past to read it at.
         let k = Kind::Session;
+        let s = spec(serde_json::json!({ "rule": "never", "call": { "tool": "Bash" } }));
         assert!(k.is_readable());
-        assert!(!k.is_local_read());
-        assert!(!k.is_remote_read());
+        assert!(!is_local_read(k, &s));
+        assert!(!is_remote_read(k, &s));
         assert!(!k.reads_a_path());
         assert!(!k.reads_the_past());
         assert!(!k.is_remotely_askable());
     }
 
     #[test]
-    fn remote_read_is_exactly_port_and_http() {
-        assert!(Kind::Port.is_remote_read());
-        assert!(Kind::Http.is_remote_read());
-        for kind in [Kind::FileContains, Kind::ConfigKey, Kind::GitHistory] {
-            assert!(!kind.is_remote_read(), "{} is a local read", kind.as_str());
+    fn a_file_read_is_local_whatever_its_spec_says() {
+        let s = spec(serde_json::json!({ "path": "x", "host": "example.com" }));
+        for kind in [
+            Kind::Path,
+            Kind::FileContains,
+            Kind::ConfigKey,
+            Kind::GitHistory,
+        ] {
+            assert!(is_local_read(kind, &s), "{} is a local read", kind.as_str());
+            assert!(!is_remote_read(kind, &s));
+        }
+    }
+
+    #[test]
+    fn a_socket_to_loopback_is_a_local_read_and_any_other_host_is_remote() {
+        // #4902: THE-LOOP calls a loopback socket a local read. The daemon's
+        // own health check was never refreshed on delivery because the
+        // split was decided by kind alone.
+        for host in ["127.0.0.1", "localhost", "LOCALHOST", "::1", "[::1]"] {
+            let p = spec(serde_json::json!({ "host": host, "port": 1 }));
+            assert!(is_local_read(Kind::Port, &p), "port {host}");
+            assert!(!is_remote_read(Kind::Port, &p), "port {host}");
+            let h = spec(serde_json::json!({ "url": format!("http://{host}:1/health") }));
+            assert!(is_local_read(Kind::Http, &h), "http {host}");
+            assert!(!is_remote_read(Kind::Http, &h), "http {host}");
+        }
+        for host in [
+            "example.com",
+            "10.0.0.1",
+            "0.0.0.0",
+            "127.0.0.2",
+            "localhost.evil.com",
+            "127.0.0.1.nip.io",
+            "evil.localhost",
+        ] {
+            let p = spec(serde_json::json!({ "host": host, "port": 1 }));
+            assert!(is_remote_read(Kind::Port, &p), "port {host}");
+            assert!(!is_local_read(Kind::Port, &p), "port {host}");
+            let h = spec(serde_json::json!({ "url": format!("https://{host}/") }));
+            assert!(is_remote_read(Kind::Http, &h), "http {host}");
+            assert!(!is_local_read(Kind::Http, &h), "http {host}");
+        }
+    }
+
+    #[test]
+    fn a_url_host_is_read_by_the_grammar_not_by_substring() {
+        let host = |u: &str| url_host(u);
+        assert_eq!(
+            host("http://localhost:8786/health").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(host("http://127.0.0.1/").as_deref(), Some("127.0.0.1"));
+        assert_eq!(host("http://[::1]:8786/x").as_deref(), Some("[::1]"));
+        assert_eq!(host("http://[::1]/x").as_deref(), Some("[::1]"));
+        assert_eq!(
+            host("http://user:pw@localhost/x").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(host("HTTP://LocalHost?x=1").as_deref(), Some("localhost"));
+        assert_eq!(host("http://localhost#frag").as_deref(), Some("localhost"));
+        // The evil ones: loopback as a prefix, a suffix, or a path.
+        assert_eq!(
+            host("http://localhost.evil.com/").as_deref(),
+            Some("localhost.evil.com")
+        );
+        assert_eq!(
+            host("http://127.0.0.1.nip.io/").as_deref(),
+            Some("127.0.0.1.nip.io")
+        );
+        assert_eq!(
+            host("http://evil.com/127.0.0.1").as_deref(),
+            Some("evil.com")
+        );
+        assert_eq!(
+            host("http://evil.com/?r=http://localhost").as_deref(),
+            Some("evil.com")
+        );
+        assert_eq!(
+            host("http://evil.com@localhost/").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            host("http://localhost@evil.com/").as_deref(),
+            Some("evil.com")
+        );
+        // No scheme, no host: nothing to classify, and the read stays remote.
+        assert_eq!(host("localhost:8786"), None);
+        assert_eq!(host("http:///path"), None);
+        let bare = spec(serde_json::json!({ "url": "localhost:8786/health" }));
+        assert!(is_remote_read(Kind::Http, &bare));
+        let none = spec(serde_json::json!({ "port": 1 }));
+        assert!(is_remote_read(Kind::Port, &none));
+    }
+
+    #[test]
+    fn exactly_four_spellings_name_loopback() {
+        for h in ["127.0.0.1", "localhost", "::1", "[::1]", "Localhost"] {
+            assert!(is_loopback_host(h), "{h}");
+        }
+        for h in [
+            "",
+            "127.0.0.2",
+            "127.1",
+            "0.0.0.0",
+            "localhost.evil.com",
+            "127.0.0.1.nip.io",
+            "::2",
+            "[::1",
+        ] {
+            assert!(!is_loopback_host(h), "{h}");
         }
     }
 

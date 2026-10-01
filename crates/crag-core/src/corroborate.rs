@@ -3,7 +3,9 @@
 //! THE-LOOP §5: "A rule was probably true when written. For any check whose
 //! reader can read the past, crag finds when the line's text entered the file
 //! and runs the check at that commit." A check that held then earns
-//! `trusted`; nothing else in the ledger grants it except a person accepting.
+//! `trusted`; nothing else in the ledger grants it except a person accepting
+//! — [`accept`], reached only through the operator's `crag accept`, and kept
+//! in the same table so one lookup says why a check is trusted.
 //!
 //! Two searches, kept apart. The commit comes from the INSTRUCTION file's own
 //! history (when did this rule's line appear in `AGENTS.md`), and the check
@@ -18,7 +20,7 @@ use crate::identity::git;
 use crate::past::{read_at, short};
 use crate::reply::{verdict, PreviousResult, Verdict};
 use crate::spec::{Kind, Spec};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +36,10 @@ pub enum Corroboration {
     /// introduced, a target outside the repository, or a reader that cannot
     /// read the past. Stays unproven and is not a fault.
     NoEvidence { why: &'static str },
+    /// A person accepted the check, at `at` — THE-LOOP §3's other way trust
+    /// is raised, and the only one open to a `session` or `judged` check.
+    /// Written by `crag accept`, never by anything an agent can call.
+    Accepted { at: String },
 }
 
 impl Corroboration {
@@ -42,6 +48,7 @@ impl Corroboration {
             Corroboration::HeldThen { .. } => "held_then",
             Corroboration::DidNotHoldThen { .. } => "did_not_hold_then",
             Corroboration::NoEvidence { .. } => "no_evidence",
+            Corroboration::Accepted { .. } => "accepted",
         }
     }
 
@@ -50,7 +57,7 @@ impl Corroboration {
             Corroboration::HeldThen { commit } | Corroboration::DidNotHoldThen { commit, .. } => {
                 Some(commit)
             }
-            Corroboration::NoEvidence { .. } => None,
+            Corroboration::NoEvidence { .. } | Corroboration::Accepted { .. } => None,
         }
     }
 
@@ -58,7 +65,69 @@ impl Corroboration {
         match self {
             Corroboration::DidNotHoldThen { found, .. } => Some(found),
             Corroboration::NoEvidence { why } => Some(why),
-            Corroboration::HeldThen { .. } => None,
+            Corroboration::HeldThen { .. } | Corroboration::Accepted { .. } => None,
+        }
+    }
+
+    /// Whether this finding raises trust: it held at the commit its line was
+    /// written in, or a person accepted it.
+    pub fn grants_trust(&self) -> bool {
+        matches!(
+            self,
+            Corroboration::HeldThen { .. } | Corroboration::Accepted { .. }
+        )
+    }
+
+    /// One line for a person: why the check is trusted, or why it is not.
+    pub fn describe(&self) -> String {
+        match self {
+            Corroboration::HeldThen { commit } => {
+                format!("held when the line was written, at {}", short(commit))
+            }
+            Corroboration::DidNotHoldThen { found, .. } => {
+                format!("did not hold when the line was written: {found}")
+            }
+            Corroboration::NoEvidence { why } => (*why).to_string(),
+            Corroboration::Accepted { at } => {
+                format!("trusted by acceptance on {}", &at[..at.len().min(10)])
+            }
+        }
+    }
+}
+
+/// What `accept` did with one check id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Acceptance {
+    /// Now trusted, with the acceptance dated `at`.
+    Accepted { at: String },
+    /// No check has this id. Nothing was written.
+    NoSuchCheck,
+    /// The check was retired at `at` and is no longer asked, so there is
+    /// nothing to trust. Nothing was written.
+    Retired { at: String },
+}
+
+/// A person accepts a check: trust it from now on, and record that the trust
+/// came from a person rather than from the commit its line was written in.
+///
+/// Idempotent — accepting twice re-dates the acceptance and nothing else. A
+/// check already trusted by corroboration keeps its trust and gains the
+/// acceptance row in its place; the person's word is the later fact.
+pub fn accept(conn: &Connection, check_id: i64) -> anyhow::Result<Acceptance> {
+    let retired: Option<Option<String>> = conn
+        .query_row(
+            "SELECT retired_at FROM checks WHERE id = ?1",
+            [check_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match retired {
+        None => Ok(Acceptance::NoSuchCheck),
+        Some(Some(at)) => Ok(Acceptance::Retired { at }),
+        Some(None) => {
+            let at = crate::record::utcnow_iso();
+            record(conn, check_id, &Corroboration::Accepted { at: at.clone() })?;
+            Ok(Acceptance::Accepted { at })
         }
     }
 }
@@ -150,46 +219,47 @@ fn target(spec: &Spec) -> &str {
     crate::files::spec_path(spec).unwrap_or("the target")
 }
 
-/// Store what Corroborate found for `check_id`, and grant trust when it held.
-/// A later corroboration replaces the earlier one; trust once granted is
-/// lowered only by a correction, never by a re-run that finds less evidence.
+/// Store what Corroborate found for `check_id`, and grant trust when it held
+/// or a person accepted it. A later corroboration replaces the earlier one;
+/// trust once granted is lowered only by a correction, never by a re-run that
+/// finds less evidence.
 pub fn record(conn: &Connection, check_id: i64, c: &Corroboration) -> anyhow::Result<()> {
+    let at = match c {
+        Corroboration::Accepted { at } => at.clone(),
+        _ => crate::record::utcnow_iso(),
+    };
     conn.execute(
         "INSERT INTO corroborations (check_id, outcome, commit_sha, found, at)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(check_id) DO UPDATE SET
            outcome = excluded.outcome, commit_sha = excluded.commit_sha,
            found = excluded.found, at = excluded.at",
-        params![
-            check_id,
-            c.outcome(),
-            c.commit(),
-            c.found(),
-            crate::record::utcnow_iso()
-        ],
+        params![check_id, c.outcome(), c.commit(), c.found(), at],
     )?;
-    if matches!(c, Corroboration::HeldThen { .. }) {
+    if c.grants_trust() {
         crate::record::mark_trusted(conn, check_id)?;
     }
     Ok(())
 }
 
-/// The stored corroboration for a check, if one ran.
+/// The stored corroboration for a check, if one ran or a person accepted it.
 pub fn stored(conn: &Connection, check_id: i64) -> Option<Corroboration> {
     conn.query_row(
-        "SELECT outcome, commit_sha, found FROM corroborations WHERE check_id = ?1",
+        "SELECT outcome, commit_sha, found, at FROM corroborations WHERE check_id = ?1",
         [check_id],
         |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<String>>(1)?,
                 r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
             ))
         },
     )
     .ok()
     .map(
-        |(outcome, commit, found)| match (outcome.as_str(), commit) {
+        |(outcome, commit, found, at)| match (outcome.as_str(), commit) {
+            ("accepted", _) => Corroboration::Accepted { at },
             ("held_then", Some(commit)) => Corroboration::HeldThen { commit },
             ("did_not_hold_then", Some(commit)) => Corroboration::DidNotHoldThen {
                 commit,
@@ -479,5 +549,105 @@ mod tests {
             stored(&conn, 2),
             Some(Corroboration::DidNotHoldThen { .. })
         ));
+    }
+
+    /// A ledger with three checks: a live judged one, a live one already
+    /// corroborated as not holding, and a retired one.
+    fn ledger_for_accepting() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::ensure(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
+                                 reads_json, retired_at, created_at, updated_at)
+             VALUES (1, 1, 'l', 'is the work reviewed', 'fp', 'judged', '{}', '[]', NULL, 'now', 'now'),
+                    (2, 1, 'l', 'b', 'fp2', 'path', '{}', '[]', NULL, 'now', 'now'),
+                    (3, 1, 'l', 'c', 'fp3', 'path', '{}', '[]', '2026-09-01T00:00:00+00:00', 'now', 'now')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn trust_of(conn: &Connection, id: i64) -> String {
+        conn.query_row("SELECT trust FROM checks WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_person_accepting_is_the_only_way_a_judged_check_is_trusted() {
+        // THE-LOOP §5: `session` and `judged` cannot be corroborated. Without
+        // acceptance their trust is whatever they were admitted with, forever.
+        let conn = ledger_for_accepting();
+        assert_ne!(trust_of(&conn, 1), "trusted");
+        let out = accept(&conn, 1).unwrap();
+        let Acceptance::Accepted { at } = &out else {
+            panic!("{out:?}");
+        };
+        assert_eq!(trust_of(&conn, 1), "trusted");
+        let stored = stored(&conn, 1).unwrap();
+        assert_eq!(stored, Corroboration::Accepted { at: at.clone() });
+        assert_eq!(stored.outcome(), "accepted");
+        assert_eq!(stored.commit(), None, "no commit: a person, not history");
+        assert_eq!(stored.found(), None);
+        assert_eq!(
+            stored.describe(),
+            format!("trusted by acceptance on {}", &at[..10])
+        );
+        let (sha, found): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT commit_sha, found FROM corroborations WHERE check_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((sha, found), (None, None));
+    }
+
+    #[test]
+    fn accepting_replaces_a_did_not_hold_then_with_the_persons_word() {
+        // "The agent is shown what was found and answers; the person
+        // accepts." The person's acceptance is the later fact and the one
+        // the ledger keeps.
+        let conn = ledger_for_accepting();
+        record(
+            &conn,
+            2,
+            &Corroboration::DidNotHoldThen {
+                commit: "def".into(),
+                found: "x did not exist".into(),
+            },
+        )
+        .unwrap();
+        assert_ne!(trust_of(&conn, 2), "trusted");
+        assert!(matches!(
+            accept(&conn, 2).unwrap(),
+            Acceptance::Accepted { .. }
+        ));
+        assert_eq!(trust_of(&conn, 2), "trusted");
+        assert!(matches!(
+            stored(&conn, 2),
+            Some(Corroboration::Accepted { .. })
+        ));
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM corroborations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "one row per check, replaced");
+    }
+
+    #[test]
+    fn a_retired_or_unknown_check_is_refused_and_nothing_is_written() {
+        let conn = ledger_for_accepting();
+        assert_eq!(accept(&conn, 99).unwrap(), Acceptance::NoSuchCheck);
+        assert_eq!(
+            accept(&conn, 3).unwrap(),
+            Acceptance::Retired {
+                at: "2026-09-01T00:00:00+00:00".into()
+            }
+        );
+        assert_ne!(trust_of(&conn, 3), "trusted");
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM corroborations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 }
