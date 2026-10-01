@@ -84,7 +84,7 @@ pub fn save_note(
     if story.trim().is_empty() {
         bail!("a note with no story is not a note");
     }
-    if let Some((_, leaked)) = crate::markup::split(story) {
+    if let Some((_, leaked)) = crate::repair::markup::split(story) {
         let named: Vec<&str> = [
             leaked.project.as_ref().map(|_| "project"),
             leaked.note_type.as_ref().map(|_| "type"),

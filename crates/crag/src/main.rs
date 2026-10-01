@@ -276,7 +276,7 @@ fn repair(argv: &[String]) -> Result<()> {
     // short of it is brought up first. A dry run writes nothing, so it says
     // what is short and skips only the step that cannot read without it.
     println!("shape — columns crag reads that this ledger lacks");
-    let short = crag_core::prune::find(&conn)?.incomplete;
+    let short = crag_core::repair::prune::find(&conn)?.incomplete;
     for i in &short {
         println!("  {}: {}", i.table, i.missing.join(", "));
     }
@@ -319,9 +319,9 @@ fn repair(argv: &[String]) -> Result<()> {
 
 /// The leaked-arguments step of `repair`: every active note whose story ends
 /// in tool-call markup gets the markup stripped and its fields applied (see
-/// [`crag_core::markup::repair_note`]). A dry run lists what each would change.
+/// [`crag_core::repair::markup::repair_note`]). A dry run lists what each would change.
 fn repair_leaked_markup(args: &Args, conn: &rusqlite::Connection, write: bool) -> Result<()> {
-    let leaked = crag_core::markup::leaked_notes(conn)?;
+    let leaked = crag_core::repair::markup::leaked_notes(conn)?;
     if leaked.is_empty() {
         println!("  none");
         return Ok(());
@@ -367,7 +367,8 @@ fn repair_leaked_markup(args: &Args, conn: &rusqlite::Connection, write: bool) -
     let device = crag_core::device_id(&args.db);
     let tx = conn.unchecked_transaction()?;
     for (id, _) in &leaked {
-        if let Some(r) = crag_core::markup::repair_note(&tx, *id, Some(&device), &resolve)? {
+        if let Some(r) = crag_core::repair::markup::repair_note(&tx, *id, Some(&device), &resolve)?
+        {
             for why in &r.skipped {
                 println!("  #{id:<5} kept as stored — {why}");
             }
@@ -643,11 +644,11 @@ fn merge_split_lanes(conn: &rusqlite::Connection, write: bool) -> Result<usize> 
 /// Print, and with `write` drop, everything the ledger carries that a ledger
 /// fresh from `schema::ensure` does not.
 ///
-/// The keep set is derived by `crag_core::prune`, never listed here. The drop
+/// The keep set is derived by `crag_core::repair::prune`, never listed here. The drop
 /// is one transaction; `VACUUM` and `integrity_check` follow it, so the space
 /// actually comes back and the operator sees the file is sound.
 fn prune_dead_schema(conn: &rusqlite::Connection, write: bool) -> Result<()> {
-    let dead = crag_core::prune::find(conn)?;
+    let dead = crag_core::repair::prune::find(conn)?;
     let count = |n: Option<i64>| n.map_or_else(|| "?".to_string(), |n| n.to_string());
 
     for t in &dead.tables {
@@ -685,9 +686,9 @@ fn prune_dead_schema(conn: &rusqlite::Connection, write: bool) -> Result<()> {
     );
 
     if write && !dead.is_empty() {
-        crag_core::prune::apply(conn, &dead)?;
+        crag_core::repair::prune::apply(conn, &dead)?;
         println!("  dropped; compacting");
-        let integrity = crag_core::prune::compact(conn)?;
+        let integrity = crag_core::repair::prune::compact(conn)?;
         println!("  integrity_check: {integrity}");
         if integrity != "ok" {
             bail!("integrity_check did not return ok after pruning: {integrity}");
@@ -1740,7 +1741,7 @@ fn harness_cmd(argv: &[String]) -> Result<()> {
     let sightings =
         rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()
-            .and_then(|c| crag_core::sighting::all(&c).ok())
+            .and_then(|c| crag_core::harness::all(&c).ok())
             .unwrap_or_default();
 
     let reports: Vec<harness::Report> = harness::Harness::ALL
@@ -1775,7 +1776,7 @@ fn harness_cmd(argv: &[String]) -> Result<()> {
                         harness::ConfigState::Unreadable(e) => format!("unreadable: {e}"),
                     },
                     "events": r.events.iter().map(|e| {
-                        let seen = crag_core::sighting::find(&sightings, d.name, e.event.as_str());
+                        let seen = crag_core::harness::find(&sightings, d.name, e.event.as_str());
                         serde_json::json!({
                             "moment": e.event.as_str(),
                             "key": e.key,
@@ -1837,7 +1838,7 @@ fn harness_cmd(argv: &[String]) -> Result<()> {
 
         let ever = sightings.iter().any(|s| s.harness == d.name && s.seen > 0);
         for e in &r.events {
-            let seen = crag_core::sighting::find(&sightings, d.name, e.event.as_str());
+            let seen = crag_core::harness::find(&sightings, d.name, e.event.as_str());
             let v = harness::verdict(e, seen, ever);
             if v.is_trouble() {
                 trouble += 1;

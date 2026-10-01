@@ -1301,7 +1301,7 @@ fn record_sighting(
 ) -> Result<()> {
     let conn = rusqlite::Connection::open(db)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    crag_core::sighting::record(
+    crag_core::harness::record(
         &conn,
         harness.name(),
         event.as_str(),

@@ -14,15 +14,14 @@
 //! * it never decides a judgment — that is the agent's; crag owns no model
 //! * it never weighs anything: every verdict is the table in THE-LOOP §3
 
+pub mod harness;
 pub mod identity;
 pub mod instruction;
-pub mod markup;
 pub mod paths;
-pub mod prune;
 pub mod read;
 pub mod recall;
+pub mod repair;
 pub mod reply;
-pub mod sighting;
 pub mod source;
 pub mod spec;
 pub mod store;
