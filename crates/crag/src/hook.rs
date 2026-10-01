@@ -2490,16 +2490,18 @@ mod tests {
                 stale(2, "2026-09-03"),
                 stale(3, "2026-09-20"),
                 check(4, "path", "holds", Some("found"), true, None),
-                // Neither counts: an answer the agent gives, a reading this
-                // device cannot take.
+                // Counts: the agent answered that it does not hold — a
+                // failing claim, whatever trust says. Does not count: a
+                // question never answered, a reading this device cannot take.
                 check(5, "judged", "violated", Some("found"), false, None),
+                check(7, "judged", "unproven", None, false, None),
                 check(6, "port", "not_here", Some("unreachable"), true, None),
             ])],
             true,
         );
         assert_eq!(
             out,
-            "crag remembers:\n  [crag/#42] a note\n      dated since 2026-09-03: 3 of 4 \
+            "crag remembers:\n  [crag/#42] a note\n      dated since 2026-09-03: 4 of 5 \
              claims no longer hold — supersede it if you write a newer one\n      stale: \
              claim 1 — d1/ does not exist · since 2026-09-12\n      stale: claim 2 — d2/ \
              does not exist · since 2026-09-03\n"

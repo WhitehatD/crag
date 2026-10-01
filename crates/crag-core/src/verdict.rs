@@ -71,11 +71,16 @@ impl Weighed {
     /// it no longer holds: `Some(true)` stale or violated, `Some(false)`
     /// holds, `None` not counted. Counted: a trusted check crag reads whose
     /// latest reading this device could take (not `unproven`, not
-    /// `not_here`).
+    /// `not_here`), and a judged check by its last answer — `holds` or
+    /// `violated` (the agent said it does not hold). A judged check never
+    /// answered, or whose answer only changed without saying, is neither;
+    /// trust says nothing about a judged check, so it is not read.
     pub fn failing(self) -> Option<bool> {
-        let counted = self.trusted
-            && self.readable
-            && !matches!(self.verdict, Verdict::Unproven | Verdict::NotHere);
+        let counted = if self.readable {
+            self.trusted && !matches!(self.verdict, Verdict::Unproven | Verdict::NotHere)
+        } else {
+            matches!(self.verdict, Verdict::Holds | Verdict::Violated)
+        };
         counted.then_some(matches!(self.verdict, Verdict::Stale | Verdict::Violated))
     }
 }
@@ -514,13 +519,14 @@ mod tests {
         assert_eq!(dated([stale, holds, holds]), None, "less than half");
         assert_eq!(dated([holds]), None, "nothing failing");
         assert_eq!(dated([]), None);
-        // Not counted: never seen to hold, answered by the agent, unread,
-        // unreadable here.
+        // Not counted: never seen to hold, unread, unreadable here, a judged
+        // question never answered or whose answer only changed.
         let uncounted = [
             w(false, true, Verdict::Stale),
-            w(true, false, Verdict::Violated),
             w(true, true, Verdict::Unproven),
             w(true, true, Verdict::NotHere),
+            w(true, false, Verdict::Unproven),
+            w(false, false, Verdict::Stale),
         ];
         assert_eq!(dated(uncounted), None);
         assert_eq!(
@@ -534,6 +540,16 @@ mod tests {
                 measured: 2
             })
         );
+        // A judged check is weighed by its last answer, whatever its trust
+        // column says: "does not hold" is a failing claim, "holds" is not.
+        assert_eq!(
+            dated([w(false, false, Verdict::Violated), holds]),
+            Some(Dated {
+                failing: 1,
+                measured: 2
+            })
+        );
+        assert_eq!(dated([w(false, false, Verdict::Holds), stale, holds]), None);
     }
 
     #[test]

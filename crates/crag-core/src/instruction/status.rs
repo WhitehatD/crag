@@ -89,9 +89,11 @@ impl Group {
 
 /// Judged is read first, then trust, then the verdict.
 ///
-/// A judged check's answers are reported, never measured, so the trust rule
-/// never raises it: read trust first and every judged check would sit in the
-/// unproven group and never show as judged.
+/// Trust says nothing about a judged check — crag never reads one, and a
+/// reported answer never raises trust. It is born `trusted` so the column
+/// does not lie, but a row an older engine wrote may still say `unproven`;
+/// reading judged first keeps every judged check out of the unproven group
+/// and its count.
 ///
 /// For every OTHER kind, trust is read before the verdict: an unproven
 /// check appears only in the unproven group, because a stale or violated
@@ -793,17 +795,29 @@ mod tests {
 
     #[test]
     fn a_judged_check_reaches_its_own_group_with_the_default_untrusted_state() {
-        // The realistic case, not the convenient one: nothing marks a
-        // judged check trusted (corroboration is scoped to file_contains
-        // alone), so every judged check is admitted with Trust::Unproven
-        // and stays there forever. Reading trust before judged made this
-        // group unreachable in practice — every judged check, answered or
-        // not, would read as unproven.
+        // A judged check is born trusted, but a ledger an older engine wrote
+        // holds judged rows stored unproven. Judged is read before trust, so
+        // those reach their own group too and never count as unproven.
         let e = entry(46, Verdict::Unproven, Trust::Unproven);
         assert!(matches!(
             group_of(&Entry { judged: true, ..e }),
             Group::Judged
         ));
+    }
+
+    #[test]
+    fn a_judged_line_never_counts_as_unproven_whatever_its_trust_column_says() {
+        let mut judged = entry(46, Verdict::Unproven, Trust::Unproven);
+        judged.judged = true;
+        judged.note = Some("never answered".into());
+        let out = render(
+            &[judged, entry(47, Verdict::Stale, Trust::Unproven)],
+            "20:52",
+            "abc1234",
+        );
+        assert!(out.contains(" · 1 unproven · 1 judged"), "{out}");
+        let unproven = &out[out.find("UNPROVEN").unwrap()..out.find("JUDGED").unwrap()];
+        assert!(!unproven.contains("line 46"), "{out}");
     }
 
     #[test]

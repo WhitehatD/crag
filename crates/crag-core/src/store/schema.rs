@@ -58,13 +58,22 @@ const MIGRATIONS: &[Migration] = &[
     (16, "no_acceptance", no_acceptance),
 ];
 
-/// No acceptance survives. `crag accept` once wrote a `corroborations` row
-/// with outcome `accepted` and set trust directly; both the command and the
-/// outcome are gone, so those rows are deleted. Trust is left as it is: a
-/// check that held in a measured reading is trusted by that reading, and one
-/// trusted only by acceptance keeps the trust it was given.
+/// No acceptance survives, and no judged check reads `unproven`.
+///
+/// `crag accept` once wrote a `corroborations` row with outcome `accepted`
+/// and set trust directly; both the command and the outcome are gone, so
+/// those rows are deleted. Trust is otherwise left as it is: a check that
+/// held in a measured reading is trusted by that reading, and one trusted
+/// only by acceptance keeps the trust it was given.
+///
+/// Every `judged` check is set `trusted`, the value it is now born with
+/// ([`crate::store::record::trust_at_birth`]): crag never reads one, so
+/// `unproven` said nothing true about it.
 fn no_acceptance(conn: &Connection) -> Result<()> {
-    conn.execute("DELETE FROM corroborations WHERE outcome = 'accepted'", [])?;
+    conn.execute_batch(
+        "DELETE FROM corroborations WHERE outcome = 'accepted';
+         UPDATE checks SET trust = 'trusted' WHERE kind = 'judged' AND trust != 'trusted';",
+    )?;
     Ok(())
 }
 
@@ -1618,8 +1627,8 @@ mod tests {
     fn the_trust_migration_trusts_what_a_measured_reading_ever_saw_hold() {
         let conn = version_four_with_history();
         let results = count(&conn, "SELECT COUNT(*) FROM check_results");
-        ensure(&conn).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), latest());
+        let before: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 < 16).collect();
+        migrate(&conn, &before).unwrap();
 
         assert_eq!(trust(&conn, 1), "trusted", "held once, gone since");
         assert_eq!(trust(&conn, 2), "unproven", "never held");
@@ -1628,6 +1637,9 @@ mod tests {
             "unproven",
             "a reported answer raises nothing"
         );
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), latest());
+        assert_eq!(trust(&conn, 3), "trusted", "v16: a judged check is trusted");
         assert_eq!(
             trust(&conn, 4),
             "trusted",
@@ -1806,7 +1818,7 @@ mod tests {
     }
 
     #[test]
-    fn the_no_acceptance_migration_deletes_acceptances_and_keeps_trust() {
+    fn the_no_acceptance_migration_deletes_acceptances_and_trusts_every_judged_check() {
         let conn = version_zero_ledger();
         let before: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 < 16).collect();
         migrate(&conn, &before).unwrap();
@@ -1814,7 +1826,9 @@ mod tests {
             r#"INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
                                  reads_json, trust, created_at, updated_at)
              VALUES (1, 1, 'l', 'a', 'f1', 'path', '{"path":"a"}', '[]', 'trusted', 't', 't'),
-                    (2, 1, 'l', 'b', 'f2', 'path', '{"path":"b"}', '[]', 'trusted', 't', 't');
+                    (2, 1, 'l', 'b', 'f2', 'path', '{"path":"b"}', '[]', 'trusted', 't', 't'),
+                    (3, 1, 'l', 'c', 'f3', 'judged', '{}', '["src/"]', 'unproven', 't', 't'),
+                    (4, 1, 'l', 'd', 'f4', 'path', '{"path":"d"}', '[]', 'unproven', 't', 't');
              INSERT INTO corroborations (check_id, outcome, commit_sha, found, at)
              VALUES (1, 'accepted', NULL, NULL, 't'),
                     (2, 'held_then', 'abc', NULL, 't');"#,
@@ -1830,11 +1844,13 @@ mod tests {
             0
         );
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM corroborations"), 1);
-        assert_eq!(
-            count(&conn, "SELECT COUNT(*) FROM checks WHERE trust = 'trusted'"),
-            2,
-            "trust is not touched"
-        );
+        let trust_of = |id: i64| -> String {
+            conn.query_row("SELECT trust FROM checks WHERE id = ?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(trust_of(1), "trusted", "an accepted check keeps its trust");
+        assert_eq!(trust_of(3), "trusted", "a judged check is never unproven");
+        assert_eq!(trust_of(4), "unproven", "a readable check is untouched");
     }
 
     #[test]
