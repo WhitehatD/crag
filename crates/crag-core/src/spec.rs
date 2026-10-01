@@ -237,21 +237,17 @@ impl Spec {
     }
 }
 
-/// The host of a URL, by the grammar and not by substring: the authority is
-/// what sits between `://` and the first `/`, `?` or `#`; userinfo before `@`
-/// is dropped; a bracketed IPv6 literal keeps its brackets; a trailing `:port`
-/// is dropped. `None` for a URL with no scheme or an empty host.
+/// The host of a URL, as the fetcher will see it: parsed by the same `url`
+/// crate `ureq` resolves with, so the host crag classifies and the host it
+/// connects to can never be two different strings (`http://evil.com\@127.0.0.1/`
+/// is `evil.com` to both). A bracketed IPv6 literal keeps its brackets.
+/// `None` for a URL with no scheme or an empty host.
 fn url_host(url: &str) -> Option<String> {
-    let (_, rest) = url.split_once("://")?;
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..end];
-    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = if hostport.starts_with('[') {
-        let close = hostport.find(']')?;
-        &hostport[..=close]
-    } else {
-        hostport.rsplit_once(':').map_or(hostport, |(h, _)| h)
-    };
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
@@ -412,7 +408,9 @@ mod tests {
             let p = spec(serde_json::json!({ "host": host, "port": 1 }));
             assert!(is_local_read(Kind::Port, &p), "port {host}");
             assert!(!is_remote_read(Kind::Port, &p), "port {host}");
-            let h = spec(serde_json::json!({ "url": format!("http://{host}:1/health") }));
+            // In a URL an IPv6 literal is only ever written bracketed.
+            let authority = if host == "::1" { "[::1]" } else { host };
+            let h = spec(serde_json::json!({ "url": format!("http://{authority}:1/health") }));
             assert!(is_local_read(Kind::Http, &h), "http {host}");
             assert!(!is_remote_read(Kind::Http, &h), "http {host}");
         }
@@ -475,9 +473,23 @@ mod tests {
             host("http://localhost@evil.com/").as_deref(),
             Some("evil.com")
         );
+        // A backslash ends the authority in an http URL, as the fetcher reads
+        // it; a hand-rolled scan that stopped only at `/ ? #` called this
+        // loopback.
+        assert_eq!(
+            host(r"http://evil.com\@127.0.0.1/").as_deref(),
+            Some("evil.com")
+        );
+        assert_eq!(
+            host("http://127.0.0.1:80@evil.com:81/").as_deref(),
+            Some("evil.com")
+        );
         // No scheme, no host: nothing to classify, and the read stays remote.
         assert_eq!(host("localhost:8786"), None);
-        assert_eq!(host("http:///path"), None);
+        // `http:///path` has an empty authority, which the WHATWG grammar
+        // repairs to host `path`; a scheme the fetcher never sends has no host.
+        assert_eq!(host("file:///etc/hosts"), None);
+        assert_eq!(host("ftp://127.0.0.1/"), None);
         let bare = spec(serde_json::json!({ "url": "localhost:8786/health" }));
         assert!(is_remote_read(Kind::Http, &bare));
         let none = spec(serde_json::json!({ "port": 1 }));

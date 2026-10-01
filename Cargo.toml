@@ -28,6 +28,7 @@ toml = "0.8"
 # correct only for a file crag exclusively owns.
 toml_edit = "0.22"
 ureq = { version = "2", features = ["tls", "json"], default-features = false }
+url = "2"
 axum = "0.7"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 
