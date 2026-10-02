@@ -12,7 +12,8 @@ use crate::reply::{canonical, Outcome, PreviousResult, State};
 /// time it was read. The two are independent: a file whose matching line was
 /// reworded is `changed` as a state and still `holds` as a verdict.
 ///
-/// These five are the only words a person is shown about a check.
+/// These six are the only words a person is shown about a check, and
+/// [`word`] is the one place that picks which of them a check is shown as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Holds,
@@ -24,8 +25,11 @@ pub enum Verdict {
     /// A prohibition whose forbidden thing is there, a session rule broken,
     /// or an answer that says the claim does not hold.
     Violated,
-    /// Nothing has been read yet on this device.
+    /// A check crag reads with no reading on this device yet — and, as the
+    /// word shown ([`word`]), one crag has never seen hold.
     Unproven,
+    /// A `judged` check the agent has not answered on this device.
+    Unanswered,
     /// The latest reading was `unreachable`: this device cannot look.
     NotHere,
 }
@@ -37,6 +41,7 @@ impl Verdict {
             Verdict::Stale => "stale",
             Verdict::Violated => "violated",
             Verdict::Unproven => "unproven",
+            Verdict::Unanswered => "unanswered",
             Verdict::NotHere => "not_here",
         }
     }
@@ -48,9 +53,38 @@ impl Verdict {
             "stale" => Verdict::Stale,
             "violated" => Verdict::Violated,
             "unproven" => Verdict::Unproven,
+            "unanswered" => Verdict::Unanswered,
             "not_here" => Verdict::NotHere,
             _ => return None,
         })
+    }
+}
+
+/// The one word crag shows for a check, wherever it shows it — the prompt
+/// hook, the session start, `recall`, `recall(check_id)`, the status block,
+/// `crag check` — and the word [`dated`] weighs. `verdict` is the latest
+/// reading's ([`verdict`]); `judged` whether the agent answers the check
+/// rather than crag reading it; `trusted` the check's stored trust.
+///
+/// * A `judged` check is shown by the agent's answer: `holds`, `violated`
+///   when the answer says it does not hold, `stale` when an answer that
+///   stated nothing changed, `unanswered` with no answer. Trust says nothing
+///   about it: crag never reads one.
+/// * Any other check crag has never seen hold is `unproven`, whatever its
+///   latest reading says: a stale or violated verdict from a reading crag
+///   has not established is not one crag is entitled to assert.
+/// * A trusted check is shown by its verdict.
+pub fn word(judged: bool, trusted: bool, verdict: Verdict) -> Verdict {
+    if judged {
+        return match verdict {
+            Verdict::Unproven | Verdict::Unanswered => Verdict::Unanswered,
+            v => v,
+        };
+    }
+    match verdict {
+        _ if !trusted => Verdict::Unproven,
+        Verdict::Unanswered => Verdict::Unproven,
+        v => v,
     }
 }
 
@@ -173,8 +207,8 @@ pub fn matches(
 /// | missing           | `stale`    | `holds`    |
 /// | unreachable       | `not_here` | `not_here` |
 ///
-/// `None` — nothing read on this device yet — is `unproven`: no reading, no
-/// verdict.
+/// `None` — nothing read on this device yet — is `unproven` for a check crag
+/// reads and `unanswered` for a `judged` one: no reading, no verdict.
 ///
 /// A `session` rule that did not hold is `violated`, never `stale`: its reply
 /// is about what an agent did, not about a target that may have been
@@ -192,7 +226,11 @@ pub fn verdict(
 ) -> Verdict {
     use crate::spec::Expect;
     let Some(latest) = latest else {
-        return Verdict::Unproven;
+        return if kind == crate::spec::Kind::Judged {
+            Verdict::Unanswered
+        } else {
+            Verdict::Unproven
+        };
     };
     let present = spec.expect() == Expect::Present;
     match latest.outcome {
@@ -553,12 +591,35 @@ mod tests {
     }
 
     #[test]
+    fn the_word_reads_kind_then_trust_then_verdict() {
+        use Verdict::*;
+        let (judged, path) = (true, false);
+        // A judged check: the agent's answer, whatever the trust column says.
+        for trusted in [true, false] {
+            assert_eq!(word(judged, trusted, Holds), Holds);
+            assert_eq!(word(judged, trusted, Violated), Violated);
+            assert_eq!(word(judged, trusted, Stale), Stale);
+            assert_eq!(word(judged, trusted, Unanswered), Unanswered);
+            assert_eq!(word(judged, trusted, Unproven), Unanswered);
+        }
+        // A check crag reads and never saw hold: unproven, whatever it read.
+        for v in [Holds, Stale, Violated, Unproven, NotHere] {
+            assert_eq!(word(path, false, v), Unproven, "{v:?}");
+        }
+        // A trusted one: its verdict.
+        for v in [Holds, Stale, Violated, Unproven, NotHere] {
+            assert_eq!(word(path, true, v), v);
+        }
+    }
+
+    #[test]
     fn a_verdict_parses_from_its_own_spelling() {
         for v in [
             Verdict::Holds,
             Verdict::Stale,
             Verdict::Violated,
             Verdict::Unproven,
+            Verdict::Unanswered,
             Verdict::NotHere,
         ] {
             assert_eq!(Verdict::parse(v.as_str()), Some(v));

@@ -17,8 +17,8 @@ pub const END: &str = "<!-- crag:end -->";
 /// THE-LOOP §3's trust: whether crag has established that a check reads
 /// the line it claims to. Distinct from the verdict — a check can be
 /// perfectly true about the world and still unproven as a reading of its
-/// line — and read FIRST, because §6 puts an unproven check in the unproven
-/// group whatever its state says.
+/// line — and read before the verdict ([`crate::verdict::word`]), because
+/// §6 puts an unproven check in the unproven group whatever it read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trust {
     Trusted,
@@ -44,74 +44,29 @@ pub struct Entry {
     pub check_id: i64,
     pub line: usize,
     pub claim: String,
+    /// The latest reading's verdict ([`crate::verdict::verdict`]); the word
+    /// the block shows is [`Entry::word`].
     pub verdict: Verdict,
     pub trust: Trust,
     /// Whether this check is answered by the agent rather than read by crag.
-    /// §6 gives those their own group regardless of verdict, because their
-    /// answer is the agent's and is reported as the agent's.
+    /// Its verdict is the agent's answer, and its line says so.
     pub judged: bool,
     /// What the read actually returned, for the groups that report it.
     pub found: Option<String>,
     /// The line printed beside the claim: a stale check's likely cause, an
-    /// unproven check's corroboration finding, a judged check's last answer.
+    /// unproven check's corroboration finding, a judged check's answer and
+    /// its date (`does not hold, answered by the agent 2026-10-01`).
     pub note: Option<String>,
     /// The conclusion the agent stated with its latest answer on this device:
     /// `Some` only for a judged check answered with `holds`.
     pub holds: Option<bool>,
 }
 
-/// The six destinations of §6's table. `Hidden` is not shown in the block —
-/// a check that holds is silent, which is what keeps the block short enough
-/// to read every session — but `explain` reports it like any other group,
-/// since asking about one specific check is never asking for the summary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Group {
-    Hidden,
-    Stale,
-    Violated,
-    Unproven,
-    Judged,
-    NotHere,
-}
-
-impl Group {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Group::Hidden => "holds",
-            Group::Stale => "stale",
-            Group::Violated => "violated",
-            Group::Unproven => "unproven",
-            Group::Judged => "judged",
-            Group::NotHere => "not_here",
-        }
-    }
-}
-
-/// Judged is read first, then trust, then the verdict.
-///
-/// Trust says nothing about a judged check — crag never reads one, and a
-/// reported answer never raises trust. It is born `trusted` so the column
-/// does not lie, but a row an older engine wrote may still say `unproven`;
-/// reading judged first keeps every judged check out of the unproven group
-/// and its count.
-///
-/// For every OTHER kind, trust is read before the verdict: an unproven
-/// check appears only in the unproven group, because a stale or violated
-/// verdict computed from a reading crag has not yet established is not a
-/// verdict crag is entitled to assert.
-pub fn group_of(e: &Entry) -> Group {
-    if e.judged {
-        return Group::Judged;
-    }
-    if e.trust == Trust::Unproven {
-        return Group::Unproven;
-    }
-    match e.verdict {
-        Verdict::Holds => Group::Hidden,
-        Verdict::Stale => Group::Stale,
-        Verdict::Violated => Group::Violated,
-        Verdict::NotHere => Group::NotHere,
-        Verdict::Unproven => Group::Unproven,
+impl Entry {
+    /// The word the block files this entry under ([`crate::verdict::word`]):
+    /// its group, or `holds` — not shown — for one that holds.
+    pub fn word(&self) -> Verdict {
+        crate::verdict::word(self.judged, self.trust == Trust::Trusted, self.verdict)
     }
 }
 
@@ -182,18 +137,18 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
     let mut stale = Vec::new();
     let mut violated = Vec::new();
     let mut unproven = Vec::new();
-    let mut judged = Vec::new();
+    let mut unanswered = Vec::new();
     let mut hidden = Vec::new();
     let mut away = Vec::new();
 
     for e in entries {
-        match group_of(e) {
-            Group::Hidden => hidden.push(e),
-            Group::Stale => stale.push(e),
-            Group::Violated => violated.push(e),
-            Group::Unproven => unproven.push(e),
-            Group::Judged => judged.push(e),
-            Group::NotHere => away.push(e),
+        match e.word() {
+            Verdict::Holds => hidden.push(e),
+            Verdict::Stale => stale.push(e),
+            Verdict::Violated => violated.push(e),
+            Verdict::Unproven => unproven.push(e),
+            Verdict::Unanswered => unanswered.push(e),
+            Verdict::NotHere => away.push(e),
         }
     }
 
@@ -207,14 +162,22 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
     };
     let rules = lines_in(&entries.iter().collect::<Vec<_>>());
     let holds = lines_in(&hidden);
+    let by_agent = lines_in(
+        &hidden
+            .iter()
+            .copied()
+            .filter(|e| e.judged)
+            .collect::<Vec<_>>(),
+    );
     let elsewhere = lines_in(&away);
     let uncheckable = coverage.uncheckable.len();
     let mut out = format!(
-        "crag · {rules} rules · {holds} hold · {} stale · {} violated · {} unproven · {} judged",
+        "crag · {rules} rules · {holds} hold ({by_agent} answered by the agent) · {} stale \
+         · {} violated · {} unproven · {} unanswered",
         lines_in(&stale),
         lines_in(&violated),
         lines_in(&unproven),
-        lines_in(&judged),
+        lines_in(&unanswered),
     );
     if uncheckable > 0 {
         out.push_str(&format!(" · {uncheckable} uncheckable"));
@@ -230,7 +193,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
     if stale.is_empty()
         && violated.is_empty()
         && unproven.is_empty()
-        && judged.is_empty()
+        && unanswered.is_empty()
         && uncheckable == 0
     {
         if elsewhere > 0 {
@@ -254,8 +217,11 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
     if !violated.is_empty() {
         out.push_str("\nVIOLATED — the rule stands; the repository or this session breaks it.\n");
         for e in &violated {
-            let found = e.found.as_deref().unwrap_or("it does not hold");
-            out.push_str(&format!("  line {:<4} {} — {found}\n", e.line, e.claim));
+            // A judged line says the agent's answer and its date; any other
+            // says what the read found.
+            let said = if e.judged { &e.note } else { &e.found };
+            let said = said.as_deref().unwrap_or("it does not hold");
+            out.push_str(&format!("  line {:<4} {} — {said}\n", e.line, e.claim));
         }
     }
     if !unproven.is_empty() {
@@ -267,11 +233,13 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
             }
         }
     }
-    if !judged.is_empty() {
-        out.push_str("\nJUDGED — last answered by the agent.\n");
-        for e in &judged {
-            let note = e.note.as_deref().unwrap_or("never answered");
-            out.push_str(&format!("  line {:<4} {} — {note}\n", e.line, e.claim));
+    if !unanswered.is_empty() {
+        out.push_str("\nUNANSWERED — only the agent can answer these, with report.\n");
+        for e in &unanswered {
+            out.push_str(&format!(
+                "  line {:<4} {} — never answered\n",
+                e.line, e.claim
+            ));
         }
     }
     if uncheckable > 0 {
@@ -558,15 +526,9 @@ fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry 
     let corroboration = &r.corroboration;
 
     let note = if judged {
-        Some(match &r.answered_at {
-            Some(at) => format!(
-                "{}, answered {}{}",
-                verdict.as_str(),
-                &at[..at.len().min(10)],
-                judged_conclusion(holds)
-            ),
-            None => "never answered".to_string(),
-        })
+        r.answered_at
+            .as_deref()
+            .map(|at| judged_note(verdict, &at[..at.len().min(10)]))
     } else if trust == Trust::Unproven {
         // §6: an unproven line says what Corroborate found when the rule was
         // written, when it found the rule did not hold then.
@@ -607,14 +569,16 @@ fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry 
     }
 }
 
-/// What a judged entry says after its answer date: the agent's stated
-/// conclusion, or nothing when its latest answer stated none.
-fn judged_conclusion(holds: Option<bool>) -> &'static str {
-    match holds {
-        Some(true) => " · holds",
-        Some(false) => " · does not hold",
-        None => "",
-    }
+/// What a judged entry says beside its claim: the agent's answer as its
+/// verdict reads it, and when it was given —
+/// `does not hold, answered by the agent 2026-10-01`.
+fn judged_note(verdict: Verdict, date: &str) -> String {
+    let said = match verdict {
+        Verdict::Holds => "holds",
+        Verdict::Violated => "does not hold",
+        _ => "its answer changed",
+    };
+    format!("{said}, answered by the agent {date}")
 }
 
 /// Write `contents` to `path` whole or not at all: into a temporary file in
@@ -727,8 +691,8 @@ mod tests {
         let entries = vec![entry(1, Verdict::Holds, Trust::Trusted)];
         assert_eq!(
             render_block(&entries, &coverage, "20:52", "abc1234"),
-            "crag · 1 rules · 1 hold · 0 stale · 0 violated · 0 unproven · 0 judged \
-             · 2 uncheckable · checked 20:52 · HEAD abc1234\n\
+            "crag · 1 rules · 1 hold (0 answered by the agent) · 0 stale · 0 violated \
+             · 0 unproven · 0 unanswered · 2 uncheckable · checked 20:52 · HEAD abc1234\n\
              \n\
              UNCHECKABLE — stated, but nothing crag can read answers it.\n  \
              line 4    - keep functions small — a matter of taste\n  \
@@ -749,8 +713,8 @@ mod tests {
         let entries = vec![entry(1, Verdict::Holds, Trust::Trusted)];
         assert_eq!(
             render_block(&entries, &coverage, "20:52", "abc1234"),
-            "crag · 1 rules · 1 hold · 0 stale · 0 violated · 0 unproven · 0 judged \
-             · checked 20:52 · HEAD abc1234\n\
+            "crag · 1 rules · 1 hold (0 answered by the agent) · 0 stale · 0 violated \
+             · 0 unproven · 0 unanswered · checked 20:52 · HEAD abc1234\n\
              2 section(s) edited since their checks were written — propose \"## Build\", \
              \"## Layout\"\n"
         );
@@ -783,41 +747,93 @@ mod tests {
         assert!(!out.contains("STALE"), "trust outranks the verdict");
     }
 
-    #[test]
-    fn a_judged_check_is_never_filed_as_stale() {
-        let mut e = entry(46, Verdict::Stale, Trust::Trusted);
-        e.judged = true;
-        e.note = Some("held, 6 days ago".into());
-        let out = render(&[e], "20:52", "abc1234");
-        assert!(out.contains("JUDGED"));
-        assert!(!out.contains("STALE"));
+    fn judged(line: usize, verdict: Verdict, trust: Trust, note: Option<&str>) -> Entry {
+        Entry {
+            judged: true,
+            note: note.map(str::to_string),
+            claim: format!("judged claim on line {line}"),
+            ..entry(line, verdict, trust)
+        }
     }
 
     #[test]
-    fn a_judged_check_reaches_its_own_group_with_the_default_untrusted_state() {
-        // A judged check is born trusted, but a ledger an older engine wrote
-        // holds judged rows stored unproven. Judged is read before trust, so
-        // those reach their own group too and never count as unproven.
-        let e = entry(46, Verdict::Unproven, Trust::Unproven);
-        assert!(matches!(
-            group_of(&Entry { judged: true, ..e }),
-            Group::Judged
-        ));
-    }
-
-    #[test]
-    fn a_judged_line_never_counts_as_unproven_whatever_its_trust_column_says() {
-        let mut judged = entry(46, Verdict::Unproven, Trust::Unproven);
-        judged.judged = true;
-        judged.note = Some("never answered".into());
+    fn a_judged_check_gets_the_groups_every_check_gets() {
         let out = render(
-            &[judged, entry(47, Verdict::Stale, Trust::Unproven)],
+            &[
+                judged(
+                    41,
+                    Verdict::Violated,
+                    Trust::Trusted,
+                    Some("does not hold, answered by the agent 2026-10-01"),
+                ),
+                judged(
+                    43,
+                    Verdict::Holds,
+                    Trust::Trusted,
+                    Some("holds, answered by the agent 2026-10-01"),
+                ),
+                judged(37, Verdict::Unanswered, Trust::Trusted, None),
+                entry(50, Verdict::Holds, Trust::Trusted),
+            ],
             "20:52",
             "abc1234",
         );
-        assert!(out.contains(" · 1 unproven · 1 judged"), "{out}");
-        let unproven = &out[out.find("UNPROVEN").unwrap()..out.find("JUDGED").unwrap()];
+        assert_eq!(
+            out,
+            "crag · 4 rules · 2 hold (1 answered by the agent) · 0 stale · 1 violated \
+             · 0 unproven · 1 unanswered · checked 20:52 · HEAD abc1234\n\
+             \n\
+             VIOLATED — the rule stands; the repository or this session breaks it.\n  \
+             line 41   judged claim on line 41 — does not hold, answered by the agent 2026-10-01\n\
+             \n\
+             UNANSWERED — only the agent can answer these, with report.\n  \
+             line 37   judged claim on line 37 — never answered\n"
+        );
+        assert!(!out.contains("JUDGED"), "{out}");
+    }
+
+    #[test]
+    fn a_judged_check_is_never_unproven_whatever_its_trust_column_says() {
+        // A judged check is born trusted, but a ledger an older engine wrote
+        // holds judged rows stored unproven. The word reads judged before
+        // trust, so those are filed by their answer, or as unanswered.
+        assert_eq!(
+            judged(46, Verdict::Unanswered, Trust::Unproven, None).word(),
+            Verdict::Unanswered
+        );
+        assert_eq!(
+            judged(46, Verdict::Violated, Trust::Unproven, None).word(),
+            Verdict::Violated
+        );
+        let out = render(
+            &[
+                judged(46, Verdict::Unanswered, Trust::Unproven, None),
+                entry(47, Verdict::Stale, Trust::Unproven),
+            ],
+            "20:52",
+            "abc1234",
+        );
+        assert!(out.contains(" · 1 unproven · 1 unanswered"), "{out}");
+        let unproven = &out[out.find("UNPROVEN").unwrap()..out.find("UNANSWERED").unwrap()];
         assert!(!unproven.contains("line 46"), "{out}");
+    }
+
+    #[test]
+    fn a_judged_answer_that_changed_without_saying_is_stale_with_its_date() {
+        let out = render(
+            &[judged(
+                12,
+                Verdict::Stale,
+                Trust::Trusted,
+                Some("its answer changed, answered by the agent 2026-10-01"),
+            )],
+            "20:52",
+            "abc1234",
+        );
+        assert!(
+            out.contains("STALE — no longer true. Fix the file.\n  1 its answer changed, answered by the agent 2026-10-01\n     lines 12 — do not rely on these\n"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1083,8 +1099,9 @@ block
         let store = crate::store::Store::open_readonly(&db).unwrap();
         let entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
         assert_eq!(entries[0].trust, Trust::Trusted);
-        assert_eq!(group_of(&entries[0]), Group::Hidden);
-        assert!(render(&entries, "20:52", "abc1234").starts_with("crag · 1 rules · 1 hold · "));
+        assert_eq!(entries[0].word(), Verdict::Holds);
+        assert!(render(&entries, "20:52", "abc1234")
+            .starts_with("crag · 1 rules · 1 hold (0 answered by the agent) · "));
     }
 
     #[test]
@@ -1228,42 +1245,47 @@ the daemon binds loopback only
     }
 
     #[test]
-    fn a_judged_answer_that_holds_says_so_after_its_date() {
+    fn a_judged_answer_that_holds_is_counted_as_answered_by_the_agent() {
         let (block, entries) = judged_block("judged-holds", Some(true));
         assert_eq!(entries[0].holds, Some(true));
-        assert_eq!(entries[0].verdict, Verdict::Holds);
-        let line = format!(
-            "  line 2    error messages are user-friendly — holds, answered {} · holds\n",
-            today()
+        assert_eq!(entries[0].word(), Verdict::Holds);
+        assert_eq!(
+            entries[0].note.as_deref(),
+            Some(format!("holds, answered by the agent {}", today()).as_str())
         );
-        assert!(block.contains(&line), "{block}");
-    }
-
-    #[test]
-    fn a_judged_answer_that_does_not_hold_says_so_and_reads_violated() {
-        let (block, entries) = judged_block("judged-not", Some(false));
-        assert_eq!(entries[0].verdict, Verdict::Violated);
-        let line = format!(
-            "  line 2    error messages are user-friendly — violated, answered {} · does not hold\n",
-            today()
-        );
-        assert!(block.contains(&line), "{block}");
-        assert!(block.contains("JUDGED"), "{block}");
         assert!(
-            !block.contains("\nVIOLATED"),
-            "a judged check stays in its own group: {block}"
+            block.starts_with("crag · 1 rules · 1 hold (1 answered by the agent) · 0 stale"),
+            "{block}"
+        );
+        assert_eq!(
+            block.lines().count(),
+            1,
+            "a holding answer is not listed: {block}"
         );
     }
 
     #[test]
-    fn a_judged_answer_without_holds_renders_as_before() {
+    fn a_judged_answer_that_does_not_hold_is_violated_with_its_date() {
+        let (block, entries) = judged_block("judged-not", Some(false));
+        assert_eq!(entries[0].word(), Verdict::Violated);
+        let line = format!(
+            "\nVIOLATED — the rule stands; the repository or this session breaks it.\n  \
+             line 2    error messages are user-friendly — does not hold, answered by the agent {}\n",
+            today()
+        );
+        assert!(block.contains(&line), "{block}");
+        assert!(!block.contains("holds,"), "the word is said once: {block}");
+    }
+
+    #[test]
+    fn a_judged_answer_without_holds_holds_until_it_changes() {
         let (block, entries) = judged_block("judged-none", None);
         assert_eq!(entries[0].holds, None);
-        let line = format!(
-            "  line 2    error messages are user-friendly — holds, answered {}\n",
-            today()
+        assert_eq!(entries[0].word(), Verdict::Holds);
+        assert!(
+            block.contains("1 hold (1 answered by the agent)"),
+            "{block}"
         );
-        assert!(block.contains(&line), "{block}");
     }
 
     #[test]

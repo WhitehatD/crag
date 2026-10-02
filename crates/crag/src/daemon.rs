@@ -2009,7 +2009,7 @@ fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
         Ok(e) => e,
         Err(e) => return fail(e).into_response(),
     };
-    let group = crag_core::instruction::status::group_of(&entry);
+    let group = entry.word();
     let site = match source.origin {
         crag_core::Origin::Repo => serde_json::json!({
             "path": source.path.unwrap_or_default(), "lines": line.unwrap_or_default()
@@ -3140,7 +3140,7 @@ mod tests {
         );
         let block = std::fs::read_to_string(&agents_md).unwrap();
         assert!(
-            block.contains("· 0 judged · 1 uncheckable · checked "),
+            block.contains("· 0 unanswered · 1 uncheckable · checked "),
             "{block}"
         );
         assert!(
@@ -4438,7 +4438,7 @@ crag · 0 rules
         let check_id = saved["accepted"][0].as_i64().unwrap();
 
         let before = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
-        assert_eq!(before["group"], "judged");
+        assert_eq!(before["group"], "unanswered", "{before}");
         assert!(
             before["found"].is_null(),
             "nobody has answered it yet: {before}"
@@ -4453,7 +4453,17 @@ crag · 0 rules
         assert!(reported["ok"].as_bool().unwrap(), "{reported}");
 
         let after = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
-        assert_eq!(after["group"], "judged", "still the agent's to answer");
+        assert_eq!(
+            after["group"], "holds",
+            "an answer with no conclusion holds: {after}"
+        );
+        assert!(
+            after["note"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("holds, answered by the agent "),
+            "{after}"
+        );
         assert!(
             after["found"]
                 .as_str()
@@ -4501,7 +4511,7 @@ crag · 0 rules
         let after = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert_eq!(after["verdict"], "violated", "{after}");
         assert_eq!(after["holds"], false, "{after}");
-        assert_eq!(after["group"], "judged", "{after}");
+        assert_eq!(after["group"], "violated", "{after}");
 
         let reported = post(
             &app,

@@ -46,11 +46,5 @@ tools: `save`, `recall`, `propose`, `report`, `retire`.
 - Never write an absolute local path into an instruction file or a doc; paths are repository-relative.
 
 <!-- crag:status -->
-crag · 34 rules · 30 hold · 0 stale · 0 violated · 0 unproven · 4 judged · checked 2026-10-01T23:20 · HEAD 31fc9f3
-
-JUDGED — last answered by the agent.
-  line 38   no test binds port 8786 — holds, answered 2026-10-01 · holds
-  line 40   one function answers in two places — holds, answered 2026-10-01 · holds
-  line 42   comments carry no incident stories — holds, answered 2026-10-01 · holds
-  line 44   agent commits carry a Co-Authored-By trailer — holds, answered 2026-10-01 · holds
+crag · 34 rules · 34 hold (4 answered by the agent) · 0 stale · 0 violated · 0 unproven · 0 unanswered · checked 2026-10-01T23:20 · HEAD 31fc9f3
 <!-- crag:end -->

@@ -9,7 +9,7 @@ line, where the agent reads it next session:
 
 ```markdown
 <!-- crag:status -->
-crag · 12 rules · 11 hold · 1 stale · 0 violated · 0 unproven · 0 judged · checked 2026-10-01T21:21 · HEAD 86d3bf2
+crag · 12 rules · 11 hold (0 answered by the agent) · 1 stale · 0 violated · 0 unproven · 0 unanswered · checked 2026-10-01T21:21 · HEAD 86d3bf2
 
 STALE — no longer true. Fix the file.
   1 gone, likely a1b2c3d "move config under etc/"

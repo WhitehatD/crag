@@ -924,7 +924,7 @@ mod tests {
         assert_eq!(got[0].command.as_deref(), Some("cargo test"));
         assert_eq!(
             (got[0].outcome, got[0].state, got[0].verdict),
-            (None, None, "unproven"),
+            (None, None, "unanswered"),
             "never answered: no reading at all"
         );
         assert!(got[0].reply.is_none());
