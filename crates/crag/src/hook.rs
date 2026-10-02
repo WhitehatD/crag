@@ -66,10 +66,22 @@ pub struct RepoContext {
 pub struct Standing {
     /// Innermost first, outermost last. Never empty.
     pub chain: Vec<RepoContext>,
+    /// The harness's id for this conversation, or [`UNKNOWN_SESSION`] when
+    /// the payload carried none.
     pub session_id: String,
 }
 
+/// The session id of a payload that carried none. Shared by every such
+/// payload on the machine, so nothing is ever recorded or recalled under it.
+const UNKNOWN_SESSION: &str = "unknown";
+
 impl Standing {
+    /// Whether the harness named this conversation. An unnamed one has no
+    /// working set of its own to speak of.
+    fn identified(&self) -> bool {
+        self.session_id != UNKNOWN_SESSION
+    }
+
     /// The repository a path here belongs to by default: the innermost.
     pub fn root(&self) -> &Path {
         &self.chain[0].root
@@ -156,12 +168,13 @@ fn try_standing(
         if siblings.is_empty() {
             return Ok(None);
         }
+        let session_id = incoming
+            .session_id
+            .clone()
+            .unwrap_or_else(|| UNKNOWN_SESSION.into());
         return Ok(Some(Standing {
-            chain: siblings,
-            session_id: incoming
-                .session_id
-                .clone()
-                .unwrap_or_else(|| "unknown".into()),
+            chain: touched_among(store, &session_id, siblings),
+            session_id,
         }));
     };
     loop {
@@ -199,8 +212,35 @@ fn try_standing(
         session_id: incoming
             .session_id
             .clone()
-            .unwrap_or_else(|| "unknown".into()),
+            .unwrap_or_else(|| UNKNOWN_SESSION.into()),
     }))
+}
+
+/// The `siblings` of a workspace directory this conversation is working in:
+/// those it touched in the last [`TOUCHED_RECENTLY_SECS`], else all of them.
+///
+/// A harness reports the directory a session was LAUNCHED from — Codex's
+/// `cwd` never follows a `cd` — so a session launched in a workspace that
+/// then works in one project would otherwise stand in every project under
+/// it, and recall from all of them. Touching a project is the evidence of
+/// where the work is; until there is some, the workspace is all there is to
+/// go on.
+fn touched_among(store: &Store, session_id: &str, siblings: Vec<RepoContext>) -> Vec<RepoContext> {
+    if session_id == UNKNOWN_SESSION {
+        return siblings;
+    }
+    let since = crag_core::store::record::utc_iso_seconds_ago(TOUCHED_RECENTLY_SECS);
+    let touched = touched_projects(store.conn(), session_id, &since).unwrap_or_default();
+    let working: Vec<RepoContext> = siblings
+        .iter()
+        .filter(|c| c.project.as_ref().is_some_and(|p| touched.contains(p)))
+        .cloned()
+        .collect();
+    if working.is_empty() {
+        siblings
+    } else {
+        working
+    }
 }
 
 /// Forward-slash, lower-case, no trailing slash — comparable across shells
@@ -1442,6 +1482,9 @@ const TOUCHED_RECENTLY_SECS: u64 = 60 * 60;
 /// [`TOUCHED_RECENTLY_SECS`] ([`touched_projects`]).
 fn recall_projects(conn: &rusqlite::Connection, here: &Standing) -> Result<Vec<String>> {
     let mut names: Vec<String> = here.projects().into_iter().map(str::to_string).collect();
+    if !here.identified() {
+        return Ok(names);
+    }
     let since = crag_core::store::record::utc_iso_seconds_ago(TOUCHED_RECENTLY_SECS);
     for p in touched_projects(conn, &here.session_id, &since)? {
         if !names.contains(&p) {
@@ -1974,15 +2017,23 @@ fn touch_of(
     let tool = incoming.tool.as_deref().unwrap_or("unknown").to_string();
     let mut touched = Vec::new();
 
-    // An MCP call (recall/save/report/retire) touches no file, so it
-    // never reaches the loop below — but Claude Code's PostToolUse payload
-    // for an MCP call carries the project it argued with directly, and that
-    // is the only signal a memory-only call into another project's ledger
-    // gives about which project it reached. No path to key on, so `path` is
+    // A crag MCP call (recall/save/report/retire) touches no file, so it
+    // never reaches the loop below — but the harness's PostToolUse payload
+    // for it carries the project it argued with directly, and that is the
+    // only signal a memory-only call into another project's ledger gives
+    // about which project it reached. No path to key on, so `path` is
     // recorded blank; every reader of this table already keys on `project`
     // alone (see `touched_projects`), never on path plus project together.
-    if incoming.touched.is_empty() {
-        if let Some(project) = &incoming.project {
+    //
+    // Only crag's own tools, and only a project crag knows: any other tool's
+    // `project` argument (a cloud project, a ticket board) says nothing about
+    // which project's memory this session is working in.
+    if incoming.touched.is_empty() && tool.starts_with(CRAG_TOOL_PREFIX) {
+        if let Some(project) = incoming
+            .project
+            .as_ref()
+            .filter(|p| known_projects(store).contains(p))
+        {
             touched.push(crag_core::read::tool_log::Touched {
                 project: Some(project.clone()),
                 path: String::new(),
@@ -2031,12 +2082,21 @@ fn touch_of(
         });
     }
 
+    // Rows under a session id the harness did not give would be shared by
+    // every such payload on the machine, and widen recall in a session that
+    // never touched them.
+    if !here.identified() {
+        touched.clear();
+    }
     crag_core::read::tool_log::Touch {
         session_id: here.session_id.clone(),
         call,
         touched,
     }
 }
+
+/// The prefix of every tool name crag's MCP server serves.
+const CRAG_TOOL_PREFIX: &str = "mcp__crag__";
 
 /// Hand `touch` to the daemon's `/touch`. [`Asked::Unreachable`] when no
 /// daemon answered at all — a refused or unreachable connection, or a daemon
@@ -3085,6 +3145,9 @@ mod tests {
         // An older daemon answers 404 for `/touch`: it recorded nothing, so
         // the hook does.
         let db = never_answered_ledger("touch-404");
+        // leyoda is a project crag knows: a call naming any other is not
+        // work anywhere.
+        note(&db, Some("leyoda"), "a leyoda story");
         let store = Store::open_readonly(&db).unwrap();
         let roots = DeviceRoots::load(None);
         let here = standing_for("crag");
@@ -3119,6 +3182,9 @@ mod tests {
         // payload for it carries the project it argued with — the only
         // signal that kind of call gives about where it reached.
         let db = never_answered_ledger("mcp-project");
+        // leyoda is a project crag knows: a call naming any other is not
+        // work anywhere.
+        note(&db, Some("leyoda"), "a leyoda story");
         let store = Store::open_readonly(&db).unwrap();
         let roots = DeviceRoots::load(None);
         let here = standing_for("crag");
@@ -3270,6 +3336,145 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    /// A Codex PostToolUse payload as its docs describe it, standing in `cwd`.
+    fn codex_payload(cwd: &Path, session: &str, tool: &str, input: serde_json::Value) -> Incoming {
+        harness::normalize(
+            Harness::Codex,
+            &serde_json::json!({
+                "session_id": session, "transcript_path": null,
+                "cwd": cwd.to_string_lossy(), "hook_event_name": "PostToolUse",
+                "model": "gpt-5-codex", "permission_mode": "default", "turn_id": "t1",
+                "tool_name": tool, "tool_use_id": "u1", "tool_input": input,
+                "tool_response": { "output": "" }
+            }),
+        )
+    }
+
+    #[test]
+    fn a_codex_session_in_a_repo_recalls_that_project_and_project_less_notes_only() {
+        let (db, workspace) = two_project_workspace("codex-scope");
+        note(
+            &db,
+            Some("leyoda"),
+            "Kustomize overlay for the VPS: Cilium network policy and the calendar slot",
+        );
+        let crag = note(
+            &db,
+            Some("crag"),
+            "crag hook review: the calendar slot for the Kustomize overlay review",
+        );
+        let shared = note(
+            &db,
+            None,
+            "global: the Kustomize calendar slot overlay is booked in UTC",
+        );
+        let store = Store::open_readonly(&db).unwrap();
+        let roots = DeviceRoots::load(None);
+        let cwd = workspace.join("crag");
+        let ask = "Kustomize overlay calendar slot";
+        let caller = crag_core::Session::default();
+
+        // A Codex prompt standing in the repository.
+        let at = |session: &str| {
+            let incoming = codex_payload(&cwd, session, "Bash", serde_json::json!({}));
+            standing(&incoming, &store, &roots).unwrap()
+        };
+        let here = at("codex-1");
+        assert_eq!(here.projects(), vec!["crag"]);
+        let out = prompt(&store, &here, &caller, Some(ask), &no_daemon()).unwrap();
+        assert!(out.contains(&format!("#{crag}")), "{out}");
+        assert!(out.contains(&format!("#{shared}")), "{out}");
+        assert!(!out.contains("Cilium"), "{out}");
+
+        // A tool that is not crag's, arguing `project: leyoda`, is not work
+        // in leyoda; neither is a crag call naming a project crag has never
+        // heard of.
+        for (tool, project) in [
+            ("mcp__cloud__deploy", "leyoda"),
+            ("mcp__crag__recall", "gcp-42"),
+        ] {
+            let call = codex_payload(
+                &cwd,
+                "codex-1",
+                tool,
+                serde_json::json!({ "project": project }),
+            );
+            post_tool(&db, &store, &roots, &here, &call, &no_daemon()).unwrap();
+        }
+        let out = prompt(&store, &here, &caller, Some(ask), &no_daemon()).unwrap();
+        assert!(!out.contains("Cilium"), "{out}");
+
+        // A payload with no session id shares the session "unknown" with
+        // every other such payload: it records no working set, and reads
+        // none — a row left under "unknown" by another window's edit of a
+        // leyoda file is not this session's.
+        let nameless = |tool: &str, input: serde_json::Value| {
+            let mut incoming = codex_payload(&cwd, "x", tool, input);
+            incoming.session_id = None;
+            incoming
+        };
+        let blind = standing(&nameless("Bash", serde_json::json!({})), &store, &roots).unwrap();
+        assert_eq!(blind.session_id, UNKNOWN_SESSION);
+        let call = nameless(
+            "mcp__crag__recall",
+            serde_json::json!({ "project": "leyoda" }),
+        );
+        post_tool(&db, &store, &roots, &blind, &call, &no_daemon()).unwrap();
+        touched_row(&db, UNKNOWN_SESSION, "leyoda", 60);
+        let rows: i64 = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM working_set WHERE session_id = 'unknown'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1, "only the planted row; the call stored none");
+        let out = prompt(&store, &blind, &caller, Some(ask), &no_daemon()).unwrap();
+        assert!(out.contains(&format!("#{crag}")), "{out}");
+        assert!(!out.contains("Cilium"), "{out}");
+
+        // A crag call that names a known project IS work there, for an hour.
+        let call = codex_payload(
+            &cwd,
+            "codex-1",
+            "mcp__crag__recall",
+            serde_json::json!({ "project": "leyoda" }),
+        );
+        post_tool(&db, &store, &roots, &here, &call, &no_daemon()).unwrap();
+        let out = prompt(&store, &here, &caller, Some(ask), &no_daemon()).unwrap();
+        assert!(out.contains("Cilium"), "{out}");
+    }
+
+    #[test]
+    fn a_session_launched_in_a_workspace_narrows_to_the_projects_it_touched() {
+        // Codex's cwd is where the session was launched and never follows a
+        // `cd`: launched in the workspace, working in crag.
+        let (db, workspace) = two_project_workspace("workspace-narrows");
+        let store = Store::open_readonly(&db).unwrap();
+        let roots = DeviceRoots::load(None);
+        let incoming = codex_payload(&workspace, "codex-2", "Bash", serde_json::json!({}));
+        let names = |store: &Store| {
+            let here = standing(&incoming, store, &roots).unwrap();
+            let mut p: Vec<String> = here.projects().into_iter().map(str::to_string).collect();
+            p.sort();
+            p
+        };
+        assert_eq!(names(&store), vec!["crag", "leyoda"], "no evidence yet");
+
+        touched_row(&db, "codex-2", "crag", 60);
+        assert_eq!(names(&store), vec!["crag"], "it works in crag");
+
+        // Stale evidence is no evidence; another session's is not this one's.
+        let (db, workspace) = two_project_workspace("workspace-stale");
+        touched_row(&db, "codex-2", "crag", 6 * 60 * 60);
+        touched_row(&db, "someone-else", "leyoda", 60);
+        let store = Store::open_readonly(&db).unwrap();
+        let incoming = codex_payload(&workspace, "codex-2", "Bash", serde_json::json!({}));
+        let here = standing(&incoming, &store, &roots).unwrap();
+        assert_eq!(here.projects().len(), 2);
     }
 
     #[test]
