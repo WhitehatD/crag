@@ -639,18 +639,18 @@ fn sweep_digest(db: &Path, store: &Store, here: &Standing, already: &[i64]) -> R
         .filter(|s| !already.contains(&s.delivery.check.id))
         .filter(|s| s.shown_at.as_deref().is_none_or(|at| *at < *quiet_since))
         .take(SWEEP_AT_START)
-        .map(|s| {
+        .filter_map(|s| {
             let c = &s.delivery.check;
-            let line = match c.kind {
-                crag_core::Kind::Judged => unanswered_line(c.id, &c.asks, c.command()),
-                _ => unproven_line(
-                    c.source_id,
-                    c.id,
-                    &c.asks,
-                    s.delivery.latest.as_ref().and_then(|l| l.found.as_deref()),
-                ),
-            };
-            (c.id, line)
+            let found = s.delivery.latest.as_ref().and_then(|l| l.found.as_deref());
+            let line = owed_line(
+                s.delivery.word(),
+                c.source_id,
+                c.id,
+                &c.asks,
+                found,
+                c.command(),
+            )?;
+            Some((c.id, line))
         })
         .collect();
     if listed.is_empty() {
@@ -919,11 +919,13 @@ fn reconcile_digest(
     if request.is_empty() {
         return Ok(broken);
     }
-    // A reading that moved and still holds is crag working, not news.
+    // A reading that moved and still holds is crag working, not news; one
+    // of a check crag never saw hold is not a finding (THE-LOOP §3) — it is
+    // listed to prove or kill instead.
     let news = reply.map(|r| {
         r.news
             .into_iter()
-            .filter(|n| n.verdict != "holds")
+            .filter(|n| NEWS.contains(&n.verdict.as_str()))
             .collect::<Vec<_>>()
     });
     let digest = match news {
@@ -1527,18 +1529,24 @@ fn check_line(verdict: &str, claim: &str, evidence: &Evidence) -> String {
     }
 }
 
-/// The line for a check whose latest reading does not hold, or `None` when
-/// it holds or has no reading. A question the agent answers renders as
-/// `judged`: `does not hold` when its answer says so, `its answer changed`
-/// when the answer moved and stated nothing.
+/// The word a delivered check is shown as — the daemon's
+/// ([`crag_core::verdict::word`]), read back. A word this build does not
+/// know reads as `unproven`.
+fn word_of(c: &DeliveredCheck) -> crag_core::verdict::Verdict {
+    crag_core::verdict::Verdict::parse(&c.verdict).unwrap_or(crag_core::verdict::Verdict::Unproven)
+}
+
+/// The line for a check whose word is news — `stale`, `violated` or
+/// `not_here` — or `None` for any other. A question the agent answers says
+/// what the agent said and when: `violated: <claim> — does not hold,
+/// answered by the agent 2026-10-01`.
 fn verdict_line(c: &DeliveredCheck) -> Option<String> {
-    if c.outcome.is_none() || !NEWS.contains(&c.verdict.as_str()) {
+    let word = word_of(c);
+    if !NEWS.contains(&word.as_str()) {
         return None;
     }
-    let said = answered_by_agent(c).then(|| match c.verdict.as_str() {
-        "violated" => "does not hold".to_string(),
-        _ => format!("its answer changed: {}", c.reply.as_deref().unwrap_or("")),
-    });
+    let said =
+        answered_by_agent(c).then(|| crag_core::verdict::agent_answer(word, c.ran_at.as_deref()));
     let evidence = Evidence {
         found: said
             .as_deref()
@@ -1547,8 +1555,7 @@ fn verdict_line(c: &DeliveredCheck) -> Option<String> {
         since: c.since.as_deref(),
         cause: c.cause.as_ref(),
     };
-    let verdict = if said.is_some() { "judged" } else { &c.verdict };
-    Some(check_line(verdict, &c.claim, &evidence))
+    Some(check_line(word.as_str(), &c.claim, &evidence))
 }
 
 /// One line for a note whose checks mostly no longer hold, or `None`:
@@ -1556,20 +1563,16 @@ fn verdict_line(c: &DeliveredCheck) -> Option<String> {
 /// `dated since <date>: N of M claims no longer hold — supersede it if you
 /// write a newer one`
 ///
-/// N of M as [`crag_core::verdict::dated`] decides it — the same function
-/// recall ranks a dated note lower by: M the note's trusted checks crag reads
-/// whose reading this device could take, N those `stale` or `violated`,
-/// dated when N is at least half of M. The date is the earliest `since`
-/// among the N, else the commit one stopped holding across.
+/// N of M as [`crag_core::verdict::dated`] decides it from the checks' words
+/// — the same function and the same words recall ranks a dated note lower
+/// by. The date is the earliest `since` among the N, else the commit one
+/// stopped holding across.
 fn dated_line(checks: &[DeliveredCheck]) -> Option<String> {
     let crag_core::verdict::Dated {
         failing: n,
-        measured: m,
-    } = crag_core::verdict::dated(checks.iter().map(weighed))?;
-    let failing: Vec<&DeliveredCheck> = checks
-        .iter()
-        .filter(|c| weighed(c).failing() == Some(true))
-        .collect();
+        counted: m,
+    } = crag_core::verdict::dated(checks.iter().map(word_of))?;
+    let failing: Vec<&DeliveredCheck> = checks.iter().filter(|c| failing_word(c)).collect();
     let since = failing
         .iter()
         .filter_map(|c| c.since.as_deref())
@@ -1590,18 +1593,18 @@ fn dated_line(checks: &[DeliveredCheck]) -> Option<String> {
     ))
 }
 
-/// A delivered check as [`crag_core::verdict::dated`] weighs it. A verdict
-/// word this build does not know is weighed as `unproven`, which never counts.
-fn weighed(c: &DeliveredCheck) -> crag_core::verdict::Weighed {
-    crag_core::verdict::Weighed {
-        trusted: c.trusted,
-        readable: !answered_by_agent(c),
-        verdict: crag_core::verdict::Verdict::parse(&c.verdict)
-            .unwrap_or(crag_core::verdict::Verdict::Unproven),
-    }
+/// Whether a check's word is one [`crag_core::verdict::dated`] counts as
+/// no longer holding.
+fn failing_word(c: &DeliveredCheck) -> bool {
+    use crag_core::verdict::Verdict;
+    matches!(
+        word_of(c),
+        Verdict::Stale | Verdict::Violated | Verdict::Unproven
+    )
 }
 
-/// The verdicts worth interrupting for. Everything else is crag working.
+/// The words worth interrupting for. Everything else is crag working, or
+/// owed by the agent ([`owed_line`]).
 const NEWS: [&str; 3] = ["stale", "violated", "not_here"];
 
 /// Whether the agent answers this check rather than crag reading it — a
@@ -1611,29 +1614,39 @@ fn answered_by_agent(c: &DeliveredCheck) -> bool {
 }
 
 /// The line for a check of note `source_id` that the agent must prove or
-/// kill, or `None` for one that needs nothing:
-///
-/// * a question only the agent answers, never answered —
-///   `unanswered: <claim> — answer with report(<id>, reply, holds) or retire(<id>)`,
-///   or, when its spec names a command, ``… — run `<command>` and report(<id>, reply, holds) or retire(<id>)``
-/// * a check crag reads that it never saw hold —
-///   `unproven: <claim> — <found> · fix the check (save source_id=<sid>, replaces=<id>) or retire(<id>)`
+/// kill ([`owed_line`]), or `None` for one that needs nothing.
 fn prove_or_kill(source_id: i64, c: &DeliveredCheck) -> Option<String> {
-    if answered_by_agent(c) {
-        return c
-            .outcome
-            .is_none()
-            .then(|| unanswered_line(c.check_id, &c.claim, c.command.as_deref()));
-    }
-    if c.trusted {
-        return None;
-    }
-    Some(unproven_line(
+    owed_line(
+        word_of(c),
         source_id,
         c.check_id,
         &c.claim,
         c.found.as_deref(),
-    ))
+        c.command.as_deref(),
+    )
+}
+
+/// The line for a check owed by the agent, by its word — the one shape the
+/// prompt hook and the session start both print — or `None` for any other
+/// word:
+///
+/// * `unanswered` — `unanswered: <claim> — answer with report(<id>, reply, holds) or retire(<id>)`,
+///   or, when its spec names a command, ``… — run `<command>` and report(<id>, reply, holds) or retire(<id>)``
+/// * `unproven` — `unproven: <claim> — <found> · fix the check (save source_id=<sid>, replaces=<id>) or retire(<id>)`
+fn owed_line(
+    word: crag_core::verdict::Verdict,
+    source_id: i64,
+    check_id: i64,
+    claim: &str,
+    found: Option<&str>,
+    command: Option<&str>,
+) -> Option<String> {
+    use crag_core::verdict::Verdict;
+    match word {
+        Verdict::Unanswered => Some(unanswered_line(check_id, claim, command)),
+        Verdict::Unproven => Some(unproven_line(source_id, check_id, claim, found)),
+        _ => None,
+    }
 }
 
 /// The line for a check crag reads that it never saw hold; `found` is its
@@ -1721,21 +1734,17 @@ struct DeliveredCheck {
     check_id: i64,
     #[serde(default)]
     kind: String,
-    /// `holds`, `stale`, `violated`, `unproven` or `not_here`.
+    /// The word crag shows for the check ([`crag_core::verdict::word`]):
+    /// `holds`, `stale`, `violated`, `unproven`, `unanswered` or `not_here`.
     #[serde(default = "unproven")]
     verdict: String,
-    /// `found`, `missing` or `unreachable`; `None` when nothing has been
-    /// read or answered.
-    #[serde(default)]
-    outcome: Option<String>,
     #[serde(default)]
     reply: Option<String>,
+    /// When the latest reading was taken, or the agent's answer given.
+    #[serde(default)]
+    ran_at: Option<String>,
     #[serde(default)]
     claim: String,
-    /// Absent from a daemon that predates trust in delivery: read as
-    /// trusted, so such a daemon's checks render as they always did.
-    #[serde(default = "trusted_by_default")]
-    trusted: bool,
     #[serde(default)]
     found: Option<String>,
     /// The date the current run of readings that do not hold began.
@@ -1754,10 +1763,6 @@ struct DeliveredCheck {
 struct DeliveredCause {
     commit: String,
     subject: String,
-}
-
-fn trusted_by_default() -> bool {
-    true
 }
 
 fn unproven() -> String {
@@ -2379,7 +2384,7 @@ mod tests {
 
     #[test]
     fn a_recalled_judged_check_with_a_command_says_run_it_and_report() {
-        let mut c = check(4, "judged", "unproven", None, false, None);
+        let mut c = check(4, "judged", "unanswered", None);
         c.command = Some("cargo test".to_string());
         let out = remembered(&[note_with(vec![c])], true);
         assert_eq!(
@@ -2504,24 +2509,15 @@ mod tests {
         assert_eq!(due(&every_two, None, false), None, "an unparsed date");
     }
 
-    /// A delivered check: `verdict` of its latest reading, `outcome` `None`
-    /// for one never read or answered.
-    fn check(
-        id: i64,
-        kind: &str,
-        verdict: &str,
-        outcome: Option<&str>,
-        trusted: bool,
-        found: Option<&str>,
-    ) -> DeliveredCheck {
+    /// A delivered check, shown as `word`.
+    fn check(id: i64, kind: &str, word: &str, found: Option<&str>) -> DeliveredCheck {
         DeliveredCheck {
             check_id: id,
             kind: kind.to_string(),
-            verdict: verdict.to_string(),
-            outcome: outcome.map(str::to_string),
+            verdict: word.to_string(),
             reply: Some("r".to_string()),
+            ran_at: None,
             claim: format!("claim {id}"),
-            trusted,
             found: found.map(str::to_string),
             since: None,
             cause: None,
@@ -2549,41 +2545,20 @@ mod tests {
     fn a_recalled_note_lists_what_to_prove_or_kill_with_the_ways_out() {
         let out = remembered(
             &[note_with(vec![
-                check(
-                    1,
-                    "file_contains",
-                    "holds",
-                    Some("found"),
-                    true,
-                    Some("found in a.rs: x"),
-                ),
-                check(
-                    2,
-                    "path",
-                    "stale",
-                    Some("missing"),
-                    true,
-                    Some("b/ does not exist"),
-                ),
+                check(1, "file_contains", "holds", Some("found in a.rs: x")),
+                check(2, "path", "stale", Some("b/ does not exist")),
                 check(
                     3,
                     "file_contains",
-                    "stale",
-                    Some("found"),
-                    false,
+                    "unproven",
                     Some(r#"not found in c.rs: "y""#),
                 ),
-                check(4, "judged", "unproven", None, false, None),
-                check(5, "judged", "holds", Some("found"), false, None),
-                check(6, "port", "unproven", None, false, None),
-                check(
-                    7,
-                    "path",
-                    "holds",
-                    Some("found"),
-                    true,
-                    Some("d/ is a directory"),
-                ),
+                check(4, "judged", "unanswered", None),
+                check(5, "judged", "holds", None),
+                check(6, "port", "unproven", None),
+                check(7, "path", "holds", Some("d/ is a directory")),
+                // Three of seven counted do not hold: not dated.
+                check(8, "path", "holds", Some("e/ is a directory")),
             ])],
             true,
         );
@@ -2599,17 +2574,10 @@ mod tests {
 
     #[test]
     fn at_most_three_checks_of_one_note_are_listed_to_prove_or_kill() {
+        // Five of eleven do not hold: not dated, so every sort is listed.
         let checks = (1..=5)
-            .map(|i| {
-                check(
-                    i,
-                    "path",
-                    "stale",
-                    Some("missing"),
-                    false,
-                    Some("x/ does not exist"),
-                )
-            })
+            .map(|i| check(i, "path", "unproven", Some("x/ does not exist")))
+            .chain((6..=11).map(|i| check(i, "path", "holds", None)))
             .collect();
         let out = remembered(&[note_with(checks)], true);
         assert_eq!(out.matches("unproven: ").count(), 3, "{out}");
@@ -2622,14 +2590,7 @@ mod tests {
 
     #[test]
     fn a_failing_check_line_names_what_was_found_since_when_and_the_commit() {
-        let mut c = check(
-            9,
-            "path",
-            "stale",
-            Some("missing"),
-            true,
-            Some("crates/x.rs does not exist"),
-        );
+        let mut c = check(9, "path", "stale", Some("crates/x.rs does not exist"));
         c.claim = "crates/x.rs holds the reader".into();
         c.since = Some("2026-09-30".into());
         c.cause = Some(DeliveredCause {
@@ -2641,29 +2602,27 @@ mod tests {
             "stale: crates/x.rs holds the reader — crates/x.rs does not exist · since \
              2026-09-30 · in 49a691e \"merge: one-direction file reader\""
         );
-        // A question the agent answered renders as judged.
-        let mut j = check(10, "judged", "violated", Some("found"), false, None);
+        // A question the agent answered is violated like any other check,
+        // and says it was the agent's answer.
+        let mut j = check(10, "judged", "violated", None);
         j.since = Some("2026-09-29".into());
+        j.ran_at = Some("2026-09-30T08:00:00+00:00".into());
         assert_eq!(
             verdict_line(&j).unwrap(),
-            "judged: claim 10 — does not hold · since 2026-09-29"
+            "violated: claim 10 — does not hold, answered by the agent 2026-09-30 · since \
+             2026-09-29"
         );
-        // A check that holds, or was never read, has no line.
-        assert!(verdict_line(&check(11, "path", "holds", Some("found"), true, None)).is_none());
-        assert!(verdict_line(&check(12, "path", "unproven", None, true, None)).is_none());
+        // A check that holds has no line, and one owed by the agent has
+        // its ways out instead.
+        assert!(verdict_line(&check(11, "path", "holds", None)).is_none());
+        assert!(verdict_line(&check(12, "path", "unproven", None)).is_none());
+        assert!(verdict_line(&check(13, "judged", "unanswered", None)).is_none());
     }
 
     #[test]
     fn a_note_whose_claims_mostly_no_longer_hold_is_dated_with_two_check_lines() {
         let stale = |id: i64, since: &str| {
-            let mut c = check(
-                id,
-                "path",
-                "stale",
-                Some("missing"),
-                true,
-                Some(&format!("d{id}/ does not exist")),
-            );
+            let mut c = check(id, "path", "stale", Some(&format!("d{id}/ does not exist")));
             c.since = Some(since.into());
             c
         };
@@ -2672,13 +2631,13 @@ mod tests {
                 stale(1, "2026-09-12"),
                 stale(2, "2026-09-03"),
                 stale(3, "2026-09-20"),
-                check(4, "path", "holds", Some("found"), true, None),
-                // Counts: the agent answered that it does not hold — a
-                // failing claim, whatever trust says. Does not count: a
-                // question never answered, a reading this device cannot take.
-                check(5, "judged", "violated", Some("found"), false, None),
-                check(7, "judged", "unproven", None, false, None),
-                check(6, "port", "not_here", Some("unreachable"), true, None),
+                check(4, "path", "holds", None),
+                // Counts: the agent answered that it does not hold. Does not
+                // count: a question never answered, a reading this device
+                // cannot take.
+                check(5, "judged", "violated", None),
+                check(7, "judged", "unanswered", None),
+                check(6, "port", "not_here", None),
             ])],
             true,
         );
@@ -2691,21 +2650,21 @@ mod tests {
         );
 
         // Half is enough; less than half is not.
-        let half = [
-            stale(1, "2026-09-12"),
-            check(2, "path", "holds", Some("found"), true, None),
-        ];
+        let half = [stale(1, "2026-09-12"), check(2, "path", "holds", None)];
         assert!(dated_line(&half).is_some());
         let less = [
             stale(1, "2026-09-12"),
-            check(2, "path", "holds", Some("found"), true, None),
-            check(3, "path", "holds", Some("found"), true, None),
+            check(2, "path", "holds", None),
+            check(3, "path", "holds", None),
         ];
         assert!(dated_line(&less).is_none());
-        // A claim crag never saw hold is not one that no longer holds.
-        let mut never = stale(1, "2026-09-12");
-        never.trusted = false;
-        assert!(dated_line(&[never]).is_none());
+        // A claim crag never saw hold counts as one that does not: it is
+        // `unproven` here and everywhere else, and the note is dated by it.
+        let never = [check(1, "path", "unproven", None)];
+        assert_eq!(
+            dated_line(&never).as_deref(),
+            Some("dated: 1 of 1 claims no longer hold — supersede it if you write a newer one")
+        );
     }
 
     /// A note under `project` with one `path` check crag reads, never seen
@@ -3878,5 +3837,137 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM tool_calls", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0, "the daemon may have written it; the hook does not");
+    }
+
+    /// POST `body` to `path` on the daemon's own router, in process.
+    async fn daemon_post(
+        app: &axum::Router,
+        path: &str,
+        body: serde_json::Value,
+    ) -> serde_json::Value {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn one_check_is_one_word_through_every_path() {
+        // The same check must be called the same thing by the prompt hook,
+        // the session start's list, a recall hit, recall(check_id) — which is
+        // the status block's own entry — and the `dated` of its note.
+        let dir = std::env::temp_dir().join(format!("crag-one-word-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        let subject = dir.join("subject.txt");
+        std::fs::write(&subject, "the daemon binds loopback only\n").unwrap();
+        let path = subject.to_string_lossy().replace('\\', "/");
+        let app = crate::daemon::build(db.clone(), None).unwrap();
+
+        let saved = daemon_post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "The daemon binds loopback only, on port 8786.",
+                "project": "crag",
+                "checks": [
+                    { "claim": "says 0.0.0.0", "kind": "file_contains",
+                      "spec": { "path": path, "pattern": "0.0.0.0" } },
+                    { "claim": "says loopback", "kind": "file_contains",
+                      "spec": { "path": path, "pattern": "loopback" } },
+                    { "claim": "the bind is reviewed", "kind": "judged", "spec": {},
+                      "reads": ["src/"] },
+                    { "claim": "the port is documented", "kind": "judged", "spec": {},
+                      "reads": ["docs/"] },
+                ]
+            }),
+        )
+        .await;
+        assert!(saved["ok"].as_bool().unwrap(), "{saved}");
+        let ids: Vec<i64> = saved["accepted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        let (born_failing, rotted, answered_no, never) = (ids[0], ids[1], ids[2], ids[3]);
+        // The held check rots; the agent says the review does not hold.
+        std::fs::write(&subject, "the daemon binds every interface\n").unwrap();
+        let reported = daemon_post(
+            &app,
+            "/report",
+            serde_json::json!({ "check_id": answered_no, "reply": "no review", "holds": false }),
+        )
+        .await;
+        assert!(reported["ok"].as_bool().unwrap(), "{reported}");
+
+        let want = [
+            (born_failing, "unproven"),
+            (rotted, "stale"),
+            (answered_no, "violated"),
+            (never, "unanswered"),
+        ];
+
+        // A recall hit, as the daemon delivers it — and as the prompt hook
+        // renders it.
+        let recalled = daemon_post(
+            &app,
+            "/recall",
+            serde_json::json!({ "query": "daemon binds loopback port", "project": "crag" }),
+        )
+        .await;
+        let hit = &recalled["hits"][0];
+        let delivered: Delivered = serde_json::from_value(hit.clone()).unwrap();
+        for (id, word) in want {
+            let c = delivered.checks.iter().find(|c| c.check_id == id).unwrap();
+            assert_eq!(c.verdict, word, "recall hit, check {id}");
+            let line = prove_or_kill(delivered.id, c)
+                .or_else(|| verdict_line(c))
+                .unwrap();
+            assert!(
+                line.starts_with(&format!("{word}: ")),
+                "prompt hook: {line}"
+            );
+
+            // recall(check_id): the status block's entry for the check.
+            let explained =
+                daemon_post(&app, "/recall", serde_json::json!({ "check_id": id })).await;
+            assert_eq!(explained["verdict"], word, "recall(check_id): {explained}");
+            assert!(
+                explained.get("group").is_none(),
+                "one word, not two: {explained}"
+            );
+        }
+
+        // The session start's list names the two the agent owes, by the
+        // same words, and nothing else.
+        let store = Store::open_readonly(&db).unwrap();
+        let swept = sweep_digest(&db, &store, &standing_for("crag"), &[]).unwrap();
+        assert!(swept.contains("  unproven: says 0.0.0.0 — "), "{swept}");
+        assert!(
+            swept.contains("  unanswered: the port is documented — "),
+            "{swept}"
+        );
+        assert!(
+            !swept.contains("says loopback") && !swept.contains("reviewed"),
+            "{swept}"
+        );
+
+        // Dated: three of three counted words do not hold. Recall's ranking,
+        // the hit and the prompt hook all say so.
+        assert_eq!(hit["dated"], true, "{hit}");
+        assert!(dated_line(&delivered.checks).unwrap().contains("3 of 3"));
+        let hits =
+            crag_core::recall(store.conn(), "daemon binds loopback port", Some("crag"), 3).unwrap();
+        assert!(hits[0].dated);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

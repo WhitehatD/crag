@@ -455,7 +455,7 @@ fn recallable(
     }
     let marks = vec!["?"; candidates.len()].join(",");
     let sql = format!(
-        "SELECT id, project, type, content, tags FROM insights
+        "SELECT id, project, type, content, tags, created_at FROM insights
           WHERE id IN ({marks})
             AND status = 'active'
             AND superseded_by IS NULL
@@ -479,15 +479,16 @@ fn recallable(
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows
         .into_iter()
-        .map(|(id, project, note_type, content, tags)| {
+        .map(|(id, project, note_type, content, tags, created_at)| {
             (
                 id,
-                recall::hit_of(query, id, project, note_type, content, tags),
+                recall::hit_of(query, id, project, note_type, content, tags, created_at),
             )
         })
         .collect())

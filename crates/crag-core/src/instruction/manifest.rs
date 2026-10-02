@@ -152,7 +152,7 @@ pub fn evaluate(root: &Path, manifest: &Manifest) -> Vec<Finding> {
                 line: at,
                 claim: e.claim.clone(),
                 kind: e.kind.clone(),
-                verdict: v.as_str(),
+                verdict: crate::verdict::word(false, e.trusted, v).as_str(),
                 trusted: e.trusted,
                 fails,
                 found: Some(result.gist(kind, &spec)),
@@ -351,7 +351,7 @@ mod tests {
         let mut e = entry("path", serde_json::json!({"path": "bin/crag.js"}));
         e.trusted = false;
         let found = evaluate(&root, &manifest(&root, vec![e]));
-        assert_eq!(found[0].verdict, "stale");
+        assert_eq!(found[0].verdict, "unproven", "the word every view shows");
         assert!(!found[0].fails);
     }
 

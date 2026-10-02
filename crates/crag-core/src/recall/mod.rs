@@ -326,6 +326,8 @@ pub struct Hit {
     /// record of the same project, when that is another, newer note. Such a
     /// note is ranked at half its score again.
     pub superseded_by_newer: Option<i64>,
+    /// When the note was written (`insights.created_at`), as stored.
+    pub created_at: Option<String>,
 }
 
 impl Hit {
@@ -395,26 +397,26 @@ pub fn recall(
 /// statements whatever the number of hits (at most [`STANDING_CAP`] are
 /// weighed; the rest are left unmarked).
 ///
-/// Dated is decided by [`crate::verdict::dated`] over each note's live
-/// trusted checks crag reads and its judged checks (weighed by their last
-/// answer, whatever the trust column says), each from the latest reading of
-/// its first lane —
-/// the lane a delivery shows on a device that has none of its own. Recall
-/// takes no device, and a check has one lane per device that read it.
+/// Dated is decided by [`crate::verdict::dated`] over the [`crate::verdict::word`]
+/// of each of a note's live checks, each from the latest reading of its
+/// first lane — the lane a delivery shows on a device that has none of its
+/// own. Recall takes no device, and a check has one lane per device that
+/// read it.
 pub(crate) fn standing(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
     let weighed_len = hits.len().min(STANDING_CAP);
     let hits = &mut hits[..weighed_len];
     if hits.is_empty() {
         return Ok(());
     }
-    use crate::verdict::{dated, verdict, Verdict, Weighed};
+    use crate::verdict::{dated, verdict, word, Verdict};
     use rusqlite::types::Value;
     use std::collections::HashMap;
 
     let ids: Vec<Value> = hits.iter().map(|h| Value::Integer(h.id)).collect();
     let marks = vec!["?"; ids.len()].join(",");
     let sql = format!(
-        "SELECT c.insight_id, c.kind, c.spec_json, r.outcome, r.reply, r.holds, r.state
+        "SELECT c.insight_id, c.kind, c.spec_json, r.outcome, r.reply, r.holds, r.state,
+                c.trust
            FROM checks c
            LEFT JOIN check_lanes l
              ON l.id = (SELECT MIN(id) FROM check_lanes WHERE check_id = c.id)
@@ -422,15 +424,11 @@ pub(crate) fn standing(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
              ON r.check_lane_id = l.id
             AND r.seq = (SELECT MAX(seq) FROM check_results WHERE check_lane_id = l.id)
           WHERE c.insight_id IN ({marks})
-            AND c.retired_at IS NULL
-            AND (c.trust = ?{n} OR c.kind = 'judged')",
-        n = ids.len() + 1
+            AND c.retired_at IS NULL"
     );
-    let mut args = ids.clone();
-    args.push(Value::Text(crate::store::record::TRUSTED.to_string()));
-    let mut weighed: HashMap<i64, Vec<Weighed>> = HashMap::new();
+    let mut words: HashMap<i64, Vec<Verdict>> = HashMap::new();
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+    let rows = stmt.query_map(rusqlite::params_from_iter(ids.clone()), |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
@@ -439,10 +437,11 @@ pub(crate) fn standing(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
             r.get::<_, Option<String>>(4)?,
             r.get::<_, Option<bool>>(5)?,
             r.get::<_, Option<String>>(6)?,
+            r.get::<_, String>(7)?,
         ))
     })?;
     for row in rows {
-        let (source, kind, spec, outcome, reply, holds, state) = row?;
+        let (source, kind, spec, outcome, reply, holds, state, trust) = row?;
         let (Some(kind), Ok(spec)) = (Kind::parse(&kind), Spec::parse(&spec)) else {
             continue;
         };
@@ -455,17 +454,14 @@ pub(crate) fn standing(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
                 holds,
             });
         let drift = state.as_deref().and_then(crate::reply::State::parse);
-        weighed.entry(source).or_default().push(Weighed {
-            trusted: true,
-            readable: kind.is_readable(),
-            verdict: match &reading {
-                Some(r) => verdict(kind, &spec, Some(r), drift),
-                None => Verdict::Unproven,
-            },
-        });
+        words.entry(source).or_default().push(word(
+            !kind.is_readable(),
+            trust == crate::store::record::TRUSTED,
+            verdict(kind, &spec, reading.as_ref(), drift),
+        ));
     }
     for h in hits.iter_mut() {
-        h.dated = weighed.remove(&h.id).is_some_and(|w| dated(w).is_some());
+        h.dated = words.remove(&h.id).is_some_and(|w| dated(w).is_some());
     }
 
     // The session records of every project the hits belong to, newest first.
@@ -585,7 +581,7 @@ pub(crate) fn ranked(
     // request became "search almost nothing" with no error anywhere.
     let project = project.filter(|p| !p.is_empty());
 
-    let sql = "SELECT i.id, i.project, i.type, i.content, i.tags, fts.rank
+    let sql = "SELECT i.id, i.project, i.type, i.content, i.tags, fts.rank, i.created_at
                  FROM insights_fts fts
                  JOIN insights i ON i.id = fts.rowid
                 WHERE insights_fts MATCH ?1
@@ -604,6 +600,7 @@ pub(crate) fn ranked(
             r.get::<_, String>(3)?,
             r.get::<_, Option<String>>(4)?,
             r.get::<_, f64>(5)?,
+            r.get::<_, Option<String>>(6)?,
         ))
     })?;
 
@@ -611,24 +608,27 @@ pub(crate) fn ranked(
     let total = terms.len();
     let mut scored: Vec<(Hit, f64)> = raw
         .into_iter()
-        .map(|(id, project, note_type, content, tags, rank)| {
-            let matched = coverage(&needles, &content, tags.as_deref());
-            let hit = Hit {
-                id,
-                project,
-                note_type,
-                content,
-                tags,
-                score: matched as f64 / total as f64,
-                matched,
-                terms: total,
-                similarity: None,
-                fused: None,
-                dated: false,
-                superseded_by_newer: None,
-            };
-            (hit, rank)
-        })
+        .map(
+            |(id, project, note_type, content, tags, rank, created_at)| {
+                let matched = coverage(&needles, &content, tags.as_deref());
+                let hit = Hit {
+                    id,
+                    project,
+                    note_type,
+                    content,
+                    tags,
+                    score: matched as f64 / total as f64,
+                    matched,
+                    terms: total,
+                    similarity: None,
+                    fused: None,
+                    dated: false,
+                    superseded_by_newer: None,
+                    created_at,
+                };
+                (hit, rank)
+            },
+        )
         .collect();
     // bm25 is NEGATIVE, more-negative is better: ascending breaks ties.
     scored.sort_by(|(a, ra), (b, rb)| b.score.total_cmp(&a.score).then(ra.total_cmp(rb)));
@@ -727,6 +727,7 @@ pub(crate) fn hit_of(
     note_type: String,
     content: String,
     tags: Option<String>,
+    created_at: Option<String>,
 ) -> Hit {
     let terms = query_terms(query);
     let needles: Vec<Vec<String>> = terms.iter().map(|t| tokens(t)).collect();
@@ -748,6 +749,7 @@ pub(crate) fn hit_of(
         fused: None,
         dated: false,
         superseded_by_newer: None,
+        created_at,
     }
 }
 
@@ -1255,20 +1257,24 @@ mod tests {
         trusted_reading(&conn, dated, true);
         let fresh = note(&conn, "The daemon binds loopback port 8786 too.", None);
         trusted_reading(&conn, fresh, true);
-        // Unproven and agent-answered checks do not count: this note stays
-        // undated though nothing on it holds.
-        let unweighed = note(&conn, "The daemon binds loopback port 8786 also.", None);
-        let never = trusted_reading(&conn, unweighed, false);
+        // A check crag never saw hold counts as not holding — it is
+        // `unproven` wherever it is shown — so this note is dated too.
+        let unproven = note(&conn, "The daemon binds loopback port 8786 also.", None);
+        let never = trusted_reading(&conn, unproven, false);
         conn.execute(
             "UPDATE checks SET trust = 'unproven' WHERE id = ?1",
             [never],
         )
         .unwrap();
+        trusted_reading(&conn, unproven, true);
 
         let hits = recall(&conn, "daemon loopback port", Some("crag"), 8).unwrap();
         let order: Vec<(i64, bool)> = hits.iter().map(|h| (h.id, h.dated)).collect();
-        assert_eq!(order[2], (dated, true), "{order:?}");
-        assert!(order[..2].contains(&(fresh, false)) && order[..2].contains(&(unweighed, false)));
+        assert_eq!(order[0], (fresh, false), "{order:?}");
+        assert!(
+            order[1..].contains(&(dated, true)) && order[1..].contains(&(unproven, true)),
+            "{order:?}"
+        );
         assert_eq!(hits[2].score, 1.0, "the score itself is not demoted");
         assert_eq!(hits[2].demotion(), 0.5);
     }

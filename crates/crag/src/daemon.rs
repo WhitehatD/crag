@@ -773,8 +773,9 @@ async fn save(
     .into_response()
 }
 
-/// Record the birth reading of a check just admitted, and return its verdict
-/// with — when that verdict is not `holds` — its `born_failing` entry:
+/// Record the birth reading of a check just admitted, and return the word it
+/// is shown as ([`crag_core::verdict::word`]) with — when that is not
+/// `holds` — its `born_failing` entry:
 /// `{check_id, claim, verdict, found, exits}`.
 fn birth_record(
     app: &Engine,
@@ -792,11 +793,22 @@ fn birth_record(
         reply: reading.reply.clone(),
         holds: None,
     };
-    let verdict = crag_core::reply::verdict(
-        check.kind,
-        &check.spec,
-        Some(&latest),
-        recorded.map(|r| r.state),
+    // The word every other view shows for this check: a check that did not
+    // hold at birth was never seen to hold, so it is `unproven` unless it is
+    // trusted at birth (a prohibition).
+    let verdict = crag_core::verdict::word(
+        !check.kind.is_readable(),
+        recorded
+            .as_ref()
+            .map_or(check.trust == crag_core::store::record::TRUSTED, |r| {
+                r.trusted
+            }),
+        crag_core::reply::verdict(
+            check.kind,
+            &check.spec,
+            Some(&latest),
+            recorded.as_ref().map(|r| r.state),
+        ),
     );
     let failing = (verdict != crag_core::reply::Verdict::Holds).then(|| {
         serde_json::json!({
@@ -927,12 +939,22 @@ async fn recall(
             &session,
         )
         .unwrap_or_default();
+        // `dated` is said from the words its checks are delivered with, so
+        // the hit and its checks never disagree; recall ranked it by the
+        // same rule over the readings it had before this refresh.
+        let dated = crag_core::verdict::dated(
+            checks
+                .iter()
+                .filter_map(|c| crag_core::reply::Verdict::parse(c.verdict)),
+        )
+        .is_some();
         let mut hit = serde_json::json!({
             "id": h.id, "project": h.project, "type": h.note_type,
             "content": h.content, "tags": h.tags, "score": h.score,
             "matched": h.matched, "terms": h.terms,
             "similarity": h.similarity, "fused": h.fused,
-            "dated": h.dated, "superseded_by_newer": h.superseded_by_newer,
+            "dated": dated, "superseded_by_newer": h.superseded_by_newer,
+            "created_at": h.created_at,
             "checks": checks,
         });
         // Only a note some section of which has been proposed carries
@@ -1191,7 +1213,12 @@ async fn reconcile(
                         news.push(serde_json::json!({
                             "check_id": check.id, "label": check.label,
                             "claim": check.asks,
-                            "verdict": recorded.verdict.as_str(),
+                            "verdict": crag_core::verdict::word(
+                                !check.kind.is_readable(),
+                                recorded.trusted,
+                                recorded.verdict,
+                            )
+                            .as_str(),
                             "outcome": recorded.outcome.as_str(),
                             "state": recorded.state.as_str(),
                             "found": recorded.found,
@@ -1949,9 +1976,10 @@ async fn propose(
     Json(reply).into_response()
 }
 
-/// THE-LOOP §5's `recall(check_id)`: one check's
-/// group, claim, site, what was found, and either the candidate cause or the
-/// corroboration result.
+/// THE-LOOP §5's `recall(check_id)`: one check's verdict — the word every
+/// other view shows for it ([`crag_core::verdict::word`]) — claim, site,
+/// what was found, and either the candidate cause or the corroboration
+/// result.
 fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
@@ -2009,7 +2037,6 @@ fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
         Ok(e) => e,
         Err(e) => return fail(e).into_response(),
     };
-    let group = entry.word();
     let site = match source.origin {
         crag_core::Origin::Repo => serde_json::json!({
             "path": source.path.unwrap_or_default(), "lines": line.unwrap_or_default()
@@ -2033,8 +2060,7 @@ fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
         "claim": check.asks,
         "kind": check.kind.as_str(),
         "spec": check.spec.0,
-        "group": group.as_str(),
-        "verdict": entry.verdict.as_str(),
+        "verdict": entry.word().as_str(),
         "holds": entry.holds,
         "site": site,
         "found": entry.found,
@@ -2354,14 +2380,14 @@ mod tests {
                 {
                     "check_id": ids[1],
                     "claim": "says 0.0.0.0",
-                    "verdict": "stale",
+                    "verdict": "unproven",
                     "found": format!("not found in {path}: \"0.0.0.0\""),
                     "exits": exits(ids[1]),
                 },
                 {
                     "check_id": ids[2],
                     "claim": "the old file is there",
-                    "verdict": "stale",
+                    "verdict": "unproven",
                     "found": format!("{missing} does not exist"),
                     "exits": exits(ids[2]),
                 },
@@ -2901,14 +2927,16 @@ mod tests {
         .await;
         assert!(resp["ok"].as_bool().unwrap(), "{resp}");
         let id = resp["admitted"][0]["check_id"].as_i64().unwrap();
-        assert_eq!(resp["admitted"][0]["verdict"], "stale");
+        // A check that did not hold at birth was never seen to hold: it is
+        // shown as `unproven`, and `found` says what the reading was.
+        assert_eq!(resp["admitted"][0]["verdict"], "unproven");
         assert!(resp.get("uncorroborated").is_none(), "{resp}");
         assert_eq!(
             resp["born_failing"],
             serde_json::json!([{
                 "check_id": id,
                 "claim": "AGENTS.md has a heading # Nowhere",
-                "verdict": "stale",
+                "verdict": "unproven",
                 "found": "not found in AGENTS.md: \"# Nowhere\"",
                 "exits": format!(
                     "fix the check: propose the section again with the check corrected \
@@ -3837,7 +3865,7 @@ mod tests {
         let failing = saved["born_failing"].as_array().unwrap();
         assert_eq!(failing.len(), 1, "only the other port: {saved}");
         assert_eq!(failing[0]["check_id"], ids[1]);
-        assert_eq!(failing[0]["verdict"], "not_here", "a socket, refused");
+        assert_eq!(failing[0]["verdict"], "unproven", "a socket, refused");
 
         let conn = rusqlite::Connection::open(&db).unwrap();
         let (outcome, reply, receipt): (String, String, String) = conn
@@ -4068,7 +4096,7 @@ mod tests {
         assert!(resp["ok"].as_bool().unwrap(), "{resp}");
         assert_eq!(resp["claim"], "the entry point is bin/tool.js");
         assert_eq!(
-            resp["group"], "holds",
+            resp["verdict"], "holds",
             "corroborated, and the target contains the pattern on its first reading"
         );
         assert_eq!(resp["site"]["path"], "AGENTS.md");
@@ -4153,7 +4181,7 @@ mod tests {
         let resp = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert!(resp["ok"].as_bool().unwrap(), "{resp}");
         assert_eq!(
-            resp["group"], "stale",
+            resp["verdict"], "stale",
             "trusted and Gone together read as stale"
         );
         assert_eq!(resp["corroboration"]["outcome"], "held_then");
@@ -4438,7 +4466,7 @@ crag · 0 rules
         let check_id = saved["accepted"][0].as_i64().unwrap();
 
         let before = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
-        assert_eq!(before["group"], "unanswered", "{before}");
+        assert_eq!(before["verdict"], "unanswered", "{before}");
         assert!(
             before["found"].is_null(),
             "nobody has answered it yet: {before}"
@@ -4454,7 +4482,7 @@ crag · 0 rules
 
         let after = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert_eq!(
-            after["group"], "holds",
+            after["verdict"], "holds",
             "an answer with no conclusion holds: {after}"
         );
         assert!(
@@ -4511,7 +4539,7 @@ crag · 0 rules
         let after = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert_eq!(after["verdict"], "violated", "{after}");
         assert_eq!(after["holds"], false, "{after}");
-        assert_eq!(after["group"], "violated", "{after}");
+        assert_eq!(after["verdict"], "violated", "{after}");
 
         let reported = post(
             &app,
@@ -4802,7 +4830,7 @@ crag · 0 rules
             .starts_with("1 of 1"));
 
         let explained = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
-        assert_eq!(explained["group"], "violated", "{explained}");
+        assert_eq!(explained["verdict"], "violated", "{explained}");
 
         // The same session starting again has nothing new to say about s1.
         let again = post(&app, "/reconcile", start).await;
@@ -4862,7 +4890,7 @@ crag · 0 rules
         assert!(got["ok"].as_bool().unwrap(), "{got}");
         assert_eq!(got["broken"][0]["check_id"], check_id, "{got}");
         let explained = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
-        assert_eq!(explained["group"], "violated", "{explained}");
+        assert_eq!(explained["verdict"], "violated", "{explained}");
 
         // Ending again (a resumed session ending a second time) is quiet.
         let again = post(&app, "/reconcile", end).await;
@@ -4997,7 +5025,7 @@ crag · 0 rules
         );
         assert!(elsewhere["rejected"].as_array().unwrap().is_empty());
         assert_eq!(
-            elsewhere["born_failing"][0]["verdict"], "not_here",
+            elsewhere["born_failing"][0]["verdict"], "unproven",
             "{elsewhere}"
         );
     }
@@ -5132,6 +5160,7 @@ crag · 0 rules
             fused: None,
             dated: false,
             superseded_by_newer: None,
+            created_at: None,
         }
     }
 

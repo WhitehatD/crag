@@ -230,9 +230,9 @@ pub struct Standing {
     pub check_id: i64,
     pub label: String,
     pub kind: &'static str,
-    /// `holds`, `stale`, `violated`, `unproven` or `not_here`, of the latest
-    /// reading shown ([`crate::verdict::verdict`]); `unproven` when there is
-    /// none.
+    /// The word crag shows for the check ([`crate::verdict::word`]) —
+    /// `holds`, `stale`, `violated`, `unproven`, `unanswered` or `not_here` —
+    /// of the latest reading shown and the check's trust.
     pub verdict: &'static str,
     /// The latest reading's outcome — `found`, `missing`, `unreachable` —
     /// or `None` when nothing has been read or answered.
@@ -431,7 +431,7 @@ fn standing_of(
         since,
         cause,
         command: check.command().map(str::to_string),
-        verdict: verdict.as_str(),
+        verdict: crate::verdict::word(!check.kind.is_readable(), trusted, verdict).as_str(),
         outcome,
         state,
         reply: reply.map(|r| {

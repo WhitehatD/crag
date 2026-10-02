@@ -528,7 +528,7 @@ fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry 
     let note = if judged {
         r.answered_at
             .as_deref()
-            .map(|at| judged_note(verdict, &at[..at.len().min(10)]))
+            .map(|at| crate::verdict::agent_answer(verdict, Some(at)))
     } else if trust == Trust::Unproven {
         // §6: an unproven line says what Corroborate found when the rule was
         // written, when it found the rule did not hold then.
@@ -567,18 +567,6 @@ fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry 
         note,
         holds,
     }
-}
-
-/// What a judged entry says beside its claim: the agent's answer as its
-/// verdict reads it, and when it was given —
-/// `does not hold, answered by the agent 2026-10-01`.
-fn judged_note(verdict: Verdict, date: &str) -> String {
-    let said = match verdict {
-        Verdict::Holds => "holds",
-        Verdict::Violated => "does not hold",
-        _ => "its answer changed",
-    };
-    format!("{said}, answered by the agent {date}")
 }
 
 /// Write `contents` to `path` whole or not at all: into a temporary file in

@@ -109,6 +109,28 @@ pub struct Delivery {
     pub latest: Option<Latest>,
 }
 
+impl Delivery {
+    /// The word crag shows for this check ([`crate::verdict::word`]), from
+    /// its latest reading in the lane it is shown from and its trust.
+    pub fn word(&self) -> crate::verdict::Verdict {
+        let latest = self.latest.as_ref().map(|l| PreviousResult {
+            outcome: l.outcome,
+            reply: l.reply.clone(),
+            holds: l.holds,
+        });
+        crate::verdict::word(
+            !self.check.kind.is_readable(),
+            self.check.trust == record::TRUSTED,
+            crate::verdict::verdict(
+                self.check.kind,
+                &self.check.spec,
+                latest.as_ref(),
+                self.latest.as_ref().and_then(|l| l.state),
+            ),
+        )
+    }
+}
+
 /// The latest result in one lane, as delivered beside its check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Latest {
