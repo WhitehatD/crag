@@ -587,7 +587,8 @@ fn repos_to_reconcile(store: &Store, here: &Standing) -> Result<Vec<Reconciled>>
 }
 
 /// What moved since this checkout was last looked at, which questions might
-/// care, and how the previous session kept its rules.
+/// care, and how the previous session kept its rules — then, last, the
+/// housekeeping the agent owes ([`housekeeping`]).
 fn session_start(
     db: &Path,
     store: &Store,
@@ -605,40 +606,71 @@ fn session_start(
         ended: false,
     });
     let mut out = reconcile_digest(store, here, caller, session.as_ref())?;
-    let asked = questions(store, here)?;
-    out.push_str(&questions_text(&asked));
-    let already: Vec<i64> = asked.iter().map(|(id, _)| *id).collect();
-    out.push_str(&sweep_digest(db, store, here, &already)?);
+    out.push_str(&housekeeping(db, store, here)?);
     Ok(out)
 }
 
-/// The most checks a session start lists to prove or kill.
-const SWEEP_AT_START: usize = 5;
+/// The most lines a session start's housekeeping list prints.
+const HOUSEKEEPING_AT_START: usize = 5;
+
+/// The heading the housekeeping list is printed under.
+const HOUSEKEEPING: &str = "crag housekeeping (not your task):";
+
+/// What the agent owes this session's projects, as ONE list printed after
+/// everything else a session start says: the questions owed an answer
+/// ([`questions`]) first, then the checks to prove or kill ([`sweep_lines`]),
+/// no check twice, at most [`HOUSEKEEPING_AT_START`] lines in all, each with
+/// its ways out:
+///
+/// ```text
+/// crag housekeeping (not your task):
+///   unanswered: <claim> — answer with report(<id>, reply, holds) or retire(<id>)
+///   due: <claim> — <why> · answer with report(<id>, reply, holds) or retire(<id>)
+///   unproven: <claim> — <found> · fix the check (save source_id=<sid>, replaces=<id>) or retire(<id>)
+/// ```
+///
+/// Empty when nothing is owed.
+fn housekeeping(db: &Path, store: &Store, here: &Standing) -> Result<String> {
+    let mut listed: Vec<(i64, String)> = questions(store, here)?;
+    listed.truncate(HOUSEKEEPING_AT_START);
+    let already: Vec<i64> = listed.iter().map(|(id, _)| *id).collect();
+    let room = HOUSEKEEPING_AT_START - listed.len();
+    listed.extend(sweep_lines(db, store, here, &already, room)?);
+    if listed.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = format!("{HOUSEKEEPING}\n");
+    for (_, line) in listed {
+        out.push_str(&format!("  {line}\n"));
+    }
+    Ok(out)
+}
 
 /// Days a check listed by a session start's sweep is not listed again.
 const SWEEP_QUIET_DAYS: u64 = 7;
 
 /// The checks of the projects being stood in that need proving or killing
 /// ([`Store::sweep`]) — the ones a recall rarely delivers otherwise — oldest
-/// first, at most [`SWEEP_AT_START`], none listed by a session start in the
-/// last [`SWEEP_QUIET_DAYS`] days and none `already` asked above it:
-///
-/// ```text
-/// crag: N check(s) of this project need proving or killing (K shown):
-///   unproven: <claim> — <found> · fix the check (save source_id=<sid>, replaces=<id>) or retire(<id>)
-///   unanswered: <claim> — answer with report(<id>, reply, holds) or retire(<id>)
-/// ```
-///
-/// N counts every check that needs it, K those listed. Each listed check is
-/// stamped in `sweep_shown`. Empty when nothing is listed.
-fn sweep_digest(db: &Path, store: &Store, here: &Standing, already: &[i64]) -> Result<String> {
+/// first, at most `room`, none listed by a session start in the last
+/// [`SWEEP_QUIET_DAYS`] days and none `already` listed, each as its
+/// [`owed_line`] with its check id. Each one returned is stamped in
+/// `sweep_shown`, so the next ones come next time.
+fn sweep_lines(
+    db: &Path,
+    store: &Store,
+    here: &Standing,
+    already: &[i64],
+    room: usize,
+) -> Result<Vec<(i64, String)>> {
+    if room == 0 {
+        return Ok(Vec::new());
+    }
     let all = store.sweep(&here.projects())?;
     let quiet_since = crag_core::store::record::utc_iso_days_ago(SWEEP_QUIET_DAYS);
     let listed: Vec<(i64, String)> = all
         .iter()
         .filter(|s| !already.contains(&s.delivery.check.id))
         .filter(|s| s.shown_at.as_deref().is_none_or(|at| *at < *quiet_since))
-        .take(SWEEP_AT_START)
         .filter_map(|s| {
             let c = &s.delivery.check;
             let found = s.delivery.latest.as_ref().and_then(|l| l.found.as_deref());
@@ -652,9 +684,10 @@ fn sweep_digest(db: &Path, store: &Store, here: &Standing, already: &[i64]) -> R
             )?;
             Some((c.id, line))
         })
+        .take(room)
         .collect();
     if listed.is_empty() {
-        return Ok(String::new());
+        return Ok(listed);
     }
     let conn = rusqlite::Connection::open(db)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -666,15 +699,7 @@ fn sweep_digest(db: &Path, store: &Store, here: &Standing, already: &[i64]) -> R
             rusqlite::params![id, now],
         )?;
     }
-    let mut out = format!(
-        "crag: {} check(s) of this project need proving or killing ({} shown):\n",
-        all.len(),
-        listed.len()
-    );
-    for (_, line) in listed {
-        out.push_str(&format!("  {line}\n"));
-    }
-    Ok(out)
+    Ok(listed)
 }
 
 /// The session a reconcile answers `session` checks for.
@@ -1001,11 +1026,12 @@ fn broken_rules_digest(broken: &[(i64, String, String)]) -> String {
 /// that are owed an answer now: never answered, or answered before and due
 /// again because what they read changed or their cadence elapsed.
 ///
-/// Delivered at session start and never per prompt (THE-LOOP §4), at most
-/// [`QUESTIONS_AT_START`] of them, each with its ways out. Only a question
-/// hanging off a note of a project the agent is standing in is delivered.
-/// Never-answered questions come first, oldest first. Each line comes with
-/// its check id, so the sweep after it does not list the same check twice.
+/// Delivered at session start, in its housekeeping list ([`housekeeping`]),
+/// and never per prompt (THE-LOOP §4), at most [`QUESTIONS_AT_START`] of
+/// them, each with its ways out. Only a question hanging off a note of a
+/// project the agent is standing in is delivered. Never-answered questions
+/// come first, oldest first. Each line comes with its check id, so the sweep
+/// after it does not list the same check twice.
 fn questions(store: &Store, here: &Standing) -> Result<Vec<(i64, String)>> {
     let projects = here.projects();
     let now = std::time::SystemTime::now();
@@ -1064,15 +1090,13 @@ fn questions(store: &Store, here: &Standing) -> Result<Vec<(i64, String)>> {
     Ok(lines.take(QUESTIONS_AT_START).collect())
 }
 
-/// [`questions`]' text: one `crag: <line>` per question.
-fn questions_text(asked: &[(i64, String)]) -> String {
-    asked.iter().map(|(_, l)| format!("crag: {l}\n")).collect()
-}
-
-/// [`questions`] as session start prints them.
+/// [`questions`], one line each.
 #[cfg(test)]
 fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
-    Ok(questions_text(&questions(store, here)?))
+    Ok(questions(store, here)?
+        .into_iter()
+        .map(|(_, l)| format!("{l}\n"))
+        .collect())
 }
 
 /// How many questions a session start delivers.
@@ -2403,7 +2427,7 @@ mod tests {
         assert_eq!(
             out,
             format!(
-                "crag: unanswered: does the fix hold in production? — answer with \
+                "unanswered: does the fix hold in production? — answer with \
                  report({id}, reply, holds) or retire({id})\n"
             )
         );
@@ -2430,7 +2454,7 @@ mod tests {
         assert_eq!(
             out,
             format!(
-                "crag: unanswered: the suite passes — run `cargo test --workspace` and \
+                "unanswered: the suite passes — run `cargo test --workspace` and \
                  report({id}, reply, holds) or retire({id})\n"
             )
         );
@@ -2498,7 +2522,7 @@ mod tests {
             .enumerate()
             .map(|(i, id)| {
                 format!(
-                    "crag: unanswered: question {i}? — answer with report({id}, reply, holds) \
+                    "unanswered: question {i}? — answer with report({id}, reply, holds) \
                      or retire({id})\n"
                 )
             })
@@ -2554,7 +2578,7 @@ mod tests {
         assert_eq!(
             out,
             format!(
-                "crag: due: is the error copy friendly? — last answered 8 days ago · answer \
+                "due: is the error copy friendly? — last answered 8 days ago · answer \
                  with report({id}, reply, holds) or retire({id})\n"
             )
         );
@@ -2775,9 +2799,15 @@ mod tests {
         (saved, id)
     }
 
+    /// The sweep's lines with room for five, two-space indented as the
+    /// housekeeping list prints them.
     fn sweep_of(db: &Path, project: &str, already: &[i64]) -> String {
         let store = Store::open_readonly(db).unwrap();
-        sweep_digest(db, &store, &standing_for(project), already).unwrap()
+        sweep_lines(db, &store, &standing_for(project), already, 5)
+            .unwrap()
+            .into_iter()
+            .map(|(_, l)| format!("  {l}\n"))
+            .collect()
     }
 
     #[test]
@@ -2796,8 +2826,7 @@ mod tests {
                  replaces={id}) or retire({id})\n"
             )
         };
-        let mut want =
-            "crag: 6 check(s) of this project need proving or killing (5 shown):\n".to_string();
+        let mut want = String::new();
         for (i, c) in checks.iter().enumerate() {
             want.push_str(&unproven(*c, &format!("p{i}")));
         }
@@ -2808,13 +2837,7 @@ mod tests {
         assert_eq!(out, want);
 
         // Shown: within the week only the one not listed is listed.
-        assert_eq!(
-            sweep_of(&db, "crag", &[]),
-            format!(
-                "crag: 6 check(s) of this project need proving or killing (1 shown):\n{}",
-                unproven(late, "p5")
-            )
-        );
+        assert_eq!(sweep_of(&db, "crag", &[]), unproven(late, "p5"));
         assert_eq!(sweep_of(&db, "crag", &[]), "", "everything was shown");
 
         // A week on, they come back, oldest first.
@@ -2825,7 +2848,49 @@ mod tests {
                 [crag_core::store::record::utc_iso_days_ago(8)],
             )
             .unwrap();
-        assert!(sweep_of(&db, "crag", &[]).contains("(5 shown)"));
+        assert_eq!(sweep_of(&db, "crag", &[]).lines().count(), 5);
+    }
+
+    #[test]
+    fn housekeeping_is_one_list_of_five_with_no_check_twice_under_its_own_heading() {
+        let db = never_answered_ledger("housekeeping");
+        // Four questions nobody answered — each of which the sweep would
+        // also list — and three checks never seen to hold.
+        let asked: Vec<i64> = (0..4)
+            .map(|i| author_unanswered_check(&db, Some("crag"), &format!("question {i}?")))
+            .collect();
+        let unproven: Vec<(i64, i64)> = (0..3)
+            .map(|i| author_unproven_check(&db, "crag", &format!("p{i}")))
+            .collect();
+        let store = Store::open_readonly(&db).unwrap();
+        let out = housekeeping(&db, &store, &standing_for("crag")).unwrap();
+
+        let question = |i: usize| {
+            let id = asked[i];
+            format!(
+                "  unanswered: question {i}? — answer with report({id}, reply, holds) or \
+                 retire({id})\n"
+            )
+        };
+        let (sid, id) = unproven[0];
+        let want = format!(
+            "crag housekeeping (not your task):\n{}{}{}{}  unproven: p0 — not read yet · fix \
+             the check (save source_id={sid}, replaces={id}) or retire({id})\n",
+            question(0),
+            question(1),
+            question(2),
+            question(3),
+        );
+        assert_eq!(out, want);
+        assert_eq!(out.lines().count(), 1 + HOUSEKEEPING_AT_START);
+
+        // Nothing owed: nothing printed, not even the heading.
+        let empty = never_answered_ledger("housekeeping-empty");
+        let store = Store::open_readonly(&empty).unwrap();
+        assert_eq!(
+            housekeeping(&empty, &store, &standing_for("crag")).unwrap(),
+            ""
+        );
     }
 
     #[test]
@@ -4055,7 +4120,7 @@ mod tests {
         // The session start's list names the two the agent owes, by the
         // same words, and nothing else.
         let store = Store::open_readonly(&db).unwrap();
-        let swept = sweep_digest(&db, &store, &standing_for("crag"), &[]).unwrap();
+        let swept = housekeeping(&db, &store, &standing_for("crag")).unwrap();
         assert!(swept.contains("  unproven: says 0.0.0.0 — "), "{swept}");
         assert!(
             swept.contains("  unanswered: the port is documented — "),
