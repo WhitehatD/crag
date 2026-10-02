@@ -18,6 +18,7 @@ pub mod manifest;
 pub mod propose;
 pub mod section;
 pub mod site;
+pub mod statement;
 pub mod status;
 
 use crate::instruction::section::Section;
