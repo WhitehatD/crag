@@ -303,7 +303,8 @@ pub struct Standing {
     /// Where the target of a failing file reading went.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub whereabouts: Option<crate::read::whereabouts::Whereabouts>,
-    /// How much of its statement the check covers; `None` on this branch.
+    /// How much of its statement the check covers ([`covers_of`]); `None`
+    /// when its verdict never said.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub covers: Option<crate::verdict::Covers>,
 }
@@ -593,7 +594,7 @@ fn standing_of(
         reads: crate::spec::read_of(check.kind, &check.spec),
         late: false,
         whereabouts,
-        covers: None,
+        covers: covers_of(check),
         verdict: crate::verdict::word(!check.kind.is_readable(), trusted, verdict).as_str(),
         outcome,
         state,
@@ -607,6 +608,22 @@ fn standing_of(
         }),
         ran_at,
     }
+}
+
+/// How much of its statement `check` reads, as its verdict said
+/// (`checks.covers`): `full` and `existence` cover the whole statement,
+/// `partial` covers part of it and carries its gap. `None` for a check whose
+/// verdict never said.
+pub fn covers_of(check: &Check) -> Option<crate::verdict::Covers> {
+    let covers = check.covers.as_deref()?;
+    let partial = covers == "partial";
+    Some(crate::verdict::Covers {
+        whole: !partial,
+        gap: check
+            .gap
+            .clone()
+            .filter(|g| partial && !g.trim().is_empty()),
+    })
 }
 
 /// The commit a stale claim stopped holding across, for a check that reads a

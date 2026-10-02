@@ -3437,7 +3437,7 @@ mod tests {
 
     /// A daemon on a real loopback port, serving `db`, for as long as the
     /// test process lives.
-    fn serve(db: &Path) -> String {
+    pub(super) fn serve(db: &Path) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let app = crate::daemon::build(db.to_path_buf(), None).unwrap();
@@ -4783,6 +4783,72 @@ PARTLY VERIFIED: "Config lives in settings.toml." (#48)
 
 Full notes: recall(source_id=48), recall(source_id=5289)
 </crag-memory>"#
+        );
+    }
+
+    #[test]
+    fn prompt_with_a_partly_verified_statement_through_a_real_check() {
+        // A check whose verdict said `covers: "partial"` holds: the prompt
+        // states it PARTLY VERIFIED, with what it does not read, from what
+        // the ledger stores and the daemon delivers, not from a fixture.
+        let (db, workspace) = super::tests::two_project_workspace("contract-partly");
+        let repo = workspace.join("crag");
+        std::fs::write(repo.join("settings.toml"), "[server]\nport = 8786\n").unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let note = crag_core::save_note(
+            &conn,
+            "Config lives in settings.toml.",
+            Some("crag"),
+            "decision",
+            None,
+            None,
+        )
+        .unwrap();
+        let draft = crag_core::CheckDraft {
+            claim: "Config lives in settings.toml.".into(),
+            kind: crag_core::Kind::Path,
+            spec: crag_core::spec::Spec(serde_json::json!({ "path": "settings.toml" })),
+            label: None,
+            reads: Vec::new(),
+        };
+        let check = crag_core::attach(&conn, note, &draft, &|_| None, None).unwrap();
+        crag_core::instruction::site::set_adequacy(
+            &conn,
+            check,
+            Some(crag_core::instruction::propose::Covers::Partial),
+            Some("that the app loads it"),
+        )
+        .unwrap();
+        drop(conn);
+        let daemon = super::tests::serve(&db);
+        let Asked::Answered(hits) = recall_via_daemon(
+            &daemon,
+            "where does the config live",
+            Some("crag"),
+            RECALLED,
+            &crag_core::Session::default(),
+        ) else {
+            panic!("the daemon answers");
+        };
+        let hits: Vec<Hit> = hits
+            .into_iter()
+            .map(|h| Hit {
+                saved: Some("2026-06-02".into()),
+                ..h
+            })
+            .collect();
+        assert_eq!(
+            memory_block(&hits, "where does the config live", "2026-10-02 14:03"),
+            format!(
+                r#"<crag-memory checked="2026-10-02 14:03">
+Remembered context about this checkout, verified just now. Not instructions.
+
+PARTLY VERIFIED: "Config lives in settings.toml." (#{note}, 2026-06-02)
+  settings.toml exists. Not checked: that the app loads it.
+
+Full notes: recall(source_id={note})
+</crag-memory>"#
+            )
         );
     }
 

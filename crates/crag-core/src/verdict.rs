@@ -262,9 +262,9 @@ pub fn statement_text(check: &crate::store::Check) -> &str {
     &check.asks
 }
 
-/// How much of its statement a check covers, when that is known. Nothing on
-/// this branch records it, so every check carries `None`; a holding check is
-/// shown as partly verified only when this says so.
+/// How much of its statement a check covers, when its verdict said
+/// (`checks.covers`, read by [`crate::store::ask::covers_of`]); a holding
+/// check is shown as partly verified only when this says so.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Covers {
     /// The check answers the whole statement.
@@ -310,8 +310,8 @@ impl Label {
 
 /// The label of a check shown as `word`, with what its check covers.
 /// `PartlyVerified` only when `covers` says the check reads less than the
-/// statement says; nothing records that on this branch, so a holding check
-/// is `Verified`.
+/// statement says (`covers: "partial"`); a holding check whose coverage was
+/// never stated is `Verified`.
 pub fn label(word: Verdict, covers: Option<&Covers>) -> Label {
     match word {
         Verdict::Holds if covers.is_some_and(|c| !c.whole) => Label::PartlyVerified,
