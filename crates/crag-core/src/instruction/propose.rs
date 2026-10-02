@@ -47,8 +47,9 @@ pub struct Proposed {
     pub kind: Kind,
     pub spec: Spec,
     pub expect: Expect,
-    /// The line this proposal came from, for `site` — never for identity.
-    pub line: usize,
+    /// The index of the statement this proposal came from, within its
+    /// section, for `site`; never for identity.
+    pub statement: usize,
     /// What a check crag cannot read itself depends on; carried to `attach`
     /// unchanged and never part of identity.
     pub reads: Vec<String>,
@@ -136,12 +137,12 @@ pub fn reconcile<H>(
     }
 }
 
-/// Why a line yields no check. THE-LOOP §6's Extract: a verdict with neither
-/// checks nor a rewrite names one of these, so a claim the agent could not
-/// check is recorded as such instead of reading like a heading.
+/// Why a statement yields no check. THE-LOOP §6's Extract: a verdict with
+/// neither checks nor a rewrite names one of these, so a claim the agent
+/// could not check is recorded as such instead of reading like nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineReason {
-    /// A heading, a blank, a fence — the line states nothing.
+    /// The statement states nothing ("Rules:", "See below.").
     Structural,
     /// An illustration ("e.g. src/foo.ts"), not a rule about the repository.
     Example,
@@ -172,18 +173,18 @@ impl LineReason {
     }
 }
 
-/// One line's answer, per THE-LOOP §6's Extract: checks (one or more), a
-/// reason it yields none, or ambiguous — a proposal to rewrite the line.
+/// One statement's answer, per THE-LOOP §6's Extract: checks (any number), a
+/// reason it yields none, or ambiguous, a proposal to rewrite it.
 /// `Unexplained` is a verdict that is none of these: no checks, no rewrite,
 /// and no reason crag accepts (absent, unknown, or `uncheckable` with no why).
-pub enum LineVerdict {
+pub enum Answer {
     Checks(usize),
     Reason(LineReason),
     Ambiguous,
     Unexplained,
 }
 
-impl LineVerdict {
+impl Answer {
     /// Classify one verdict from its parts. Checks win over a rewrite, and a
     /// rewrite over a reason; a reason is read only when neither is given.
     pub fn of(checks: usize, ambiguous: bool, reason: Option<&str>, why: Option<&str>) -> Self {
@@ -203,72 +204,129 @@ impl LineVerdict {
     }
 }
 
-/// Whether a line states nothing by its shape alone: blank, a markdown
-/// heading, a code-fence marker, or a bullet with no letters in it (`-`,
-/// `* * *`, `---`). crag gives such a line of a note the `structural` reason
-/// itself, so the agent answers only the lines that say something.
-pub fn is_structural(line: &str) -> bool {
-    let t = line.trim();
-    if t.is_empty() || crate::instruction::section::is_heading(t) {
-        return true;
-    }
-    if t.starts_with("```") || t.starts_with("~~~") {
-        return true;
-    }
-    let bullet = t.starts_with(['-', '*', '+']);
-    bullet && !t.chars().any(char::is_alphabetic)
-}
-
-/// The lines of `section` — absolute line numbers into `text` — that
-/// [`is_structural`] answers, ascending.
-pub fn structural_lines(section: &crate::instruction::section::Section, text: &str) -> Vec<usize> {
-    let all: Vec<&str> = text.lines().collect();
-    section
-        .lines
-        .iter()
-        .copied()
-        .filter(|&l| all.get(l - 1).is_some_and(|t| is_structural(t)))
-        .collect()
-}
-
-/// The structural lines of `section` that `given` has no verdict for — the
-/// ones crag answers `structural` itself. A line the agent answered keeps
-/// its answer, whatever it is.
-pub fn unanswered_structural(
-    section: &crate::instruction::section::Section,
-    text: &str,
-    given: &HashSet<usize>,
-) -> Vec<usize> {
-    structural_lines(section, text)
-        .into_iter()
-        .filter(|l| !given.contains(l))
-        .collect()
-}
-
-/// The lines whose verdict yields no check and says no accepted reason why.
-/// A section with any is refused whole, like one with a line missing.
-pub fn unexplained_lines(answered: &BTreeMap<usize, LineVerdict>) -> Vec<usize> {
+/// The statements whose verdict yields no check and says no accepted reason
+/// why. A section with any is refused whole, like one with a statement
+/// missing.
+pub fn unexplained(answered: &BTreeMap<usize, Answer>) -> Vec<usize> {
     answered
         .iter()
-        .filter(|(_, v)| matches!(v, LineVerdict::Unexplained))
-        .map(|(l, _)| *l)
+        .filter(|(_, v)| matches!(v, Answer::Unexplained))
+        .map(|(i, _)| *i)
         .collect()
 }
 
-/// THE-LOOP §6: "crag counts. A section of forty lines needs forty verdicts,
-/// or nothing is admitted and the reply names the `missing_lines`." The lines named come from
-/// [`crate::instruction::section::Section::lines`] — the lines an agent was actually
-/// shown after the status block was excised — never from `start_line..
-/// end_line`, which would demand a verdict on a line nobody was asked about.
-pub fn missing_lines(
-    section_lines: &[usize],
-    answered: &BTreeMap<usize, LineVerdict>,
-) -> Vec<usize> {
-    section_lines
-        .iter()
-        .copied()
-        .filter(|l| !answered.contains_key(l))
-        .collect()
+/// THE-LOOP §6: crag counts. A section of forty statements needs forty
+/// verdicts, or nothing is admitted and the reply names the missing
+/// statements by index.
+pub fn missing_statements(owed: usize, answered: &BTreeMap<usize, Answer>) -> Vec<usize> {
+    (0..owed).filter(|i| !answered.contains_key(i)).collect()
+}
+
+/// How much of its statement a verdict's checks read, as the agent states
+/// it at birth. A check reads an observation; it never proves a sentence,
+/// and the gap between the two is said here, once, by whoever wrote the
+/// checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Covers {
+    /// While every check holds, the statement is true: it cannot become
+    /// false while they all still hold.
+    Full,
+    /// The statement could become false while every check still holds; the
+    /// verdict names what the checks do not read.
+    Partial,
+    /// The statement asserts nothing beyond the thing existing (or, for a
+    /// prohibition, not existing).
+    Existence,
+}
+
+impl Covers {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "full" => Some(Self::Full),
+            "partial" => Some(Self::Partial),
+            "existence" => Some(Self::Existence),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Partial => "partial",
+            Self::Existence => "existence",
+        }
+    }
+}
+
+/// Whether a check of `kind` reads only that its target exists: a path, a
+/// port, or a git history with no pattern to search.
+pub fn is_existence_probe(kind: Kind, spec: &Spec) -> bool {
+    match kind {
+        Kind::Path | Kind::Port => true,
+        Kind::GitHistory => spec.non_empty("matches").is_none(),
+        _ => false,
+    }
+}
+
+/// Why a verdict's statement of adequacy is refused, or `None` when it
+/// stands. `checks` are the verdict's checks; a verdict with none states no
+/// adequacy and is never refused here.
+///
+/// `covers` is required with any check, and `partial` requires the gap. A
+/// verdict claiming `full` with only existence probes is refused: a file
+/// existing proves nothing about its contents. A verdict claiming
+/// `existence` with a check that reads more is refused too: it misdescribes
+/// its own checks.
+pub fn inadequate(
+    covers: Option<&str>,
+    gap: Option<&str>,
+    checks: &[(Kind, Spec)],
+) -> Option<String> {
+    if checks.is_empty() {
+        return None;
+    }
+    let Some(raw) = covers else {
+        return Some(
+            "covers is required with checks: \"full\", \"partial\" with the gap, or \
+             \"existence\""
+                .into(),
+        );
+    };
+    let Some(covers) = Covers::parse(raw) else {
+        return Some(format!(
+            "covers {raw:?} is not one of \"full\", \"partial\", \"existence\""
+        ));
+    };
+    let kinds = |pick: &dyn Fn(&(Kind, Spec)) -> bool| {
+        let mut names: Vec<&str> = Vec::new();
+        for c in checks.iter().filter(|c| pick(c)) {
+            if !names.contains(&c.0.as_str()) {
+                names.push(c.0.as_str());
+            }
+        }
+        names.join(", ")
+    };
+    match covers {
+        Covers::Partial if gap.is_none_or(|g| g.trim().is_empty()) => Some(
+            "covers \"partial\" needs the gap: one sentence naming what the checks do not read"
+                .into(),
+        ),
+        Covers::Full if checks.iter().all(|(k, s)| is_existence_probe(*k, s)) => Some(format!(
+            "{} only proves the thing exists. If the statement says nothing more, answer \
+             covers: \"existence\". Otherwise add a check that reads what it says \
+             (file_contains, config_key, http, judged with a command), or covers: \
+             \"partial\" with the gap.",
+            kinds(&|_| true)
+        )),
+        Covers::Existence if !checks.iter().all(|(k, s)| is_existence_probe(*k, s)) => {
+            Some(format!(
+                "covers \"existence\" says the checks read only that a thing exists, but {} \
+                 reads more: answer \"full\" or \"partial\"",
+                kinds(&|(k, s)| !is_existence_probe(*k, s))
+            ))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -278,25 +336,6 @@ mod tests {
 
     fn spec(json: &str) -> Spec {
         Spec::parse(json).unwrap()
-    }
-
-    #[test]
-    fn only_lines_that_state_nothing_by_their_shape_are_structural() {
-        for line in [
-            "", "   ", "# A", "### Deep", "```", "```rust", "~~~", "-", "---", "* * *", "+ 1.",
-        ] {
-            assert!(is_structural(line), "{line:?}");
-        }
-        for line in [
-            "#hashtag",
-            "- a bullet",
-            "* the cap is 3",
-            "plain prose",
-            "| a | b |",
-            "`x`",
-        ] {
-            assert!(!is_structural(line), "{line:?}");
-        }
     }
 
     #[test]
@@ -328,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn a_matched_proposal_is_kept_and_carries_its_new_line() {
+    fn a_matched_proposal_is_kept_and_carries_its_new_statement() {
         let s = spec(r#"{"path":"bin/x.js"}"#);
         let id = check_id(
             "the entry is bin/x.js",
@@ -345,14 +384,14 @@ mod tests {
             kind: Kind::FileContains,
             spec: s,
             expect: Expect::Present,
-            line: 90,
+            statement: 90,
             reads: Vec::new(),
             label: None,
         }];
         let out = reconcile(existing, vec![], proposed);
         assert_eq!(out.kept.len(), 1);
         assert_eq!(out.kept[0].0, 42);
-        assert_eq!(out.kept[0].1.line, 90);
+        assert_eq!(out.kept[0].1.statement, 90);
         assert!(out.admitted.is_empty());
         assert!(out.retired.is_empty());
     }
@@ -367,7 +406,7 @@ mod tests {
                 kind: Kind::FileContains,
                 spec: spec(r#"{"path":"x"}"#),
                 expect: Expect::Present,
-                line: 5,
+                statement: 5,
                 reads: Vec::new(),
                 label: None,
             }],
@@ -413,7 +452,7 @@ mod tests {
                 kind: Kind::FileContains,
                 spec: s,
                 expect: Expect::Present,
-                line: 200, // far from wherever it used to be
+                statement: 200, // far from wherever it used to be
                 reads: Vec::new(),
                 label: None,
             }],
@@ -442,7 +481,7 @@ mod tests {
                 kind: Kind::FileContains,
                 spec: s,
                 expect: Expect::Present,
-                line: 2,
+                statement: 2,
                 reads: Vec::new(),
                 label: None,
             }],
@@ -465,7 +504,7 @@ mod tests {
                     kind: Kind::FileContains,
                     spec: s.clone(),
                     expect: Expect::Present,
-                    line: 1,
+                    statement: 1,
                     reads: Vec::new(),
                     label: None,
                 },
@@ -474,7 +513,7 @@ mod tests {
                     kind: Kind::FileContains,
                     spec: s,
                     expect: Expect::Present,
-                    line: 40,
+                    statement: 40,
                     reads: Vec::new(),
                     label: None,
                 },
@@ -484,48 +523,111 @@ mod tests {
     }
 
     #[test]
-    fn a_full_section_has_no_missing_lines() {
+    fn a_full_section_has_no_missing_statements() {
         let mut answered = BTreeMap::new();
-        answered.insert(1, LineVerdict::Reason(LineReason::Structural));
-        answered.insert(2, LineVerdict::Checks(1));
-        answered.insert(3, LineVerdict::Ambiguous);
-        assert!(missing_lines(&[1, 2, 3], &answered).is_empty());
+        answered.insert(0, Answer::Reason(LineReason::Structural));
+        answered.insert(1, Answer::Checks(1));
+        answered.insert(2, Answer::Ambiguous);
+        assert!(missing_statements(3, &answered).is_empty());
     }
 
     #[test]
     fn a_partial_section_names_exactly_what_it_is_missing() {
         let mut answered = BTreeMap::new();
-        answered.insert(1, LineVerdict::Reason(LineReason::Structural));
-        // line 2 never answered
-        answered.insert(3, LineVerdict::Reason(LineReason::Structural));
-        assert_eq!(missing_lines(&[1, 2, 3], &answered), vec![2]);
+        answered.insert(0, Answer::Reason(LineReason::Structural));
+        answered.insert(2, Answer::Reason(LineReason::Structural));
+        assert_eq!(missing_statements(3, &answered), vec![1]);
     }
 
     #[test]
     fn a_checkless_verdict_needs_a_reason_and_uncheckable_needs_a_why() {
         let mut answered = BTreeMap::new();
-        answered.insert(1, LineVerdict::of(0, false, Some("structural"), None));
-        answered.insert(2, LineVerdict::of(0, false, None, None));
-        answered.insert(3, LineVerdict::of(0, false, Some("uncheckable"), None));
-        answered.insert(4, LineVerdict::of(0, false, Some("uncheckable"), Some(" ")));
-        answered.insert(
-            5,
-            LineVerdict::of(0, false, Some("uncheckable"), Some("taste")),
-        );
-        answered.insert(6, LineVerdict::of(0, false, Some("obvious"), None));
-        answered.insert(7, LineVerdict::of(0, true, None, None));
-        answered.insert(8, LineVerdict::of(2, false, None, None));
-        answered.insert(9, LineVerdict::of(0, false, Some("example"), None));
-        answered.insert(10, LineVerdict::of(0, false, Some("conditional"), None));
-        assert_eq!(unexplained_lines(&answered), vec![2, 3, 4, 6]);
+        answered.insert(1, Answer::of(0, false, Some("structural"), None));
+        answered.insert(2, Answer::of(0, false, None, None));
+        answered.insert(3, Answer::of(0, false, Some("uncheckable"), None));
+        answered.insert(4, Answer::of(0, false, Some("uncheckable"), Some(" ")));
+        answered.insert(5, Answer::of(0, false, Some("uncheckable"), Some("taste")));
+        answered.insert(6, Answer::of(0, false, Some("obvious"), None));
+        answered.insert(7, Answer::of(0, true, None, None));
+        answered.insert(8, Answer::of(2, false, None, None));
+        answered.insert(9, Answer::of(0, false, Some("example"), None));
+        answered.insert(10, Answer::of(0, false, Some("conditional"), None));
+        assert_eq!(unexplained(&answered), vec![2, 3, 4, 6]);
+    }
+
+    fn probe(kind: Kind, json: &str) -> (Kind, Spec) {
+        (kind, spec(json))
     }
 
     #[test]
-    fn a_line_the_section_excised_is_never_demanded() {
-        // The status block's own lines are not in `section.lines` at all —
-        // asking for a verdict on them would be asking about a line the
-        // agent was never shown.
-        let answered = BTreeMap::new();
-        assert!(missing_lines(&[], &answered).is_empty());
+    fn checks_with_no_covers_are_refused() {
+        let checks = [probe(Kind::FileContains, r#"{"path":"a","pattern":"x"}"#)];
+        let why = inadequate(None, None, &checks).unwrap();
+        assert!(why.contains("covers"), "{why}");
+        assert!(inadequate(Some("most"), None, &checks).is_some());
+        assert_eq!(
+            inadequate(None, None, &[]),
+            None,
+            "no checks, nothing to cover"
+        );
+    }
+
+    #[test]
+    fn partial_needs_the_gap_named() {
+        let checks = [probe(Kind::FileContains, r#"{"path":"a","pattern":"x"}"#)];
+        assert!(inadequate(Some("partial"), None, &checks)
+            .unwrap()
+            .contains("gap"));
+        assert!(inadequate(Some("partial"), Some("  "), &checks).is_some());
+        assert_eq!(
+            inadequate(Some("partial"), Some("that the app loads it"), &checks),
+            None
+        );
+    }
+
+    #[test]
+    fn existence_probes_alone_never_cover_a_statement_fully() {
+        let path = [probe(Kind::Path, r#"{"path":"settings.toml"}"#)];
+        assert_eq!(
+            inadequate(Some("full"), None, &path).unwrap(),
+            "path only proves the thing exists. If the statement says nothing more, \
+             answer covers: \"existence\". Otherwise add a check that reads what it says \
+             (file_contains, config_key, http, judged with a command), or covers: \
+             \"partial\" with the gap."
+        );
+        let probes = [
+            probe(Kind::Port, r#"{"host":"127.0.0.1","port":1}"#),
+            probe(Kind::GitHistory, r#"{"rev":"HEAD"}"#),
+        ];
+        assert!(inadequate(Some("full"), None, &probes)
+            .unwrap()
+            .starts_with("port, git_history only proves"));
+        assert_eq!(inadequate(Some("existence"), None, &path), None);
+        assert_eq!(
+            inadequate(Some("partial"), Some("what it holds"), &path),
+            None
+        );
+        // One check that reads contents is enough to claim full coverage.
+        let mixed = [
+            path[0].clone(),
+            probe(Kind::ConfigKey, r#"{"path":"settings.toml","key":"a.b"}"#),
+        ];
+        assert_eq!(inadequate(Some("full"), None, &mixed), None);
+        // A history search with a pattern reads more than existence.
+        let searched = [probe(
+            Kind::GitHistory,
+            r#"{"rev":"HEAD","matches":"feat"}"#,
+        )];
+        assert_eq!(inadequate(Some("full"), None, &searched), None);
+    }
+
+    #[test]
+    fn existence_with_a_check_that_reads_more_is_refused() {
+        let checks = [
+            probe(Kind::Path, r#"{"path":"a"}"#),
+            probe(Kind::FileContains, r#"{"path":"a","pattern":"x"}"#),
+        ];
+        let why = inadequate(Some("existence"), None, &checks).unwrap();
+        assert!(why.contains("file_contains"), "{why}");
     }
 }

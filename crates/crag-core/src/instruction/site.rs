@@ -2,19 +2,19 @@
 //! sections have been extracted.
 //!
 //! THE-LOOP §6's Admit: a check's site is a pointer, re-resolved on every
-//! extraction — never identity. A site is stored against the CONTENT of its section (the
-//! section's hash) plus the claim's offset among that section's lines, and
-//! the text of that line. Editing one section shifts every absolute line
-//! number below it, but the sections below still hash the same, so their
-//! sites keep resolving without anything being re-extracted.
+//! extraction, never identity. A site is stored against the CONTENT of its
+//! section (the section's hash) plus the statement's index among that
+//! section's statements, and the statement's text. Editing one section shifts
+//! every absolute line number below it, but the sections below still hash the
+//! same, so their sites keep resolving without anything being re-extracted.
 //!
-//! A check can be stated in more than one section. It stays live while any of
+//! A check can be stated in more than one place. It stays live while any of
 //! its sites remains, and retires only when a complete extraction of the file
 //! as it stands no longer states it anywhere.
 
-use crate::instruction::section::Section;
+use crate::instruction::section::{Section, Statement};
 use anyhow::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 
 /// One place a check's claim is stated.
@@ -22,87 +22,276 @@ use std::collections::{HashMap, HashSet};
 pub struct Site {
     pub check_id: i64,
     pub section_hash: String,
-    pub line_offset: usize,
-    pub line_text: String,
+    /// The statement's index within the section hashed `section_hash`.
+    /// `None` for a site carried over from a line-based ledger whose
+    /// statement could not be placed: it is found by its text alone.
+    pub statement_index: Option<usize>,
+    /// The statement's normalised text when it was extracted.
+    pub statement_text: String,
 }
 
 /// Every site of every live check on one note.
 pub fn sites_for_source(conn: &Connection, source_id: i64) -> Result<Vec<Site>> {
     let mut stmt = conn.prepare(
-        "SELECT s.check_id, s.section_hash, s.line_offset, s.line_text
+        "SELECT s.check_id, s.section_hash, s.statement_index, s.statement_text
            FROM check_sites s JOIN checks c ON c.id = s.check_id
           WHERE c.insight_id = ?1 AND c.retired_at IS NULL
-          ORDER BY s.check_id, s.section_hash, s.line_offset",
+          ORDER BY s.check_id, s.section_hash, s.statement_index",
     )?;
     let rows = stmt.query_map([source_id], |r| {
         Ok(Site {
             check_id: r.get(0)?,
             section_hash: r.get(1)?,
-            line_offset: r.get::<_, i64>(2)? as usize,
-            line_text: r.get(3)?,
+            statement_index: r.get::<_, Option<i64>>(2)?.map(|i| i as usize),
+            statement_text: r.get(3)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// Every line each check is stated on in the file as it stands, 1-based,
-/// ascending.
+/// The text of the statement `check_id` was extracted from, when it was
+/// placed on one: the first of its sites.
+pub fn statement_of(conn: &Connection, check_id: i64) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT statement_text FROM check_sites WHERE check_id = ?1
+              ORDER BY rowid LIMIT 1",
+            [check_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// A statement as it stands in the text now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    /// Its current line numbers, ascending.
+    pub lines: Vec<usize>,
+    pub text: String,
+}
+
+impl Placed {
+    fn of(s: &Statement) -> Self {
+        Self {
+            lines: s.lines.clone(),
+            text: s.text.clone(),
+        }
+    }
+
+    pub fn first_line(&self) -> usize {
+        self.lines.first().copied().unwrap_or(0)
+    }
+}
+
+/// Every statement each check is stated in, in the text as it stands,
+/// ordered by first line.
 ///
-/// A site whose section still hashes the same resolves exactly. A site whose
-/// section has changed since it was extracted falls back to the line whose
-/// text is identical to the text it was extracted from — an edit elsewhere in
-/// that section leaves the line itself findable. A check none of whose sites
-/// resolve either way is absent from the map: its line is no longer in the
-/// file.
-pub fn current_lines(sites: &[Site], sections: &[Section], text: &str) -> HashMap<i64, Vec<usize>> {
+/// A site whose section still hashes the same resolves exactly, by index. A
+/// site whose section has changed since it was extracted falls back to a
+/// statement with the same text in a section that is itself new or changed:
+/// an edit elsewhere in the section leaves the statement findable. A check
+/// none of whose sites resolve either way is absent from the map: its
+/// statement is no longer in the file ([`changed`] says where to look).
+pub fn current_statements(sites: &[Site], sections: &[Section]) -> HashMap<i64, Vec<Placed>> {
     let by_hash: HashMap<&str, &Section> = sections.iter().map(|s| (s.hash.as_str(), s)).collect();
     // A site whose section changed can only have moved into a section that
     // is itself new or changed. A section still hashing as it did when it was
-    // extracted states exactly what its own sites say, so an identical line
-    // there belongs to its own checks, never to one looking for its text.
+    // extracted states exactly what its own sites say, so an identical
+    // statement there belongs to its own checks, never to one looking for
+    // its text.
     let known: HashSet<&str> = sites.iter().map(|s| s.section_hash.as_str()).collect();
-    let owned: HashSet<usize> = sections
+    let owned: Vec<&Statement> = sections
         .iter()
         .filter(|s| !known.contains(s.hash.as_str()))
-        .flat_map(|s| s.lines.iter().copied())
+        .flat_map(|s| s.statements.iter())
         .collect();
-    let file_lines: Vec<&str> = text.lines().collect();
 
-    let mut out: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut out: HashMap<i64, Vec<Placed>> = HashMap::new();
     for site in sites {
-        let exact = by_hash
-            .get(site.section_hash.as_str())
-            .and_then(|s| s.lines.get(site.line_offset))
-            .copied();
-        let line = exact.or_else(|| {
-            if site.line_text.trim().is_empty() {
+        let want = site.statement_text.trim();
+        let own = by_hash.get(site.section_hash.as_str());
+        let exact = match (own, site.statement_index) {
+            (Some(s), Some(i)) => s.statements.get(i),
+            // A carried-over site with no index, in a section that has not
+            // changed: its statement is the one in that section saying it.
+            (Some(s), None) if !want.is_empty() => s
+                .statements
+                .iter()
+                .find(|st| st.text == want)
+                .or_else(|| s.statements.iter().find(|st| st.text.contains(want))),
+            _ => None,
+        };
+        let found = exact.or_else(|| {
+            if want.is_empty() || own.is_some() {
                 return None;
             }
-            file_lines
+            owned
                 .iter()
-                .enumerate()
-                .find(|(i, l)| owned.contains(&(i + 1)) && l.trim() == site.line_text.trim())
-                .map(|(i, _)| i + 1)
+                .copied()
+                .find(|st| st.text == want)
+                .or_else(|| {
+                    site.statement_index
+                        .is_none()
+                        .then(|| owned.iter().copied().find(|st| st.text.contains(want)))
+                        .flatten()
+                })
         });
-        if let Some(line) = line {
-            out.entry(site.check_id).or_default().push(line);
+        if let Some(st) = found {
+            out.entry(site.check_id).or_default().push(Placed::of(st));
         }
     }
-    for lines in out.values_mut() {
-        lines.sort_unstable();
-        lines.dedup();
+    for placed in out.values_mut() {
+        placed.sort_by(|a, b| a.lines.cmp(&b.lines));
+        placed.dedup();
     }
     out
 }
 
-/// Replace every site the note's checks hold in `section` with `stated` —
-/// the (check, absolute line) pairs this extraction of the section produced —
-/// and record the section as extracted.
+/// Every line each check is stated on, from [`current_statements`]: each
+/// statement's lines, ascending.
+pub fn current_lines(sites: &[Site], sections: &[Section]) -> HashMap<i64, Vec<usize>> {
+    current_statements(sites, sections)
+        .into_iter()
+        .map(|(id, placed)| {
+            let mut lines: Vec<usize> = placed.into_iter().flat_map(|p| p.lines).collect();
+            lines.sort_unstable();
+            lines.dedup();
+            (id, lines)
+        })
+        .collect()
+}
+
+/// Where a check whose statement is no longer found should be proposed
+/// again: the heading of the section that now holds what it was extracted
+/// from, and that section's first line (0 when no section of the file can be
+/// named).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Changed {
+    pub heading: String,
+    pub line: usize,
+}
+
+/// The checks that have a site but whose statement [`current_statements`]
+/// could not find, each with the section to propose again.
+///
+/// The section is the one awaiting extraction that has the heading the
+/// site's section had when it was extracted, else the one awaiting
+/// extraction that holds the site's statement text, else the only one
+/// awaiting extraction. When none can be named, the old heading is given.
+pub fn changed(
+    sites: &[Site],
+    sections: &[Section],
+    extractions: &[(String, Option<String>)],
+    found: &HashMap<i64, Vec<Placed>>,
+) -> HashMap<i64, Changed> {
+    let extracted: HashSet<&str> = extractions.iter().map(|(h, _)| h.as_str()).collect();
+    let heading_of: HashMap<&str, &str> = extractions
+        .iter()
+        .filter_map(|(h, heading)| Some((h.as_str(), heading.as_deref()?)))
+        .collect();
+    let awaiting: Vec<&Section> = sections
+        .iter()
+        .filter(|s| !extracted.contains(s.hash.as_str()))
+        .collect();
+    let name = |s: &Section| s.heading.clone().unwrap_or_else(|| NO_HEADING.into());
+
+    let mut out = HashMap::new();
+    for site in sites {
+        if found.contains_key(&site.check_id) || out.contains_key(&site.check_id) {
+            continue;
+        }
+        let old = heading_of.get(site.section_hash.as_str()).copied();
+        let want = site.statement_text.trim();
+        let by_heading = old.and_then(|h| {
+            awaiting
+                .iter()
+                .find(|s| s.heading.as_deref().unwrap_or_default() == h)
+        });
+        let by_text = || {
+            awaiting
+                .iter()
+                .find(|s| !want.is_empty() && s.statements.iter().any(|st| st.text.contains(want)))
+        };
+        let only = || (awaiting.len() == 1).then(|| &awaiting[0]);
+        let at = by_heading.or_else(by_text).or_else(only);
+        out.insert(
+            site.check_id,
+            match at {
+                Some(s) => Changed {
+                    heading: name(s),
+                    line: s.start_line,
+                },
+                None => Changed {
+                    heading: match old {
+                        Some("") | None => NO_HEADING.into(),
+                        Some(h) => h.to_string(),
+                    },
+                    line: 0,
+                },
+            },
+        );
+    }
+    out
+}
+
+/// The statement a line-based site stood for, in the text as it stands now:
+/// the one whose lines include the site's resolved line when its section is
+/// still in the text unchanged, else the first statement of any section whose
+/// text contains the site's line text. `None` when neither finds one.
+///
+/// Returns the statement's index within its own section and its text.
+pub fn resite_legacy(
+    sections: &[Section],
+    section_hash: &str,
+    line_offset: usize,
+    line_text: &str,
+) -> Option<(usize, String)> {
+    if let Some(section) = sections.iter().find(|s| s.hash == section_hash) {
+        if let Some(&line) = section.lines.get(line_offset) {
+            if let Some(st) = section
+                .statements
+                .iter()
+                .find(|st| st.lines.contains(&line))
+            {
+                return Some((st.index, st.text.clone()));
+            }
+        }
+    }
+    let want = crate::instruction::statement::normalise_line(line_text);
+    if want.is_empty() {
+        return None;
+    }
+    sections
+        .iter()
+        .flat_map(|s| s.statements.iter())
+        .find(|st| st.text.contains(&want))
+        .map(|st| (st.index, st.text.clone()))
+}
+
+/// The statement index of a legacy reason: the statement of the section
+/// hashed `section_hash` that includes its offset's line. A reason on a line
+/// no statement includes (a heading, a fence marker) has none.
+pub fn resite_legacy_reason(
+    sections: &[Section],
+    section_hash: &str,
+    line_offset: usize,
+) -> Option<usize> {
+    let section = sections.iter().find(|s| s.hash == section_hash)?;
+    let line = *section.lines.get(line_offset)?;
+    section
+        .statements
+        .iter()
+        .find(|st| st.lines.contains(&line))
+        .map(|st| st.index)
+}
+
+/// Replace every site the note's checks hold in `section` with `stated`:
+/// the (check, statement index) pairs this extraction of the section
+/// produced. Records the section as extracted.
 pub fn restate(
     conn: &Connection,
     source_id: i64,
     section: &Section,
-    text: &str,
     stated: &[(i64, usize)],
 ) -> Result<()> {
     conn.execute(
@@ -111,16 +300,15 @@ pub fn restate(
             AND check_id IN (SELECT id FROM checks WHERE insight_id = ?2)",
         params![section.hash, source_id],
     )?;
-    let file_lines: Vec<&str> = text.lines().collect();
-    for &(check_id, line) in stated {
-        let Some(offset) = section.lines.iter().position(|&l| l == line) else {
+    for &(check_id, index) in stated {
+        let Some(statement) = section.statements.get(index) else {
             continue;
         };
-        let line_text = file_lines.get(line - 1).copied().unwrap_or_default();
         conn.execute(
-            "INSERT OR IGNORE INTO check_sites (check_id, section_hash, line_offset, line_text)
+            "INSERT OR IGNORE INTO check_sites
+               (check_id, section_hash, statement_index, statement_text)
              VALUES (?1, ?2, ?3, ?4)",
-            params![check_id, section.hash, offset as i64, line_text],
+            params![check_id, section.hash, index as i64, statement.text],
         )?;
     }
     conn.execute(
@@ -136,19 +324,56 @@ pub fn restate(
     Ok(())
 }
 
-/// Why one check-less line of an extracted section yields no check, stored
-/// against the section's hash and the line's offset among its lines, like a
-/// site.
+/// Store what a check's verdict said about how much of its statement it
+/// reads ([`crate::instruction::propose::Covers`]): every proposal of the
+/// check writes it again, so the latest statement of it stands.
+pub fn set_adequacy(
+    conn: &Connection,
+    check_id: i64,
+    covers: Option<crate::instruction::propose::Covers>,
+    gap: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE checks SET covers = ?2, gap = ?3 WHERE id = ?1",
+        params![
+            check_id,
+            covers.map(|c| c.as_str()),
+            gap.map(str::trim).filter(|g| !g.is_empty())
+        ],
+    )?;
+    Ok(())
+}
+
+/// What a check's verdict said about its statement: `covers` and `gap`.
+/// `(None, None)` for a check born before verdicts said it, or never
+/// proposed.
+pub fn adequacy(conn: &Connection, check_id: i64) -> Result<(Option<String>, Option<String>)> {
+    Ok(conn
+        .query_row(
+            "SELECT covers, gap FROM checks WHERE id = ?1",
+            [check_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or((None, None)))
+}
+
+/// What a check born before `covers` existed is rendered as.
+pub const COVERAGE_NOT_STATED: &str = "coverage not stated";
+
+/// Why one check-less statement of an extracted section yields no check,
+/// stored against the section's hash and the statement's index, like a site.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reason {
     pub section_hash: String,
-    pub line_offset: usize,
+    pub statement_index: usize,
     pub reason: String,
     pub why: Option<String>,
 }
 
-/// Replace every reason `source_id` holds for `section` with `reasons` — the
-/// (absolute line, reason, why) triples this extraction of the section gave.
+/// Replace every reason `source_id` holds for `section` with `reasons`: the
+/// (statement index, reason, why) triples this extraction of the section
+/// gave.
 pub fn restate_reasons(
     conn: &Connection,
     source_id: i64,
@@ -160,18 +385,18 @@ pub fn restate_reasons(
     )],
 ) -> Result<()> {
     conn.execute(
-        "DELETE FROM line_reasons WHERE source_id = ?1 AND section_hash = ?2",
+        "DELETE FROM statement_reasons WHERE source_id = ?1 AND section_hash = ?2",
         params![source_id, section.hash],
     )?;
-    for (line, reason, why) in reasons {
-        let Some(offset) = section.lines.iter().position(|l| l == line) else {
+    for (index, reason, why) in reasons {
+        if *index >= section.statements.len() {
             continue;
-        };
+        }
         conn.execute(
-            "INSERT OR REPLACE INTO line_reasons
-               (source_id, section_hash, line_offset, reason, why)
+            "INSERT OR REPLACE INTO statement_reasons
+               (source_id, section_hash, statement_index, reason, why)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![source_id, section.hash, offset as i64, reason.as_str(), why],
+            params![source_id, section.hash, *index as i64, reason.as_str(), why],
         )?;
     }
     Ok(())
@@ -180,13 +405,13 @@ pub fn restate_reasons(
 /// Every stored reason on `source_id`, under any section hash.
 pub fn reasons_for_source(conn: &Connection, source_id: i64) -> Result<Vec<Reason>> {
     let mut stmt = conn.prepare(
-        "SELECT section_hash, line_offset, reason, why FROM line_reasons
-          WHERE source_id = ?1 ORDER BY section_hash, line_offset",
+        "SELECT section_hash, statement_index, reason, why FROM statement_reasons
+          WHERE source_id = ?1 ORDER BY section_hash, statement_index",
     )?;
     let rows = stmt.query_map([source_id], |r| {
         Ok(Reason {
             section_hash: r.get(0)?,
-            line_offset: r.get::<_, i64>(1)? as usize,
+            statement_index: r.get::<_, i64>(1)? as usize,
             reason: r.get(2)?,
             why: r.get(3)?,
         })
@@ -222,20 +447,21 @@ pub fn extraction_headings(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// One `uncheckable` line of the file as it stands.
+/// One `uncheckable` statement of the file as it stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Uncheckable {
+    /// The statement's first line.
     pub line: usize,
     pub text: String,
     pub why: String,
 }
 
-/// What the status block says about the file's lines beyond its checks: the
-/// lines the agent called uncheckable, and the sections proposed before that
-/// have changed since.
+/// What the status block says about the file's statements beyond its
+/// checks: the statements the agent called uncheckable, and the sections
+/// proposed before that have changed since.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Coverage {
-    /// Uncheckable lines in sections whose hash is unchanged, ascending.
+    /// Uncheckable statements in sections whose hash is unchanged, by line.
     pub uncheckable: Vec<Uncheckable>,
     /// The heading of each section that awaits extraction and was extracted
     /// before under different text, in file order.
@@ -248,36 +474,35 @@ pub struct Coverage {
 /// What a section with no heading is called in the block.
 pub const NO_HEADING: &str = "(no heading)";
 
-/// [`Coverage`] of `text`, from what the ledger holds for its source.
+/// [`Coverage`] of the file split into `sections`, from what the ledger
+/// holds for its source.
 ///
-/// An uncheckable reason resolves only through its section's hash: a line
-/// whose section changed is not listed, because its offset no longer names
-/// the line the agent judged.
+/// An uncheckable reason resolves only through its section's hash: a
+/// statement whose section changed is not listed, because its index no
+/// longer names the statement the agent judged.
 ///
 /// A section awaiting extraction counts as edited when a section hash no
 /// longer in the file was extracted with the same heading, or holds a site
-/// whose line text the section still contains. Otherwise it is new.
+/// whose statement the section still makes. Otherwise it is new.
 pub fn coverage(
     sites: &[Site],
     reasons: &[Reason],
     extractions: &[(String, Option<String>)],
     sections: &[Section],
-    text: &str,
 ) -> Coverage {
-    let file_lines: Vec<&str> = text.lines().collect();
     let by_hash: HashMap<&str, &Section> = sections.iter().map(|s| (s.hash.as_str(), s)).collect();
 
     let mut uncheckable: Vec<Uncheckable> = reasons
         .iter()
         .filter(|r| r.reason == crate::instruction::propose::LineReason::Uncheckable.as_str())
         .filter_map(|r| {
-            let line = *by_hash
+            let st = by_hash
                 .get(r.section_hash.as_str())?
-                .lines
-                .get(r.line_offset)?;
+                .statements
+                .get(r.statement_index)?;
             Some(Uncheckable {
-                line,
-                text: file_lines.get(line - 1)?.trim().to_string(),
+                line: st.first_line(),
+                text: st.text.clone(),
                 why: r.why.clone().unwrap_or_default(),
             })
         })
@@ -290,10 +515,10 @@ pub fn coverage(
         .filter(|(h, _)| !by_hash.contains_key(h.as_str()))
         .filter_map(|(_, heading)| heading.as_deref())
         .collect();
-    let orphan_lines: HashSet<&str> = sites
+    let orphan_texts: HashSet<&str> = sites
         .iter()
         .filter(|s| !by_hash.contains_key(s.section_hash.as_str()))
-        .map(|s| s.line_text.trim())
+        .map(|s| s.statement_text.trim())
         .filter(|t| !t.is_empty())
         .collect();
 
@@ -304,12 +529,11 @@ pub fn coverage(
         .filter(|s| !extracted.contains(s.hash.as_str()))
     {
         let same_heading = orphan_headings.contains(s.heading.as_deref().unwrap_or_default());
-        let same_line = s.lines.iter().any(|&l| {
-            file_lines
-                .get(l - 1)
-                .is_some_and(|t| orphan_lines.contains(t.trim()))
-        });
-        if same_heading || same_line {
+        let same_statement = s
+            .statements
+            .iter()
+            .any(|st| orphan_texts.iter().any(|t| st.text.contains(t)));
+        if same_heading || same_statement {
             edited.push(s.heading.clone().unwrap_or_else(|| NO_HEADING.into()));
         } else {
             new += 1;
@@ -322,41 +546,46 @@ pub fn coverage(
     }
 }
 
-/// How much of a source's text has been answered line by line through
-/// `propose` — the same count for a note's story as for a file.
+/// How much of a source's text has been answered statement by statement
+/// through `propose`: the same count for a note's story as for a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct LineCoverage {
-    /// Every line of the text a verdict is owed for, across its sections.
-    pub lines_owed: usize,
-    /// The lines of sections proposed in their current form. A section is
-    /// admitted only with a verdict for every line, so each of its lines
-    /// was answered — with checks, a rewrite, or a reason.
-    pub lines_answered: usize,
-    /// Live checks stated on a line of a section proposed in its current
-    /// form. A check added with `save` and never placed on a line is not
-    /// counted: it covers no line.
+pub struct StatementCoverage {
+    /// Every statement of the text a verdict is owed for, across its
+    /// sections.
+    pub statements_owed: usize,
+    /// The statements of sections proposed in their current form. A section
+    /// is admitted only with a verdict for every statement, so each was
+    /// answered: with checks, a rewrite, or a reason.
+    pub statements_answered: usize,
+    /// Live checks stated in a statement of a section proposed in its
+    /// current form. A check added with `save` and never placed on a
+    /// statement is not counted: it covers none.
     pub checks: usize,
-    /// Lines of those sections given the reason `uncheckable`.
+    /// Statements of those sections given the reason `uncheckable`.
     pub uncheckable: usize,
+    /// Of those checks, the ones whose verdict said `covers: "partial"`: the
+    /// statement could become false while they all still hold.
+    #[serde(default)]
+    pub partial: usize,
 }
 
-/// Every line of `text` a verdict is owed for, across its sections — a
-/// status block's lines excluded, as the split excludes them.
-pub fn lines_owed(text: &str) -> usize {
+/// Every statement of `text` a verdict is owed for, across its sections.
+pub fn statements_owed(text: &str) -> usize {
     crate::instruction::section::split(text)
         .iter()
-        .map(|s| s.lines.len())
+        .map(|s| s.statements.len())
         .sum()
 }
 
-/// [`LineCoverage`] of `text`, the text `source_id` stands for, or `None`
-/// when no section of it has ever been proposed — a source nobody has read
-/// line by line has no coverage to report, which is not the same as none.
-pub fn line_coverage(
+/// [`StatementCoverage`] of `text`, the text `source_id` stands for, or
+/// `None` when no section of it has ever been proposed: a source nobody has
+/// read statement by statement has no coverage to report, which is not the
+/// same as none.
+pub fn statement_coverage(
     conn: &Connection,
     source_id: i64,
     text: &str,
-) -> Result<Option<LineCoverage>> {
+) -> Result<Option<StatementCoverage>> {
     let done = extracted(conn, source_id)?;
     if done.is_empty() {
         return Ok(None);
@@ -367,23 +596,33 @@ pub fn line_coverage(
         .filter(|s| done.contains(&s.hash))
         .map(|s| (s.hash.as_str(), s))
         .collect();
-    let in_answered =
-        |hash: &str, offset: usize| answered.get(hash).is_some_and(|s| offset < s.lines.len());
+    let in_answered = |hash: &str, index: Option<usize>| {
+        answered
+            .get(hash)
+            .is_some_and(|s| index.is_some_and(|i| i < s.statements.len()))
+    };
     let checks: HashSet<i64> = sites_for_source(conn, source_id)?
         .into_iter()
-        .filter(|s| in_answered(&s.section_hash, s.line_offset))
+        .filter(|s| in_answered(&s.section_hash, s.statement_index))
         .map(|s| s.check_id)
         .collect();
+    let mut partial = 0;
+    for &id in &checks {
+        if adequacy(conn, id)?.0.as_deref() == Some("partial") {
+            partial += 1;
+        }
+    }
     let uncheckable = reasons_for_source(conn, source_id)?
         .into_iter()
         .filter(|r| r.reason == crate::instruction::propose::LineReason::Uncheckable.as_str())
-        .filter(|r| in_answered(&r.section_hash, r.line_offset))
+        .filter(|r| in_answered(&r.section_hash, Some(r.statement_index)))
         .count();
-    Ok(Some(LineCoverage {
-        lines_owed: lines_owed(text),
-        lines_answered: answered.values().map(|s| s.lines.len()).sum(),
+    Ok(Some(StatementCoverage {
+        statements_owed: sections.iter().map(|s| s.statements.len()).sum(),
+        statements_answered: answered.values().map(|s| s.statements.len()).sum(),
         checks: checks.len(),
         uncheckable,
+        partial,
     }))
 }
 
@@ -398,10 +637,10 @@ pub fn extracted(conn: &Connection, source_id: i64) -> Result<HashSet<String>> {
 ///
 /// While any section of the file as it stands awaits extraction, a site on a
 /// section that has since changed may be the only record that a claim is
-/// still there — the edited section has simply not been re-read yet — so
+/// still there (the edited section has simply not been re-read yet), so
 /// those sites are kept and nothing they hold is retired. Once every current
 /// section is extracted, such sites describe text the file no longer has:
-/// they are dropped, along with the extraction records and line reasons of
+/// they are dropped, along with the extraction records and reasons of
 /// sections that no longer exist.
 ///
 /// `touched` are the checks that held a site in the section just restated.
@@ -435,7 +674,7 @@ pub fn settle(
                 params![source_id, hash],
             )?;
             conn.execute(
-                "DELETE FROM line_reasons WHERE source_id = ?1 AND section_hash = ?2",
+                "DELETE FROM statement_reasons WHERE source_id = ?1 AND section_hash = ?2",
                 params![source_id, hash],
             )?;
         }
@@ -469,94 +708,113 @@ mod tests {
     use super::*;
     use crate::instruction::section::split;
 
-    fn site(check_id: i64, section: &Section, offset: usize, text: &str) -> Site {
+    fn site(check_id: i64, section: &Section, index: usize) -> Site {
         Site {
             check_id,
             section_hash: section.hash.clone(),
-            line_offset: offset,
-            line_text: text.into(),
+            statement_index: Some(index),
+            statement_text: section.statements[index].text.clone(),
         }
+    }
+
+    fn lines_of(sites: &[Site], text: &str, id: i64) -> Option<Vec<usize>> {
+        current_lines(sites, &split(text)).remove(&id)
     }
 
     #[test]
     fn an_unchanged_section_resolves_by_hash_after_lines_above_it_move() {
         let before = "# A\nalpha\n\n# B\nthe entry is bin/x.js\n";
         let sections = split(before);
-        let s = site(1, &sections[1], 1, "the entry is bin/x.js");
+        let s = site(1, &sections[1], 0);
         // Two lines inserted into section A shift section B down.
         let after = "# A\nalpha\nmore\nand more\n\n# B\nthe entry is bin/x.js\n";
-        let now = split(after);
-        assert_eq!(now[1].hash, sections[1].hash, "B did not change");
-        assert_eq!(current_lines(&[s], &now, after).get(&1), Some(&vec![7]));
+        assert_eq!(split(after)[1].hash, sections[1].hash, "B did not change");
+        assert_eq!(lines_of(&[s], after, 1), Some(vec![7]));
     }
 
     #[test]
-    fn a_changed_section_falls_back_to_the_lines_own_text() {
-        let before = "# B\nthe entry is bin/x.js\nother\n";
+    fn a_changed_section_falls_back_to_the_statements_own_text() {
+        let before = "# B\n- the entry is bin/x.js\n- other\n";
         let sections = split(before);
-        let s = site(1, &sections[0], 1, "the entry is bin/x.js");
-        let after = "# B\nnew first line\nthe entry is bin/x.js\nother\n";
-        let now = split(after);
-        assert_ne!(now[0].hash, sections[0].hash);
-        assert_eq!(current_lines(&[s], &now, after).get(&1), Some(&vec![3]));
+        let s = site(1, &sections[0], 0);
+        let after = "# B\n- new first item\n- the entry is bin/x.js\n- other\n";
+        assert_ne!(split(after)[0].hash, sections[0].hash);
+        assert_eq!(lines_of(&[s], after, 1), Some(vec![3]));
     }
 
     #[test]
-    fn a_changed_sections_line_is_never_found_in_an_unchanged_section() {
-        let before = "# A
-use bin/x.js
+    fn a_rewrapped_statement_is_still_found_by_its_text() {
+        let before = "# B\n- the entry is bin/x.js and nothing else\n";
+        let s = site(1, &split(before)[0], 0);
+        let after = "# B\n- the entry is bin/x.js\n  and nothing else\n";
+        assert_eq!(lines_of(&[s], after, 1), Some(vec![2, 3]));
+    }
 
-# B
-use bin/x.js
-";
+    #[test]
+    fn a_changed_sections_statement_is_never_found_in_an_unchanged_section() {
+        let before = "# A\nuse bin/x.js\n\n# B\nuse bin/x.js\n";
         let sections = split(before);
-        let sites = vec![
-            site(10, &sections[0], 1, "use bin/x.js"),
-            site(20, &sections[1], 1, "use bin/x.js"),
-        ];
-        // A loses its line; B, unchanged, still states the same text.
-        let after = "# A
-something else
-
-# B
-use bin/x.js
-";
-        let now = split(after);
-        let lines = current_lines(&sites, &now, after);
-        assert_eq!(lines.get(&20), Some(&vec![5]));
-        assert_eq!(lines.get(&10), None, "check 10's line is gone, not B's");
+        let sites = vec![site(10, &sections[0], 0), site(20, &sections[1], 0)];
+        // A loses its statement; B, unchanged, still makes the same one.
+        let after = "# A\nsomething else\n\n# B\nuse bin/x.js\n";
+        let now = current_lines(&sites, &split(after));
+        assert_eq!(now.get(&20), Some(&vec![5]));
+        assert_eq!(now.get(&10), None, "check 10's statement is gone, not B's");
     }
 
     #[test]
-    fn a_deleted_line_does_not_resolve() {
+    fn a_deleted_statement_does_not_resolve_and_names_its_section() {
         let before = "# B\nthe entry is bin/x.js\n";
-        let s = site(1, &split(before)[0], 1, "the entry is bin/x.js");
+        let old = split(before);
+        let s = site(1, &old[0], 0);
         let after = "# B\nsomething else entirely\n";
-        assert!(current_lines(&[s], &split(after), after).is_empty());
+        let now = split(after);
+        let found = current_statements(std::slice::from_ref(&s), &now);
+        assert!(found.is_empty());
+        let extractions = vec![(old[0].hash.clone(), Some("# B".to_string()))];
+        assert_eq!(
+            changed(&[s], &now, &extractions, &found).get(&1),
+            Some(&Changed {
+                heading: "# B".into(),
+                line: 1
+            })
+        );
     }
 
-    fn reason(section: &Section, offset: usize, reason: &str, why: Option<&str>) -> Reason {
+    #[test]
+    fn a_carried_over_site_with_no_index_is_found_by_its_text() {
+        let text = "# B\n- first\n- the entry is bin/x.js\n";
+        let sections = split(text);
+        let s = Site {
+            check_id: 1,
+            section_hash: sections[0].hash.clone(),
+            statement_index: None,
+            statement_text: "entry is bin/x.js".into(),
+        };
+        assert_eq!(lines_of(&[s], text, 1), Some(vec![3]));
+    }
+
+    fn reason(section: &Section, index: usize, reason: &str, why: Option<&str>) -> Reason {
         Reason {
             section_hash: section.hash.clone(),
-            line_offset: offset,
+            statement_index: index,
             reason: reason.into(),
             why: why.map(Into::into),
         }
     }
 
     #[test]
-    fn an_uncheckable_line_is_listed_only_while_its_section_is_unchanged() {
+    fn an_uncheckable_statement_is_listed_only_while_its_section_is_unchanged() {
         let before = "# A\nkeep it simple\n\n# B\nprefer clarity\n";
         let sections = split(before);
         let reasons = vec![
-            reason(&sections[0], 0, "structural", None),
-            reason(&sections[0], 1, "uncheckable", Some("taste")),
-            reason(&sections[1], 1, "uncheckable", Some("intent")),
+            reason(&sections[0], 0, "uncheckable", Some("taste")),
+            reason(&sections[1], 0, "uncheckable", Some("intent")),
         ];
         let after = "# A\nkeep it simple, always\nand short\n\n# B\nprefer clarity\n";
         let now = split(after);
         assert_eq!(now[1].hash, sections[1].hash, "B did not change");
-        let c = coverage(&[], &reasons, &[], &now, after);
+        let c = coverage(&[], &reasons, &[], &now);
         assert_eq!(
             c.uncheckable,
             vec![Uncheckable {
@@ -564,7 +822,7 @@ use bin/x.js
                 text: "prefer clarity".into(),
                 why: "intent".into()
             }],
-            "A changed, so its offset names nothing; B moved and is found by hash"
+            "A changed, so its index names nothing; B moved and is found by hash"
         );
     }
 
@@ -578,27 +836,39 @@ use bin/x.js
         ];
         // A's text changed; a new section C appeared.
         let after = "# A\nuse bin/y.js\n\n# B\nbeta\n\n# C\ngamma\n";
-        let now = split(after);
-        let c = coverage(&[], &[], &extractions, &now, after);
+        let c = coverage(&[], &[], &extractions, &split(after));
         assert_eq!(c.edited, vec!["# A".to_string()]);
         assert_eq!(c.never_proposed, 1);
 
-        // A row from before headings were recorded: the site's line text,
+        // A row from before headings were recorded: the site's statement,
         // still in the renamed section, is what links it.
         let renamed = "# A, renamed\nuse bin/x.js\n\n# B\nbeta\n";
         let legacy = vec![
             (old[0].hash.clone(), None),
             (old[1].hash.clone(), Some("# B".to_string())),
         ];
-        let sites = vec![site(1, &old[0], 1, "use bin/x.js")];
-        let now = split(renamed);
-        let c = coverage(&sites, &[], &legacy, &now, renamed);
+        let sites = vec![site(1, &old[0], 0)];
+        let c = coverage(&sites, &[], &legacy, &split(renamed));
         assert_eq!(c.edited, vec!["# A, renamed".to_string()]);
         assert_eq!(c.never_proposed, 0);
 
         // A file never proposed has nothing edited and nothing counted new.
-        let c = coverage(&[], &[], &[], &now, renamed);
+        let c = coverage(&[], &[], &[], &split(renamed));
         assert_eq!(c, Coverage::default());
+    }
+
+    #[test]
+    fn a_renamed_heading_keeps_its_checks_found_and_names_the_new_heading() {
+        let before = "# Rules\n- use bin/x.js\n";
+        let old = split(before);
+        let sites = vec![site(1, &old[0], 0)];
+        let after = "# Rules, renamed\n- use bin/x.js\n";
+        let now = split(after);
+        let found = current_statements(&sites, &now);
+        assert_eq!(found[&1][0].lines, vec![2], "the statement is still found");
+        let extractions = vec![(old[0].hash.clone(), Some("# Rules".to_string()))];
+        let c = coverage(&sites, &[], &extractions, &now);
+        assert_eq!(c.edited, vec!["# Rules, renamed".to_string()]);
     }
 
     #[test]
@@ -626,12 +896,11 @@ use bin/x.js
         );
     }
 
-    /// Ten lines: six structural, three stating a check each, one
-    /// uncheckable.
+    /// Four statements: three stating a check each, one uncheckable. The
+    /// headings, blanks and rules around them are not statements at all.
     const NOTE: &str = "# Retry
 
-Retry lives in a.rs.
-b.rs is gone.
+Retry lives in a.rs. B.rs is gone.
 
 ## Details
 - c.rs holds the cap
@@ -640,14 +909,14 @@ Retries are idempotent.
 * * *";
 
     #[test]
-    fn a_proposed_notes_coverage_counts_every_line_and_a_never_proposed_one_has_none() {
-        use crate::instruction::propose::{unanswered_structural, LineReason};
+    fn a_proposed_notes_coverage_counts_every_statement_and_a_never_proposed_one_has_none() {
+        use crate::instruction::propose::{Covers, LineReason};
         let conn = Connection::open_in_memory().unwrap();
         crate::store::schema::ensure(&conn).unwrap();
         let note =
             crate::recall::save_note(&conn, NOTE, Some("crag"), "decision", None, None).unwrap();
-        assert_eq!(lines_owed(NOTE), 10);
-        assert_eq!(line_coverage(&conn, note, NOTE).unwrap(), None);
+        assert_eq!(statements_owed(NOTE), 4);
+        assert_eq!(statement_coverage(&conn, note, NOTE).unwrap(), None);
 
         let check = |claim: &str| {
             let draft = crate::recall::CheckDraft {
@@ -659,56 +928,43 @@ Retries are idempotent.
             };
             crate::recall::attach(&conn, note, &draft, &|_| None, None).unwrap()
         };
-        let stated = [(check("a.rs"), 3), (check("b.rs"), 4), (check("c.rs"), 7)];
+        let (a, b, c) = (check("a.rs"), check("b.rs"), check("c.rs"));
+        set_adequacy(&conn, a, Some(Covers::Partial), Some("what a.rs holds")).unwrap();
         let sections = split(NOTE);
-        let mut structural = 0;
-        for section in &sections {
-            let given: HashSet<usize> = stated
-                .iter()
-                .map(|&(_, l)| l)
-                .chain([9])
-                .filter(|l| section.lines.contains(l))
-                .collect();
-            let mut reasons: Vec<(usize, LineReason, Option<String>)> =
-                unanswered_structural(section, NOTE, &given)
-                    .into_iter()
-                    .map(|l| (l, LineReason::Structural, None))
-                    .collect();
-            structural += reasons.len();
-            if section.lines.contains(&9) {
-                reasons.push((9, LineReason::Uncheckable, Some("taste".into())));
-            }
-            let mine: Vec<(i64, usize)> = stated
-                .iter()
-                .copied()
-                .filter(|(_, l)| section.lines.contains(l))
-                .collect();
-            restate(&conn, note, section, NOTE, &mine).unwrap();
-            restate_reasons(&conn, note, section, &reasons).unwrap();
-        }
-        assert_eq!(structural, 6, "crag answers the six structural lines");
+        restate(&conn, note, &sections[0], &[(a, 0), (b, 1)]).unwrap();
+        restate(&conn, note, &sections[1], &[(c, 0)]).unwrap();
+        restate_reasons(
+            &conn,
+            note,
+            &sections[1],
+            &[(1, LineReason::Uncheckable, Some("taste".into()))],
+        )
+        .unwrap();
         assert_eq!(
-            line_coverage(&conn, note, NOTE).unwrap(),
-            Some(LineCoverage {
-                lines_owed: 10,
-                lines_answered: 10,
+            statement_coverage(&conn, note, NOTE).unwrap(),
+            Some(StatementCoverage {
+                statements_owed: 4,
+                statements_answered: 4,
                 checks: 3,
                 uncheckable: 1,
+                partial: 1,
             })
+        );
+        assert_eq!(
+            statement_of(&conn, b).unwrap().as_deref(),
+            Some("B.rs is gone.")
+        );
+        assert_eq!(
+            adequacy(&conn, a).unwrap(),
+            (Some("partial".into()), Some("what a.rs holds".into()))
         );
     }
 
     #[test]
-    fn a_check_stated_twice_reports_both_lines() {
+    fn a_check_stated_twice_reports_both_statements() {
         let text = "# A\nuse bin/x.js\n\n# B\nuse bin/x.js\n";
         let sections = split(text);
-        let sites = vec![
-            site(1, &sections[1], 1, "use bin/x.js"),
-            site(1, &sections[0], 1, "use bin/x.js"),
-        ];
-        assert_eq!(
-            current_lines(&sites, &sections, text).get(&1),
-            Some(&vec![2, 5])
-        );
+        let sites = vec![site(1, &sections[1], 0), site(1, &sections[0], 0)];
+        assert_eq!(lines_of(&sites, text, 1), Some(vec![2, 5]));
     }
 }

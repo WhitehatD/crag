@@ -9,7 +9,7 @@ line, where the agent reads it next session:
 
 ```markdown
 <!-- crag:status -->
-crag · 12 rules · 11 hold (0 answered by the agent) · 1 stale · 0 violated · 0 unproven · 0 unanswered · checked 2026-10-01T21:21 · HEAD 86d3bf2
+crag · 12 rules · 11 hold · 1 stale · 0 violated · 0 unproven · 0 unanswered · checked 2026-10-01T21:21 · HEAD 86d3bf2
 
 STALE — no longer true. Fix the file.
   1 gone, likely a1b2c3d "move config under etc/"
@@ -28,7 +28,7 @@ The agent does all of it, through five calls:
 |---|---|
 | `save` | Write a note, with checks beside it — or, with a `source_id`, add checks to a note that exists. Every new check is read at once; any that does not hold comes back in `born_failing`, to be fixed on the spot. |
 | `recall` | Ask what is known. Each hit is what the note stands as (`verified`, `partly verified`, `out of date`, `unverified`, `historical`) and its statements, each with what crag saw of it just now in one sentence; its local checks are read again right then, so a stale answer never rides along unverified. With a `source_id`, one note whole; with a `check_id`, one check read again, with its last readings. |
-| `propose` | Turn an instruction file into checks: list its sections, then answer one section with a verdict for every line. crag reconciles, corroborates each rule against the commit it was written in, and writes the status block. |
+| `propose` | Turn an instruction file into checks: list its sections, then answer one section with a verdict for every statement, saying how much of each statement its checks read. crag reconciles, corroborates each rule against the commit it was written in, and writes the status block. |
 | `report` | Answer a `judged` check — a question only the agent can answer — with what came back and whether it holds. |
 | `retire` | Stop asking a question. History stays, in full. |
 

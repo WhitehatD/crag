@@ -38,9 +38,10 @@ The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
   found and the ways out. A malformed check is refused at birth, never
   stored.
 - **The status block.** After every `propose`, crag writes between its own
-  markers in the instruction file: stale lines grouped by the commit that
+  markers in the instruction file: stale rules grouped by the commit that
   broke them, violated rules, unproven checks, judged answers, uncheckable
-  lines, and the sections edited since they were proposed.
+  statements, partly covered checks with their gap, and the sections edited
+  since they were proposed.
 - **Four moments in the harness.** Session start re-reads what git says
   moved, answers the previous session's rules, and asks for the questions
   owed; each prompt recalls what is relevant with its checks read again;
@@ -100,6 +101,21 @@ The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
   `missing`, and a check on its content is refused at birth.
 - `check_results.delivered_at` is documented: one writer and one reader,
   both for `session` answers.
+- **Statements are the unit.** A section is read into statements (list
+  item, sentence, command, table row) and `propose` owes one verdict per
+  statement, with any number of checks; headings, blanks, fences, comments
+  and rules are owed nothing. A `#` line inside a fence no longer splits a
+  section.
+- **Adequacy.** Every verdict with checks says `covers`: `full`, `partial`
+  with the `gap` named, or `existence`. A `path`, `port` or patternless
+  `git_history` alone is refused as `full`: a file existing proves nothing
+  about its contents. The gap shows in the status block, `recall(check_id)`
+  and `.crag/checks.json` (version 2, which carries each rule's statement).
+- A check whose statement changed is listed in the status block with the
+  section to propose again, never dropped.
+- Migration 17 re-sites every `check_sites` row and line reason onto the
+  statement holding it, renames `line_reasons` to `statement_reasons`, and
+  adds `checks.covers` and `checks.gap`.
 
 ## Retired — the JS CLI, the Python engine and everything before the Rust cutover
 

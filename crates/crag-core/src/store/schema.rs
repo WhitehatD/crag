@@ -61,13 +61,204 @@ const MIGRATIONS: &[Migration] = &[
     ),
     // 15 is reserved for a concurrent change; 16 keeps its number.
     (16, "no_acceptance", no_acceptance),
-    // Renumbered at merge when a concurrent v17 lands first.
+    (17, "statements", statements),
     (
-        17,
+        18,
         "whereabouts_and_post_tool_shown",
         whereabouts_and_post_tool_shown,
     ),
 ];
+
+/// Sites and reasons are keyed by statement, and a check says how much of
+/// its statement it reads.
+///
+/// `check_sites` becomes (check, section hash, statement index, statement
+/// text) and `line_reasons` becomes `statement_reasons` (source, section
+/// hash, statement index, reason, why). Every existing row is re-sited by
+/// reading its source as it stands now: a repo file at its path under the
+/// project's root on this device, a note's story from the ledger. The
+/// statement whose lines include the row's resolved line is the site's; else
+/// the statement whose text contains the row's line text; else the index is
+/// NULL and the line text, normalised, is kept as the statement text, so the
+/// check is still found by what it said. A source that cannot be read here
+/// leaves its rows in that last state. A reason on a line no statement
+/// includes is dropped.
+///
+/// `checks.covers` and `checks.gap` are NULL for every check born before
+/// verdicts said how much of their statement they read.
+fn statements(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "checks", "covers", "TEXT")?;
+    add_column_if_missing(conn, "checks", "gap", "TEXT")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS statement_reasons (
+             source_id       INTEGER NOT NULL,
+             section_hash    TEXT    NOT NULL,
+             statement_index INTEGER NOT NULL,
+             reason          TEXT    NOT NULL,
+             why             TEXT,
+             PRIMARY KEY (source_id, section_hash, statement_index)
+         );",
+    )?;
+    let legacy_sites = has_column(conn, "check_sites", "line_offset")?;
+    let legacy_reasons = has_table(conn, "line_reasons")?;
+    if !legacy_sites && !legacy_reasons {
+        return Ok(());
+    }
+
+    let mut sources: Vec<i64> = Vec::new();
+    if legacy_sites {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT c.insight_id FROM check_sites s JOIN checks c ON c.id = s.check_id",
+        )?;
+        sources.extend(
+            stmt.query_map([], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+    }
+    if legacy_reasons {
+        let mut stmt = conn.prepare("SELECT DISTINCT source_id FROM line_reasons")?;
+        sources.extend(
+            stmt.query_map([], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+    }
+    let roots = crate::store::DeviceRoots::load(roots_file(conn).as_deref());
+    let sections: BTreeMap<i64, Vec<crate::instruction::section::Section>> = sources
+        .into_iter()
+        .filter_map(|id| {
+            let text = current_text(conn, &roots, id)?;
+            Some((id, crate::instruction::section::split(&text)))
+        })
+        .collect();
+    let of = |source: i64| sections.get(&source).map(Vec::as_slice);
+
+    if legacy_sites {
+        type Row = (i64, Option<i64>, String, usize, String);
+        let rows: Vec<Row> = {
+            let mut stmt = conn.prepare(
+                "SELECT s.check_id, c.insight_id, s.section_hash, s.line_offset, s.line_text
+                   FROM check_sites s LEFT JOIN checks c ON c.id = s.check_id
+                  ORDER BY s.check_id, s.section_hash, s.line_offset",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, i64>(3)? as usize,
+                    r.get(4)?,
+                ))
+            })?;
+            mapped.collect::<rusqlite::Result<_>>()?
+        };
+        conn.execute_batch(
+            "CREATE TABLE check_sites_statements (
+                 check_id        INTEGER NOT NULL,
+                 section_hash    TEXT    NOT NULL,
+                 statement_index INTEGER,
+                 statement_text  TEXT    NOT NULL,
+                 UNIQUE (check_id, section_hash, statement_index, statement_text)
+             );",
+        )?;
+        for (check, source, hash, offset, line_text) in &rows {
+            let found = source.and_then(of).and_then(|secs| {
+                crate::instruction::site::resite_legacy(secs, hash, *offset, line_text)
+            });
+            let (index, text) = match found {
+                Some((i, t)) => (Some(i as i64), t),
+                None => (
+                    None,
+                    crate::instruction::statement::normalise_line(line_text),
+                ),
+            };
+            conn.execute(
+                "INSERT OR IGNORE INTO check_sites_statements
+                   (check_id, section_hash, statement_index, statement_text)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![check, hash, index, text],
+            )?;
+        }
+        conn.execute_batch(
+            "DROP TABLE check_sites;
+             ALTER TABLE check_sites_statements RENAME TO check_sites;
+             CREATE INDEX IF NOT EXISTS idx_check_sites_section ON check_sites (section_hash);",
+        )?;
+    }
+
+    if legacy_reasons {
+        type Row = (i64, String, usize, String, Option<String>);
+        let rows: Vec<Row> = {
+            // `uncheckable` sorts last, so it wins a statement spanning
+            // lines that were answered differently.
+            let mut stmt = conn.prepare(
+                "SELECT source_id, section_hash, line_offset, reason, why FROM line_reasons
+                  ORDER BY source_id, section_hash, reason = 'uncheckable', line_offset",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, i64>(2)? as usize,
+                    r.get(3)?,
+                    r.get(4)?,
+                ))
+            })?;
+            mapped.collect::<rusqlite::Result<_>>()?
+        };
+        for (source, hash, offset, reason, why) in rows {
+            let Some(index) = of(source).and_then(|secs| {
+                crate::instruction::site::resite_legacy_reason(secs, &hash, offset)
+            }) else {
+                continue;
+            };
+            conn.execute(
+                "INSERT OR REPLACE INTO statement_reasons
+                   (source_id, section_hash, statement_index, reason, why)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![source, hash, index as i64, reason, why],
+            )?;
+        }
+        conn.execute_batch("DROP TABLE line_reasons;")?;
+    }
+    Ok(())
+}
+
+/// The device-roots override file beside the ledger `conn` is open on, as
+/// the daemon reads it; `None` for an in-memory ledger or when there is none.
+fn roots_file(conn: &Connection) -> Option<std::path::PathBuf> {
+    let db: String = conn
+        .query_row("PRAGMA database_list", [], |r| r.get(2))
+        .ok()?;
+    let file = std::path::Path::new(&db)
+        .parent()?
+        .join(".project-roots.toml");
+    file.exists().then_some(file)
+}
+
+/// A source's text as it stands on this device: a note's story, or a repo
+/// file read from under its project's root. `None` when it cannot be read.
+fn current_text(
+    conn: &Connection,
+    roots: &crate::store::DeviceRoots,
+    source: i64,
+) -> Option<String> {
+    let src = crate::source::head(conn, source).ok()??;
+    match src.origin {
+        crate::source::Origin::Ledger => Some(src.text),
+        crate::source::Origin::Repo => {
+            let root = roots.resolve_on(conn, src.project.as_deref()?)?;
+            std::fs::read_to_string(root.join(src.path?)).ok()
+        }
+    }
+}
+
+fn has_table(conn: &Connection, table: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [table],
+        |r| r.get::<_, i64>(0),
+    )? > 0)
+}
 
 /// Where a failing reading's target went, on its result row
 /// ([`crate::read::whereabouts`]), and which checks a post-tool hook has
@@ -734,16 +925,19 @@ CREATE INDEX IF NOT EXISTS idx_checks_live
 
 -- Where an instruction file states a check's claim. A site is anchored to the
 -- CONTENT of the section it was extracted from (its hash) and the claim's
--- position among that section's lines, never to an absolute line number:
+-- statement among that section's statements (its index, and its text for
+-- finding it again once the section changes), never to a line number:
 -- editing one section shifts every line below it without changing what the
 -- sections beneath say, and those sites must keep resolving. One check can
 -- be stated in several places; it stays live while any of them remains.
+-- `statement_index` is NULL only for a site carried over from line-based
+-- sites whose statement could not be placed.
 CREATE TABLE IF NOT EXISTS check_sites (
-    check_id     INTEGER NOT NULL,
-    section_hash TEXT    NOT NULL,
-    line_offset  INTEGER NOT NULL,
-    line_text    TEXT    NOT NULL,
-    PRIMARY KEY (check_id, section_hash, line_offset)
+    check_id        INTEGER NOT NULL,
+    section_hash    TEXT    NOT NULL,
+    statement_index INTEGER,
+    statement_text  TEXT    NOT NULL,
+    UNIQUE (check_id, section_hash, statement_index, statement_text)
 );
 CREATE INDEX IF NOT EXISTS idx_check_sites_section ON check_sites (section_hash);
 
@@ -936,10 +1130,10 @@ mod tests {
                 "harness_sightings",
                 "insights",
                 "insights_fts",
-                "line_reasons",
                 "post_tool_shown",
                 "session_meta",
                 "source_embeddings",
+                "statement_reasons",
                 "sweep_shown",
                 "tool_calls",
                 "working_set",
@@ -1023,7 +1217,8 @@ mod tests {
     }
 
     /// `checks` and `check_lanes` as every ledger before v6 held them:
-    /// `checks.host_scope`, and a lane keyed by a binding description too.
+    /// `checks.host_scope`, and a lane keyed by a binding description too;
+    /// `check_sites` as every ledger before v17 held it, keyed by line.
     const PRE_V6_CHECKS_AND_LANES: &str = "
         CREATE TABLE checks (
             id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1051,7 +1246,14 @@ mod tests {
             created_at   TEXT    NOT NULL,
             UNIQUE(check_id, device_id, binding_desc)
         );
-        CREATE INDEX idx_check_lanes_check ON check_lanes (check_id);";
+        CREATE INDEX idx_check_lanes_check ON check_lanes (check_id);
+        CREATE TABLE check_sites (
+            check_id     INTEGER NOT NULL,
+            section_hash TEXT    NOT NULL,
+            line_offset  INTEGER NOT NULL,
+            line_text    TEXT    NOT NULL,
+            PRIMARY KEY (check_id, section_hash, line_offset)
+        );";
 
     /// A ledger as the base batch alone made it, before any migration: what
     /// every installed ledger looked like at version 0, `checks` and
@@ -1957,5 +2159,86 @@ mod tests {
         assert_eq!(columns(&conn, "t"), vec!["id", "embedding"]);
         add_column_if_missing(&conn, "t", "origin", "TEXT NOT NULL DEFAULT 'ledger'").unwrap();
         assert_eq!(columns(&conn, "t"), vec!["id", "embedding", "origin"]);
+    }
+
+    /// A v16 ledger with a note whose story has line-based sites and reasons:
+    /// one on a line inside a wrapped item, one whose section changed since
+    /// but whose text is still in the story, one whose text is gone.
+    #[test]
+    fn migration_17_resites_every_line_on_the_statement_that_holds_it() {
+        let conn = version_zero_ledger();
+        let to_16: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 <= 16).collect();
+        migrate(&conn, &to_16).unwrap();
+        let story = "# Rules\n- the cap is\n  three retries\n- b.rs is gone\n\n## Other\nNew text. Keep x.rs small.\n";
+        conn.execute(
+            "INSERT INTO insights (id, project, type, content, status, created_at, updated_at)
+             VALUES (1, 'crag', 'decision', ?1, 'active', 't', 't')",
+            [story],
+        )
+        .unwrap();
+        for id in [10, 11, 12] {
+            conn.execute(
+                "INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind,
+                                     spec_json, reads_json, created_at, updated_at)
+                 VALUES (?1, 1, 'l', 'a', 'fp', 'path', '{\"path\":\"x\"}', '[]', 't', 't')",
+                [id],
+            )
+            .unwrap();
+        }
+        let sections = crate::instruction::section::split(story);
+        let rules = &sections[0].hash;
+        conn.execute_batch(&format!(
+            "INSERT INTO check_sites (check_id, section_hash, line_offset, line_text) VALUES
+               (10, '{rules}', 2, '  three retries'),
+               (11, 'gone-hash', 4, 'Keep x.rs small.'),
+               (12, 'gone-hash', 9, '- nothing says this');
+             INSERT INTO line_reasons (source_id, section_hash, line_offset, reason, why) VALUES
+               (1, '{rules}', 0, 'structural', NULL),
+               (1, '{rules}', 3, 'uncheckable', 'taste');"
+        ))
+        .unwrap();
+
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 18);
+        assert!(columns(&conn, "checks").contains(&"covers".to_string()));
+        assert!(columns(&conn, "checks").contains(&"gap".to_string()));
+        assert!(!has_table(&conn, "line_reasons").unwrap());
+        let sites: Vec<(i64, String, Option<i64>, String)> = conn
+            .prepare(
+                "SELECT check_id, section_hash, statement_index, statement_text
+                   FROM check_sites ORDER BY check_id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            sites,
+            vec![
+                (
+                    10,
+                    rules.clone(),
+                    Some(0),
+                    "the cap is three retries".into()
+                ),
+                (11, "gone-hash".into(), Some(1), "Keep x.rs small.".into()),
+                (12, "gone-hash".into(), None, "nothing says this".into()),
+            ]
+        );
+        let reasons: Vec<(i64, String, Option<String>)> = conn
+            .prepare("SELECT statement_index, reason, why FROM statement_reasons")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            reasons,
+            vec![(1, "uncheckable".into(), Some("taste".into()))],
+            "a reason on the heading names no statement and is dropped"
+        );
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 18, "twice is a no-op");
     }
 }

@@ -14,6 +14,7 @@
 //! would see the section as changed and re-extract it, forever.
 
 use crate::identity::author::{hex, sha256};
+pub use crate::instruction::statement::{Statement, StatementKind};
 
 const STATUS_START: &str = "<!-- crag:status -->";
 const STATUS_END: &str = "<!-- crag:end -->";
@@ -41,6 +42,10 @@ pub struct Section {
     /// "a section of forty lines needs forty verdicts" is a statement about
     /// the lines an agent was actually shown.
     pub lines: Vec<usize>,
+    /// What the section says, one statement at a time
+    /// ([`crate::instruction::statement`]): the unit a verdict is owed for.
+    /// The heading, blanks, fences, comments and rules are not among them.
+    pub statements: Vec<Statement>,
 }
 
 /// A markdown ATX heading: one to six `#` and then whitespace.
@@ -84,13 +89,34 @@ pub fn split(text: &str) -> Vec<Section> {
     let status_range = status_block_range(&lines);
     let in_status = |line_no: usize| status_range.is_some_and(|(s, e)| (s..=e).contains(&line_no));
 
-    // Boundaries are heading lines plus the implicit start of the file.
-    let mut starts: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| is_heading(l))
-        .map(|(i, _)| i + 1)
-        .collect();
+    // Boundaries are heading lines plus the implicit start of the file. A
+    // `# comment` inside a fenced block is a line of code, not a heading:
+    // splitting there would cut the fence in two.
+    let mut starts: Vec<usize> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for (i, l) in lines.iter().enumerate() {
+        if in_status(i + 1) {
+            if is_heading(l) {
+                starts.push(i + 1);
+            }
+            continue;
+        }
+        let t = crate::instruction::statement::strip_quote(l).1.trim();
+        match fence {
+            Some((c, n)) => {
+                if crate::instruction::statement::fence_close(t, c, n) {
+                    fence = None;
+                }
+            }
+            None => {
+                if let Some(open) = crate::instruction::statement::fence_open(t) {
+                    fence = Some(open);
+                } else if is_heading(l) {
+                    starts.push(i + 1);
+                }
+            }
+        }
+    }
     if starts.first() != Some(&1) {
         starts.insert(0, 1);
     }
@@ -116,6 +142,8 @@ pub fn split(text: &str) -> Vec<Section> {
         // adds exactly such a line — leaves its identity, and its checks'
         // sites, untouched.
         let hash = hex(&sha256(content.trim_end().as_bytes()));
+        let numbered: Vec<(usize, &str)> = real_lines.iter().map(|&n| (n, lines[n - 1])).collect();
+        let statements = crate::instruction::statement::statements(&numbered);
         out.push(Section {
             heading,
             // Anchored to lines that actually survived exclusion, so a
@@ -126,6 +154,7 @@ pub fn split(text: &str) -> Vec<Section> {
             content,
             hash,
             lines: real_lines,
+            statements,
         });
     }
     out
@@ -271,6 +300,36 @@ mod tests {
             assert_eq!(x.hash, y.hash, "{:?}", x.heading);
             assert_eq!(x.lines, y.lines, "{:?}", x.heading);
         }
+    }
+
+    #[test]
+    fn a_hash_line_inside_a_fence_is_not_a_heading() {
+        let out = split(
+            "# A
+```bash
+# a comment
+run
+```
+## B
+b",
+        );
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0].statements.len(), 2, "both fence lines are commands");
+        assert_eq!(out[1].heading.as_deref(), Some("## B"));
+    }
+
+    #[test]
+    fn statements_carry_absolute_line_numbers() {
+        let out = split(
+            "# A
+alpha
+
+## B
+- beta
+  wraps",
+        );
+        assert_eq!(out[1].statements[0].lines, vec![5, 6]);
+        assert_eq!(out[1].statements[0].text, "beta wraps");
     }
 
     #[test]
