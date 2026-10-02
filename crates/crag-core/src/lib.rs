@@ -19,6 +19,7 @@
 pub mod reply;
 pub mod source;
 pub mod spec;
+pub mod text;
 pub mod verdict;
 
 // How crag looks at the world: files, config, git, the past, ports, http,

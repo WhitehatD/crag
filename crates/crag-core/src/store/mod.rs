@@ -460,6 +460,12 @@ impl Store {
         self.checks_where("retired_at IS NULL", [])
     }
 
+    /// One check by its id, retired or not; `None` when there is none, or
+    /// its kind or spec no longer parses.
+    pub fn check(&self, id: i64) -> Result<Option<Check>> {
+        Ok(self.checks_where("id = ?1", [id])?.into_iter().next())
+    }
+
     /// The live checks of ONE source — what gets asked when that source is
     /// delivered. One indexed query (`idx_checks_live`), never a filter over
     /// every live check in the ledger.

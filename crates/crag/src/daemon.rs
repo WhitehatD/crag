@@ -647,6 +647,7 @@ async fn save(
         _ => None,
     };
     let session = session_of(&headers);
+    let created = body.source_id.is_none();
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
@@ -805,7 +806,8 @@ async fn save(
             crag_core::instruction::site::statements_owed(&src.text)
         });
     Json(serde_json::json!({
-        "ok": true, "source_id": id, "accepted": accepted, "rejected": rejected,
+        "ok": true, "source_id": id, "project": note_project, "created": created,
+        "accepted": accepted, "rejected": rejected,
         "born_failing": born_failing, "statements_owed": statements_owed,
     }))
     .into_response()
@@ -1007,6 +1009,7 @@ async fn recall(
     Json(serde_json::json!({
         "ok": true,
         "query": query,
+        "project": project,
         "checked": crag_core::clock::now_minute(),
         "ranking": ranking,
         "hits": out.into_iter().map(|(_, h)| h).collect::<Vec<_>>(),
@@ -1324,6 +1327,7 @@ async fn report(
             "ok": true, "check_id": r.check_id, "lane_id": r.lane_id,
             "seq": r.seq, "verdict": r.verdict.as_str(),
             "outcome": r.outcome.as_str(), "state": r.state.as_str(),
+            "checked": crag_core::clock::now_minute(),
         }))
         .into_response(),
         Err(e) => fail(e).into_response(),
@@ -1351,7 +1355,10 @@ async fn retire(
     on_arrival(&app, &headers);
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
     match crag_core::retire_check(&conn, body.check_id) {
-        Ok(done) => Json(serde_json::json!({ "ok": true, "retired": done })).into_response(),
+        Ok(done) => Json(serde_json::json!({
+            "ok": true, "check_id": body.check_id, "retired": done,
+        }))
+        .into_response(),
         Err(e) => fail(e).into_response(),
     }
 }
@@ -1811,6 +1818,10 @@ async fn propose(
     };
 
     use crag_core::instruction::propose::{Answer, LineReason};
+    let heading = section
+        .heading
+        .clone()
+        .unwrap_or_else(|| crag_core::instruction::site::NO_HEADING.to_string());
     let owed = section.statements.len();
     let mut answered: std::collections::BTreeMap<usize, Answer> = Default::default();
     let mut twice = Vec::new();
@@ -1840,6 +1851,7 @@ async fn propose(
         return Json(serde_json::json!({
             "ok": false,
             "error": "a verdict named a statement this section does not have",
+            "heading": heading,
             "unknown_statements": unknown,
         }))
         .into_response();
@@ -1848,6 +1860,7 @@ async fn propose(
         return Json(serde_json::json!({
             "ok": false,
             "error": "one verdict per statement: put every check for a statement in its one verdict",
+            "heading": heading,
             "statements_answered_twice": twice,
         }))
         .into_response();
@@ -1858,6 +1871,7 @@ async fn propose(
         return Json(serde_json::json!({
             "ok": false,
             "error": "incomplete: every statement of the section needs a verdict",
+            "heading": heading,
             "missing_statements": missing.iter().filter_map(|&i| statement_of(i)).collect::<Vec<_>>(),
         }))
         .into_response();
@@ -1870,6 +1884,7 @@ async fn propose(
         return Json(serde_json::json!({
             "ok": false,
             "error": "unexplained: a statement with no checks and no ambiguous rewrite needs a reason: structural, example, conditional, or uncheckable with a why",
+            "heading": heading,
             "reasonless_statements": unexplained,
         }))
         .into_response();
@@ -1911,6 +1926,7 @@ async fn propose(
         return Json(serde_json::json!({
             "ok": false,
             "error": "inadequate: a verdict's covers does not match what its checks read",
+            "heading": heading,
             "inadequate": inadequate,
         }))
         .into_response();
@@ -2241,9 +2257,16 @@ async fn propose(
         .map(|s| s.hash.as_str())
         .collect();
 
+    let path = match &target {
+        Proposing::Repo { path, .. } => Some(path.clone()),
+        Proposing::Note { .. } => None,
+    };
     let mut reply = serde_json::json!({
         "ok": true,
         "source_id": source_id,
+        "project": project,
+        "path": path,
+        "heading": heading,
         "section": section_hash,
         "admitted": admitted,
         "kept": kept.iter().map(|(id, p)| {
@@ -2276,13 +2299,12 @@ fn explain(app: &Engine, headers: &HeaderMap, check_id: i64) -> axum::response::
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
     };
-    let checks = match store.live_checks() {
-        Ok(c) => c,
+    let check = match store.check(check_id) {
+        Ok(Some(c)) => c,
+        Ok(None) => return fail(format!("check {check_id} not found")).into_response(),
         Err(e) => return fail(e).into_response(),
     };
-    let Some(check) = checks.iter().find(|c| c.id == check_id) else {
-        return fail(format!("check {check_id} not found or retired")).into_response();
-    };
+    let check = &check;
     let source = match crag_core::source::head(store.conn(), check.source_id) {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -2354,17 +2376,22 @@ fn explain(app: &Engine, headers: &HeaderMap, check_id: i64) -> axum::response::
     // delivery's, with the sentence every other view shows for it.
     let session = session_of(headers);
     let resolver = app.resolver(&store);
-    let now = crag_core::store::ask::deliver_check_locked(
-        &store,
-        &app.write,
-        &resolver,
-        &app.device,
-        check.source_id,
-        check.id,
-        &session,
-    )
-    .ok()
-    .flatten();
+    // A retired check is not asked again: it is shown as it last stood.
+    let now = (!check.is_retired())
+        .then(|| {
+            crag_core::store::ask::deliver_check_locked(
+                &store,
+                &app.write,
+                &resolver,
+                &app.device,
+                check.source_id,
+                check.id,
+                &session,
+            )
+            .ok()
+            .flatten()
+        })
+        .flatten();
     let word = now.as_ref().map_or(entry.word(), |s| {
         crag_core::verdict::Verdict::parse(s.verdict).unwrap_or(entry.word())
     });
@@ -2374,6 +2401,10 @@ fn explain(app: &Engine, headers: &HeaderMap, check_id: i64) -> axum::response::
     let mut out = serde_json::json!({
         "ok": true,
         "check_id": check.id,
+        "source_id": check.source_id,
+        "project": source.project,
+        "origin": source.origin.as_str(),
+        "device": app.device,
         "statement": crag_core::verdict::statement_text(check),
         "claim": check.asks,
         "kind": check.kind.as_str(),
@@ -2394,6 +2425,13 @@ fn explain(app: &Engine, headers: &HeaderMap, check_id: i64) -> axum::response::
     });
     if check.covers.as_deref() == Some("partial") {
         out["gap"] = serde_json::json!(check.gap);
+    }
+    if let Some(at) = &check.retired_at {
+        let reason = crag_core::store::retire::retired_by_crag(store.conn(), check.id)
+            .ok()
+            .flatten()
+            .map(|(_, why)| why);
+        out["retired"] = serde_json::json!({ "at": at, "reason": reason });
     }
     if let Some(s) = &now {
         if let Some(w) = &s.whereabouts {
@@ -2460,10 +2498,10 @@ fn list_sections(
     Json(serde_json::json!({ "ok": true, "files": files })).into_response()
 }
 
-/// One section as a listing reports it: its heading, range, hash, whether it
+/// One section as a listing reports it: its heading, lines, hash, whether it
 /// needs extraction, and the statements a verdict is owed for, each
-/// `{index, lines, text, kind}`. `owed` is how many there are: a section
-/// with none (a heading alone) is answered by an empty `verdicts`.
+/// `{index, lines, text, kind}`. A section with none (a heading alone) is
+/// answered by an empty `verdicts`.
 fn section_json(s: &crag_core::instruction::section::Section, needs: bool) -> serde_json::Value {
     let statements: Vec<serde_json::Value> = s
         .statements
@@ -2479,11 +2517,8 @@ fn section_json(s: &crag_core::instruction::section::Section, needs: bool) -> se
         .collect();
     serde_json::json!({
         "heading": s.heading,
-        "start_line": s.start_line,
-        "end_line": s.end_line,
         "lines": s.lines,
         "hash": s.hash,
-        "owed": s.statements.len(),
         "statements": statements,
         "needs_extraction": needs,
     })
@@ -2559,6 +2594,240 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "git {args:?}");
+    }
+
+    #[tokio::test]
+    async fn every_reply_the_daemon_gives_reads_as_text_through_the_renderers() {
+        use crag_core::text;
+        let Bed { app, db, file } = bed("as-text");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("settings.toml"), "[server]\nport = 8786\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "first"]);
+        let settings = crag_core::paths::slash(repo.join("settings.toml"));
+        let missing = crag_core::paths::slash(repo.join("src/index.ts"));
+        let subject = crag_core::paths::slash(&file);
+
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "Config lives in settings.toml. The entry point is src/index.ts.",
+                "project": "crag",
+                "checks": [
+                    { "claim": "Config lives in settings.toml.", "kind": "path",
+                      "spec": { "path": settings } },
+                    { "claim": "The entry point is src/index.ts.", "kind": "path",
+                      "spec": { "path": missing } },
+                    { "claim": "the daemon binds loopback", "kind": "file_contains",
+                      "spec": { "path": subject, "pattern": "loopback" } },
+                    { "claim": "a port check", "kind": "port", "spec": { "port": 1 } },
+                ],
+            }),
+        )
+        .await;
+        let note = saved["source_id"].as_i64().unwrap();
+        let text_of_save = text::saved(&saved);
+        assert!(
+            text_of_save.starts_with(&format!(
+                "Saved #{note} in crag. 3 checks admitted, 2 hold now. 1 born failing: "
+            )),
+            "{text_of_save}"
+        );
+        assert!(
+            text_of_save.contains("1 rejected: \"a port check\":"),
+            "{text_of_save}"
+        );
+        assert!(
+            text_of_save.contains("2 statements of the story owed a verdict"),
+            "{text_of_save}"
+        );
+        let failing = saved["born_failing"][0]["check_id"].as_i64().unwrap();
+
+        // recall(query): out of date first, and the check id only where an
+        // action is expected.
+        let recalled = post(
+            &app,
+            "/recall",
+            serde_json::json!({ "query": "config settings entry point", "project": "crag" }),
+        )
+        .await;
+        let hits = text::recall_hits(&recalled);
+        assert!(
+            hits.starts_with("1 note matches \"config settings entry point\" (checked "),
+            "{hits}"
+        );
+        assert!(hits.contains(&format!("#{note} crag, ")), "{hits}");
+        // Born failing, it was never seen to hold: never proven, not out of
+        // date, and the note is partly verified.
+        assert!(hits.contains("PARTLY VERIFIED\n"), "{hits}");
+        assert!(
+            hits.contains(&format!(
+                "(check {failing}, never proven: save(source_id={note}, checks=[{{..., \"replaces\": {failing}}}]) or retire({failing}))"
+            )),
+            "{hits}"
+        );
+        assert!(
+            hits.contains("\"Config lives in settings.toml.\" "),
+            "{hits}"
+        );
+        assert!(
+            hits.contains(&format!("all of it: recall(source_id={note}))")),
+            "{hits}"
+        );
+        let nothing = post(
+            &app,
+            "/recall",
+            serde_json::json!({ "query": "zzzz qqqq", "project": "crag" }),
+        )
+        .await;
+        assert_eq!(
+            text::recall_hits(&nothing),
+            "Nothing matches \"zzzz qqqq\" in crag."
+        );
+
+        // recall(source_id) and recall(check_id).
+        let whole = text::whole_note(
+            &post(&app, "/recall", serde_json::json!({ "source_id": note })).await,
+        );
+        assert!(
+            whole.starts_with(&format!("#{note} crag, decision, saved ")),
+            "{whole}"
+        );
+        assert!(
+            whole.contains("The entry point is src/index.ts."),
+            "{whole}"
+        );
+        assert!(whole.contains("\nStatements ("), "{whole}");
+        let one =
+            text::check(&post(&app, "/recall", serde_json::json!({ "check_id": failing })).await);
+        assert!(
+            one.starts_with(&format!("Check {failing} of #{note} (crag). ")),
+            "{one}"
+        );
+        assert!(
+            one.contains("Statement: \"The entry point is src/index.ts.\"\nSited: note #"),
+            "{one}"
+        );
+        assert!(one.contains("\nReads: path "), "{one}");
+        assert!(one.contains("\nCovers: not stated\n"), "{one}");
+        assert!(one.contains("\nNever held\n"), "{one}");
+        assert!(one.contains("\nReadings:\n  "), "{one} ");
+
+        // retire, then the same check recalled as retired.
+        let retired = post(&app, "/retire", serde_json::json!({ "check_id": failing })).await;
+        assert_eq!(text::retired(&retired), format!("Check {failing} retired."));
+        let again = post(&app, "/retire", serde_json::json!({ "check_id": failing })).await;
+        assert_eq!(
+            text::retired(&again),
+            format!("Check {failing} was already retired.")
+        );
+        let gone =
+            text::check(&post(&app, "/recall", serde_json::json!({ "check_id": failing })).await);
+        assert!(
+            gone.starts_with(&format!("Check {failing} of #{note} (crag), retired on ")),
+            "{gone}"
+        );
+        assert!(!gone.contains("\nNow: "), "{gone}");
+
+        // report on a judged check.
+        let judged = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "source_id": note,
+                "checks": [{ "claim": "the release build passes", "kind": "judged",
+                             "spec": {}, "reads": ["Cargo.toml"] }],
+            }),
+        )
+        .await;
+        assert_eq!(
+            text::saved(&judged),
+            format!("Added to #{note} in crag. 1 check admitted, 1 holds now. 2 statements of the story owed a verdict: propose(source_id={note}).")
+        );
+        let judged_id = judged["accepted"][0].as_i64().unwrap();
+        let reported = post(
+            &app,
+            "/report",
+            serde_json::json!({ "check_id": judged_id, "reply": "ok", "holds": false }),
+        )
+        .await;
+        let said = text::reported(&reported);
+        assert!(
+            said.starts_with(&format!(
+                "Check {judged_id} answered: does not hold. Recorded on this device, "
+            )),
+            "{said}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proposed_section_and_a_refused_one_read_as_text() {
+        use crag_core::text;
+        let Bed { app, db, .. } = bed("propose-text");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        std::fs::write(
+            repo.join("AGENTS.md"),
+            "# Rules\n\n## Build and test\n- cargo test runs before every commit\n- clippy is clean\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("Cargo.toml"), "[package]\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "first"]);
+        register_project(&db, "widget", &repo);
+
+        let listed = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
+        let trimmed = text::listing(&listed);
+        assert!(trimmed.get("ok").is_none());
+        let section = &trimmed["files"][0]["sections"][1];
+        assert_eq!(section["heading"], "## Build and test");
+        assert!(section.get("start_line").is_none() && section.get("owed").is_none());
+        let hash = section["hash"].as_str().unwrap().to_string();
+
+        let refused = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": hash,
+                "verdicts": [ { "statement": 0, "reason": "structural" } ]
+            }),
+        )
+        .await;
+        assert_eq!(
+            text::refused(&refused),
+            "Refused: 1 statement of ## Build and test has no verdict: 1 \"clippy is clean\"."
+        );
+
+        let answered = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": hash,
+                "verdicts": [
+                    { "statement": 0, "covers": "existence", "checks": [{
+                        "claim": "Cargo.toml exists", "kind": "path",
+                        "spec": { "path": "Cargo.toml" } }] },
+                    { "statement": 1, "reason": "uncheckable", "why": "a matter of taste" },
+                ]
+            }),
+        )
+        .await;
+        let said = text::proposed(&answered);
+        assert!(
+            said.starts_with(
+                "## Build and test answered: 0 kept, 1 admitted, 0 retired, 0 ignored. "
+            ),
+            "{said}"
+        );
+        assert!(
+            said.contains("Status block written to AGENTS.md."),
+            "{said}"
+        );
+        assert!(said.ends_with("1 section still needs verdicts."), "{said}");
     }
 
     #[tokio::test]
@@ -2760,7 +3029,11 @@ mod tests {
         assert_ne!(replacement, first);
 
         let old = post(&app, "/recall", serde_json::json!({ "check_id": first })).await;
-        assert_eq!(old["ok"], false, "replaced means retired: {old}");
+        assert!(old["retired"].is_object(), "replaced means retired: {old}");
+        assert!(
+            old["observed"].is_null(),
+            "a retired check is not read: {old}"
+        );
         let new = post(
             &app,
             "/recall",
@@ -3245,7 +3518,7 @@ mod tests {
         let sections = files[0]["sections"].as_array().unwrap();
         assert_eq!(sections.len(), 2);
         assert_eq!(sections[1]["heading"], "## Two");
-        assert_eq!(sections[1]["start_line"], 4);
+        assert_eq!(sections[1]["lines"][0], 4);
         // Content never crosses the wire — only what a caller needs to Read
         // the right lines itself.
         assert!(files[0].get("content").is_none());
@@ -3408,7 +3681,7 @@ mod tests {
         let scanned = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
         let two = &scanned["files"][0]["sections"][1];
         let two_hash = two["hash"].as_str().unwrap().to_string();
-        assert_eq!(two["owed"], 1, "{two}");
+        assert_eq!(two["statements"].as_array().unwrap().len(), 1, "{two}");
         let verdicts = serde_json::json!([{ "statement": 0, "reason": "structural" }]);
 
         // Section Two answered with no checks at all — the sharpest form of
@@ -3897,7 +4170,11 @@ mod tests {
         assert!(listed.get("coverage").is_none(), "{listed}");
         let sections = listed["sections"].as_array().unwrap();
         assert_eq!(sections.len(), 2, "{listed}");
-        assert_eq!(sections[0]["owed"], 2, "{listed}");
+        assert_eq!(
+            sections[0]["statements"].as_array().unwrap().len(),
+            2,
+            "{listed}"
+        );
         assert_eq!(
             sections[0]["statements"][1],
             serde_json::json!({
@@ -4142,7 +4419,7 @@ mod tests {
         let sections = listed["sections"].as_array().unwrap();
         let owed: usize = sections
             .iter()
-            .map(|s| s["owed"].as_u64().unwrap() as usize)
+            .map(|s| s["statements"].as_array().unwrap().len())
             .sum();
         println!(
             "note #{note}: {}, {} owed to the agent",
@@ -4152,7 +4429,7 @@ mod tests {
 
         let mut last = serde_json::Value::Null;
         for s in sections {
-            let verdicts: Vec<serde_json::Value> = (0..s["owed"].as_u64().unwrap())
+            let verdicts: Vec<serde_json::Value> = (0..s["statements"].as_array().unwrap().len())
                 .map(|i| serde_json::json!({ "statement": i, "reason": "uncheckable", "why": "dry run" }))
                 .collect();
             let r = post(
@@ -5112,7 +5389,10 @@ crag · 0 rules
         assert_eq!(again[0]["ignored"][0]["line"], 2);
 
         let explained = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
-        assert_eq!(explained["ok"], false, "still retired: {explained}");
+        assert!(
+            explained["retired"].is_object(),
+            "still retired: {explained}"
+        );
         let block = std::fs::read_to_string(&agents_md).unwrap();
         assert!(
             !block.contains("AGENTS.md exists"),

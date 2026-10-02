@@ -725,6 +725,9 @@ mod tests {
         git(&repo, &["commit", "-q", "-m", "first"]);
         register_project(&db, "widget", &repo);
         let (app, _) = crate::daemon::build_engine(db.clone(), None, true).unwrap();
+        // The checkout's token is minted before the call, so the test and
+        // the work beside the call read the same one.
+        let lane = crag_core::lane_binding(Some(&repo));
         let req = Request::builder()
             .method("POST")
             .uri("/touch")
@@ -736,7 +739,6 @@ mod tests {
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert!(resp.status().is_success());
-        let lane = crag_core::lane_binding(Some(&repo));
         let head = crag_core::head_commit(&repo).unwrap();
         // The reconcile runs beside the call; the call does not wait for it.
         let deadline = Instant::now() + Duration::from_secs(20);

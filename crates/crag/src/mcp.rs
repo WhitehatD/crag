@@ -128,7 +128,7 @@ fn tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "save",
-            "description": "Write a note, or add checks to one that exists. With `story`: a new note (prose, never treated as fact) and optionally `checks` authored alongside it — use when something worth remembering just happened: a root cause found, a decision made, a pattern confirmed. With `source_id` instead of `story`: add `checks` to that existing note — use the moment you are standing in front of the thing a past note talked about and can now write a real question about it. A rejected check costs only itself; the note still saves. Every new check crag can read is read once, now; the reply's `born_failing` lists each one whose reading did not hold — {check_id, claim, verdict, found, exits} — and each must be resolved before you move on: fix the check (save with `replaces`), supersede the note if the claim is stale, or retire it. A source_id that names an instruction file is refused: a file's checks come from its lines, through `propose`. The reply's `statements_owed` is how many statements of the story a verdict is owed for; `propose(source_id)` is how a note's statements are answered, with checks or with the reason none can be made.",
+            "description": "Write a note, or add checks to one that exists. With `story`: a new note (prose, never treated as fact) and optionally `checks` authored alongside it: use when something worth remembering just happened, a root cause found, a decision made, a pattern confirmed. With `source_id` instead of `story`: add `checks` to that existing note: use the moment you are standing in front of the thing a past note talked about and can now write a real question about it. A rejected check costs only itself; the note still saves. Every new check crag can read is read once, now, and each one born failing must be resolved before you move on: fix the check (save with `replaces`), supersede the note if the claim is stale, or retire it. A source_id that names an instruction file is refused: a file's checks come from its lines, through `propose`. `propose(source_id)` is how a note's statements are answered, with checks or with the reason none can be made. Replies in plain text: the note saved, how many checks hold now, each check born failing with what was seen and the call that fixes or retires it, each check rejected and why, and how many statements of the story are owed a verdict.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -145,7 +145,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "recall",
-            "description": "Ask what is known. With `query`: notes ranked by words (and meaning, when a model is loaded), scoped to the current project by default; call before non-trivial work, on any error, or when the user references a past session. The reply is {query, checked, ranking: words+meaning|words, hits}. Each hit is {id, project, type, saved, standing, statements, story, chars, whole}: `standing` is what the note stands as now, one of verified · partly verified · out of date · unverified (nothing about it holds, or it has no checks) · historical (it names a tool that no longer exists, or a newer handoff replaced it); `statements` are what the note claims, each {text, verdict, observed, check_id, whereabouts?}, where `verdict` is verified · partly verified · out of date · unproven (crag has never seen it hold) · unanswered (a judged check nobody answered) · not here, and `observed` is one sentence of what crag saw just now (\"src/index.ts does not exist. Commit a41f2c9 (...) renamed it to src/main.ts.\"); `story` is the first 300 characters of the prose, never the whole of it: call `whole`, recall(source_id=N), for that. Unverified and historical notes rank at half. With `source_id` instead of `query`: one note whole, its story, standing, every statement, coverage, dates, tags and type; an instruction file's source gives its path and statements, never the file. With `check_id` instead: one check, read again now: its statement and site, `reads` (what it reads), `observed`, `verdict` and the `word` it is made of, trusted since, its last five readings, the cause commit, whereabouts, and the corroboration result.",
+            "description": "Ask what is known. With `query`: notes ranked by words (and meaning, when a model is loaded), scoped to the current project by default; call before non-trivial work, on any error, or when the user references a past session. It replies in plain text, one block per note: what the note stands as now (OUT OF DATE, VERIFIED, PARTLY VERIFIED, UNVERIFIED, or HISTORICAL when it names a tool that no longer exists or a newer note replaced it), each statement with what crag saw of it just now and, only where you are expected to act, its check id and the call to make, and how the note opens. With `source_id` instead of `query`: one note whole, its story verbatim and every statement the same way; an instruction file's source gives its statements and their verdicts, never the file. With `check_id` instead: one check, read again now, one fact a line: its statement, where it is stated, what it reads and covers, what was seen now, since when it is trusted, its last five readings, the commit that broke it, where its target went, and the way out when one is expected.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -160,10 +160,10 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "propose",
-            "description": "The instruction files of a project (AGENTS.md, CLAUDE.md, .cursorrules, .github/copilot-instructions.md) and the checks their statements state. Three shapes by what is given. No `path`: every instruction file, each with its sections: heading, a content `hash`, `needs_extraction` (true when that section's current text has not been proposed yet), `owed` and `statements`, each {index, lines, text, kind}, the unit a verdict is owed for. Headings, blank lines, fence markers, HTML comments, table separators, rules and crag's own status block are never statements. A statement is a `list_item` (one item, however many lines it wraps over), a `sentence` (one sentence of a paragraph), a `command` (one line of a fenced block) or a `table_row` (a header or body row). Read the file yourself for the context around them. `path` only: that one file's sections. `path` + `section` + `verdicts`: answer one section, one verdict per statement in its `statements`, or the call is refused and names what is missing. A verdict is {statement, checks?, covers?, gap?, ambiguous?, reason?, why?}. One verdict per statement; a statement that says two things gets two checks. A check reads an observation, it never proves the sentence: say with `covers` whether the statement could become false while every check still holds, and name the gap when it could. A file existing proves nothing about its contents: a statement about contents gets file_contains or config_key, a statement about a command gets judged with that command, a statement about a URL gets http. `covers` is required with checks: \"full\" (while every check holds, the statement is true), \"partial\" (it could become false while they hold; `gap` is then required, one sentence naming what the checks do not read, e.g. \"that the app actually loads settings.toml\") or \"existence\" (the statement asserts nothing beyond the thing existing). Checks that are all existence probes (path, port, git_history with no `matches`) are refused with covers \"full\", and covers \"existence\" is refused beside a check that reads more. Set `ambiguous` to a proposed rewrite only when a statement cannot be split into checks. A statement with no checks and no rewrite gives `reason`, one of four. `structural`: a statement that states nothing (\"Rules:\"). `example`: an illustration (\"e.g. src/foo.ts\"), not a rule about the repository. `conditional`: a rule that applies only when something holds (\"if a .env exists\"). `uncheckable`: a real claim nothing crag reads can answer, with `why` saying what is missing in a few words; the status block lists it as stated but unchecked. A statement with no checks, no rewrite and no reason refuses the whole section and names it. Each check is {claim, kind, spec, reads?} with the kinds and specs `save` takes: a `judged` check, answered by you through `report`, may name a `command` and needs `reads`; `spec.expect` is \"absent\" for a prohibition (\"never create pages/api/\"), otherwise omitted."
+            "description": "The instruction files of a project (AGENTS.md, CLAUDE.md, .cursorrules, .github/copilot-instructions.md) and the checks their statements state. Three shapes by what is given. No `path`: every instruction file as JSON, each with its sections: heading, lines, a content `hash`, `needs_extraction` (true when that section's current text has not been proposed yet) and `statements`, each {index, lines, text, kind}, the unit a verdict is owed for. Headings, blank lines, fence markers, HTML comments, table separators, rules and crag's own status block are never statements. A statement is a `list_item` (one item, however many lines it wraps over), a `sentence` (one sentence of a paragraph), a `command` (one line of a fenced block) or a `table_row` (a header or body row). Read the file yourself for the context around them. `path` only: that one file's sections. `path` + `section` + `verdicts`: answer one section, one verdict per statement in its `statements`, or the call is refused and names what is missing. A verdict is {statement, checks?, covers?, gap?, ambiguous?, reason?, why?}. One verdict per statement; a statement that says two things gets two checks. A check reads an observation, it never proves the sentence: say with `covers` whether the statement could become false while every check still holds, and name the gap when it could. A file existing proves nothing about its contents: a statement about contents gets file_contains or config_key, a statement about a command gets judged with that command, a statement about a URL gets http. `covers` is required with checks: \"full\" (while every check holds, the statement is true), \"partial\" (it could become false while they hold; `gap` is then required, one sentence naming what the checks do not read, e.g. \"that the app actually loads settings.toml\") or \"existence\" (the statement asserts nothing beyond the thing existing). Checks that are all existence probes (path, port, git_history with no `matches`) are refused with covers \"full\", and covers \"existence\" is refused beside a check that reads more. Set `ambiguous` to a proposed rewrite only when a statement cannot be split into checks. A statement with no checks and no rewrite gives `reason`, one of four. `structural`: a statement that states nothing (\"Rules:\"). `example`: an illustration (\"e.g. src/foo.ts\"), not a rule about the repository. `conditional`: a rule that applies only when something holds (\"if a .env exists\"). `uncheckable`: a real claim nothing crag reads can answer, with `why` saying what is missing in a few words; the status block lists it as stated but unchecked. A statement with no checks, no rewrite and no reason refuses the whole section and names it. Each check is {claim, kind, spec, reads?} with the kinds and specs `save` takes: a `judged` check, answered by you through `report`, may name a `command` and needs `reads`; `spec.expect` is \"absent\" for a prohibition (\"never create pages/api/\"), otherwise omitted."
                 .to_string()
                 + SPEC_TEXT
-                + " crag reconciles by content (identity is claim, kind, spec and polarity; `covers` and `gap` are not part of it, so changing them updates the check), admits new checks and reads each once, corroborates each against the commit its statement's first line was written in, retires checks the file no longer states, ignores proposals matching a check someone retired, and rewrites the status block: a partial check is listed with its gap, and a check whose statement changed is listed with the section to propose again. Any change to a section, its heading included, makes it need extraction again; its checks are kept by identity and re-sited. The reply's `born_failing` lists each new check whose first reading did not hold, {check_id, claim, verdict, found, exits}, and each must be resolved before you move on: propose the section again with the check corrected, edit the statement if the claim is stale, or retire it. If the file changed since it was listed, list it again. Propose every section with needs_extraction. A NOTE is a source too: give `source_id` in place of `path` (and no `project`: the note knows it) and the same three shapes apply to the note's story: `source_id` alone lists its sections and statements; `source_id` + `section` + `verdicts` answers one. A note's checks are not corroborated (no commit wrote its statements; trust comes from the birth read) and no status block is written; the reply carries `coverage` {statements_owed, statements_answered, checks, uncheckable, partial} instead, and `recall` hits and `recall(check_id)` carry it for any note that has been proposed. A statement you read and found nothing checkable in is answered with a reason, so it is recorded as read rather than never read.",
+                + " crag reconciles by content (identity is claim, kind, spec and polarity; `covers` and `gap` are not part of it, so changing them updates the check), admits new checks and reads each once, corroborates each against the commit its statement's first line was written in, retires checks the file no longer states, ignores proposals matching a check someone retired, and rewrites the status block: a partial check is listed with its gap, and a check whose statement changed is listed with the section to propose again. Any change to a section, its heading included, makes it need extraction again; its checks are kept by identity and re-sited. Each new check born failing must be resolved before you move on: propose the section again with the check corrected, edit the statement if the claim is stale, or retire it. The reply to a section is plain text: how many checks were kept, admitted, retired and ignored, each check born failing with what was seen and its fix, whether the status block was written, and how many sections still need verdicts; a refusal names the statements it is about. If the file changed since it was listed, list it again. Propose every section with needs_extraction. A NOTE is a source too: give `source_id` in place of `path` (and no `project`: the note knows it) and the same three shapes apply to the note's story: `source_id` alone lists its sections and statements; `source_id` + `section` + `verdicts` answers one. A note's checks are not corroborated (no commit wrote its statements; trust comes from the birth read) and no status block is written; the reply says how many of the story's statements are answered instead, its coverage, and `recall(source_id)` says it for any note that has been proposed. A statement you read and found nothing checkable in is answered with a reason, so it is recorded as read rather than never read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -194,7 +194,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "report",
-            "description": "Hand back a reply you obtained for a check — the only thing you supply. crag stamps the lane, the world and the grade itself; you never state where the reply came from. Use for a `judged` check: after running the `command` its spec names, or making the judgment it asks for; pass `holds` with it. The reply gives the `verdict` your answer yields, its `outcome` and its `state` against your previous answer.",
+            "description": "Hand back a reply you obtained for a check: the only thing you supply. crag stamps the lane, the world and the grade itself; you never state where the reply came from. Use for a `judged` check: after running the `command` its spec names, or making the judgment it asks for; pass `holds` with it. Replies in one plain sentence: what your answer makes the check, and when it was recorded.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -207,7 +207,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "retire",
-            "description": "Declare a check is no longer a question worth repeating. No reason, no verdict — it means only that this question should stop being asked. History stays, in full, forever. The same for a note's check and an instruction file's: a retired file check is not admitted again when its line is next proposed, and leaves the status block.",
+            "description": "Declare a check is no longer a question worth repeating. No reason, no verdict: it means only that this question should stop being asked. History stays, in full, forever. The same for a note's check and an instruction file's: a retired file check is not admitted again when its line is next proposed, and leaves the status block. Replies in one plain sentence: retired, or already retired.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "check_id": { "type": "integer" } },
@@ -230,13 +230,37 @@ fn call_tool(req: &Value, daemon_url: &str, harness: Option<&str>) -> Result<Val
     };
 
     match post(daemon_url, route, &args, harness) {
-        Ok(body) => Ok(json!({
-            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&body)? }],
-            "isError": !body.get("ok").and_then(Value::as_bool).unwrap_or(true),
-        })),
+        Ok(body) => {
+            let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(true);
+            Ok(json!({
+                "content": [{ "type": "text", "text": render(name, &args, &body, ok) }],
+                "isError": !ok,
+            }))
+        }
         Err(e) => Ok(tool_error(format!(
             "crag daemon unreachable at {daemon_url}: {e}. Is `crag daemon` running?"
         ))),
+    }
+}
+
+/// What one tool call's reply reads as to the agent: plain text, rendered
+/// from the daemon's JSON ([`crag_core::text`]), except `propose`'s listing,
+/// which stays JSON because the agent answers it field by field.
+fn render(tool: &str, args: &Value, body: &Value, ok: bool) -> String {
+    use crag_core::text;
+    let given = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
+    let listing = !given("section") && args["verdicts"].as_array().is_none_or(|v| v.is_empty());
+    match (tool, ok) {
+        (_, false) => text::refused(body),
+        ("propose", true) if listing => text::listing(body).to_string(),
+        ("propose", true) => text::proposed(body),
+        ("recall", true) if given("check_id") => text::check(body),
+        ("recall", true) if given("source_id") => text::whole_note(body),
+        ("recall", true) => text::recall_hits(body),
+        ("save", true) => text::saved(body),
+        ("report", true) => text::reported(body),
+        ("retire", true) => text::retired(body),
+        _ => body.to_string(),
     }
 }
 
@@ -322,6 +346,32 @@ mod tests {
             .collect();
         assert_eq!(names, calls);
         assert_eq!(names, ["save", "recall", "propose", "report", "retire"]);
+    }
+
+    #[test]
+    fn a_reply_is_plain_text_and_only_the_propose_listing_is_json() {
+        let hits = json!({ "ok": true, "query": "port", "project": "crag", "hits": [] });
+        assert_eq!(
+            render("recall", &json!({ "query": "port" }), &hits, true),
+            "Nothing matches \"port\" in crag."
+        );
+        let retired = json!({ "ok": true, "check_id": 4, "retired": true });
+        assert_eq!(
+            render("retire", &json!({ "check_id": 4 }), &retired, true),
+            "Check 4 retired."
+        );
+        let listing = json!({ "ok": true, "files": [{ "path": "AGENTS.md", "sections": [] }] });
+        let text = render("propose", &json!({ "project": "crag" }), &listing, true);
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            parsed,
+            json!({ "files": [{ "path": "AGENTS.md", "sections": [] }] })
+        );
+        let refused = json!({ "ok": false, "error": "source 9 does not exist" });
+        assert_eq!(
+            render("save", &json!({ "source_id": 9 }), &refused, false),
+            "source 9 does not exist."
+        );
     }
 
     #[test]
@@ -445,6 +495,12 @@ mod tests {
         assert_eq!(propose["inputSchema"]["required"], json!([]));
         assert!(propose["inputSchema"]["properties"]["source_id"].is_object());
         assert!(d.contains("coverage"));
+        assert!(d.contains("plain text"));
+        // What comes back is said where the model reads it.
+        for tool in ["save", "recall", "report", "retire"] {
+            let said = by_name(tool)["description"].as_str().unwrap().to_string();
+            assert!(said.contains("plain"), "{tool}: {said}");
+        }
         // The adequacy sentences the agent answers `covers` by, verbatim.
         for sentence in [
             "One verdict per statement; a statement that says two things gets two checks.",
@@ -518,10 +574,10 @@ mod tests {
                 assert!(text.contains(&format!("`{field}")), "{tool}: `{field}`");
             }
         }
-        assert!(propose.contains("{check_id, claim, verdict, found, exits}"));
+        assert!(propose.contains("born failing"));
         assert!(save["description"]
             .as_str()
             .unwrap()
-            .contains("{check_id, claim, verdict, found, exits}"));
+            .contains("born failing"));
     }
 }
