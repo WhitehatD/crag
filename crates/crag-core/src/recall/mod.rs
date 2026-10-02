@@ -338,6 +338,67 @@ impl Hit {
     }
 }
 
+/// Tools a note may name that no longer exist: calls and commands of engines
+/// crag replaced, and crag's own calls and CLI commands that were removed or
+/// folded into the five calls (`attach`/`explain`/`scan` into `save`,
+/// `recall` and `propose`; `inbox`/`accept`/`refresh` deleted). A note whose
+/// story tells the agent to use one is historical whatever its checks say —
+/// [`retired_tool_named`] finds them. The one list; add a name here when a
+/// tool is removed.
+///
+/// The first group is distinctive enough to match as a word anywhere. The
+/// second are ordinary English words too, so they match only where they read
+/// as a tool ([`retired_tool_named`]).
+pub const RETIRED_TOOLS: &[&str] = &[
+    "recall_principle",
+    "save_insight",
+    "promote_insight",
+    "verify-insight-v2",
+    "verify_insight",
+    "brain-cli",
+    "engine-cli",
+    "session_diary",
+    "project_context",
+    "cost_report",
+];
+
+/// Retired tools whose names are also everyday words: matched only as
+/// `crag <word>`, `mcp__crag__<word>`, `` `<word>` `` or `<word>(`.
+pub const RETIRED_TOOL_WORDS: &[&str] =
+    &["attach", "explain", "scan", "inbox", "accept", "refresh"];
+
+/// The first retired tool ([`RETIRED_TOOLS`], [`RETIRED_TOOL_WORDS`]) `text`
+/// names, or `None`. A name matches only as a whole word — `scanner` does
+/// not name `scan` — where a word is a run of letters, digits, `_` and `-`.
+pub fn retired_tool_named(text: &str) -> Option<&'static str> {
+    let lower = text.to_lowercase();
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    // Every whole-word occurrence of `name`, as (start, end) byte offsets.
+    let occurrences = |name: &str| -> Vec<(usize, usize)> {
+        lower
+            .match_indices(name)
+            .map(|(at, _)| (at, at + name.len()))
+            .filter(|&(at, end)| {
+                !lower[..at].chars().next_back().is_some_and(word)
+                    && !lower[end..].chars().next().is_some_and(word)
+            })
+            .collect()
+    };
+    if let Some(name) = RETIRED_TOOLS.iter().find(|n| !occurrences(n).is_empty()) {
+        return Some(name);
+    }
+    RETIRED_TOOL_WORDS.iter().copied().find(|name| {
+        let as_mcp_tool = format!("mcp__crag__{name}");
+        !occurrences(&as_mcp_tool).is_empty()
+            || occurrences(name).into_iter().any(|(at, end)| {
+                let (before, after) = (&lower[..at], &lower[end..]);
+                before.ends_with("crag ")
+                    || (before.ends_with('`') && (after.starts_with('`') || after.starts_with('(')))
+                    || after.starts_with('(')
+            })
+    })
+}
+
 /// The factor a note's score is ranked at: × 0.5 when it is dated, × 0.5
 /// again when a newer session record of its project exists. Recall orders by
 /// it, and so does the prompt hook when it merges hits from several projects.
@@ -1246,6 +1307,33 @@ mod tests {
         )
         .unwrap();
         check
+    }
+
+    #[test]
+    fn a_retired_tool_is_named_as_a_word_and_an_everyday_word_only_as_a_tool() {
+        let named = retired_tool_named;
+        assert_eq!(
+            named("then run verify-insight-v2 on it"),
+            Some("verify-insight-v2")
+        );
+        assert_eq!(named("Call save_insight."), Some("save_insight"));
+        assert_eq!(named("the brain-cli wrapper"), Some("brain-cli"));
+        assert_eq!(named("`crag inbox` lists them"), Some("inbox"));
+        assert_eq!(named("use mcp__crag__attach for that"), Some("attach"));
+        assert_eq!(named("call `explain` with the id"), Some("explain"));
+        assert_eq!(named("scan(project) lists sections"), Some("scan"));
+        assert_eq!(named("crag Refresh asks remote checks"), Some("refresh"));
+        // Everyday words, and longer words that contain a name, are not tools.
+        assert_eq!(
+            named("explain why the scan failed; we accept the risk"),
+            None
+        );
+        assert_eq!(named("attach the logs and refresh the page"), None);
+        assert_eq!(
+            named("the scanner, a refreshed inbox_v2 and verify_insights"),
+            None
+        );
+        assert_eq!(named("recall and save are the calls"), None);
     }
 
     #[test]
