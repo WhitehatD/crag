@@ -2,7 +2,7 @@
 //!
 //! The daemon asks a note's checks the moment it delivers that note, because
 //! a story is never handed over without its checks' latest replies; it asks
-//! what git woke at session start, and every remote check on its own
+//! what git woke when a checkout's HEAD moved, and every remote check on its own
 //! cadence. All of them are this function. Having it once means the lane
 //! discipline — one lane per check per device, found and never minted twice —
 //! is decided in one place and cannot drift between the callers.

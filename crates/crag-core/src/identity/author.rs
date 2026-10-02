@@ -68,7 +68,7 @@ pub fn is_device_path(p: &str) -> bool {
 ///
 /// `session` reads the tool log and nothing else: its surface is the fixed
 /// name [`crate::read::tool_log::SURFACE`], never a file, so no edit and no commit
-/// selects it — it is asked only at session start.
+/// selects it: it is asked only when its session is answered.
 ///
 /// `None` for `judged`: crag cannot ask it, so there is nothing to derive a
 /// surface FROM and it must be declared. The gate that

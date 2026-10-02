@@ -126,9 +126,8 @@ pub fn scan(root: &Path) -> Vec<Scanned> {
 
 /// The hashes of `file`'s sections that need extraction: those whose current
 /// text has not been proposed, as the file's source in `project` records it.
-/// The one computation the `propose` listing's `needs_extraction` and the
-/// session start's "not read yet" line share. Every section of a file that
-/// has no source yet needs it.
+/// The one computation the `propose` listing's `needs_extraction` is. Every
+/// section of a file that has no source yet needs it.
 pub fn unread_sections(
     conn: &rusqlite::Connection,
     project: &str,

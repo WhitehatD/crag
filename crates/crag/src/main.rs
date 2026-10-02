@@ -5,6 +5,7 @@
 //! again when the ground moves under a question, and writes whether each rule
 //! still holds into the instruction file the agent reads while standing there.
 
+mod arrival;
 mod check;
 mod daemon;
 mod harness;
@@ -26,7 +27,7 @@ USAGE:
                                             The one process that writes the
                                             ledger, on 127.0.0.1
     crag mcp       [--url <daemon-url>]     stdio MCP bridge to the daemon
-    crag hook <session-start|prompt|post-tool|session-end> [--db <path>] [--roots <file>]
+    crag hook <prompt|post-tool> [--db <path>] [--roots <file>]
                                             What a harness runs at each moment
     crag check     [--root <dir>] [--json]  Answer .crag/checks.json against
                                             this checkout, for CI. Exits 1 when
@@ -48,7 +49,15 @@ fn main() -> Result<()> {
         ),
         Some("hook") => {
             let Some(event) = args.get(1).and_then(|e| harness::Event::parse(e)) else {
-                eprintln!("crag hook: expected session-start|prompt|post-tool|session-end");
+                // The two moments crag no longer has: a config written before
+                // `crag init` removed them still runs them, and they do
+                // nothing, silently, until it is run again.
+                if !matches!(
+                    args.get(1).map(String::as_str),
+                    Some("session-start" | "session-end")
+                ) {
+                    eprintln!("crag hook: expected prompt|post-tool");
+                }
                 return Ok(());
             };
             let db = flag(&args[2..], "--db")

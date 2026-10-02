@@ -67,7 +67,46 @@ const MIGRATIONS: &[Migration] = &[
         "whereabouts_and_post_tool_shown",
         whereabouts_and_post_tool_shown,
     ),
+    (19, "retired_reason", retired_reason),
+    (20, "sessions_answered", sessions_answered),
 ];
+
+/// Why crag retired a check itself, when it did: `checks.retired_reason`,
+/// NULL for a check an agent retired or one still asked. The daemon's
+/// auto-retire ([`crate::store::retire`]) is its only writer.
+fn retired_reason(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "checks", "retired_reason", "TEXT")
+}
+
+/// Which sessions' `session` checks are answered, and how many calls of each
+/// project's log the answer read: one row per (session, project), replaced
+/// when a session that grew is answered again. The session start hook that
+/// answered them is gone; the daemon answers a session once it is quiet, or
+/// at the next session's first prompt.
+///
+/// Every session already in the tool log is marked answered through what it
+/// logged: the hooks that ran then answered it. `sweep_shown` is dropped:
+/// the session start's housekeeping list was its one reader.
+fn sessions_answered(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sessions_answered (
+             session_id  TEXT    NOT NULL,
+             project     TEXT    NOT NULL,
+             calls       INTEGER NOT NULL,
+             answered_at TEXT    NOT NULL,
+             PRIMARY KEY (session_id, project)
+         );
+         DROP TABLE IF EXISTS sweep_shown;",
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO sessions_answered (session_id, project, calls, answered_at)
+         SELECT session_id, project, COUNT(*), MAX(at) FROM tool_calls
+          WHERE project IS NOT NULL AND project != ''
+          GROUP BY session_id, project",
+        [],
+    )?;
+    Ok(())
+}
 
 /// Sites and reasons are keyed by statement, and a check says how much of
 /// its statement it reads.
@@ -977,18 +1016,17 @@ CREATE TABLE IF NOT EXISTS check_lanes (
 -- newer truth, because the diff between consecutive rows IS the signal. The
 -- one column ever set after the insert is `delivered_at`, below.
 --
--- `delivered_at` — when a `session` check's answer was reported to an agent
--- at a session start. Only `session` rows carry it, and only
+-- `delivered_at`: when a `session` check's answer was reported to an agent
+-- at a session's first prompt. Only `session` rows carry it, and only
 -- read/tool_log.rs touches it:
---   written by `mark_delivered`, from `answer_due` at a START — on the row
---     the start records (reported in the same breath), and on a row the
---     session's own END recorded, the first time a start reports it;
---   read by `latest`, for `answer_due` — an end-recorded answer whose
---     `delivered_at` is NULL is reported by the next start, once.
--- Nothing else writes it: the prompt hook stamps nothing on a result, and
--- the session-start sweep keeps its own `sweep_shown` table. No other
--- kind's row can become a session check's latest, so no other delivery
--- can defeat the once-only report. `idx_check_results_undelivered` is read
+--   written by `mark_delivered`, from `answer_due` at a FIRST PROMPT: on the
+--     row it records (reported in the same breath), and on a row a quiet
+--     session's answer recorded, the first time a first prompt reports it;
+--   read by `latest`, for `answer_due`: a quiet-recorded answer whose
+--     `delivered_at` is NULL is reported by the next first prompt, once.
+-- Nothing else writes it: the prompt hook's recall stamps nothing on a
+-- result. No other kind's row can become a session check's latest, so no
+-- other delivery can defeat the once-only report. `idx_check_results_undelivered` is read
 -- by no query today.
 CREATE TABLE IF NOT EXISTS check_results (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1132,9 +1170,9 @@ mod tests {
                 "insights_fts",
                 "post_tool_shown",
                 "session_meta",
+                "sessions_answered",
                 "source_embeddings",
                 "statement_reasons",
-                "sweep_shown",
                 "tool_calls",
                 "working_set",
             ]
@@ -2199,7 +2237,7 @@ mod tests {
         .unwrap();
 
         ensure(&conn).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 18);
+        assert_eq!(user_version(&conn).unwrap(), latest());
         assert!(columns(&conn, "checks").contains(&"covers".to_string()));
         assert!(columns(&conn, "checks").contains(&"gap".to_string()));
         assert!(!has_table(&conn, "line_reasons").unwrap());
@@ -2239,6 +2277,6 @@ mod tests {
             "a reason on the heading names no statement and is dropped"
         );
         ensure(&conn).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 18, "twice is a no-op");
+        assert_eq!(user_version(&conn).unwrap(), latest(), "twice is a no-op");
     }
 }

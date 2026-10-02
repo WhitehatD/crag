@@ -59,9 +59,9 @@ pub enum Reply {
     /// Plain text, appended as context.
     Text,
     /// `{"hookSpecificOutput":{"hookEventName":<the event's key>,
-    /// "additionalContext":…}}`: Claude Code's envelope at session start and
-    /// after a tool, and Codex's after a tool. After a tool it is the only
-    /// shape that reaches the model; plain stdout there is transcript-only.
+    /// "additionalContext":...}}`: Claude Code's and Codex's envelope after
+    /// a tool. After a tool it is the only shape that reaches the model;
+    /// plain stdout there is transcript-only.
     HookSpecificOutput,
     /// A JSON object with `continue` and `additional_context`. Cursor PARSES
     /// stdout, so plain text there surfaces as a parse error, not as context.
@@ -102,15 +102,13 @@ pub struct Dialect {
     /// Claude Code chose, not something the format implies.
     pub mcp_key: &'static [&'static str],
     pub shape: Shape,
-    /// What this harness calls each of crag's four moments, in [`Event::ALL`]
-    /// order. `None` where a harness has no equivalent — an absence crag
+    /// What this harness calls each of crag's two moments, in [`Event::ALL`]
+    /// order. `None` where a harness has no equivalent: an absence crag
     /// records rather than papers over.
-    pub event_keys: [Option<&'static str>; 4],
-    /// How stdout is read at session-start, after a tool, and at the other
-    /// two moments.
-    pub reply_at_start: Reply,
+    pub event_keys: [Option<&'static str>; 2],
+    /// How stdout is read at a prompt and after a tool.
+    pub reply_at_prompt: Reply,
     pub reply_after_tool: Reply,
-    pub reply_elsewhere: Reply,
     /// Whether what a post-tool hook prints reaches the model at all. Where
     /// it does not, crag puts nothing there but its failure line.
     pub tool_context: bool,
@@ -119,7 +117,7 @@ pub struct Dialect {
     /// hook's own request to the daemon waits two thirds of it
     /// ([`Event::wait_for`]), so a slow daemon is a failure line the agent
     /// reads, never a hook the harness killed mid-sentence.
-    pub timeouts: [u64; 4],
+    pub timeouts: [u64; 2],
     /// Payload fields, in priority order, dotted for one level of nesting.
     /// These ARE the payload contract: what crag believes this harness sends.
     pub session_id_at: &'static [&'static str],
@@ -145,10 +143,11 @@ pub struct Dialect {
     /// that is not known: a partial log would make every `never` rule hold
     /// over the calls it happened to miss, so such a harness logs nothing.
     pub arguments_at: &'static [&'static str],
-    /// Where a session start says why the session started — `startup`,
-    /// `resume`, `clear`, `compact`. A `resume` is when a harness may hand
-    /// one conversation a second id (see `hook::link_resumed`). EMPTY where
-    /// not known.
+    /// Where a payload says why the session started (`startup`, `resume`,
+    /// `clear`, `compact`), for a harness whose prompt payload carries it. A
+    /// `resume` is when a harness may hand one conversation a second id (the
+    /// daemon links the two at the session's first prompt). EMPTY where not
+    /// known.
     pub start_source_at: &'static [&'static str],
     /// Fields whose PRESENCE identifies this harness when nothing said which
     /// one is speaking.
@@ -191,17 +190,11 @@ impl Harness {
                 mcp_format: McpFormat::Json,
                 mcp_key: &["mcpServers", "crag"],
                 shape: Shape::Matcher,
-                event_keys: [
-                    Some("SessionStart"),
-                    Some("UserPromptSubmit"),
-                    Some("PostToolUse"),
-                    Some("SessionEnd"),
-                ],
-                reply_at_start: Reply::HookSpecificOutput,
+                event_keys: [Some("UserPromptSubmit"), Some("PostToolUse")],
+                reply_at_prompt: Reply::Text,
                 reply_after_tool: Reply::HookSpecificOutput,
-                reply_elsewhere: Reply::Text,
                 tool_context: true,
-                timeouts: [15, 8, 5, 10],
+                timeouts: [8, 5],
                 session_id_at: &["session_id"],
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path"],
@@ -234,27 +227,17 @@ impl Harness {
                 mcp_format: McpFormat::Toml,
                 mcp_key: &["mcp_servers", "crag"],
                 shape: Shape::Matcher,
-                // All four names are Claude Code's, checked against OpenAI's
-                // hook docs (learn.chatgpt.com/docs/hooks, read 2026-10-01):
-                // SessionStart, UserPromptSubmit, PostToolUse, and a
-                // whole-session SessionEnd that fires when a conversation is
-                // archived or deleted, when Codex closes, or after thirty
-                // idle minutes — never for a subagent. Codex's per-turn
-                // `Stop` is a different moment and is not mapped.
-                event_keys: [
-                    Some("SessionStart"),
-                    Some("UserPromptSubmit"),
-                    Some("PostToolUse"),
-                    Some("SessionEnd"),
-                ],
-                reply_at_start: Reply::Text,
+                // Both names are Claude Code's, checked against OpenAI's hook
+                // docs (learn.chatgpt.com/docs/hooks, read 2026-10-01).
+                // Codex's per-turn `Stop` is a different moment and is not
+                // mapped.
+                event_keys: [Some("UserPromptSubmit"), Some("PostToolUse")],
+                reply_at_prompt: Reply::Text,
                 // Codex ignores plain stdout after a tool; the envelope's
                 // `additionalContext` is added as developer context.
                 reply_after_tool: Reply::HookSpecificOutput,
-                reply_elsewhere: Reply::Text,
                 tool_context: true,
-                // Codex caps a SessionEnd hook at 3 seconds.
-                timeouts: [15, 8, 5, 3],
+                timeouts: [8, 5],
                 session_id_at: &["session_id", "conversation_id"],
                 cwd_at: &["cwd"],
                 // Codex edits through `apply_patch`, whose patch text rides
@@ -274,7 +257,6 @@ impl Harness {
                 // so the tool log is whole.
                 command_at: &["tool_input.command"],
                 arguments_at: &["tool_input"],
-                // Codex's SessionStart names its source as Claude Code's does.
                 start_source_at: &["source"],
                 detect_by: &["turn_id"],
             },
@@ -289,19 +271,16 @@ impl Harness {
                 mcp_key: &[],
                 shape: Shape::Flat,
                 event_keys: [
-                    Some("sessionStart"),
                     Some("beforeSubmitPrompt"),
                     // afterFileEdit reports the edited path directly, which is
                     // exactly and only what the working set needs.
                     Some("afterFileEdit"),
-                    Some("sessionEnd"),
                 ],
-                reply_at_start: Reply::ContinueObject,
+                reply_at_prompt: Reply::ContinueObject,
                 reply_after_tool: Reply::ContinueObject,
-                reply_elsewhere: Reply::ContinueObject,
                 // afterFileEdit has no output that reaches the model.
                 tool_context: false,
-                timeouts: [15, 8, 5, 10],
+                timeouts: [8, 5],
                 session_id_at: &["conversation_id", "session_id"],
                 // Cursor has no cwd: it reports the workspace roots instead,
                 // and the first is the one the session is anchored to.
@@ -349,34 +328,24 @@ fn join_rel(home: &Path, rel: &str) -> PathBuf {
         .fold(home.to_path_buf(), |p, seg| p.join(seg))
 }
 
-/// The four moments crag needs, named once.
+/// The two moments crag needs, named once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
-    /// Reconcile what moved since this checkout was last looked at.
-    SessionStart,
     /// Put what is relevant in front of the agent, before it answers.
     Prompt,
     /// Record what the agent just touched.
     PostTool,
-    SessionEnd,
 }
 
 impl Event {
     /// In declaration order, which is also the order `Dialect::event_keys` is
     /// indexed by. The two must not drift, and a test pins them together.
-    pub const ALL: [Event; 4] = [
-        Event::SessionStart,
-        Event::Prompt,
-        Event::PostTool,
-        Event::SessionEnd,
-    ];
+    pub const ALL: [Event; 2] = [Event::Prompt, Event::PostTool];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Event::SessionStart => "session-start",
             Event::Prompt => "prompt",
             Event::PostTool => "post-tool",
-            Event::SessionEnd => "session-end",
         }
     }
 
@@ -384,7 +353,7 @@ impl Event {
         Self::ALL.into_iter().find(|e| e.as_str() == s)
     }
 
-    /// The moment as a sentence names it: `session start`, `post tool`.
+    /// The moment as a sentence names it: `prompt`, `post tool`.
     pub fn words(self) -> String {
         self.as_str().replace('-', " ")
     }
@@ -432,8 +401,8 @@ pub struct Incoming {
     pub call: Option<LoggedCall>,
     /// A shell call's command line, when this payload carries one.
     pub command: Option<String>,
-    /// Why a session started (`startup`, `resume`, …), at a session start
-    /// whose harness declares it.
+    /// Why a session started (`startup`, `resume`, ...), when the harness's
+    /// prompt payload declares it.
     pub start_source: Option<String>,
 }
 
@@ -609,19 +578,17 @@ fn raw_at<'a>(v: &'a Value, field: &str) -> Option<&'a Value> {
 
 /// What crag prints back, and how each harness wants to hear it.
 ///
-/// Only two moments can inject: the start of a session and the submission of a
-/// prompt. Everywhere else crag prints nothing at all, because stdout from a
-/// tool hook is noise in a transcript — and `context` is empty there anyway,
-/// which is the same answer arrived at from the other side.
+/// Both moments can inject: the submission of a prompt, and, once per check
+/// per session, the tool call that touched what a check reads. With nothing
+/// to say crag prints nothing at all.
 pub fn render_context(harness: Harness, event: Event, context: &str) -> String {
     if context.is_empty() {
         return String::new();
     }
     let d = harness.dialect();
     let reply = match event {
-        Event::SessionStart => d.reply_at_start,
+        Event::Prompt => d.reply_at_prompt,
         Event::PostTool => d.reply_after_tool,
-        _ => d.reply_elsewhere,
     };
     match reply {
         // Plain text on stdout, appended as context. The JSON envelope is only
@@ -630,7 +597,7 @@ pub fn render_context(harness: Harness, event: Event, context: &str) -> String {
         Reply::Text => context.to_string(),
         Reply::HookSpecificOutput => json!({
             "hookSpecificOutput": {
-                "hookEventName": event.key_for(harness).unwrap_or("SessionStart"),
+                "hookEventName": event.key_for(harness).unwrap_or("PostToolUse"),
                 "additionalContext": context,
             }
         })
@@ -723,7 +690,9 @@ fn is_crag_command(c: &str) -> bool {
         return false;
     }
     // The historical verbs count too: they shipped before commands became
-    // absolute, and leaving one behind would double-fire alongside the new one.
+    // absolute, and leaving one behind would double-fire alongside the new
+    // one. `hook session-start` and `hook session-end` are the two moments
+    // crag no longer has: an install removes the entries that name them.
     let verb = rest.split_whitespace().next().unwrap_or("");
     matches!(
         verb,
@@ -839,12 +808,7 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
     hooks.retain(|_, v| !v.as_array().map(|a| a.is_empty()).unwrap_or(false));
 
     let mut events = Vec::new();
-    for event in [
-        Event::SessionStart,
-        Event::Prompt,
-        Event::PostTool,
-        Event::SessionEnd,
-    ] {
+    for event in Event::ALL {
         let Some((key, entry)) = entry_for(harness, exe, event) else {
             continue;
         };
@@ -1195,7 +1159,53 @@ mod tests {
     }
 
     #[test]
-    fn every_harness_names_all_four_moments_distinctly() {
+    fn init_removes_the_session_start_and_end_hooks_crag_no_longer_has() {
+        // A config an older crag wrote carries entries for the two moments
+        // crag no longer has, beside another tool's hook under the same key.
+        // Installing again removes crag's, keeps the other tool's, and drops
+        // a key left with nothing under it.
+        for h in Harness::ALL {
+            let home = tmphome(&format!("retired-moments-{}", h.name()));
+            let cfg = h.config_path(&home);
+            std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+            let (start, end) = match h {
+                Harness::Cursor => ("sessionStart", "sessionEnd"),
+                _ => ("SessionStart", "SessionEnd"),
+            };
+            let entry = |command: &str| match h.dialect().shape {
+                Shape::Matcher => json!({ "hooks": [{ "type": "command", "command": command }] }),
+                Shape::Flat => json!({ "command": command }),
+            };
+            std::fs::write(
+                &cfg,
+                json!({
+                    "version": 1,
+                    "hooks": {
+                        start: [entry("/bin/crag hook session-start"), entry("other-tool --start")],
+                        end: [entry("/bin/crag hook session-end")],
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let installed = install(h, &home, "/bin/crag").unwrap();
+            assert_eq!(installed.replaced, 2, "{}", h.name());
+            assert_eq!(installed.events, Event::ALL.to_vec(), "{}", h.name());
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+            let kept = v["hooks"][start].as_array().unwrap();
+            assert_eq!(kept.len(), 1, "{}: {v}", h.name());
+            assert!(!is_crag_entry(&kept[0]), "{}: {v}", h.name());
+            assert!(v["hooks"].get(end).is_none(), "{}: {v}", h.name());
+            for e in Event::ALL {
+                assert!(v["hooks"][e.key_for(h).unwrap()].is_array(), "{}", h.name());
+            }
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
+    #[test]
+    fn every_harness_names_both_moments_distinctly() {
         for h in Harness::ALL {
             let keys = h.dialect().event_keys;
             let named: Vec<&str> = keys.iter().flatten().copied().collect();
@@ -1210,10 +1220,10 @@ mod tests {
             );
             for e in Event::ALL {
                 // A harness declaring `None` for a moment means it has no
-                // equivalent at all (`NoSuchMoment`, checked against its own
-                // docs) — not a gap to fill later. Every harness crag knows
-                // today has all four; a `None` appearing anywhere is a
-                // surprise this test catches rather than silently accepts.
+                // equivalent at all, checked against its own docs: not a gap
+                // to fill later. Every harness crag knows today has both; a
+                // `None` appearing anywhere is a surprise this test catches
+                // rather than silently accepts.
                 assert!(
                     e.key_for(h).is_some(),
                     "{} has no key for {} — if this is deliberate, name it here",
@@ -1384,9 +1394,8 @@ mod tests {
             for e in Event::ALL {
                 let out = render_context(h, e, "hello");
                 let reply = match e {
-                    Event::SessionStart => d.reply_at_start,
+                    Event::Prompt => d.reply_at_prompt,
                     Event::PostTool => d.reply_after_tool,
-                    _ => d.reply_elsewhere,
                 };
                 match reply {
                     Reply::Text => assert_eq!(out, "hello", "{} {}", d.name, e.as_str()),
@@ -1443,7 +1452,7 @@ mod tests {
     #[test]
     fn a_matcher_is_written_only_where_there_is_a_tool_to_match() {
         // The bug the observability surface found, pinned. A `matcher` names
-        // WHICH TOOL; three of the four moments have no tool, and Claude Code
+        // WHICH TOOL; the prompt has no tool, and Claude Code
         // documents UserPromptSubmit as having no matcher support at all.
         // Installed-and-never-dispatched is the most expensive failure in this
         // module, because everything about it looks correct.
@@ -1682,11 +1691,7 @@ mod tests {
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["additional_context"], "remembered");
 
-        // Claude Code's SessionStart wants the envelope; its prompt hook takes
-        // bare text.
-        let start = render_context(Harness::ClaudeCode, Event::SessionStart, "remembered");
-        let v: Value = serde_json::from_str(&start).unwrap();
-        assert_eq!(v["hookSpecificOutput"]["additionalContext"], "remembered");
+        // Claude Code's prompt hook takes bare text.
         assert_eq!(
             render_context(Harness::ClaudeCode, Event::Prompt, "remembered"),
             "remembered"
@@ -1731,12 +1736,9 @@ mod tests {
                     "{} {key}",
                     h.name()
                 );
-                let want = match (h, e) {
-                    (_, Event::SessionStart) => 15,
-                    (_, Event::Prompt) => 8,
-                    (_, Event::PostTool) => 5,
-                    (Harness::Codex, Event::SessionEnd) => 3,
-                    (_, Event::SessionEnd) => 10,
+                let want = match e {
+                    Event::Prompt => 8,
+                    Event::PostTool => 5,
                 };
                 assert_eq!(hook["timeout"], want, "{} {key}", h.name());
                 assert!(e.wait_for(h).as_secs() < want, "{} {key}", h.name());
@@ -1861,8 +1863,8 @@ mod tests {
             "a key with nothing left under it is dropped, not left as an empty array"
         );
         assert!(
-            v["hooks"].get("SessionEnd").is_some(),
-            "and the moment Codex does declare is installed"
+            v["hooks"].get("PostToolUse").is_some(),
+            "and the moments Codex does declare are installed"
         );
     }
 

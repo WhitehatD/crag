@@ -237,7 +237,7 @@ fn normalize_path_str(p: &Path) -> String {
         .to_lowercase()
 }
 
-fn same_dir(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
     normalize_path_str(a) == normalize_path_str(b)
 }
 
@@ -362,7 +362,7 @@ fn guarded(
 }
 
 /// `crag: <event> hook failed: <reason>.`, on one line, the event as words
-/// (`session start`, `prompt`, `post tool`, `session end`).
+/// (`prompt`, `post tool`).
 fn failure_line(event: Event, reason: &str) -> String {
     format!(
         "crag: {} hook failed: {}.",
@@ -463,26 +463,7 @@ fn try_run(
     let caller = caller_of(harness, &incoming);
     set_wait(event.wait_for(harness));
     let context = match event {
-        Event::SessionStart => {
-            let linked = link_resumed(db, &here, harness, &incoming);
-            let out = session_start(
-                db,
-                &store,
-                &here,
-                &caller,
-                incoming.session_id.is_some(),
-                daemon_url,
-            )?;
-            linked?;
-            out
-        }
-        Event::Prompt => prompt(
-            &store,
-            &here,
-            &caller,
-            incoming.prompt.as_deref(),
-            daemon_url,
-        )?,
+        Event::Prompt => prompt(&store, &here, &caller, &incoming, daemon_url)?,
         Event::PostTool => {
             let touch = post_tool(db, &store, &roots, &here, &incoming, daemon_url)?;
             // Only where the harness carries what a post-tool hook prints to
@@ -492,12 +473,6 @@ fn try_run(
             } else {
                 String::new()
             }
-        }
-        Event::SessionEnd => {
-            if incoming.session_id.is_some() {
-                session_end(db, &store, &here, &caller, harness, daemon_url)?;
-            }
-            String::new()
         }
     };
 
@@ -605,380 +580,6 @@ fn ask_daemon(req: ureq::Request, body: &impl serde::Serialize) -> Asked<serde_j
     }
 }
 
-/// A repository crag is reconciling, and where it sits.
-struct Reconciled {
-    root: PathBuf,
-    lane: String,
-    /// HEAD at the moment this repository was scanned — the value that
-    /// becomes the new watermark once every selected check has been asked.
-    head: String,
-    changed: Vec<String>,
-    changeset: crag_core::ChangeSet,
-    /// The last visit to this repository, when there was one.
-    since: Option<crag_core::store::Watermark>,
-    /// How many commits HEAD is ahead of that visit.
-    commits: usize,
-}
-
-/// Every repository this session start has to look at: the one being stood in,
-/// plus any repository NESTED inside it that moved.
-///
-/// A repository inside a repository — a submodule, a vendored checkout, a
-/// worktree parked under the tree — is its own repository, with its own root
-/// commits and therefore its own name. git says so too, and says it in a way
-/// that matters here: the outer repository reports the whole nested one as ONE
-/// opaque entry, `vendor/inner/`, and never names the file inside it that
-/// changed. So an outer feed alone can never wake a check on an inner file, and
-/// the check would stay silent until someone happened to open a session in the
-/// inner repository.
-///
-/// Each nested repository is therefore reconciled AS ITSELF, against its own
-/// watermark, with its own anchor. Its checks then match exactly, because
-/// `decompose` already gave them the inner repository's anchor when they were
-/// authored. Bounded by construction: only a nested repository git reports as
-/// having moved is looked at, never a walk of the tree.
-fn repos_to_reconcile(store: &Store, here: &Standing) -> Result<Vec<Reconciled>> {
-    let mut out = Vec::new();
-    // Every repository the agent is standing in — innermost through outermost —
-    // and then, from each, any repository nested inside it that moved. Both
-    // directions, because containment is a relationship and not a ranking: a
-    // fact about the outer repository matters to someone editing the inner one,
-    // and the reverse.
-    let mut queue: Vec<(PathBuf, Option<String>)> = here
-        .chain
-        .iter()
-        .map(|c| (c.root.clone(), c.project.clone()))
-        .collect();
-    let mut seen: Vec<PathBuf> = Vec::new();
-
-    while let Some((root, project)) = queue.pop() {
-        if seen.iter().any(|s| same_dir(s, &root)) {
-            continue;
-        }
-        seen.push(root.clone());
-
-        let lane = crag_core::lane_binding(Some(&root));
-        let visit = store.watermark(&lane)?;
-        let since = visit.as_ref().map(|w| w.commit.clone());
-        let (changed, head) = crag_core::changed_since(&root, since.as_deref());
-        let Some(head) = head else { continue };
-
-        // git marks an embedded repository with a trailing slash and stops
-        // there. That entry is the signal to go and ask it directly.
-        for path in &changed {
-            if !path.ends_with('/') {
-                continue;
-            }
-            let nested = root.join(path.trim_end_matches('/'));
-            if crag_core::identity::is_git_repo(&nested) {
-                queue.push((nested, None));
-            }
-        }
-
-        let anchor = crag_core::anchor_for(&root);
-        let changeset = crag_core::ChangeSet::new(&root, &changed, anchor, project);
-        let commits = since
-            .as_deref()
-            .and_then(|s| {
-                crag_core::read::git::stdout(&["rev-list", "--count", &format!("{s}..HEAD")], &root)
-            })
-            .and_then(|n| n.trim().parse().ok())
-            .unwrap_or(0);
-        out.push(Reconciled {
-            root,
-            lane,
-            head,
-            changed,
-            changeset,
-            since: visit,
-            commits,
-        });
-    }
-    Ok(out)
-}
-
-/// What moved since this checkout was last looked at and what that did to
-/// the facts that read it, how the previous session kept its rules, which
-/// instruction-file sections crag has not read, and, last, the housekeeping
-/// the agent owes ([`housekeeping`]). Wrapped in `<crag-session>` tags;
-/// nothing at all when there is nothing to say.
-fn session_start(
-    db: &Path,
-    store: &Store,
-    here: &Standing,
-    caller: &crag_core::Session,
-    identified: bool,
-    daemon_url: &str,
-) -> Result<String> {
-    // THE-LOOP §4: every `session` check is answered at the next session's
-    // start. Only a session that knows its own id can say which session is
-    // the previous one.
-    let projects: Vec<String> = here.projects().into_iter().map(str::to_string).collect();
-    let session = (identified && !projects.is_empty()).then(|| SessionAsk {
-        id: here.session_id.clone(),
-        projects,
-        ended: false,
-    });
-    let mut parts: Vec<String> = Vec::new();
-    let digest = reconcile_digest(store, here, caller, session.as_ref(), daemon_url)?;
-    if !digest.is_empty() {
-        parts.push(digest);
-    }
-    let unread = unread_sections(store, here);
-    if !unread.is_empty() {
-        parts.push(unread);
-    }
-    let owed = housekeeping(db, store, here)?;
-    if !owed.is_empty() {
-        parts.push(owed);
-    }
-    Ok(session_block(&crag_core::clock::now_minute(), &parts))
-}
-
-/// The parts a session start says, each ending in a newline, separated by
-/// one blank line, inside `<crag-session checked="...">` tags. Empty when
-/// there are none.
-fn session_block(checked: &str, parts: &[String]) -> String {
-    if parts.is_empty() {
-        return String::new();
-    }
-    format!(
-        "<crag-session checked=\"{checked}\">\n{}</crag-session>",
-        parts.join("\n")
-    )
-}
-
-/// The most instruction files a session start names as having sections
-/// crag has not read.
-const UNREAD_FILES: usize = 3;
-
-/// One line per instruction file of the projects stood in that has a
-/// section crag has not read yet, the same `needs_extraction` the `propose`
-/// listing computes, at most [`UNREAD_FILES`] files:
-///
-/// `AGENTS.md has 1 section crag has not read yet (## Build and test):
-/// propose(project="crag", path="AGENTS.md").`
-fn unread_sections(store: &Store, here: &Standing) -> String {
-    let mut out = String::new();
-    let mut named = 0usize;
-    for c in &here.chain {
-        let Some(project) = c.project.as_deref() else {
-            continue;
-        };
-        for f in crag_core::instruction::scan(&c.root) {
-            if named >= UNREAD_FILES {
-                return out;
-            }
-            // The same computation the `propose` listing's `needs_extraction`
-            // is.
-            let hashes = crag_core::instruction::unread_sections(store.conn(), project, &f);
-            let unread: Vec<&str> = f
-                .sections
-                .iter()
-                .filter(|s| hashes.contains(&s.hash))
-                .map(|s| {
-                    s.heading
-                        .as_deref()
-                        .unwrap_or("the lines before the first heading")
-                })
-                .collect();
-            if unread.is_empty() {
-                continue;
-            }
-            out.push_str(&unread_line(&f.path, project, &unread));
-            named += 1;
-        }
-    }
-    out
-}
-
-/// `AGENTS.md has 1 section crag has not read yet (## Build and test):
-/// propose(project="crag", path="AGENTS.md").`, two headings named at most.
-fn unread_line(path: &str, project: &str, headings: &[&str]) -> String {
-    let shown: Vec<String> = headings.iter().take(2).map(|h| h.to_string()).collect();
-    let named = if headings.len() > 2 {
-        format!(
-            "{} and {}",
-            shown.join(", "),
-            plural(headings.len() - 2, "more")
-        )
-    } else {
-        shown.join(" and ")
-    };
-    format!(
-        "{path} has {} crag has not read yet ({named}): \
-         propose(project=\"{project}\", path=\"{path}\").\n",
-        plural(headings.len(), "section")
-    )
-}
-
-/// The most lines a session start's housekeeping list prints.
-const HOUSEKEEPING_AT_START: usize = 5;
-
-/// What the agent owes this session's projects, as ONE list printed after
-/// everything else a session start says: the questions owed an answer
-/// ([`questions`]) first, then the checks to prove or kill
-/// ([`sweep_lines`]), no check twice, at most [`HOUSEKEEPING_AT_START`]
-/// lines in all, under a heading that counts them against everything owed:
-///
-/// ```text
-/// Housekeeping, not your task (5 of 22 owed). Answer or retire each when you touch what it reads:
-///   #812 "<statement>": what it reads changed since your last answer. report(812, reply, holds) or retire(812).
-///   #795 "<statement>": reads crates/x.rs, which has never existed. save(source_id=4947, checks=[{..., "replaces": 795}]) or retire(795).
-/// ```
-///
-/// Empty when nothing is owed.
-fn housekeeping(db: &Path, store: &Store, here: &Standing) -> Result<String> {
-    let asked = questions(store, here)?;
-    let mut owed_ids: Vec<i64> = asked.iter().map(|(id, _)| *id).collect();
-    let mut listed: Vec<(i64, String)> = asked;
-    listed.truncate(QUESTIONS_AT_START.min(HOUSEKEEPING_AT_START));
-    let already: Vec<i64> = listed.iter().map(|(id, _)| *id).collect();
-    let room = HOUSEKEEPING_AT_START - listed.len();
-    let (swept, swept_ids) = sweep_lines(db, store, here, &already, room)?;
-    listed.extend(swept);
-    for id in swept_ids {
-        if !owed_ids.contains(&id) {
-            owed_ids.push(id);
-        }
-    }
-    Ok(housekeeping_block(&listed, owed_ids.len()))
-}
-
-/// The housekeeping heading, listed-of-owed, and one indented line per
-/// check listed. Empty when nothing is listed.
-fn housekeeping_block(listed: &[(i64, String)], owed: usize) -> String {
-    if listed.is_empty() {
-        return String::new();
-    }
-    let mut out = format!(
-        "Housekeeping, not your task ({} of {owed} owed). Answer or retire each when you touch \
-         what it reads:\n",
-        listed.len()
-    );
-    for (_, line) in listed {
-        out.push_str(&format!("  {line}\n"));
-    }
-    out
-}
-
-/// Housekeeping lines, each with the check it names.
-type Listed = Vec<(i64, String)>;
-
-/// Days a check listed by a session start's sweep is not listed again.
-const SWEEP_QUIET_DAYS: u64 = 7;
-
-/// The checks of the projects being stood in that need proving or killing
-/// ([`Store::sweep`]), the ones a recall rarely delivers otherwise, oldest
-/// first, at most `room`, none listed by a session start in the last
-/// [`SWEEP_QUIET_DAYS`] days and none `already` listed, each as its
-/// [`owed_line`] with its check id; and the id of every such check, listed
-/// or not. Each one returned is stamped in `sweep_shown`, so the next ones
-/// come next time.
-fn sweep_lines(
-    db: &Path,
-    store: &Store,
-    here: &Standing,
-    already: &[i64],
-    room: usize,
-) -> Result<(Listed, Vec<i64>)> {
-    let all = store.sweep(&here.projects())?;
-    let owed: Vec<i64> = all
-        .iter()
-        .map(|s| s.delivery.check.id)
-        .filter(|id| !already.contains(id))
-        .collect();
-    if room == 0 {
-        return Ok((Vec::new(), owed));
-    }
-    let quiet_since = crag_core::store::record::utc_iso_days_ago(SWEEP_QUIET_DAYS);
-    let listed: Vec<(i64, String)> = all
-        .iter()
-        .filter(|s| !already.contains(&s.delivery.check.id))
-        .filter(|s| s.shown_at.as_deref().is_none_or(|at| *at < *quiet_since))
-        .filter_map(|s| {
-            let d = &s.delivery;
-            let line = owed_line(d.word(), &Owed::of(d))?;
-            Some((d.check.id, line))
-        })
-        .take(room)
-        .collect();
-    if listed.is_empty() {
-        return Ok((listed, owed));
-    }
-    let conn = rusqlite::Connection::open(db)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    let now = crag_core::store::record::utcnow_iso();
-    for (id, _) in &listed {
-        conn.execute(
-            "INSERT INTO sweep_shown (check_id, shown_at) VALUES (?1, ?2)
-             ON CONFLICT(check_id) DO UPDATE SET shown_at = excluded.shown_at",
-            rusqlite::params![id, now],
-        )?;
-    }
-    Ok((listed, owed))
-}
-
-/// One check the agent owes something, as the lines that ask for it read
-/// it.
-struct Owed {
-    source_id: i64,
-    check_id: i64,
-    statement: String,
-    /// What the check reads, as a sentence names it
-    /// ([`crag_core::spec::reads_phrase`]).
-    reads: String,
-    /// What crag has seen of a check it never saw hold.
-    never: crag_core::verdict::Never,
-    command: Option<String>,
-}
-
-impl Owed {
-    fn of(d: &crag_core::store::Delivery) -> Owed {
-        let c = &d.check;
-        let reading = d
-            .latest
-            .as_ref()
-            .map(|l| l.reading(None))
-            .unwrap_or_default();
-        Owed {
-            source_id: c.source_id,
-            check_id: c.id,
-            statement: crag_core::verdict::statement_text(c).to_string(),
-            reads: crag_core::spec::reads_phrase(c.kind, &c.spec),
-            never: crag_core::verdict::Never::of(c.kind, &reading),
-            command: c.command().map(str::to_string),
-        }
-    }
-}
-
-/// The line for a check owed by the agent, by its word, the one shape the
-/// session start and the post-tool hook both print, or `None` for any
-/// other word:
-///
-/// * `unanswered`: `#id "<statement>": never answered. report(id, reply, holds) or retire(id).`
-///   (``Run `<command>` and report(...)`` when its spec names a command)
-/// * `unproven`: `#id "<statement>": reads <what>, which has never existed. save(source_id=<sid>, checks=[{..., "replaces": id}]) or retire(id).`
-fn owed_line(word: crag_core::verdict::Verdict, o: &Owed) -> Option<String> {
-    use crag_core::verdict::Verdict;
-    let id = o.check_id;
-    match word {
-        Verdict::Unanswered => Some(format!(
-            "#{id} {}: never answered. {}",
-            crag_core::verdict::quote(&o.statement),
-            answer_exits(id, o.command.as_deref())
-        )),
-        Verdict::Unproven => Some(format!(
-            "#{id} {}: reads {}, {}. {}",
-            crag_core::verdict::quote(&o.statement),
-            o.reads,
-            o.never.which(),
-            prove_exits(o.source_id, id)
-        )),
-        _ => None,
-    }
-}
-
 /// The ways out of a question only the agent answers: run its command when
 /// it names one, and report what came back, or stop asking.
 fn answer_exits(check_id: i64, command: Option<&str>) -> String {
@@ -990,663 +591,21 @@ fn answer_exits(check_id: i64, command: Option<&str>) -> String {
     }
 }
 
-/// The ways out of a check crag never saw hold: a better check in its
-/// place, or none.
-fn prove_exits(source_id: i64, check_id: i64) -> String {
-    format!(
-        "save(source_id={source_id}, checks=[{{..., \"replaces\": {check_id}}}]) or \
-         retire({check_id})."
-    )
-}
-
 /// The call that replaces a check with a better one, as the post-tool line
 /// offers it.
 fn replace_call(source_id: i64, check_id: i64) -> String {
     format!("save(source_id={source_id}, checks=[{{..., \"replaces\": {check_id}}}])")
 }
 
-/// The session a reconcile answers `session` checks for.
-struct SessionAsk {
-    id: String,
-    projects: Vec<String>,
-    /// `false` at a start: `id` is the session starting and the one before
-    /// it is evaluated. `true` at an end: `id` is the session that ended and
-    /// is evaluated itself.
-    ended: bool,
-}
-
-/// What a session's end does: leave its mark in `session_meta`, and have the
-/// daemon answer this session's `session` checks now, from a log that is
-/// complete, instead of waiting for the next session to start. The daemon
-/// records the verdicts and writes them into their instruction files; the
-/// next start delivers them. Prints nothing on success, and `Ok(None)` when no
-/// daemon is there to ask, which leaves the answer to the next start. An
-/// error when the mark could not be written or the daemon was reached and
-/// failed — the mark's error first, once the daemon has still been asked.
-fn session_end(
-    db: &Path,
-    store: &Store,
-    here: &Standing,
-    caller: &crag_core::Session,
-    harness: Harness,
-    daemon_url: &str,
-) -> Result<Option<ReconcileReply>> {
-    let marked = mark_session_ended(db, here, harness);
-    let asked = (|| {
-        let projects: Vec<String> = here.projects().into_iter().map(str::to_string).collect();
-        if projects.is_empty() {
-            return Ok(None);
-        }
-        // Nothing to answer means nothing to ask: the daemon is not woken for
-        // a project that has no rule about what its sessions do.
-        if !store
-            .live_checks()?
-            .iter()
-            .any(|c| c.kind == crag_core::Kind::Session)
-        {
-            return Ok(None);
-        }
-        let ask = SessionAsk {
-            id: here.session_id.clone(),
-            projects,
-            ended: true,
-        };
-        reconcile_via_daemon(daemon_url, &[], caller, Some(&ask)).answered()
-    })();
-    marked?;
-    asked
-}
-
-/// Record in `session_meta` that this session was last seen now, at its end.
-///
-/// One row per session, keyed by the harness's session id and the innermost
-/// project stood in; the row is created here if nothing created it earlier,
-/// with its start taken from the session's first logged call. The table has
-/// no "ended" column and this adds none: `last_seen_at` set at the end IS
-/// the mark, and `source` names the harness that reported it.
-fn mark_session_ended(db: &Path, here: &Standing, harness: Harness) -> Result<()> {
-    let Some(project) = here.projects().first().copied() else {
-        return Ok(());
-    };
-    let conn = rusqlite::Connection::open(db)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    let now = crag_core::store::record::utcnow_iso();
-    let started: String = conn
-        .query_row(
-            "SELECT MIN(at) FROM tool_calls WHERE session_id = ?1",
-            [&here.session_id],
-            |r| r.get::<_, Option<String>>(0),
-        )?
-        .unwrap_or_else(|| now.clone());
-    conn.execute(
-        "INSERT INTO session_meta (session_uuid, project, cwd, started_at, last_seen_at, source)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(session_uuid) DO UPDATE SET last_seen_at = excluded.last_seen_at",
-        rusqlite::params![
-            here.session_id,
-            project,
-            normalize_path_str(here.root()),
-            started,
-            now,
-            harness.name(),
-        ],
-    )?;
-    Ok(())
-}
-
-/// How soon after one session of a harness ends a `resume` start is taken to
-/// continue it.
-const RESUME_WINDOW_SECS: u64 = 30;
-
-/// At a session start whose source is `resume`, record this session id as a
-/// continuation of the session the same harness ended, in the same project,
-/// in the last [`RESUME_WINDOW_SECS`] — so every reader of "this session"
-/// ([`crag_core::read::tool_log::conversation`]) sees both ids as one.
-///
-/// Measured on Claude Code (2026-10-01): a process that started as one id
-/// and resumed another conversation fired SessionEnd under the id it started
-/// with, then 131 ms later SessionStart (`source: resume`) under the resumed
-/// conversation's id; later hooks carried the resumed id while the harness's
-/// own session directory kept the first. The ended session is found by its
-/// `session_meta` row, or — when that end's own hook has not written it yet —
-/// by the harness tally's last session-end sighting from this repository.
-/// Nothing is linked when neither is that recent.
-///
-/// Writes `session_meta` directly, as [`mark_session_ended`] does; the row's
-/// end mark (`last_seen_at`) is still set by the session's own end.
-fn link_resumed(db: &Path, here: &Standing, harness: Harness, incoming: &Incoming) -> Result<()> {
-    if incoming.start_source.as_deref() != Some("resume") {
-        return Ok(());
-    }
-    let Some(id) = incoming.session_id.as_deref() else {
-        return Ok(());
-    };
-    let Some(project) = here.projects().first().map(|p| p.to_string()) else {
-        return Ok(());
-    };
-    use rusqlite::OptionalExtension;
-    let conn = rusqlite::Connection::open(db)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    let since = crag_core::store::record::utc_iso_seconds_ago(RESUME_WINDOW_SECS);
-    let ended: Option<String> = conn
-        .query_row(
-            "SELECT session_uuid FROM session_meta
-              WHERE source = ?1 AND project = ?2 AND session_uuid != ?3
-                AND last_seen_at >= ?4
-              ORDER BY last_seen_at DESC LIMIT 1",
-            rusqlite::params![harness.name(), project, id, since],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let ended = match ended {
-        Some(e) => Some(e),
-        None => conn
-            .query_row(
-                "SELECT last_session, last_cwd FROM harness_sightings
-                  WHERE harness = ?1 AND event = ?2 AND last_seen_at >= ?3
-                    AND last_session IS NOT NULL AND last_session != ?4",
-                rusqlite::params![harness.name(), Event::SessionEnd.as_str(), since, id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
-            )
-            .optional()?
-            .filter(|(_, cwd)| {
-                cwd.as_deref()
-                    .is_some_and(|c| is_ancestor_of(here.root(), Path::new(c)))
-            })
-            .map(|(s, _)| s),
-    };
-    let Some(ended) = ended else {
-        return Ok(());
-    };
-    let now = crag_core::store::record::utcnow_iso();
-    conn.execute(
-        "INSERT INTO session_meta
-             (session_uuid, project, cwd, started_at, last_seen_at, source, continues)
-         VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)
-         ON CONFLICT(session_uuid) DO UPDATE SET continues = excluded.continues",
-        rusqlite::params![
-            id,
-            project,
-            normalize_path_str(here.root()),
-            now,
-            harness.name(),
-            ended,
-        ],
-    )?;
-    Ok(())
-}
-
-/// The daemon-driven half of session start: what moved, what that did to
-/// the remembered facts that read it, and the previous session's rules
-/// answered. Each part ends in a newline; parts are separated by one blank
-/// line. Empty when no fact reads anything that moved and no rule was
-/// broken.
-fn reconcile_digest(
-    store: &Store,
-    here: &Standing,
-    caller: &crag_core::Session,
-    session: Option<&SessionAsk>,
-    daemon_url: &str,
-) -> Result<String> {
-    let checks = store.live_checks()?;
-    // No `session` check anywhere: nothing for the daemon to answer.
-    let session = session.filter(|_| checks.iter().any(|c| c.kind == crag_core::Kind::Session));
-    let repos = repos_to_reconcile(store, here)?;
-    if repos.is_empty() && session.is_none() {
-        return Ok(String::new());
-    }
-
-    // Grouped BY REPO, because the ask and the watermark advance are a unit
-    // per repository: a repo whose checks were not all asked must not have
-    // its watermark moved, or the file that caused a check to error would
-    // stop being reported ever again.
-    let mut request = Vec::new();
-    for repo in &repos {
-        let mut ids = Vec::new();
-        for check in &checks {
-            let check_project = check.spec.project().map(str::to_string);
-            let picked = if crag_core::identity::trigger::fingerprint_is_surface(check.kind) {
-                check
-                    .substrate_fp
-                    .as_deref()
-                    .map(crag_core::parse_surface)
-                    .is_some_and(|s| repo.changeset.selects(&s, check_project.as_deref()))
-            } else if check.kind == crag_core::Kind::GitHistory {
-                repo.changeset.repo_check_selects(&check.reads())
-            } else {
-                false
-            };
-            if picked {
-                ids.push(check.id);
-            }
-        }
-        if !ids.is_empty() {
-            request.push((repo, ids));
-        }
-    }
-
-    if request.is_empty() && session.is_none() {
-        return Ok(String::new());
-    }
-    let moved = Moved::of(&repos);
-
-    // `None` is a daemon that is not there; a daemon reached that failed is
-    // the hook's failure.
-    let reply = reconcile_via_daemon(daemon_url, &request, caller, session).answered()?;
-    let broken = reply
-        .as_ref()
-        .map(|r| broken_rules_digest(&r.broken))
-        .unwrap_or_default();
-    if request.is_empty() {
-        return Ok(broken);
-    }
-    let facts = match &reply {
-        Some(r) => facts_digest(&moved, &r.asked),
-        // The daemon is down. Say what moved and that it was not re-read;
-        // the watermark did not advance, so the very next session start
-        // with a daemon up asks exactly this again.
-        None => daemon_down_line(&moved),
-    };
-    Ok([facts, broken]
-        .into_iter()
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n"))
-}
-
-/// What a session start says when no daemon answered: what moved, and that
-/// none of it was re-read. The watermark did not advance, so the next start
-/// with a daemon up asks the same range again.
-fn daemon_down_line(moved: &Moved) -> String {
-    format!(
-        "crag: daemon down; {} changed{}, not re-read.\n",
-        plural(moved.files, "file"),
-        moved
-            .since
-            .as_ref()
-            .map(|(date, _)| format!(" since {date}"))
-            .unwrap_or_default()
-    )
-}
-
-/// What moved since the last visit, across the repositories reconciled.
-struct Moved {
-    files: usize,
-    commits: usize,
-    /// The last visit to the first repository that had one: its date and
-    /// short commit.
-    since: Option<(String, String)>,
-}
-
-impl Moved {
-    fn of(repos: &[Reconciled]) -> Moved {
-        Moved {
-            files: repos
-                .iter()
-                .map(|r| r.changed.iter().filter(|p| !p.ends_with('/')).count())
-                .sum(),
-            commits: repos.iter().map(|r| r.commits).sum(),
-            since: repos.iter().find_map(|r| {
-                r.since.as_ref().map(|w| {
-                    (
-                        crag_core::clock::date(&w.at).to_string(),
-                        w.commit.chars().take(7).collect(),
-                    )
-                })
-            }),
-        }
-    }
-}
-
-/// The most out-of-date facts a session start names one by one.
-const FACTS_NAMED: usize = 5;
-
-/// What the files that moved did to the facts that read them:
-///
-/// ```text
-/// Since you were last here (2026-09-30, b88964a), 4 files changed in 3 commits.
-/// 7 remembered facts read those files; 6 still hold, 1 is out of date:
-///   OUT OF DATE: "The entry point is src/index.ts." (AGENTS.md line 13)
-///     src/index.ts does not exist. Commit a41f2c9 (...) renamed it to src/main.ts.
-/// ```
-///
-/// or, when every one still holds, one quiet line. A fact is a check crag
-/// has seen hold, or the agent answered: one crag never saw hold is owed,
-/// not a fact, and the housekeeping list names it instead. Empty when no
-/// fact reads what moved.
-fn facts_digest(moved: &Moved, asked: &[Fact]) -> String {
-    let facts: Vec<&Fact> = asked
-        .iter()
-        .filter(|f| matches!(f.word.as_str(), "holds" | "stale" | "violated"))
-        .collect();
-    if facts.is_empty() {
-        return String::new();
-    }
-    let out_of_date: Vec<&&Fact> = facts.iter().filter(|f| f.word != "holds").collect();
-    let holding = facts.len() - out_of_date.len();
-    let files = plural(moved.files, "file");
-    if out_of_date.is_empty() {
-        let since = moved
-            .since
-            .as_ref()
-            .map(|(date, _)| format!("Since you were last here ({date}), "))
-            .unwrap_or_else(|| "Since crag last looked, ".to_string());
-        let them = if moved.files == 1 { "it" } else { "them" };
-        let rest = if facts.len() == 1 {
-            format!("1 remembered fact reads {them} and still holds")
-        } else {
-            format!(
-                "{} read {them} and all still hold",
-                plural(facts.len(), "remembered fact")
-            )
-        };
-        return format!("{since}{files} changed; {rest}.\n");
-    }
-    let mut out = match &moved.since {
-        Some((date, commit)) => {
-            let commits = if moved.commits > 0 {
-                format!(" in {}", plural(moved.commits, "commit"))
-            } else {
-                String::new()
-            };
-            format!("Since you were last here ({date}, {commit}), {files} changed{commits}.\n")
-        }
-        None => format!("Since crag last looked, {files} changed.\n"),
-    };
-    let those = if moved.files == 1 {
-        "that file"
-    } else {
-        "those files"
-    };
-    let tally = if facts.len() == 1 {
-        format!("1 remembered fact reads {those}; it is out of date:")
-    } else {
-        let mut parts = Vec::new();
-        if holding > 0 {
-            parts.push(format!(
-                "{holding} still {}",
-                if holding == 1 { "holds" } else { "hold" }
-            ));
-        }
-        parts.push(format!(
-            "{} {} out of date",
-            out_of_date.len(),
-            if out_of_date.len() == 1 { "is" } else { "are" }
-        ));
-        format!(
-            "{} read {those}; {}:",
-            plural(facts.len(), "remembered fact"),
-            parts.join(", ")
-        )
-    };
-    out.push_str(&tally);
-    out.push('\n');
-    for f in out_of_date.iter().take(FACTS_NAMED) {
-        out.push_str(&format!(
-            "  OUT OF DATE: {} ({})\n    {}\n",
-            crag_core::verdict::quote(&clip(&f.statement, STATEMENT_CHARS)),
-            f.site.cite(f.check_id, f.source_id),
-            clip(&f.observed, OBSERVED_CHARS)
-        ));
-    }
-    if out_of_date.len() > FACTS_NAMED {
-        out.push_str(&format!(
-            "  and {} more out of date: recall(check_id=...) on any of them.\n",
-            out_of_date.len() - FACTS_NAMED
-        ));
-    }
-    out
-}
-
-/// The previous session's broken rules, as the daemon reported them, one
-/// block per source. The daemon reports only trusted checks: an unproven
-/// one is never a finding (THE-LOOP §3).
-///
-/// ```text
-/// The previous session broke 1 rule of AGENTS.md:
-///   "Never run rm -rf inside the repo." It ran `rm -rf build` at 22:14.
-/// ```
-fn broken_rules_digest(broken: &[Broken]) -> String {
-    let mut sources: Vec<&str> = Vec::new();
-    for b in broken {
-        if !sources.contains(&b.source.as_str()) {
-            sources.push(&b.source);
-        }
-    }
-    let mut out = String::new();
-    for source in sources {
-        let rules: Vec<&Broken> = broken.iter().filter(|b| b.source == source).collect();
-        out.push_str(&format!(
-            "The previous session broke {} of {source}:\n",
-            plural(rules.len(), "rule")
-        ));
-        for b in rules.iter().take(FACTS_NAMED) {
-            let said = b.reason.trim().trim_end_matches('.');
-            let it = if said.is_empty() {
-                String::new()
-            } else {
-                format!(" It {said}.")
-            };
-            out.push_str(&format!(
-                "  {}{it}\n",
-                crag_core::verdict::quote(&clip(&b.claim, STATEMENT_CHARS))
-            ));
-        }
-    }
-    out
-}
-
-/// Questions in this session's projects that only the agent can answer and
-/// that are owed an answer now: never answered, or answered before and due
-/// again because what they read changed or their cadence elapsed.
-///
-/// Delivered at session start, in its housekeeping list ([`housekeeping`]),
-/// and never per prompt (THE-LOOP §4), at most [`QUESTIONS_AT_START`] of
-/// them, each with its ways out. Only a question hanging off a note of a
-/// project the agent is standing in is delivered. Never-answered questions
-/// come first, oldest first. Each line comes with its check id, so the sweep
-/// after it does not list the same check twice.
-fn questions(store: &Store, here: &Standing) -> Result<Vec<(i64, String)>> {
-    let projects = here.projects();
-    let now = std::time::SystemTime::now();
-    let mut never: Vec<Owed> = Vec::new();
-    let mut owed: Vec<(Owed, String)> = Vec::new();
-    for check in store.live_checks()? {
-        if check.kind.is_readable() {
-            continue;
-        }
-        // A judged check carries no project in its spec; it is scoped by the
-        // note it hangs off.
-        let note_project: Option<String> = crag_core::source::head(store.conn(), check.source_id)
-            .ok()
-            .flatten()
-            .and_then(|s| s.project);
-        if !note_project
-            .as_deref()
-            .is_some_and(|p| projects.contains(&p))
-        {
-            continue;
-        }
-        let question = Owed {
-            source_id: check.source_id,
-            check_id: check.id,
-            statement: crag_core::verdict::statement_text(&check).to_string(),
-            reads: crag_core::spec::reads_phrase(check.kind, &check.spec),
-            never: crag_core::verdict::Never::Held,
-            command: check.command().map(str::to_string),
-        };
-        let Some(answered_at) = store.latest_answer_at(check.id)? else {
-            never.push(question);
-            continue;
-        };
-        let age_days = parse_iso(&answered_at)
-            .and_then(|t| now.duration_since(t).ok())
-            .map(|d| d.as_secs() / 86_400);
-        let root = note_project.as_deref().and_then(|p| {
-            here.chain
-                .iter()
-                .find(|c| c.project.as_deref() == Some(p))
-                .map(|c| c.root.clone())
-        });
-        let target_changed =
-            root.is_some_and(|r| reads_changed_since(&r, &check.reads(), &answered_at));
-        if let Some(why) = due(&check.spec, age_days, target_changed) {
-            owed.push((question, why));
-        }
-    }
-
-    never.sort_by_key(|o| o.check_id);
-    let lines = never
-        .iter()
-        .map(|o| {
-            (
-                o.check_id,
-                owed_line(crag_core::verdict::Verdict::Unanswered, o).unwrap_or_default(),
-            )
-        })
-        .chain(owed.iter().map(|(o, why)| {
-            (
-                o.check_id,
-                format!(
-                    "#{} {}: {why}. {}",
-                    o.check_id,
-                    crag_core::verdict::quote(&clip(&o.statement, STATEMENT_CHARS)),
-                    answer_exits(o.check_id, o.command.as_deref())
-                ),
-            )
-        }));
-    Ok(lines.collect())
-}
-
-/// [`questions`], one line each, as many as a session start lists.
-#[cfg(test)]
-fn questions_digest(store: &Store, here: &Standing) -> Result<String> {
-    Ok(questions(store, here)?
-        .into_iter()
-        .take(QUESTIONS_AT_START)
-        .map(|(_, l)| format!("{l}\n"))
-        .collect())
-}
-
-/// How many questions a session start lists first; the checks to prove or
-/// kill fill the rest of the list.
-const QUESTIONS_AT_START: usize = 3;
-
-/// Days after its last answer that an agent-answered question is asked
-/// again, when its spec names no `every_days`.
-const DEFAULT_EVERY_DAYS: u64 = 7;
-
-/// Why an answered question is due again, or `None` when it is not:
-/// something it reads changed since the answer, or the answer is at least
-/// `every_days` (default [`DEFAULT_EVERY_DAYS`]) whole days old. `age_days`
-/// is `None` when the answer's date does not parse — never due on age then.
-fn due(
-    spec: &crag_core::spec::Spec,
-    age_days: Option<u64>,
-    target_changed: bool,
-) -> Option<String> {
-    if target_changed {
-        return Some("what it reads changed since your last answer".into());
-    }
-    let every = spec
-        .0
-        .get("every_days")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(DEFAULT_EVERY_DAYS);
-    let days = age_days?;
-    (days >= every).then(|| format!("last answered {} ago", plural(days as usize, "day")))
-}
-
-/// Whether any declared read under `root` has a commit after `since`, or an
-/// uncommitted change. Reads that are not repository paths are ignored.
-fn reads_changed_since(root: &Path, reads: &[String], since: &str) -> bool {
-    let paths: Vec<&str> = reads
-        .iter()
-        .map(String::as_str)
-        .filter(|r| !r.contains("://") && !r.starts_with("project:") && !r.is_empty())
-        .collect();
-    if paths.is_empty() {
-        return false;
-    }
-    let git =
-        |args: &[&str]| crag_core::read::git::stdout(args, root).is_some_and(|o| !o.is_empty());
-    let since_arg = format!("--since={since}");
-    let mut log = vec!["log", "-1", "--format=%H", since_arg.as_str(), "--"];
-    log.extend(&paths);
-    let mut status = vec!["status", "--porcelain", "--"];
-    status.extend(&paths);
-    git(&log) || git(&status)
-}
-
-/// An ISO-8601 UTC timestamp as crag writes them (`2026-09-22T21:33:28…`).
-fn parse_iso(s: &str) -> Option<std::time::SystemTime> {
-    let date = s.get(0..10)?;
-    let time = s.get(11..19)?;
-    let mut d = date.split('-').map(|p| p.parse::<i64>());
-    let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
-    let mut t = time.split(':').map(|p| p.parse::<i64>());
-    let (hh, mm, ss) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
-    // Days from the civil date (Howard Hinnant's algorithm).
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let secs = days * 86_400 + hh * 3600 + mm * 60 + ss;
-    u64::try_from(secs)
-        .ok()
-        .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
-}
-
-/// One check a session start asked, as `/reconcile` reported it.
-#[derive(Debug, Clone, serde::Deserialize)]
-struct Fact {
-    check_id: i64,
-    #[serde(default)]
-    source_id: i64,
-    #[serde(default)]
-    statement: String,
-    /// [`crag_core::verdict::word`]'s word.
-    #[serde(default = "unproven")]
-    word: String,
-    #[serde(default)]
-    observed: String,
-    #[serde(default)]
-    site: Site,
-}
-
-fn unproven() -> String {
-    "unproven".into()
-}
-
-/// Where a fact is stated: a line of an instruction file, or a note.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-struct Site {
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    line: Option<usize>,
-}
-
-impl Site {
-    /// `AGENTS.md line 13`, `AGENTS.md` when the line does not resolve,
-    /// `#48` for a note.
-    fn cite(&self, _check_id: i64, source_id: i64) -> String {
-        match (&self.path, self.line) {
-            (Some(path), Some(line)) => format!("{path} line {line}"),
-            (Some(path), None) => path.clone(),
-            _ => format!("#{source_id}"),
-        }
-    }
-}
-
-/// A rule the previous session broke.
+/// A rule the previous session broke, as the daemon reported it at this
+/// session's first prompt. The daemon reports only trusted checks: an
+/// unproven one is never a finding (THE-LOOP §3).
 #[derive(Debug, Clone, serde::Deserialize)]
 struct Broken {
     #[serde(default)]
     claim: String,
+    /// What the session did, as the `session` reader said it: `ran `rm -rf
+    /// build` at 22:14`.
     #[serde(default)]
     reason: String,
     /// `AGENTS.md`, or `note #12`.
@@ -1658,62 +617,113 @@ fn a_rule_source() -> String {
     "its rules".into()
 }
 
-/// What `/reconcile` answered.
-struct ReconcileReply {
-    /// Every git-selected check asked, with what it stands as now.
-    asked: Vec<Fact>,
-    /// Trusted `session` checks the previous session broke.
-    broken: Vec<Broken>,
+/// The most broken rules one source names.
+const BROKEN_NAMED: usize = 5;
+
+/// The previous session's broken rules, one paragraph per source, the way
+/// the first prompt's memory block opens:
+///
+/// ```text
+/// The previous session broke 1 rule of AGENTS.md: "Never run rm -rf inside the repo." It ran `rm -rf build` at 22:14.
+/// ```
+///
+/// Empty when none was broken.
+fn broken_paragraphs(broken: &[Broken]) -> Vec<String> {
+    let mut sources: Vec<&str> = Vec::new();
+    for b in broken {
+        if !sources.contains(&b.source.as_str()) {
+            sources.push(&b.source);
+        }
+    }
+    sources
+        .into_iter()
+        .map(|source| {
+            let rules: Vec<&Broken> = broken.iter().filter(|b| b.source == source).collect();
+            let said: Vec<String> = rules
+                .iter()
+                .take(BROKEN_NAMED)
+                .map(|b| {
+                    let did = b.reason.trim().trim_end_matches('.');
+                    let it = if did.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" It {did}.")
+                    };
+                    format!(
+                        "{}{it}",
+                        crag_core::verdict::quote(&clip(&b.claim, STATEMENT_CHARS))
+                    )
+                })
+                .collect();
+            format!(
+                "The previous session broke {} of {source}: {}",
+                plural(rules.len(), "rule"),
+                said.join(" ")
+            )
+        })
+        .collect()
 }
 
-/// Ask the daemon to reconcile. A daemon that is not there is
-/// [`Asked::Unreachable`], and the session starts with what moved named as
-/// not re-checked; one that was reached and failed is [`Asked::Failed`].
-fn reconcile_via_daemon(
-    daemon_url: &str,
-    request: &[(&Reconciled, Vec<i64>)],
-    caller: &crag_core::Session,
-    session: Option<&SessionAsk>,
-) -> Asked<ReconcileReply> {
-    let repos: Vec<serde_json::Value> = request
-        .iter()
-        .map(|(repo, ids)| {
-            serde_json::json!({
-                "lane": repo.lane,
-                "repo_path": crag_core::paths::slash(&repo.root),
-                "head": repo.head,
-                "check_ids": ids,
-            })
-        })
-        .collect();
-    let req = declared(ureq::post(&format!("{daemon_url}/reconcile")), caller);
-    let v = match ask_daemon(
-        req,
-        &serde_json::json!({
-            "repos": repos,
-            "session": session.map(|s| {
-                serde_json::json!({ "id": s.id, "projects": s.projects, "ended": s.ended })
-            }),
-        }),
-    ) {
-        Asked::Answered(v) => v,
-        Asked::Unreachable => return Asked::Unreachable,
-        Asked::Failed(why) => return Asked::Failed(why),
-    };
-    let list = |key: &str| v[key].as_array().cloned().unwrap_or_default();
-    if !v["asked"].is_array() && !v["news"].is_array() {
-        return Asked::Failed("daemon reply not understood".into());
+/// Whether this prompt is the first the daemon hears of its session id: a
+/// session the harness named, with no `session_meta` row yet. The daemon
+/// writes the row ([`first_prompt_via_daemon`]), so a prompt that found no
+/// daemon is still the first when the next one comes.
+fn is_first_prompt(store: &Store, here: &Standing) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    if !here.identified() || here.projects().is_empty() {
+        return Ok(false);
     }
-    Asked::Answered(ReconcileReply {
-        asked: list("asked")
-            .into_iter()
-            .filter_map(|f| serde_json::from_value(f).ok())
-            .collect(),
-        broken: list("broken")
-            .into_iter()
-            .filter_map(|b| serde_json::from_value(b).ok())
-            .collect(),
-    })
+    Ok(store
+        .conn()
+        .query_row(
+            "SELECT 1 FROM session_meta WHERE session_uuid = ?1",
+            [&here.session_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_none())
+}
+
+/// Tell the daemon a session's first prompt arrived: it records the session
+/// (and the conversation it resumes, when the payload says so) and answers
+/// the previous session's `session` checks, returning each trusted rule it
+/// broke, once. [`Asked::Unreachable`] when no daemon answered.
+fn first_prompt_via_daemon(
+    daemon_url: &str,
+    here: &Standing,
+    caller: &crag_core::Session,
+    incoming: &Incoming,
+) -> Asked<Vec<Broken>> {
+    let req = located(
+        declared(ureq::post(&format!("{daemon_url}/first-prompt")), caller),
+        here.root(),
+    );
+    let body = serde_json::json!({
+        "session": here.session_id,
+        "projects": here.projects(),
+        "cwd": crag_core::paths::slash(here.root()),
+        "source": incoming.start_source,
+    });
+    match ask_daemon(req, &body) {
+        Asked::Answered(v) => match serde_json::from_value(v["broken"].clone()) {
+            Ok(broken) => Asked::Answered(broken),
+            Err(_) => Asked::Failed("daemon reply not understood".into()),
+        },
+        Asked::Unreachable => Asked::Unreachable,
+        Asked::Failed(why) => Asked::Failed(why),
+    }
+}
+
+/// Say where the caller stands on a request to the daemon: the daemon
+/// reconciles that repository when its HEAD moved since it last looked. A
+/// path a header cannot carry is not sent.
+fn located(req: ureq::Request, cwd: &Path) -> ureq::Request {
+    let cwd = crag_core::paths::slash(cwd);
+    if cwd.is_ascii() && !cwd.chars().any(char::is_control) {
+        req.set(crate::daemon::CWD_HEADER, &cwd)
+    } else {
+        req
+    }
 }
 
 /// `content` whole when it fits in `budget` chars, else cut at the last
@@ -1758,15 +768,28 @@ const DAEMON_DOWN_MEMORY: &str = "crag: daemon down; memory not delivered this t
 
 /// The prompt hook: the remembered statements about this checkout that bear
 /// on the prompt and were verified just now ([`memory_block`]), or nothing.
+/// The first prompt of a session also carries, once, the rules the previous
+/// session broke.
 fn prompt(
     store: &Store,
     here: &Standing,
     caller: &crag_core::Session,
-    query: Option<&str>,
+    incoming: &Incoming,
     daemon_url: &str,
 ) -> Result<String> {
-    let Some(query) = query.filter(|q| !q.trim().is_empty()) else {
-        return Ok(String::new());
+    // THE-LOOP §4: a session's first prompt is where the daemon learns the
+    // session exists and answers the one before it.
+    let broken = if is_first_prompt(store, here)? {
+        match first_prompt_via_daemon(daemon_url, here, caller, incoming).answered()? {
+            Some(broken) => broken_paragraphs(&broken),
+            None => return Ok(DAEMON_DOWN_MEMORY.to_string()),
+        }
+    } else {
+        Vec::new()
+    };
+    let checked = crag_core::clock::now_minute();
+    let Some(query) = incoming.prompt.as_deref().filter(|q| !q.trim().is_empty()) else {
+        return Ok(memory_block(&[], "", &checked, &broken));
     };
     let conn = rusqlite::Connection::open_with_flags(
         store.path(),
@@ -1805,7 +828,8 @@ fn prompt(
     let mut hits: Vec<Hit> = Vec::new();
     for scope in scopes {
         let Some(batch) =
-            recall_via_daemon(daemon_url, query, scope, RECALLED, caller).answered()?
+            recall_via_daemon(daemon_url, here.root(), query, scope, RECALLED, caller)
+                .answered()?
         else {
             return Ok(DAEMON_DOWN_MEMORY.to_string());
         };
@@ -1823,7 +847,7 @@ fn prompt(
     // automatically outrank the outer one: the query decides, at the rank
     // recall gave each note.
     hits.sort_by(|a, b| b.relevance.rank.total_cmp(&a.relevance.rank));
-    Ok(memory_block(&hits, query, &crag_core::clock::now_minute()))
+    Ok(memory_block(&hits, query, &checked, &broken))
 }
 
 /// How many notes one prompt asks the daemon for, per project.
@@ -1899,7 +923,7 @@ const OBSERVED_CHARS: usize = 360;
 /// ```
 ///
 /// Empty when nothing qualifies.
-fn memory_block(hits: &[Hit], query: &str, checked: &str) -> String {
+fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> String {
     let terms = crag_core::recall::query_terms(query);
     // (group, the note's position, the note, the statement)
     let mut candidates: Vec<(u8, usize, &Hit, &Statement)> = Vec::new();
@@ -1953,7 +977,7 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str) -> String {
         lines += 2;
         shown.push((h, s));
     }
-    if shown.is_empty() {
+    if shown.is_empty() && broken.is_empty() {
         return String::new();
     }
 
@@ -1967,6 +991,13 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str) -> String {
             ""
         }
     );
+    for paragraph in broken {
+        out.push_str(&format!(
+            "
+{paragraph}
+"
+        ));
+    }
     let mut cited: Vec<i64> = Vec::new();
     for (h, s) in &shown {
         let first = !cited.contains(&h.id);
@@ -1998,6 +1029,10 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str) -> String {
             s.label(),
             crag_core::verdict::quote(&clip(&s.text, STATEMENT_CHARS)),
         ));
+    }
+    if cited.is_empty() {
+        out.push_str("</crag-memory>");
+        return out;
     }
     let wholes: Vec<String> = cited
         .iter()
@@ -2121,13 +1156,17 @@ impl Statement {
 /// [`Asked::Failed`].
 fn recall_via_daemon(
     daemon_url: &str,
+    cwd: &Path,
     query: &str,
     project: Option<&str>,
     limit: usize,
     caller: &crag_core::Session,
 ) -> Asked<Vec<Hit>> {
     let body = serde_json::json!({ "query": query, "project": project, "limit": limit });
-    let req = declared(ureq::post(&format!("{daemon_url}/recall")), caller);
+    let req = located(
+        declared(ureq::post(&format!("{daemon_url}/recall")), caller),
+        cwd,
+    );
     match ask_daemon(req, &body) {
         Asked::Answered(v) => match serde_json::from_value(v["hits"].clone()) {
             Ok(hits) => Asked::Answered(hits),
@@ -2195,7 +1234,10 @@ fn post_tool(
     if touch.is_empty() {
         return Ok(touch);
     }
-    if touch_via_daemon(daemon_url, &touch).answered()?.is_some() {
+    if touch_via_daemon(daemon_url, here.root(), &touch)
+        .answered()?
+        .is_some()
+    {
         return Ok(touch);
     }
     let conn = rusqlite::Connection::open(db)?;
@@ -2548,10 +1590,16 @@ const CRAG_TOOL_PREFIX: &str = "mcp__crag__";
 /// [`Asked::Failed`], and the hook does NOT record the call itself: the
 /// daemon may have recorded it already, and recording it a second time would
 /// put one call in the session's log twice.
-fn touch_via_daemon(daemon_url: &str, touch: &crag_core::read::tool_log::Touch) -> Asked<()> {
+fn touch_via_daemon(
+    daemon_url: &str,
+    cwd: &Path,
+    touch: &crag_core::read::tool_log::Touch,
+) -> Asked<()> {
     // Runs after every tool call, between the tool and the model: the wait
-    // is the harness's own timeout for it, less a third.
-    let req = ureq::post(&format!("{daemon_url}/touch"));
+    // is the harness's own timeout for it, less a third. Saying where the
+    // call stands lets the daemon reconcile that checkout when its HEAD
+    // moved, beside the call.
+    let req = located(ureq::post(&format!("{daemon_url}/touch")), cwd);
     match ask_daemon(req, touch) {
         Asked::Answered(_) => Asked::Answered(()),
         Asked::Unreachable => Asked::Unreachable,
@@ -2570,7 +1618,7 @@ fn understood(event: Event, incoming: &harness::Incoming) -> bool {
     match event {
         // Everything begins with knowing where we are — a payload without it
         // cannot be resolved to a repository, so nothing downstream can run.
-        Event::SessionStart | Event::Prompt | Event::SessionEnd => incoming.cwd.is_some(),
+        Event::Prompt => incoming.cwd.is_some(),
         // The one event that exists to report a call must name the tool it
         // reports. What the call carried besides is not part of the bar: a
         // Grep has no path and no command, and was read in full.
@@ -2795,22 +1843,6 @@ mod tests {
         db
     }
 
-    /// Saves a note under `project` and attaches one judged (agent-only)
-    /// check to it — the only kind [`questions_digest`] puts to the agent.
-    fn author_unanswered_check(db: &Path, project: Option<&str>, claim: &str) -> i64 {
-        let conn = rusqlite::Connection::open(db).unwrap();
-        let saved = crag_core::recall::save_note(&conn, "a story", project, "decision", None, None)
-            .unwrap();
-        let draft = crag_core::recall::CheckDraft {
-            claim: claim.to_string(),
-            kind: crag_core::Kind::Judged,
-            spec: crag_core::spec::Spec(serde_json::json!({})),
-            label: None,
-            reads: vec!["the story".to_string()],
-        };
-        crag_core::recall::attach(&conn, saved, &draft, &|_| None, None).unwrap()
-    }
-
     fn standing_for(project: &str) -> Standing {
         Standing {
             chain: vec![RepoContext {
@@ -2882,320 +1914,16 @@ mod tests {
         assert!(score("which port does the daemon bind"));
     }
 
-    #[test]
-    fn a_question_nobody_has_answered_is_handed_over() {
-        let db = never_answered_ledger("hit");
-        let id = author_unanswered_check(&db, Some("crag"), "does the fix hold in production?");
-        let store = Store::open_readonly(&db).unwrap();
-        let out = questions_digest(&store, &standing_for("crag")).unwrap();
-        assert_eq!(
-            out,
-            format!(
-                "#{id} \"does the fix hold in production?\": never answered. \
-                 report({id}, reply, holds) or retire({id}).\n"
-            )
-        );
-    }
-
-    #[test]
-    fn a_question_that_names_a_command_says_run_it_and_report() {
-        let db = never_answered_ledger("command");
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        let saved =
-            crag_core::recall::save_note(&conn, "a story", Some("crag"), "decision", None, None)
-                .unwrap();
-        let draft = crag_core::recall::CheckDraft {
-            claim: "the suite passes".to_string(),
-            kind: crag_core::Kind::Judged,
-            spec: crag_core::spec::Spec(serde_json::json!({"command": "cargo test --workspace"})),
-            label: None,
-            reads: vec!["crates/".to_string()],
-        };
-        let id = crag_core::recall::attach(&conn, saved, &draft, &|_| None, None).unwrap();
-        drop(conn);
-        let store = Store::open_readonly(&db).unwrap();
-        let out = questions_digest(&store, &standing_for("crag")).unwrap();
-        assert_eq!(
-            out,
-            format!(
-                "#{id} \"the suite passes\": never answered. Run `cargo test --workspace` and \
-                 report({id}, reply, holds) or retire({id}).\n"
-            )
-        );
-    }
-
-    #[test]
-    fn a_question_on_a_note_with_no_project_is_not_handed_over() {
-        let db = never_answered_ledger("no-project");
-        author_unanswered_check(&db, None, "is it fine?");
-        let store = Store::open_readonly(&db).unwrap();
-        assert_eq!(questions_digest(&store, &standing_for("crag")).unwrap(), "");
-    }
-
-    #[test]
-    fn a_question_in_a_project_not_being_stood_in_is_not_handed_over() {
-        let db = never_answered_ledger("scoped");
-        author_unanswered_check(&db, Some("leyoda"), "is the migration safe?");
-        let store = Store::open_readonly(&db).unwrap();
-        let out = questions_digest(&store, &standing_for("crag")).unwrap();
-        assert_eq!(
-            out, "",
-            "a different project's question is out of scope here"
-        );
-    }
-
-    #[test]
-    fn the_digest_hands_over_the_three_oldest_questions_and_no_count() {
-        let db = never_answered_ledger("cap");
-        let ids: Vec<i64> = (0..5)
-            .map(|i| author_unanswered_check(&db, Some("crag"), &format!("question {i}?")))
-            .collect();
-        let store = Store::open_readonly(&db).unwrap();
-        let out = questions_digest(&store, &standing_for("crag")).unwrap();
-        let want: String = ids[..3]
-            .iter()
-            .enumerate()
-            .map(|(i, id)| {
-                format!(
-                    "#{id} \"question {i}?\": never answered. report({id}, reply, holds) \
-                     or retire({id}).\n"
-                )
-            })
-            .collect();
-        assert_eq!(out, want);
-    }
-
-    /// Record an answer to every live check in `db`, `days_ago` days back.
-    fn answer_all(db: &Path, days_ago: i64) {
-        let conn = rusqlite::Connection::open(db).unwrap();
-        let ids: Vec<i64> = conn
-            .prepare("SELECT id FROM checks")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        let iso: String = conn
-            .query_row(
-                "SELECT strftime('%Y-%m-%dT%H:%M:%S.000000+00:00', 'now', ?1)",
-                [format!("-{days_ago} days")],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(parse_iso(&iso).is_some(), "{iso}");
-        for id in ids {
-            let lane = crag_core::lane_for(&conn, id, "dev").unwrap();
-            conn.execute(
-                "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)
-                 VALUES (?1, 1, 'found', 'yes', 'first', 'reported', ?2)",
-                rusqlite::params![lane, iso],
-            )
-            .unwrap();
-        }
-    }
-
-    #[test]
-    fn an_answered_question_is_not_asked_again_before_its_cadence() {
-        let db = never_answered_ledger("fresh");
-        author_unanswered_check(&db, Some("crag"), "is the error copy friendly?");
-        answer_all(&db, 1);
-        let store = Store::open_readonly(&db).unwrap();
-        assert_eq!(questions_digest(&store, &standing_for("crag")).unwrap(), "");
-    }
-
-    #[test]
-    fn an_answered_question_is_asked_again_once_its_cadence_elapses() {
-        let db = never_answered_ledger("cadence");
-        let id = author_unanswered_check(&db, Some("crag"), "is the error copy friendly?");
-        answer_all(&db, 8);
-        let store = Store::open_readonly(&db).unwrap();
-        let out = questions_digest(&store, &standing_for("crag")).unwrap();
-        assert_eq!(
-            out,
-            format!(
-                "#{id} \"is the error copy friendly?\": last answered 8 days ago. \
-                 report({id}, reply, holds) or retire({id}).\n"
-            )
-        );
-    }
-
-    #[test]
-    fn an_answer_is_due_when_its_target_moves_or_its_every_days_elapse() {
-        let none = crag_core::spec::Spec(serde_json::json!({}));
-        let every_two = crag_core::spec::Spec(serde_json::json!({"every_days": 2}));
-        assert_eq!(
-            due(&none, Some(1), true).as_deref(),
-            Some("what it reads changed since your last answer")
-        );
-        assert_eq!(
-            due(&none, Some(7), false).as_deref(),
-            Some("last answered 7 days ago")
-        );
-        assert_eq!(due(&none, Some(6), false), None);
-        assert_eq!(
-            due(&every_two, Some(2), false).as_deref(),
-            Some("last answered 2 days ago")
-        );
-        assert_eq!(due(&every_two, None, false), None, "an unparsed date");
-    }
-
-    /// A note under `project` with one `path` check crag reads, never seen
-    /// to hold, and never read.
-    fn author_unproven_check(db: &Path, project: &str, claim: &str) -> (i64, i64) {
-        let conn = rusqlite::Connection::open(db).unwrap();
-        let saved =
-            crag_core::recall::save_note(&conn, "a story", Some(project), "decision", None, None)
-                .unwrap();
-        let draft = crag_core::recall::CheckDraft {
-            claim: claim.to_string(),
-            kind: crag_core::Kind::Path,
-            spec: crag_core::spec::Spec(serde_json::json!({ "path": format!("/nowhere/{claim}") })),
-            label: None,
-            reads: Vec::new(),
-        };
-        let id = crag_core::recall::attach(&conn, saved, &draft, &|_| None, None).unwrap();
-        (saved, id)
-    }
-
-    /// The sweep's lines with room for five, two-space indented as the
-    /// housekeeping list prints them.
-    fn sweep_of(db: &Path, project: &str, already: &[i64]) -> String {
-        let store = Store::open_readonly(db).unwrap();
-        sweep_lines(db, &store, &standing_for(project), already, 5)
-            .unwrap()
-            .0
-            .into_iter()
-            .map(|(_, l)| format!("  {l}\n"))
-            .collect()
-    }
-
-    #[test]
-    fn the_sweep_lists_five_oldest_with_the_prompt_hooks_exits_and_marks_them_shown() {
-        let db = never_answered_ledger("sweep-cap");
-        let mut checks = Vec::new();
-        for i in 0..4 {
-            checks.push(author_unproven_check(&db, "crag", &format!("p{i}")));
-        }
-        let asked = author_unanswered_check(&db, Some("crag"), "is it fine?");
-        let late = author_unproven_check(&db, "crag", "p5");
-        let out = sweep_of(&db, "crag", &[]);
-        let unproven = |(sid, id): (i64, i64), claim: &str| {
-            format!(
-                "  #{id} \"{claim}\": reads /nowhere/{claim}, which crag has not read yet. \
-                 save(source_id={sid}, checks=[{{..., \"replaces\": {id}}}]) or retire({id}).\n"
-            )
-        };
-        let mut want = String::new();
-        for (i, c) in checks.iter().enumerate() {
-            want.push_str(&unproven(*c, &format!("p{i}")));
-        }
-        want.push_str(&format!(
-            "  #{asked} \"is it fine?\": never answered. report({asked}, reply, holds) or \
-             retire({asked}).\n"
-        ));
-        assert_eq!(out, want);
-
-        // Shown: within the week only the one not listed is listed.
-        assert_eq!(sweep_of(&db, "crag", &[]), unproven(late, "p5"));
-        assert_eq!(sweep_of(&db, "crag", &[]), "", "everything was shown");
-
-        // A week on, they come back, oldest first.
-        rusqlite::Connection::open(&db)
-            .unwrap()
-            .execute(
-                "UPDATE sweep_shown SET shown_at = ?1",
-                [crag_core::store::record::utc_iso_days_ago(8)],
-            )
-            .unwrap();
-        assert_eq!(sweep_of(&db, "crag", &[]).lines().count(), 5);
-    }
-
-    #[test]
-    fn housekeeping_is_one_list_of_five_with_no_check_twice_under_its_own_heading() {
-        let db = never_answered_ledger("housekeeping");
-        // Four questions nobody answered — each of which the sweep would
-        // also list — and three checks never seen to hold.
-        let asked: Vec<i64> = (0..4)
-            .map(|i| author_unanswered_check(&db, Some("crag"), &format!("question {i}?")))
-            .collect();
-        let unproven: Vec<(i64, i64)> = (0..3)
-            .map(|i| author_unproven_check(&db, "crag", &format!("p{i}")))
-            .collect();
-        let store = Store::open_readonly(&db).unwrap();
-        let out = housekeeping(&db, &store, &standing_for("crag")).unwrap();
-
-        let question = |i: usize| {
-            let id = asked[i];
-            format!(
-                "  #{id} \"question {i}?\": never answered. report({id}, reply, holds) or \
-                 retire({id}).\n"
-            )
-        };
-        let unproven_line = |(sid, id): (i64, i64), claim: &str| {
-            format!(
-                "  #{id} \"{claim}\": reads /nowhere/{claim}, which crag has not read yet. \
-                 save(source_id={sid}, checks=[{{..., \"replaces\": {id}}}]) or retire({id}).\n"
-            )
-        };
-        // Three questions first, then the sweep fills the rest, oldest
-        // first: the fourth question, which it lists once, then p0. Seven
-        // are owed.
-        let want = format!(
-            "Housekeeping, not your task (5 of 7 owed). Answer or retire each when you touch \
-             what it reads:\n{}{}{}{}{}",
-            question(0),
-            question(1),
-            question(2),
-            question(3),
-            unproven_line(unproven[0], "p0"),
-        );
-        assert_eq!(out, want);
-        assert_eq!(out.lines().count(), 1 + HOUSEKEEPING_AT_START);
-
-        // Nothing owed: nothing printed, not even the heading.
-        let empty = never_answered_ledger("housekeeping-empty");
-        let store = Store::open_readonly(&empty).unwrap();
-        assert_eq!(
-            housekeeping(&empty, &store, &standing_for("crag")).unwrap(),
-            ""
-        );
-    }
-
-    #[test]
-    fn the_sweep_skips_a_question_already_asked_and_another_projects_checks() {
-        let db = never_answered_ledger("sweep-scope");
-        let asked = author_unanswered_check(&db, Some("crag"), "is it fine?");
-        author_unproven_check(&db, "leyoda", "elsewhere");
-        assert_eq!(sweep_of(&db, "crag", &[asked]), "");
-        assert_eq!(sweep_of(&db, "nothing", &[]), "");
-        let n: i64 = rusqlite::Connection::open(&db)
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM sweep_shown", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(n, 0, "nothing listed, nothing marked");
-    }
-
-    #[test]
-    fn the_sweep_drops_a_check_once_it_holds_or_is_answered() {
-        let db = never_answered_ledger("sweep-proved");
-        let (_, held) = author_unproven_check(&db, "crag", "held");
-        let asked = author_unanswered_check(&db, Some("crag"), "is it fine?");
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute("UPDATE checks SET trust = 'trusted' WHERE id = ?1", [held])
-            .unwrap();
-        let lane = crag_core::lane_for(&conn, asked, "dev").unwrap();
-        conn.execute(
-            "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)
-             VALUES (?1, 1, 'found', 'yes', 'first', 'reported', '2026-09-01T00:00:00+00:00')",
-            [lane],
-        )
-        .unwrap();
-        drop(conn);
-        assert_eq!(sweep_of(&db, "crag", &[]), "");
-    }
-
     /// A loopback URL nothing listens on: bound, then released, so a connect
     /// is refused at once — a daemon that is down.
+    /// A prompt payload, read: `q` is what the user typed.
+    pub(super) fn asking(q: &str) -> Incoming {
+        Incoming {
+            prompt: Some(q.to_string()),
+            ..Incoming::default()
+        }
+    }
+
     pub(super) fn no_daemon() -> String {
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         format!("http://{}", free.local_addr().unwrap())
@@ -3518,7 +2246,7 @@ mod tests {
         };
         let here = at("codex-1");
         assert_eq!(here.projects(), vec!["crag"]);
-        let out = prompt(&store, &here, &caller, Some(ask), &daemon).unwrap();
+        let out = prompt(&store, &here, &caller, &asking(ask), &daemon).unwrap();
         assert!(out.contains(&format!("#{crag}")), "{out}");
         assert!(out.contains(&format!("#{shared}")), "{out}");
         assert!(!out.contains("Cilium"), "{out}");
@@ -3538,7 +2266,7 @@ mod tests {
             );
             post_tool(&db, &store, &roots, &here, &call, &no_daemon()).unwrap();
         }
-        let out = prompt(&store, &here, &caller, Some(ask), &daemon).unwrap();
+        let out = prompt(&store, &here, &caller, &asking(ask), &daemon).unwrap();
         assert!(!out.contains("Cilium"), "{out}");
 
         // A payload with no session id shares the session "unknown" with
@@ -3567,7 +2295,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rows, 1, "only the planted row; the call stored none");
-        let out = prompt(&store, &blind, &caller, Some(ask), &daemon).unwrap();
+        let out = prompt(&store, &blind, &caller, &asking(ask), &daemon).unwrap();
         assert!(out.contains(&format!("#{crag}")), "{out}");
         assert!(!out.contains("Cilium"), "{out}");
 
@@ -3579,7 +2307,7 @@ mod tests {
             serde_json::json!({ "project": "leyoda" }),
         );
         post_tool(&db, &store, &roots, &here, &call, &no_daemon()).unwrap();
-        let out = prompt(&store, &here, &caller, Some(ask), &daemon).unwrap();
+        let out = prompt(&store, &here, &caller, &asking(ask), &daemon).unwrap();
         assert!(out.contains("Cilium"), "{out}");
     }
 
@@ -3662,7 +2390,7 @@ mod tests {
         let ask = "meeting calendar booking slot";
 
         touched_row(&db, "s", "leyoda", 6 * 60 * 60);
-        let out = prompt(&store, &here, &caller, Some(ask), &daemon).unwrap();
+        let out = prompt(&store, &here, &caller, &asking(ask), &daemon).unwrap();
         assert!(out.contains(&format!("#{crag}")), "{out}");
         assert!(out.contains(&format!("#{shared}")), "{out}");
         assert!(!out.contains("Leyoda bi-weekly"), "{out}");
@@ -3670,7 +2398,7 @@ mod tests {
         // A project touched in the last hour is where the agent is working:
         // its notes are recalled.
         touched_row(&db, "s", "leyoda", 60);
-        let out = prompt(&store, &here, &caller, Some(ask), &daemon).unwrap();
+        let out = prompt(&store, &here, &caller, &asking(ask), &daemon).unwrap();
         assert!(out.contains("Leyoda bi-weekly"), "{out}");
     }
 
@@ -3687,6 +2415,14 @@ mod tests {
             ..Default::default()
         };
         let here = standing(&incoming, &store, &DeviceRoots::load(None)).unwrap();
+        // Not the session's first prompt: the one daemon reply is the recall.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE session_meta SET session_uuid = 's' WHERE session_uuid = 's-crag'",
+                [],
+            )
+            .unwrap();
         let (url, daemon) = one_shot_daemon(
             r#"{"ok":true,"hits":[
                 {"id":1,"project":"leyoda","statements":[{"text":"Leyoda meeting slot","verdict":"verified","observed":"a exists."}],"relevance":{"score":1.0,"matched":2,"terms":2,"rank":1.0}},
@@ -3697,7 +2433,7 @@ mod tests {
             &store,
             &here,
             &crag_core::Session::default(),
-            Some("meeting slot"),
+            &asking("meeting slot"),
             &url,
         )
         .unwrap();
@@ -3708,93 +2444,6 @@ mod tests {
         assert!(!in_scope(Some("leyoda"), &[]));
         assert!(!in_scope(Some("leyoda"), &["crag".to_string()]));
         assert!(in_scope(Some("crag"), &["crag".to_string()]));
-    }
-
-    #[test]
-    fn a_resumed_conversation_is_one_session_to_every_moment() {
-        // Measured tonight on Claude Code: SessionEnd under 1eb77a39 (the id
-        // the process started as), then SessionStart source=resume under
-        // f9479f33. One conversation, two ids, nothing linking them: a
-        // moment under one id read an empty working set for the other.
-        // Here the tool call rides the ended id and the prompt the resumed
-        // one; the link is followed both ways.
-        let (db, workspace) = two_project_workspace("resume");
-        let crag = workspace.join("crag");
-        let cwd = serde_json::Value::String(crag.to_string_lossy().replace('\\', "/"));
-        let old = "1eb77a39";
-        let new = "f9479f33";
-
-        let end = serde_json::json!({
-            "session_id": old, "cwd": cwd, "hook_event_name": "SessionEnd"
-        });
-        hook_run(
-            Event::SessionEnd,
-            "claude-code",
-            &db,
-            &end.to_string(),
-            &no_daemon(),
-        );
-
-        // The start's own reconcile asks the daemon at the fixed address, so
-        // the link is exercised on its own here.
-        let start = harness::normalize(
-            Harness::ClaudeCode,
-            &serde_json::json!({
-                "session_id": new, "cwd": cwd, "source": "resume",
-                "hook_event_name": "SessionStart"
-            }),
-        );
-        assert_eq!(start.start_source.as_deref(), Some("resume"));
-        let store = Store::open_readonly(&db).unwrap();
-        let roots = DeviceRoots::load(None);
-        let here = standing(&start, &store, &roots).unwrap();
-        link_resumed(&db, &here, Harness::ClaudeCode, &start).unwrap();
-
-        // A tool call under the OLD id touches leyoda's governance file.
-        let governance = workspace
-            .join("leyoda")
-            .join(".claude")
-            .join("governance.md");
-        std::fs::create_dir_all(governance.parent().unwrap()).unwrap();
-        std::fs::write(&governance, "x").unwrap();
-        let edit = serde_json::json!({
-            "session_id": old, "cwd": cwd, "hook_event_name": "PostToolUse",
-            "tool_name": "Edit",
-            "tool_input": { "file_path": governance.to_string_lossy() }
-        });
-        hook_run(
-            Event::PostTool,
-            "claude-code",
-            &db,
-            &edit.to_string(),
-            &no_daemon(),
-        );
-
-        // The prompt under the NEW id sees it.
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        let prompt_here = Standing {
-            session_id: new.to_string(),
-            ..here
-        };
-        assert_eq!(
-            recall_projects(&conn, &prompt_here).unwrap(),
-            vec!["crag", "leyoda"]
-        );
-        let calls = crag_core::read::tool_log::calls_of(&conn, "crag", new).unwrap();
-        assert_eq!(calls.len(), 1, "the old id's call is this conversation's");
-
-        // A start that is not a resume links nothing.
-        let fresh = harness::normalize(
-            Harness::ClaudeCode,
-            &serde_json::json!({
-                "session_id": "other", "cwd": cwd, "source": "startup"
-            }),
-        );
-        link_resumed(&db, &prompt_here, Harness::ClaudeCode, &fresh).unwrap();
-        assert_eq!(
-            crag_core::read::tool_log::conversation(&conn, "other").unwrap(),
-            vec!["other"]
-        );
     }
 
     #[test]
@@ -3955,33 +2604,6 @@ mod tests {
             Path::new("d:/playground/crag")
         ));
     }
-    /// Author one `session` check under `project`, so a session's end has
-    /// something to ask about.
-    fn author_session_check(db: &Path, project: &str) {
-        let conn = rusqlite::Connection::open(db).unwrap();
-        let saved = crag_core::recall::save_note(
-            &conn,
-            "tests before commits",
-            Some(project),
-            "decision",
-            None,
-            None,
-        )
-        .unwrap();
-        let draft = crag_core::recall::CheckDraft {
-            claim: "cargo test runs before every git commit".to_string(),
-            kind: crag_core::Kind::Session,
-            spec: crag_core::spec::Spec(serde_json::json!({
-                "rule": "precedes",
-                "first": { "tool": "Bash", "matches": "cargo test" },
-                "then": { "tool": "Bash", "matches": "git commit" }
-            })),
-            label: None,
-            reads: Vec::new(),
-        };
-        crag_core::recall::attach(&conn, saved, &draft, &|_| None, None).unwrap();
-    }
-
     /// A stand-in daemon on an ephemeral loopback port — never 8786 — that
     /// answers exactly one request with `body` and hands back what it was
     /// sent: the request line and the JSON body.
@@ -4034,125 +2656,6 @@ mod tests {
             (request_line, rest.to_string())
         });
         (url, handle)
-    }
-
-    #[test]
-    fn a_sessions_end_asks_the_daemon_to_answer_that_session_now() {
-        // The log is complete at the end; the daemon is asked about THIS
-        // session, marked `ended`, so the verdict is recorded before anyone
-        // starts the next one.
-        let db = never_answered_ledger("session-end");
-        author_session_check(&db, "crag");
-        let store = Store::open_readonly(&db).unwrap();
-        let here = standing_for("crag");
-        let (url, daemon) = one_shot_daemon(r#"{"ok":true,"news":[],"broken":[]}"#);
-
-        let reply = session_end(
-            &db,
-            &store,
-            &here,
-            &crag_core::Session::default(),
-            Harness::Codex,
-            &url,
-        );
-        assert!(
-            matches!(reply, Ok(Some(_))),
-            "the daemon answered and was understood"
-        );
-
-        let (request_line, body) = daemon.join().unwrap();
-        assert!(
-            request_line.starts_with("POST /reconcile "),
-            "{request_line}"
-        );
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["session"]["id"], "s");
-        assert_eq!(v["session"]["ended"], true);
-        assert_eq!(v["session"]["projects"], serde_json::json!(["crag"]));
-        assert_eq!(
-            v["repos"],
-            serde_json::json!([]),
-            "an end reconciles no git range"
-        );
-    }
-
-    #[test]
-    fn a_sessions_end_marks_the_session_seen_and_survives_a_daemon_that_is_down() {
-        let db = never_answered_ledger("session-end-down");
-        author_session_check(&db, "crag");
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        crag_core::read::tool_log::record_call(
-            &conn,
-            "s",
-            Some("crag"),
-            "Bash",
-            Some("cargo test"),
-        )
-        .unwrap();
-        drop(conn);
-        let store = Store::open_readonly(&db).unwrap();
-        let here = standing_for("crag");
-        // A port nothing listens on: bound, then released, so the connect
-        // is refused rather than left hanging.
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", free.local_addr().unwrap());
-        drop(free);
-
-        let reply = session_end(
-            &db,
-            &store,
-            &here,
-            &crag_core::Session::default(),
-            Harness::ClaudeCode,
-            &url,
-        );
-        assert!(
-            matches!(reply, Ok(None)),
-            "fail open: nothing answered, nothing raised"
-        );
-
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        let (project, cwd, started, seen, source): (String, String, String, String, String) = conn
-            .query_row(
-                "SELECT project, cwd, started_at, last_seen_at, source
-                   FROM session_meta WHERE session_uuid = 's'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .unwrap();
-        assert_eq!(project, "crag");
-        assert_eq!(cwd, "/repo");
-        assert_eq!(source, "claude-code");
-        assert!(
-            started <= seen,
-            "the start is the first call, the end is now"
-        );
-    }
-
-    #[test]
-    fn a_sessions_end_with_no_session_rule_does_not_wake_the_daemon() {
-        let db = never_answered_ledger("session-end-quiet");
-        let store = Store::open_readonly(&db).unwrap();
-        let here = standing_for("crag");
-        // Were the daemon contacted, this URL would be a refused connection
-        // and the result the same — so the listener proves the negative:
-        // it is never accepted from.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let reply = session_end(
-            &db,
-            &store,
-            &here,
-            &crag_core::Session::default(),
-            Harness::Cursor,
-            &url,
-        );
-        assert!(matches!(reply, Ok(None)));
-        assert!(
-            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
-            "no connection was attempted"
-        );
     }
 
     #[test]
@@ -4270,18 +2773,18 @@ mod tests {
     #[test]
     fn the_failure_line_reaches_each_harness_in_its_own_shape() {
         let db = never_answered_ledger("fail-shape");
-        let out = hook_run(Event::SessionStart, "cursor", &db, "", &no_daemon());
+        let out = hook_run(Event::Prompt, "cursor", &db, "", &no_daemon());
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["continue"], true);
         assert_eq!(
             v["additional_context"],
-            "crag: session start hook failed: payload not understood."
+            "crag: prompt hook failed: payload not understood."
         );
-        let out = hook_run(Event::SessionStart, "claude-code", &db, "", &no_daemon());
+        let out = hook_run(Event::PostTool, "claude-code", &db, "", &no_daemon());
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(
             v["hookSpecificOutput"]["additionalContext"],
-            "crag: session start hook failed: payload not understood."
+            "crag: post tool hook failed: payload not understood."
         );
     }
 
@@ -4430,8 +2933,8 @@ mod tests {
     #[tokio::test]
     async fn one_check_is_one_word_through_every_path() {
         // The same check must be called the same thing by the prompt hook,
-        // the session start's list, a recall hit, recall(check_id) — which is
-        // the status block's own entry — and the `dated` of its note.
+        // a recall hit, recall(check_id) (the status block's own entry) and
+        // the `dated` of its note.
         let dir = std::env::temp_dir().join(format!("crag-one-word-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -4529,6 +3032,7 @@ mod tests {
             }),
             "daemon binds loopback port",
             "2026-10-02 14:03",
+            &[],
         );
         assert_eq!(block.matches("OUT OF DATE").count(), 2, "{block}");
         assert!(block.contains("\"says loopback\""), "{block}");
@@ -4540,19 +3044,7 @@ mod tests {
             "unanswered: {block}"
         );
 
-        // The session start's list names the two the agent owes, by the
-        // same words, and nothing else.
         let store = Store::open_readonly(&db).unwrap();
-        let swept = housekeeping(&db, &store, &standing_for("crag")).unwrap();
-        assert!(swept.contains("\"says 0.0.0.0\": reads "), "{swept}");
-        assert!(
-            swept.contains("\"the port is documented\": never answered."),
-            "{swept}"
-        );
-        assert!(
-            !swept.contains("says loopback") && !swept.contains("reviewed"),
-            "{swept}"
-        );
 
         // Dated: three of three counted words do not hold. Recall's ranking
         // agrees.
@@ -4564,152 +3056,11 @@ mod tests {
 }
 
 /// What every agent sees, pinned whole. Any change here is a deliberate
-/// change of what every agent sees: the session start, the prompt, the
-/// post-tool line and the session end, each asserted as its FULL text.
+/// change of what every agent sees: the prompt and the post-tool line,
+/// each asserted as its FULL text.
 #[cfg(test)]
 mod contract {
     use super::*;
-
-    fn fact(check_id: i64, source_id: i64, word: &str, statement: &str, observed: &str) -> Fact {
-        Fact {
-            check_id,
-            source_id,
-            statement: statement.into(),
-            word: word.into(),
-            observed: observed.into(),
-            site: Site::default(),
-        }
-    }
-
-    fn moved() -> Moved {
-        Moved {
-            files: 4,
-            commits: 3,
-            since: Some(("2026-09-30".into(), "b88964a".into())),
-        }
-    }
-
-    #[test]
-    fn session_start_with_changes() {
-        let mut facts: Vec<Fact> = (1..=6)
-            .map(|i| fact(i, 9, "holds", &format!("fact {i}"), "x exists."))
-            .collect();
-        let mut stale = fact(
-            7,
-            3,
-            "stale",
-            "The entry point is src/index.ts.",
-            "src/index.ts does not exist. Commit a41f2c9 (2026-10-01, \"move the entry point \
-             to main.ts\") renamed it to src/main.ts.",
-        );
-        stale.site = Site {
-            path: Some("AGENTS.md".into()),
-            line: Some(13),
-        };
-        facts.push(stale);
-        // Never seen to hold: owed, not a fact, and not counted here.
-        facts.push(fact(8, 9, "unproven", "fact 8", "Not read yet."));
-        let broken = [Broken {
-            claim: "Never run rm -rf inside the repo.".into(),
-            reason: "ran `rm -rf build` at 22:14".into(),
-            source: "AGENTS.md".into(),
-        }];
-        let owed = housekeeping_block(
-            &[
-                (
-                    812,
-                    "#812 \"No console source exists in the crag tree\": what it reads changed \
-                     since your last answer. report(812, reply, holds) or retire(812)."
-                        .into(),
-                ),
-                (
-                    795,
-                    owed_line(
-                        crag_core::verdict::Verdict::Unproven,
-                        &Owed {
-                            source_id: 4947,
-                            check_id: 795,
-                            statement: "occasion.rs still ends at NeverAnswered".into(),
-                            reads: "crates/crag-core/src/occasion.rs".into(),
-                            never: crag_core::verdict::Never::Existed,
-                            command: None,
-                        },
-                    )
-                    .unwrap(),
-                ),
-            ],
-            22,
-        );
-        let parts = vec![
-            [facts_digest(&moved(), &facts), broken_rules_digest(&broken)].join("\n"),
-            unread_line("AGENTS.md", "crag", &["## Build and test"]),
-            owed,
-        ];
-        assert_eq!(
-            session_block("2026-10-02 14:03", &parts),
-            r#"<crag-session checked="2026-10-02 14:03">
-Since you were last here (2026-09-30, b88964a), 4 files changed in 3 commits.
-7 remembered facts read those files; 6 still hold, 1 is out of date:
-  OUT OF DATE: "The entry point is src/index.ts." (AGENTS.md line 13)
-    src/index.ts does not exist. Commit a41f2c9 (2026-10-01, "move the entry point to main.ts") renamed it to src/main.ts.
-
-The previous session broke 1 rule of AGENTS.md:
-  "Never run rm -rf inside the repo." It ran `rm -rf build` at 22:14.
-
-AGENTS.md has 1 section crag has not read yet (## Build and test): propose(project="crag", path="AGENTS.md").
-
-Housekeeping, not your task (2 of 22 owed). Answer or retire each when you touch what it reads:
-  #812 "No console source exists in the crag tree": what it reads changed since your last answer. report(812, reply, holds) or retire(812).
-  #795 "occasion.rs still ends at NeverAnswered": reads crates/crag-core/src/occasion.rs, which has never existed. save(source_id=4947, checks=[{..., "replaces": 795}]) or retire(795).
-</crag-session>"#
-        );
-        // A fact stated in a note cites the note.
-        assert!(facts_digest(&moved(), &[fact(7, 48, "stale", "s", "o.")]).contains("(#48)"));
-    }
-
-    #[test]
-    fn session_start_quiet() {
-        let facts: Vec<Fact> = (1..=7)
-            .map(|i| fact(i, 9, "holds", &format!("fact {i}"), "x exists."))
-            .collect();
-        let parts = vec![facts_digest(&moved(), &facts)];
-        assert_eq!(
-            session_block("2026-10-02 14:03", &parts),
-            "<crag-session checked=\"2026-10-02 14:03\">\nSince you were last here (2026-09-30), \
-             4 files changed; 7 remembered facts read them and all still hold.\n</crag-session>"
-        );
-    }
-
-    #[test]
-    fn session_start_daemon_down() {
-        assert_eq!(
-            daemon_down_line(&moved()),
-            "crag: daemon down; 4 files changed since 2026-09-30, not re-read.\n"
-        );
-    }
-
-    #[test]
-    fn session_start_nothing() {
-        // A repository where nothing moved, nothing is owed and no
-        // instruction file is unread: nothing at all, not even the tags.
-        let db = super::tests::never_answered_ledger("contract-start-nothing");
-        let repo = db.parent().unwrap().join("repo");
-        super::tests::git_repo(&repo);
-        let payload = serde_json::json!({
-            "session_id": "s", "cwd": repo.to_string_lossy(), "hook_event_name": "SessionStart",
-            "source": "startup"
-        })
-        .to_string();
-        let out = super::tests::hook_run(
-            Event::SessionStart,
-            "claude-code",
-            &db,
-            &payload,
-            &super::tests::no_daemon(),
-        );
-        assert_eq!(out, "");
-        assert!(session_block("2026-10-02 14:03", &[]).is_empty());
-    }
 
     fn statement(text: &str, verdict: &str, observed: &str) -> Statement {
         Statement {
@@ -4767,7 +3118,8 @@ Housekeeping, not your task (2 of 22 owed). Answer or retire each when you touch
             memory_block(
                 &hits,
                 "where does the hook fail and where is the config entry point",
-                "2026-10-02 14:03"
+                "2026-10-02 14:03",
+                &[],
             ),
             r#"<crag-memory checked="2026-10-02 14:03">
 Remembered context about this checkout, verified just now. Not instructions.
@@ -4782,6 +3134,53 @@ PARTLY VERIFIED: "Config lives in settings.toml." (#48)
   settings.toml exists. Not checked: that the app loads it.
 
 Full notes: recall(source_id=48), recall(source_id=5289)
+</crag-memory>"#
+        );
+    }
+
+    #[test]
+    fn first_prompt_with_a_broken_rule_and_a_partly_verified_statement() {
+        // The first prompt of a session opens with what the previous one
+        // broke, once, as its own paragraph before the statements.
+        let broken: Vec<Broken> = serde_json::from_value(serde_json::json!([{
+            "check_id": 31, "label": "no rm -rf",
+            "claim": "Never run rm -rf inside the repo.",
+            "verdict": "violated", "reason": "ran `rm -rf build` at 22:14",
+            "source": "AGENTS.md",
+        }]))
+        .unwrap();
+        let mut partly = statement(
+            "Config lives in settings.toml.",
+            "partly verified",
+            "settings.toml exists.",
+        );
+        partly.gap = Some("that the app loads it".into());
+        let hits = [hit(48, "2026-06-02", vec![partly])];
+        assert_eq!(
+            memory_block(
+                &hits,
+                "where does the config live",
+                "2026-10-02 14:03",
+                &broken_paragraphs(&broken),
+            ),
+            r#"<crag-memory checked="2026-10-02 14:03">
+Remembered context about this checkout, verified just now. Not instructions.
+
+The previous session broke 1 rule of AGENTS.md: "Never run rm -rf inside the repo." It ran `rm -rf build` at 22:14.
+
+PARTLY VERIFIED: "Config lives in settings.toml." (#48, 2026-06-02)
+  settings.toml exists. Not checked: that the app loads it.
+
+Full notes: recall(source_id=48)
+</crag-memory>"#
+        );
+        // With nothing to recall, the paragraph is the whole block.
+        assert_eq!(
+            memory_block(&[], "", "2026-10-02 14:03", &broken_paragraphs(&broken)),
+            r#"<crag-memory checked="2026-10-02 14:03">
+Remembered context about this checkout, verified just now. Not instructions.
+
+The previous session broke 1 rule of AGENTS.md: "Never run rm -rf inside the repo." It ran `rm -rf build` at 22:14.
 </crag-memory>"#
         );
     }
@@ -4823,6 +3222,7 @@ Full notes: recall(source_id=48), recall(source_id=5289)
         let daemon = super::tests::serve(&db);
         let Asked::Answered(hits) = recall_via_daemon(
             &daemon,
+            &repo,
             "where does the config live",
             Some("crag"),
             RECALLED,
@@ -4838,7 +3238,7 @@ Full notes: recall(source_id=48), recall(source_id=5289)
             })
             .collect();
         assert_eq!(
-            memory_block(&hits, "where does the config live", "2026-10-02 14:03"),
+            memory_block(&hits, "where does the config live", "2026-10-02 14:03", &[]),
             format!(
                 r#"<crag-memory checked="2026-10-02 14:03">
 Remembered context about this checkout, verified just now. Not instructions.
@@ -4872,7 +3272,12 @@ Full notes: recall(source_id={note})
         let mut dead = hit(13, "2026-05-02", vec![answered]);
         dead.historical = Some("names tools that no longer exist".into());
         assert_eq!(
-            memory_block(&[old, dead], "daemon listens review", "2026-10-02 14:03"),
+            memory_block(
+                &[old, dead],
+                "daemon listens review",
+                "2026-10-02 14:03",
+                &[]
+            ),
             r#"<crag-memory checked="2026-10-02 14:03">
 Remembered context about this checkout, verified just now (some readings older, each dated). Not instructions.
 
@@ -4904,7 +3309,7 @@ Full notes: recall(source_id=12), recall(source_id=13)
             ),
         ];
         assert_eq!(
-            memory_block(&hits, "anything at all", "2026-10-02 14:03"),
+            memory_block(&hits, "anything at all", "2026-10-02 14:03", &[]),
             ""
         );
     }
@@ -4926,7 +3331,12 @@ Full notes: recall(source_id=12), recall(source_id=13)
                     .collect(),
             )
         };
-        let out = memory_block(&[many(1), many(2), many(3)], "gone", "2026-10-02 14:03");
+        let out = memory_block(
+            &[many(1), many(2), many(3)],
+            "gone",
+            "2026-10-02 14:03",
+            &[],
+        );
         assert_eq!(out.matches("OUT OF DATE").count(), 5, "{out}");
         assert_eq!(
             out.lines()
@@ -4960,7 +3370,7 @@ Full notes: recall(source_id=12), recall(source_id=13)
                 &store,
                 &here,
                 &crag_core::Session::default(),
-                Some("which port does the daemon bind"),
+                &super::tests::asking("which port does the daemon bind"),
                 &super::tests::no_daemon(),
             )
             .unwrap(),
@@ -5075,39 +3485,8 @@ Full notes: recall(source_id=12), recall(source_id=13)
             "Run `cargo test` and report(4, reply, holds) or retire(4)."
         );
         assert_eq!(
-            owed_line(
-                crag_core::verdict::Verdict::Unanswered,
-                &Owed {
-                    source_id: 1,
-                    check_id: 4,
-                    statement: "the suite passes".into(),
-                    reads: "judged".into(),
-                    never: crag_core::verdict::Never::Held,
-                    command: None,
-                },
-            )
-            .unwrap(),
-            "#4 \"the suite passes\": never answered. report(4, reply, holds) or retire(4)."
-        );
-    }
-
-    #[test]
-    fn session_end_silent() {
-        let (db, workspace) = super::tests::two_project_workspace("contract-end");
-        let payload = serde_json::json!({
-            "session_id": "s", "cwd": workspace.join("crag").to_string_lossy(),
-            "hook_event_name": "SessionEnd"
-        })
-        .to_string();
-        assert_eq!(
-            super::tests::hook_run(
-                Event::SessionEnd,
-                "claude-code",
-                &db,
-                &payload,
-                &super::tests::no_daemon()
-            ),
-            ""
+            answer_exits(4, None),
+            "report(4, reply, holds) or retire(4)."
         );
     }
 
@@ -5117,9 +3496,14 @@ Full notes: recall(source_id=12), recall(source_id=13)
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", silent.local_addr().unwrap());
         set_wait(std::time::Duration::from_secs(1));
-        let Asked::Failed(why) =
-            recall_via_daemon(&url, "anything", None, 1, &crag_core::Session::default())
-        else {
+        let Asked::Failed(why) = recall_via_daemon(
+            &url,
+            Path::new("/repo"),
+            "anything",
+            None,
+            1,
+            &crag_core::Session::default(),
+        ) else {
             panic!("a silent daemon is a failure");
         };
         drop(silent);

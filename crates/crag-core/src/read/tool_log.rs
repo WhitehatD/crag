@@ -4,15 +4,16 @@
 //! *"Run `cargo test` before any commit"*, *"never force-push"*, *"read
 //! `governance.md` before editing"* are not judgments. Each is a predicate over
 //! the ordered tool calls of one session, and the harness hook records every
-//! call into `tool_calls`. The engine evaluates the predicate — no model — at
-//! the start of the NEXT session, against the most recent session of the same
-//! project that is not the one starting (THE-LOOP §2, §4).
+//! call into `tool_calls`. The engine evaluates the predicate, with no model,
+//! once the session is over: when it has made no tool call for thirty
+//! minutes ([`About::Ended`]), or at the first prompt of the NEXT session of
+//! the same project ([`About::Previous`]), whichever comes first (THE-LOOP
+//! §2, §4).
 //!
-//! A session that ends while a hook can see it is answered at its own end
-//! instead ([`About::Ended`]), so its verdicts reach the ledger and the
-//! instruction file without waiting for anyone to start the next session.
-//! The next start then DELIVERS that answer — reports it once, without
-//! recording it again — which is what `check_results.delivered_at` marks.
+//! A quiet session's answer reaches the ledger and the instruction file
+//! without waiting for anyone to start the next session. The next first
+//! prompt then DELIVERS that answer, reporting it once without recording it
+//! again, which is what `check_results.delivered_at` marks.
 //!
 //! A spec names one of three rules over call matchers:
 //!
@@ -42,7 +43,8 @@ use regex::{Regex, RegexBuilder};
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// The read surface every `session` check declares: the tool log, never a
-/// file. No edit or commit can select it; only session start asks it.
+/// file. No edit or commit can select it; only the daemon asks it, for a
+/// session gone quiet or at the next session's first prompt.
 pub const SURFACE: &str = "session:tool_log";
 
 /// How long a recorded tool call is kept. A session check reads one session
@@ -548,12 +550,13 @@ pub struct Answered {
 /// Which session a call to [`answer_due`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum About<'a> {
-    /// A session is starting: the one evaluated is the most recent OTHER
+    /// A session's first prompt: the one evaluated is the most recent OTHER
     /// session of each project, and whatever is recorded is delivered to the
     /// agent in the same breath.
     Previous { current: &'a str },
-    /// A session just ended: it is evaluated itself, now, and the answer
-    /// waits in the ledger — undelivered — for the next start to hand over.
+    /// A session went quiet: it is evaluated itself, now, and the answer
+    /// waits in the ledger, undelivered, for the next first prompt to hand
+    /// over.
     Ended { id: &'a str },
 }
 
@@ -615,7 +618,8 @@ fn latest(store: &Store, check_id: i64, device: &str) -> Result<Option<Latest>> 
     )
 }
 
-/// Stamp one `session` result as reported to an agent at a session start —
+/// Stamp one `session` result as reported to an agent at a session's first
+/// prompt:
 /// the only writer of `check_results.delivered_at` (the column's comment in
 /// `store/schema.rs` lists its one reader, [`latest`]).
 fn mark_delivered(conn: &Connection, lane_id: i64, seq: i64) -> Result<()> {

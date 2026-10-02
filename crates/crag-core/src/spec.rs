@@ -457,7 +457,7 @@ pub fn is_local_read(kind: Kind, spec: &Spec) -> bool {
 /// Whether reading this check crosses to another host — the other half of
 /// the [`is_local_read`] split; the two together cover every kind that reads
 /// the world. `session` is neither: it reads crag's own tool log and is
-/// answered at session start.
+/// answered when its session is.
 ///
 /// A remote read is never asked on delivery. Delivery runs on every user
 /// turn, and a network read on every turn costs someone else's latency and

@@ -85,7 +85,7 @@ fn holds(kind: Kind, spec: &Spec, reading: Option<&crate::reply::CheckResult>) -
 
 /// Attributions already made, keyed by everything they depend on: the
 /// repository, HEAD, the check, and the points it is searched after. A block
-/// is rewritten at every session start; while HEAD has not moved, nothing a
+/// is rewritten at every reconcile pass; while HEAD has not moved, nothing a
 /// committed cause is computed from has either.
 fn cached(key: String, compute: impl FnOnce() -> Cause) -> Cause {
     use std::collections::HashMap;

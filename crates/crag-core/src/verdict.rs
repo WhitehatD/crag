@@ -61,7 +61,7 @@ impl Verdict {
 }
 
 /// The one word crag shows for a check, wherever it shows it — the prompt
-/// hook, the session start, `recall`, `recall(check_id)`, the status block,
+/// hook, the post-tool line, `recall`, `recall(check_id)`, the status block,
 /// `crag check` — and the word [`dated`] weighs. `verdict` is the latest
 /// reading's ([`verdict`]); `judged` whether the agent answers the check
 /// rather than crag reading it; `trusted` the check's stored trust.
@@ -450,7 +450,7 @@ fn pattern_now(w: Option<&crate::read::whereabouts::Whereabouts>) -> String {
 /// and an agent alike: `src/index.ts does not exist. Commit a41f2c9
 /// (2026-06-18, "move the entry point to main.ts") renamed it to
 /// src/main.ts.` The same words wherever a check's reading is shown: the
-/// prompt hook, the session start, the post-tool line and `recall`.
+/// prompt hook, the post-tool line and `recall`.
 pub fn observed(kind: crate::spec::Kind, spec: &crate::spec::Spec, r: &Reading) -> String {
     use crate::spec::{Expect, Kind};
     let present = spec.expect() == Expect::Present;
@@ -631,9 +631,8 @@ pub fn observed(kind: crate::spec::Kind, spec: &crate::spec::Spec, r: &Reading) 
     }
 }
 
-/// What crag has seen of a check it never saw hold, in words:
-/// [`Never::which`] for a housekeeping line, [`Never::short`] for a
-/// post-tool one.
+/// What crag has seen of a check it never saw hold, in words
+/// ([`Never::short`]), for the post-tool line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Never {
     /// Nothing read yet.
@@ -671,20 +670,6 @@ impl Never {
             Kind::Port | Kind::Http => Never::Answered,
             Kind::GitHistory => Never::InHistory,
             _ => Never::Held,
-        }
-    }
-
-    /// `which has never existed`.
-    pub fn which(&self) -> String {
-        match self {
-            Never::Read => "which crag has not read yet".into(),
-            Never::Existed => "which has never existed".into(),
-            Never::Contained => "which has never contained it".into(),
-            Never::HadKey => "which has never had that key".into(),
-            Never::Answered => "which has never answered".into(),
-            Never::InHistory => "which this checkout's history has never held".into(),
-            Never::Held => "which has never held".into(),
-            Never::Readable(why) => format!("which this machine cannot read ({why})"),
         }
     }
 
@@ -996,15 +981,14 @@ mod observed_tests {
     }
 
     #[test]
-    fn what_crag_never_saw_is_said_two_ways() {
+    fn what_crag_never_saw_is_said_in_a_few_words() {
         let n = Never::of(Kind::Path, &missing("no such file or directory"));
-        assert_eq!(n.which(), "which has never existed");
         assert_eq!(n.short(), "never found");
         let n = Never::of(Kind::FileContains, &found(""));
-        assert_eq!(n.which(), "which has never contained it");
+        assert_eq!(n.short(), "never matched");
         assert_eq!(
-            Never::of(Kind::Port, &found("closed")).which(),
-            "which has never answered"
+            Never::of(Kind::Port, &found("closed")).short(),
+            "never answered"
         );
         assert_eq!(Never::of(Kind::Path, &Reading::default()), Never::Read);
     }

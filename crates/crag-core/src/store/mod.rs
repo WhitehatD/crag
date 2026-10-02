@@ -6,6 +6,7 @@
 
 pub mod ask;
 pub mod record;
+pub mod retire;
 pub mod schema;
 
 use crate::identity::author::derive_reads;
@@ -327,17 +328,6 @@ fn delivery_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Delivery>> {
     }))
 }
 
-/// How many columns [`delivery_row`] reads.
-const DELIVERY_WIDTH: usize = CheckRow::WIDTH + 9;
-
-/// A check a session start may list to prove or kill ([`Store::sweep`]).
-#[derive(Debug, Clone)]
-pub struct Swept {
-    pub delivery: Delivery,
-    /// When a session start last listed it; `None` when none has.
-    pub shown_at: Option<String>,
-}
-
 /// [`crate::reply::CheckResult::gist`] of a stored reading of `check`: its
 /// outcome, its reply, and the `read` and `reason` its receipt recorded.
 /// `None` for a kind the agent answers, or an outcome that no longer parses.
@@ -513,60 +503,6 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             out.extend(row?);
-        }
-        Ok(out)
-    }
-
-    /// Every check of `projects` that needs proving or killing, oldest
-    /// first, in ONE statement: the live checks on active, current ledger
-    /// notes of those projects that crag reads and never saw hold (`trust =
-    /// unproven`), and those only the agent answers that have no answer —
-    /// a judged check by its answer alone, never by its trust column.
-    /// Each carries its latest reading from its lowest-id lane, and when a
-    /// session start last listed it.
-    pub fn sweep(&self, projects: &[&str]) -> Result<Vec<Swept>> {
-        if projects.is_empty() {
-            return Ok(Vec::new());
-        }
-        let marks: Vec<String> = (0..projects.len()).map(|n| format!("?{}", n + 3)).collect();
-        let sql = checks_with_latest(
-            ", s.shown_at",
-            "JOIN insights i ON i.id = c.insight_id
-             LEFT JOIN sweep_shown s ON s.check_id = c.id",
-            &format!(
-                "c.retired_at IS NULL
-                 AND i.origin = 'ledger' AND i.status = 'active' AND i.superseded_by IS NULL
-                 AND i.project IN ({})
-                 AND (c.trust = ?1 OR r.id IS NULL)",
-                marks.join(",")
-            ),
-            "c.created_at, c.id",
-        );
-        let mut args: Vec<rusqlite::types::Value> = vec![
-            record::UNPROVEN.to_string().into(),
-            // No device: every check is shown from its lowest-id lane.
-            String::new().into(),
-        ];
-        args.extend(projects.iter().map(|p| p.to_string().into()));
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
-            let shown_at: Option<String> = r.get(DELIVERY_WIDTH)?;
-            Ok(delivery_row(r)?.map(|delivery| Swept { delivery, shown_at }))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let Some(swept) = row? else {
-                continue;
-            };
-            let d = &swept.delivery;
-            // Kept together so a kind that joins either side moves with them.
-            let needs = match d.check.kind {
-                crate::Kind::Judged => d.latest.is_none(),
-                _ => d.check.trust == record::UNPROVEN,
-            };
-            if needs {
-                out.push(swept);
-            }
         }
         Ok(out)
     }
@@ -874,7 +810,7 @@ pub struct Watermark {
 
 impl Store {
     /// The last-recorded watermark for a lane, or `None` if this checkout has
-    /// never been reconciled — the ordinary shape of a first-ever session start.
+    /// never been reconciled: the ordinary shape of a first-ever arrival.
     ///
     /// KEYED BY LANE, NEVER BY PROJECT OR PATH. Two worktrees of one project
     /// are different vantages that can be checked out at different revisions
@@ -1305,130 +1241,6 @@ mod tests {
             !plan.iter().any(|d| d.starts_with("SCAN")),
             "no table is scanned: {plan:#?}"
         );
-    }
-
-    #[test]
-    fn the_sweep_is_one_statement_over_the_projects_unproven_and_unanswered_checks() {
-        let (db, conn) = ledger("sweep");
-        let note = |project: &str| {
-            crate::recall::save_note(&conn, "a story", Some(project), "decision", None, None)
-                .unwrap()
-        };
-        let path = |source: i64, p: &str| {
-            crate::attach(
-                &conn,
-                source,
-                &crate::CheckDraft {
-                    claim: format!("{p} exists"),
-                    kind: Kind::Path,
-                    spec: Spec(serde_json::json!({ "path": format!("/nowhere/{p}") })),
-                    label: None,
-                    reads: Vec::new(),
-                },
-                &|_| None,
-                None,
-            )
-            .unwrap()
-        };
-        let here = note("crag");
-        let unproven = path(here, "a");
-        let trusted = path(here, "b");
-        conn.execute(
-            "UPDATE checks SET trust = 'trusted' WHERE id = ?1",
-            [trusted],
-        )
-        .unwrap();
-        let judged = crate::attach(
-            &conn,
-            here,
-            &crate::CheckDraft {
-                claim: "is it fine".into(),
-                kind: Kind::Judged,
-                spec: Spec(serde_json::json!({})),
-                label: None,
-                reads: vec!["the story".into()],
-            },
-            &|_| None,
-            None,
-        )
-        .unwrap();
-        // A judged question an older engine stored `unproven`, answered: it
-        // needs nothing, whatever its trust column says.
-        let answered = crate::attach(
-            &conn,
-            here,
-            &crate::CheckDraft {
-                claim: "is it still fine".into(),
-                kind: Kind::Judged,
-                spec: Spec(serde_json::json!({})),
-                label: None,
-                reads: vec!["the story".into()],
-            },
-            &|_| None,
-            None,
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE checks SET trust = 'unproven' WHERE id = ?1",
-            [answered],
-        )
-        .unwrap();
-        let lane = crate::store::record::lane_for(&conn, answered, "dev").unwrap();
-        crate::store::record::record_result(
-            &conn,
-            answered,
-            lane,
-            &crate::CheckResult::found("yes".into(), "report".into(), None).with_holds(Some(true)),
-            crate::store::record::Grade::Reported,
-            &Default::default(),
-            &Default::default(),
-        )
-        .unwrap();
-        path(note("leyoda"), "c");
-        let superseded = note("crag");
-        path(superseded, "d");
-        conn.execute(
-            "UPDATE insights SET superseded_by = ?1 WHERE id = ?2",
-            [here, superseded],
-        )
-        .unwrap();
-        drop(conn);
-
-        let store = Store::open_readonly(&db).unwrap();
-        static RAN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        unsafe extern "C" fn count(
-            _: std::os::raw::c_uint,
-            _: *mut std::os::raw::c_void,
-            _: *mut std::os::raw::c_void,
-            sql: *mut std::os::raw::c_void,
-        ) -> std::os::raw::c_int {
-            // SAFETY: `sql` is SQLite's NUL-terminated statement text. The
-            // index's own reads inside a MATCH arrive prefixed `-- `.
-            let text = std::ffi::CStr::from_ptr(sql as *const std::os::raw::c_char);
-            if !text.to_bytes().starts_with(b"--") {
-                RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            0
-        }
-        let traced = Store::open_readonly(&db).unwrap();
-        // SAFETY: the handle is this live connection's.
-        unsafe {
-            rusqlite::ffi::sqlite3_trace_v2(
-                traced.conn.handle(),
-                rusqlite::ffi::SQLITE_TRACE_STMT as std::os::raw::c_uint,
-                Some(count),
-                std::ptr::null_mut(),
-            );
-        }
-        let got: Vec<i64> = traced
-            .sweep(&["crag"])
-            .unwrap()
-            .iter()
-            .map(|s| s.delivery.check.id)
-            .collect();
-        assert_eq!(got, vec![unproven, judged]);
-        assert_eq!(RAN.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert!(store.sweep(&[]).unwrap().is_empty());
     }
 
     #[test]

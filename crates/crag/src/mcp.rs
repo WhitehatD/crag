@@ -309,9 +309,9 @@ mod tests {
     #[test]
     fn the_agent_surface_is_exactly_the_daemons_five_calls() {
         // The tools ARE the daemon's calls, in the daemon's order. The daemon
-        // also serves /health and /reconcile — one asks which ledger is
-        // open, the other is how a session-start hook asks what git woke —
-        // and neither is a thing an agent may call.
+        // also serves /health, /first-prompt and /touch: one asks which
+        // ledger is open, the others are the hooks' write paths, and none is
+        // a thing an agent may call.
         let names: Vec<String> = tool_defs()
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
