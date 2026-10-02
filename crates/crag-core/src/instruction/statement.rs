@@ -764,7 +764,7 @@ after the quote
         assert_eq!(first, SNAPSHOT_FIRST_FIVE);
     }
 
-    const SNAPSHOT_COUNT: usize = 32;
+    const SNAPSHOT_COUNT: usize = 33;
     const SNAPSHOT_FIRST_FIVE: [&str; 5] = [
         "crag verifies the instruction files coding agents read.",
         "It reads AGENTS.md, CLAUDE.md, .cursorrules and .github/copilot-instructions.md, \

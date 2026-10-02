@@ -1420,4 +1420,84 @@ the daemon binds loopback only
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].verdict, Verdict::Unproven);
     }
+
+    /// Migration 17 on a COPY of a real ledger, then the block the new code
+    /// would write for one instruction file, written to a temp file and never
+    /// into the file itself. `CRAG_DRY_RUN_DB` names the copy (never the live
+    /// ledger), `CRAG_DRY_RUN_ROOT` the project root the file sits in,
+    /// `CRAG_DRY_RUN_PROJECT` its project (default `crag`),
+    /// `CRAG_DRY_RUN_DEVICE` the device whose lanes are shown, and
+    /// `CRAG_DRY_RUN_OUT` where the file with its new block is written.
+    ///
+    /// `CRAG_DRY_RUN_DB=<copy> CRAG_DRY_RUN_ROOT=<repo> CRAG_DRY_RUN_OUT=<tmp>
+    /// cargo test -p crag-core dry_run_resites -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a copy of a real ledger in CRAG_DRY_RUN_DB"]
+    fn dry_run_resites_a_ledger_copy_onto_statements_and_renders_the_block() {
+        let (Ok(db), Ok(root), Ok(out)) = (
+            std::env::var("CRAG_DRY_RUN_DB"),
+            std::env::var("CRAG_DRY_RUN_ROOT"),
+            std::env::var("CRAG_DRY_RUN_OUT"),
+        ) else {
+            eprintln!("CRAG_DRY_RUN_DB, CRAG_DRY_RUN_ROOT and CRAG_DRY_RUN_OUT are needed");
+            return;
+        };
+        let project = std::env::var("CRAG_DRY_RUN_PROJECT").unwrap_or_else(|_| "crag".into());
+        let device = std::env::var("CRAG_DRY_RUN_DEVICE").unwrap_or_else(|_| "dry-run".into());
+        let count = |conn: &rusqlite::Connection, q: &str| -> i64 {
+            conn.query_row(q, [], |r| r.get(0)).unwrap()
+        };
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        println!(
+            "user_version before: {}",
+            crate::store::schema::user_version(&conn).unwrap()
+        );
+        println!(
+            "check_sites rows before: {}",
+            count(&conn, "SELECT COUNT(*) FROM check_sites")
+        );
+        crate::store::schema::ensure(&conn).unwrap();
+        println!(
+            "user_version after: {}",
+            crate::store::schema::user_version(&conn).unwrap()
+        );
+        println!(
+            "check_sites rows after: {}, statement_index set: {}, NULL: {}",
+            count(&conn, "SELECT COUNT(*) FROM check_sites"),
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM check_sites WHERE statement_index IS NOT NULL"
+            ),
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM check_sites WHERE statement_index IS NULL"
+            ),
+        );
+        println!(
+            "statement_reasons rows: {}",
+            count(&conn, "SELECT COUNT(*) FROM statement_reasons")
+        );
+        let source = crate::source::find_repo(&conn, &project, "AGENTS.md")
+            .expect("the project's AGENTS.md has a source");
+        drop(conn);
+
+        let root = std::path::PathBuf::from(root);
+        let text = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
+        let sections = crate::instruction::section::split(&text);
+        println!(
+            "AGENTS.md: {} section(s), {} statement(s)",
+            sections.len(),
+            sections.iter().map(|s| s.statements.len()).sum::<usize>()
+        );
+        let store = crate::store::Store::open_readonly(&db).unwrap();
+        let snap = snapshot(&store, source, &device).unwrap();
+        let entries = snap.entries(&FileView {
+            root: &root,
+            text: &text,
+        });
+        let placed = snap.place(&text, &entries, "dry-run", "dry-run");
+        std::fs::write(&out, &placed).unwrap();
+        let block = &placed[placed.find("<!-- crag:status -->").unwrap()..];
+        println!("{block}");
+    }
 }
