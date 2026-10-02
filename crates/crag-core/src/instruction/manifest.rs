@@ -3,8 +3,9 @@
 //! The ledger lives on one machine. CI does not have it, and a pull request
 //! is exactly where a rule breaks — a PR can delete a path an instruction file
 //! names. So every file crag verifies also gets `.crag/checks.json`: the
-//! `repo` checks its lines yielded, each with the claim, the spec, the
-//! polarity, the line it is stated on and whether it earned trust. `crag
+//! `repo` checks its statements yielded, each with the claim, the spec, the
+//! polarity, the statement it is stated in (its text and first line), how
+//! much of that statement it reads, and whether it earned trust. `crag
 //! check` reads that file anywhere the repository is — no ledger, no daemon —
 //! and answers every entry (THE-LOOP §8: CI answers only `repo` checks).
 //!
@@ -26,6 +27,10 @@ use std::path::Path;
 
 pub const PATH: &str = ".crag/checks.json";
 
+/// 2: entries carry the statement (and `covers`/`gap`) where 1 carried the
+/// line's text under `text`; a version-1 manifest still reads.
+pub const VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Manifest {
     pub version: u32,
@@ -35,16 +40,27 @@ pub struct Manifest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Entry {
+    /// The statement's first line when the manifest was written.
     pub line: usize,
-    /// The text of the line the rule is stated on. CI finds the rule by it,
-    /// so a rule rewritten or deleted since is no longer gated on.
-    pub text: String,
+    /// The statement the rule is stated in, normalised
+    /// ([`crate::instruction::statement`]). CI finds the rule by it, so a
+    /// rule rewritten or deleted since is no longer gated on. A manifest
+    /// written before statements carries the line's text under `text`.
+    #[serde(alias = "text")]
+    pub statement: String,
     pub claim: String,
     pub kind: String,
     /// The spec as the reader takes it, without the ledger-only `project`
     /// key: in CI every relative path is relative to the repository root.
     pub spec: serde_json::Value,
     pub trusted: bool,
+    /// How much of its statement the check reads: `full`, `partial` or
+    /// `existence`; absent for a check born before verdicts said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covers: Option<String>,
+    /// With `covers: partial`, what the check does not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<String>,
 }
 
 impl Entry {
@@ -103,8 +119,8 @@ pub struct Finding {
 /// Answer every `repo` check in `manifest` against the checkout at `root`.
 ///
 /// A check is answered only while its instruction file still states it: the
-/// file is read and the rule's line found by its text, at the line recorded
-/// or wherever it has moved to. A rule rewritten or removed, or an
+/// file is split into statements and the rule's statement found by its text,
+/// wherever it has moved to. A rule rewritten or removed, or an
 /// instruction file that no longer exists, is not gated — fixing the file is
 /// the remedy the gate names, and it must clear the gate. Relative paths in
 /// specs resolve against `root`.
@@ -122,15 +138,14 @@ pub fn evaluate(root: &Path, manifest: &Manifest) -> Vec<Finding> {
         let Ok(stated) = std::fs::read_to_string(root.join(file)) else {
             continue;
         };
-        let stated: Vec<&str> = stated.lines().map(str::trim).collect();
+        let statements: Vec<crate::instruction::section::Statement> =
+            crate::instruction::section::split(&stated)
+                .into_iter()
+                .flat_map(|s| s.statements)
+                .collect();
         for e in entries.iter().filter(|e| e.is_repo()) {
-            let at = if stated.get(e.line.wrapping_sub(1)) == Some(&e.text.as_str()) {
-                e.line
-            } else {
-                match stated.iter().position(|l| *l == e.text) {
-                    Some(i) => i + 1,
-                    None => continue,
-                }
+            let Some(at) = stated_at(&statements, e) else {
+                continue;
             };
             let Some(kind) = e.kind() else { continue };
             let mut spec = e.spec();
@@ -162,6 +177,33 @@ pub fn evaluate(root: &Path, manifest: &Manifest) -> Vec<Finding> {
     out
 }
 
+/// The first line of the statement `e` is stated in: the statement whose
+/// text is `e`'s, nearest the line recorded; else, for an entry written
+/// before statements, the statement holding its line's text.
+fn stated_at(statements: &[crate::instruction::section::Statement], e: &Entry) -> Option<usize> {
+    let nearest = |found: Vec<&crate::instruction::section::Statement>| {
+        found
+            .into_iter()
+            .min_by_key(|s| s.first_line().abs_diff(e.line))
+            .map(|s| s.first_line())
+    };
+    let want = e.statement.trim();
+    if want.is_empty() {
+        return None;
+    }
+    let exact: Vec<_> = statements.iter().filter(|s| s.text == want).collect();
+    if !exact.is_empty() {
+        return nearest(exact);
+    }
+    let line = crate::instruction::statement::normalise_line(want);
+    nearest(
+        statements
+            .iter()
+            .filter(|s| !line.is_empty() && s.text.contains(&line))
+            .collect(),
+    )
+}
+
 pub fn read(root: &Path) -> Result<Manifest> {
     let text = std::fs::read_to_string(root.join(PATH))?;
     Ok(serde_json::from_str(&text)?)
@@ -178,9 +220,7 @@ pub fn write(
     instruction_path: &str,
     text: &str,
 ) -> Result<()> {
-    let lines = snapshot.current_lines(text);
-    let file_lines: Vec<&str> = text.lines().collect();
-    let file_lines = &file_lines;
+    let placed = snapshot.current_statements(text);
     let mut entries: Vec<Entry> = snapshot
         .checks
         .iter()
@@ -190,17 +230,19 @@ pub fn write(
             if let Some(obj) = spec.as_object_mut() {
                 obj.remove("project");
             }
-            lines
+            placed
                 .get(&c.id)
                 .cloned()
                 .unwrap_or_default()
                 .into_iter()
-                .map(move |line| Entry {
-                    line,
-                    text: file_lines
-                        .get(line - 1)
-                        .map(|l| l.trim().to_string())
-                        .unwrap_or_default(),
+                .map(move |p| Entry {
+                    line: p.first_line(),
+                    statement: p.text,
+                    covers: c.covers.clone(),
+                    gap: c
+                        .gap
+                        .clone()
+                        .filter(|_| c.covers.as_deref() == Some("partial")),
                     claim: c.asks.clone(),
                     kind: c.kind.as_str().to_string(),
                     spec: spec.clone(),
@@ -213,9 +255,10 @@ pub fn write(
     entries.sort_by(|a, b| (a.line, &a.claim).cmp(&(b.line, &b.claim)));
 
     let mut manifest = read(root).unwrap_or(Manifest {
-        version: 1,
+        version: VERSION,
         files: BTreeMap::new(),
     });
+    manifest.version = VERSION;
     if entries.is_empty() {
         manifest.files.remove(instruction_path);
     } else {
@@ -244,11 +287,13 @@ mod tests {
     fn entry(kind: &str, spec: serde_json::Value) -> Entry {
         Entry {
             line: 0,
-            text: format!("- rule about {spec}"),
+            statement: format!("rule about {spec}"),
             claim: "c".into(),
             kind: kind.into(),
             spec,
             trusted: true,
+            covers: None,
+            gap: None,
         }
     }
 
@@ -268,7 +313,10 @@ mod tests {
             .enumerate()
             .map(|(i, e)| Entry { line: i + 1, ..e })
             .collect();
-        let text: Vec<&str> = entries.iter().map(|e| e.text.as_str()).collect();
+        let text: Vec<String> = entries
+            .iter()
+            .map(|e| format!("- {}", e.statement))
+            .collect();
         std::fs::write(root.join("AGENTS.md"), text.join("\n") + "\n").unwrap();
         let mut files = BTreeMap::new();
         files.insert("AGENTS.md".to_string(), entries);
@@ -337,11 +385,33 @@ mod tests {
     fn a_rule_that_moved_is_reported_where_it_now_is() {
         let root = checkout("moved");
         let e = entry("path", serde_json::json!({"path": "bin/crag.js"}));
-        let text = e.text.clone();
+        let text = e.statement.clone();
         let m = manifest(&root, vec![e]);
-        std::fs::write(root.join("AGENTS.md"), format!("# Heading\n\n{text}\n")).unwrap();
+        std::fs::write(
+            root.join("AGENTS.md"),
+            format!("# Heading\n\n- {text}\n  wrapped onto a second line\n"),
+        )
+        .unwrap();
         let found = evaluate(&root, &m);
         assert_eq!(found[0].line, 3);
+        assert!(found[0].fails);
+    }
+
+    #[test]
+    fn a_version_one_manifest_still_finds_its_rules_by_their_line_text() {
+        let root = checkout("v1");
+        std::fs::write(
+            root.join("AGENTS.md"),
+            "# Rules\n- the entry is bin/crag.js\n",
+        )
+        .unwrap();
+        let v1 = r#"{"version": 1, "files": {"AGENTS.md": [{
+            "line": 2, "text": "- the entry is bin/crag.js", "claim": "c",
+            "kind": "path", "spec": {"path": "bin/crag.js"}, "trusted": true }]}}"#;
+        let m: Manifest = serde_json::from_str(v1).unwrap();
+        let found = evaluate(&root, &m);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].line, 2);
         assert!(found[0].fails);
     }
 
@@ -461,11 +531,11 @@ mod tests {
                     label: None,
                     reads: vec!["the rule's own subject".into()],
                 };
-                (attach(&conn, note, &draft, &|_| None, None).unwrap(), i + 2)
+                (attach(&conn, note, &draft, &|_| None, None).unwrap(), i)
             })
             .collect();
         let section = &crate::instruction::section::split(&text)[0];
-        crate::instruction::site::restate(&conn, note, section, &text, &stated).unwrap();
+        crate::instruction::site::restate(&conn, note, section, &stated).unwrap();
 
         let store = crate::store::Store::open_readonly(&db).unwrap();
         let snapshot = crate::instruction::status::snapshot(&store, note, "dev").unwrap();

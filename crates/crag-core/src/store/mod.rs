@@ -42,6 +42,13 @@ pub struct Check {
     /// ([`crate::store::record::raise_trust_if_held`]). `"unproven"`
     /// otherwise.
     pub trust: String,
+    /// How much of its statement the check reads, as its verdict said:
+    /// `full`, `partial` or `existence`. `None` for a check born before
+    /// verdicts said it, and for one never placed on a statement.
+    pub covers: Option<String>,
+    /// With `covers = partial`: what the check does not read of its
+    /// statement.
+    pub gap: Option<String>,
 }
 
 impl Check {
@@ -128,11 +135,11 @@ pub struct Latest {
 
 /// The `checks` columns a [`Check`] is read from, in [`CheckRow::read`]'s order.
 const CHECK_COLUMNS: &str = "id, insight_id, label, asks, proposition_fp, kind, spec_json, \
-     retired_at, substrate_fp, reads_json, trust";
+     retired_at, substrate_fp, reads_json, trust, covers, gap";
 
 /// [`CHECK_COLUMNS`] qualified by the alias `c`.
 const CHECK_COLUMNS_OF_C: &str = "c.id, c.insight_id, c.label, c.asks, c.proposition_fp, \
-     c.kind, c.spec_json, c.retired_at, c.substrate_fp, c.reads_json, c.trust";
+     c.kind, c.spec_json, c.retired_at, c.substrate_fp, c.reads_json, c.trust, c.covers, c.gap";
 
 /// The kind of check `check_id`, retired or not. `None` when there is no
 /// such check or its kind no longer parses.
@@ -287,11 +294,13 @@ struct CheckRow {
     substrate_fp: Option<String>,
     reads_json: String,
     trust: String,
+    covers: Option<String>,
+    gap: Option<String>,
 }
 
 impl CheckRow {
     /// How many columns [`CHECK_COLUMNS`] spans.
-    const WIDTH: usize = 11;
+    const WIDTH: usize = 13;
 
     fn read(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -306,6 +315,8 @@ impl CheckRow {
             substrate_fp: r.get(at + 8)?,
             reads_json: r.get(at + 9)?,
             trust: r.get(at + 10)?,
+            covers: r.get(at + 11)?,
+            gap: r.get(at + 12)?,
         })
     }
 
@@ -328,6 +339,8 @@ impl CheckRow {
             substrate_fp: self.substrate_fp,
             declared_reads: serde_json::from_str(&self.reads_json).unwrap_or_default(),
             trust: self.trust,
+            covers: self.covers,
+            gap: self.gap,
         })
     }
 }
@@ -650,22 +663,22 @@ impl Store {
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+}
 
-    /// The most recently seen working directories for a project, newest first.
-    /// These are candidates, not answers — each still has to be a directory on
-    /// this device before it counts as a root.
-    fn recent_cwds(&self, project: &str) -> Vec<String> {
-        let Ok(mut stmt) = self.conn.prepare(
-            "SELECT cwd FROM session_meta
-              WHERE project = ?1 AND cwd IS NOT NULL AND cwd != ''
-              ORDER BY last_seen_at DESC LIMIT 8",
-        ) else {
-            return Vec::new();
-        };
-        stmt.query_map([project], |r| r.get::<_, String>(0))
-            .map(|rows| rows.filter_map(std::result::Result::ok).collect())
-            .unwrap_or_default()
-    }
+/// The most recently seen working directories for a project, newest first.
+/// These are candidates, not answers: each still has to be a directory on
+/// this device before it counts as a root.
+fn recent_cwds(conn: &Connection, project: &str) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT cwd FROM session_meta
+          WHERE project = ?1 AND cwd IS NOT NULL AND cwd != ''
+          ORDER BY last_seen_at DESC LIMIT 8",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map([project], |r| r.get::<_, String>(0))
+        .map(|rows| rows.filter_map(std::result::Result::ok).collect())
+        .unwrap_or_default()
 }
 
 /// Where one checkout last looked.
@@ -815,6 +828,12 @@ impl DeviceRoots {
     }
 
     pub fn resolve(&self, store: &Store, project: &str) -> Option<PathBuf> {
+        self.resolve_on(store.conn(), project)
+    }
+
+    /// [`DeviceRoots::resolve`] over any connection to the ledger, for a
+    /// caller holding no [`Store`] (a migration).
+    pub fn resolve_on(&self, conn: &Connection, project: &str) -> Option<PathBuf> {
         let project = project.trim();
         if project.is_empty() {
             return None;
@@ -822,8 +841,7 @@ impl DeviceRoots {
         if let Some(root) = self.overrides.get(project).and_then(|r| normalize_root(r)) {
             return Some(root);
         }
-        store
-            .recent_cwds(project)
+        recent_cwds(conn, project)
             .iter()
             .find_map(|c| normalize_root(c))
     }

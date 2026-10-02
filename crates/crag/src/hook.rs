@@ -1369,7 +1369,7 @@ fn prompt(
                         dated: h.dated,
                         superseded_by_newer: h.superseded_by_newer,
                         checks: Vec::new(),
-                        coverage: crag_core::instruction::site::line_coverage(
+                        coverage: crag_core::instruction::site::statement_coverage(
                             &conn, h.id, &h.content,
                         )
                         .ok()
@@ -1459,7 +1459,7 @@ fn remembered(hits: &[Delivered], refreshed: bool) -> String {
         if let Some(c) = h.coverage {
             marks.push_str(&format!(
                 "coverage {}/{} · ",
-                c.lines_answered, c.lines_owed
+                c.statements_answered, c.statements_owed
             ));
         }
         if let Some(current) = h.superseded_by_newer {
@@ -1701,10 +1701,10 @@ struct Delivered {
     superseded_by_newer: Option<i64>,
     #[serde(default)]
     checks: Vec<DeliveredCheck>,
-    /// How much of the story has been answered line by line through
-    /// `propose(source_id)`; absent for a note never proposed.
+    /// How much of the story has been answered statement by statement
+    /// through `propose(source_id)`; absent for a note never proposed.
     #[serde(default)]
-    coverage: Option<crag_core::instruction::site::LineCoverage>,
+    coverage: Option<crag_core::instruction::site::StatementCoverage>,
 }
 
 impl Delivered {
@@ -2839,11 +2839,12 @@ mod tests {
   [crag/#42] a note
 "
         );
-        note.coverage = Some(crag_core::instruction::site::LineCoverage {
-            lines_owed: 14,
-            lines_answered: 12,
+        note.coverage = Some(crag_core::instruction::site::StatementCoverage {
+            statements_owed: 14,
+            statements_answered: 12,
             checks: 3,
             uncheckable: 1,
+            partial: 0,
         });
         assert_eq!(
             remembered(std::slice::from_ref(&note), true),

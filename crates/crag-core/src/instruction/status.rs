@@ -58,6 +58,37 @@ pub struct Entry {
     /// The conclusion the agent stated with its latest answer on this device:
     /// `Some` only for a judged check answered with `holds`.
     pub holds: Option<bool>,
+    /// What the check does not read of its statement, when its verdict said
+    /// `covers: "partial"`.
+    pub gap: Option<String>,
+    /// When the statement the check was extracted from is no longer found:
+    /// the heading of the section to propose again. `line` is then that
+    /// section's first line, or 0 when none can be named.
+    pub changed: Option<String>,
+}
+
+impl Entry {
+    /// What follows the claim on its line in the block: the partial gap and
+    /// the changed statement, each only when it applies.
+    fn marks(&self) -> String {
+        let mut out = String::new();
+        if let Some(gap) = &self.gap {
+            out.push_str(&format!(" · partly covered: {gap}"));
+        }
+        if let Some(heading) = &self.changed {
+            out.push_str(&format!(" · statement changed, propose {heading} again"));
+        }
+        out
+    }
+
+    /// `line N` for the block, or `line -` when no line can be named.
+    fn at(&self) -> String {
+        if self.line == 0 {
+            format!("line {:<4}", "-")
+        } else {
+            format!("line {:<4}", self.line)
+        }
+    }
 }
 
 /// The six destinations of §6's table. `Hidden` is not shown in the block —
@@ -186,7 +217,11 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
     let mut hidden = Vec::new();
     let mut away = Vec::new();
 
+    let mut edited_holds = Vec::new();
     for e in entries {
+        if e.changed.is_some() && matches!(group_of(e), Group::Hidden | Group::NotHere) {
+            edited_holds.push(e);
+        }
         match group_of(e) {
             Group::Hidden => hidden.push(e),
             Group::Stale => stale.push(e),
@@ -197,18 +232,37 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
         }
     }
 
-    // Counts are of LINES: a rule is a line of the file, so a line stating two
-    // checks is one rule and a check stated on three lines is three.
+    // Counts are of STATEMENTS, by their first line: a rule is a statement of
+    // the file, so a statement stating two checks is one rule and a check
+    // stated in three statements is three.
     let lines_in = |es: &[&Entry]| {
-        let mut l: Vec<usize> = es.iter().map(|e| e.line).collect();
+        let mut l: Vec<(usize, i64)> = es
+            .iter()
+            .map(|e| (e.line, if e.line == 0 { e.check_id } else { 0 }))
+            .collect();
         l.sort_unstable();
         l.dedup();
         l.len()
     };
     let rules = lines_in(&entries.iter().collect::<Vec<_>>());
-    let holds = lines_in(&hidden);
+    let hidden_found: Vec<&Entry> = hidden
+        .iter()
+        .copied()
+        .filter(|e| e.changed.is_none())
+        .collect();
+    let holds = lines_in(&hidden_found);
     let elsewhere = lines_in(&away);
     let uncheckable = coverage.uncheckable.len();
+    let partial = {
+        let mut ids: Vec<i64> = entries
+            .iter()
+            .filter(|e| e.gap.is_some())
+            .map(|e| e.check_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.len()
+    };
     let mut out = format!(
         "crag · {rules} rules · {holds} hold · {} stale · {} violated · {} unproven · {} judged",
         lines_in(&stale),
@@ -218,6 +272,9 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
     );
     if uncheckable > 0 {
         out.push_str(&format!(" · {uncheckable} uncheckable"));
+    }
+    if partial > 0 {
+        out.push_str(&format!(" · {partial} partly covered"));
     }
     out.push_str(&format!(" · checked {checked} · HEAD {head}\n"));
     if let Some(line) = edited_line(coverage) {
@@ -232,6 +289,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
         && unproven.is_empty()
         && judged.is_empty()
         && uncheckable == 0
+        && edited_holds.is_empty()
     {
         if elsewhere > 0 {
             out.push_str(&format!(
@@ -243,25 +301,35 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
 
     if !stale.is_empty() {
         out.push_str("\nSTALE — no longer true. Fix the file.\n");
-        for (cause, lines) in group_by_cause(&stale) {
+        let (changed, found): (Vec<&Entry>, Vec<&Entry>) =
+            stale.iter().partition(|e| e.changed.is_some());
+        for (cause, lines) in group_by_cause(&found) {
             out.push_str(&format!("  {} {cause}\n", lines.len()));
             out.push_str(&format!(
                 "     lines {} — do not rely on these\n",
                 compact_ranges(&lines)
             ));
         }
+        for e in changed {
+            out.push_str(&format!("  {} {}{}\n", e.at(), e.claim, e.marks()));
+        }
     }
     if !violated.is_empty() {
         out.push_str("\nVIOLATED — the rule stands; the repository or this session breaks it.\n");
         for e in &violated {
             let found = e.found.as_deref().unwrap_or("it does not hold");
-            out.push_str(&format!("  line {:<4} {} — {found}\n", e.line, e.claim));
+            out.push_str(&format!(
+                "  {} {}{} — {found}\n",
+                e.at(),
+                e.claim,
+                e.marks()
+            ));
         }
     }
     if !unproven.is_empty() {
         out.push_str("\nUNPROVEN — crag cannot yet confirm these read their lines.\n");
         for e in &unproven {
-            out.push_str(&format!("  line {:<4} {}\n", e.line, e.claim));
+            out.push_str(&format!("  {} {}{}\n", e.at(), e.claim, e.marks()));
             if let Some(note) = &e.note {
                 out.push_str(&format!("            {note}\n"));
             }
@@ -271,13 +339,19 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
         out.push_str("\nJUDGED — last answered by the agent.\n");
         for e in &judged {
             let note = e.note.as_deref().unwrap_or("never answered");
-            out.push_str(&format!("  line {:<4} {} — {note}\n", e.line, e.claim));
+            out.push_str(&format!("  {} {}{} — {note}\n", e.at(), e.claim, e.marks()));
         }
     }
     if uncheckable > 0 {
         out.push_str("\nUNCHECKABLE — stated, but nothing crag can read answers it.\n");
         for u in &coverage.uncheckable {
             out.push_str(&format!("  line {:<4} {} — {}\n", u.line, u.text, u.why));
+        }
+    }
+    if !edited_holds.is_empty() {
+        out.push_str("\nEDITED: the statement these checks were written for is no longer found.\n");
+        for e in &edited_holds {
+            out.push_str(&format!("  {} {}{}\n", e.at(), e.claim, e.marks()));
         }
     }
     if elsewhere > 0 {
@@ -414,46 +488,81 @@ impl Snapshot {
     /// Every line each live check is stated on in `text`.
     pub fn current_lines(&self, text: &str) -> std::collections::HashMap<i64, Vec<usize>> {
         let sections = crate::instruction::section::split(text);
-        crate::instruction::site::current_lines(&self.sites, &sections, text)
+        crate::instruction::site::current_lines(&self.sites, &sections)
     }
 
-    /// What the block says about `text`'s lines beyond its checks.
+    /// Every statement each live check is stated in, in `text`.
+    pub fn current_statements(
+        &self,
+        text: &str,
+    ) -> std::collections::HashMap<i64, Vec<crate::instruction::site::Placed>> {
+        let sections = crate::instruction::section::split(text);
+        crate::instruction::site::current_statements(&self.sites, &sections)
+    }
+
+    /// What the block says about `text`'s statements beyond its checks.
     pub fn coverage(&self, text: &str) -> Coverage {
         crate::instruction::site::coverage(
             &self.sites,
             &self.reasons,
             &self.extractions,
             &crate::instruction::section::split(text),
-            text,
         )
+    }
+
+    /// One entry per statement each check is stated in `text`, cited at the
+    /// statement's first line, from `template` entries (one per check).
+    ///
+    /// A check with sites none of which resolves is not dropped: it gets one
+    /// entry saying its statement changed and which section to propose
+    /// again, cited at that section's first line (0 when none can be
+    /// named). A check with no site at all was never placed on a statement
+    /// and has no entry.
+    fn entries_in(&self, text: &str, templates: &[Entry]) -> Vec<Entry> {
+        let sections = crate::instruction::section::split(text);
+        let found = crate::instruction::site::current_statements(&self.sites, &sections);
+        let changed =
+            crate::instruction::site::changed(&self.sites, &sections, &self.extractions, &found);
+        let mut out = Vec::new();
+        for t in templates {
+            if let Some(placed) = found.get(&t.check_id) {
+                let mut seen = Vec::new();
+                for p in placed {
+                    if !seen.contains(&p.first_line()) {
+                        seen.push(p.first_line());
+                        out.push(Entry {
+                            line: p.first_line(),
+                            changed: None,
+                            ..t.clone()
+                        });
+                    }
+                }
+            } else if let Some(c) = changed.get(&t.check_id) {
+                out.push(Entry {
+                    line: c.line,
+                    changed: Some(c.heading.clone()),
+                    ..t.clone()
+                });
+            }
+        }
+        out.sort_by(|a, b| (a.line, &a.claim, a.check_id).cmp(&(b.line, &b.claim, b.check_id)));
+        out
     }
 
     /// The entries the block reports for `file`.
     ///
-    /// Only checks the file states as it stands are reported: each check's
-    /// line is re-resolved from its sites ([`crate::instruction::site::current_lines`]),
-    /// and a check whose line is no longer in the file is left out — it
-    /// points at nothing a reader could find, and retires at the next
-    /// complete extraction.
+    /// Each check's statements are re-resolved from its sites
+    /// ([`crate::instruction::site::current_statements`]). A check whose
+    /// statement is no longer found is listed with the section to propose
+    /// again, never dropped; it retires at the next complete extraction that
+    /// does not state it.
     pub fn entries(&self, file: &FileView) -> Vec<Entry> {
-        let lines = self.current_lines(file.text);
-        let mut out = Vec::new();
-        for r in &self.checks {
-            let Some(at) = lines.get(&r.check.id) else {
-                continue;
-            };
-            // One entry per line the claim is stated on: the verdict is the
-            // check's, and every line stating it is read by the agent.
-            let entry = entry_of(r, at[0], Some(file.root));
-            for &line in at {
-                out.push(Entry {
-                    line,
-                    ..entry.clone()
-                });
-            }
-        }
-        out.sort_by(|a, b| (a.line, &a.claim).cmp(&(b.line, &b.claim)));
-        out
+        let templates: Vec<Entry> = self
+            .checks
+            .iter()
+            .map(|r| entry_of(r, 0, Some(file.root)))
+            .collect();
+        self.entries_in(file.text, &templates)
     }
 
     /// `file` with the block for `entries` in it, every line number in the
@@ -471,20 +580,13 @@ impl Snapshot {
             &render_block(entries, &self.coverage(file), checked, head),
         );
         for _ in 0..3 {
-            let lines = self.current_lines(&placed);
-            let mut templates: Vec<&Entry> = Vec::new();
+            let mut templates: Vec<Entry> = Vec::new();
             for e in entries {
                 if !templates.iter().any(|t| t.check_id == e.check_id) {
-                    templates.push(e);
+                    templates.push(e.clone());
                 }
             }
-            let mut relined: Vec<Entry> = Vec::new();
-            for t in templates {
-                for &line in lines.get(&t.check_id).into_iter().flatten() {
-                    relined.push(Entry { line, ..t.clone() });
-                }
-            }
-            relined.sort_by(|a, b| (a.line, &a.claim).cmp(&(b.line, &b.claim)));
+            let relined = self.entries_in(&placed, &templates);
             let next = upsert(
                 file,
                 &render_block(&relined, &self.coverage(&placed), checked, head),
@@ -516,9 +618,7 @@ pub fn current_lines(
 ) -> anyhow::Result<std::collections::HashMap<i64, Vec<usize>>> {
     let sites = crate::instruction::site::sites_for_source(store.conn(), source_id)?;
     let sections = crate::instruction::section::split(text);
-    Ok(crate::instruction::site::current_lines(
-        &sites, &sections, text,
-    ))
+    Ok(crate::instruction::site::current_lines(&sites, &sections))
 }
 
 /// One check's entry — the unit [`Snapshot::entries`] repeats and `explain`
@@ -604,6 +704,10 @@ fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry 
         found,
         note,
         holds,
+        gap: (check.covers.as_deref() == Some("partial"))
+            .then(|| check.gap.clone())
+            .flatten(),
+        changed: None,
     }
 }
 
@@ -692,6 +796,8 @@ mod tests {
             found: None,
             note: None,
             holds: None,
+            gap: None,
+            changed: None,
         }
     }
 
@@ -1042,7 +1148,7 @@ block
         };
         let check = crate::recall::attach(&conn, note, &draft, &|_| None, None).unwrap();
         let section = &crate::instruction::section::split(FILE)[0];
-        crate::instruction::site::restate(&conn, note, section, FILE, &[(check, 2)]).unwrap();
+        crate::instruction::site::restate(&conn, note, section, &[(check, 0)]).unwrap();
 
         let store = crate::store::Store::open_readonly(&db).unwrap();
         let resolver = crate::CachedRoots::new(&store, crate::store::DeviceRoots::load(None));
@@ -1126,14 +1232,54 @@ the daemon binds loopback only
     }
 
     #[test]
-    fn a_check_whose_line_left_the_file_is_not_reported() {
+    fn a_check_whose_statement_left_the_file_is_listed_as_changed_never_dropped() {
         let (db, note) = answered_ledger("removed");
         let store = crate::store::Store::open_readonly(&db).unwrap();
+        let text = "# One\nsomething else\n";
         let v = FileView {
             root: db.parent().unwrap(),
-            text: "# One\nsomething else\n",
+            text,
         };
-        assert!(entries_for(&store, note, "dev", &v).unwrap().is_empty());
+        let entries = entries_for(&store, note, "dev", &v).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].changed.as_deref(), Some("# One"));
+        assert_eq!(entries[0].line, 1, "cited at the section to propose");
+        let block = snapshot(&store, note, "dev")
+            .unwrap()
+            .place(text, &entries, "t", "h");
+        assert!(
+            block.contains(
+                "  line 1    AGENTS.md still says loopback \u{b7} statement changed, \
+                 propose # One again\n"
+            ),
+            "{block}"
+        );
+        assert!(
+            block.contains("crag \u{b7} 1 rules \u{b7} 0 hold"),
+            "a holding check whose statement changed is not counted as holding: {block}"
+        );
+    }
+
+    #[test]
+    fn a_partial_check_names_its_gap_on_its_line_and_is_counted() {
+        let mut e = entry(3, Verdict::Violated, Trust::Trusted);
+        e.gap = Some("that the app loads settings.toml".into());
+        let held = entry(4, Verdict::Holds, Trust::Trusted);
+        let out = render(&[e, held], "20:52", "abc1234");
+        assert!(
+            out.starts_with(
+                "crag \u{b7} 2 rules \u{b7} 1 hold \u{b7} 0 stale \u{b7} 1 violated \u{b7} \
+                 0 unproven \u{b7} 0 judged \u{b7} 1 partly covered \u{b7} checked"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "  line 3    claim about line 3 \u{b7} partly covered: that the app loads \
+                 settings.toml"
+            ),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1194,8 +1340,7 @@ the daemon binds loopback only
         };
         let check = crate::recall::attach(&conn, note, &draft, &|_| None, None).unwrap();
         let section = &crate::instruction::section::split(JUDGED_FILE)[0];
-        crate::instruction::site::restate(&conn, note, section, JUDGED_FILE, &[(check, 2)])
-            .unwrap();
+        crate::instruction::site::restate(&conn, note, section, &[(check, 0)]).unwrap();
         let lane = crate::lane_for(&conn, check, "dev").unwrap();
         let answer =
             crate::CheckResult::found("checked".into(), "report".into(), None).with_holds(holds);
