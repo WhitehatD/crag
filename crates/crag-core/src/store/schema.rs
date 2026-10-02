@@ -1093,7 +1093,7 @@ CREATE INDEX IF NOT EXISTS idx_working_set_session
     ON working_set (session_id, touched_at);
 CREATE INDEX IF NOT EXISTS idx_working_set_path ON working_set (project, path);
 
--- Every tool call a session made, in order — what a `session` check is
+-- Every tool call a session made, in order: what a `session` check is
 -- answered against at the next session's start. `seq` counts within one
 -- session; `subject` is the command, the file path, or the call's compact
 -- arguments, scrubbed. Rows older than the retention window are deleted when
@@ -1114,7 +1114,7 @@ CREATE INDEX IF NOT EXISTS idx_tool_calls_at ON tool_calls (at);
 
 -- Which harness actually spoke, and whether crag understood it.
 --
--- One row per (harness, event) forever — a tally, not a log, so it costs a
+-- One row per (harness, event) forever: a tally, not a log, so it costs a
 -- bounded handful of rows no matter how many sessions run. This is not
 -- watching the world; it is crag watching its own attachment.
 --
@@ -1688,7 +1688,7 @@ mod tests {
         {
             let (id, project, path, live) = row.unwrap();
             eprintln!(
-                "repo source {id}: {}/{} — {live} live checks",
+                "repo source {id}: {}/{}: {live} live checks",
                 project.unwrap_or_default(),
                 path.unwrap_or_default()
             );

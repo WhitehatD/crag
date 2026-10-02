@@ -107,7 +107,7 @@ fn initialize() -> Value {
 /// Every spec field each kind's reader takes, as the agent reads it in `save`
 /// and `propose`. A test holds it to [`crag_core::spec::fields`]: a field a
 /// reader takes and this text does not name fails it.
-const SPEC_TEXT: &str = "Typed fields for the kind: path {path}; file_contains {path, pattern, mode?: \"substring\"|\"regex\", ignore_case?, glob?} (with `glob`, e.g. \"**/*.rs\", `path` is a directory and every file under it matching the glob is searched; .gitignore'd files are skipped); config_key {path, key} (a dotted key in a JSON, TOML, YAML, INI or .env file); git_history {rev?, path?, matches?, mode?: \"log\"|\"file_at_rev\", repo?} — `rev` or `path` at least; `matches` is a regex searched in the log lines or in the file at `rev`; `repo` a directory other than the project root; port {host, port, timeout_s?}; http {url, expect_status?, body_matches?, timeout_s?} — a GET; with neither expectation the reply is the status and body; session {rule: precedes|before_any, first: CALL, then: CALL} or {rule: never, call: CALL} with CALL {tool: regex, matches?: regex}; judged {every_days?, command?} — crag never reads a judged check; you answer it with `report`, after running `command` when the spec names one. On any kind: `expect: \"absent\"` makes the check a prohibition, otherwise omitted; `equals` makes it hold only when the reply equals that value. Patterns match ONE line of a file: a pattern with a newline never holds; a negative claim needs `expect: \"absent\"`; regex syntax needs `mode: \"regex\"`.";
+const SPEC_TEXT: &str = "Typed fields for the kind: path {path}; file_contains {path, pattern, mode?: \"substring\"|\"regex\", ignore_case?, glob?} (with `glob`, e.g. \"**/*.rs\", `path` is a directory and every file under it matching the glob is searched; .gitignore'd files are skipped); config_key {path, key} (a dotted key in a JSON, TOML, YAML, INI or .env file); git_history {rev?, path?, matches?, mode?: \"log\"|\"file_at_rev\", repo?}: `rev` or `path` at least; `matches` is a regex searched in the log lines or in the file at `rev`; `repo` a directory other than the project root; port {host, port, timeout_s?}; http {url, expect_status?, body_matches?, timeout_s?}: a GET; with neither expectation the reply is the status and body; session {rule: precedes|before_any, first: CALL, then: CALL} or {rule: never, call: CALL} with CALL {tool: regex, matches?: regex}; judged {every_days?, command?}: crag never reads a judged check; you answer it with `report`, after running `command` when the spec names one. On any kind: `expect: \"absent\"` makes the check a prohibition, otherwise omitted; `equals` makes it hold only when the reply equals that value. Patterns match ONE line of a file: a pattern with a newline never holds; a negative claim needs `expect: \"absent\"`; regex syntax needs `mode: \"regex\"`.";
 
 /// One tool per call, described for the model reading the schema rather than
 /// for a person reading source. Five tools, matching the daemon's five
@@ -116,12 +116,12 @@ fn tool_defs() -> Vec<Value> {
     let check_item = json!({
         "type": "object",
         "properties": {
-            "claim": { "type": "string", "description": "The question, self-contained — names its evidence and its criterion." },
+            "claim": { "type": "string", "description": "The question, self-contained: names its evidence and its criterion." },
             "kind": { "type": "string", "description": "path | file_contains | config_key | port | http | git_history | session | judged" },
             "spec": { "type": "object", "description": SPEC_TEXT },
             "label": { "type": "string", "description": "Short display name (optional)." },
             "reads": { "type": "array", "items": { "type": "string" }, "description": "REQUIRED for judged, and only for judged: what the answer depends on. Every other kind's is derived from its spec." },
-            "replaces": { "type": "integer", "description": "Check id this one retires — the question changed shape. Both stay linked; the replacement starts with no reading. Only with source_id." }
+            "replaces": { "type": "integer", "description": "Check id this one retires: the question changed shape. Both stay linked; the replacement starts with no reading. Only with source_id." }
         },
         "required": ["claim", "kind", "spec"]
     });

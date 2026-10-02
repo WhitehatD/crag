@@ -265,7 +265,7 @@ impl Search {
         if count > MAX_FILES && self.unsearched.is_none() {
             self.unsearched = Some((
                 format!(
-                    "{count} files match; only the first {MAX_FILES} are read — narrow the glob"
+                    "{count} files match; only the first {MAX_FILES} are read: narrow the glob"
                 ),
                 true,
             ));
@@ -296,7 +296,7 @@ impl Search {
             self.bytes = MAX_TOTAL_BYTES + 1;
             self.unsearched = Some((
                 format!(
-                    "the files match more than the {}MB a glob search reads — narrow the glob",
+                    "the files match more than the {}MB a glob search reads: narrow the glob",
                     MAX_TOTAL_BYTES / (1024 * 1024)
                 ),
                 true,

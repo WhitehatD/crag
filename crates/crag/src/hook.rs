@@ -2035,7 +2035,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(project, "leyoda");
-        assert_eq!(path, "", "no file was touched — nothing to key a path on");
+        assert_eq!(path, "", "no file was touched: nothing to key a path on");
         assert_eq!(tool, "mcp__crag__recall");
     }
 

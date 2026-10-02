@@ -132,9 +132,9 @@ impl Rule {
                 then: Call::parse(get("then"), "then")?,
             }),
             Some(other) => Err(format!(
-                "unknown rule {other:?} — one of precedes, never, before_any"
+                "unknown rule {other:?}: one of precedes, never, before_any"
             )),
-            None => Err("`rule` is required — one of precedes, never, before_any".into()),
+            None => Err("`rule` is required: one of precedes, never, before_any".into()),
         }
     }
 

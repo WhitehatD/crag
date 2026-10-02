@@ -266,13 +266,13 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
     }
 
     if !stale.is_empty() {
-        out.push_str("\nSTALE — no longer true. Fix the file.\n");
+        out.push_str("\nSTALE: no longer true. Fix the file.\n");
         let (changed, found): (Vec<&Entry>, Vec<&Entry>) =
             stale.iter().partition(|e| e.changed.is_some());
         for (cause, lines) in group_by_cause(&found) {
             out.push_str(&format!("  {} {cause}\n", lines.len()));
             out.push_str(&format!(
-                "     lines {} — do not rely on these\n",
+                "     lines {}: do not rely on these\n",
                 compact_ranges(&lines)
             ));
         }
@@ -281,17 +281,17 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
         }
     }
     if !violated.is_empty() {
-        out.push_str("\nVIOLATED — the rule stands; the repository or this session breaks it.\n");
+        out.push_str("\nVIOLATED: the rule stands; the repository or this session breaks it.\n");
         for e in &violated {
             // A judged line says the agent's answer and its date; any other
             // says what the read found.
             let said = if e.judged { &e.note } else { &e.found };
             let said = said.as_deref().unwrap_or("it does not hold");
-            out.push_str(&format!("  {} {}{} — {said}\n", e.at(), e.claim, e.marks()));
+            out.push_str(&format!("  {} {}{}: {said}\n", e.at(), e.claim, e.marks()));
         }
     }
     if !unproven.is_empty() {
-        out.push_str("\nUNPROVEN — crag cannot yet confirm these read their lines.\n");
+        out.push_str("\nUNPROVEN: crag cannot yet confirm these read their lines.\n");
         for e in &unproven {
             out.push_str(&format!("  {} {}{}\n", e.at(), e.claim, e.marks()));
             if let Some(note) = &e.note {
@@ -300,10 +300,10 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
         }
     }
     if !unanswered.is_empty() {
-        out.push_str("\nUNANSWERED — only the agent can answer these, with report.\n");
+        out.push_str("\nUNANSWERED: only the agent can answer these, with report.\n");
         for e in &unanswered {
             out.push_str(&format!(
-                "  {} {}{} — never answered\n",
+                "  {} {}{}: never answered\n",
                 e.at(),
                 e.claim,
                 e.marks()
@@ -311,9 +311,9 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
         }
     }
     if uncheckable > 0 {
-        out.push_str("\nUNCHECKABLE — stated, but nothing crag can read answers it.\n");
+        out.push_str("\nUNCHECKABLE: stated, but nothing crag can read answers it.\n");
         for u in &coverage.uncheckable {
-            out.push_str(&format!("  line {:<4} {} — {}\n", u.line, u.text, u.why));
+            out.push_str(&format!("  line {:<4} {}: {}\n", u.line, u.text, u.why));
         }
     }
     if !edited_holds.is_empty() {
@@ -794,9 +794,9 @@ mod tests {
             "crag · 1 rule · 1 hold · 0 stale · 0 violated \
              · 0 unproven · 0 unanswered · 2 uncheckable · checked 20:52 · HEAD abc1234\n\
              \n\
-             UNCHECKABLE — stated, but nothing crag can read answers it.\n  \
-             line 4    - keep functions small — a matter of taste\n  \
-             line 12   prefer clarity — no reader sees intent\n"
+             UNCHECKABLE: stated, but nothing crag can read answers it.\n  \
+             line 4    - keep functions small: a matter of taste\n  \
+             line 12   prefer clarity: no reader sees intent\n"
         );
         assert!(
             !render(&entries, "20:52", "abc1234").contains("uncheckable"),
@@ -883,11 +883,11 @@ mod tests {
             "crag · 4 rules · 2 hold (1 answered by the agent) · 0 stale · 1 violated \
              · 0 unproven · 1 unanswered · checked 20:52 · HEAD abc1234\n\
              \n\
-             VIOLATED — the rule stands; the repository or this session breaks it.\n  \
-             line 41   judged claim on line 41 — does not hold, answered by the agent 2026-10-01\n\
+             VIOLATED: the rule stands; the repository or this session breaks it.\n  \
+             line 41   judged claim on line 41: does not hold, answered by the agent 2026-10-01\n\
              \n\
-             UNANSWERED — only the agent can answer these, with report.\n  \
-             line 37   judged claim on line 37 — never answered\n"
+             UNANSWERED: only the agent can answer these, with report.\n  \
+             line 37   judged claim on line 37: never answered\n"
         );
         assert!(!out.contains("JUDGED"), "{out}");
     }
@@ -931,7 +931,7 @@ mod tests {
             "abc1234",
         );
         assert!(
-            out.contains("STALE — no longer true. Fix the file.\n  1 its answer changed, answered by the agent 2026-10-01\n     lines 12 — do not rely on these\n"),
+            out.contains("STALE: no longer true. Fix the file.\n  1 its answer changed, answered by the agent 2026-10-01\n     lines 12: do not rely on these\n"),
             "{out}"
         );
     }
@@ -968,7 +968,7 @@ mod tests {
             .collect();
         let out = render(&entries, "20:52", "abc1234");
         assert!(out.contains(&format!("{} {cause}", lines.len())));
-        assert!(out.contains("lines 33,34,41,48,50-57,61,65,68,70-72 — do not rely on these"));
+        assert!(out.contains("lines 33,34,41,48,50-57,61,65,68,70-72: do not rely on these"));
     }
 
     #[test]
@@ -1407,8 +1407,8 @@ the daemon binds loopback only
         let (block, entries) = judged_block("judged-not", Some(false));
         assert_eq!(entries[0].word(), Verdict::Violated);
         let line = format!(
-            "\nVIOLATED — the rule stands; the repository or this session breaks it.\n  \
-             line 2    error messages are user-friendly — does not hold, answered by the agent {}\n",
+            "\nVIOLATED: the rule stands; the repository or this session breaks it.\n  \
+             line 2    error messages are user-friendly: does not hold, answered by the agent {}\n",
             today()
         );
         assert!(block.contains(&line), "{block}");

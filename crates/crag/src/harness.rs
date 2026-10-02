@@ -752,7 +752,7 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
                 ));
                 std::fs::copy(&path, &backup)?;
                 bail!(
-                    "{} exists but is not valid JSON ({e}) — left untouched, backed up to {}",
+                    "{} exists but is not valid JSON ({e}): left untouched, backed up to {}",
                     path.display(),
                     backup.display()
                 );
@@ -1226,7 +1226,7 @@ mod tests {
                 // rather than silently accepts.
                 assert!(
                     e.key_for(h).is_some(),
-                    "{} has no key for {} — if this is deliberate, name it here",
+                    "{} has no key for {}: if this is deliberate, name it here",
                     h.name(),
                     e.as_str()
                 );

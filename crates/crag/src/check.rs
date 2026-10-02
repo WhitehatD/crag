@@ -23,7 +23,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
 
     let m = manifest::read(&root).with_context(|| {
         format!(
-            "no readable {} under {} — a repository crag has verified carries one",
+            "no readable {} under {}: a repository crag has verified carries one",
             manifest::PATH,
             root.display()
         )
@@ -59,8 +59,8 @@ fn report(root: &Path, findings: &[Finding], github: bool) -> String {
     for f in &failing {
         let found = f.found.as_deref().unwrap_or("nothing read");
         let what = match f.verdict {
-            "violated" => format!("violated: {found} — the rule stands; the repository breaks it"),
-            _ => format!("stale: {found} — fix the file"),
+            "violated" => format!("violated: {found}. The rule stands; the repository breaks it"),
+            _ => format!("stale: {found}. Fix the file"),
         };
         out.push_str(&format!(
             "  {}:{}  {}\n      {what}\n",

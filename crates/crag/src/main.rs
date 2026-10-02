@@ -16,7 +16,7 @@ use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "\
-crag — the governance engine for coding agents
+crag: the governance engine for coding agents
 
 USAGE:
     crag init      [--db <path>]            Attach crag to this machine: the
@@ -228,7 +228,7 @@ fn own_exe() -> Result<String> {
         // cmd.exe expands %VAR% in a separate pass BEFORE it parses quotes, so
         // there is no quoting that makes such a path safe to embed in a
         // command string. Refusing is the only correct answer.
-        bail!("crag's own path contains '%' ({s}) — cmd.exe would expand it; move the binary");
+        bail!("crag's own path contains '%' ({s}): cmd.exe would expand it; move the binary");
     }
     Ok(s)
 }
@@ -247,7 +247,7 @@ fn daemon_speaks_the_five_calls(url: &str) -> std::result::Result<(), String> {
     let resp = ureq::get(&format!("{url}/health"))
         .timeout(std::time::Duration::from_millis(1500))
         .call()
-        .map_err(|_| format!("{url} is not answering — start it with `crag daemon`"))?;
+        .map_err(|_| format!("{url} is not answering: start it with `crag daemon`"))?;
     let body: serde_json::Value = resp
         .into_json()
         .map_err(|_| format!("{url}/health did not return JSON"))?;
@@ -265,7 +265,7 @@ fn daemon_speaks_the_five_calls(url: &str) -> std::result::Result<(), String> {
     }
     let who = body["engine"].as_str().unwrap_or("something else");
     Err(format!(
-        "{url} is answering, but as {who} — it does not offer {}. \
+        "{url} is answering, but as {who}: it does not offer {}. \
          Not registering the MCP bridge against it.",
         missing.join(", ")
     ))
@@ -291,7 +291,7 @@ fn init(argv: &[String]) -> Result<()> {
         Some(root) => println!("repository  {}", root.display()),
         None => bail!(
             "{} is not inside a git repository.\n\
-             crag identifies a project by its repository — git's root commits are the one name \
+             crag identifies a project by its repository: git's root commits are the one name \
              for it that survives a rename, a move and a clone.\n\
              Run `git init` here, or run crag init from inside a repository.",
             cwd.display()
@@ -515,5 +515,45 @@ mod tests {
             "an empty setting is not a setting"
         );
         assert_eq!(configured_db(&dir.join("absent.toml")), None);
+    }
+
+    /// Every `.rs` file under `dir`, recursively.
+    fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn no_em_dash_reaches_anything_crag_prints() {
+        // What crag prints is built from the string literals in these two
+        // crates; a comment line is the only place one may sit. A note an
+        // agent wrote can still hold one: code that reads it spells it as
+        // an escape.
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut files = Vec::new();
+        for krate in ["crag", "crag-core"] {
+            sources(&crates.join(krate).join("src"), &mut files);
+        }
+        assert!(files.len() > 20, "found {} files", files.len());
+        let dash = char::from_u32(0x2014).unwrap();
+        let mut found = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for (i, line) in text.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                if line.contains(dash) {
+                    found.push(format!("{}:{}", file.display(), i + 1));
+                }
+            }
+        }
+        assert!(found.is_empty(), "an em dash in code: {found:#?}");
     }
 }

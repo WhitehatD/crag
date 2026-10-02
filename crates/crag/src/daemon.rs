@@ -383,7 +383,7 @@ async fn semantic_start(app: App, models: PathBuf) {
         let sem = Semantic::open(&models)?;
         let loaded = sem.load(Store::open_readonly(&db)?.conn())?;
         eprintln!(
-            "crag: recall ranks by meaning too — {} loaded from {} in {} ms, {loaded} vectors",
+            "crag: recall ranks by meaning too: {} loaded from {} in {} ms, {loaded} vectors",
             sem.model(),
             models.display(),
             started.elapsed().as_millis()
@@ -667,7 +667,7 @@ async fn save(
         (Some(id), None) => match crag_core::source::head(&conn, id) {
             Ok(Some(src)) if src.origin == crag_core::Origin::Repo => {
                 return fail(format!(
-                    "source {id} is an instruction file ({}); its checks come from its lines — \
+                    "source {id} is an instruction file ({}); its checks come from its lines: \
                      propose the section instead",
                     src.path.unwrap_or_default()
                 ))
@@ -676,7 +676,7 @@ async fn save(
             Ok(Some(_)) => id,
             Ok(None) => {
                 return fail(format!(
-                    "source {id} does not exist — nothing to add a check to"
+                    "source {id} does not exist: nothing to add a check to"
                 ))
                 .into_response()
             }
@@ -1286,7 +1286,7 @@ async fn report(
     if let Some(kind) = crag_core::store::kind_of(&conn, body.check_id) {
         if kind.is_readable() {
             return fail(format!(
-                "check {} is a `{}` check, which crag reads itself — its answer is \
+                "check {} is a `{}` check, which crag reads itself: its answer is \
                  the reading, not a report",
                 body.check_id,
                 kind.as_str()
@@ -1806,11 +1806,11 @@ async fn propose(
     else {
         return fail(match &target {
             Proposing::Repo { path, .. } => format!(
-                "no section in {path} hashes to {section_hash} — it changed since it was \
+                "no section in {path} hashes to {section_hash}: it changed since it was \
                  listed; propose the path again to list it"
             ),
             Proposing::Note { id } => format!(
-                "no section of note {id} hashes to {section_hash} — propose source_id={id} \
+                "no section of note {id} hashes to {section_hash}: propose source_id={id} \
                  alone to list its sections"
             ),
         })
@@ -3875,8 +3875,8 @@ mod tests {
         );
         assert!(
             block.contains(
-                "UNCHECKABLE — stated, but nothing crag can read answers it.\n  \
-                 line 2    the file AGENTS.md contains \"# One\" — a matter of taste\n"
+                "UNCHECKABLE: stated, but nothing crag can read answers it.\n  \
+                 line 2    the file AGENTS.md contains \"# One\": a matter of taste\n"
             ),
             "{block}"
         );
@@ -4974,7 +4974,7 @@ mod tests {
         );
         let block = std::fs::read_to_string(repo.join("AGENTS.md")).unwrap();
         assert!(block.contains("delete the tool, leave the rule"), "{block}");
-        assert!(block.contains("lines 2 — do not rely on these"), "{block}");
+        assert!(block.contains("lines 2: do not rely on these"), "{block}");
 
         let manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(repo.join(".crag/checks.json")).unwrap())
@@ -5271,7 +5271,7 @@ crag · 0 rules
         let reported = post(
             &app,
             "/report",
-            serde_json::json!({ "check_id": check_id, "reply": "yes — checked src/errors/, all phrased plainly" }),
+            serde_json::json!({ "check_id": check_id, "reply": "yes: checked src/errors/, all phrased plainly" }),
         )
         .await;
         assert!(reported["ok"].as_bool().unwrap(), "{reported}");
@@ -5326,7 +5326,7 @@ crag · 0 rules
                 &app,
                 "/report",
                 serde_json::json!({
-                    "check_id": check_id, "reply": "no — stack traces in src/errors/", "holds": false
+                    "check_id": check_id, "reply": "no: stack traces in src/errors/", "holds": false
                 }),
             )
             .await;
@@ -5859,8 +5859,8 @@ with the hooks and the daemon",
         let Bed { app, db, .. } = bed("ranking-demoted");
         let mut ids = Vec::new();
         for (story, at) in [
-            ("SESSION HANDOFF one — the daemon port", "2026-09-01"),
-            ("SESSION HANDOFF two — the daemon port", "2026-10-01"),
+            ("SESSION HANDOFF one: the daemon port", "2026-09-01"),
+            ("SESSION HANDOFF two: the daemon port", "2026-10-01"),
         ] {
             let saved = post(
                 &app,

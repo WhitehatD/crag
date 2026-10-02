@@ -97,7 +97,7 @@ pub fn save_note(
         .flatten()
         .collect();
         bail!(
-            "the story ends in tool-call markup ({}) — those are arguments of their own; \
+            "the story ends in tool-call markup ({}): those are arguments of their own; \
              pass them as arguments and end the story at its last sentence",
             if named.is_empty() {
                 "a closing tag".to_string()
@@ -154,7 +154,7 @@ pub fn attach(
     // orphan — it would sit in the ledger answering a question attached to
     // nothing, delivered by no note, forever.
     let Some(source) = crate::source::head(conn, source_id)? else {
-        bail!("source {source_id} does not exist — nothing to attach a check to");
+        bail!("source {source_id} does not exist: nothing to attach a check to");
     };
 
     if let Some(old) = replaces {
@@ -164,7 +164,7 @@ pub fn attach(
             |r| r.get(0),
         )?;
         if replaceable == 0 {
-            bail!("check {old} not found (or already retired) — nothing to replace");
+            bail!("check {old} not found (or already retired): nothing to replace");
         }
     }
 
@@ -210,7 +210,7 @@ pub fn attach(
     let (reads, stored_reads) = if draft.kind.is_readable() {
         let Some(derived) = derive_reads(draft.kind, &spec) else {
             bail!(
-                "'{}' spec names nothing to read — crag derives what this kind reads \
+                "'{}' spec names nothing to read: crag derives what this kind reads \
                  from its spec",
                 draft.kind.as_str()
             );
@@ -225,7 +225,7 @@ pub fn attach(
             .collect();
         if declared.is_empty() {
             bail!(
-                "'{}' checks must declare 'reads' explicitly — crag cannot read this kind \
+                "'{}' checks must declare 'reads' explicitly: crag cannot read this kind \
                  itself, so there is nothing to derive a read surface from",
                 draft.kind.as_str()
             );
@@ -611,7 +611,7 @@ pub fn is_session_record(note_type: &str, content: &str) -> bool {
 fn headline(content: &str) -> &str {
     let first = content.trim_start().lines().next().unwrap_or("");
     let cap = first.char_indices().nth(80).map_or(first.len(), |(i, _)| i);
-    let end = [" — ", " (", ": ", ". "]
+    let end = [" \u{2014} ", " (", ": ", ". "]
         .iter()
         .filter_map(|sep| first.find(sep))
         .fold(cap, usize::min);
@@ -1384,14 +1384,14 @@ mod tests {
             &conn,
             "crag",
             "reference",
-            "SESSION HANDOFF 2026-10-01 — where we left off: ranking.",
+            "SESSION HANDOFF 2026-10-01 \u{2014} where we left off: ranking.",
             "2026-10-01T03:00:00.000000+00:00",
         );
         let older = handoff(
             &conn,
             "crag",
             "reference",
-            "Session handoff 2026-09-05 — where we left off: the cutover, where we left off.",
+            "Session handoff 2026-09-05 \u{2014} where we left off: the cutover, where we left off.",
             "2026-09-06T00:00:00.000000+00:00",
         );
         // Dated as well: the two halvings stack.
@@ -1399,7 +1399,7 @@ mod tests {
             &conn,
             "crag",
             "decision",
-            "HANDOFF 2026-08-01 — where we left off: the loop.",
+            "HANDOFF 2026-08-01 \u{2014} where we left off: the loop.",
             "2026-08-01T00:00:00.000000+00:00",
         );
         trusted_reading(&conn, oldest, false);
@@ -1408,7 +1408,7 @@ mod tests {
             &conn,
             "leyoda",
             "reference",
-            "SESSION HANDOFF 2026-10-02 — where we left off.",
+            "SESSION HANDOFF 2026-10-02 \u{2014} where we left off.",
             "2026-10-02T00:00:00.000000+00:00",
         );
         // A lesson that mentions a session after its headline is no record.
@@ -1416,7 +1416,7 @@ mod tests {
             &conn,
             "crag",
             "decision",
-            "THE LOOP DECISIONS (2026-07-01 session) — where we left off.",
+            "THE LOOP DECISIONS (2026-07-01 session) \u{2014} where we left off.",
             "2026-07-01T00:00:00.000000+00:00",
         );
 
@@ -1439,7 +1439,7 @@ mod tests {
     fn a_session_record_is_named_by_its_headline_and_its_type() {
         assert!(is_session_record(
             "reference",
-            "SESSION HANDOFF 2026-10-01 — START HERE."
+            "SESSION HANDOFF 2026-10-01 \u{2014} START HERE."
         ));
         assert!(is_session_record(
             "decision",
@@ -1498,7 +1498,7 @@ mod tests {
                 &conn,
                 if i % 2 == 0 { "crag" } else { "leyoda" },
                 "reference",
-                &format!("SESSION HANDOFF {i} — the daemon port."),
+                &format!("SESSION HANDOFF {i} \u{2014} the daemon port."),
                 &format!("2026-09-{:02}T00:00:00.000000+00:00", i % 28 + 1),
             );
             trusted_reading(&conn, id, i % 3 == 0);

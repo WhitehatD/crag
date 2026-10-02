@@ -233,7 +233,7 @@ mod tests {
         let hit = parse_surface("file:aaaa:src/a.rs");
         assert!(
             cs.selects(&hit, None),
-            "no project guard needed — the anchor IS the qualifier"
+            "no project guard needed: the anchor IS the qualifier"
         );
 
         // Same relative path, different repository. This is the collision the

@@ -172,7 +172,7 @@ impl CheckResult {
         };
         match (self.outcome, path) {
             (Outcome::Unreachable, _) => {
-                format!("could not read here — {}: {}", self.receipt, self.reason)
+                format!("could not read here: {}, {}", self.receipt, self.reason)
             }
             (Outcome::Missing, Some(path)) if kind != Kind::ConfigKey => {
                 format!("{path} does not exist")
@@ -474,7 +474,7 @@ more"
         );
         assert_eq!(
             CheckResult::unreachable("port 10.0.0.1:22".into(), "refused").gist(Kind::Port, &port),
-            "could not read here — port 10.0.0.1:22: refused"
+            "could not read here: port 10.0.0.1:22, refused"
         );
     }
 
