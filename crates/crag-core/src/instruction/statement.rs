@@ -770,9 +770,9 @@ after the quote
         "It reads AGENTS.md, CLAUDE.md, .cursorrules and .github/copilot-instructions.md, \
          turns each claim into a check an agent proposes, reads every check it can, and \
          writes the verdict back into the file.",
-        "The design is `docs/THE-LOOP.md` \u{2014} read it first.",
-        "A check belongs to a source \u{2014} a note crag holds (`save`, `recall`) or an \
-         instruction file the repository holds (`propose`) \u{2014} and the agent has five \
+        "The design is `docs/THE-LOOP.md`: read it first.",
+        "A check belongs to a source: a note crag holds (`save`, `recall`) or an \
+         instruction file the repository holds (`propose`), and the agent has five \
          tools: `save`, `recall`, `propose`, `report`, `retire`.",
         "One Cargo workspace, two crates, one binary named `crag`.",
     ];

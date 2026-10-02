@@ -5,10 +5,10 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [25.0.0] — Unreleased
+## [25.0.0] - Unreleased
 
-crag is one Rust binary. It keeps, beside every claim an agent can check —
-a line of an instruction file, or a note the agent saved — the answer to
+crag is one Rust binary. It keeps, beside every claim an agent can check
+(a line of an instruction file, or a note the agent saved), the answer to
 whether it still holds, and writes that answer where the agent reads it.
 The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
 
@@ -30,7 +30,7 @@ The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
   against the one before it, `first`, `same` or `changed`; and a claim
   `holds`, is `stale`, `violated`, `unproven` or `not_here`.
 - **Trust is earned.** A check is trusted from the first reading crag took
-  in which it held — at birth, at the commit its line was written in, or
+  in which it held: at birth, at the commit its line was written in, or
   later. Prohibitions are trusted at birth. An unproven check is never
   reported as a finding, and no call accepts one by fiat.
 - **Born failing, resolved on the spot.** Every new check is read once at
@@ -42,11 +42,13 @@ The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
   broke them, violated rules, unproven checks, judged answers, uncheckable
   statements, partly covered checks with their gap, and the sections edited
   since they were proposed.
-- **Four moments in the harness.** Session start re-reads what git says
-  moved, answers the previous session's rules, and asks for the questions
-  owed; each prompt recalls what is relevant with its checks read again;
-  every tool call is logged; session end answers the session's rules
-  early. A hook that fails says so in one line and never fails the session.
+- **Two moments in the harness.** Each prompt recalls what is relevant
+  with its checks read again, and the first prompt of a session says once
+  what the session before it broke; every tool call is logged, and names
+  once a check it touched that needs proving. The daemon does the rest on
+  its own: it reconciles a checkout whose HEAD moved, answers a session's
+  rules once it goes quiet, and retires checks that never read anything. A
+  hook that fails says so in one line and never fails the session.
 - **Recall by words and by meaning**, with a local embedding model and a
   relevance floor; notes that no longer hold, and older handoffs, rank lower.
 - **CI.** `crag check` answers the committed `.crag/checks.json` in any
@@ -55,6 +57,36 @@ The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
   watched for drift.
 
 ### Since the entry above
+- **Two hooks, prompt and post-tool.** Session start and session end are
+  gone from the hooks, the harness declarations and `crag init`, which now
+  removes the entries an older crag wrote for them. Their work moved into
+  the daemon: any call from a checkout whose HEAD differs from its
+  watermark reconciles it (one comparison when it does not); a session with
+  no tool call for thirty minutes, or the next session's first prompt,
+  whichever comes first, has its `session` checks answered
+  (`sessions_answered`, migration 20; `sweep_shown` is dropped); the first
+  prompt of a session records it, links the conversation it resumes, and
+  opens its `<crag-memory>` block once with the rules the session before it
+  broke. The housekeeping list, the unread-sections line and the "since you
+  were last here" digest are gone.
+- **crag retires what it can prove dead.** In each reconcile pass the
+  daemon retires every check that never held on any lane, whose file never
+  existed in any reading, and that is at least seven days old, with
+  `retired_reason` (migration 19) `never held, target never existed`, which
+  `recall(check_id)` shows. On a copy of the live ledger it retires 49 of
+  755 live checks.
+- **Every tool reply an agent reads is plain text** (`crag-core/src/text.rs`):
+  `recall` in its three shapes, `save`, `report`, `retire` and `propose`'s
+  reply and refusals. A check id appears only where an action is expected,
+  with the call that takes it. `propose`'s listing stays JSON, trimmed to
+  what a verdict is answered from (no `start_line`, `end_line` or `owed`).
+  `recall(check_id)` shows a retired check, and says why when crag retired
+  it.
+- **Partly verified is delivered.** A holding statement whose check's
+  verdict said `covers: "partial"` is `PARTLY VERIFIED` with `Not checked:
+  <gap>.` in the prompt block and in `recall`.
+- **No em dash in anything crag prints.** The status block's separator is
+  a colon; a test walks both crates and keeps every code line free of one.
 - Every text crag puts in front of an agent is rewritten, and pinned whole
   by golden tests (`hook.rs`, `mod contract`). The prompt hook delivers
   verified statements only: a statement that holds, or one out of date as
@@ -63,10 +95,6 @@ The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
   checks, or none crag has seen hold, is never delivered unasked. With no
   daemon the prompt says `crag: daemon down; memory not delivered this
   turn.`, and the full-text fallback is gone.
-- Session start is one `<crag-session>` block: what moved since the last
-  visit and which remembered facts it put out of date, the previous
-  session's broken rules, instruction-file sections not read yet, then
-  housekeeping, `(5 of 22 owed)`.
 - Post-tool names, once per session, a check the tool just touched that is
   unproven, unanswered or out of date, through the envelope that reaches
   the model (Claude Code and Codex); migration 17 adds `post_tool_shown`.
@@ -74,14 +102,13 @@ The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
   within 700 ms, for where the thing went (the commit that renamed or
   deleted it, the files holding the pattern now, the config files setting
   the key) and keeps it in `check_results.whereabouts` (migration 17).
-- `recall` returns `{query, checked, ranking: words|words+meaning, hits}`,
-  each hit its `standing` and `statements` and 300 characters of story;
-  `recall(source_id)` returns one note whole; `recall(check_id)` reads the
-  check again and gives what it reads, its last five readings and its
-  whereabouts. Default `limit` is 5. Recall's re-read is bounded to two
+- `recall` gives each note its standing and statements and how its story
+  opens; `recall(source_id)` returns one note whole; `recall(check_id)`
+  reads the check again and gives what it reads, its last five readings and
+  its whereabouts. Default `limit` is 5. Recall's re-read is bounded to two
   seconds; a check past it is delivered with its last reading, dated.
-- Every hook entry `crag init` writes carries a timeout (15, 8, 5 and 10
-  s; 3 s at Codex's session end), the hook waits on the daemon two thirds
+- Every hook entry `crag init` writes carries a timeout (8 s at a prompt,
+  5 s after a tool), the hook waits on the daemon two thirds
   of it, and a failure line reads `crag: prompt hook failed: the daemon did
   not answer within 5 s.`
 - `session` rules say what the session did: "ran `rm -rf build` at 22:14".
@@ -97,7 +124,7 @@ The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
   and a note's `dated` weighs its last answer.
 - An `http` check on the daemon's own loopback port is answered in-process,
   so a save no longer times out reading the daemon's own `/health`.
-- A file over the 8 MB read cap reads `unreachable` — "too large" — never
+- A file over the 8 MB read cap reads `unreachable`, "too large", never
   `missing`, and a check on its content is refused at birth.
 - `check_results.delivered_at` is documented: one writer and one reader,
   both for `session` answers.
@@ -117,7 +144,7 @@ The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
   statement holding it, renames `line_reasons` to `statement_reasons`, and
   adds `checks.covers` and `checks.gap`.
 
-## Retired — the JS CLI, the Python engine and everything before the Rust cutover
+## Retired: the JS CLI, the Python engine and everything before the Rust cutover
 
 Everything below describes the product before 2026-09-06, when the Rust
 binary replaced it: the `crag` Node CLI (`bin/`, `src/`), the Python
@@ -146,11 +173,11 @@ as it was written.
   `test/version-cohesion.test.js` makes drift a red build. Bumping a plane now
   means bumping crag.
 - **"Organs" are now "planes".** The three parts of crag are named by *when and
-  where they act*: the **control plane** (`bin/`, `src/` — the CLI),
+  where they act*: the **control plane** (`bin/`, `src/`, the CLI),
   the **memory plane** (`anchor/`), and the **enforcement plane** (`gate/`).
   "Organ" described nothing actionable; "module" and "component" already mean
   other things in this codebase. Docs, the `no-cross-plane-imports` CI job, and
-  `src/commands/up.js` use the new term — pidfile names on disk are unchanged.
+  `src/commands/up.js` use the new term: pidfile names on disk are unchanged.
 - **Private overlay convention**: the operator/ops overlay is a nested,
   git-ignored `ops/` repo attaching through the documented module seam
   (`CRAG_ANCHOR_MODULES` + `PYTHONPATH`), and the engine venv lives in-repo
@@ -159,9 +186,9 @@ as it was written.
   removes APIs the stdio server relies on; an unpinned install would break
   the server on the next major.
 
-## [1.0.0-alpha.1] — 2026-07-19
+## [1.0.0-alpha.1] - 2026-07-19
 
-First complete-loop prerelease. This is a SemVer prerelease, not GA — see
+First complete-loop prerelease. This is a SemVer prerelease, not GA, see
 "GA criteria" below for what still has to happen before `1.0.0` ships.
 
 ### BREAKING
@@ -170,14 +197,14 @@ First complete-loop prerelease. This is a SemVer prerelease, not GA — see
   gone. Agent-facing behavior moves to hooks + MCP (crag-anchor), not a
   bundled skill file.
 - **Inspect commands consolidated**: `crag check`, `crag doctor`, and
-  `crag diff` are folded into the `crag audit` umbrella — use
+  `crag diff` are folded into the `crag audit` umbrella, use
   `crag audit --env` (was `check`/`doctor`) and `crag audit --diff` (was
   `diff`). The standalone commands now print a redirect hint and exit
   non-zero instead of running.
 - **`governance.md` retired as the compile source.** `AGENTS.md` is now
   canonical, with crag-managed sections delimited by fences; `governance.md`
   becomes a generated/legacy artifact rather than the thing you hand-edit.
-  Migration path: run `crag migrate` — it folds an existing
+  Migration path: run `crag migrate`: it folds an existing
   `.claude/governance.md` into a fence-model `AGENTS.md` and nothing is
   lost (rules, gates, and principles all carry over).
 
@@ -186,7 +213,7 @@ First complete-loop prerelease. This is a SemVer prerelease, not GA — see
   `gate/` join the CLI at the repo root; `crag up` / `crag down` /
   `crag up --status` start, stop, and probe the whole loop (anchor + gate)
   from a single monorepo checkout.
-- **`crag compile --check`** — report compile drift without writing, for
+- **`crag compile --check`**: report compile drift without writing, for
   CI (`crag audit --ci` already covered drift; `--check` is the narrower,
   compile-only entry point).
 - **Memory sync v1**: the device↔cloud relay contract
@@ -211,99 +238,99 @@ hold, not on a calendar date:
 - External issue triage has run at least one full cycle (someone other
   than the maintainer has filed and had a bug/feature request actioned).
 
-## [0.6.8] — 2026-07-18
+## [0.6.8] - 2026-07-18
 
-## [0.6.7] — 2026-07-18
+## [0.6.7] - 2026-07-18
 
-## [0.6.6] — 2026-07-17
+## [0.6.6] - 2026-07-17
 
 ### Changed
 - **Relicensed from MIT to Apache-2.0.** All contributions are owned by
   Alexandru Cioc (WhitehatD), so the relicense is legally clean. Adds a
   `NOTICE` file per Apache convention. `package.json` `license` field updated.
 - README refreshed to the converged product story: crag is the reliability
-  layer for AI coding agents — the deterministic compiler plus an opt-in
+  layer for AI coding agents: the deterministic compiler plus an opt-in
   verified-memory loop (`crag memory` / `crag distill` / `crag audit --memory`).
   Added an ecosystem section (crag-engine, crag.nvim, crag-audit-action,
   app.crag.sh).
 
-## [0.6.5] — 2026-07-17
+## [0.6.5] - 2026-07-17
 
-## [0.6.4] — 2026-07-17
+## [0.6.4] - 2026-07-17
 
-## [0.6.3] — 2026-07-17
+## [0.6.3] - 2026-07-17
 
-## [0.6.2] — 2026-07-17
+## [0.6.2] - 2026-07-17
 
-## [0.6.1] — 2026-07-03
+## [0.6.1] - 2026-07-03
 
-## [0.6.0] — 2026-06-02
+## [0.6.0] - 2026-06-02
 
-## [0.5.45] — 2026-05-16
+## [0.5.45] - 2026-05-16
 
-## [0.5.44] — 2026-05-16
+## [0.5.44] - 2026-05-16
 
-## [0.5.43] — 2026-05-16
+## [0.5.43] - 2026-05-16
 
-## [0.5.42] — 2026-05-16
+## [0.5.42] - 2026-05-16
 
-## [0.5.41] — 2026-05-16
+## [0.5.41] - 2026-05-16
 
-## [0.5.40] — 2026-05-15
+## [0.5.40] - 2026-05-15
 
-## [0.5.39] — 2026-05-15
+## [0.5.39] - 2026-05-15
 
-## [0.5.38] — 2026-05-13
+## [0.5.38] - 2026-05-13
 
-## [0.5.37] — 2026-05-07
+## [0.5.37] - 2026-05-07
 
-## [0.5.36] — 2026-04-19
+## [0.5.36] - 2026-04-19
 
-## [0.5.35] — 2026-04-19
+## [0.5.35] - 2026-04-19
 
-## [0.5.34] — 2026-04-19
+## [0.5.34] - 2026-04-19
 
-## [0.5.33] — 2026-04-19
+## [0.5.33] - 2026-04-19
 
-## [0.5.32] — 2026-04-19
+## [0.5.32] - 2026-04-19
 
-## [0.5.31] — 2026-04-19
+## [0.5.31] - 2026-04-19
 
-## [0.5.30] — 2026-04-19
+## [0.5.30] - 2026-04-19
 
-## [0.5.29] — 2026-04-19
+## [0.5.29] - 2026-04-19
 
-## [0.5.28] — 2026-04-17
+## [0.5.28] - 2026-04-17
 
-## [0.5.27] — 2026-04-17
+## [0.5.27] - 2026-04-17
 
-## [0.5.26] — 2026-04-17
+## [0.5.26] - 2026-04-17
 
-## [0.5.25] — 2026-04-17
+## [0.5.25] - 2026-04-17
 
-## [0.5.24] — 2026-04-16
+## [0.5.24] - 2026-04-16
 
-## [0.5.23] — 2026-04-15
+## [0.5.23] - 2026-04-15
 
-## [0.5.22] — 2026-04-15
+## [0.5.22] - 2026-04-15
 
-## [0.5.21] — 2026-04-15
+## [0.5.21] - 2026-04-15
 
-## [0.5.20] — 2026-04-15
+## [0.5.20] - 2026-04-15
 
-## [0.5.19] — 2026-04-15
+## [0.5.19] - 2026-04-15
 
-## [0.5.18] — 2026-04-15
+## [0.5.18] - 2026-04-15
 
-## [0.5.17] — 2026-04-14
+## [0.5.17] - 2026-04-14
 
-## [0.5.16] — 2026-04-14
+## [0.5.16] - 2026-04-14
 
-## [0.5.15] — 2026-04-14
+## [0.5.15] - 2026-04-14
 
-## [0.5.14] — 2026-04-13
+## [0.5.14] - 2026-04-13
 
-## [0.5.13] — 2026-04-13
+## [0.5.13] - 2026-04-13
 
 ### Fixed
 - 5 false-positive drift detection bugs: `checkSubdirs` only scanned 1 level (missed nested workspace packages), `node_modules/` paths failed in shallow clones, nx-cloud CI orchestration not filtered as noise, `make -jN` parallelism flags not normalized, autotools `Makefile.in` not recognized by make verifier
@@ -314,133 +341,133 @@ hold, not on a calendar date:
 - README: corrected "99% drift" → "55% zero AI config" (verified on 100 repos, 3,620 gates)
 - 5 new tests (593 → 598)
 
-## [0.5.12] — 2026-04-13
+## [0.5.12] - 2026-04-13
 
 ### Fixed
 - Stale test counts in README and docs (591/589 → 593)
 
-## [0.5.11] — 2026-04-13
+## [0.5.11] - 2026-04-13
 
 ### Added
 - `crag diff --ci`: exits non-zero when CI has gates governance doesn't know about
 - `crag diff --json`: machine-readable output for programmatic use
-- `compile --target github` now generates `governance-guard.yml` alongside `gates.yml` — triggers on CI config file changes, runs `crag diff --ci`
+- `compile --target github` now generates `governance-guard.yml` alongside `gates.yml`, triggers on CI config file changes, runs `crag diff --ci`
 - Same guard workflow generated for Forgejo target
 - `isGateCommand()` excludes crag's own meta-tooling commands
 
-## [0.5.10] — 2026-04-13
+## [0.5.10] - 2026-04-13
 
 ### Added
 - Forgejo / Gitea Actions support: analyze extracts from `.forgejo/workflows/` and `.gitea/workflows/`, compile generates `.forgejo/workflows/gates.yml` with Forgejo action mirrors (`code.forgejo.org`)
 - New compile target: `crag compile --target forgejo` (14 total targets)
 
-## [0.5.9] — 2026-04-12
+## [0.5.9] - 2026-04-12
 
-## [0.5.8] — 2026-04-11
+## [0.5.8] - 2026-04-11
 
-## [0.5.7] — 2026-04-11
+## [0.5.7] - 2026-04-11
 
-## [0.5.6] — 2026-04-11
+## [0.5.6] - 2026-04-11
 
-## [0.5.5] — 2026-04-11
+## [0.5.5] - 2026-04-11
 
-## [0.5.4] — 2026-04-11
+## [0.5.4] - 2026-04-11
 
-## [0.5.3] — 2026-04-11
+## [0.5.3] - 2026-04-11
 
-## [0.5.2] — 2026-04-11
+## [0.5.2] - 2026-04-11
 
-## [0.5.1] — 2026-04-11
+## [0.5.1] - 2026-04-11
 
-## [0.5.0] — 2026-04-11
+## [0.5.0] - 2026-04-11
 
 ### Added
-- `crag upgrade --siblings` — upgrade skills in all sibling repos in one pass
-- `crag check` update nudge — amber box shown when installed skills are behind the bundled version
-- `crag audit` unmanaged CI — commands in workflow files without `# crag:auto-start` are shown as an informational footnote, not counted as issues
+- `crag upgrade --siblings`: upgrade skills in all sibling repos in one pass
+- `crag check` update nudge: amber box shown when installed skills are behind the bundled version
+- `crag audit` unmanaged CI: commands in workflow files without `# crag:auto-start` are shown as an informational footnote, not counted as issues
 
-## [0.4.6] — 2026-04-11
+## [0.4.6] - 2026-04-11
 
-## [0.4.5] — 2026-04-11
+## [0.4.5] - 2026-04-11
 
-## [0.4.4] — 2026-04-10
+## [0.4.4] - 2026-04-10
 
-## [0.4.3] — 2026-04-10
+## [0.4.3] - 2026-04-10
 
-## [0.4.2] — 2026-04-10
+## [0.4.2] - 2026-04-10
 
-## [0.4.1] — 2026-04-10
+## [0.4.1] - 2026-04-10
 
-## [0.3.12] — 2026-04-10
+## [0.3.12] - 2026-04-10
 
-## [0.3.11] — 2026-04-10
+## [0.3.11] - 2026-04-10
 
-## [0.3.10] — 2026-04-10
+## [0.3.10] - 2026-04-10
 
-## [0.3.9] — 2026-04-10
+## [0.3.9] - 2026-04-10
 
-## [0.3.8] — 2026-04-10
+## [0.3.8] - 2026-04-10
 
-## [0.3.7] — 2026-04-09
+## [0.3.7] - 2026-04-09
 
-## [0.3.6] — 2026-04-09
+## [0.3.6] - 2026-04-09
 
-## [0.3.5] — 2026-04-09
+## [0.3.5] - 2026-04-09
 
-## [0.3.4] — 2026-04-08
+## [0.3.4] - 2026-04-08
 
-## [0.3.3] — 2026-04-08
+## [0.3.3] - 2026-04-08
 
-## [0.3.2] — 2026-04-08
+## [0.3.2] - 2026-04-08
 
-## [0.3.1] — 2026-04-08
+## [0.3.1] - 2026-04-08
 
 ### Fixed
-- **Governance gates** — removed 4 broken CI gates inferred from stale `ci.yml`
+- **Governance gates**: removed 4 broken CI gates inferred from stale `ci.yml`
   (`npm run lint`, `npm run build`, `npx tsc --noEmit`, `node --check "$f"`);
   recompiled `gates.yml` to match.
-- **Commit convention detection** — extracted shared `detectCommitConvention()`
+- **Commit convention detection**: extracted shared `detectCommitConvention()`
   and `classifyGitCommitConvention()` to `drift-utils.js`; `diff` and `doctor`
   were maintaining duplicate regex/threshold logic that could diverge.
-- **"No governance.md" guard** — unified across 4 commands via shared
+- **"No governance.md" guard**: unified across 4 commands via shared
   `requireGovernance()` in `cli-errors.js` (previously each command had its own
   wording).
-- **Dead re-exports** — removed backward-compat re-exports from `diff.js`
+- **Dead re-exports**: removed backward-compat re-exports from `diff.js`
   (`extractRunCommands`, `isGateCommand`) and `doctor.js` (`countFeatureBranches`,
   `detectBranchStrategy`); tests now import from canonical modules.
-- **ANSI color naming** — standardized to single-letter convention (`G`, `R`, `Y`,
+- **ANSI color naming**: standardized to single-letter convention (`G`, `R`, `Y`,
   `C`, `B`, `D`, `X`) across `analyze.js`, `demo.js`, and `doctor.js`.
-- **docs/commands.md** — documented undocumented `--force` flag on
+- **docs/commands.md**: documented undocumented `--force` flag on
   `crag hook install` and `--dry-run` on bare `crag`.
-- **SECURITY.md** — added `install` command to in-scope list (writes to
+- **SECURITY.md**: added `install` command to in-scope list (writes to
   `~/.claude/agents/` outside project).
-- **Deleted stale `ci.yml`** — untracked workflow referencing nonexistent
+- **Deleted stale `ci.yml`**: untracked workflow referencing nonexistent
   `npm run lint` and `npm run build` scripts.
 
 ### Added
-- **`preserve.js` tests** — 12 tests covering marker preservation, idempotency,
+- **`preserve.js` tests**: 12 tests covering marker preservation, idempotency,
   edge cases (directory at path, missing end marker, legacy files).
 
-## [0.3.0] — 2026-04-08
+## [0.3.0] - 2026-04-08
 
 ### Added
-- **`crag audit`** — drift detection across governance, compiled configs, and
-  codebase reality. Three axes: (1) staleness — compiled configs older than
-  governance.md, (2) reality — governance references tools that don't exist,
-  (3) missing — AI tool directories present but no compiled config. JSON output
+- **`crag audit`**: drift detection across governance, compiled configs, and
+  codebase reality. Three axes: (1) staleness: compiled configs older than
+  governance.md, (2) reality, governance references tools that don't exist,
+  (3) missing: AI tool directories present but no compiled config. JSON output
   via `--json`, auto-fix via `--fix`.
-- **`crag hook`** — pre-commit hook management. `crag hook install` wires
+- **`crag hook`**: pre-commit hook management. `crag hook install` wires
   auto-recompile on governance change. `crag hook install --drift-gate` also
   blocks commits when drift is detected. `crag hook uninstall` and
   `crag hook status` for lifecycle management.
-- **`crag auto`** (bare `crag` command) — runs `analyze` + `compile --target all`
+- **`crag auto`** (bare `crag` command): runs `analyze` + `compile --target all`
   in one shot when invoked in a project directory. Auto-detects whether the
   current directory looks like a project.
-- **Amazon Q compile target** (`crag compile --target amazonq`) — generates
+- **Amazon Q compile target** (`crag compile --target amazonq`), generates
   `.amazonq/rules/governance.md`. Replaces the previous `cody` target.
 - **Per-path glob-scoped file splitting** for Cursor, Windsurf, Copilot, and
   Continue generators when governance.md has path-scoped sections.
-- **Custom section preservation** with `<!-- crag:custom -->` markers —
+- **Custom section preservation** with `<!-- crag:custom -->` markers,
   hand-written content survives recompilation (except frontmatter files).
 - **8 new project mining functions** in `crag analyze`: architecture type, key
   directories, testing profile, code style, import conventions, dependency
@@ -454,22 +481,22 @@ hold, not on a calendar date:
 - Zed target now writes `.rules` at repo root (was `.zed/rules.md`).
 - Windsurf target now writes `.windsurf/rules/` with YAML frontmatter.
 
-## [0.2.12] — [0.2.43] — 2026-04-05 through 2026-04-08
+## [0.2.12] - [0.2.43]: 2026-04-05 through 2026-04-08
 
 Auto-release bumps. No user-visible changes between `[0.2.11]` and `[0.3.0]`;
 consolidated here rather than keeping 32 empty version headers.
 
-## [0.2.11] — 2026-04-05
+## [0.2.11] - 2026-04-05
 
-### Fixed — 28 findings from the 101-repo stress-test audit
+### Fixed: 28 findings from the 101-repo stress-test audit
 
 **Correctness**
-- `cli-args.js` (new) — shared `validateFlags()` with typo suggestions,
+- `cli-args.js` (new): shared `validateFlags()` with typo suggestions,
   wired into `analyze`, `compile`, `diff`, `doctor`, `upgrade`, `workspace`,
   `check`. Unknown flags were previously accepted silently; `crag analyze
   --garbage-flag` wrote governance with no warning. Now exits 1 with a
   "did you mean?" hint for close matches.
-- `normalize.js` `isNoise` — extended with 11 new rules: standalone shell
+- `normalize.js` `isNoise`: extended with 11 new rules: standalone shell
   builtins (`break`, `exit`, `continue`, `shift`, `trap`), backslash line
   continuations, version probes (`node --version`, `which`,
   `shellcheck --version`), variable assignments from embedded code
@@ -478,24 +505,24 @@ consolidated here rather than keeping 32 empty version headers.
   installers. Regression examples: vscode no longer gets `break` as a
   gate; duckdb no longer gets `make \`; ruby no longer gets
   `rake_version = ...` leaked from a ruby `run: |` block.
-- `normalize.js` `extractMainCommand` — now splits on `;` in addition to
+- `normalize.js` `extractMainCommand`: now splits on `;` in addition to
   `&&`, and returns `''` when every part of the compound is noise so the
   caller rejects the whole line instead of leaking the last fragment.
-- `analyze.js` — emits `- true  # TODO: …` placeholder under `### Test`
+- `analyze.js`: emits `- true  # TODO: …` placeholder under `### Test`
   when zero gates are detected. Previously crag wrote a valid file with
   an empty `## Gates` section and every downstream doctor/compile/diff
   call failed with "0 gates declared". 20 repos in the stress test hit
   this path (bitcoin, postgres, sqlite, cabal, flutter, jint, nginx, …).
-- `diff.js` — deduplicate EXTRA commands across workflows via
+- `diff.js`: deduplicate EXTRA commands across workflows via
   `normalizeCiGates`; reuse analyze-side `extractCiCommands` so
   non-GitHub CI systems (Jenkins, GitLab, CircleCI, Azure, Buildkite,
   Cirrus, Drone, Woodpecker, Bitbucket) actually participate in drift
   detection. Previously `diff.js` only scanned `.github/workflows/`.
-- `diff.js` `normalizeCmd` — strips YAML-style wrapping quotes
+- `diff.js` `normalizeCmd`: strips YAML-style wrapping quotes
   iteratively so `"npm test"` compares equal to `npm test`.
 
-**Coverage — 14 new stack detectors**
-- `stacks.js` — C/CMake (`CMakeLists.txt`), C/autotools (`configure.ac`,
+**Coverage: 14 new stack detectors**
+- `stacks.js`: C/CMake (`CMakeLists.txt`), C/autotools (`configure.ac`,
   `autogen.sh`), C/Meson (`meson.build`), Haskell (cabal/stack/hpack),
   OCaml (dune/opam), Zig (`build.zig`), Crystal (`shard.yml`), Nim
   (`*.nimble`), Julia (uuid-sniffed `Project.toml`), Dart/Flutter
@@ -503,78 +530,78 @@ consolidated here rather than keeping 32 empty version headers.
   .NET (`.slnx`, `Directory.Build.props`, `Directory.Packages.props`,
   `global.json`). C/C++ Makefile detection is guarded so Node/Python/Go
   projects with a convenience `Makefile` aren't mislabelled.
-- `stacks.js` `detectNestedStacks` — now skips fixture directories
+- `stacks.js` `detectNestedStacks`: now skips fixture directories
   (`examples/`, `samples/`, `fixtures/`, `docs/`, `testdata/`,
   `benchmarks/`, `node_modules/`, `target/`, `dist/`, …) so nx no longer
   reports 7 stacks because of fixture sub-apps. Added symlink cycle
   protection via realpath identity (`lstatSync` + visited `Set`).
-- `stacks.js` `detectKotlin` — Kotlin-only `build.gradle.kts` now also
+- `stacks.js` `detectKotlin`: Kotlin-only `build.gradle.kts` now also
   adds `java/gradle` + detects `gradleWrapper` so `inferKotlinGates` has
   a build system hook.
-- `gates.js` — new `inferGates` implementations for 12 languages
+- `gates.js`: new `inferGates` implementations for 12 languages
   (Erlang, Haskell, OCaml, Zig, Crystal, Nim, Julia, Dart, Flutter,
   C-family CMake/Meson/autotools/Makefile).
 
-**Coverage — CI systems**
-- `ci-extractors.js` — added Cirrus CI extractor (`.cirrus.yml` `*_script:`
+**Coverage: CI systems**
+- `ci-extractors.js`: added Cirrus CI extractor (`.cirrus.yml` `*_script:`
   keys), used by bitcoin, postgres, flutter, and many embedded / systems
   projects. Added ad-hoc `ci/*.sh`, `.ci/*.sh`, `scripts/ci-*.sh` scanner
   for canonical gate names (test.sh, lint.sh, check.sh).
-- `ci-extractors.js` — block-scalar quote stripping is now consistent
+- `ci-extractors.js`: block-scalar quote stripping is now consistent
   across every extractor path. Previously CircleCI (`run: |` form),
   Azure (`script: |`), and the generic `extractYamlListField` path used
   by GitLab/Travis/Buildkite/Drone/Bitbucket all dropped `stripYamlQuotes`
   on block scalars, leaking quoted strings. Regression guard: new
   parametrized test in `test/analyze-ci-extractors.test.js` asserts
   inline + block-scalar quote stripping across 7 CI systems.
-- `ci-extractors.js` `extractCircleCommands` — now handles the `run: |`
+- `ci-extractors.js` `extractCircleCommands`: now handles the `run: |`
   block scalar form. Previously only `command: |` was parsed, so any
   CircleCI job using `- run: |\n  <commands>` dropped its entire body.
-- `yaml-run.js` `extractRunCommands` — block scalars on GitHub Actions
+- `yaml-run.js` `extractRunCommands`: block scalars on GitHub Actions
   paths now also call `stripYamlQuotes`.
 
-**Coverage — task runners**
-- `task-runners.js` — `GATE_TARGET_NAMES` expanded with 20+ names
+**Coverage: task runners**
+- `task-runners.js`: `GATE_TARGET_NAMES` expanded with 20+ names
   including `kselftest`, `selftest`, `sanity`, `smoke`, `regress`,
   `integration`, `e2e`, `unit`, `itest`, `validate`, `audit`, `security`,
   `sec`, `sast`. Removed ambiguous `'style'` (often a CSS build artifact
   target, not a linter).
 
 **UX**
-- `compile.js` — target validation is now the first thing `compile()`
+- `compile.js`: target validation is now the first thing `compile()`
   does, so `crag compile --target zzzunknown` fails fast without the
   previous "Compiling → zzzunknown / 0 gates, 0 runtimes" noise that
   used to precede the error.
-- `compile.js` — refuses to emit executable targets
+- `compile.js`: refuses to emit executable targets
   (`github`, `husky`, `pre-commit`) when `gateCount === 0`. Previously
   crag would write a valid-YAML-but-no-steps workflow file. Doc-only
   targets (`cursor`, `agents-md`, `gemini`, …) still work.
-- `compile.js` — help text uses `${ALL_TARGETS.length}` instead of a
+- `compile.js`: help text uses `${ALL_TARGETS.length}` instead of a
   hardcoded "12".
-- `analyze.js` — cross-section gate dedup via `normalizeCmd`. Fixes
+- `analyze.js`: cross-section gate dedup via `normalizeCmd`. Fixes
   chalk regression where both `### Test - npm run test` and
   `### CI - npm test` showed up.
-- `analyze.js` — auto-installs universal skills after writing
+- `analyze.js`: auto-installs universal skills after writing
   governance.md (opt out with `--no-install-skills`). Closes the UX gap
   where `crag check` always failed right after `crag analyze`.
-- `check.js` — new `--governance-only` mode that only requires
+- `check.js`: new `--governance-only` mode that only requires
   `governance.md`, for the post-analyze path.
-- `analyze.js` — rotates `.bak.<millis>` files to the 3 newest. Previous
+- `analyze.js`: rotates `.bak.<millis>` files to the 3 newest. Previous
   behaviour accumulated one backup per run.
-- `analyze.js` — warns when invoked from a known infra subdirectory
+- `analyze.js`: warns when invoked from a known infra subdirectory
   (`.claude/`, `.github/`, `.buildkite/`, `.gitlab/`, `.cursor/`,
   `.vscode/`, `.idea/`, `.husky/`). Previous behaviour was to silently
   treat the subdirectory as its own project.
-- `analyze.js` — drains malformed-JSON warnings from `stacks.js` and
+- `analyze.js`: drains malformed-JSON warnings from `stacks.js` and
   reports them via `cliWarn`. Users now see when a root `package.json`
   failed to parse.
 
 **Audit items**
-- `parse.js` — `MAX_CONTENT_SIZE` truncation now cuts at the last `\n## `
+- `parse.js`: `MAX_CONTENT_SIZE` truncation now cuts at the last `\n## `
   section boundary instead of mid-line, preserving gate integrity on
   oversize files.
-- `doctor.js` — `rtk-hook-version` marker window 5 → 20 lines.
-- `doctor.js` — git command timeouts (`git branch -a`, `git log`) now
+- `doctor.js`: `rtk-hook-version` marker window 5 → 20 lines.
+- `doctor.js`: git command timeouts (`git branch -a`, `git log`) now
   surface as `warn` with a clear detail instead of silent skip.
 
 ### Testing
@@ -593,40 +620,40 @@ consolidated here rather than keeping 32 empty version headers.
   bitcoin/postgres/cabal/flutter/jint/duckdb now get correct stacks
   instead of `unknown`.
 
-## [0.2.4] — [0.2.10] — 2026-04-05
+## [0.2.4] - [0.2.10]: 2026-04-05
 
 Auto-release bumps. No user-visible changes between `[0.2.3]` and
 `[0.2.11]`; consolidated here rather than keeping empty version headers.
 
-## [0.2.3] — 2026-04-05
+## [0.2.3] - 2026-04-05
 
 ### Security
-- **Shell injection in `pre-commit.js`** — `gate.path` and `gate.condition` from `governance.md` were interpolated into `cd "..."` and `[ -e "..." ]` without escaping. An adversarial governance file could break out of the shell context. Both values now go through `shellEscapeDoubleQuoted` (backslash-first escape order). The whole `bash -c '...'` body is wrapped with `shellEscapeSingleQuoted`.
-- **YAML injection in `github-actions.js`** — `gate.path` was concatenated into `working-directory:` and `gate.condition` into `hashFiles('...')` without escaping. Both now route through `yamlScalar()`. The `hashFiles` argument additionally has single-quote-doubling (`''`) for GHA expression syntax.
-- **Path traversal in governance annotations** — `parseGovernance()` now validates `path:` and `if:` annotation values via `isValidAnnotationPath()`. Rejects absolute POSIX paths, Windows drive-letter paths, UNC paths, `..` segments, newlines, and null bytes. Invalid values are dropped and a warning is recorded.
-- **Husky backslash-ordering fix** — `gate.path`/`gate.condition` in husky hooks are now escaped via `shellEscapeDoubleQuoted` which handles `\` before `"` so a trailing backslash cannot eat the closing quote.
-- **`atomicWrite` temp suffix is now crypto-random** — previously `${pid}.${Date.now()}` was predictable. Now uses `crypto.randomBytes(8).toString('hex')` + the `wx` open flag as a defense-in-depth against symlink races on shared tmpfs.
-- **Stricter `yamlScalar`** — also quotes strings beginning with YAML flow indicators (`[`, `]`, `{`, `}`, `,`), block-sequence markers (`- `), tag/complex-key markers (`?`, `!`), and control characters. Previously a classification-prefixed name like `[OPTIONAL] test` could have been interpreted as a flow sequence.
-- **`SECURITY.md`** — published threat model, supported versions, disclosure process.
+- **Shell injection in `pre-commit.js`**: `gate.path` and `gate.condition` from `governance.md` were interpolated into `cd "..."` and `[ -e "..." ]` without escaping. An adversarial governance file could break out of the shell context. Both values now go through `shellEscapeDoubleQuoted` (backslash-first escape order). The whole `bash -c '...'` body is wrapped with `shellEscapeSingleQuoted`.
+- **YAML injection in `github-actions.js`**: `gate.path` was concatenated into `working-directory:` and `gate.condition` into `hashFiles('...')` without escaping. Both now route through `yamlScalar()`. The `hashFiles` argument additionally has single-quote-doubling (`''`) for GHA expression syntax.
+- **Path traversal in governance annotations**: `parseGovernance()` now validates `path:` and `if:` annotation values via `isValidAnnotationPath()`. Rejects absolute POSIX paths, Windows drive-letter paths, UNC paths, `..` segments, newlines, and null bytes. Invalid values are dropped and a warning is recorded.
+- **Husky backslash-ordering fix**: `gate.path`/`gate.condition` in husky hooks are now escaped via `shellEscapeDoubleQuoted` which handles `\` before `"` so a trailing backslash cannot eat the closing quote.
+- **`atomicWrite` temp suffix is now crypto-random**: previously `${pid}.${Date.now()}` was predictable. Now uses `crypto.randomBytes(8).toString('hex')` + the `wx` open flag as a defense-in-depth against symlink races on shared tmpfs.
+- **Stricter `yamlScalar`**: also quotes strings beginning with YAML flow indicators (`[`, `]`, `{`, `}`, `,`), block-sequence markers (`- `), tag/complex-key markers (`?`, `!`), and control characters. Previously a classification-prefixed name like `[OPTIONAL] test` could have been interpreted as a flow sequence.
+- **`SECURITY.md`**: published threat model, supported versions, disclosure process.
 
 ### Added
-- **`crag compile --dry-run`** — preview target output paths without writing files.
-- **`crag check --json`** — machine-readable infrastructure report.
-- **Test runner filter** — `node test/all.js parse diff` runs only matching files.
-- **Structured exit codes** — `src/cli-errors.js` exports `EXIT_USER=1` and `EXIT_INTERNAL=2`. Scripts can now distinguish user-recoverable errors from environmental failures. All commands route through `cliError()`.
-- **Windows shell handling in `init`** — `spawn('claude', ...)` now uses `shell: bash` on Windows instead of defaulting to `cmd.exe`, which could not always resolve the claude binary.
-- **`os.homedir()` fallback in `init`** — crash-hardens against containers/CI where both `HOME` and `USERPROFILE` are unset.
-- **`.gitattributes`** — pins shell scripts, hooks, and YAML to LF so Windows contributors cannot commit CRLF into generated artifacts.
+- **`crag compile --dry-run`**: preview target output paths without writing files.
+- **`crag check --json`**: machine-readable infrastructure report.
+- **Test runner filter**: `node test/all.js parse diff` runs only matching files.
+- **Structured exit codes**: `src/cli-errors.js` exports `EXIT_USER=1` and `EXIT_INTERNAL=2`. Scripts can now distinguish user-recoverable errors from environmental failures. All commands route through `cliError()`.
+- **Windows shell handling in `init`**: `spawn('claude', ...)` now uses `shell: bash` on Windows instead of defaulting to `cmd.exe`, which could not always resolve the claude binary.
+- **`os.homedir()` fallback in `init`**: crash-hardens against containers/CI where both `HOME` and `USERPROFILE` are unset.
+- **`.gitattributes`**: pins shell scripts, hooks, and YAML to LF so Windows contributors cannot commit CRLF into generated artifacts.
 - **69 new tests** (159 → 228) covering: path-traversal annotation rejection (10), injection regression for pre-commit and github-actions (8), `isTrustedSource` symlink protection (7), `check` command logic (6), shared `yaml-run` helper (13), `resolveHomeDir`, `atomicWrite` edge cases (5), expanded `yamlScalar` rules (6), pre-commit + agents-md + cursor-rules + gemini-md compile targets (12).
 
 ### Changed
-- **GitHub Actions generator** — the Python setup step now uses `shell: bash` explicitly so `2>/dev/null` redirects work on Windows runners (previously silently failed in `cmd.exe`).
-- **`extractRunCommands` / `isGateCommand`** — moved from duplicated copies in `analyze.js` and `diff.js` into a shared `src/governance/yaml-run.js`. Both commands import from the shared module; public exports remain for test compatibility.
-- **Error handling at file I/O boundaries** — `init`, `compile`, `diff`, `analyze` now wrap `fs.copyFileSync`, `fs.readFileSync`, and `fs.writeFileSync` with try/catch and emit actionable errors via `cliError` instead of raw Node stack traces.
-- **Parser warnings are surfaced** — `compile` and `diff` print `parsed.warnings` to stderr before proceeding, so invalid annotations are visible.
-- **Skill source_hash sync** — skill frontmatter `version:` fields updated to `0.2.2`.
+- **GitHub Actions generator**: the Python setup step now uses `shell: bash` explicitly so `2>/dev/null` redirects work on Windows runners (previously silently failed in `cmd.exe`).
+- **`extractRunCommands` / `isGateCommand`**: moved from duplicated copies in `analyze.js` and `diff.js` into a shared `src/governance/yaml-run.js`. Both commands import from the shared module; public exports remain for test compatibility.
+- **Error handling at file I/O boundaries**: `init`, `compile`, `diff`, `analyze` now wrap `fs.copyFileSync`, `fs.readFileSync`, and `fs.writeFileSync` with try/catch and emit actionable errors via `cliError` instead of raw Node stack traces.
+- **Parser warnings are surfaced**: `compile` and `diff` print `parsed.warnings` to stderr before proceeding, so invalid annotations are visible.
+- **Skill source_hash sync**: skill frontmatter `version:` fields updated to `0.2.2`.
 
-## [0.2.2] — 2026-04-05
+## [0.2.2] - 2026-04-05
 
 ### Added
 - **Fully automated release pipeline** (`.github/workflows/release.yml`). Triggers on every push to `master`. Runs all gates + 159 tests + compile-all smoke test, detects whether the `package.json` version is new, and if so publishes to npm with SLSA provenance, creates the git tag, and creates a GitHub release with notes auto-extracted from `CHANGELOG.md`. Zero manual steps between commit and package-on-npm.
@@ -640,38 +667,38 @@ Auto-release bumps. No user-visible changes between `[0.2.3]` and
 
 ### Fixed
 - `bump-version.js` now inserts a blank line between version sections and uses the maintainer's local date (not UTC date).
-- `circuit-breaker.sh` counter now lives under `.claude/.tmp/` instead of `/tmp/` — avoids stale-state issues on Windows + Git Bash where `/tmp` persists across sessions.
+- `circuit-breaker.sh` counter now lives under `.claude/.tmp/` instead of `/tmp/`, avoids stale-state issues on Windows + Git Bash where `/tmp` persists across sessions.
 
-## [0.2.1] — 2026-04-05
+## [0.2.1] - 2026-04-05
 
 ### Fixed
 - **README rendering on npm.** Replaced 4 mermaid diagrams with ASCII art / markdown tables. npm's markdown renderer doesn't support mermaid, so the diagrams were showing as raw YAML text on the package page. GitHub still renders mermaid natively, but the canonical README is now cross-platform (GitHub, npm, text readers, terminals).
 
-## [0.2.0] — 2026-04-05
+## [0.2.0] - 2026-04-05
 
 Renamed and expanded. First release under the `@whitehatd/crag` name.
 
 ### Added
 - **Four new commands**: `analyze`, `diff`, `upgrade`, `workspace`.
-- **`crag analyze`** — zero-interview governance generation. Reads CI workflows (recursively, including `run: |` multiline blocks), `package.json` scripts, linter configs (ESLint/Biome/Prettier/Ruff/Clippy/Rustfmt/Mypy/TypeScript), git log for branch/commit patterns, and deployment configs (Docker, k8s, Vercel, Fly, Netlify, Render, Terraform).
-- **`crag diff`** — governance vs reality comparison with MATCH/DRIFT/MISSING/EXTRA verdicts, memoized package.json + bin reads, command alias normalization (`npm test` ⇔ `npm run test`, `./gradlew` ⇔ `gradlew`).
-- **`crag upgrade`** — version-tracked skill updates. Skills carry `version` and `source_hash` (SHA-256 CRLF-normalized). Only overwrites unmodified skills unless `--force` (with timestamped backup).
-- **`crag workspace`** — workspace inspector. Prints detected type, root, members, tech stacks per member, governance hierarchy. JSON output mode via `--json`.
+- **`crag analyze`**: zero-interview governance generation. Reads CI workflows (recursively, including `run: |` multiline blocks), `package.json` scripts, linter configs (ESLint/Biome/Prettier/Ruff/Clippy/Rustfmt/Mypy/TypeScript), git log for branch/commit patterns, and deployment configs (Docker, k8s, Vercel, Fly, Netlify, Render, Terraform).
+- **`crag diff`**: governance vs reality comparison with MATCH/DRIFT/MISSING/EXTRA verdicts, memoized package.json + bin reads, command alias normalization (`npm test` ⇔ `npm run test`, `./gradlew` ⇔ `gradlew`).
+- **`crag upgrade`**: version-tracked skill updates. Skills carry `version` and `source_hash` (SHA-256 CRLF-normalized). Only overwrites unmodified skills unless `--force` (with timestamped backup).
+- **`crag workspace`**: workspace inspector. Prints detected type, root, members, tech stacks per member, governance hierarchy. JSON output mode via `--json`.
 - **Workspace detection for 11+ types**: pnpm, npm/yarn, Cargo, Go, Gradle (kts + groovy), Maven, Nx, Turborepo, Bazel, git submodules, independent nested repos.
 - **Multi-level governance** with `## Gates (inherit: root)` marker. Root gates prepended, member gates appended, runtimes deduped.
 - **Governance v2 format** (backward-compatible):
-  - `### Section (path: dir/)` — path-scoped gates (cd before running)
-  - `### Section (if: file)` — conditional sections (skip if file missing)
-  - `# [MANDATORY]` / `# [OPTIONAL]` / `# [ADVISORY]` — gate classifications
-  - `## Gates (inherit: root)` — inheritance marker
+  - `### Section (path: dir/)`: path-scoped gates (cd before running)
+  - `### Section (if: file)`: conditional sections (skip if file missing)
+  - `# [MANDATORY]` / `# [OPTIONAL]` / `# [ADVISORY]`, gate classifications
+  - `## Gates (inherit: root)`: inheritance marker
 - **12 compile targets** (was 3):
   - CI / git hooks: `github`, `husky`, `pre-commit`
   - AI agents (native): `agents-md`, `cursor`, `gemini`
   - AI agents (additional): `copilot`, `cline`, `continue`, `windsurf`, `zed`, `cody`
-- **Runtime version inference** — CI generator reads `package.json engines.node`, `pyproject.toml requires-python`, `build.gradle.kts` toolchain, `pom.xml maven.compiler.source`, `go.mod go X.Y` directive instead of hardcoding defaults.
-- **Auto-update system** — skills track version + SHA-256 source_hash in YAML frontmatter. CRLF normalization for Windows/Unix portability. Global cache at `~/.claude/crag/update-check.json` with 24h TTL. Graceful offline failure. Opt-out via `CRAG_NO_UPDATE_CHECK=1`.
+- **Runtime version inference**: CI generator reads `package.json engines.node`, `pyproject.toml requires-python`, `build.gradle.kts` toolchain, `pom.xml maven.compiler.source`, `go.mod go X.Y` directive instead of hardcoding defaults.
+- **Auto-update system**: skills track version + SHA-256 source_hash in YAML frontmatter. CRLF normalization for Windows/Unix portability. Global cache at `~/.claude/crag/update-check.json` with 24h TTL. Graceful offline failure. Opt-out via `CRAG_NO_UPDATE_CHECK=1`.
 - **159 tests** across 12 test files (was 0). Zero dependencies. Run via `npm test` or `node test/all.js`.
-- **Atomicity** — all compile targets use `atomicWrite()` (temp file + rename). Partial failures leave old state intact.
+- **Atomicity**: all compile targets use `atomicWrite()` (temp file + rename). Partial failures leave old state intact.
 
 ### Changed
 - **Renamed from `scaffold-cli` to `@whitehatd/crag`.** npm blocked the unscoped `crag` name via its short-name similarity policy; scoped package under the user's npm scope is the recommended fallback.
@@ -682,22 +709,22 @@ Renamed and expanded. First release under the `@whitehatd/crag` name.
 
 ### Fixed
 - **Shell injection** in `gateToShell()` when processing `Verify "..."` patterns. All interpolated values now escape `\`, `` ` ``, `$`, and `"`.
-- **CRLF hash mismatch** — same content now produces identical hashes on Windows and Unix.
+- **CRLF hash mismatch**: same content now produces identical hashes on Windows and Unix.
 - **Path traversal** in workspace glob expansion. `expandGlobs()` now uses `fs.realpathSync` and rejects `..` patterns.
 - **Symlink attack** on source skills. `isTrustedSource()` requires a regular file inside `src/skills/`.
 - **YAML injection** in GitHub Actions compile target. Uses block scalars for `run:` and `yamlDqEscape()` for labels.
 - **YAML injection** in frontmatter writes. `yamlScalar()` quotes colons, newlines, boolean-like, and number-like strings.
 - **ReDoS** in governance parser. 256 KB input cap, line-scan `extractSection()` replaces the regex.
-- **HTTPS cleanup** — request unref, timeout, 100 KB response cap, atomic cache write.
-- **Conditional gate shell precedence** — now uses `if [ -e f ]; then cmd || exit 1; fi` instead of `[ -e f ] && cmd || exit 1` which fails when the file is missing.
-- **`crag upgrade --check` was not actually dry-run** — it was silently writing files. Now honors `dryRun` option.
-- **`init.js` `claude --version` timeout** (5s) — prevents CLI hang if the binary crashes.
-- **`init.js` pre-flight checks** — warns if not a git repo, warns if existing `governance.md` would be overwritten, handles subprocess errors gracefully.
-- **`diff.js` memoization** — single `package.json` read per diff run; `node_modules/.bin` scanned once.
-- **`mergeGovernance()` defensive normalization** — never throws on malformed member input.
+- **HTTPS cleanup**: request unref, timeout, 100 KB response cap, atomic cache write.
+- **Conditional gate shell precedence**: now uses `if [ -e f ]; then cmd || exit 1; fi` instead of `[ -e f ] && cmd || exit 1` which fails when the file is missing.
+- **`crag upgrade --check` was not actually dry-run**: it was silently writing files. Now honors `dryRun` option.
+- **`init.js` `claude --version` timeout** (5s): prevents CLI hang if the binary crashes.
+- **`init.js` pre-flight checks**: warns if not a git repo, warns if existing `governance.md` would be overwritten, handles subprocess errors gracefully.
+- **`diff.js` memoization**: single `package.json` read per diff run; `node_modules/.bin` scanned once.
+- **`mergeGovernance()` defensive normalization**: never throws on malformed member input.
 - **`analyze.js` multi-line `run: |` block extraction** from GitHub Actions workflows.
-- **`analyze.js` recursive workflow walking** — finds nested `.github/workflows/ci/*.yml`.
-- **`analyze.js` `mergeWithExisting` preserves section order** — new sections added in their original order from the generated template, not reshuffled.
+- **`analyze.js` recursive workflow walking**: finds nested `.github/workflows/ci/*.yml`.
+- **`analyze.js` `mergeWithExisting` preserves section order**, new sections added in their original order from the generated template, not reshuffled.
 - **Windows stderr noise** on git commands (`execSync` stdio pipes instead of `2>/dev/null`).
 
 ### Security
@@ -712,7 +739,7 @@ Renamed and expanded. First release under the `@whitehatd/crag` name.
 - Published as `@whitehatd/crag` on npm registry.
 - GitHub repo at `github.com/WhitehatD/crag` with 14 topic tags for discoverability.
 
-## [0.1.0] — 2026-04-03 (pre-rename, as `scaffold-cli`)
+## [0.1.0] - 2026-04-03 (pre-rename, as `scaffold-cli`)
 
 Initial release under the `scaffold-cli` name.
 
