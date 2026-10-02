@@ -16,6 +16,7 @@ tools: `save`, `recall`, `propose`, `report`, `retire`.
 - `crates/crag-core/src/source.rs` — a source and its origin; `head()` is the one query that reads a source by id.
 - `crates/crag-core/src/read/file.rs` — the only reader for `path`, `file_contains` and `config_key`; the working tree and a git commit are its two sources.
 - `crates/crag-core/src/verdict.rs` — `verdict()`, THE-LOOP §3's table.
+- `crates/crag-core/src/instruction/statement.rs` — reads a section into statements, the unit a `propose` verdict is owed for.
 - `crates/crag-core/src/store/schema.rs` — every table and column crag reads, and the numbered migrations above the base batch.
 - `crates/crag/src/daemon.rs` — the HTTP daemon, the only writer of the ledger.
 - `crates/crag/src/mcp.rs` — the stdio MCP bridge the agent calls; its five tools are the daemon's five calls.
