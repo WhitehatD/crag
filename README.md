@@ -27,7 +27,7 @@ The agent does all of it, through five calls:
 | call | what it does |
 |---|---|
 | `save` | Write a note, with checks beside it — or, with a `source_id`, add checks to a note that exists. Every new check is read at once; any that does not hold comes back in `born_failing`, to be fixed on the spot. |
-| `recall` | Ask what is known. Every hit's local checks are read again right then, so a stale answer never rides along unverified. With a `check_id`, one check's whole story. |
+| `recall` | Ask what is known. Each hit is what the note stands as (`verified`, `partly verified`, `out of date`, `unverified`, `historical`) and its statements, each with what crag saw of it just now in one sentence; its local checks are read again right then, so a stale answer never rides along unverified. With a `source_id`, one note whole; with a `check_id`, one check read again, with its last readings. |
 | `propose` | Turn an instruction file into checks: list its sections, then answer one section with a verdict for every line. crag reconciles, corroborates each rule against the commit it was written in, and writes the status block. |
 | `report` | Answer a `judged` check — a question only the agent can answer — with what came back and whether it holds. |
 | `retire` | Stop asking a question. History stays, in full. |

@@ -54,6 +54,37 @@ The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
   watched for drift.
 
 ### Since the entry above
+- Every text crag puts in front of an agent is rewritten, and pinned whole
+  by golden tests (`hook.rs`, `mod contract`). The prompt hook delivers
+  verified statements only: a statement that holds, or one out of date as
+  a correction, each with what crag saw just now in one sentence, inside
+  `<crag-memory>`; at most five from three notes, no prose. A note with no
+  checks, or none crag has seen hold, is never delivered unasked. With no
+  daemon the prompt says `crag: daemon down; memory not delivered this
+  turn.`, and the full-text fallback is gone.
+- Session start is one `<crag-session>` block: what moved since the last
+  visit and which remembered facts it put out of date, the previous
+  session's broken rules, instruction-file sections not read yet, then
+  housekeeping, `(5 of 22 owed)`.
+- Post-tool names, once per session, a check the tool just touched that is
+  unproven, unanswered or out of date, through the envelope that reaches
+  the model (Claude Code and Codex); migration 17 adds `post_tool_shown`.
+- A failing `path`, `file_contains` or `config_key` reading looks once,
+  within 700 ms, for where the thing went (the commit that renamed or
+  deleted it, the files holding the pattern now, the config files setting
+  the key) and keeps it in `check_results.whereabouts` (migration 17).
+- `recall` returns `{query, checked, ranking: words|words+meaning, hits}`,
+  each hit its `standing` and `statements` and 300 characters of story;
+  `recall(source_id)` returns one note whole; `recall(check_id)` reads the
+  check again and gives what it reads, its last five readings and its
+  whereabouts. Default `limit` is 5. Recall's re-read is bounded to two
+  seconds; a check past it is delivered with its last reading, dated.
+- Every hook entry `crag init` writes carries a timeout (15, 8, 5 and 10
+  s; 3 s at Codex's session end), the hook waits on the daemon two thirds
+  of it, and a failure line reads `crag: prompt hook failed: the daemon did
+  not answer within 5 s.`
+- `session` rules say what the session did: "ran `rm -rf build` at 22:14".
+  No `(s)` plural is left in what a hook prints.
 - No acceptance survives: the engine's `accept`, the `accepted`
   corroboration and its "trusted by acceptance" line are gone; migration 16
   deletes the stored acceptances.
