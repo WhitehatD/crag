@@ -467,6 +467,97 @@ pub fn is_remote_read(kind: Kind, spec: &Spec) -> bool {
     kind.opens_a_socket() && !is_local_read(kind, spec)
 }
 
+/// What a check reads, mechanically, in one line: its kind and the address
+/// its spec names. `path src/index.ts`; `file_contains crates/x.rs "panic"`
+/// (`file_contains "panic" in crates/**/*.rs` with a glob, ` (regex)` in
+/// regex mode); `config_key settings.toml server.port` (` = 8786` with
+/// `equals`); `git_history a41f2c9 src/x.rs`; `port 8786`; `http <url>`;
+/// `session precedes Bash then Bash`, `session never Bash`; `judged` (`:
+/// <command>` when it names one). A prohibition reads the same address; the
+/// polarity is the claim's, not the read's.
+pub fn read_of(kind: Kind, spec: &Spec) -> String {
+    let field = |k: &str| spec.non_empty(k).unwrap_or_default();
+    let quoted = |s: &str| format!("\"{}\"", s.replace('"', "\\\""));
+    match kind {
+        Kind::Path => format!("path {}", field("path")),
+        Kind::FileContains => {
+            let regex = if spec.match_mode() == MatchMode::Regex {
+                " (regex)"
+            } else {
+                ""
+            };
+            let pattern = quoted(field("pattern"));
+            match spec.glob() {
+                Some(glob) => format!(
+                    "file_contains {pattern} in {}/{glob}{regex}",
+                    field("path").trim_end_matches('/')
+                ),
+                None => format!("file_contains {} {pattern}{regex}", field("path")),
+            }
+        }
+        Kind::ConfigKey => {
+            let equals = spec
+                .non_empty("equals")
+                .map(|e| format!(" = {e}"))
+                .unwrap_or_default();
+            format!("config_key {} {}{equals}", field("path"), field("key"))
+        }
+        Kind::GitHistory => {
+            let mut out = "git_history".to_string();
+            for k in ["rev", "path"] {
+                if let Some(v) = spec.non_empty(k) {
+                    out.push(' ');
+                    out.push_str(v);
+                }
+            }
+            out
+        }
+        Kind::Port => {
+            let port = spec
+                .0
+                .get("port")
+                .map(|p| p.to_string())
+                .unwrap_or_default();
+            match spec.host(Kind::Port) {
+                Some(h) if !is_loopback_host(&h) => format!("port {h}:{port}"),
+                _ => format!("port {port}"),
+            }
+        }
+        Kind::Http => format!("http {}", field("url")),
+        Kind::Session => {
+            let tool = |at: &str| {
+                spec.0
+                    .get(at)
+                    .and_then(|c| c.get("tool"))
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("?")
+                    .to_string()
+            };
+            match spec.str("rule").unwrap_or_default() {
+                "never" => format!("session never {}", tool("call")),
+                rule => format!("session {rule} {} then {}", tool("first"), tool("then")),
+            }
+        }
+        Kind::Judged => match spec.non_empty("command") {
+            Some(c) => format!("judged: {c}"),
+            None => "judged".to_string(),
+        },
+    }
+}
+
+/// [`read_of`] as a sentence names it after "reads": a file check's address
+/// without its kind word (`settings.toml server.port`,
+/// `crates/x.rs "panic"`), every other kind as [`read_of`] gives it.
+pub fn reads_phrase(kind: Kind, spec: &Spec) -> String {
+    let full = read_of(kind, spec);
+    for word in ["path ", "file_contains ", "config_key "] {
+        if let Some(rest) = full.strip_prefix(word) {
+            return rest.to_string();
+        }
+    }
+    full
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -930,5 +1021,111 @@ mod tests {
         assert_eq!(spec.project(), None);
         assert_eq!(spec.non_empty("repo"), None);
         assert_eq!(spec.non_empty("path"), Some("a.rs"));
+    }
+
+    #[test]
+    fn what_a_check_reads_is_one_line_per_kind() {
+        let r = |kind, v: serde_json::Value| read_of(kind, &Spec(v));
+        assert_eq!(
+            r(Kind::Path, serde_json::json!({"path": "src/index.ts"})),
+            "path src/index.ts"
+        );
+        assert_eq!(
+            r(
+                Kind::FileContains,
+                serde_json::json!({"path": "crates/crag/src/hook.rs", "pattern": "panic"})
+            ),
+            "file_contains crates/crag/src/hook.rs \"panic\""
+        );
+        assert_eq!(
+            r(
+                Kind::FileContains,
+                serde_json::json!({"path": "crates/", "pattern": "panic", "glob": "**/*.rs"})
+            ),
+            "file_contains \"panic\" in crates/**/*.rs"
+        );
+        assert_eq!(
+            r(
+                Kind::FileContains,
+                serde_json::json!({"path": "a.rs", "pattern": "fn x+", "mode": "regex"})
+            ),
+            "file_contains a.rs \"fn x+\" (regex)"
+        );
+        assert_eq!(
+            r(
+                Kind::ConfigKey,
+                serde_json::json!({"path": "settings.toml", "key": "server.port"})
+            ),
+            "config_key settings.toml server.port"
+        );
+        assert_eq!(
+            r(
+                Kind::ConfigKey,
+                serde_json::json!({"path": "settings.toml", "key": "server.port", "equals": "8786"})
+            ),
+            "config_key settings.toml server.port = 8786"
+        );
+        assert_eq!(
+            r(Kind::GitHistory, serde_json::json!({"rev": "a41f2c9"})),
+            "git_history a41f2c9"
+        );
+        assert_eq!(
+            r(
+                Kind::GitHistory,
+                serde_json::json!({"rev": "a41f2c9", "path": "src/x.rs"})
+            ),
+            "git_history a41f2c9 src/x.rs"
+        );
+        assert_eq!(
+            r(
+                Kind::Port,
+                serde_json::json!({"host": "127.0.0.1", "port": 8786})
+            ),
+            "port 8786"
+        );
+        assert_eq!(
+            r(
+                Kind::Port,
+                serde_json::json!({"host": "example.com", "port": 443})
+            ),
+            "port example.com:443"
+        );
+        assert_eq!(
+            r(
+                Kind::Http,
+                serde_json::json!({"url": "http://127.0.0.1:8786/health"})
+            ),
+            "http http://127.0.0.1:8786/health"
+        );
+        assert_eq!(
+            r(
+                Kind::Session,
+                serde_json::json!({"rule": "precedes", "first": {"tool": "Bash"}, "then": {"tool": "Edit"}})
+            ),
+            "session precedes Bash then Edit"
+        );
+        assert_eq!(
+            r(
+                Kind::Session,
+                serde_json::json!({"rule": "never", "call": {"tool": "Bash"}})
+            ),
+            "session never Bash"
+        );
+        assert_eq!(r(Kind::Judged, serde_json::json!({})), "judged");
+        assert_eq!(
+            r(Kind::Judged, serde_json::json!({"command": "cargo test"})),
+            "judged: cargo test"
+        );
+    }
+
+    #[test]
+    fn a_file_checks_reads_phrase_drops_its_kind_word() {
+        let s = Spec(serde_json::json!({"path": "settings.toml", "key": "server.port"}));
+        assert_eq!(
+            reads_phrase(Kind::ConfigKey, &s),
+            "settings.toml server.port"
+        );
+        let p = Spec(serde_json::json!({"host": "127.0.0.1", "port": 8786}));
+        assert_eq!(reads_phrase(Kind::Port, &p), "port 8786");
     }
 }

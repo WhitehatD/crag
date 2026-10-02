@@ -84,6 +84,10 @@ pub struct CheckResult {
     /// git or the network missing, a permission refused all leave it unset.
     /// Read at birth only, where such a check is refused instead of admitted.
     pub malformed: bool,
+    /// Where the target went, for a failing `path`, `file_contains` or
+    /// `config_key` reading ([`crate::read::whereabouts`]); stored on the
+    /// result row beside it. `None` for every other reading.
+    pub whereabouts: Option<crate::read::whereabouts::Whereabouts>,
 }
 
 impl CheckResult {
@@ -98,6 +102,7 @@ impl CheckResult {
             locations,
             holds: None,
             malformed: false,
+            whereabouts: None,
         }
     }
 
@@ -112,6 +117,7 @@ impl CheckResult {
             locations: None,
             holds: None,
             malformed: false,
+            whereabouts: None,
         }
     }
 
@@ -126,6 +132,7 @@ impl CheckResult {
             locations: None,
             holds: None,
             malformed: false,
+            whereabouts: None,
         }
     }
 

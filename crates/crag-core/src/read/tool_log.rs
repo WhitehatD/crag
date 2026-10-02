@@ -136,84 +136,124 @@ impl Rule {
         }
     }
 
-    /// Evaluate against one session's calls, in order. `(holds, reason)`.
+    /// Evaluate against one session's calls, in order. `(holds, reason)`,
+    /// the reason the tail of a sentence that begins "The previous session":
+    /// `ran \`rm -rf build\` at 22:14`, `ran \`cargo test\` before \`git
+    /// commit\``.
     pub fn evaluate(&self, calls: &[ToolCall]) -> (bool, String) {
+        use crate::verdict::plural;
         match self {
             Rule::Precedes { first, then } => {
-                let (mut armed, mut total, mut missing) = (false, 0usize, 0usize);
+                let mut armed: Option<&ToolCall> = None;
+                let mut total = 0usize;
+                let mut unarmed: Vec<&ToolCall> = Vec::new();
+                let mut last_pair: Option<(&ToolCall, &ToolCall)> = None;
                 for c in calls {
                     if first.hit(c) {
-                        armed = true;
+                        armed = Some(c);
                     }
                     if then.hit(c) {
                         total += 1;
-                        if !armed {
-                            missing += 1;
+                        match armed.take() {
+                            Some(f) => last_pair = Some((f, c)),
+                            None => unarmed.push(c),
                         }
-                        armed = false;
                     }
                 }
                 if total == 0 {
-                    (true, format!("no calls matching {}", then.describe))
-                } else if missing == 0 {
-                    (
-                        true,
-                        format!(
-                            "all {total} call(s) matching {} had a call matching {} before them",
-                            then.describe, first.describe
-                        ),
-                    )
-                } else {
-                    (
-                        false,
-                        format!(
-                            "{missing} of {total} call(s) matching {} had no call matching {} \
-                             before them",
-                            then.describe, first.describe
-                        ),
-                    )
+                    return (true, format!("ran no call matching {}", then.describe));
                 }
+                if let Some(c) = unarmed.first() {
+                    let mut why = format!(
+                        "ran {}{} with no call matching {} before it",
+                        ran(c),
+                        at(c),
+                        first.describe
+                    );
+                    if unarmed.len() > 1 || total > 1 {
+                        why.push_str(&format!(
+                            " ({} of {} matching {} had none)",
+                            unarmed.len(),
+                            plural(total, "call"),
+                            then.describe
+                        ));
+                    }
+                    return (false, why);
+                }
+                let (f, t) = last_pair.expect("every call was armed");
+                let mut why = format!("ran {} before {}", ran(f), ran(t));
+                if total > 1 {
+                    why.push_str(&format!(
+                        " (all {} matching {} had one)",
+                        plural(total, "call"),
+                        then.describe
+                    ));
+                }
+                (true, why)
             }
             Rule::Never { call } => {
                 let hits: Vec<&ToolCall> = calls.iter().filter(|c| call.hit(c)).collect();
                 match hits.first() {
-                    None => (true, format!("no calls matching {}", call.describe)),
-                    Some(c) => (
+                    None => (true, format!("ran no call matching {}", call.describe)),
+                    Some(c) => {
+                        let mut why = format!("ran {}{}", ran(c), at(c));
+                        if hits.len() > 1 {
+                            why.push_str(&format!(
+                                " and {} matching {}",
+                                plural(hits.len() - 1, "more call"),
+                                call.describe
+                            ));
+                        }
+                        (false, why)
+                    }
+                }
+            }
+            Rule::BeforeAny { first, then } => {
+                let Some(pos) = calls.iter().position(|c| then.hit(c)) else {
+                    return (true, format!("ran no call matching {}", then.describe));
+                };
+                match calls[..=pos].iter().find(|c| first.hit(c)) {
+                    Some(f) => (true, format!("ran {} before {}", ran(f), ran(&calls[pos]))),
+                    None => (
                         false,
                         format!(
-                            "{} call(s) matching {}, first at call {}",
-                            hits.len(),
-                            call.describe,
-                            c.seq
+                            "ran {}{} with no call matching {} before it",
+                            ran(&calls[pos]),
+                            at(&calls[pos]),
+                            first.describe
                         ),
                     ),
                 }
             }
-            Rule::BeforeAny { first, then } => {
-                let Some(at) = calls.iter().position(|c| then.hit(c)) else {
-                    return (true, format!("no calls matching {}", then.describe));
-                };
-                if calls[..=at].iter().any(|c| first.hit(c)) {
-                    (
-                        true,
-                        format!(
-                            "a call matching {} came before the first call matching {}",
-                            first.describe, then.describe
-                        ),
-                    )
-                } else {
-                    (
-                        false,
-                        format!(
-                            "the first call matching {} (call {}) had no call matching {} \
-                             before it",
-                            then.describe, calls[at].seq, first.describe
-                        ),
-                    )
-                }
-            }
         }
     }
+}
+
+/// The most characters of a call's subject a reason quotes.
+const QUOTED_SUBJECT: usize = 80;
+
+/// One call as a sentence quotes it: `` `rm -rf build` `` for a shell call,
+/// `` `Edit src/a.rs` `` for any other tool.
+fn ran(c: &ToolCall) -> String {
+    let subject = c
+        .subject
+        .as_deref()
+        .map(|s| crate::verdict::clip(s, QUOTED_SUBJECT))
+        .filter(|s| !s.is_empty());
+    let shell = c.tool.eq_ignore_ascii_case("bash") || c.tool.eq_ignore_ascii_case("shell");
+    match subject {
+        Some(s) if shell => format!("`{s}`"),
+        Some(s) => format!("`{} {s}`", c.tool),
+        None => format!("`{}`", c.tool),
+    }
+}
+
+/// ` at 22:14`, the local clock time a call was made, or nothing when the
+/// log did not keep it.
+fn at(c: &ToolCall) -> String {
+    c.at.as_deref()
+        .map(|t| format!(" at {}", crate::clock::local_clock(t)))
+        .unwrap_or_default()
 }
 
 /// One recorded tool call.
@@ -222,6 +262,8 @@ pub struct ToolCall {
     pub seq: i64,
     pub tool: String,
     pub subject: Option<String>,
+    /// When it was recorded, as stored; `None` where the log kept no time.
+    pub at: Option<String>,
 }
 
 /// Whether a `session` reply says the rule held — its first line is `holds`.
@@ -407,7 +449,7 @@ pub fn previous_session(conn: &Connection, project: &str, current: &str) -> Resu
 pub fn calls_of(conn: &Connection, project: &str, session_id: &str) -> Result<Vec<ToolCall>> {
     let ids = conversation(conn, session_id)?;
     let sql = format!(
-        "SELECT seq, tool, subject FROM tool_calls
+        "SELECT seq, tool, subject, at FROM tool_calls
           WHERE project = ?1 AND session_id IN ({}) ORDER BY id",
         placeholders(2, ids.len())
     );
@@ -418,6 +460,7 @@ pub fn calls_of(conn: &Connection, project: &str, session_id: &str) -> Result<Ve
             seq: r.get(0)?,
             tool: r.get(1)?,
             subject: r.get(2)?,
+            at: r.get(3)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -430,7 +473,10 @@ pub fn calls_of(conn: &Connection, project: &str, session_id: &str) -> Result<Ve
 /// project can still be running — two agents in one repository — and an
 /// answer read from its first calls says nothing about the rest.
 pub fn receipt_for(session_id: &str, calls: usize) -> String {
-    format!("tool log of session {session_id}, {calls} call(s)")
+    format!(
+        "tool log of session {session_id}, {}",
+        crate::verdict::plural(calls, "call")
+    )
 }
 
 /// The receipt when there is no session to evaluate.
@@ -714,6 +760,7 @@ mod tests {
                 seq: i as i64 + 1,
                 tool: tool.to_string(),
                 subject: Some(subject.to_string()),
+                at: None,
             })
             .collect()
     }
@@ -737,7 +784,11 @@ mod tests {
         ]);
         let (held, why) = tests_before_commit().evaluate(&log);
         assert!(held, "{why}");
-        assert!(why.contains("all 2"), "{why}");
+        assert_eq!(
+            why,
+            "ran `cargo test --workspace` before `git commit -m b` (all 2 calls matching Bash \
+             `git commit` had one)"
+        );
     }
 
     #[test]
@@ -753,14 +804,18 @@ mod tests {
         ]);
         let (held, why) = tests_before_commit().evaluate(&log);
         assert!(!held);
-        assert!(why.starts_with("1 of 2 call(s)"), "{why}");
+        assert_eq!(
+            why,
+            "ran `git commit -m b` with no call matching Bash `cargo test` before it (1 of 2 \
+             calls matching Bash `git commit` had none)"
+        );
     }
 
     #[test]
     fn precedes_is_vacuous_with_nothing_to_precede() {
         let (held, why) = tests_before_commit().evaluate(&calls(&[("Bash", "ls")]));
         assert!(held);
-        assert!(why.starts_with("no calls matching"), "{why}");
+        assert!(why.starts_with("ran no call matching"), "{why}");
     }
 
     #[test]
@@ -782,10 +837,7 @@ mod tests {
             ("Bash", "git push --force origin main"),
         ]));
         assert!(!held);
-        assert_eq!(
-            why,
-            "1 call(s) matching bash `push\\s+(-f|--force)`, first at call 2"
-        );
+        assert_eq!(why, "ran `git push --force origin main`");
     }
 
     #[test]
@@ -817,10 +869,13 @@ mod tests {
             ("Read", "/repo/governance.md"),
         ]));
         assert!(!held);
-        assert!(why.contains("(call 1)"), "{why}");
+        assert_eq!(
+            why,
+            "ran `Edit /repo/a.rs` with no call matching Read `governance\\.md$` before it"
+        );
         let (held, why) = r.evaluate(&calls(&[("Read", "/repo/a.rs")]));
         assert!(held);
-        assert!(why.starts_with("no calls matching Edit|Write"), "{why}");
+        assert!(why.starts_with("ran no call matching Edit|Write"), "{why}");
     }
 
     #[test]
@@ -1018,7 +1073,10 @@ mod tests {
         let got = answer(&conn, "crag", "s2", &spec_tests_before_commit());
         assert_eq!(got.receipt, receipt_for("s1", 1));
         let reply = got.reply.unwrap();
-        assert!(reply.starts_with("violated\n1 of 1"), "{reply}");
+        assert!(
+            reply.starts_with("violated\nran `git commit -m x` at "),
+            "{reply}"
+        );
     }
 
     #[test]
@@ -1173,7 +1231,11 @@ mod tests {
         let first = answer_now(&db, "s2");
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].verdict, Verdict::Violated);
-        assert!(first[0].reason.starts_with("1 of 1"), "{}", first[0].reason);
+        assert!(
+            first[0].reason.starts_with("ran `git commit -m x` at "),
+            "{}",
+            first[0].reason
+        );
 
         // The same session starting again — a resume, a second hook — asks
         // about the same closed session. Nothing new to say.

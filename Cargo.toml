@@ -29,6 +29,9 @@ toml = "0.8"
 toml_edit = "0.22"
 ureq = { version = "2", features = ["tls", "json"], default-features = false }
 url = "2"
+# Local time for the minute a hook or recall says it checked, and the clock
+# time a session rule names a call at.
+time = { version = "0.3", features = ["local-offset"] }
 axum = "0.7"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 # Local sentence embeddings for recall (crag-core's `embed` feature). ONNX

@@ -486,9 +486,9 @@ async fn sweep_remote(app: &App) {
         }
     }
     eprintln!(
-        "crag: remote sweep — {} remote check(s): {recorded} recorded, {late} still reading \
-         after {} s, {failed} failed, in {} s",
-        checks.len(),
+        "crag: remote sweep: {}: {recorded} recorded, {late} still reading after {} s, \
+         {failed} failed, in {} s",
+        crag_core::verdict::plural(checks.len(), "remote check"),
         REMOTE_READ_WAIT.as_secs(),
         started.elapsed().as_secs()
     );
@@ -847,6 +847,9 @@ struct RecallIn {
     /// One check to explain in full, instead of searching.
     #[serde(default)]
     check_id: Option<i64>,
+    /// One note whole, instead of searching.
+    #[serde(default)]
+    source_id: Option<i64>,
     #[serde(default)]
     project: Option<String>,
     #[serde(default = "default_limit")]
@@ -854,7 +857,7 @@ struct RecallIn {
 }
 
 fn default_limit() -> usize {
-    8
+    5
 }
 
 /// Ask what is known — and, in the same breath, ask that knowledge's checks.
@@ -882,14 +885,15 @@ async fn recall(
     headers: HeaderMap,
     Json(body): Json<RecallIn>,
 ) -> impl IntoResponse {
-    let query = match (body.check_id, body.query.as_deref()) {
-        (Some(check_id), None) => return explain(&app, check_id),
-        (Some(_), Some(_)) => {
-            return fail("give a query to search or a check_id to explain, not both")
+    let query = match (body.check_id, body.source_id, body.query.as_deref()) {
+        (Some(check_id), None, None) => return explain(&app, &headers, check_id),
+        (None, Some(source_id), None) => return whole_note(&app, &headers, source_id),
+        (None, None, Some(q)) => q,
+        (None, None, None) => {
+            return fail("a search needs a query; or give a source_id for one note whole, or a check_id for one check")
                 .into_response()
         }
-        (None, None) => return fail("a search needs a query").into_response(),
-        (None, Some(q)) => q,
+        _ => return fail("give one of query, source_id or check_id, not several").into_response(),
     };
     let query_vector = vector_for(&app, query.to_string(), true).await;
     let session = session_of(&headers);
@@ -914,60 +918,254 @@ async fn recall(
         Err(e) => return fail(e).into_response(),
     };
     eprintln!("{}", recall_log_line(query, project.as_deref(), &recalled));
-    let (hits, ranking) = (recalled.hits, recalled.ranking);
+    let ranking = match recalled.ranking {
+        embed::Ranking::FtsEmbed => "words+meaning",
+        embed::Ranking::Fts => "words",
+    };
+    let hits = recalled.hits;
 
     // Refreshing appends results, so each one still goes through the write
     // mutex `record` uses everywhere else — two refreshes racing on one lane
     // would interleave sequence numbers and break the only comparison that
     // matters. What it does NOT do any more is hold that mutex across the
-    // read: `deliver_checks_locked` takes it only per check, for the record
+    // read: `deliver_checks_until` takes it only per check, for the record
     // step, so a slow filesystem stat on one note's check no longer queues
     // every other request sharing this daemon behind it.
     let resolver = app.resolver(&store);
+    // The re-read of ALL the delivered notes' checks is bounded, not each
+    // note's: past it a check is delivered with its last reading, dated.
+    let until = std::time::Instant::now() + REREAD_BUDGET;
 
-    let mut out = Vec::with_capacity(hits.len());
+    let mut out: Vec<(f64, serde_json::Value)> = Vec::with_capacity(hits.len());
     for h in &hits {
         // A refresh that fails is not a recall that fails. The story is still
         // worth delivering; it is delivered with whatever its checks last
         // said, which is strictly better than delivering nothing.
-        let checks = crag_core::deliver_checks_locked(
+        let standings = crag_core::store::ask::deliver_checks_until(
             &store,
             &app.write,
             &resolver,
             &app.device,
             h.id,
             &session,
+            Some(until),
         )
         .unwrap_or_default();
         // `dated` is said from the words its checks are delivered with, so
         // the hit and its checks never disagree; recall ranked it by the
         // same rule over the readings it had before this refresh.
         let dated = crag_core::verdict::dated(
-            checks
+            standings
                 .iter()
                 .filter_map(|c| crag_core::reply::Verdict::parse(c.verdict)),
         )
         .is_some();
-        let mut hit = serde_json::json!({
-            "id": h.id, "project": h.project, "type": h.note_type,
-            "content": h.content, "tags": h.tags, "score": h.score,
-            "matched": h.matched, "terms": h.terms,
-            "similarity": h.similarity, "fused": h.fused,
-            "dated": dated, "superseded_by_newer": h.superseded_by_newer,
-            "created_at": h.created_at,
-            "checks": checks,
-        });
-        // Only a note some section of which has been proposed carries
-        // `coverage`: how much of its story has been read line by line.
-        if let Ok(Some(c)) =
-            crag_core::instruction::site::line_coverage(store.conn(), h.id, &h.content)
-        {
-            hit["coverage"] = serde_json::json!(c);
-        }
-        out.push(hit);
+        let (hit, rank) = hit_json(&store, h, &standings, dated);
+        out.push((rank, hit));
     }
-    Json(serde_json::json!({ "ok": true, "ranking": ranking.as_str(), "hits": out }))
-        .into_response()
+    // Best first, with a note nothing verifies ranked at half again.
+    out.sort_by(|a, b| b.0.total_cmp(&a.0));
+    Json(serde_json::json!({
+        "ok": true,
+        "query": query,
+        "checked": crag_core::clock::now_minute(),
+        "ranking": ranking,
+        "hits": out.into_iter().map(|(_, h)| h).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+/// The most time one recall spends re-reading the checks of the notes it
+/// delivers, all of them together.
+const REREAD_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// One statement as `recall` states it: the words of the claim, what it
+/// stands as, and what was seen of it just now.
+fn statement_json(s: &crag_core::store::ask::Standing) -> serde_json::Value {
+    let word = crag_core::verdict::Verdict::parse(s.verdict)
+        .unwrap_or(crag_core::verdict::Verdict::Unproven);
+    let label = crag_core::verdict::label(word, s.covers.as_ref());
+    let mut v = serde_json::json!({
+        "text": s.statement,
+        "verdict": label.as_str(),
+        "observed": s.observed,
+        "check_id": s.check_id,
+    });
+    if let Some(c) = &s.covers {
+        v["covers"] = serde_json::json!(if c.whole { "whole" } else { "part" });
+        if let Some(gap) = &c.gap {
+            v["gap"] = serde_json::json!(gap);
+        }
+    }
+    if let Some(w) = &s.whereabouts {
+        v["whereabouts"] = serde_json::json!(w);
+    }
+    if let Some(at) = &s.ran_at {
+        v["read_at"] = serde_json::json!(at);
+    }
+    if s.late {
+        v["late"] = serde_json::json!(true);
+    }
+    if s.kind == "judged" {
+        v["answered_by"] = serde_json::json!("agent");
+    }
+    v
+}
+
+/// Why a note is historical, whatever its checks say: it names a tool that
+/// no longer exists, or a newer handoff of its project replaced it.
+fn historical_of(h: &crag_core::Hit) -> Option<&'static str> {
+    if h.superseded_by_newer.is_some() {
+        return Some("a newer handoff is current");
+    }
+    crag_core::recall::retired_tool_named(&h.content).map(|_| "names tools that no longer exist")
+}
+
+/// One recall hit: the note's standing, its statements, and the first of its
+/// story, never the whole of it, which `recall(source_id=N)` returns. The
+/// second value is its rank: the hit's score, halved for being dated or
+/// superseded, and again for being unverified.
+fn hit_json(
+    store: &Store,
+    h: &crag_core::Hit,
+    standings: &[crag_core::store::ask::Standing],
+    dated: bool,
+) -> (serde_json::Value, f64) {
+    use crag_core::verdict::{label, note_standing, Label, Verdict};
+    let labels: Vec<Label> = standings
+        .iter()
+        .map(|s| {
+            label(
+                Verdict::parse(s.verdict).unwrap_or(Verdict::Unproven),
+                s.covers.as_ref(),
+            )
+        })
+        .collect();
+    let historical = historical_of(h);
+    let standing = note_standing(&labels, historical.is_some());
+    let unverified = if standing == "unverified" { 0.5 } else { 1.0 };
+    let rank = h.fused.unwrap_or(h.score)
+        * crag_core::recall::demotion(dated, h.superseded_by_newer)
+        * unverified;
+    let story = crate::hook::excerpt(&h.content, STORY_CHARS);
+    let mut hit = serde_json::json!({
+        "id": h.id,
+        "project": h.project,
+        "type": h.note_type,
+        "saved": h.created_at.as_deref().map(crag_core::clock::date),
+        "standing": standing,
+        "statements": standings.iter().map(statement_json).collect::<Vec<_>>(),
+        "story": story,
+        "chars": h.content.chars().count(),
+        "whole": format!("recall(source_id={})", h.id),
+        "relevance": {
+            "score": h.score, "matched": h.matched, "terms": h.terms,
+            "similarity": h.similarity, "rank": rank,
+        },
+    });
+    if let Some(why) = historical {
+        hit["historical"] = serde_json::json!(why);
+    }
+    if let Some(current) = h.superseded_by_newer {
+        hit["superseded_by_newer"] = serde_json::json!(current);
+    }
+    if let Ok(Some(c)) = crag_core::instruction::site::line_coverage(store.conn(), h.id, &h.content)
+    {
+        hit["coverage"] = serde_json::json!(c);
+    }
+    (hit, rank)
+}
+
+/// How much of a note's story a recall hit carries.
+const STORY_CHARS: usize = 300;
+
+/// `recall(source_id=N)`: one note whole (its story, what it stands as,
+/// every statement as a hit carries it, the coverage of its lines) or, for
+/// an instruction file's source, its path and statements, never the file.
+fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::response::Response {
+    use crag_core::verdict::{label, note_standing, Label, Verdict};
+    let store = match Store::open_readonly(&app.db) {
+        Ok(s) => s,
+        Err(e) => return fail(e).into_response(),
+    };
+    let source = match crag_core::source::head(store.conn(), source_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => return fail(format!("no note or file with id {source_id}")).into_response(),
+        Err(e) => return fail(e).into_response(),
+    };
+    let session = session_of(headers);
+    let resolver = app.resolver(&store);
+    let until = std::time::Instant::now() + REREAD_BUDGET;
+    let standings = crag_core::store::ask::deliver_checks_until(
+        &store,
+        &app.write,
+        &resolver,
+        &app.device,
+        source_id,
+        &session,
+        Some(until),
+    )
+    .unwrap_or_default();
+    let labels: Vec<Label> = standings
+        .iter()
+        .map(|s| {
+            label(
+                Verdict::parse(s.verdict).unwrap_or(Verdict::Unproven),
+                s.covers.as_ref(),
+            )
+        })
+        .collect();
+    let (tags, created, updated, superseded_by): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+    ) = store
+        .conn()
+        .query_row(
+            "SELECT tags, created_at, updated_at, superseded_by FROM insights WHERE id = ?1",
+            [source_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap_or((None, None, None, None));
+    let historical = (source.origin == crag_core::Origin::Ledger)
+        .then(|| {
+            superseded_by
+                .map(|_| "replaced by a newer note")
+                .or_else(|| {
+                    crag_core::recall::retired_tool_named(&source.text)
+                        .map(|_| "names tools that no longer exist")
+                })
+        })
+        .flatten();
+    let mut out = serde_json::json!({
+        "ok": true,
+        "id": source.id,
+        "origin": source.origin.as_str(),
+        "project": source.project,
+        "type": source.note_type,
+        "standing": note_standing(&labels, historical.is_some()),
+        "saved": created.as_deref().map(crag_core::clock::date),
+        "updated": updated.as_deref().map(crag_core::clock::date),
+        "checked": crag_core::clock::now_minute(),
+        "statements": standings.iter().map(statement_json).collect::<Vec<_>>(),
+    });
+    match source.origin {
+        crag_core::Origin::Repo => out["path"] = serde_json::json!(source.path),
+        crag_core::Origin::Ledger => {
+            out["story"] = serde_json::json!(source.text);
+            out["tags"] = serde_json::json!(tags);
+            if let Some(why) = historical {
+                out["historical"] = serde_json::json!(why);
+            }
+            if let Ok(Some(c)) =
+                crag_core::instruction::site::line_coverage(store.conn(), source.id, &source.text)
+            {
+                out["coverage"] = serde_json::json!(c);
+            }
+        }
+    }
+    Json(out).into_response()
 }
 
 /// How much of a query the recall log line keeps.
@@ -1177,6 +1375,11 @@ async fn reconcile(
     };
 
     let mut news = Vec::new();
+    // Every check asked, with what it stands as now and where it is stated:
+    // the session start says how many facts the changed files moved, and
+    // names each that is out of date.
+    let mut asked = Vec::new();
+    let roots = DeviceRoots::load(app.roots.as_deref());
     // Every note with at least one newsworthy answer this call, so its
     // status block gets rewritten once reconcile is done — the fast loop's
     // half of THE-LOOP §6's promise that a verdict lands in the file, not
@@ -1207,6 +1410,22 @@ async fn reconcile(
                 &session,
             ) {
                 Ok(Some(recorded)) => {
+                    if let Ok(Some(s)) = crag_core::store::ask::standing_now(
+                        &store,
+                        &resolver,
+                        &app.device,
+                        check.source_id,
+                        check.id,
+                    ) {
+                        asked.push(serde_json::json!({
+                            "check_id": check.id,
+                            "source_id": check.source_id,
+                            "statement": s.statement,
+                            "word": s.verdict,
+                            "observed": s.observed,
+                            "site": site_of(&store, &roots, check),
+                        }));
+                    }
                     // Only a reading that moved is news: `same` is the
                     // promise being kept, and `first` has nothing to compare.
                     if recorded.state == crag_core::State::Changed {
@@ -1288,18 +1507,62 @@ async fn reconcile(
             if trusted && a.verdict == crag_core::reply::Verdict::Violated {
                 broken.push(serde_json::json!({
                     "check_id": a.check_id, "label": a.label,
-                    "claim": check.map_or(a.label.as_str(), |c| c.asks.as_str()),
+                    "claim": check.map_or(a.label.as_str(), |c| crag_core::verdict::statement_text(c)),
                     "verdict": a.verdict.as_str(), "reason": a.reason,
+                    "source": source_label(&store, a.source_id),
                 }));
             }
         }
     }
 
-    let roots = DeviceRoots::load(app.roots.as_deref());
     for source_id in sources_to_refresh {
         write_status_block(&store, &app.write, &roots, &app.device, source_id);
     }
-    Json(serde_json::json!({ "ok": true, "news": news, "broken": broken })).into_response()
+    Json(serde_json::json!({ "ok": true, "news": news, "asked": asked, "broken": broken }))
+        .into_response()
+}
+
+/// What a person calls the source a check belongs to: an instruction file's
+/// path, or `note #<id>`.
+fn source_label(store: &Store, source_id: i64) -> String {
+    match crag_core::source::head(store.conn(), source_id) {
+        Ok(Some(s)) if s.origin == crag_core::Origin::Repo => {
+            s.path.unwrap_or_else(|| format!("file #{source_id}"))
+        }
+        _ => format!("note #{source_id}"),
+    }
+}
+
+/// Where a check's statement is stated: `{path, line}` in an instruction
+/// file whose line resolves, `{path}` when it does not, `{note}` for a note.
+fn site_of(
+    store: &Store,
+    roots: &DeviceRoots,
+    check: &crag_core::store::Check,
+) -> serde_json::Value {
+    let Ok(Some(source)) = crag_core::source::head(store.conn(), check.source_id) else {
+        return serde_json::json!({ "note": check.source_id });
+    };
+    match (source.origin, source.path.as_deref()) {
+        (crag_core::Origin::Repo, Some(path)) => {
+            let line = source
+                .project
+                .as_deref()
+                .and_then(|p| roots.resolve(store, p))
+                .and_then(|root| std::fs::read_to_string(root.join(path)).ok())
+                .and_then(|text| {
+                    crag_core::instruction::status::current_lines(store, check.source_id, &text)
+                        .ok()?
+                        .remove(&check.id)
+                })
+                .and_then(|lines| lines.first().copied());
+            match line {
+                Some(line) => serde_json::json!({ "path": path, "line": line }),
+                None => serde_json::json!({ "path": path }),
+            }
+        }
+        _ => serde_json::json!({ "note": check.source_id }),
+    }
 }
 
 /// `/touch`: record what one tool call left behind — the call in the
@@ -1980,7 +2243,7 @@ async fn propose(
 /// other view shows for it ([`crag_core::verdict::word`]) — claim, site,
 /// what was found, and either the candidate cause or the corroboration
 /// result.
-fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
+fn explain(app: &Engine, headers: &HeaderMap, check_id: i64) -> axum::response::Response {
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
@@ -2054,19 +2317,61 @@ fn explain(app: &Engine, check_id: i64) -> axum::response::Response {
         crag_core::Origin::Repo => None,
     };
 
+    // What the check says now: a fresh local read, recorded like any
+    // delivery's, with the sentence every other view shows for it.
+    let session = session_of(headers);
+    let resolver = app.resolver(&store);
+    let now = crag_core::store::ask::deliver_check_locked(
+        &store,
+        &app.write,
+        &resolver,
+        &app.device,
+        check.source_id,
+        check.id,
+        &session,
+    )
+    .ok()
+    .flatten();
+    let word = now.as_ref().map_or(entry.word(), |s| {
+        crag_core::verdict::Verdict::parse(s.verdict).unwrap_or(entry.word())
+    });
+    let standing = crag_core::verdict::label(word, now.as_ref().and_then(|s| s.covers.as_ref()));
+    let readings = store.recent_readings(check, 5).unwrap_or_default();
+    let trusted_since = store.trusted_since(check).ok().flatten();
     let mut out = serde_json::json!({
         "ok": true,
         "check_id": check.id,
+        "statement": crag_core::verdict::statement_text(check),
         "claim": check.asks,
         "kind": check.kind.as_str(),
         "spec": check.spec.0,
-        "verdict": entry.word().as_str(),
+        "reads": crag_core::spec::read_of(check.kind, &check.spec),
+        "verdict": standing.as_str(),
+        "word": word.as_str(),
+        "observed": now.as_ref().map(|s| s.observed.clone()),
+        "checked": crag_core::clock::now_minute(),
         "holds": entry.holds,
         "site": site,
         "found": entry.found,
         "note": entry.note,
         "trust": check.trust,
+        "trusted_since": trusted_since.as_deref().map(crag_core::clock::date),
+        "readings": readings,
     });
+    if let Some(s) = &now {
+        if let Some(c) = &s.covers {
+            out["covers"] = serde_json::json!(if c.whole { "whole" } else { "part" });
+            if let Some(gap) = &c.gap {
+                out["gap"] = serde_json::json!(gap);
+            }
+        }
+        if let Some(w) = &s.whereabouts {
+            out["whereabouts"] = serde_json::json!(w);
+        }
+        if let Some(c) = &s.cause {
+            out["cause"] = serde_json::json!({ "commit": c.commit, "subject": c.subject });
+        }
+    }
     if let Some(c) = coverage {
         out["coverage"] = serde_json::json!(c);
     }
@@ -2110,11 +2415,7 @@ fn list_sections(
         .into_iter()
         .filter(|f| only.is_none_or(|p| f.path == p))
         .map(|f| {
-            let extracted = crag_core::source::find_repo(store.conn(), project, &f.path)
-                .and_then(|source| {
-                    crag_core::instruction::site::extracted(store.conn(), source).ok()
-                })
-                .unwrap_or_default();
+            let unread = crag_core::instruction::unread_sections(store.conn(), project, &f);
             let sections: Vec<serde_json::Value> = f
                 .sections
                 .iter()
@@ -2125,7 +2426,7 @@ fn list_sections(
                         "end_line": s.end_line,
                         "lines": s.lines,
                         "hash": s.hash,
-                        "needs_extraction": !extracted.contains(&s.hash),
+                        "needs_extraction": unread.contains(&s.hash),
                     })
                 })
                 .collect();
@@ -2217,6 +2518,107 @@ mod tests {
         std::fs::write(&file, "the daemon binds loopback only\n").unwrap();
         let app = build(db.clone(), None).unwrap();
         Bed { app, file, db }
+    }
+
+    /// `git <args>` in `dir`, which must succeed.
+    fn git_in(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=crag", "-c", "user.email=crag@test"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    }
+
+    #[tokio::test]
+    async fn a_recall_hit_is_its_statements_with_what_was_seen_and_where_it_went() {
+        let Bed { app, db, .. } = bed("recall-whereabouts");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("src/index.ts"), "export {};\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "first"]);
+        let entry = crag_core::paths::slash(repo.join("src/index.ts"));
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "The entry point is src/index.ts. Everything starts there.",
+                "project": "crag",
+                "checks": [{ "claim": "The entry point is src/index.ts.", "kind": "path",
+                             "spec": { "path": entry } }]
+            }),
+        )
+        .await;
+        assert!(saved["ok"].as_bool().unwrap(), "{saved}");
+        let (note, check) = (
+            saved["source_id"].as_i64().unwrap(),
+            saved["accepted"][0].as_i64().unwrap(),
+        );
+        git_in(&repo, &["mv", "src/index.ts", "src/main.ts"]);
+        git_in(
+            &repo,
+            &["commit", "-q", "-m", "move the entry point to main.ts"],
+        );
+
+        let r = post(
+            &app,
+            "/recall",
+            serde_json::json!({ "query": "entry point", "project": "crag" }),
+        )
+        .await;
+        let hit = &r["hits"][0];
+        println!("{}", serde_json::to_string_pretty(hit).unwrap());
+        assert_eq!(hit["id"], note, "{r}");
+        assert_eq!(hit["standing"], "out of date", "{hit}");
+        assert_eq!(hit["whole"], format!("recall(source_id={note})"));
+        assert!(hit.get("content").is_none(), "no whole story: {hit}");
+        let s = &hit["statements"][0];
+        assert_eq!(s["check_id"], check);
+        assert_eq!(s["text"], "The entry point is src/index.ts.");
+        assert_eq!(s["verdict"], "out of date");
+        assert_eq!(s["whereabouts"]["renamed_to"]["path"], "src/main.ts", "{s}");
+        let observed = s["observed"].as_str().unwrap();
+        assert!(
+            observed.starts_with(&format!("{entry} does not exist. Commit ")),
+            "{observed}"
+        );
+        assert!(
+            observed.ends_with(", \"move the entry point to main.ts\") renamed it to src/main.ts."),
+            "{observed}"
+        );
+
+        // recall(check_id): the same sentence, what it reads, and its
+        // readings, newest first.
+        let one = post(&app, "/recall", serde_json::json!({ "check_id": check })).await;
+        assert_eq!(one["observed"], s["observed"], "{one}");
+        assert_eq!(one["reads"], format!("path {entry}"));
+        assert_eq!(one["whereabouts"], s["whereabouts"]);
+        assert_eq!(one["readings"][0]["outcome"], "missing", "{one}");
+        assert!(one["trusted_since"].is_string(), "{one}");
+
+        // recall(source_id): the note whole.
+        let whole = post(&app, "/recall", serde_json::json!({ "source_id": note })).await;
+        assert_eq!(
+            whole["story"],
+            "The entry point is src/index.ts. Everything starts there."
+        );
+        assert_eq!(whole["standing"], "out of date");
+        assert_eq!(whole["statements"][0]["verdict"], "out of date");
+        assert_eq!(whole["origin"], "ledger");
+
+        // The failing reading's whereabouts were stored once, on its row.
+        let stored: Option<String> = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT whereabouts FROM check_results ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored.unwrap().contains("src/main.ts"));
     }
 
     async fn post(app: &Router, path: &str, body: serde_json::Value) -> serde_json::Value {
@@ -3262,7 +3664,7 @@ mod tests {
         let block = std::fs::read_to_string(&agents_md).unwrap();
         assert!(
             block.contains(
-                "\n1 section(s) edited since their checks were written — propose \"# One\"\n"
+                "\n1 section edited since their checks were written: propose \"# One\"\n"
             ),
             "{block}"
         );
@@ -3556,7 +3958,11 @@ mod tests {
         )
         .await;
         assert_eq!(r["hits"][0]["coverage"], full, "{r}");
-        assert_eq!(r["hits"][0]["checks"].as_array().unwrap().len(), 4, "{r}");
+        assert_eq!(
+            r["hits"][0]["statements"].as_array().unwrap().len(),
+            4,
+            "{r}"
+        );
         let explained = post(
             &app,
             "/recall",
@@ -3623,9 +4029,9 @@ mod tests {
             .map(|s| s["owed"].as_array().unwrap().len())
             .sum();
         println!(
-            "note #{note}: {} section(s), {lines} line(s); crag answers {auto} structural, \
-             {owed} owed to the agent",
-            sections.len()
+            "note #{note}: {}, {}; crag answers {auto} structural, {owed} owed to the agent",
+            crag_core::verdict::plural(sections.len(), "section"),
+            crag_core::verdict::plural(lines, "line")
         );
         assert_eq!(auto + owed, lines);
 
@@ -3887,7 +4293,8 @@ mod tests {
         );
 
         let explained = post(&app, "/recall", serde_json::json!({ "check_id": ids[0] })).await;
-        assert_eq!(explained["verdict"], "holds", "{explained}");
+        assert_eq!(explained["verdict"], "verified", "{explained}");
+        assert_eq!(explained["word"], "holds", "{explained}");
     }
 
     #[tokio::test]
@@ -4096,7 +4503,7 @@ mod tests {
         assert!(resp["ok"].as_bool().unwrap(), "{resp}");
         assert_eq!(resp["claim"], "the entry point is bin/tool.js");
         assert_eq!(
-            resp["verdict"], "holds",
+            resp["verdict"], "verified",
             "corroborated, and the target contains the pattern on its first reading"
         );
         assert_eq!(resp["site"]["path"], "AGENTS.md");
@@ -4181,7 +4588,7 @@ mod tests {
         let resp = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert!(resp["ok"].as_bool().unwrap(), "{resp}");
         assert_eq!(
-            resp["verdict"], "stale",
+            resp["verdict"], "out of date",
             "trusted and Gone together read as stale"
         );
         assert_eq!(resp["corroboration"]["outcome"], "held_then");
@@ -4482,7 +4889,7 @@ crag · 0 rules
 
         let after = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert_eq!(
-            after["verdict"], "holds",
+            after["verdict"], "verified",
             "an answer with no conclusion holds: {after}"
         );
         assert!(
@@ -4537,9 +4944,9 @@ crag · 0 rules
             assert!(reported["ok"].as_bool().unwrap(), "{reported}");
         }
         let after = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
-        assert_eq!(after["verdict"], "violated", "{after}");
+        assert_eq!(after["verdict"], "out of date", "{after}");
         assert_eq!(after["holds"], false, "{after}");
-        assert_eq!(after["verdict"], "violated", "{after}");
+        assert_eq!(after["word"], "violated", "{after}");
 
         let reported = post(
             &app,
@@ -4549,7 +4956,7 @@ crag · 0 rules
         .await;
         assert!(reported["ok"].as_bool().unwrap(), "{reported}");
         let after = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
-        assert_eq!(after["verdict"], "holds", "{after}");
+        assert_eq!(after["verdict"], "verified", "{after}");
         assert_eq!(after["holds"], true, "{after}");
     }
 
@@ -4827,10 +5234,14 @@ crag · 0 rules
         assert!(got["broken"][0]["reason"]
             .as_str()
             .unwrap()
-            .starts_with("1 of 1"));
+            .starts_with("ran `git commit -m x` at "));
+        assert_eq!(
+            got["broken"][0]["source"],
+            format!("note #{}", saved["source_id"])
+        );
 
         let explained = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
-        assert_eq!(explained["verdict"], "violated", "{explained}");
+        assert_eq!(explained["word"], "violated", "{explained}");
 
         // The same session starting again has nothing new to say about s1.
         let again = post(&app, "/reconcile", start).await;
@@ -4890,7 +5301,8 @@ crag · 0 rules
         assert!(got["ok"].as_bool().unwrap(), "{got}");
         assert_eq!(got["broken"][0]["check_id"], check_id, "{got}");
         let explained = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
-        assert_eq!(explained["verdict"], "violated", "{explained}");
+        assert_eq!(explained["word"], "violated", "{explained}");
+        assert_eq!(explained["verdict"], "out of date", "{explained}");
 
         // Ending again (a resumed session ending a second time) is quiet.
         let again = post(&app, "/reconcile", end).await;
@@ -5142,7 +5554,7 @@ crag · 0 rules
             serde_json::json!({"query": "daemon loopback"}),
         )
         .await;
-        assert_eq!(r["ranking"], "fts", "{r}");
+        assert_eq!(r["ranking"], "words", "{r}");
         assert_eq!(r["hits"].as_array().unwrap().len(), 1, "{r}");
     }
 
@@ -5228,9 +5640,11 @@ with the hooks and the daemon",
         .await;
         let hits = r["hits"].as_array().unwrap();
         assert_eq!(hits[0]["id"].as_i64(), Some(ids[1]), "{r}");
-        assert_eq!(hits[0]["dated"], false, "{r}");
         assert!(hits[0]["superseded_by_newer"].is_null(), "{r}");
+        assert_eq!(hits[0]["standing"], "unverified", "{r}");
         assert_eq!(hits[1]["superseded_by_newer"].as_i64(), Some(ids[1]), "{r}");
+        assert_eq!(hits[1]["standing"], "historical", "{r}");
+        assert_eq!(hits[1]["historical"], "a newer handoff is current", "{r}");
     }
 
     #[tokio::test]
@@ -5265,9 +5679,12 @@ with the hooks and the daemon",
             serde_json::json!({"query": "which port does the daemon bind"}),
         )
         .await;
-        assert_eq!(r["ranking"], "fts+embed", "{r}");
+        assert_eq!(r["ranking"], "words+meaning", "{r}");
         assert_eq!(r["hits"][0]["id"].as_i64(), Some(id), "{r}");
-        assert!(r["hits"][0]["similarity"].as_f64().unwrap() > 0.0, "{r}");
+        assert!(
+            r["hits"][0]["relevance"]["similarity"].as_f64().unwrap() > 0.0,
+            "{r}"
+        );
     }
 
     #[tokio::test]
@@ -5285,7 +5702,7 @@ with the hooks and the daemon",
             serde_json::json!({"query": "xqzv plorth wimble"}),
         )
         .await;
-        assert_eq!(r["ranking"], "fts+embed", "{r}");
+        assert_eq!(r["ranking"], "words+meaning", "{r}");
         assert!(r["hits"].as_array().unwrap().is_empty(), "{r}");
     }
 

@@ -61,7 +61,33 @@ const MIGRATIONS: &[Migration] = &[
     ),
     // 15 is reserved for a concurrent change; 16 keeps its number.
     (16, "no_acceptance", no_acceptance),
+    // Renumbered at merge when a concurrent v17 lands first.
+    (
+        17,
+        "whereabouts_and_post_tool_shown",
+        whereabouts_and_post_tool_shown,
+    ),
 ];
+
+/// Where a failing reading's target went, on its result row
+/// ([`crate::read::whereabouts`]), and which checks a post-tool hook has
+/// already put in front of one session.
+///
+/// `whereabouts` is JSON, written once when the failing reading is recorded,
+/// `NULL` for every other row. `post_tool_shown` is keyed by session: a check
+/// is named after a tool call at most once per session.
+fn whereabouts_and_post_tool_shown(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "check_results", "whereabouts", "TEXT")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS post_tool_shown (
+             session_id TEXT    NOT NULL,
+             check_id   INTEGER NOT NULL,
+             shown_at   TEXT    NOT NULL,
+             PRIMARY KEY (session_id, check_id)
+         );",
+    )?;
+    Ok(())
+}
 
 /// No acceptance survives, and no judged check reads `unproven`.
 ///
@@ -911,6 +937,7 @@ mod tests {
                 "insights",
                 "insights_fts",
                 "line_reasons",
+                "post_tool_shown",
                 "session_meta",
                 "source_embeddings",
                 "sweep_shown",

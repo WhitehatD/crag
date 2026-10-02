@@ -197,9 +197,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
         && uncheckable == 0
     {
         if elsewhere > 0 {
-            out.push_str(&format!(
-                "\nNOT HERE — {elsewhere} rule(s) this machine cannot read.\n"
-            ));
+            out.push_str(&not_here_line(elsewhere));
         }
         return out;
     }
@@ -249,11 +247,17 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
         }
     }
     if elsewhere > 0 {
-        out.push_str(&format!(
-            "\nNOT HERE — {elsewhere} rule(s) this machine cannot read.\n"
-        ));
+        out.push_str(&not_here_line(elsewhere));
     }
     out
+}
+
+/// `NOT HERE: 2 rules this machine cannot read.`, after a blank line.
+fn not_here_line(elsewhere: usize) -> String {
+    format!(
+        "\nNOT HERE: {} this machine cannot read.\n",
+        crate::verdict::plural(elsewhere, "rule")
+    )
 }
 
 /// The line under the status line naming the sections edited since their
@@ -265,8 +269,8 @@ fn edited_line(coverage: &Coverage) -> Option<String> {
     }
     let headings: Vec<String> = coverage.edited.iter().map(|h| format!("\"{h}\"")).collect();
     let mut line = format!(
-        "{} section(s) edited since their checks were written — propose {}",
-        coverage.edited.len(),
+        "{} edited since their checks were written: propose {}",
+        crate::verdict::plural(coverage.edited.len(), "section"),
         headings.join(", ")
     );
     if coverage.never_proposed > 0 {
@@ -703,7 +707,7 @@ mod tests {
             render_block(&entries, &coverage, "20:52", "abc1234"),
             "crag · 1 rules · 1 hold (0 answered by the agent) · 0 stale · 0 violated \
              · 0 unproven · 0 unanswered · checked 20:52 · HEAD abc1234\n\
-             2 section(s) edited since their checks were written — propose \"## Build\", \
+             2 sections edited since their checks were written: propose \"## Build\", \
              \"## Layout\"\n"
         );
         coverage.never_proposed = 3;
@@ -711,7 +715,7 @@ mod tests {
         assert_eq!(
             out.lines().nth(1),
             Some(
-                "2 section(s) edited since their checks were written — propose \"## Build\", \
+                "2 sections edited since their checks were written: propose \"## Build\", \
                  \"## Layout\" and 3 never proposed"
             )
         );

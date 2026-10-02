@@ -25,6 +25,7 @@ caseless.workspace = true
 toml.workspace = true
 ureq.workspace = true
 url.workspace = true
+time.workspace = true
 fastembed = { workspace = true, optional = true }
 
 [features]

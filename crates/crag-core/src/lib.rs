@@ -45,6 +45,9 @@ pub mod harness;
 // The one spelling of a path.
 pub mod paths;
 
+// The local clock, for the minute a hook says it checked.
+pub mod clock;
+
 pub use identity::author::{derive_reads, file_substrate_fp, proposition_fp};
 pub use identity::trigger::{parse_surface, ChangeSet, Surface};
 pub use identity::{anchor_for, changed_since, decompose, device_id, head_commit, lane_binding};

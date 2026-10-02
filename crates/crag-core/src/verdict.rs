@@ -254,6 +254,762 @@ pub fn verdict(
     }
 }
 
+/// The text of the statement a check verifies. On this branch a check IS its
+/// statement, so this is the claim it asks (`checks.asks`); every renderer
+/// reads a statement's words through here, so when statements are sited of
+/// their own this is the one place that changes.
+pub fn statement_text(check: &crate::store::Check) -> &str {
+    &check.asks
+}
+
+/// How much of its statement a check covers, when that is known. Nothing on
+/// this branch records it, so every check carries `None`; a holding check is
+/// shown as partly verified only when this says so.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Covers {
+    /// The check answers the whole statement.
+    pub whole: bool,
+    /// What the statement says that the check does not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<String>,
+}
+
+/// What a statement is called to an agent: the [`word`] of the check that
+/// verifies it, in the words a person reads. Eleven words became six here
+/// because an agent needs to know only whether to rely on it, correct it, or
+/// ask for more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Label {
+    Verified,
+    /// Holds, and the check covers only part of the statement.
+    PartlyVerified,
+    /// Stale or violated: the statement no longer describes the world.
+    OutOfDate,
+    Unproven,
+    Unanswered,
+    NotHere,
+}
+
+impl Label {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Label::Verified => "verified",
+            Label::PartlyVerified => "partly verified",
+            Label::OutOfDate => "out of date",
+            Label::Unproven => "unproven",
+            Label::Unanswered => "unanswered",
+            Label::NotHere => "not here",
+        }
+    }
+
+    /// Whether an unattended delivery may state it as true now.
+    pub fn holds(self) -> bool {
+        matches!(self, Label::Verified | Label::PartlyVerified)
+    }
+}
+
+/// The label of a check shown as `word`, with what its check covers.
+/// `PartlyVerified` only when `covers` says the check reads less than the
+/// statement says; nothing records that on this branch, so a holding check
+/// is `Verified`.
+pub fn label(word: Verdict, covers: Option<&Covers>) -> Label {
+    match word {
+        Verdict::Holds if covers.is_some_and(|c| !c.whole) => Label::PartlyVerified,
+        Verdict::Holds => Label::Verified,
+        Verdict::Stale | Verdict::Violated => Label::OutOfDate,
+        Verdict::Unproven => Label::Unproven,
+        Verdict::Unanswered => Label::Unanswered,
+        Verdict::NotHere => Label::NotHere,
+    }
+}
+
+/// What a whole note stands as, from its statements' labels and whether it
+/// is historical (names a tool that no longer exists, or a newer handoff
+/// replaced it, or most of its claims no longer hold):
+///
+/// * `historical`: whatever its checks say
+/// * `out of date`: at least one statement is
+/// * `verified`: at least one holds, every statement does
+/// * `partly verified`: some hold, others are unproven, unanswered or not
+///   readable here, or a holding check covers part of its statement
+/// * `unverified`: none holds (including a note with no checks at all)
+pub fn note_standing(labels: &[Label], historical: bool) -> &'static str {
+    if historical {
+        return "historical";
+    }
+    if labels.contains(&Label::OutOfDate) {
+        return "out of date";
+    }
+    let holding = labels.iter().filter(|l| l.holds()).count();
+    if holding == 0 {
+        "unverified"
+    } else if holding == labels.len() && !labels.contains(&Label::PartlyVerified) {
+        "verified"
+    } else {
+        "partly verified"
+    }
+}
+
+/// `n` and a noun, the noun plural unless `n` is one: `1 file`, `4 files`,
+/// `2 repositories`. The one way crag counts anything in a sentence.
+pub fn plural(n: usize, singular: &str) -> String {
+    if n == 1 {
+        return format!("1 {singular}");
+    }
+    let consonant_y = singular.ends_with('y')
+        && !singular.ends_with("ay")
+        && !singular.ends_with("ey")
+        && !singular.ends_with("oy");
+    let word = if consonant_y {
+        format!("{}ies", &singular[..singular.len() - 1])
+    } else if ["s", "x", "ch", "sh"].iter().any(|e| singular.ends_with(e)) {
+        format!("{singular}es")
+    } else {
+        format!("{singular}s")
+    };
+    format!("{n} {word}")
+}
+
+/// One reading, as [`observed`] describes it. Every field is what the
+/// ledger kept beside the reading; `outcome` is `None` when nothing has
+/// been read or answered.
+#[derive(Debug, Clone, Default)]
+pub struct Reading<'a> {
+    pub outcome: Option<Outcome>,
+    pub reply: Option<&'a str>,
+    /// The reader's reason, for a reading that found nothing or could not
+    /// look.
+    pub reason: Option<&'a str>,
+    /// The line of the first match, for a `file_contains` reading.
+    pub line: Option<usize>,
+    /// When the reading was taken or the answer given, as stored.
+    pub at: Option<&'a str>,
+    pub whereabouts: Option<&'a crate::read::whereabouts::Whereabouts>,
+    /// The commit the claim stopped holding across, when attributed:
+    /// `(commit, subject)`.
+    pub cause: Option<(&'a str, &'a str)>,
+}
+
+/// `"text"`, with any quote inside it escaped, on one line.
+pub fn quote(text: &str) -> String {
+    format!("\"{}\"", one_line(text).replace('"', "\\\""))
+}
+
+/// `text` on one line: every run of whitespace one space.
+pub fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// At most `n` characters of `text`, on one line, with `...` when cut.
+pub fn clip(text: &str, n: usize) -> String {
+    let flat = one_line(text);
+    if flat.chars().count() <= n {
+        return flat;
+    }
+    let cut: String = flat.chars().take(n.saturating_sub(3)).collect();
+    format!("{}...", cut.trim_end())
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
+/// `Commit a41f2c9 (2026-06-18, "subject")`.
+fn commit_phrase(c: &crate::read::whereabouts::CommitRef) -> String {
+    if c.date.is_empty() {
+        format!("Commit {} ({})", c.commit, quote(&c.subject))
+    } else {
+        format!("Commit {} ({}, {})", c.commit, c.date, quote(&c.subject))
+    }
+}
+
+/// ` The pattern is now in a.rs:4 and b.rs:9.`, or nothing.
+fn pattern_now(w: Option<&crate::read::whereabouts::Whereabouts>) -> String {
+    match w {
+        Some(w) if !w.now_in.is_empty() => {
+            let places: Vec<String> = w
+                .now_in
+                .iter()
+                .map(|p| match p.line {
+                    Some(l) => format!("{}:{l}", p.path),
+                    None => p.path.clone(),
+                })
+                .collect();
+            format!(" The pattern is now in {}.", and_list(&places))
+        }
+        _ => String::new(),
+    }
+}
+
+/// What was seen, in one plain English sentence (two at most), for a person
+/// and an agent alike: `src/index.ts does not exist. Commit a41f2c9
+/// (2026-06-18, "move the entry point to main.ts") renamed it to
+/// src/main.ts.` The same words wherever a check's reading is shown: the
+/// prompt hook, the session start, the post-tool line and `recall`.
+pub fn observed(kind: crate::spec::Kind, spec: &crate::spec::Spec, r: &Reading) -> String {
+    use crate::spec::{Expect, Kind};
+    let present = spec.expect() == Expect::Present;
+    let field = |k: &str| spec.non_empty(k).unwrap_or_default().to_string();
+    let forbids = if present {
+        ""
+    } else {
+        ", which the rule forbids"
+    };
+    let Some(outcome) = r.outcome else {
+        return match kind {
+            Kind::Judged => "Never answered.".to_string(),
+            Kind::Session => "No session has been read against it yet.".to_string(),
+            _ => "Not read yet.".to_string(),
+        };
+    };
+    if kind == Kind::Judged {
+        let date = r.at.map(crate::clock::date).unwrap_or("an unknown date");
+        return format!(
+            "The agent answered on {date}: {}.",
+            quote(&clip(r.reply.unwrap_or_default(), 120))
+        );
+    }
+    if outcome == Outcome::Unreachable {
+        let reason = one_line(r.reason.unwrap_or("no reason given"));
+        return match kind {
+            Kind::Http => format!("GET {} did not answer ({reason}).", field("url")),
+            Kind::Session => "No previous session to read.".to_string(),
+            _ => format!(
+                "Could not read {} from this machine ({reason}).",
+                crate::spec::reads_phrase(kind, spec)
+            ),
+        };
+    }
+    let reply = r.reply.unwrap_or_default().trim();
+    let w = r.whereabouts;
+    let cause_said = |verb: &str| {
+        r.cause
+            .map(|(c, s)| format!(" Commit {c} ({}) {verb} it.", quote(s)))
+            .unwrap_or_default()
+    };
+    match kind {
+        Kind::Path => {
+            let path = field("path");
+            if outcome == Outcome::Found {
+                return format!("{path} exists{forbids}.");
+            }
+            if r.reason
+                .is_some_and(|why| why.contains("names a directory"))
+            {
+                return format!("{path} is a file, not a directory.");
+            }
+            let mut out = format!("{path} does not exist.");
+            if let Some(to) = w.and_then(|w| w.renamed_to.as_ref()) {
+                out.push_str(&format!(
+                    " {} renamed it to {}.",
+                    commit_phrase(&to.commit),
+                    to.path
+                ));
+            } else if let Some(c) = w.and_then(|w| w.deleted_in.as_ref()) {
+                out.push_str(&format!(" {} deleted it.", commit_phrase(c)));
+            } else if present {
+                out.push_str(&cause_said("removed"));
+            }
+            out
+        }
+        Kind::FileContains => {
+            let path = field("path");
+            let pattern = quote(&field("pattern"));
+            let glob = spec.glob();
+            let files =
+                glob.map(|g| format!("file in {} matching {g}", path.trim_end_matches('/')));
+            if outcome == Outcome::Missing {
+                return format!("{path} does not exist.{}", pattern_now(w));
+            }
+            if !reply.is_empty() {
+                let subject = match &files {
+                    Some(f) => format!("A {f}"),
+                    None => path.clone(),
+                };
+                let at = r.line.map(|l| format!(" at line {l}")).unwrap_or_default();
+                return if present {
+                    format!("{subject} contains {pattern}.")
+                } else {
+                    format!("{subject} contains {pattern}{at}, which the rule forbids.")
+                };
+            }
+            let lead = match (&files, present) {
+                (Some(f), _) => format!("No {f} contains {pattern}"),
+                (None, true) => format!("{path} no longer contains {pattern}"),
+                (None, false) => format!("{path} does not contain {pattern}"),
+            };
+            if !present {
+                return format!("{lead}.");
+            }
+            match w {
+                Some(w) if w.nowhere => format!("{lead}, and nothing in the repository does."),
+                Some(w) if !w.now_in.is_empty() => format!("{lead}.{}", pattern_now(Some(w))),
+                _ => format!("{lead}.{}", cause_said("changed")),
+            }
+        }
+        Kind::ConfigKey => {
+            let (path, key) = (field("path"), field("key"));
+            if outcome == Outcome::Found {
+                let value = clip(reply, 80);
+                return match spec.non_empty("equals") {
+                    Some(want) if want.trim() != reply && present => {
+                        format!("{path} sets {key} = {value}, not {want}.")
+                    }
+                    _ => format!("{path} sets {key} = {value}{forbids}."),
+                };
+            }
+            if !r.reason.is_some_and(|why| why.contains("key not present")) {
+                return format!("{path} does not exist.");
+            }
+            let mut out = format!("{path} has no {key}.");
+            if let Some(w) = w.filter(|w| !w.now_in.is_empty()) {
+                let files: Vec<String> = w.now_in.iter().map(|p| p.path.clone()).collect();
+                let verb = if files.len() == 1 { "sets" } else { "set" };
+                out.push_str(&format!(" {} {verb} it.", and_list(&files)));
+            }
+            out
+        }
+        Kind::GitHistory => {
+            let found = outcome == Outcome::Found && !reply.is_empty();
+            match (spec.non_empty("rev"), spec.non_empty("path")) {
+                (Some(rev), _) if found => format!("Commit {rev} is in this repository's history."),
+                (Some(rev), _) => format!("Commit {rev} is not in this checkout's history."),
+                (None, Some(path)) if found => format!("{path} has history in this repository."),
+                (None, Some(path)) => format!("{path} has no history in this checkout."),
+                (None, None) => "The history has nothing to say.".to_string(),
+            }
+        }
+        Kind::Port => {
+            let port = spec
+                .0
+                .get("port")
+                .map(|p| p.to_string())
+                .unwrap_or_default();
+            let place = match spec.host(Kind::Port) {
+                Some(h) if !crate::spec::is_loopback_host(&h) => format!("{h}:{port}"),
+                _ => port,
+            };
+            if reply == "open" {
+                format!("Something listens on {place}{forbids}.")
+            } else {
+                format!("Nothing listens on {place}.")
+            }
+        }
+        Kind::Http => {
+            let url = field("url");
+            let status = reply
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("status "))
+                .map(str::to_string);
+            let body = spec.non_empty("body_matches").map(|b| {
+                let met = reply
+                    .lines()
+                    .any(|l| l.starts_with("body_matches") && l.trim_end().ends_with(": yes"));
+                let with = if met { "with" } else { "without" };
+                format!(", {with} {} in the body", quote(b))
+            });
+            match status {
+                Some(code) => format!("GET {url} answered {code}{}.", body.unwrap_or_default()),
+                None => format!("GET {url} answered."),
+            }
+        }
+        Kind::Session => {
+            let why = crate::read::tool_log::reason(reply);
+            let why = why.trim().trim_end_matches('.');
+            if why.is_empty() {
+                "The previous session was read.".to_string()
+            } else {
+                format!("The previous session {why}.")
+            }
+        }
+        Kind::Judged => String::new(),
+    }
+}
+
+/// What crag has seen of a check it never saw hold, in words:
+/// [`Never::which`] for a housekeeping line, [`Never::short`] for a
+/// post-tool one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Never {
+    /// Nothing read yet.
+    Read,
+    Existed,
+    Contained,
+    HadKey,
+    Answered,
+    InHistory,
+    Held,
+    /// The latest reading could not look, for this reason.
+    Readable(String),
+}
+
+impl Never {
+    /// What an unproven check's latest reading says, from its kind and
+    /// reading.
+    pub fn of(kind: crate::spec::Kind, r: &Reading) -> Never {
+        use crate::spec::Kind;
+        let Some(outcome) = r.outcome else {
+            return Never::Read;
+        };
+        if outcome == Outcome::Unreachable {
+            return Never::Readable(one_line(r.reason.unwrap_or("no reason given")));
+        }
+        let missing = outcome == Outcome::Missing;
+        match kind {
+            Kind::Path => Never::Existed,
+            Kind::FileContains if missing => Never::Existed,
+            Kind::FileContains => Never::Contained,
+            Kind::ConfigKey if r.reason.is_some_and(|w| w.contains("key not present")) => {
+                Never::HadKey
+            }
+            Kind::ConfigKey if missing => Never::Existed,
+            Kind::Port | Kind::Http => Never::Answered,
+            Kind::GitHistory => Never::InHistory,
+            _ => Never::Held,
+        }
+    }
+
+    /// `which has never existed`.
+    pub fn which(&self) -> String {
+        match self {
+            Never::Read => "which crag has not read yet".into(),
+            Never::Existed => "which has never existed".into(),
+            Never::Contained => "which has never contained it".into(),
+            Never::HadKey => "which has never had that key".into(),
+            Never::Answered => "which has never answered".into(),
+            Never::InHistory => "which this checkout's history has never held".into(),
+            Never::Held => "which has never held".into(),
+            Never::Readable(why) => format!("which this machine cannot read ({why})"),
+        }
+    }
+
+    /// `never found`.
+    pub fn short(&self) -> String {
+        match self {
+            Never::Read => "never read".into(),
+            Never::Existed | Never::HadKey | Never::InHistory => "never found".into(),
+            Never::Contained => "never matched".into(),
+            Never::Answered => "never answered".into(),
+            Never::Held => "never held".into(),
+            Never::Readable(_) => "unreadable here".into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod observed_tests {
+    use super::*;
+    use crate::read::whereabouts::{CommitRef, Place, Renamed, Whereabouts};
+    use crate::spec::{Kind, Spec};
+
+    fn spec(v: serde_json::Value) -> Spec {
+        Spec(v)
+    }
+    fn found(reply: &str) -> Reading<'_> {
+        Reading {
+            outcome: Some(Outcome::Found),
+            reply: Some(reply),
+            ..Reading::default()
+        }
+    }
+    fn missing(reason: &str) -> Reading<'_> {
+        Reading {
+            outcome: Some(Outcome::Missing),
+            reason: Some(reason),
+            ..Reading::default()
+        }
+    }
+    fn commit(c: &str, date: &str, subject: &str) -> CommitRef {
+        CommitRef {
+            commit: c.into(),
+            date: date.into(),
+            subject: subject.into(),
+        }
+    }
+
+    #[test]
+    fn a_path_says_it_exists_or_where_it_went() {
+        let s = spec(serde_json::json!({"path": "src/index.ts"}));
+        let main = spec(serde_json::json!({"path": "src/main.ts"}));
+        assert_eq!(
+            observed(Kind::Path, &main, &found("file")),
+            "src/main.ts exists."
+        );
+        let renamed = Whereabouts {
+            renamed_to: Some(Renamed {
+                path: "src/main.ts".into(),
+                commit: commit("a41f2c9", "2026-06-18", "move the entry point to main.ts"),
+            }),
+            ..Whereabouts::default()
+        };
+        let r = Reading {
+            whereabouts: Some(&renamed),
+            ..missing("no such file or directory")
+        };
+        assert_eq!(
+            observed(Kind::Path, &s, &r),
+            "src/index.ts does not exist. Commit a41f2c9 (2026-06-18, \"move the entry \
+             point to main.ts\") renamed it to src/main.ts."
+        );
+        let deleted = Whereabouts {
+            deleted_in: Some(commit("a41f2c9", "2026-06-18", "drop the old entry")),
+            ..Whereabouts::default()
+        };
+        let r = Reading {
+            whereabouts: Some(&deleted),
+            ..missing("no such file or directory")
+        };
+        assert_eq!(
+            observed(Kind::Path, &s, &r),
+            "src/index.ts does not exist. Commit a41f2c9 (2026-06-18, \"drop the old \
+             entry\") deleted it."
+        );
+        assert_eq!(
+            observed(Kind::Path, &s, &missing("no such file or directory")),
+            "src/index.ts does not exist."
+        );
+        let forbidden = spec(serde_json::json!({"path": "pages/api/", "expect": "absent"}));
+        assert_eq!(
+            observed(Kind::Path, &forbidden, &found("directory")),
+            "pages/api/ exists, which the rule forbids."
+        );
+    }
+
+    #[test]
+    fn a_pattern_says_where_it_is_or_that_nothing_holds_it() {
+        let s =
+            spec(serde_json::json!({"path": "crates/crag/src/hook.rs", "pattern": "hook failed"}));
+        assert_eq!(
+            observed(Kind::FileContains, &s, &found("// hook failed")),
+            "crates/crag/src/hook.rs contains \"hook failed\"."
+        );
+        let moved = Whereabouts {
+            now_in: vec![Place {
+                path: "crates/crag/src/main.rs".into(),
+                line: Some(41),
+            }],
+            ..Whereabouts::default()
+        };
+        let r = Reading {
+            whereabouts: Some(&moved),
+            ..found("")
+        };
+        assert_eq!(
+            observed(Kind::FileContains, &s, &r),
+            "crates/crag/src/hook.rs no longer contains \"hook failed\". The pattern is now \
+             in crates/crag/src/main.rs:41."
+        );
+        let nowhere = Whereabouts {
+            nowhere: true,
+            ..Whereabouts::default()
+        };
+        let r = Reading {
+            whereabouts: Some(&nowhere),
+            ..found("")
+        };
+        assert_eq!(
+            observed(Kind::FileContains, &s, &r),
+            "crates/crag/src/hook.rs no longer contains \"hook failed\", and nothing in the \
+             repository does."
+        );
+        let quoted = spec(
+            serde_json::json!({"path": "crates/crag/Cargo.toml", "pattern": "panic = \"unwind\""}),
+        );
+        assert_eq!(
+            observed(Kind::FileContains, &quoted, &found("panic = \"unwind\"")),
+            "crates/crag/Cargo.toml contains \"panic = \\\"unwind\\\"\"."
+        );
+        let forbidden = spec(
+            serde_json::json!({"path": "crates/x.rs", "pattern": "unwrap()", "expect": "absent"}),
+        );
+        let r = Reading {
+            line: Some(12),
+            ..found("x.unwrap()")
+        };
+        assert_eq!(
+            observed(Kind::FileContains, &forbidden, &r),
+            "crates/x.rs contains \"unwrap()\" at line 12, which the rule forbids."
+        );
+        let glob =
+            spec(serde_json::json!({"path": "crates", "pattern": "panic", "glob": "**/*.rs"}));
+        assert_eq!(
+            observed(Kind::FileContains, &glob, &found("")),
+            "No file in crates matching **/*.rs contains \"panic\"."
+        );
+    }
+
+    #[test]
+    fn a_key_says_its_value_or_who_sets_it_now() {
+        let s = spec(serde_json::json!({"path": "settings.toml", "key": "server.port"}));
+        assert_eq!(
+            observed(Kind::ConfigKey, &s, &found("8786")),
+            "settings.toml sets server.port = 8786."
+        );
+        assert_eq!(
+            observed(Kind::ConfigKey, &s, &missing("key not present")),
+            "settings.toml has no server.port."
+        );
+        let elsewhere = Whereabouts {
+            now_in: vec![Place {
+                path: "config.yaml".into(),
+                line: None,
+            }],
+            ..Whereabouts::default()
+        };
+        let r = Reading {
+            whereabouts: Some(&elsewhere),
+            ..missing("key not present")
+        };
+        assert_eq!(
+            observed(Kind::ConfigKey, &s, &r),
+            "settings.toml has no server.port. config.yaml sets it."
+        );
+    }
+
+    #[test]
+    fn history_ports_urls_sessions_and_answers_each_say_one_sentence() {
+        let rev = spec(serde_json::json!({"rev": "a41f2c9"}));
+        assert_eq!(
+            observed(Kind::GitHistory, &rev, &found("a41f2c9 move")),
+            "Commit a41f2c9 is in this repository's history."
+        );
+        assert_eq!(
+            observed(Kind::GitHistory, &rev, &missing("rev/path not found")),
+            "Commit a41f2c9 is not in this checkout's history."
+        );
+        let port = spec(serde_json::json!({"host": "127.0.0.1", "port": 8786}));
+        assert_eq!(
+            observed(Kind::Port, &port, &found("open")),
+            "Something listens on 8786."
+        );
+        assert_eq!(
+            observed(Kind::Port, &port, &found("closed")),
+            "Nothing listens on 8786."
+        );
+        let http = spec(serde_json::json!({"url": "http://127.0.0.1:8786/health"}));
+        assert_eq!(
+            observed(Kind::Http, &http, &found("status 200\nbody: ok")),
+            "GET http://127.0.0.1:8786/health answered 200."
+        );
+        let down = Reading {
+            outcome: Some(Outcome::Unreachable),
+            reason: Some("connection refused"),
+            ..Reading::default()
+        };
+        assert_eq!(
+            observed(Kind::Http, &http, &down),
+            "GET http://127.0.0.1:8786/health did not answer (connection refused)."
+        );
+        let never = spec(serde_json::json!({"rule": "never", "call": {"tool": "Bash"}}));
+        assert_eq!(
+            observed(
+                Kind::Session,
+                &never,
+                &found("violated\nran `rm -rf build` at 22:14")
+            ),
+            "The previous session ran `rm -rf build` at 22:14."
+        );
+        let precedes = spec(serde_json::json!({"rule": "precedes"}));
+        assert_eq!(
+            observed(
+                Kind::Session,
+                &precedes,
+                &found("holds\nran `cargo test` before `git commit`")
+            ),
+            "The previous session ran `cargo test` before `git commit`."
+        );
+        let judged = spec(serde_json::json!({}));
+        let answered = Reading {
+            at: Some("2026-09-30T08:00:00+00:00"),
+            ..found("the review is done")
+        };
+        assert_eq!(
+            observed(Kind::Judged, &judged, &answered),
+            "The agent answered on 2026-09-30: \"the review is done\"."
+        );
+        assert_eq!(
+            observed(Kind::Judged, &judged, &Reading::default()),
+            "Never answered."
+        );
+        let file = spec(serde_json::json!({"path": "src/x.rs"}));
+        let cannot = Reading {
+            outcome: Some(Outcome::Unreachable),
+            reason: Some("relative path and no project root on this device"),
+            ..Reading::default()
+        };
+        assert_eq!(
+            observed(Kind::Path, &file, &cannot),
+            "Could not read src/x.rs from this machine (relative path and no project root \
+             on this device)."
+        );
+    }
+
+    #[test]
+    fn a_long_answer_is_clipped_to_one_line() {
+        let long = "word ".repeat(60);
+        let r = Reading {
+            at: Some("2026-09-30T08:00:00+00:00"),
+            ..found(&long)
+        };
+        let said = observed(Kind::Judged, &spec(serde_json::json!({})), &r);
+        assert!(said.ends_with("...\"."), "{said}");
+        assert!(!said.contains('\n'));
+    }
+
+    #[test]
+    fn a_statement_is_labelled_by_its_word_and_a_note_by_its_statements() {
+        use Label::*;
+        assert_eq!(label(Verdict::Holds, None), Verified);
+        let part = Covers {
+            whole: false,
+            gap: Some("that the app loads it".into()),
+        };
+        assert_eq!(label(Verdict::Holds, Some(&part)), PartlyVerified);
+        assert_eq!(label(Verdict::Stale, None), OutOfDate);
+        assert_eq!(label(Verdict::Violated, None), OutOfDate);
+        assert_eq!(label(Verdict::Unproven, None).as_str(), "unproven");
+        assert_eq!(note_standing(&[Verified, Verified], false), "verified");
+        assert_eq!(
+            note_standing(&[Verified, Unproven], false),
+            "partly verified"
+        );
+        assert_eq!(note_standing(&[PartlyVerified], false), "partly verified");
+        assert_eq!(note_standing(&[Verified, OutOfDate], false), "out of date");
+        assert_eq!(note_standing(&[Unproven, Unanswered], false), "unverified");
+        assert_eq!(note_standing(&[], false), "unverified");
+        assert_eq!(note_standing(&[Verified], true), "historical");
+    }
+
+    #[test]
+    fn a_count_is_a_number_and_a_real_plural() {
+        assert_eq!(plural(1, "file"), "1 file");
+        assert_eq!(plural(4, "file"), "4 files");
+        assert_eq!(plural(0, "commit"), "0 commits");
+        assert_eq!(plural(2, "repository"), "2 repositories");
+        assert_eq!(plural(3, "match"), "3 matches");
+        assert_eq!(plural(2, "day"), "2 days");
+    }
+
+    #[test]
+    fn what_crag_never_saw_is_said_two_ways() {
+        let n = Never::of(Kind::Path, &missing("no such file or directory"));
+        assert_eq!(n.which(), "which has never existed");
+        assert_eq!(n.short(), "never found");
+        let n = Never::of(Kind::FileContains, &found(""));
+        assert_eq!(n.which(), "which has never contained it");
+        assert_eq!(
+            Never::of(Kind::Port, &found("closed")).which(),
+            "which has never answered"
+        );
+        assert_eq!(Never::of(Kind::Path, &Reading::default()), Never::Read);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,7 +1184,7 @@ mod tests {
             verdict(
                 k,
                 &s,
-                Some(&found("violated\n1 call(s) matching push --force")),
+                Some(&found("violated\nran `git push --force`")),
                 None
             ),
             Verdict::Violated

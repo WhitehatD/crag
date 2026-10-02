@@ -20,6 +20,7 @@ pub mod glob;
 pub mod past;
 pub mod redact;
 pub mod tool_log;
+pub mod whereabouts;
 
 use crate::read::file::{line_match_reply, split_lines, MAX_MATCH_LINES};
 use crate::read::redact::{scrub, scrub_capped};

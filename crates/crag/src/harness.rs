@@ -58,7 +58,10 @@ pub enum McpFormat {
 pub enum Reply {
     /// Plain text, appended as context.
     Text,
-    /// Claude Code's session-start envelope.
+    /// `{"hookSpecificOutput":{"hookEventName":<the event's key>,
+    /// "additionalContext":…}}`: Claude Code's envelope at session start and
+    /// after a tool, and Codex's after a tool. After a tool it is the only
+    /// shape that reaches the model; plain stdout there is transcript-only.
     HookSpecificOutput,
     /// A JSON object with `continue` and `additional_context`. Cursor PARSES
     /// stdout, so plain text there surfaces as a parse error, not as context.
@@ -103,9 +106,20 @@ pub struct Dialect {
     /// order. `None` where a harness has no equivalent — an absence crag
     /// records rather than papers over.
     pub event_keys: [Option<&'static str>; 4],
-    /// How stdout is read at session-start, and everywhere else.
+    /// How stdout is read at session-start, after a tool, and at the other
+    /// two moments.
     pub reply_at_start: Reply,
+    pub reply_after_tool: Reply,
     pub reply_elsewhere: Reply,
+    /// Whether what a post-tool hook prints reaches the model at all. Where
+    /// it does not, crag puts nothing there but its failure line.
+    pub tool_context: bool,
+    /// The seconds each moment's hook is given before the harness kills it,
+    /// in [`Event::ALL`] order, written into every entry crag installs. The
+    /// hook's own request to the daemon waits two thirds of it
+    /// ([`Event::wait_for`]), so a slow daemon is a failure line the agent
+    /// reads, never a hook the harness killed mid-sentence.
+    pub timeouts: [u64; 4],
     /// Payload fields, in priority order, dotted for one level of nesting.
     /// These ARE the payload contract: what crag believes this harness sends.
     pub session_id_at: &'static [&'static str],
@@ -184,7 +198,10 @@ impl Harness {
                     Some("SessionEnd"),
                 ],
                 reply_at_start: Reply::HookSpecificOutput,
+                reply_after_tool: Reply::HookSpecificOutput,
                 reply_elsewhere: Reply::Text,
+                tool_context: true,
+                timeouts: [15, 8, 5, 10],
                 session_id_at: &["session_id"],
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path"],
@@ -231,7 +248,13 @@ impl Harness {
                     Some("SessionEnd"),
                 ],
                 reply_at_start: Reply::Text,
+                // Codex ignores plain stdout after a tool; the envelope's
+                // `additionalContext` is added as developer context.
+                reply_after_tool: Reply::HookSpecificOutput,
                 reply_elsewhere: Reply::Text,
+                tool_context: true,
+                // Codex caps a SessionEnd hook at 3 seconds.
+                timeouts: [15, 8, 5, 3],
                 session_id_at: &["session_id", "conversation_id"],
                 cwd_at: &["cwd"],
                 // Codex edits through `apply_patch`, whose patch text rides
@@ -274,7 +297,11 @@ impl Harness {
                     Some("sessionEnd"),
                 ],
                 reply_at_start: Reply::ContinueObject,
+                reply_after_tool: Reply::ContinueObject,
                 reply_elsewhere: Reply::ContinueObject,
+                // afterFileEdit has no output that reaches the model.
+                tool_context: false,
+                timeouts: [15, 8, 5, 10],
                 session_id_at: &["conversation_id", "session_id"],
                 // Cursor has no cwd: it reports the workspace roots instead,
                 // and the first is the one the session is anchored to.
@@ -355,6 +382,22 @@ impl Event {
 
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|e| e.as_str() == s)
+    }
+
+    /// The moment as a sentence names it: `session start`, `post tool`.
+    pub fn words(self) -> String {
+        self.as_str().replace('-', " ")
+    }
+
+    /// The seconds one harness gives this moment's hook.
+    pub fn timeout_for(self, harness: Harness) -> u64 {
+        harness.dialect().timeouts[self.slot()]
+    }
+
+    /// How long this moment's hook waits on the daemon: two thirds of what
+    /// the harness gives it, so the hook always outlives its own request.
+    pub fn wait_for(self, harness: Harness) -> std::time::Duration {
+        std::time::Duration::from_secs(self.timeout_for(harness) * 2 / 3)
     }
 
     /// This event's position in `Dialect::event_keys`.
@@ -575,10 +618,10 @@ pub fn render_context(harness: Harness, event: Event, context: &str) -> String {
         return String::new();
     }
     let d = harness.dialect();
-    let reply = if event == Event::SessionStart {
-        d.reply_at_start
-    } else {
-        d.reply_elsewhere
+    let reply = match event {
+        Event::SessionStart => d.reply_at_start,
+        Event::PostTool => d.reply_after_tool,
+        _ => d.reply_elsewhere,
     };
     match reply {
         // Plain text on stdout, appended as context. The JSON envelope is only
@@ -587,7 +630,7 @@ pub fn render_context(harness: Harness, event: Event, context: &str) -> String {
         Reply::Text => context.to_string(),
         Reply::HookSpecificOutput => json!({
             "hookSpecificOutput": {
-                "hookEventName": "SessionStart",
+                "hookEventName": event.key_for(harness).unwrap_or("SessionStart"),
                 "additionalContext": context,
             }
         })
@@ -623,6 +666,7 @@ fn command_path(exe: &str) -> String {
 fn entry_for(harness: Harness, exe: &str, event: Event) -> Option<(String, Value)> {
     let key = event.key_for(harness)?;
     let command = format!("{} hook {}", command_path(exe), event.as_str());
+    let timeout = event.timeout_for(harness);
     Some(match harness.dialect().shape {
         // Nested: groups, each with a hooks array. A `matcher` names WHICH
         // TOOL, so it belongs on the one moment that has a tool — and only
@@ -632,14 +676,19 @@ fn entry_for(harness: Harness, exe: &str, event: Event) -> Option<(String, Value
         // tool-less moments left them installed and never dispatched.
         Shape::Matcher if event == Event::PostTool => (
             key.to_string(),
-            json!({ "matcher": "*", "hooks": [{ "type": "command", "command": command }] }),
+            json!({ "matcher": "*", "hooks": [
+                { "type": "command", "command": command, "timeout": timeout }
+            ] }),
         ),
         Shape::Matcher => (
             key.to_string(),
-            json!({ "hooks": [{ "type": "command", "command": command }] }),
+            json!({ "hooks": [{ "type": "command", "command": command, "timeout": timeout }] }),
         ),
         // Flat: the event maps straight to a list of entries.
-        Shape::Flat => (key.to_string(), json!({ "command": command })),
+        Shape::Flat => (
+            key.to_string(),
+            json!({ "command": command, "timeout": timeout }),
+        ),
     })
 }
 
@@ -1334,10 +1383,10 @@ mod tests {
             let d = h.dialect();
             for e in Event::ALL {
                 let out = render_context(h, e, "hello");
-                let reply = if e == Event::SessionStart {
-                    d.reply_at_start
-                } else {
-                    d.reply_elsewhere
+                let reply = match e {
+                    Event::SessionStart => d.reply_at_start,
+                    Event::PostTool => d.reply_after_tool,
+                    _ => d.reply_elsewhere,
                 };
                 match reply {
                     Reply::Text => assert_eq!(out, "hello", "{} {}", d.name, e.as_str()),
@@ -1643,10 +1692,58 @@ mod tests {
             "remembered"
         );
 
+        // After a tool, Claude Code and Codex read only the envelope, named
+        // for the event; plain stdout there never reaches the model.
+        for h in [Harness::ClaudeCode, Harness::Codex] {
+            let after = render_context(h, Event::PostTool, "touched");
+            let v: Value = serde_json::from_str(&after).unwrap();
+            assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+            assert_eq!(v["hookSpecificOutput"]["additionalContext"], "touched");
+        }
+
         // Nothing to say means nothing printed, in every dialect.
         for h in Harness::ALL {
             assert_eq!(render_context(h, Event::Prompt, ""), "");
         }
+    }
+
+    #[test]
+    fn every_installed_entry_carries_its_moments_timeout_and_the_hook_waits_less() {
+        // What `crag init` writes, per harness: every moment, each with the
+        // seconds the harness gives it. The hook's own wait on the daemon is
+        // below it, so the harness never kills a hook mid-answer.
+        for h in Harness::ALL {
+            let home = tmphome(&format!("timeouts-{}", h.name()));
+            install(h, &home, "/bin/crag").unwrap();
+            let v: Value =
+                serde_json::from_str(&std::fs::read_to_string(h.config_path(&home)).unwrap())
+                    .unwrap();
+            for e in Event::ALL {
+                let key = e.key_for(h).unwrap();
+                let entry = &v["hooks"][key][0];
+                let hook = match h.dialect().shape {
+                    Shape::Matcher => &entry["hooks"][0],
+                    Shape::Flat => entry,
+                };
+                assert_eq!(
+                    hook["command"],
+                    format!("/bin/crag hook {}", e.as_str()),
+                    "{} {key}",
+                    h.name()
+                );
+                let want = match (h, e) {
+                    (_, Event::SessionStart) => 15,
+                    (_, Event::Prompt) => 8,
+                    (_, Event::PostTool) => 5,
+                    (Harness::Codex, Event::SessionEnd) => 3,
+                    (_, Event::SessionEnd) => 10,
+                };
+                assert_eq!(hook["timeout"], want, "{} {key}", h.name());
+                assert!(e.wait_for(h).as_secs() < want, "{} {key}", h.name());
+            }
+            let _ = std::fs::remove_dir_all(&home);
+        }
+        assert_eq!(Event::Prompt.wait_for(Harness::ClaudeCode).as_secs(), 5);
     }
 
     #[test]

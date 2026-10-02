@@ -270,8 +270,8 @@ pub fn record_result(
         "INSERT INTO check_results
            (check_lane_id, seq, outcome, reply, state, grade, receipt_json,
             world_commit, world_dirty, session_id, harness, answering_model,
-            ran_at, duration_ms, locations_json, holds)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            ran_at, duration_ms, locations_json, holds, whereabouts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             lane_id,
             seq,
@@ -289,6 +289,7 @@ pub fn record_result(
             result.duration_ms as i64,
             locations_json,
             result.holds.map(i64::from),
+            result.whereabouts.as_ref().and_then(|w| w.to_json()),
         ],
     )?;
 

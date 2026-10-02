@@ -416,7 +416,11 @@ fn uninstall_all() -> Result<()> {
             Ok(0) => {}
             Ok(n) => {
                 removed += n;
-                println!("  {:<12} removed {n} hook(s)", h.name());
+                println!(
+                    "  {:<12} removed {}",
+                    h.name(),
+                    crag_core::verdict::plural(n, "hook")
+                );
             }
             Err(e) => println!("  {:<12} SKIPPED: {e}", h.name()),
         }

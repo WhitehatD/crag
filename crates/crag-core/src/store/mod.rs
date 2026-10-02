@@ -146,6 +146,59 @@ pub struct Latest {
     /// ([`crate::reply::CheckResult::gist`]); `None` for an answer the agent
     /// gave and for a row whose outcome no longer parses.
     pub found: Option<String>,
+    /// The reader's reason, as its receipt kept it; `None` when empty.
+    pub reason: Option<String>,
+    /// The line of the first match, for a reading that kept locations.
+    pub line: Option<usize>,
+    /// Where the target went, for a failing file reading that looked
+    /// ([`crate::read::whereabouts`]).
+    pub whereabouts: Option<crate::read::whereabouts::Whereabouts>,
+}
+
+impl Latest {
+    /// This reading as [`crate::verdict::observed`] reads it, with the
+    /// commit a stale claim stopped holding across when one is known.
+    pub fn reading<'a>(&'a self, cause: Option<(&'a str, &'a str)>) -> crate::verdict::Reading<'a> {
+        crate::verdict::Reading {
+            outcome: Some(self.outcome),
+            reply: self.reply.as_deref(),
+            reason: self.reason.as_deref(),
+            line: self.line,
+            at: Some(&self.ran_at),
+            whereabouts: self.whereabouts.as_ref(),
+            cause,
+        }
+    }
+}
+
+/// What was seen of `check` in `latest`, in one sentence
+/// ([`crate::verdict::observed`]); `Never answered.` / `Not read yet.` with
+/// no reading.
+pub fn observed_of(check: &Check, latest: Option<&Latest>, cause: Option<(&str, &str)>) -> String {
+    let reading = latest.map(|l| l.reading(cause)).unwrap_or_default();
+    crate::verdict::observed(check.kind, &check.spec, &reading)
+}
+
+/// The first line a stored `locations_json` names.
+fn first_line(locations_json: Option<&str>) -> Option<usize> {
+    let v: serde_json::Value = serde_json::from_str(locations_json?).ok()?;
+    v.as_array()?
+        .first()?
+        .get("line")?
+        .as_u64()
+        .map(|l| l as usize)
+}
+
+/// One past reading of a check, as `recall(check_id)` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RecentReading {
+    pub at: String,
+    /// The device whose lane the reading is in.
+    pub lane: String,
+    /// `measured` (crag read it) or `reported` (the agent answered).
+    pub grade: String,
+    pub outcome: String,
+    pub found: Option<String>,
 }
 
 /// The `checks` columns a [`Check`] is read from, in [`CheckRow::read`]'s order.
@@ -205,7 +258,8 @@ fn delivery_sql() -> String {
 fn checks_with_latest(columns: &str, joins: &str, predicate: &str, order: &str) -> String {
     format!(
         "SELECT {CHECK_COLUMNS_OF_C},
-                l.id, r.state, r.reply, r.ran_at, r.outcome, r.receipt_json, r.holds{columns}
+                l.id, r.state, r.reply, r.ran_at, r.outcome, r.receipt_json, r.holds,
+                r.whereabouts, r.locations_json{columns}
            FROM checks c
            LEFT JOIN check_lanes l
              ON l.id = COALESCE(
@@ -234,6 +288,13 @@ fn delivery_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Delivery>> {
     let outcome: Option<String> = r.get(CheckRow::WIDTH + 4)?;
     let receipt: Option<String> = r.get(CheckRow::WIDTH + 5)?;
     let holds: Option<bool> = r.get(CheckRow::WIDTH + 6)?;
+    let whereabouts: Option<String> = r.get(CheckRow::WIDTH + 7)?;
+    let locations: Option<String> = r.get(CheckRow::WIDTH + 8)?;
+    let reason = receipt
+        .as_deref()
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+        .and_then(|v| v["reason"].as_str().map(str::to_string))
+        .filter(|r| !r.is_empty());
     // A row whose outcome no longer parses is shown as no reading rather
     // than guessed at.
     let latest = match (outcome.as_deref().and_then(Outcome::parse), ran_at) {
@@ -244,6 +305,11 @@ fn delivery_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Delivery>> {
             reply,
             holds,
             ran_at,
+            reason,
+            line: first_line(locations.as_deref()),
+            whereabouts: whereabouts
+                .as_deref()
+                .and_then(crate::read::whereabouts::Whereabouts::parse),
         }),
         _ => None,
     };
@@ -255,7 +321,7 @@ fn delivery_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Delivery>> {
 }
 
 /// How many columns [`delivery_row`] reads.
-const DELIVERY_WIDTH: usize = CheckRow::WIDTH + 7;
+const DELIVERY_WIDTH: usize = CheckRow::WIDTH + 9;
 
 /// A check a session start may list to prove or kill ([`Store::sweep`]).
 #[derive(Debug, Clone)]
@@ -292,6 +358,7 @@ fn stored_gist(
         locations: None,
         holds: None,
         malformed: false,
+        whereabouts: None,
     };
     Some(result.gist(check.kind, &check.spec))
 }
@@ -653,6 +720,100 @@ impl Store {
         }))
     }
 
+    /// The whereabouts the latest reading of `check_id` on any device kept,
+    /// when it kept any: what a failing reading at the same HEAD reuses
+    /// instead of searching again.
+    pub fn last_whereabouts(&self, check_id: i64) -> Option<crate::read::whereabouts::Whereabouts> {
+        self.conn
+            .query_row(
+                "SELECT r.whereabouts FROM check_results r
+                   JOIN check_lanes l ON l.id = r.check_lane_id
+                  WHERE l.check_id = ?1
+                  ORDER BY r.id DESC LIMIT 1",
+                [check_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(crate::read::whereabouts::Whereabouts::parse)
+    }
+
+    /// The last `n` readings of a check on every device, newest first.
+    pub fn recent_readings(&self, check: &Check, n: usize) -> Result<Vec<RecentReading>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.ran_at, l.device_id, r.grade, r.outcome, r.reply, r.receipt_json
+               FROM check_results r JOIN check_lanes l ON l.id = r.check_lane_id
+              WHERE l.check_id = ?1
+              ORDER BY r.ran_at DESC, r.id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![check.id, n as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (at, lane, grade, outcome, reply, receipt) = row?;
+            let found = stored_gist(check, Some(&outcome), &reply, receipt.as_deref());
+            out.push(RecentReading {
+                at,
+                lane,
+                grade,
+                outcome,
+                found,
+            });
+        }
+        Ok(out)
+    }
+
+    /// When crag first saw the check hold: the oldest reading crag took
+    /// itself that gives the verdict `holds`. `None` for a check trusted
+    /// from birth (a prohibition, a judged question) or never seen to hold.
+    pub fn trusted_since(&self, check: &Check) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.outcome, r.reply, r.state, r.ran_at, r.holds
+               FROM check_results r JOIN check_lanes l ON l.id = r.check_lane_id
+              WHERE l.check_id = ?1 AND r.grade = 'measured'
+              ORDER BY r.ran_at, r.id LIMIT 1000",
+        )?;
+        let rows = stmt.query_map([check.id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<bool>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (outcome, reply, state, ran_at, holds) = row?;
+            let Some(outcome) = Outcome::parse(&outcome) else {
+                continue;
+            };
+            let reading = PreviousResult {
+                outcome,
+                reply,
+                holds,
+            };
+            let verdict = crate::verdict::verdict(
+                check.kind,
+                &check.spec,
+                Some(&reading),
+                State::parse(&state),
+            );
+            if verdict == crate::verdict::Verdict::Holds {
+                return Ok(Some(ran_at));
+            }
+        }
+        Ok(None)
+    }
+
     /// Count of every result ever recorded in a lane.
     pub fn result_count(&self, lane_id: i64) -> Result<i64> {
         Ok(self.conn.query_row(
@@ -800,6 +961,7 @@ fn msys_to_native(s: &str) -> String {
 /// working directory the engine actually saw for that project. Both are
 /// device-local by construction — a root is never stored in the shared ledger,
 /// because "where this project lives" is true of one machine and nowhere else.
+#[derive(Clone)]
 pub struct DeviceRoots {
     overrides: std::collections::HashMap<String, String>,
 }

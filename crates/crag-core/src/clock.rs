@@ -1,0 +1,103 @@
+//! The local clock, for the few places crag tells a person what time it is.
+//!
+//! The ledger stores UTC ([`crate::store::record::utcnow_iso`]); a reader
+//! reads its own wall clock. A hook says when it checked, and a session rule
+//! says when a call was made, in local time to the minute. Where this
+//! device's offset cannot be found (some platforms refuse it inside a
+//! multi-threaded process) the time is UTC and says so with a trailing `UTC`.
+
+use time::{OffsetDateTime, UtcOffset};
+
+/// Seconds since the epoch of a timestamp as crag writes them
+/// (`2026-09-22T21:33:28.000000+00:00`); `None` when it does not parse.
+pub fn unix_seconds(iso: &str) -> Option<i64> {
+    let date = iso.get(0..10)?;
+    let time = iso.get(11..19)?;
+    let mut d = date.split('-').map(|p| p.parse::<i64>());
+    let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
+    let mut t = time.split(':').map(|p| p.parse::<i64>());
+    let (hh, mm, ss) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// The instant in this device's offset, and whether that offset is known.
+fn local(at: OffsetDateTime) -> (OffsetDateTime, bool) {
+    match UtcOffset::local_offset_at(at) {
+        Ok(offset) => (at.to_offset(offset), true),
+        Err(_) => (at, false),
+    }
+}
+
+fn minute(at: OffsetDateTime) -> String {
+    let (t, known) = local(at);
+    let utc = if known { "" } else { " UTC" };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}{utc}",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute()
+    )
+}
+
+/// Now, local, to the minute: `2026-10-02 14:03`.
+pub fn now_minute() -> String {
+    minute(OffsetDateTime::now_utc())
+}
+
+/// A stored UTC timestamp, local, to the minute; the stored text's first 16
+/// characters when it does not parse.
+pub fn local_minute(iso: &str) -> String {
+    unix_seconds(iso)
+        .and_then(|s| OffsetDateTime::from_unix_timestamp(s).ok())
+        .map(minute)
+        .unwrap_or_else(|| iso.chars().take(16).collect::<String>().replace('T', " "))
+}
+
+/// A stored UTC timestamp's local clock time: `22:14`.
+pub fn local_clock(iso: &str) -> String {
+    let m = local_minute(iso);
+    m.split_once(' ').map_or(m.clone(), |(_, t)| t.to_string())
+}
+
+/// The date of a stored timestamp, as stored: `2026-09-30`.
+pub fn date(iso: &str) -> &str {
+    iso.get(0..10).unwrap_or(iso)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_timestamp_reads_back_as_seconds() {
+        assert_eq!(unix_seconds("1970-01-01T00:00:00+00:00"), Some(0));
+        assert_eq!(
+            unix_seconds("2026-10-02T14:03:59.123456+00:00"),
+            Some(1_790_949_839)
+        );
+        assert_eq!(unix_seconds("not a time"), None);
+    }
+
+    #[test]
+    fn a_minute_has_a_date_a_space_and_a_clock() {
+        let m = local_minute("2026-10-02T14:03:59.000000+00:00");
+        assert_eq!(
+            m.len(),
+            "2026-10-02 14:03".len() + m.ends_with(" UTC") as usize * 4
+        );
+        assert_eq!(&m[4..5], "-");
+        assert_eq!(&m[10..11], " ");
+        assert_eq!(local_minute("garbage"), "garbage");
+        assert_eq!(date("2026-09-30T08:00:00+00:00"), "2026-09-30");
+    }
+}

@@ -115,7 +115,28 @@ pub fn ask(resolver: &CachedRoots<'_>, check: &Check) -> Option<CheckResult> {
     let ctx = ExecContext {
         resolve_root: resolver,
     };
-    read::read(check.kind, &check.spec, &ctx)
+    let mut result = read::read(check.kind, &check.spec, &ctx)?;
+    result.whereabouts = whereabouts(resolver, check.kind, &check.spec, &result, || {
+        resolver.store.last_whereabouts(check.id)
+    });
+    Some(result)
+}
+
+/// Where the target of a failing file reading went
+/// ([`crate::read::whereabouts::of_reading`]), resolving a relative path
+/// under the check's project root on this device.
+fn whereabouts(
+    resolver: &CachedRoots<'_>,
+    kind: crate::spec::Kind,
+    spec: &crate::spec::Spec,
+    result: &CheckResult,
+    previous: impl FnOnce() -> Option<crate::read::whereabouts::Whereabouts>,
+) -> Option<crate::read::whereabouts::Whereabouts> {
+    if !crate::read::whereabouts::wanted(kind, spec, result) {
+        return None;
+    }
+    let root = spec.project().and_then(|p| resolver.root_for(p));
+    crate::read::whereabouts::of_reading(kind, spec, result, root.as_deref(), previous)
 }
 
 /// The birth read of a check about to be admitted: `spec` as it will be
@@ -148,7 +169,11 @@ pub fn birth(
             Some(e) => format!("{}: {} ({e})", r.receipt, r.reason),
             None => format!("{}: {}", r.receipt, r.reason),
         }),
-        reading => Ok(reading),
+        Some(mut r) => {
+            r.whereabouts = whereabouts(resolver, kind, spec, &r, || None);
+            Ok(Some(r))
+        }
+        None => Ok(None),
     }
 }
 
@@ -264,6 +289,23 @@ pub struct Standing {
     /// `command`; `None` for every other check.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// The statement the check verifies ([`crate::verdict::statement_text`]).
+    pub statement: String,
+    /// What was seen, in one sentence ([`crate::verdict::observed`]).
+    pub observed: String,
+    /// What the check reads, mechanically ([`crate::spec::read_of`]).
+    pub reads: String,
+    /// The check is crag's to read and is shown with a reading older than
+    /// this delivery, which `ran_at` dates: another host's (read on the
+    /// remote sweep's cadence), a session rule's (answered at a session's
+    /// start or end), or a local read the delivery's budget ran out before.
+    pub late: bool,
+    /// Where the target of a failing file reading went.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whereabouts: Option<crate::read::whereabouts::Whereabouts>,
+    /// How much of its statement the check covers; `None` on this branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub covers: Option<crate::verdict::Covers>,
 }
 
 /// A commit a claim stopped holding across.
@@ -300,9 +342,15 @@ pub fn deliver_checks(
     source_id: i64,
     session: &Session,
 ) -> Result<Vec<Standing>> {
-    deliver(store, resolver, device, source_id, |d, result| {
-        record(conn, device, &d.check, result, session)
-    })
+    deliver(
+        store,
+        resolver,
+        device,
+        source_id,
+        None,
+        None,
+        |d, result| record(conn, device, &d.check, result, session),
+    )
 }
 
 /// `deliver_checks`, but for a caller sharing the daemon's write mutex.
@@ -319,10 +367,90 @@ pub fn deliver_checks_locked(
     source_id: i64,
     session: &Session,
 ) -> Result<Vec<Standing>> {
-    deliver(store, resolver, device, source_id, |d, result| {
-        let conn = write.lock().unwrap_or_else(|e| e.into_inner());
-        record(&conn, device, &d.check, result, session)
-    })
+    deliver_checks_until(store, write, resolver, device, source_id, session, None)
+}
+
+/// [`deliver_checks_locked`], asking no check once `until` has passed: a
+/// check not asked in time is delivered with its last reading, dated, and
+/// `fresh: false`. One recall shares one `until` across every note it
+/// delivers, so the whole re-read is bounded, not each note's.
+pub fn deliver_checks_until(
+    store: &Store,
+    write: &std::sync::Mutex<Connection>,
+    resolver: &CachedRoots<'_>,
+    device: &str,
+    source_id: i64,
+    session: &Session,
+    until: Option<std::time::Instant>,
+) -> Result<Vec<Standing>> {
+    deliver(
+        store,
+        resolver,
+        device,
+        source_id,
+        until,
+        None,
+        |d, result| {
+            let conn = write.lock().unwrap_or_else(|e| e.into_inner());
+            record(&conn, device, &d.check, result, session)
+        },
+    )
+}
+
+/// One check's standing from what the ledger already holds, read nothing:
+/// what a caller that just recorded a reading shows for it. `None` when the
+/// source has no such live check.
+pub fn standing_now(
+    store: &Store,
+    resolver: &CachedRoots<'_>,
+    device: &str,
+    source_id: i64,
+    check_id: i64,
+) -> Result<Option<Standing>> {
+    for d in store.delivery(source_id, device)? {
+        if d.check.id != check_id {
+            continue;
+        }
+        let trusted = d.check.trust == crate::store::record::TRUSTED;
+        let lane = d.latest.as_ref().and(d.shown_lane);
+        return Ok(Some(standing_of(
+            store,
+            resolver,
+            &d.check,
+            d.latest.clone(),
+            trusted,
+            lane,
+        )));
+    }
+    Ok(None)
+}
+
+/// One check of a source, asked now if crag reads it locally, with its
+/// standing: what `recall(check_id)` shows. `None` when the source has no
+/// such live check.
+pub fn deliver_check_locked(
+    store: &Store,
+    write: &std::sync::Mutex<Connection>,
+    resolver: &CachedRoots<'_>,
+    device: &str,
+    source_id: i64,
+    check_id: i64,
+    session: &Session,
+) -> Result<Option<Standing>> {
+    Ok(deliver(
+        store,
+        resolver,
+        device,
+        source_id,
+        None,
+        Some(check_id),
+        |d, result| {
+            let conn = write.lock().unwrap_or_else(|e| e.into_inner());
+            record(&conn, device, &d.check, result, session)
+        },
+    )?
+    .into_iter()
+    .next())
 }
 
 /// The one delivery loop: read every check of the source with its lanes and
@@ -336,14 +464,21 @@ fn deliver(
     resolver: &CachedRoots<'_>,
     device: &str,
     source_id: i64,
+    until: Option<std::time::Instant>,
+    only: Option<i64>,
     record: impl Fn(&Delivery, &CheckResult) -> Result<Recorded>,
 ) -> Result<Vec<Standing>> {
     let mut out = Vec::new();
     for d in store.delivery(source_id, device)? {
+        if only.is_some_and(|id| id != d.check.id) {
+            continue;
+        }
         let mut latest = d.latest.clone();
         let mut recorded_lane = None;
         let mut trusted = d.check.trust == crate::store::record::TRUSTED;
-        if is_local_read(d.check.kind, &d.check.spec) {
+        let in_time = until.is_none_or(|u| std::time::Instant::now() < u);
+        let mut read_now = false;
+        if in_time && is_local_read(d.check.kind, &d.check.spec) {
             if let Some(result) = ask(resolver, &d.check) {
                 let recorded = record(&d, &result)?;
                 trusted = recorded.trusted;
@@ -351,6 +486,7 @@ fn deliver(
                 // A check with no lane before this answer is shown from the
                 // lane the answer minted.
                 if d.shown_lane.is_none_or(|l| l == recorded.lane_id) {
+                    read_now = true;
                     latest = Some(Latest {
                         outcome: result.outcome,
                         state: Some(recorded.state),
@@ -358,14 +494,24 @@ fn deliver(
                         holds: result.holds,
                         ran_at: recorded.ran_at,
                         found: Some(result.gist(d.check.kind, &d.check.spec)),
+                        reason: Some(result.reason.clone()).filter(|r| !r.is_empty()),
+                        line: result
+                            .locations
+                            .as_ref()
+                            .and_then(|ls| ls.first())
+                            .map(|l| l.line),
+                        whereabouts: result.whereabouts.clone(),
                     });
                 }
             }
         }
         let lane = latest.as_ref().and(d.shown_lane.or(recorded_lane));
-        out.push(standing_of(
-            store, resolver, &d.check, latest, trusted, lane,
-        ));
+        let mut standing = standing_of(store, resolver, &d.check, latest, trusted, lane);
+        // Shown with a reading older than this delivery: one crag reads but
+        // did not read now (another host's, a session rule's, or one past
+        // the budget). An answer the agent gave dates itself.
+        standing.late = d.check.kind.is_readable() && !read_now && standing.ran_at.is_some();
+        out.push(standing);
     }
     Ok(out)
 }
@@ -409,6 +555,17 @@ fn standing_of(
         .as_ref()
         .filter(|_| verdict == Verdict::Stale && trusted)
         .and_then(|run| cause_of(resolver, check, run));
+    let observed = crate::store::observed_of(
+        check,
+        latest.as_ref(),
+        cause
+            .as_ref()
+            .map(|c| (c.commit.as_str(), c.subject.as_str())),
+    );
+    let whereabouts = latest
+        .as_ref()
+        .and_then(|l| l.whereabouts.clone())
+        .filter(|w| w.says_something());
     let (outcome, state, reply, ran_at, found, holds) = match latest {
         Some(l) => (
             Some(l.outcome.as_str()),
@@ -431,6 +588,12 @@ fn standing_of(
         since,
         cause,
         command: check.command().map(str::to_string),
+        statement: crate::verdict::statement_text(check).to_string(),
+        observed,
+        reads: crate::spec::read_of(check.kind, &check.spec),
+        late: false,
+        whereabouts,
+        covers: None,
         verdict: crate::verdict::word(!check.kind.is_readable(), trusted, verdict).as_str(),
         outcome,
         state,
@@ -538,6 +701,52 @@ mod tests {
             &Session::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_delivery_past_its_budget_shows_the_last_reading_dated_and_reads_nothing() {
+        let bed = bed("budget");
+        let conn = Connection::open(&bed.db).unwrap();
+        let id = save_note(&conn, "loopback only", Some("crag"), "decision", None, None).unwrap();
+        crate::attach(&conn, id, &draft(&bed, "says loopback"), &no_roots, None).unwrap();
+        drop(conn);
+        let first = ask_all(&bed, id);
+        assert_eq!(first[0].verdict, "holds");
+        assert!(!first[0].late, "read just now");
+        assert!(
+            first[0].observed.ends_with(" contains \"loopback\"."),
+            "{}",
+            first[0].observed
+        );
+        assert_eq!(first[0].statement, "says loopback");
+
+        // The world moves, and the budget is already spent: the check is
+        // shown with the reading it had, marked late, and nothing is read.
+        std::fs::write(&bed.file, "the daemon binds 0.0.0.0\n").unwrap();
+        let store = Store::open_readonly(&bed.db).unwrap();
+        let write = std::sync::Mutex::new(Connection::open(&bed.db).unwrap());
+        let resolver = CachedRoots::new(&store, DeviceRoots::load(None));
+        let spent = deliver_checks_until(
+            &store,
+            &write,
+            &resolver,
+            "dev",
+            id,
+            &Session::default(),
+            Some(std::time::Instant::now()),
+        )
+        .unwrap();
+        assert_eq!(spent[0].verdict, "holds", "the last reading, not a new one");
+        assert!(spent[0].late);
+        assert_eq!(
+            spent[0].ran_at, first[0].ran_at,
+            "dated by the reading shown"
+        );
+        let n: i64 = Connection::open(&bed.db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM check_results", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "nothing was read past the budget");
     }
 
     #[test]
