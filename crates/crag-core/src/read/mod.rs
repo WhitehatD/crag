@@ -18,6 +18,7 @@ pub mod file;
 pub mod git;
 pub mod glob;
 pub mod past;
+pub mod reads_fp;
 pub mod redact;
 pub mod tool_log;
 pub mod whereabouts;

@@ -288,6 +288,9 @@ pub enum Label {
     Unproven,
     Unanswered,
     NotHere,
+    /// Answered by the agent and holding then, but due again now: what the
+    /// check reads changed since, or the answer is older than it asks.
+    Due,
 }
 
 impl Label {
@@ -299,6 +302,7 @@ impl Label {
             Label::Unproven => "unproven",
             Label::Unanswered => "unanswered",
             Label::NotHere => "not here",
+            Label::Due => "due",
         }
     }
 

@@ -1094,9 +1094,7 @@ const REREAD_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 /// One statement as `recall` states it: the words of the claim, what it
 /// stands as, and what was seen of it just now.
 fn statement_json(s: &crag_core::store::ask::Standing) -> serde_json::Value {
-    let word = crag_core::verdict::Verdict::parse(s.verdict)
-        .unwrap_or(crag_core::verdict::Verdict::Unproven);
-    let label = crag_core::verdict::label(word, s.covers.as_ref());
+    let label = s.label();
     let mut v = serde_json::json!({
         "text": s.statement,
         "verdict": label.as_str(),
@@ -1121,6 +1119,9 @@ fn statement_json(s: &crag_core::store::ask::Standing) -> serde_json::Value {
     if s.kind == "judged" {
         v["answered_by"] = serde_json::json!("agent");
     }
+    if let Some(why) = &s.due {
+        v["due"] = serde_json::json!(why);
+    }
     v
 }
 
@@ -1143,16 +1144,8 @@ fn hit_json(
     standings: &[crag_core::store::ask::Standing],
     dated: bool,
 ) -> (serde_json::Value, f64) {
-    use crag_core::verdict::{label, note_standing, Label, Verdict};
-    let labels: Vec<Label> = standings
-        .iter()
-        .map(|s| {
-            label(
-                Verdict::parse(s.verdict).unwrap_or(Verdict::Unproven),
-                s.covers.as_ref(),
-            )
-        })
-        .collect();
+    use crag_core::verdict::{note_standing, Label};
+    let labels: Vec<Label> = standings.iter().map(|s| s.label()).collect();
     let historical = historical_of(h);
     let standing = note_standing(&labels, historical.is_some());
     let unverified = if standing == "unverified" { 0.5 } else { 1.0 };
@@ -1196,7 +1189,7 @@ const STORY_CHARS: usize = 300;
 /// every statement as a hit carries it, the coverage of its lines) or, for
 /// an instruction file's source, its path and statements, never the file.
 fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::response::Response {
-    use crag_core::verdict::{label, note_standing, Label, Verdict};
+    use crag_core::verdict::{note_standing, Label};
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
@@ -1219,15 +1212,7 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
         Some(until),
     )
     .unwrap_or_default();
-    let labels: Vec<Label> = standings
-        .iter()
-        .map(|s| {
-            label(
-                Verdict::parse(s.verdict).unwrap_or(Verdict::Unproven),
-                s.covers.as_ref(),
-            )
-        })
-        .collect();
+    let labels: Vec<Label> = standings.iter().map(|s| s.label()).collect();
     let (tags, created, updated, superseded_by): (
         Option<String>,
         Option<String>,
@@ -1396,6 +1381,23 @@ async fn report(
     )
     .with_holds(body.holds);
 
+    // What the answer was taken against: the content under the check's
+    // declared reads, now. A later delivery compares against it to say the
+    // question is due again (THE-LOOP §2, `judged`).
+    let reads_fp = {
+        let store = Store::open_readonly(&app.db).ok();
+        let roots = DeviceRoots::load(app.roots.as_deref());
+        store.as_ref().and_then(|store| {
+            let check = store.check(body.check_id).ok().flatten()?;
+            let root = crag_core::source::head(store.conn(), check.source_id)
+                .ok()
+                .flatten()
+                .and_then(|s| s.project)
+                .and_then(|p| roots.resolve(store, &p));
+            crag_core::read::reads_fp::fingerprint(root.as_deref(), &check.reads())
+        })
+    };
+
     match crag_core::record_result(
         &conn,
         body.check_id,
@@ -1404,7 +1406,10 @@ async fn report(
         // The agent's answer is always graded `reported`: nothing the caller
         // sends can raise it.
         Grade::Reported,
-        &World::default(),
+        &World {
+            reads_fp,
+            ..World::default()
+        },
         &session,
     ) {
         Ok(r) => Json(serde_json::json!({
@@ -2479,7 +2484,15 @@ fn explain(app: &Engine, headers: &HeaderMap, check_id: i64) -> axum::response::
     let word = now.as_ref().map_or(entry.word(), |s| {
         crag_core::verdict::Verdict::parse(s.verdict).unwrap_or(entry.word())
     });
-    let standing = crag_core::verdict::label(word, now.as_ref().and_then(|s| s.covers.as_ref()));
+    let due = now
+        .as_ref()
+        .and_then(|s| s.due.clone())
+        .or_else(|| entry.due.clone());
+    let standing = if due.is_some() {
+        crag_core::verdict::Label::Due
+    } else {
+        crag_core::verdict::label(word, now.as_ref().and_then(|s| s.covers.as_ref()))
+    };
     let readings = store.recent_readings(check, 5).unwrap_or_default();
     let trusted_since = store.trusted_since(check).ok().flatten();
     let mut out = serde_json::json!({
@@ -2507,6 +2520,9 @@ fn explain(app: &Engine, headers: &HeaderMap, check_id: i64) -> axum::response::
         "readings": readings,
         "covers": check.covers.as_deref().unwrap_or(crag_core::instruction::site::COVERAGE_NOT_STATED),
     });
+    if let Some(why) = due {
+        out["due"] = serde_json::json!(why);
+    }
     if check.covers.as_deref() == Some("partial") {
         out["gap"] = serde_json::json!(check.gap);
     }
@@ -5380,6 +5396,92 @@ crag · 0 rules
             "the agent's own answer is what explain reports back: {after}"
         );
         assert!(after["holds"].is_null(), "no conclusion stated: {after}");
+    }
+
+    #[tokio::test]
+    async fn a_judged_answer_comes_due_when_what_it_reads_changes_and_not_before() {
+        // A1/A2 of the assessment: a positive answer used to stand forever.
+        // Now the answer is stamped with what its reads looked like, and a
+        // delivery compares: a change under `src/errors/` makes the check
+        // due, in recall and in the status block; an unrelated edit does not;
+        // answering again clears it.
+        let Bed { app, db, .. } = bed("judged-due");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(repo.join("src/errors")).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("src/errors/mod.rs"), "fn e() {}\n").unwrap();
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "first"]);
+        register_project(&db, "widget", &repo);
+
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "error messages should read like a person wrote them",
+                "project": "widget",
+                "checks": [{
+                    "claim": "the error messages are user-friendly",
+                    "kind": "judged",
+                    "spec": {},
+                    "reads": ["src/errors/"]
+                }]
+            }),
+        )
+        .await;
+        let (note, check) = (
+            saved["source_id"].as_i64().unwrap(),
+            saved["accepted"][0].as_i64().unwrap(),
+        );
+        let answer = |holds: bool| serde_json::json!({ "check_id": check, "reply": "checked src/errors/", "holds": holds });
+        assert!(post(&app, "/report", answer(true)).await["ok"]
+            .as_bool()
+            .unwrap());
+
+        let r = post(&app, "/recall", serde_json::json!({ "source_id": note })).await;
+        assert_eq!(r["statements"][0]["verdict"], "verified", "{r}");
+        assert!(r["statements"][0].get("due").is_none(), "{r}");
+
+        // An edit elsewhere: still verified.
+        std::fs::write(repo.join("README.md"), "changed\n").unwrap();
+        let r = post(&app, "/recall", serde_json::json!({ "source_id": note })).await;
+        assert_eq!(r["statements"][0]["verdict"], "verified", "{r}");
+
+        // An edit under what it reads: due, and the reason names the read.
+        std::fs::write(repo.join("src/errors/mod.rs"), "fn e() { panic!() }\n").unwrap();
+        let r = post(&app, "/recall", serde_json::json!({ "source_id": note })).await;
+        let s = &r["statements"][0];
+        assert_eq!(s["verdict"], "due", "{r}");
+        assert!(
+            s["due"]
+                .as_str()
+                .unwrap()
+                .starts_with("src/errors/ changed since the agent answered on "),
+            "{s}"
+        );
+        assert_eq!(
+            r["standing"], "unverified",
+            "a due answer no longer verifies the note: {r}"
+        );
+        let one = post(&app, "/recall", serde_json::json!({ "check_id": check })).await;
+        assert_eq!(one["verdict"], "due", "{one}");
+        assert!(one["due"].is_string(), "{one}");
+        let text = crag_core::text::check(&one);
+        assert!(text.contains("\nDue: src/errors/ changed since"), "{text}");
+        assert!(
+            text.ends_with(&format!(
+                "Due again: report({check}, reply, holds) or retire({check})."
+            )),
+            "{text}"
+        );
+
+        // Answering again, against the new content, clears it.
+        assert!(post(&app, "/report", answer(true)).await["ok"]
+            .as_bool()
+            .unwrap());
+        let r = post(&app, "/recall", serde_json::json!({ "source_id": note })).await;
+        assert_eq!(r["statements"][0]["verdict"], "verified", "{r}");
     }
 
     #[tokio::test]

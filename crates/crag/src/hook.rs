@@ -954,10 +954,13 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
     // (group, the note's position, the note, the statement)
     let mut candidates: Vec<(u8, usize, &Hit, &Statement)> = Vec::new();
     for (pos, h) in hits.iter().enumerate() {
+        // Corrections first: out of date, then an answer the agent gave
+        // that is due again. Both ask the agent for something.
         let out_of_date: Vec<&Statement> = h
             .statements
             .iter()
             .filter(|s| s.verdict == "out of date")
+            .chain(h.statements.iter().filter(|s| s.is_due()))
             .take(OUT_OF_DATE_PER_NOTE)
             .collect();
         let mut holding: Vec<(usize, usize, &Statement)> = h
@@ -1044,6 +1047,12 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
             if let Some(gap) = &s.gap {
                 seen.push_str(&format!(" Not checked: {}.", gap.trim_end_matches('.')));
             }
+        }
+        if let Some(why) = s.due.as_deref().filter(|_| s.is_due()) {
+            seen.push_str(&format!(
+                " {}. Answer again: report, or retire.",
+                first_upper(why)
+            ));
         }
         if s.late {
             if let Some(at) = &s.read_at {
@@ -1159,6 +1168,9 @@ struct Statement {
     /// `agent` for a statement the agent answers.
     #[serde(default)]
     answered_by: Option<String>,
+    /// For an answer that is due again: why.
+    #[serde(default)]
+    due: Option<String>,
 }
 
 impl Statement {
@@ -1166,11 +1178,17 @@ impl Statement {
         matches!(self.verdict.as_str(), "verified" | "partly verified")
     }
 
+    /// An answer the agent gave that is due again.
+    fn is_due(&self) -> bool {
+        self.verdict == "due"
+    }
+
     /// The label a statement is printed under.
     fn label(&self) -> &'static str {
         match self.verdict.as_str() {
             "out of date" => "OUT OF DATE",
             "partly verified" => "PARTLY VERIFIED",
+            "due" => "DUE AGAIN",
             _ if self.answered_by.as_deref() == Some("agent") => "VERIFIED BY THE AGENT",
             _ => "VERIFIED",
         }
@@ -1488,8 +1506,39 @@ fn said_of(
                 ),
             },
         )),
+        // An answer the agent gave that is due again: the agent just touched
+        // what it reads, which is exactly when to ask.
+        Verdict::Holds if check.kind == crag_core::Kind::Judged => {
+            let resolver = crag_core::CachedRoots::new(store, roots.clone());
+            let Some(why) =
+                crag_core::store::ask::standing_now(store, &resolver, device, check.source_id, id)?
+                    .and_then(|s| s.due)
+            else {
+                return Ok(None);
+            };
+            Some((
+                1,
+                Said {
+                    check_id: id,
+                    text: format!(
+                        "due again: {statement} (#{id}). {}. {}",
+                        first_upper(&why),
+                        answer_exits(id, check.command())
+                    ),
+                },
+            ))
+        }
         _ => None,
     })
+}
+
+/// `why` with its first letter upper-cased, for the start of a sentence.
+fn first_upper(why: &str) -> String {
+    let mut c = why.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
 }
 
 /// Whether a post-tool line of this session already named `check_id`.

@@ -70,7 +70,17 @@ const MIGRATIONS: &[Migration] = &[
     (19, "retired_reason", retired_reason),
     (20, "sessions_answered", sessions_answered),
     (21, "sightings_elapsed", sightings_elapsed),
+    (22, "answer_reads_fp", answer_reads_fp),
 ];
+
+/// What a `judged` answer was taken against: `check_results.reads_fp`, the
+/// fingerprint of the content under the check's declared `reads` when the
+/// agent answered ([`crate::read::reads_fp`]). NULL for every reading crag
+/// took, and for answers given before this column existed, which come due
+/// by age alone.
+fn answer_reads_fp(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "check_results", "reads_fp", "TEXT")
+}
 
 /// How long hook runs take: `harness_sightings.elapsed_ms` is the sum over
 /// every timed run and `elapsed_max_ms` the longest, so the mean and the
@@ -1344,6 +1354,13 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         ensure(&conn).unwrap();
         assert_eq!(user_version(&conn).unwrap(), latest());
+    }
+
+    #[test]
+    fn migration_22_stamps_what_an_answer_was_taken_against() {
+        let conn = version_zero_ledger();
+        ensure(&conn).unwrap();
+        assert!(has_column(&conn, "check_results", "reads_fp").unwrap());
     }
 
     #[test]

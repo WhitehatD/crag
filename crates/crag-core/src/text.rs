@@ -124,6 +124,10 @@ fn exits(statement: &Value, owner: Owner) -> String {
         ("unanswered", _) => {
             format!(" (check {id}, never answered: report({id}, reply, holds) or retire({id}))")
         }
+        ("due", _) => {
+            let why = s(statement, "due");
+            format!(" (check {id}, due again, {why}: report({id}, reply, holds) or retire({id}))")
+        }
         _ => String::new(),
     }
 }
@@ -392,6 +396,9 @@ pub fn check(v: &Value) -> String {
     if let Some(now) = v["observed"].as_str().filter(|o| !o.is_empty()) {
         out.push_str(&format!("Now: {now}\n"));
     }
+    if let Some(why) = v["due"].as_str().filter(|d| !d.is_empty()) {
+        out.push_str(&format!("Due: {why}\n"));
+    }
     if s(v, "kind") != "judged" {
         match v["trusted_since"].as_str() {
             Some(d) => out.push_str(&format!("Trusted since {d}\n")),
@@ -468,6 +475,7 @@ fn check_exits(id: i64, label: &str, owner: Owner) -> String {
         ("unanswered", _) => {
             format!("Never answered: report({id}, reply, holds) or retire({id}).")
         }
+        ("due", _) => format!("Due again: report({id}, reply, holds) or retire({id})."),
         _ => String::new(),
     }
 }

@@ -161,6 +161,9 @@ pub struct Latest {
     /// Where the target went, for a failing file reading that looked
     /// ([`crate::read::whereabouts`]).
     pub whereabouts: Option<crate::read::whereabouts::Whereabouts>,
+    /// For an answer the agent gave: what its declared reads looked like
+    /// then ([`crate::read::reads_fp`]); `None` for a reading crag took.
+    pub reads_fp: Option<String>,
 }
 
 impl Latest {
@@ -267,7 +270,7 @@ fn checks_with_latest(columns: &str, joins: &str, predicate: &str, order: &str) 
     format!(
         "SELECT {CHECK_COLUMNS_OF_C},
                 l.id, r.state, r.reply, r.ran_at, r.outcome, r.receipt_json, r.holds,
-                r.whereabouts, r.locations_json{columns}
+                r.whereabouts, r.locations_json, r.reads_fp{columns}
            FROM checks c
            LEFT JOIN check_lanes l
              ON l.id = COALESCE(
@@ -298,6 +301,7 @@ fn delivery_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Delivery>> {
     let holds: Option<bool> = r.get(CheckRow::WIDTH + 6)?;
     let whereabouts: Option<String> = r.get(CheckRow::WIDTH + 7)?;
     let locations: Option<String> = r.get(CheckRow::WIDTH + 8)?;
+    let reads_fp: Option<String> = r.get(CheckRow::WIDTH + 9)?;
     let reason = receipt
         .as_deref()
         .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
@@ -318,6 +322,7 @@ fn delivery_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Delivery>> {
             whereabouts: whereabouts
                 .as_deref()
                 .and_then(crate::read::whereabouts::Whereabouts::parse),
+            reads_fp,
         }),
         _ => None,
     };
@@ -566,6 +571,25 @@ impl Store {
             },
             state,
         )))
+    }
+
+    /// The latest answer to a check on any device: when it was given and
+    /// what its declared reads looked like then (`None` before answers were
+    /// stamped). For a check only the agent answers, the answer is the
+    /// agent's wherever it was given.
+    pub fn latest_answer(&self, check_id: i64) -> Result<Option<(String, Option<String>)>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT r.ran_at, r.reads_fp FROM check_results r
+                   JOIN check_lanes l ON l.id = r.check_lane_id
+                  WHERE l.check_id = ?1
+                  ORDER BY r.ran_at DESC, r.id DESC LIMIT 1",
+                [check_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?)
     }
 
     /// When a check was last answered, on any device — for a check only the

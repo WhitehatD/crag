@@ -307,6 +307,28 @@ pub struct Standing {
     /// when its verdict never said.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub covers: Option<crate::verdict::Covers>,
+    /// For a check the agent answers: why its answer is due again now
+    /// ([`crate::read::reads_fp::due`]), what it reads having changed since
+    /// or the answer being older than it asks. `None` when it is not, and
+    /// for every check crag reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+}
+
+impl Standing {
+    /// What the statement is called to an agent ([`crate::verdict::label`]):
+    /// `due` for an answer the agent gave that is due again, else by its
+    /// word and coverage.
+    pub fn label(&self) -> crate::verdict::Label {
+        if self.due.is_some() {
+            return crate::verdict::Label::Due;
+        }
+        crate::verdict::label(
+            crate::verdict::Verdict::parse(self.verdict)
+                .unwrap_or(crate::verdict::Verdict::Unproven),
+            self.covers.as_ref(),
+        )
+    }
 }
 
 /// A commit a claim stopped holding across.
@@ -414,6 +436,7 @@ pub fn standing_now(
         }
         let trusted = d.check.trust == crate::store::record::TRUSTED;
         let lane = d.latest.as_ref().and(d.shown_lane);
+        let root = SourceRoot::new(store, resolver, source_id);
         return Ok(Some(standing_of(
             store,
             resolver,
@@ -421,6 +444,7 @@ pub fn standing_now(
             d.latest.clone(),
             trusted,
             lane,
+            &root,
         )));
     }
     Ok(None)
@@ -470,6 +494,7 @@ fn deliver(
     record: impl Fn(&Delivery, &CheckResult) -> Result<Recorded>,
 ) -> Result<Vec<Standing>> {
     let mut out = Vec::new();
+    let root = SourceRoot::new(store, resolver, source_id);
     for d in store.delivery(source_id, device)? {
         if only.is_some_and(|id| id != d.check.id) {
             continue;
@@ -502,12 +527,13 @@ fn deliver(
                             .and_then(|ls| ls.first())
                             .map(|l| l.line),
                         whereabouts: result.whereabouts.clone(),
+                        reads_fp: None,
                     });
                 }
             }
         }
         let lane = latest.as_ref().and(d.shown_lane.or(recorded_lane));
-        let mut standing = standing_of(store, resolver, &d.check, latest, trusted, lane);
+        let mut standing = standing_of(store, resolver, &d.check, latest, trusted, lane, &root);
         // Shown with a reading older than this delivery: one crag reads but
         // did not read now (another host's, a session rule's, or one past
         // the budget). An answer the agent gave dates itself.
@@ -517,8 +543,43 @@ fn deliver(
     Ok(out)
 }
 
+/// The root of the repository a source's project resolves to on this
+/// device, where a judged check's relative reads are looked at. Resolved
+/// once, and only when a check asks: a delivery of checks crag reads itself
+/// costs no read for it.
+struct SourceRoot<'a> {
+    store: &'a Store,
+    resolver: &'a CachedRoots<'a>,
+    source_id: i64,
+    root: std::cell::OnceCell<Option<PathBuf>>,
+}
+
+impl<'a> SourceRoot<'a> {
+    fn new(store: &'a Store, resolver: &'a CachedRoots<'a>, source_id: i64) -> Self {
+        Self {
+            store,
+            resolver,
+            source_id,
+            root: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn get(&self) -> Option<&std::path::Path> {
+        self.root
+            .get_or_init(|| {
+                let project = crate::source::head(self.store.conn(), self.source_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.project)?;
+                self.resolver.root_for(&project)
+            })
+            .as_deref()
+    }
+}
+
 /// One check's standing: its latest reading judged, and — when it does not
-/// hold — since when, and across which commit.
+/// hold — since when, and across which commit. `root` is where a judged
+/// check's relative reads resolve, to say whether its answer is due again.
 fn standing_of(
     store: &Store,
     resolver: &CachedRoots<'_>,
@@ -526,6 +587,7 @@ fn standing_of(
     latest: Option<Latest>,
     trusted: bool,
     lane: Option<i64>,
+    root: &SourceRoot<'_>,
 ) -> Standing {
     let verdict = crate::verdict::verdict(
         check.kind,
@@ -567,6 +629,20 @@ fn standing_of(
         .as_ref()
         .and_then(|l| l.whereabouts.clone())
         .filter(|w| w.says_something());
+    // A judged answer that holds may still be due again: what it read
+    // changed, or it is older than the check asks to be re-asked after.
+    let due = latest
+        .as_ref()
+        .filter(|_| verdict == Verdict::Holds && !check.kind.is_readable())
+        .and_then(|l| {
+            crate::read::reads_fp::due(
+                check,
+                &l.ran_at,
+                l.reads_fp.as_deref(),
+                root.get(),
+                crate::read::reads_fp::now_unix(),
+            )
+        });
     let (outcome, state, reply, ran_at, found, holds) = match latest {
         Some(l) => (
             Some(l.outcome.as_str()),
@@ -595,6 +671,7 @@ fn standing_of(
         late: false,
         whereabouts,
         covers: covers_of(check),
+        due,
         verdict: crate::verdict::word(!check.kind.is_readable(), trusted, verdict).as_str(),
         outcome,
         state,

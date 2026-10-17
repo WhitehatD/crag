@@ -71,6 +71,18 @@ The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
   return the note with an empty statements list, indistinguishable from a
   note with no checks. It now returns the last readings with
   `refresh_failed` on the hit and on the reply, and logs the cause.
+- **A judged answer comes due.** A check the agent answers was answered once
+  and stood forever; `every_days` was read by nothing and nothing compared
+  what the agent looked at with what is there now. Every `report` is now
+  stamped with a fingerprint of the content under the check's declared
+  `reads` (`check_results.reads_fp`, migration 22; git's index entries plus
+  any modified or untracked file, a plain hash outside a repository), and
+  every delivery compares: a change there, or an answer older than
+  `every_days` (default 7), makes the check `due`: `DUE AGAIN` in the prompt
+  block beside the out of date statements, `due` in `recall` with the way
+  out, a `DUE` group in the status block, and a post-tool line when the agent
+  touches what it reads. An older checkout moves the fingerprint back, so it
+  comes due where a timestamp would not.
 - **A session rule needs a genuinely earlier call.** `precedes` and
   `before_any` accepted one call that matched both sides (`git commit &&
   cargo test` held "tests before commit"): the log records a call, not what

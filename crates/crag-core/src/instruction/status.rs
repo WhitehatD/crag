@@ -67,6 +67,9 @@ pub struct Entry {
     /// the heading of the section to propose again. `line` is then that
     /// section's first line, or 0 when none can be named.
     pub changed: Option<String>,
+    /// For a judged check whose answer holds: why it is due again now
+    /// ([`crate::read::reads_fp::due`]), or `None`.
+    pub due: Option<String>,
 }
 
 impl Entry {
@@ -169,6 +172,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
     let mut violated = Vec::new();
     let mut unproven = Vec::new();
     let mut unanswered = Vec::new();
+    let mut due = Vec::new();
     let mut hidden = Vec::new();
     let mut away = Vec::new();
 
@@ -178,6 +182,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
             edited_holds.push(e);
         }
         match e.word() {
+            Verdict::Holds if e.due.is_some() => due.push(e),
             Verdict::Holds => hidden.push(e),
             Verdict::Stale => stale.push(e),
             Verdict::Violated => violated.push(e),
@@ -238,6 +243,9 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
         lines_in(&unproven),
         lines_in(&unanswered),
     );
+    if !due.is_empty() {
+        out.push_str(&format!(" · {} due", lines_in(&due)));
+    }
     if uncheckable > 0 {
         out.push_str(&format!(" · {uncheckable} uncheckable"));
     }
@@ -256,6 +264,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
         && violated.is_empty()
         && unproven.is_empty()
         && unanswered.is_empty()
+        && due.is_empty()
         && uncheckable == 0
         && edited_holds.is_empty()
     {
@@ -308,6 +317,13 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
                 e.claim,
                 e.marks()
             ));
+        }
+    }
+    if !due.is_empty() {
+        out.push_str("\nDUE: the agent answered these; answer again with report, or retire.\n");
+        for e in &due {
+            let why = e.due.as_deref().unwrap_or("due again");
+            out.push_str(&format!("  {} {}{}: {why}\n", e.at(), e.claim, e.marks()));
         }
     }
     if uncheckable > 0 {
@@ -387,6 +403,9 @@ pub struct Recorded {
     pub corroboration: Option<crate::instruction::corroborate::Corroboration>,
     /// For a judged check: when it was last answered, on any device.
     pub answered_at: Option<String>,
+    /// For a judged check: what its declared reads looked like when it was
+    /// last answered, when the answer was stamped.
+    pub answered_fp: Option<String>,
     /// For a trusted stale check that reads a path: when this device last
     /// read it holding.
     pub held_after: Option<String>,
@@ -407,10 +426,13 @@ impl Recorded {
         // was minted first.
         let latest = store.latest_on_device(check.id, device)?;
         let judged = !check.kind.is_readable();
-        let answered_at = if judged {
-            store.latest_answer_at(check.id)?
+        let (answered_at, answered_fp) = if judged {
+            match store.latest_answer(check.id)? {
+                Some((at, fp)) => (Some(at), fp),
+                None => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
         let verdict = crate::reply::verdict(
             check.kind,
@@ -432,6 +454,7 @@ impl Recorded {
             latest,
             corroboration: crate::instruction::corroborate::stored(store.conn(), check.id),
             answered_at,
+            answered_fp,
             held_after,
         })
     }
@@ -662,6 +685,19 @@ fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry 
         None
     };
 
+    let due = r
+        .answered_at
+        .as_deref()
+        .filter(|_| judged && verdict == Verdict::Holds)
+        .and_then(|at| {
+            crate::read::reads_fp::due(
+                check,
+                at,
+                r.answered_fp.as_deref(),
+                root,
+                crate::read::reads_fp::now_unix(),
+            )
+        });
     Entry {
         check_id: check.id,
         line,
@@ -676,6 +712,7 @@ fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry 
             .then(|| check.gap.clone())
             .flatten(),
         changed: None,
+        due,
     }
 }
 
@@ -756,7 +793,35 @@ mod tests {
             holds: None,
             gap: None,
             changed: None,
+            due: None,
         }
+    }
+
+    #[test]
+    fn a_due_judged_answer_is_its_own_group_and_not_counted_as_holding() {
+        let mut due = judged(
+            12,
+            Verdict::Holds,
+            Trust::Trusted,
+            Some("holds, answered by the agent 2026-10-01"),
+        );
+        due.due = Some("src/errors/ changed since the agent answered on 2026-10-01".into());
+        let out = render(
+            &[due, entry(3, Verdict::Holds, Trust::Trusted)],
+            "2026-10-18T00:00",
+            "abc1234",
+        );
+        assert!(
+            out.starts_with("crag · 2 rules · 1 hold · 0 stale · 0 violated · 0 unproven · 0 unanswered · 1 due"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "\nDUE: the agent answered these; answer again with report, or retire.\n  \
+                 line 12   judged claim on line 12: src/errors/ changed since the agent answered on 2026-10-01\n"
+            ),
+            "{out}"
+        );
     }
 
     #[test]
