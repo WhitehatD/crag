@@ -53,18 +53,22 @@ directory matching a `glob`), `config_key`, `git_history`, `port`, `http`,
 and never runs the `command` it may name).
 
 Every reading is `found`, `missing` or `unreachable`, and every check says
-one of five things about its claim:
+one of these about its claim:
 
-| verdict | means | who acts |
+| word | means | who acts |
 |---|---|---|
 | `holds` | the claim is true | no one |
 | `stale` | the thing is gone, or there without what the claim says | fix the line or the note |
 | `violated` | a prohibition is broken, or a session broke a rule | fix the code |
 | `unproven` | crag has never seen this check hold: it may misread its line | fix or retire the check |
+| `unanswered` | a `judged` check nobody has answered | the agent, with `report` |
+| `due` | a `judged` answer that held, but what it reads changed since, or it is older than its `every_days` | the agent, with `report` again |
 | `not_here` | this machine cannot look | no one |
 
-Those five words are the same in the hook, the status block, and every
-reply. The design, every rule and every table: [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
+The same words are in the hook, the status block, and every reply. What an
+agent reads them as: `VERIFIED`, `PARTLY VERIFIED` (holds through a check
+that covers part of its statement), `OUT OF DATE` (stale or violated),
+`DUE AGAIN`, `UNPROVEN`, `UNANSWERED`, `NOT HERE`. The design, every rule and every table: [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
 The same, drawn for a person: [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md).
 
 ## Install
@@ -103,6 +107,8 @@ crag daemon    --db <path>               the one process that records answers, o
 crag mcp       [--url <daemon-url>]      stdio MCP bridge, five tools
 crag hook      <prompt|post-tool> [--url <daemon-url>]  what a harness runs when a prompt is submitted and after a tool
 crag check     [--root <dir>] [--json]   answer .crag/checks.json for CI; exit 1 on a broken trusted rule
+crag status    [--db <path>]             the ledger, the daemon, coverage and hook timings, read-only
+crag --version                           this binary's version
 ```
 
 Everything else goes through the agent, over the five MCP calls.

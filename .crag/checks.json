@@ -1,211 +1,223 @@
 {
-  "version": 1,
+  "version": 2,
   "files": {
     "AGENTS.md": [
       {
         "line": 3,
-        "text": "crag verifies the instruction files coding agents read. It reads AGENTS.md,",
-        "claim": "crag scans AGENTS.md as an instruction file",
-        "kind": "file_contains",
-        "spec": {
-          "path": "crates/crag-core/src/instruction/mod.rs",
-          "pattern": "\"AGENTS.md\""
-        },
-        "trusted": true
-      },
-      {
-        "line": 4,
-        "text": "CLAUDE.md, .cursorrules and .github/copilot-instructions.md, turns each claim",
-        "claim": "CLAUDE.md, .cursorrules and copilot-instructions.md are instruction files",
+        "statement": "It reads AGENTS.md, CLAUDE.md, .cursorrules and .github/copilot-instructions.md, turns each claim into a check an agent proposes, reads every check it can, and writes the verdict back into the file.",
+        "claim": "crag scans AGENTS.md, CLAUDE.md, .cursorrules and copilot-instructions.md as instruction files",
         "kind": "file_contains",
         "spec": {
           "path": "crates/crag-core/src/instruction/mod.rs",
           "pattern": "copilot-instructions.md"
         },
-        "trusted": true
+        "trusted": true,
+        "covers": "partial",
+        "gap": "that every check an agent proposes is actually read"
       },
       {
-        "line": 5,
-        "text": "into a check an agent proposes, reads every check it can, and writes the",
+        "line": 3,
+        "statement": "It reads AGENTS.md, CLAUDE.md, .cursorrules and .github/copilot-instructions.md, turns each claim into a check an agent proposes, reads every check it can, and writes the verdict back into the file.",
         "claim": "the status block is written back into the file",
         "kind": "file_contains",
         "spec": {
           "path": "crates/crag-core/src/instruction/status.rs",
           "pattern": "pub fn write_atomic"
         },
-        "trusted": true
+        "trusted": true,
+        "covers": "partial",
+        "gap": "that every check an agent proposes is actually read"
       },
       {
         "line": 6,
-        "text": "verdict back into the file. The design is `docs/THE-LOOP.md` — read it first.",
-        "claim": "the design document exists",
+        "statement": "The design is `docs/THE-LOOP.md`: read it first.",
+        "claim": "the design document THE-LOOP.md exists",
         "kind": "path",
         "spec": {
           "path": "docs/THE-LOOP.md"
         },
-        "trusted": true
+        "trusted": true,
+        "covers": "existence"
       },
       {
         "line": 7,
-        "text": "A check belongs to a source — a note crag holds (`save`, `recall`) or an",
-        "claim": "a source has an origin",
+        "statement": "A check belongs to a source: a note crag holds (`save`, `recall`) or an instruction file the repository holds (`propose`), and the agent has five tools: `save`, `recall`, `propose`, `report`, `retire`.",
+        "claim": "a source has an origin, note or instruction file",
         "kind": "file_contains",
         "spec": {
           "path": "crates/crag-core/src/source.rs",
           "pattern": "pub enum Origin"
         },
-        "trusted": true
+        "trusted": true,
+        "covers": "full"
       },
       {
-        "line": 8,
-        "text": "instruction file the repository holds (`propose`) — and the agent has five",
-        "claim": "propose is a daemon call",
+        "line": 7,
+        "statement": "A check belongs to a source: a note crag holds (`save`, `recall`) or an instruction file the repository holds (`propose`), and the agent has five tools: `save`, `recall`, `propose`, `report`, `retire`.",
+        "claim": "the daemon declares exactly five calls",
         "kind": "file_contains",
         "spec": {
           "path": "crates/crag/src/daemon.rs",
-          "pattern": "(\"/propose\", \"propose\")"
+          "pattern": "pub const CALLS: [(&str, &str); 5]"
         },
-        "trusted": true
-      },
-      {
-        "line": 9,
-        "text": "tools: `save`, `recall`, `propose`, `report`, `retire`.",
-        "claim": "the agent has exactly five tools",
-        "kind": "file_contains",
-        "spec": {
-          "path": "crates/crag/src/daemon.rs",
-          "pattern": "CALLS: [(&str, &str); 5]"
-        },
-        "trusted": true
+        "trusted": true,
+        "covers": "full"
       },
       {
         "line": 13,
-        "text": "- One Cargo workspace, two crates, one binary named `crag`.",
-        "claim": "the workspace has two crates",
+        "statement": "One Cargo workspace, two crates, one binary named `crag`.",
+        "claim": "the workspace has exactly the two crates",
         "kind": "file_contains",
         "spec": {
           "path": "Cargo.toml",
           "pattern": "members = [\"crates/crag-core\", \"crates/crag\"]"
         },
-        "trusted": true
+        "trusted": true,
+        "covers": "full"
       },
       {
         "line": 14,
-        "text": "- `crates/crag-core/` — the library: the ledger, the readers, the verdicts.",
-        "claim": "the library crate exists",
-        "kind": "path",
+        "statement": "`crates/crag-core/`: the library (the ledger, the readers, the verdicts).",
+        "claim": "the library crate is crag-core",
+        "kind": "file_contains",
         "spec": {
-          "path": "crates/crag-core"
+          "path": "crates/crag-core/Cargo.toml",
+          "pattern": "name = \"crag-core\""
         },
-        "trusted": true
+        "trusted": true,
+        "covers": "partial",
+        "gap": "what the library contains"
       },
       {
         "line": 15,
-        "text": "- `crates/crag/` — the binary: daemon, harness hooks, MCP bridge, CLI.",
-        "claim": "the binary crate exists",
-        "kind": "path",
+        "statement": "`crates/crag/`: the binary (daemon, harness hooks, MCP bridge, CLI).",
+        "claim": "the binary crate builds a binary named crag",
+        "kind": "file_contains",
         "spec": {
-          "path": "crates/crag"
+          "path": "crates/crag/Cargo.toml",
+          "pattern": "name = \"crag\""
         },
-        "trusted": true
+        "trusted": true,
+        "covers": "partial",
+        "gap": "which modules the binary holds"
       },
       {
         "line": 16,
-        "text": "- `crates/crag-core/src/source.rs` — a source and its origin; `head()` is the one query that reads a source by id.",
-        "claim": "source.rs has head()",
+        "statement": "`crates/crag-core/src/source.rs`: a source and its origin; `head()` is the one query that reads a source by id.",
+        "claim": "source.rs defines head()",
         "kind": "file_contains",
         "spec": {
           "path": "crates/crag-core/src/source.rs",
-          "pattern": "pub fn head("
+          "pattern": "pub fn head(conn: &Connection, id: i64)"
         },
-        "trusted": true
+        "trusted": true,
+        "covers": "partial",
+        "gap": "that no other query reads a source by id"
       },
       {
         "line": 17,
-        "text": "- `crates/crag-core/src/read/file.rs` — the only reader for `path`, `file_contains` and `config_key`; the working tree and a git commit are its two sources.",
+        "statement": "`crates/crag-core/src/read/file.rs`: the only reader for `path`, `file_contains` and `config_key`; the working tree and a git commit are its two sources.",
         "claim": "read/file.rs is the file reader",
-        "kind": "file_contains",
+        "kind": "path",
         "spec": {
-          "path": "crates/crag-core/src/read/file.rs",
-          "pattern": "fn contains_in("
+          "path": "crates/crag-core/src/read/file.rs"
         },
-        "trusted": true
+        "trusted": true,
+        "covers": "existence"
       },
       {
         "line": 18,
-        "text": "- `crates/crag-core/src/verdict.rs` — `verdict()`, THE-LOOP §3's table.",
-        "claim": "verdict.rs holds verdict()",
+        "statement": "`crates/crag-core/src/verdict.rs`: `verdict()`, THE-LOOP §3's table.",
+        "claim": "verdict.rs defines verdict()",
         "kind": "file_contains",
         "spec": {
           "path": "crates/crag-core/src/verdict.rs",
           "pattern": "pub fn verdict("
         },
-        "trusted": true
+        "trusted": true,
+        "covers": "full"
       },
       {
         "line": 19,
-        "text": "- `crates/crag-core/src/store/schema.rs` — every table and column crag reads, and the numbered migrations above the base batch.",
-        "claim": "store/schema.rs holds the migrations",
-        "kind": "file_contains",
+        "statement": "`crates/crag-core/src/instruction/statement.rs`: reads a section into statements, the unit a `propose` verdict is owed for.",
+        "claim": "instruction/statement.rs exists",
+        "kind": "path",
         "spec": {
-          "path": "crates/crag-core/src/store/schema.rs",
-          "pattern": "const MIGRATIONS"
+          "path": "crates/crag-core/src/instruction/statement.rs"
         },
-        "trusted": true
+        "trusted": true,
+        "covers": "existence"
       },
       {
         "line": 20,
-        "text": "- `crates/crag/src/daemon.rs` — the HTTP daemon, the only writer of the ledger.",
+        "statement": "`crates/crag-core/src/store/schema.rs`: every table and column crag reads, and the numbered migrations above the base batch.",
+        "claim": "schema.rs holds the numbered migrations",
+        "kind": "file_contains",
+        "spec": {
+          "path": "crates/crag-core/src/store/schema.rs",
+          "pattern": "pub fn latest() -> u32"
+        },
+        "trusted": true,
+        "covers": "full"
+      },
+      {
+        "line": 21,
+        "statement": "`crates/crag/src/daemon.rs`: the HTTP daemon, the only writer of the ledger.",
         "claim": "daemon.rs exists",
         "kind": "path",
         "spec": {
           "path": "crates/crag/src/daemon.rs"
         },
-        "trusted": true
+        "trusted": true,
+        "covers": "existence"
       },
       {
-        "line": 21,
-        "text": "- `crates/crag/src/mcp.rs` — the stdio MCP bridge the agent calls; its five tools are the daemon's five calls.",
+        "line": 22,
+        "statement": "`crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls; its five tools are the daemon's five calls.",
         "claim": "mcp.rs exists",
         "kind": "path",
         "spec": {
           "path": "crates/crag/src/mcp.rs"
         },
-        "trusted": true
+        "trusted": true,
+        "covers": "existence"
       },
       {
-        "line": 22,
-        "text": "- `crates/crag/src/check.rs` — `crag check`, the CI gate over `.crag/checks.json`.",
+        "line": 23,
+        "statement": "`crates/crag/src/check.rs`: `crag check`, the CI gate over `.crag/checks.json`.",
         "claim": "check.rs exists",
         "kind": "path",
         "spec": {
           "path": "crates/crag/src/check.rs"
         },
-        "trusted": true
+        "trusted": true,
+        "covers": "existence"
       },
       {
-        "line": 23,
-        "text": "- `study/` — the rot-rate and extraction-precision measurements and their corpus.",
+        "line": 24,
+        "statement": "`study/`: the rot-rate and extraction-precision measurements and their corpus.",
         "claim": "study/ exists",
         "kind": "path",
         "spec": {
           "path": "study"
         },
-        "trusted": true
+        "trusted": true,
+        "covers": "existence"
       },
       {
-        "line": 24,
-        "text": "- `npm/` — the download shim that fetches the release binary; it holds no logic.",
-        "claim": "npm/ exists",
+        "line": 25,
+        "statement": "`npm/`: the download shim that fetches the release binary; it holds no logic.",
+        "claim": "npm/ holds the download shim",
         "kind": "path",
         "spec": {
-          "path": "npm"
+          "path": "npm/install.js"
         },
-        "trusted": true
+        "trusted": true,
+        "covers": "existence"
       },
       {
-        "line": 28,
-        "text": "- Toolchain: Rust 1.90 or newer (`rust-version` in `Cargo.toml`).",
+        "line": 29,
+        "statement": "Toolchain: Rust 1.90 or newer (`rust-version` in `Cargo.toml`).",
         "claim": "rust-version is declared",
         "kind": "file_contains",
         "spec": {
@@ -215,8 +227,8 @@
         "trusted": true
       },
       {
-        "line": 30,
-        "text": "- `cargo fmt --all -- --check`",
+        "line": 31,
+        "statement": "`cargo fmt --all -- --check`",
         "claim": "fmt is a gate",
         "kind": "file_contains",
         "spec": {
@@ -226,8 +238,8 @@
         "trusted": true
       },
       {
-        "line": 31,
-        "text": "- `cargo clippy --workspace --all-targets -- -D warnings`",
+        "line": 32,
+        "statement": "`cargo clippy --workspace --all-targets -- -D warnings`",
         "claim": "clippy is a gate",
         "kind": "file_contains",
         "spec": {
@@ -237,8 +249,8 @@
         "trusted": true
       },
       {
-        "line": 32,
-        "text": "- `cargo test --workspace`",
+        "line": 33,
+        "statement": "`cargo test --workspace`",
         "claim": "tests are a gate",
         "kind": "file_contains",
         "spec": {
@@ -248,8 +260,8 @@
         "trusted": true
       },
       {
-        "line": 33,
-        "text": "- `cargo test --workspace --no-default-features`",
+        "line": 34,
+        "statement": "`cargo test --workspace --no-default-features`",
         "claim": "the no-feature build is a gate",
         "kind": "file_contains",
         "spec": {
@@ -259,8 +271,8 @@
         "trusted": true
       },
       {
-        "line": 34,
-        "text": "- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS.",
+        "line": 35,
+        "statement": "CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS.",
         "claim": "CI runs on three OSes",
         "kind": "file_contains",
         "spec": {
@@ -270,8 +282,8 @@
         "trusted": true
       },
       {
-        "line": 34,
-        "text": "- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS.",
+        "line": 35,
+        "statement": "CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS.",
         "claim": "CI runs the gates",
         "kind": "file_contains",
         "spec": {
@@ -281,8 +293,8 @@
         "trusted": true
       },
       {
-        "line": 39,
-        "text": "- Daemon tests drive the router with `Router::oneshot`; they do not start a server.",
+        "line": 40,
+        "statement": "Daemon tests drive the router with `Router::oneshot`; they do not start a server.",
         "claim": "daemon tests use Router::oneshot",
         "kind": "file_contains",
         "spec": {
@@ -292,8 +304,8 @@
         "trusted": true
       },
       {
-        "line": 41,
-        "text": "- A new ledger column or table is declared in `crates/crag-core/src/store/schema.rs`, and a change to an existing one is a numbered migration there.",
+        "line": 42,
+        "statement": "A new ledger column or table is declared in `crates/crag-core/src/store/schema.rs`, and a change to an existing one is a numbered migration there.",
         "claim": "a change to an existing table is a numbered migration",
         "kind": "file_contains",
         "spec": {
@@ -303,8 +315,8 @@
         "trusted": true
       },
       {
-        "line": 41,
-        "text": "- A new ledger column or table is declared in `crates/crag-core/src/store/schema.rs`, and a change to an existing one is a numbered migration there.",
+        "line": 42,
+        "statement": "A new ledger column or table is declared in `crates/crag-core/src/store/schema.rs`, and a change to an existing one is a numbered migration there.",
         "claim": "schema lives in store/schema.rs",
         "kind": "file_contains",
         "spec": {
@@ -314,8 +326,8 @@
         "trusted": true
       },
       {
-        "line": 45,
-        "text": "- No secrets in the tree; `.gitleaks.toml` configures the scan.",
+        "line": 46,
+        "statement": "No secrets in the tree; `.gitleaks.toml` configures the scan.",
         "claim": "gitleaks is configured",
         "kind": "path",
         "spec": {
@@ -324,8 +336,8 @@
         "trusted": true
       },
       {
-        "line": 46,
-        "text": "- Never write an absolute local path into an instruction file or a doc; paths are repository-relative.",
+        "line": 47,
+        "statement": "Never write an absolute local path into an instruction file or a doc; paths are repository-relative.",
         "claim": "no absolute local path in AGENTS.md",
         "kind": "file_contains",
         "spec": {

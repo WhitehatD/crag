@@ -47,5 +47,5 @@ tools: `save`, `recall`, `propose`, `report`, `retire`.
 - Never write an absolute local path into an instruction file or a doc; paths are repository-relative.
 
 <!-- crag:status -->
-crag · 34 rules · 34 hold (4 answered by the agent) · 0 stale · 0 violated · 0 unproven · 0 unanswered · checked 2026-10-01T23:20 · HEAD 31fc9f3
+crag · 31 rules · 31 hold (4 answered by the agent) · 0 stale · 0 violated · 0 unproven · 0 unanswered · 5 partly covered · checked 2026-10-17T22:44 · HEAD 1fcbddb
 <!-- crag:end -->
