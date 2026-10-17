@@ -890,10 +890,22 @@ struct RecallIn {
     /// One note whole, instead of searching.
     #[serde(default)]
     source_id: Option<i64>,
+    /// One project to search in. Absent, the project of the repository the
+    /// caller stands in; blank or unknown, every project.
     #[serde(default)]
     project: Option<String>,
+    /// Several projects to search in at once, one ranking across them: what
+    /// the prompt hook sends for the chain the agent stands in and the
+    /// projects its conversation touched. Takes precedence over `project`.
+    #[serde(default)]
+    projects: Vec<String>,
     #[serde(default = "default_limit")]
     limit: usize,
+    /// How many milliseconds the caller can wait for the delivered notes'
+    /// checks to be read again; past it, a check is delivered with its last
+    /// reading, dated. Absent, [`REREAD_BUDGET`].
+    #[serde(default)]
+    reread_ms: Option<u64>,
 }
 
 fn default_limit() -> usize {
@@ -936,34 +948,44 @@ async fn recall(
         }
         _ => return fail("give one of query, source_id or check_id, not several").into_response(),
     };
+    let started = std::time::Instant::now();
     let query_vector = vector_for(&app, query.to_string(), true).await;
     let session = session_of(&headers);
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
     };
-    let project = project_or_standing(
-        body.project.as_deref(),
-        &headers,
-        &store,
-        &DeviceRoots::load(app.roots.as_deref()),
-    );
+    let scope = if body.projects.is_empty() {
+        crag_core::Scope::project(
+            project_or_standing(
+                body.project.as_deref(),
+                &headers,
+                &store,
+                &DeviceRoots::load(app.roots.as_deref()),
+            )
+            .as_deref(),
+        )
+    } else {
+        crag_core::Scope::within(&body.projects)
+    };
+    let project = match &scope {
+        crag_core::Scope::Within(p) if p.len() == 1 => Some(p[0].clone()),
+        _ => None,
+    };
     let meaning = app
         .semantic
         .get()
         .zip(query_vector.as_deref())
         .map(|(s, v)| (s.as_ref(), v));
-    let recalled = match embed::recall(store.conn(), meaning, query, project.as_deref(), body.limit)
-    {
+    let recalled = match embed::recall(store.conn(), meaning, query, &scope, body.limit) {
         Ok(r) => r,
         Err(e) => return fail(e).into_response(),
     };
-    eprintln!("{}", recall_log_line(query, project.as_deref(), &recalled));
     let ranking = match recalled.ranking {
         embed::Ranking::FtsEmbed => "words+meaning",
         embed::Ranking::Fts => "words",
     };
-    let hits = recalled.hits;
+    let hits = &recalled.hits;
 
     // Refreshing appends results, so each one still goes through the write
     // mutex `record` uses everywhere else — two refreshes racing on one lane
@@ -975,14 +997,22 @@ async fn recall(
     let resolver = app.resolver(&store);
     // The re-read of ALL the delivered notes' checks is bounded, not each
     // note's: past it a check is delivered with its last reading, dated.
-    let until = std::time::Instant::now() + REREAD_BUDGET;
+    // The bound is the caller's when it says how long it can wait, and
+    // never more than crag's own.
+    let budget = body
+        .reread_ms
+        .map(std::time::Duration::from_millis)
+        .map_or(REREAD_BUDGET, |b| b.min(REREAD_BUDGET));
+    let until = started + budget;
 
     let mut out: Vec<(f64, serde_json::Value)> = Vec::with_capacity(hits.len());
-    for h in &hits {
+    let mut refresh_failed = 0usize;
+    for h in hits {
         // A refresh that fails is not a recall that fails. The story is still
         // worth delivering; it is delivered with whatever its checks last
-        // said, which is strictly better than delivering nothing.
-        let standings = crag_core::store::ask::deliver_checks_until(
+        // said, and SAYS so: a note whose checks could not be read again is
+        // not a note with no checks.
+        let (standings, refreshed) = match crag_core::store::ask::deliver_checks_until(
             &store,
             &app.write,
             &resolver,
@@ -990,8 +1020,14 @@ async fn recall(
             h.id,
             &session,
             Some(until),
-        )
-        .unwrap_or_default();
+        ) {
+            Ok(s) => (s, true),
+            Err(e) => {
+                eprintln!("crag: refreshing note {}'s checks failed: {e:#}", h.id);
+                refresh_failed += 1;
+                (last_standings(&store, &resolver, &app.device, h.id), false)
+            }
+        };
         // `dated` is said from the words its checks are delivered with, so
         // the hit and its checks never disagree; recall ranked it by the
         // same rule over the readings it had before this refresh.
@@ -1001,20 +1037,54 @@ async fn recall(
                 .filter_map(|c| crag_core::reply::Verdict::parse(c.verdict)),
         )
         .is_some();
-        let (hit, rank) = hit_json(&store, h, &standings, dated);
+        let (mut hit, rank) = hit_json(&store, h, &standings, dated);
+        if !refreshed {
+            hit["refresh_failed"] = serde_json::json!(true);
+        }
         out.push((rank, hit));
     }
     // Best first, with a note nothing verifies ranked at half again.
     out.sort_by(|a, b| b.0.total_cmp(&a.0));
-    Json(serde_json::json!({
+    let elapsed_ms = started.elapsed().as_millis();
+    eprintln!(
+        "{}",
+        recall_log_line(query, &scope, &recalled, elapsed_ms, refresh_failed)
+    );
+    let mut reply = serde_json::json!({
         "ok": true,
         "query": query,
         "project": project,
+        "projects": scope.projects(),
         "checked": crag_core::clock::now_minute(),
         "ranking": ranking,
+        "elapsed_ms": elapsed_ms,
         "hits": out.into_iter().map(|(_, h)| h).collect::<Vec<_>>(),
-    }))
-    .into_response()
+    });
+    if refresh_failed > 0 {
+        reply["refresh_failed"] = serde_json::json!(refresh_failed);
+    }
+    Json(reply).into_response()
+}
+
+/// What a note's checks last said, read nothing: what a recall delivers
+/// for a note whose refresh failed, so the failure is named beside the
+/// last readings rather than hidden behind an empty list.
+fn last_standings(
+    store: &Store,
+    resolver: &crag_core::CachedRoots<'_>,
+    device: &str,
+    source_id: i64,
+) -> Vec<crag_core::store::ask::Standing> {
+    store
+        .live_checks_for(source_id)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|c| {
+            crag_core::store::ask::standing_now(store, resolver, device, source_id, c.id)
+                .ok()
+                .flatten()
+        })
+        .collect()
 }
 
 /// The most time one recall spends re-reading the checks of the notes it
@@ -1216,17 +1286,26 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
 /// How much of a query the recall log line keeps.
 const LOGGED_QUERY_CHARS: usize = 40;
 
-/// One stderr line per `/recall`, so the similarity floor can be tuned from
-/// what recall actually saw:
+/// One stderr line per `/recall`, so the similarity floor and the latency
+/// can be read off what recall actually did:
 ///
-/// `recall "<query, 40 chars>" project=<p> ranking=<r> top=[id:sim, …] floor=<f> dropped=<n>`
+/// `recall "<query, 40 chars>" scope=<p,q> ranking=<r> top=[id:sim, …] floor=<f> dropped=<n> ms=<t>`
 ///
-/// `project` and `floor` are `-` when absent (an unscoped recall; a
-/// full-text ranking), as is a hit's `sim` when it has no vector. `top` is
-/// every hit returned, best first, similarity to three places. `dropped` is
-/// how many full-text candidates the floor removed. Quotes and line breaks
-/// in the query are written as `'` and a space, so the line stays one line.
-fn recall_log_line(query: &str, project: Option<&str>, r: &embed::Recalled) -> String {
+/// `scope` is the projects searched, comma-joined, `-` for every project;
+/// `floor` is `-` for a full-text ranking, as is a hit's `sim` when it has
+/// no vector. `top` is every hit returned, best first, similarity to three
+/// places. `dropped` is how many full-text candidates the floor removed.
+/// `ms` is the whole call, the re-read of the delivered checks included;
+/// ` refresh_failed=<n>` follows when any note's checks could not be read
+/// again. Quotes and line breaks in the query are written as `'` and a
+/// space, so the line stays one line.
+fn recall_log_line(
+    query: &str,
+    scope: &crag_core::Scope,
+    r: &embed::Recalled,
+    elapsed_ms: u128,
+    refresh_failed: usize,
+) -> String {
     let q: String = query
         .chars()
         .take(LOGGED_QUERY_CHARS)
@@ -1246,9 +1325,14 @@ fn recall_log_line(query: &str, project: Option<&str>, r: &embed::Recalled) -> S
         .collect::<Vec<_>>()
         .join(", ");
     let floor = r.floor.map_or("-".to_string(), |f| format!("{f:.3}"));
+    let failed = if refresh_failed > 0 {
+        format!(" refresh_failed={refresh_failed}")
+    } else {
+        String::new()
+    };
     format!(
-        "recall \"{q}\" project={} ranking={} top=[{top}] floor={floor} dropped={}",
-        project.unwrap_or("-"),
+        "recall \"{q}\" scope={} ranking={} top=[{top}] floor={floor} dropped={} ms={elapsed_ms}{failed}",
+        scope.label(),
         r.ranking.as_str(),
         r.dropped
     )
@@ -5834,12 +5918,14 @@ crag · 0 rules
             recall_log_line(
                 "where did we \"leave\" off
 with the hooks and the daemon",
-                Some("crag"),
-                &r
+                &crag_core::Scope::within(["crag", "infra"]),
+                &r,
+                412,
+                1
             ),
             concat!(
-                "recall \"where did we 'leave' off with the hooks \" project=crag ",
-                "ranking=fts+embed top=[5298:0.712, 12:-] floor=0.550 dropped=3"
+                "recall \"where did we 'leave' off with the hooks \" scope=crag,infra ",
+                "ranking=fts+embed top=[5298:0.712, 12:-] floor=0.550 dropped=3 ms=412 refresh_failed=1"
             )
         );
         let fts = embed::Recalled {
@@ -5849,8 +5935,8 @@ with the hooks and the daemon",
             dropped: 0,
         };
         assert_eq!(
-            recall_log_line("q", None, &fts),
-            "recall \"q\" project=- ranking=fts top=[] floor=- dropped=0"
+            recall_log_line("q", &crag_core::Scope::All, &fts, 7, 0),
+            "recall \"q\" scope=- ranking=fts top=[] floor=- dropped=0 ms=7"
         );
     }
 
@@ -5950,6 +6036,119 @@ with the hooks and the daemon",
         .await;
         assert_eq!(r["ranking"], "words+meaning", "{r}");
         assert!(r["hits"].as_array().unwrap().is_empty(), "{r}");
+    }
+
+    #[tokio::test]
+    async fn one_recall_spans_several_projects_and_keeps_project_less_notes() {
+        let Bed { app, .. } = bed("recall-scope");
+        let mut saved = Vec::new();
+        for (project, story) in [
+            (Some("crag"), "crag: the daemon binds loopback port 8786"),
+            (
+                Some("infra"),
+                "infra: the daemon binds loopback behind the VPS firewall",
+            ),
+            (
+                Some("leyoda"),
+                "leyoda: the daemon binds loopback in docker",
+            ),
+            (
+                None,
+                "everywhere: a daemon binds loopback only, never 0.0.0.0",
+            ),
+        ] {
+            let r = post(
+                &app,
+                "/save",
+                serde_json::json!({ "story": story, "project": project }),
+            )
+            .await;
+            saved.push((project, r["source_id"].as_i64().unwrap()));
+        }
+        let ids = |r: &serde_json::Value| -> Vec<i64> {
+            r["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["id"].as_i64().unwrap())
+                .collect()
+        };
+        let of = |p: Option<&str>| saved.iter().find(|(q, _)| *q == p).unwrap().1;
+
+        // Two projects in one call: both, and the project-less note; not
+        // the third project's. One ranking, one `elapsed_ms`.
+        let r = post(
+            &app,
+            "/recall",
+            serde_json::json!({ "query": "daemon binds loopback", "projects": ["crag", "infra"] }),
+        )
+        .await;
+        let got = ids(&r);
+        assert!(got.contains(&of(Some("crag"))), "{r}");
+        assert!(got.contains(&of(Some("infra"))), "{r}");
+        assert!(got.contains(&of(None)), "{r}");
+        assert!(!got.contains(&of(Some("leyoda"))), "{r}");
+        assert_eq!(r["projects"], serde_json::json!(["crag", "infra"]), "{r}");
+        assert!(
+            r["project"].is_null(),
+            "several projects name no single one: {r}"
+        );
+        assert!(r["elapsed_ms"].is_number(), "{r}");
+
+        // `projects` outranks `project`; blanks are dropped; one name is
+        // still reported as `project`.
+        let r = post(
+            &app,
+            "/recall",
+            serde_json::json!({ "query": "daemon binds loopback", "project": "leyoda",
+                                "projects": ["", "crag", " "] }),
+        )
+        .await;
+        let got = ids(&r);
+        assert!(got.contains(&of(Some("crag"))), "{r}");
+        assert!(!got.contains(&of(Some("leyoda"))), "{r}");
+        assert_eq!(r["project"], "crag", "{r}");
+        assert_eq!(r["projects"], serde_json::json!(["crag"]), "{r}");
+
+        // All blank: every project.
+        let r = post(
+            &app,
+            "/recall",
+            serde_json::json!({ "query": "daemon binds loopback", "projects": [""] }),
+        )
+        .await;
+        assert_eq!(ids(&r).len(), 4, "{r}");
+        assert_eq!(r["projects"], serde_json::json!([]), "{r}");
+    }
+
+    #[tokio::test]
+    async fn a_recall_whose_refresh_cannot_run_says_so_and_keeps_the_last_readings() {
+        let Bed { app, db, file } = bed("recall-refresh-failed");
+        let check = seeded_check(&app, &file, "the daemon binds loopback only").await;
+        let ask = serde_json::json!({ "query": "a story worth a question", "project": "crag" });
+        let first = post(&app, "/recall", ask.clone()).await;
+        assert!(first.get("refresh_failed").is_none(), "{first}");
+        assert_eq!(
+            first["hits"][0]["statements"][0]["check_id"], check,
+            "{first}"
+        );
+
+        // The ledger refuses the row a refresh records. Ranking still reads;
+        // delivery fails; the note is still delivered, with the failure
+        // named, never as a note that was just verified.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_results BEFORE INSERT ON check_results
+             BEGIN SELECT RAISE(ABORT, 'refresh blocked'); END;",
+        )
+        .unwrap();
+        let r = post(&app, "/recall", ask).await;
+        conn.execute_batch("DROP TRIGGER refuse_results;").unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["refresh_failed"], 1, "{r}");
+        let hit = &r["hits"][0];
+        assert_eq!(hit["id"], first["hits"][0]["id"], "{r}");
+        assert_eq!(hit["refresh_failed"], true, "{hit}");
     }
 
     #[tokio::test]

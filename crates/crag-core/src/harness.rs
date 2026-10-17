@@ -46,9 +46,20 @@ pub struct Sighting {
     pub last_seen_at: String,
     pub last_cwd: Option<String>,
     pub last_session: Option<String>,
+    /// Milliseconds every timed run took, summed.
+    pub elapsed_ms: i64,
+    /// The longest timed run, in milliseconds.
+    pub elapsed_max_ms: i64,
+    /// How many runs were timed.
+    pub elapsed_runs: i64,
 }
 
 impl Sighting {
+    /// The mean run, in milliseconds; `None` before any run was timed.
+    pub fn elapsed_mean_ms(&self) -> Option<i64> {
+        (self.elapsed_runs > 0).then(|| self.elapsed_ms / self.elapsed_runs)
+    }
+
     /// A sighting where nothing has ever been understood, though the hook has
     /// run. The payload contract has drifted; the event name has not.
     pub fn is_unreadable(&self) -> bool {
@@ -125,11 +136,30 @@ pub fn record_error(
     Ok(())
 }
 
+/// Record how long one hook run took, start to finish, against its pair.
+/// The row exists by now ([`record`] or [`record_error`] ran first); a run
+/// whose row does not is tallied as seen once so the time is not lost.
+pub fn record_elapsed(conn: &Connection, harness: &str, event: &str, ms: i64) -> Result<()> {
+    let now = crate::store::record::utcnow_iso();
+    conn.execute(
+        "INSERT INTO harness_sightings
+             (harness, event, seen, understood, first_seen_at, last_seen_at,
+              elapsed_ms, elapsed_max_ms, elapsed_runs)
+         VALUES (?1, ?2, 1, 0, ?4, ?4, ?3, ?3, 1)
+         ON CONFLICT(harness, event) DO UPDATE SET
+             elapsed_ms     = elapsed_ms + ?3,
+             elapsed_max_ms = MAX(elapsed_max_ms, ?3),
+             elapsed_runs   = elapsed_runs + 1",
+        params![harness, event, ms.max(0), now],
+    )?;
+    Ok(())
+}
+
 /// Every pair the ledger has ever seen, newest activity first.
 pub fn all(conn: &Connection) -> Result<Vec<Sighting>> {
     let mut stmt = conn.prepare(
         "SELECT harness, event, seen, understood, subjectless, errored, first_seen_at,
-                last_seen_at, last_cwd, last_session
+                last_seen_at, last_cwd, last_session, elapsed_ms, elapsed_max_ms, elapsed_runs
            FROM harness_sightings
           ORDER BY last_seen_at DESC",
     )?;
@@ -145,6 +175,9 @@ pub fn all(conn: &Connection) -> Result<Vec<Sighting>> {
             last_seen_at: r.get(7)?,
             last_cwd: r.get(8)?,
             last_session: r.get(9)?,
+            elapsed_ms: r.get(10)?,
+            elapsed_max_ms: r.get(11)?,
+            elapsed_runs: r.get(12)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -185,6 +218,39 @@ mod tests {
         assert_eq!(got[0].understood, 1);
         assert_eq!(got[0].first_seen_at, "2026-09-05T00:00:00Z");
         assert_eq!(got[0].last_cwd.as_deref(), Some("/repo"));
+    }
+
+    #[test]
+    fn a_run_is_timed_and_the_tally_keeps_the_sum_and_the_worst() {
+        let conn = ledger();
+        record(
+            &conn,
+            "claude-code",
+            "prompt",
+            Reading::Understood,
+            Some("/r"),
+            None,
+            "t",
+        )
+        .unwrap();
+        record_elapsed(&conn, "claude-code", "prompt", 300).unwrap();
+        record_elapsed(&conn, "claude-code", "prompt", 2_700).unwrap();
+        record_elapsed(&conn, "claude-code", "prompt", 600).unwrap();
+        let got = all(&conn).unwrap();
+        assert_eq!(got.len(), 1, "a tally, not a log");
+        assert_eq!(got[0].seen, 1, "timing a run does not count it twice");
+        assert_eq!((got[0].elapsed_runs, got[0].elapsed_max_ms), (3, 2_700));
+        assert_eq!(got[0].elapsed_mean_ms(), Some(1_200));
+
+        // A run timed before its sighting landed still counts, once.
+        record_elapsed(&conn, "codex", "post-tool", 40).unwrap();
+        let codex = find(&all(&conn).unwrap(), "codex", "post-tool")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            (codex.seen, codex.elapsed_runs, codex.elapsed_ms),
+            (1, 1, 40)
+        );
     }
 
     #[test]

@@ -52,7 +52,7 @@ pub mod clock;
 pub use identity::author::{derive_reads, file_substrate_fp, proposition_fp};
 pub use identity::trigger::{parse_surface, ChangeSet, Surface};
 pub use identity::{anchor_for, changed_since, decompose, device_id, head_commit, lane_binding};
-pub use recall::{attach, recall, save_note, CheckDraft, Hit};
+pub use recall::{attach, recall, save_note, CheckDraft, Hit, Scope};
 pub use reply::{canonical, derive_state, CheckResult, Location, Outcome, PreviousResult, State};
 pub use source::{Origin, Source};
 pub use spec::Kind;

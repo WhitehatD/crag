@@ -295,19 +295,23 @@ fn parse_payload(raw: &str) -> Option<serde_json::Value> {
 }
 
 /// Where the daemon answers. One machine, one daemon, one port.
-const DAEMON_URL: &str = "http://127.0.0.1:8786";
+pub const DAEMON_URL: &str = "http://127.0.0.1:8786";
 
 /// Run one hook. Always succeeds.
 ///
 /// `captures` is where a payload crag could not read is written (see
-/// [`capture_unknown`]); `None` writes nothing.
+/// [`capture_unknown`]); `None` writes nothing. `daemon_url` is where the
+/// daemon answers: [`DAEMON_URL`] in every installed hook, another address
+/// only when a person is measuring a hook against a daemon on a copy.
 pub fn run(
     event: Event,
     harness_name: Option<&str>,
     db: &Path,
     roots: Option<PathBuf>,
     captures: Option<&Path>,
+    daemon_url: &str,
 ) -> Result<()> {
+    let started = std::time::Instant::now();
     let mut raw = String::new();
     // Stdin that is not UTF-8 reads as nothing, which `try_run` reports as a
     // payload it could not read.
@@ -315,14 +319,40 @@ pub fn run(
         raw.clear();
     }
     let out = guarded(event, harness_name, db, |attempt| {
-        try_run(&raw, attempt, event, db, roots, captures, DAEMON_URL)
+        try_run(&raw, attempt, event, db, roots, captures, daemon_url)
     });
     if !out.is_empty() {
         use std::io::Write;
         // A closed stdout is the harness's business; the exit stays 0.
         let _ = writeln!(std::io::stdout(), "{out}");
     }
+    // How long the harness waited on this run, once the answer is out: the
+    // number a timeout is diagnosed from, kept with the tally so it costs
+    // one row per (harness, event) and no log. A tally that cannot be
+    // written does not fail the hook.
+    let harness = harness_name
+        .and_then(Harness::parse)
+        .unwrap_or_else(|| harness::detect_from_payload(&parse_payload(&raw).unwrap_or_default()));
+    let _ = record_elapsed(db, harness, event, started.elapsed());
     Ok(())
+}
+
+/// Record how long one hook run took, in the sighting tally
+/// ([`crag_core::harness::record_elapsed`]).
+fn record_elapsed(
+    db: &Path,
+    harness: Harness,
+    event: Event,
+    elapsed: std::time::Duration,
+) -> Result<()> {
+    let conn = rusqlite::Connection::open(db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(2))?;
+    crag_core::harness::record_elapsed(
+        &conn,
+        harness.name(),
+        event.as_str(),
+        elapsed.as_millis().min(i64::MAX as u128) as i64,
+    )
 }
 
 /// What one hook run has established so far, for the failure line if it does
@@ -810,14 +840,6 @@ fn prompt(
     // opened. The working set is that evidence, and it is a fact the harness
     // reported rather than a guess about what might matter.
     let names = recall_projects(&conn, here)?;
-    // One recall per project. A session standing in no known project and
-    // touching none makes one unscoped recall, and keeps only its
-    // project-less notes — see `in_scope`.
-    let scopes: Vec<Option<&str>> = if names.is_empty() {
-        vec![None]
-    } else {
-        names.iter().map(|p| Some(p.as_str())).collect()
-    };
 
     // THROUGH THE DAEMON, always: the daemon is the only writer and
     // refresh-on-delivery is a write. It reads each delivered note's local
@@ -825,22 +847,24 @@ fn prompt(
     // file would carry whatever its checks last said, which is the
     // stale-but-looks-verified case crag exists to prevent, so with no
     // daemon nothing is delivered at all.
+    //
+    // ONE recall, across every project in scope at once: the daemon ranks
+    // them together and reads the delivered checks within one budget. A
+    // session standing in no known project and touching none recalls
+    // unscoped, and keeps only its project-less notes (`in_scope`).
+    let Some(batch) =
+        recall_via_daemon(daemon_url, here.root(), query, &names, RECALLED, caller).answered()?
+    else {
+        return Ok(DAEMON_DOWN_MEMORY.to_string());
+    };
     let mut hits: Vec<Hit> = Vec::new();
-    for scope in scopes {
-        let Some(batch) =
-            recall_via_daemon(daemon_url, here.root(), query, scope, RECALLED, caller)
-                .answered()?
-        else {
-            return Ok(DAEMON_DOWN_MEMORY.to_string());
-        };
-        for hit in batch
-            .into_iter()
-            .filter(worth_delivering)
-            .filter(|h| in_scope(h.project.as_deref(), &names))
-        {
-            if !hits.iter().any(|h| h.id == hit.id) {
-                hits.push(hit);
-            }
+    for hit in batch
+        .into_iter()
+        .filter(worth_delivering)
+        .filter(|h| in_scope(h.project.as_deref(), &names))
+    {
+        if !hits.iter().any(|h| h.id == hit.id) {
+            hits.push(hit);
         }
     }
     // Best first across the whole chain. The innermost project does not
@@ -850,8 +874,10 @@ fn prompt(
     Ok(memory_block(&hits, query, &checked, &broken))
 }
 
-/// How many notes one prompt asks the daemon for, per project.
-const RECALLED: usize = 5;
+/// How many notes one prompt asks the daemon for, across every project in
+/// scope. More than the block shows, so the floor and the scope have
+/// something to cut.
+const RECALLED: usize = 8;
 
 /// How long a touched project stays in a session's recall. The working set
 /// is evidence of where the agent is working NOW; a project edited hours ago
@@ -1151,18 +1177,30 @@ impl Statement {
     }
 }
 
-/// Ask the daemon to recall. A daemon that is not there is
-/// [`Asked::Unreachable`]; one that was reached and failed is
-/// [`Asked::Failed`].
+/// Ask the daemon to recall across `projects` (every project when empty).
+/// A daemon that is not there is [`Asked::Unreachable`]; one that was
+/// reached and failed is [`Asked::Failed`].
+///
+/// The daemon is told how long it may spend re-reading the delivered notes'
+/// checks: half of what this hook waits for its answer, so the reply is
+/// back with time to spare for the hook's own work and the harness's
+/// timeout. A check past that budget is delivered with its last reading,
+/// dated, which the block says.
 fn recall_via_daemon(
     daemon_url: &str,
     cwd: &Path,
     query: &str,
-    project: Option<&str>,
+    projects: &[String],
     limit: usize,
     caller: &crag_core::Session,
 ) -> Asked<Vec<Hit>> {
-    let body = serde_json::json!({ "query": query, "project": project, "limit": limit });
+    let reread_ms = wait_or(std::time::Duration::from_secs(3)).as_millis() / 2;
+    let body = serde_json::json!({
+        "query": query,
+        "projects": projects,
+        "limit": limit,
+        "reread_ms": reread_ms,
+    });
     let req = located(
         declared(ureq::post(&format!("{daemon_url}/recall")), caller),
         cwd,
@@ -1907,7 +1945,9 @@ mod tests {
         )
         .unwrap();
         let score = |q: &str| {
-            let h = crag_core::recall(&conn, q, None, 3).unwrap().remove(0);
+            let h = crag_core::recall(&conn, q, &crag_core::Scope::All, 3)
+                .unwrap()
+                .remove(0);
             worth_delivering(&delivered(h.matched, h.terms))
         };
         assert!(!score("lets refactor the daemon onboarding copy"));
@@ -2212,6 +2252,74 @@ mod tests {
                 "tool_response": { "output": "" }
             }),
         )
+    }
+
+    #[test]
+    fn a_prompt_standing_in_a_workspace_makes_one_recall_across_its_projects() {
+        // The live shape that timed out: a cwd that is not a repository but
+        // the parent of several. The hook used to recall once per project,
+        // in series; now it recalls once, naming them all.
+        let (db, workspace) = two_project_workspace("workspace-one-recall");
+        let crag = note(
+            &db,
+            Some("crag"),
+            "crag: the Kustomize overlay calendar slot",
+        );
+        let leyoda = note(
+            &db,
+            Some("leyoda"),
+            "leyoda: the Kustomize overlay calendar slot",
+        );
+        let shared = note(&db, None, "global: the Kustomize overlay calendar slot");
+        let store = Store::open_readonly(&db).unwrap();
+        let roots = DeviceRoots::load(None);
+        let caller = crag_core::Session::default();
+
+        // Counts every recall the daemon answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = crate::daemon::build(db.clone(), None).unwrap();
+        let counted = {
+            let calls = calls.clone();
+            app.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let calls = calls.clone();
+                    async move {
+                        if req.uri().path() == "/recall" {
+                            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        next.run(req).await
+                    }
+                },
+            ))
+        };
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async move {
+                let l = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(l, counted).await.unwrap();
+            });
+        });
+
+        let incoming = Incoming {
+            session_id: Some("ws-1".into()),
+            cwd: Some(workspace.clone()),
+            prompt: Some("Kustomize overlay calendar slot".into()),
+            ..Incoming::default()
+        };
+        let here = standing(&incoming, &store, &roots).unwrap();
+        assert_eq!(here.projects().len(), 2, "both siblings, none touched yet");
+        let out = prompt(&store, &here, &caller, &incoming, &url).unwrap();
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one recall for two projects: {out}"
+        );
+        for id in [crag, leyoda, shared] {
+            assert!(out.contains(&format!("#{id}")), "{out}");
+        }
     }
 
     #[test]
@@ -3048,8 +3156,13 @@ mod tests {
 
         // Dated: three of three counted words do not hold. Recall's ranking
         // agrees.
-        let hits =
-            crag_core::recall(store.conn(), "daemon binds loopback port", Some("crag"), 3).unwrap();
+        let hits = crag_core::recall(
+            store.conn(),
+            "daemon binds loopback port",
+            &crag_core::Scope::project(Some("crag")),
+            3,
+        )
+        .unwrap();
         assert!(hits[0].dated);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3224,7 +3337,7 @@ The previous session broke 1 rule of AGENTS.md: "Never run rm -rf inside the rep
             &daemon,
             &repo,
             "where does the config live",
-            Some("crag"),
+            &["crag".to_string()],
             RECALLED,
             &crag_core::Session::default(),
         ) else {
@@ -3500,7 +3613,7 @@ Full notes: recall(source_id=12), recall(source_id=13)
             &url,
             Path::new("/repo"),
             "anything",
-            None,
+            &[],
             1,
             &crag_core::Session::default(),
         ) else {

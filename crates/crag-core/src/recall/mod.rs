@@ -433,20 +433,9 @@ pub(crate) const STANDING_CAP: usize = 100;
 /// rather than the first page by bm25; at most [`STANDING_CAP`] of it are
 /// weighed for demotion. Every hit is returned, however low its coverage:
 /// deciding what is too weak to show belongs to the caller.
-pub fn recall(
-    conn: &Connection,
-    query: &str,
-    project: Option<&str>,
-    limit: usize,
-) -> Result<Vec<Hit>> {
+pub fn recall(conn: &Connection, query: &str, scope: &Scope, limit: usize) -> Result<Vec<Hit>> {
     let pool = limit.saturating_mul(4).min(RECALL_POOL_CAP).max(limit);
-    let mut hits = ranked(
-        conn,
-        query,
-        project,
-        pool,
-        pool.min(STANDING_CAP).max(limit),
-    )?;
+    let mut hits = ranked(conn, query, scope, pool, pool.min(STANDING_CAP).max(limit))?;
     standing(conn, &mut hits)?;
     // Stable: equal demoted scores keep their bm25 order.
     hits.sort_by(|a, b| (b.score * b.demotion()).total_cmp(&(a.score * a.demotion())));
@@ -623,7 +612,7 @@ fn headline(content: &str) -> &str {
 pub(crate) fn ranked(
     conn: &Connection,
     query: &str,
-    project: Option<&str>,
+    scope: &Scope,
     pool: usize,
     limit: usize,
 ) -> Result<Vec<Hit>> {
@@ -633,27 +622,25 @@ pub(crate) fn ranked(
     }
     let matchable = fts_query(query);
     let needles: Vec<Vec<String>> = terms.iter().map(|t| tokens(t)).collect();
-    // An empty string is never a project name a caller meant to scope to —
-    // it is what "no project" looks like once it has passed through a JSON
-    // body or a CLI flag with `#[serde(default)]`. The SQL below tests
-    // `?2 IS NULL` for "scoping is off"; a bare empty string is NOT NULL, so
-    // it silently scoped to notes whose own `project` column is empty/NULL
-    // instead of disabling the filter — the caller's "search everything"
-    // request became "search almost nothing" with no error anywhere.
-    let project = project.filter(|p| !p.is_empty());
+    let (in_scope, scope_args) = scope.clause("i.project", 2);
+    let sql = format!(
+        "SELECT i.id, i.project, i.type, i.content, i.tags, fts.rank, i.created_at
+           FROM insights_fts fts
+           JOIN insights i ON i.id = fts.rowid
+          WHERE insights_fts MATCH ?1
+            AND i.status = 'active'
+            AND i.superseded_by IS NULL
+            AND {in_scope}
+          ORDER BY fts.rank
+          LIMIT ?{}",
+        2 + scope_args.len()
+    );
+    let mut args: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(matchable)];
+    args.extend(scope_args);
+    args.push(rusqlite::types::Value::Integer(pool as i64));
 
-    let sql = "SELECT i.id, i.project, i.type, i.content, i.tags, fts.rank, i.created_at
-                 FROM insights_fts fts
-                 JOIN insights i ON i.id = fts.rowid
-                WHERE insights_fts MATCH ?1
-                  AND i.status = 'active'
-                  AND i.superseded_by IS NULL
-                  AND (?2 IS NULL OR i.project = ?2 OR i.project IS NULL)
-                ORDER BY fts.rank
-                LIMIT ?3";
-
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map(params![matchable, project, pool as i64], |r| {
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, Option<String>>(1)?,
@@ -814,6 +801,88 @@ pub(crate) fn hit_of(
     }
 }
 
+/// Which notes a recall may return.
+///
+/// A recall is scoped to the projects the caller stands in, all of them at
+/// once: one call, one ranking across them, rather than one call per
+/// project. A note of no project is always in scope.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Scope {
+    /// Every active note.
+    #[default]
+    All,
+    /// Notes of these projects, and notes of no project. Never empty: see
+    /// [`Scope::within`].
+    Within(Vec<String>),
+}
+
+impl Scope {
+    /// The scope one project name gives: that project, or everything when
+    /// the name is absent or blank. An empty string is never a project a
+    /// caller meant to scope to; it is what "no project" looks like once it
+    /// has passed through a JSON body or a CLI flag.
+    pub fn project(project: Option<&str>) -> Self {
+        Self::within(project)
+    }
+
+    /// The scope a list of project names gives, blank names dropped,
+    /// duplicates folded; everything when none is left.
+    pub fn within<I, S>(projects: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut names: Vec<String> = projects
+            .into_iter()
+            .map(|p| p.as_ref().trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        names.sort();
+        names.dedup();
+        if names.is_empty() {
+            Scope::All
+        } else {
+            Scope::Within(names)
+        }
+    }
+
+    /// The projects named, none for [`Scope::All`].
+    pub fn projects(&self) -> &[String] {
+        match self {
+            Scope::All => &[],
+            Scope::Within(p) => p,
+        }
+    }
+
+    /// The scope as a log writes it: `-` for everything, else the names
+    /// comma-joined.
+    pub fn label(&self) -> String {
+        match self {
+            Scope::All => "-".to_string(),
+            Scope::Within(p) => p.join(","),
+        }
+    }
+
+    /// An SQL condition on the project column `col`, its parameters numbered
+    /// from `first`, and those parameters in order.
+    pub(crate) fn clause(&self, col: &str, first: usize) -> (String, Vec<rusqlite::types::Value>) {
+        match self {
+            Scope::All => ("1 = 1".to_string(), Vec::new()),
+            Scope::Within(projects) => {
+                let marks = (first..first + projects.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let args = projects
+                    .iter()
+                    .map(|p| rusqlite::types::Value::Text(p.clone()))
+                    .collect();
+                (format!("({col} IS NULL OR {col} IN ({marks}))"), args)
+            }
+        }
+    }
+}
+
 /// How many of the query's terms appear in a note's content or tags. A term
 /// of several tokens (`read-surface`) is present only where its tokens occur
 /// consecutively within one field, as an FTS5 phrase is.
@@ -909,7 +978,7 @@ mod tests {
         let hits = recall(
             &conn,
             "purple elephant daemon orchestra banana",
-            Some("crag"),
+            &Scope::project(Some("crag")),
             8,
         )
         .unwrap();
@@ -927,12 +996,18 @@ mod tests {
             "The daemon binds loopback port 8786 at startup.",
             Some("network"),
         );
-        let hits = recall(&conn, "which PORT does the daemon use network", None, 8).unwrap();
+        let hits = recall(
+            &conn,
+            "which PORT does the daemon use network",
+            &Scope::All,
+            8,
+        )
+        .unwrap();
         assert_eq!(hits[0].id, id);
         // "use" is not in the note; every other surviving term is.
         assert_eq!((hits[0].matched, hits[0].terms), (3, 4));
 
-        let hits = recall(&conn, "daemon port network", None, 8).unwrap();
+        let hits = recall(&conn, "daemon port network", &Scope::All, 8).unwrap();
         assert_eq!(hits[0].score, 1.0);
     }
 
@@ -941,7 +1016,7 @@ mod tests {
         let conn = ledger("recall-phrase");
         let together = note(&conn, "The read-surface of a check.", None);
         let apart = note(&conn, "Read the surface of a check.", None);
-        let hits = recall(&conn, "read-surface check", None, 8).unwrap();
+        let hits = recall(&conn, "read-surface check", &Scope::All, 8).unwrap();
         let score_of = |id| hits.iter().find(|h| h.id == id).map(|h| h.score);
         assert_eq!(score_of(together), Some(1.0));
         assert_eq!(score_of(apart), Some(0.5));
@@ -955,7 +1030,13 @@ mod tests {
             "We want to see what you can do with the thing and how it is.",
             None,
         );
-        let hits = recall(&conn, "lets see what we can do about gardening", None, 8).unwrap();
+        let hits = recall(
+            &conn,
+            "lets see what we can do about gardening",
+            &Scope::All,
+            8,
+        )
+        .unwrap();
         assert!(
             hits.is_empty(),
             "{:?}",
@@ -1006,7 +1087,7 @@ mod tests {
     fn higher_coverage_outranks_a_better_bm25_rank() {
         let conn = ledger("recall-order");
         let (dense, broad) = bm25_prefers_the_narrower_note(&conn);
-        let hits = recall(&conn, "daemon ledger", None, 3).unwrap();
+        let hits = recall(&conn, "daemon ledger", &Scope::All, 3).unwrap();
         assert_eq!(hits[0].id, broad);
         assert_eq!(hits[0].score, 1.0);
         assert!(hits[1..]
@@ -1018,7 +1099,7 @@ mod tests {
     fn the_best_by_coverage_is_found_beyond_the_first_bm25_page() {
         let conn = ledger("recall-pool");
         let (_, broad) = bm25_prefers_the_narrower_note(&conn);
-        let hits = recall(&conn, "daemon ledger", None, 1).unwrap();
+        let hits = recall(&conn, "daemon ledger", &Scope::All, 1).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, broad);
     }
@@ -1356,7 +1437,13 @@ mod tests {
         .unwrap();
         trusted_reading(&conn, unproven, true);
 
-        let hits = recall(&conn, "daemon loopback port", Some("crag"), 8).unwrap();
+        let hits = recall(
+            &conn,
+            "daemon loopback port",
+            &Scope::project(Some("crag")),
+            8,
+        )
+        .unwrap();
         let order: Vec<(i64, bool)> = hits.iter().map(|h| (h.id, h.dated)).collect();
         assert_eq!(order[0], (fresh, false), "{order:?}");
         assert!(
@@ -1420,7 +1507,7 @@ mod tests {
             "2026-07-01T00:00:00.000000+00:00",
         );
 
-        let hits = recall(&conn, "where we left off", None, 8).unwrap();
+        let hits = recall(&conn, "where we left off", &Scope::All, 8).unwrap();
         let by = |id| hits.iter().find(|h| h.id == id).unwrap();
         assert_eq!(by(newest).superseded_by_newer, None);
         assert_eq!(by(older).superseded_by_newer, Some(newest));
@@ -1505,7 +1592,7 @@ mod tests {
             trusted_reading(&conn, id, true);
         }
         let log = traced(&conn);
-        let hits = recall(&conn, "daemon port", None, 30).unwrap();
+        let hits = recall(&conn, "daemon port", &Scope::All, 30).unwrap();
         // SQLite traces what FTS5 runs inside the MATCH too, each prefixed
         // `-- `; those are the index's own reads, not statements recall runs.
         let ran: Vec<String> = std::mem::take(&mut *log.lock().unwrap())
@@ -1540,7 +1627,7 @@ mod tests {
             .filter(|s| s.load(&conn).is_ok() && !s.is_empty());
         let qv = semantic.as_ref().map(|s| s.embed_query(query).unwrap());
         let meaning = semantic.as_ref().zip(qv.as_deref());
-        let all = embed::recall(&conn, meaning, query, Some("crag"), 100).unwrap();
+        let all = embed::recall(&conn, meaning, query, &Scope::project(Some("crag")), 100).unwrap();
         eprintln!("ranking: {}", all.ranking.as_str());
         let key = |h: &Hit| h.fused.unwrap_or(h.score);
         let show = |label: &str, hits: &[&Hit]| {
@@ -1562,7 +1649,7 @@ mod tests {
         let mut before: Vec<&Hit> = all.hits.iter().collect();
         before.sort_by(|a, b| key(b).total_cmp(&key(a)));
         show("before (undemoted)", &before);
-        let after = embed::recall(&conn, meaning, query, Some("crag"), 5).unwrap();
+        let after = embed::recall(&conn, meaning, query, &Scope::project(Some("crag")), 5).unwrap();
         show("after", &after.hits.iter().collect::<Vec<_>>());
         let pos = |id| after.hits.iter().position(|h| h.id == id);
         let current = pos(5293)

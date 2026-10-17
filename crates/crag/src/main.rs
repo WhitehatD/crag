@@ -27,7 +27,7 @@ USAGE:
                                             The one process that writes the
                                             ledger, on 127.0.0.1
     crag mcp       [--url <daemon-url>]     stdio MCP bridge to the daemon
-    crag hook <prompt|post-tool> [--db <path>] [--roots <file>]
+    crag hook <prompt|post-tool> [--db <path>] [--roots <file>] [--url <daemon-url>]
                                             What a harness runs at each moment
     crag check     [--root <dir>] [--json]  Answer .crag/checks.json against
                                             this checkout, for CI. Exits 1 when
@@ -69,6 +69,7 @@ fn main() -> Result<()> {
                 &db,
                 flag(&args[2..], "--roots").map(PathBuf::from),
                 Some(&captures_dir()),
+                &flag(&args[2..], "--url").unwrap_or_else(|| hook::DAEMON_URL.to_string()),
             )
         }
         Some("daemon") => {

@@ -57,6 +57,25 @@ The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
   watched for drift.
 
 ### Since the entry above
+- **One recall per prompt, however many projects are in scope.** The prompt
+  hook used to recall once per project, in series: standing in a workspace
+  directory above nine registered repositories cost nine daemon calls and
+  blew Claude Code's eight-second hook timeout. `/recall` takes `projects`,
+  a list searched as one scope with one ranking (`Scope` in
+  `crag-core/src/recall`), and `reread_ms`, how long the caller can wait for
+  the delivered checks to be read again; the hook sends half of its own
+  wait. Measured on a copy of the live ledger: the workspace prompt fell
+  from 2.3 s to 0.15 s, a repository prompt from 0.69 s to 0.42 s.
+- **A refresh that fails is said, not hidden.** A recall whose delivered
+  checks could not be read again (a ledger error while recording) used to
+  return the note with an empty statements list, indistinguishable from a
+  note with no checks. It now returns the last readings with
+  `refresh_failed` on the hit and on the reply, and logs the cause.
+- **Every hook run and every recall is timed.** `harness_sightings` gains
+  `elapsed_ms`, `elapsed_max_ms` and `elapsed_runs` (migration 21), one row
+  per harness and moment; the daemon's recall log line carries `scope=` and
+  `ms=`, and `refresh_failed=` when it happened. `crag hook` takes `--url`
+  so a hook can be measured against a daemon serving a copy.
 - **Two hooks, prompt and post-tool.** Session start and session end are
   gone from the hooks, the harness declarations and `crag init`, which now
   removes the entries an older crag wrote for them. Their work moved into

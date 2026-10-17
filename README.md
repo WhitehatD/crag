@@ -101,7 +101,7 @@ crag init      [--db <path>]             attach crag to this machine
 crag uninstall                           detach it; the ledger is untouched
 crag daemon    --db <path>               the one process that records answers, on 127.0.0.1
 crag mcp       [--url <daemon-url>]      stdio MCP bridge, five tools
-crag hook      <prompt|post-tool>        what a harness runs when a prompt is submitted and after a tool
+crag hook      <prompt|post-tool> [--url <daemon-url>]  what a harness runs when a prompt is submitted and after a tool
 crag check     [--root <dir>] [--json]   answer .crag/checks.json for CI; exit 1 on a broken trusted rule
 ```
 

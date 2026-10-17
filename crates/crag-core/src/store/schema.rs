@@ -69,7 +69,34 @@ const MIGRATIONS: &[Migration] = &[
     ),
     (19, "retired_reason", retired_reason),
     (20, "sessions_answered", sessions_answered),
+    (21, "sightings_elapsed", sightings_elapsed),
 ];
+
+/// How long hook runs take: `harness_sightings.elapsed_ms` is the sum over
+/// every timed run and `elapsed_max_ms` the longest, so the mean and the
+/// worst case a harness waited on crag can be read off the tally without a
+/// log. `elapsed_runs` counts the runs that were timed, which is every run
+/// since this column exists.
+fn sightings_elapsed(conn: &Connection) -> Result<()> {
+    add_column_if_missing(
+        conn,
+        "harness_sightings",
+        "elapsed_ms",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column_if_missing(
+        conn,
+        "harness_sightings",
+        "elapsed_max_ms",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column_if_missing(
+        conn,
+        "harness_sightings",
+        "elapsed_runs",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+}
 
 /// Why crag retired a check itself, when it did: `checks.retired_reason`,
 /// NULL for a check an agent retired or one still asked. The daemon's
@@ -1320,6 +1347,32 @@ mod tests {
     }
 
     #[test]
+    fn migration_21_adds_the_elapsed_tally_to_sightings() {
+        let conn = version_zero_ledger();
+        ensure(&conn).unwrap();
+        for col in ["elapsed_ms", "elapsed_max_ms", "elapsed_runs"] {
+            assert!(
+                has_column(&conn, "harness_sightings", col).unwrap(),
+                "{col}"
+            );
+        }
+        conn.execute(
+            "INSERT INTO harness_sightings (harness, event, first_seen_at, last_seen_at)
+             VALUES ('h', 'e', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let (sum, max, runs): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT elapsed_ms, elapsed_max_ms, elapsed_runs FROM harness_sightings",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((sum, max, runs), (0, 0, 0));
+    }
+
+    #[test]
     fn migration_14_adds_a_conversation_link_and_a_subjectless_tally() {
         let conn = version_zero_ledger();
         ensure(&conn).unwrap();
@@ -1549,7 +1602,13 @@ mod tests {
 
         // The ledger searches as before: the note is found, the file's old
         // story (its path) is not a note any more.
-        let hits = crate::recall::recall(&conn, "loopback", Some("crag"), 8).unwrap();
+        let hits = crate::recall::recall(
+            &conn,
+            "loopback",
+            &crate::recall::Scope::project(Some("crag")),
+            8,
+        )
+        .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, 1);
     }

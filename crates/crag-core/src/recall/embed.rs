@@ -14,7 +14,7 @@
 //! Vectors are stored little-endian `f32`, normalised to unit length, so the
 //! cosine of two of them is their dot product.
 
-use crate::recall::{self, Hit};
+use crate::recall::{self, Hit, Scope};
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -354,12 +354,12 @@ pub fn recall(
     conn: &Connection,
     meaning: Option<(&Semantic, &[f32])>,
     query: &str,
-    project: Option<&str>,
+    scope: &Scope,
     limit: usize,
 ) -> Result<Recalled> {
     let Some((sem, qv)) = meaning.filter(|(s, _)| !s.is_empty()) else {
         return Ok(Recalled {
-            hits: recall::recall(conn, query, project, limit)?,
+            hits: recall::recall(conn, query, scope, limit)?,
             ranking: Ranking::Fts,
             floor: None,
             dropped: 0,
@@ -373,11 +373,10 @@ pub fn recall(
             dropped: 0,
         });
     }
-    let project = project.filter(|p| !p.is_empty());
     let floor = sem.embedder.min_similarity();
 
     // Words: the full-text candidates the model does not rule out.
-    let mut words = recall::ranked(conn, query, project, LIST * 4, LIST * 4)?;
+    let mut words = recall::ranked(conn, query, scope, LIST * 4, LIST * 4)?;
     for h in &mut words {
         h.similarity = sem.similarity(qv, h.id);
     }
@@ -393,7 +392,7 @@ pub fn recall(
         .into_iter()
         .filter(|(_, s)| *s >= floor)
         .collect();
-    let mut eligible = recallable(conn, query, &near, project)?;
+    let mut eligible = recallable(conn, query, &near, scope)?;
     let near: Vec<(i64, f32)> = near
         .into_iter()
         .filter(|(id, _)| eligible.contains_key(id))
@@ -442,34 +441,32 @@ pub fn recall(
     })
 }
 
-/// The notes among `candidates` that recall may return — active, not
-/// superseded, in `project` or in none — as hits scored by coverage of `query`.
+/// The notes among `candidates` that recall may return (active, not
+/// superseded, in `scope`) as hits scored by coverage of `query`.
 fn recallable(
     conn: &Connection,
     query: &str,
     candidates: &[(i64, f32)],
-    project: Option<&str>,
+    scope: &Scope,
 ) -> Result<HashMap<i64, Hit>> {
     if candidates.is_empty() {
         return Ok(HashMap::new());
     }
     let marks = vec!["?"; candidates.len()].join(",");
+    let (in_scope, scope_args) = scope.clause("project", candidates.len() + 1);
     let sql = format!(
         "SELECT id, project, type, content, tags, created_at FROM insights
           WHERE id IN ({marks})
             AND status = 'active'
             AND superseded_by IS NULL
-            AND (?{n} IS NULL OR project = ?{n} OR project IS NULL)",
-        n = candidates.len() + 1
+            AND {in_scope}"
     );
     let mut args: Vec<rusqlite::types::Value> = candidates
         .iter()
         .map(|(id, _)| rusqlite::types::Value::Integer(*id))
         .collect();
-    args.push(match project {
-        Some(p) => rusqlite::types::Value::Text(p.to_string()),
-        None => rusqlite::types::Value::Null,
-    });
+    args.extend(scope_args);
+
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
         .query_map(rusqlite::params_from_iter(args), |r| {
@@ -668,7 +665,7 @@ mod tests {
 
     fn ask(conn: &Connection, sem: &Semantic, q: &str) -> Recalled {
         let qv = sem.embed_query(q).unwrap();
-        recall(conn, Some((sem, &qv)), q, None, 8).unwrap()
+        recall(conn, Some((sem, &qv)), q, &Scope::All, 8).unwrap()
     }
 
     #[test]
@@ -719,7 +716,7 @@ mod tests {
         let id = note(&conn, "daemons bind loopback", Some("networking"));
         let sem = embedded(&conn);
         let qv = sem.embed_query("networking daemons loopback").unwrap();
-        let r = recall(&conn, Some((&sem, &qv)), "zzzz", None, 8).unwrap();
+        let r = recall(&conn, Some((&sem, &qv)), "zzzz", &Scope::All, 8).unwrap();
         assert_eq!(r.hits.len(), 1);
         assert_eq!(r.hits[0].id, id);
         assert_eq!(r.hits[0].matched, 0);
@@ -737,7 +734,12 @@ mod tests {
             None,
         );
         let sem = embedded(&conn);
-        assert_eq!(recall::recall(&conn, "daemon", None, 8).unwrap().len(), 1);
+        assert_eq!(
+            recall::recall(&conn, "daemon", &Scope::All, 8)
+                .unwrap()
+                .len(),
+            1
+        );
         let r = ask(&conn, &sem, "daemon");
         assert!(
             r.hits.is_empty(),
@@ -750,13 +752,20 @@ mod tests {
     fn without_vectors_recall_is_full_text_and_says_so() {
         let conn = ledger();
         let id = note(&conn, "the daemon binds loopback", None);
-        let r = recall(&conn, None, "daemon loopback", None, 8).unwrap();
+        let r = recall(&conn, None, "daemon loopback", &Scope::All, 8).unwrap();
         assert_eq!(r.ranking, Ranking::Fts);
         assert_eq!(r.hits[0].id, id);
 
         let empty = Semantic::new(Box::new(Hashed));
         let qv = empty.embed_query("daemon").unwrap();
-        let r = recall(&conn, Some((&empty, &qv)), "daemon loopback", None, 8).unwrap();
+        let r = recall(
+            &conn,
+            Some((&empty, &qv)),
+            "daemon loopback",
+            &Scope::All,
+            8,
+        )
+        .unwrap();
         assert_eq!(
             r.ranking,
             Ranking::Fts,
@@ -789,7 +798,14 @@ mod tests {
         )
         .unwrap();
         let qv = sem.embed_query("loopback daemon").unwrap();
-        let r = recall(&conn, Some((&sem, &qv)), "loopback daemon", Some("crag"), 8).unwrap();
+        let r = recall(
+            &conn,
+            Some((&sem, &qv)),
+            "loopback daemon",
+            &Scope::project(Some("crag")),
+            8,
+        )
+        .unwrap();
         let ids: Vec<i64> = r.hits.iter().map(|h| h.id).collect();
         assert!(!ids.contains(&other), "{ids:?}");
         assert!(!ids.contains(&old), "{ids:?}");
@@ -938,10 +954,10 @@ mod tests {
             let (mut fts_hits, mut fused_hits) = (0, 0);
             let (mut fts_rr, mut fused_rr) = (0.0, 0.0);
             for (id, q) in BENCH {
-                let words = recall::recall(&conn, q, None, 5).unwrap();
+                let words = recall::recall(&conn, q, &Scope::All, 5).unwrap();
                 let fts_rank = words.iter().position(|h| h.id == id);
                 let qv = sem.embed_query(q).unwrap();
-                let fused = recall(&conn, Some((&sem, &qv)), q, None, 5).unwrap();
+                let fused = recall(&conn, Some((&sem, &qv)), q, &Scope::All, 5).unwrap();
                 let fused_rank = fused.hits.iter().position(|h| h.id == id);
                 let sim = sem.similarity(&qv, id);
                 fts_hits += usize::from(fts_rank.is_some());
@@ -972,8 +988,8 @@ mod tests {
                 let all = sem.nearest(&qv, usize::MAX);
                 let top = all[0].1;
                 eprintln!("       {}", spread(&all));
-                let r = recall(&conn, Some((&sem, &qv)), q, None, 8).unwrap();
-                let words = recall::recall(&conn, q, None, 8).unwrap();
+                let r = recall(&conn, Some((&sem, &qv)), q, &Scope::All, 8).unwrap();
+                let words = recall::recall(&conn, q, &Scope::All, 8).unwrap();
                 eprintln!(
                     "unrelated {q:?}: top sim {top:.3}, fused returns {}, fts alone returns {} (best coverage {:.2})",
                     r.hits.len(),
