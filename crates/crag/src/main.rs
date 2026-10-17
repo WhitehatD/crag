@@ -11,6 +11,7 @@ mod daemon;
 mod harness;
 mod hook;
 mod mcp;
+mod status;
 
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
@@ -33,6 +34,10 @@ USAGE:
                                             this checkout, for CI. Exits 1 when
                                             a trusted repo check is stale or
                                             violated
+    crag status    [--db <path>]            The ledger, the daemon, how much of
+                                            the memory is checked, and how the
+                                            hooks are doing. Read-only
+    crag --version                          The version of this binary
 
 Everything else goes through the agent: save, recall, propose, report and
 retire are the daemon's five calls, reached through `crag mcp`.
@@ -80,6 +85,19 @@ fn main() -> Result<()> {
                 args.port.unwrap_or(8786),
                 Some(models_dir()),
             )
+        }
+        Some("status") => {
+            let db = flag(&args[1..], "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_db);
+            std::process::exit(status::run(
+                &db,
+                &flag(&args[1..], "--url").unwrap_or_else(|| hook::DAEMON_URL.to_string()),
+            )?)
+        }
+        Some("-V") | Some("--version") | Some("version") => {
+            println!("crag {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
         }
         Some("-h") | Some("--help") | None => {
             print!("{USAGE}");

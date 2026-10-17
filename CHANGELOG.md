@@ -71,6 +71,20 @@ The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
   return the note with an empty statements list, indistinguishable from a
   note with no checks. It now returns the last readings with
   `refresh_failed` on the hit and on the reply, and logs the cause.
+- **A read answers about the checkout the agent stands in.** `save`,
+  `recall`, `propose` and `recall(check_id)` pin every project of the
+  caller's repository chain (`x-crag-cwd`) to that checkout before reading,
+  so an agent in a linked worktree is answered about its worktree, never
+  about whichever checkout of the project crag saw last.
+- **Recall ranks by what it just read.** The candidate pool is half again
+  wider than the reply, every candidate's checks are read, and the pool is
+  ranked again on those readings before it is cut: a note that broke since
+  it was last read falls on the first recall after the break.
+- **`crag status` and `crag --version`.** One read-only screen: the binary,
+  the ledger and its schema, whether the daemon answers and which ledger it
+  serves, how many notes carry a check, how many checks are trusted, and
+  per harness and moment how often the hooks ran, failed, and how long they
+  took on average and at worst.
 - **A judged answer comes due.** A check the agent answers was answered once
   and stood forever; `every_days` was read by nothing and nothing compared
   what the agent looked at with what is there now. Every `report` is now

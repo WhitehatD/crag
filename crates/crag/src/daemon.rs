@@ -59,6 +59,9 @@ pub struct Engine {
     pub(crate) arrivals: Mutex<std::collections::HashMap<String, std::time::Instant>>,
     /// When the daemon last looked for sessions gone quiet.
     pub(crate) quiet_looked: Mutex<Option<std::time::Instant>>,
+    /// The checkout chain each caller directory stands in, projects to
+    /// roots, with when it was resolved ([`Engine::checkout_of`]).
+    checkouts: Mutex<std::collections::HashMap<String, Checkout>>,
     started: std::time::Instant,
     /// The embedding model and every stored vector, once loaded. Empty until
     /// then, and for good when no model can be had: recall is full-text only
@@ -87,7 +90,73 @@ impl Engine {
     /// The receipt says `in-process`. Every other loopback port keeps its
     /// socket read.
     pub(crate) fn resolver<'a>(&'a self, store: &'a Store) -> crag_core::CachedRoots<'a> {
-        let resolver = crag_core::CachedRoots::new(store, DeviceRoots::load(self.roots.as_deref()));
+        self.resolver_with(store, DeviceRoots::load(self.roots.as_deref()))
+    }
+
+    /// [`Engine::resolver`], with every project of the checkout chain the
+    /// caller declared (`x-crag-cwd`) pinned to that checkout: a read asked
+    /// for an agent answers about the tree that agent is editing. A caller
+    /// that declared nowhere gets the device's roots.
+    pub(crate) fn resolver_at<'a>(
+        &'a self,
+        store: &'a Store,
+        headers: &HeaderMap,
+    ) -> crag_core::CachedRoots<'a> {
+        let mut roots = DeviceRoots::load(self.roots.as_deref());
+        if let Some(cwd) = headers
+            .get(CWD_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .filter(|c| !c.trim().is_empty())
+        {
+            for (project, root) in self.checkout_of(store, cwd) {
+                roots = roots.pin(&project, root);
+            }
+        }
+        self.resolver_with(store, roots)
+    }
+
+    /// The projects and roots of the repository chain at `cwd`, innermost
+    /// first; cached per directory for [`CHECKOUT_TTL`], since resolving it
+    /// spawns git.
+    fn checkout_of(&self, store: &Store, cwd: &str) -> Vec<(String, PathBuf)> {
+        let now = std::time::Instant::now();
+        if let Some((at, chain)) = self
+            .checkouts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(cwd)
+        {
+            if now.duration_since(*at) < CHECKOUT_TTL {
+                return chain.clone();
+            }
+        }
+        let incoming = crate::harness::Incoming {
+            cwd: Some(PathBuf::from(cwd)),
+            ..Default::default()
+        };
+        let roots = DeviceRoots::load(self.roots.as_deref());
+        let chain: Vec<(String, PathBuf)> = crate::hook::standing(&incoming, store, &roots)
+            .map(|s| {
+                s.chain
+                    .into_iter()
+                    .filter_map(|c| c.project.map(|p| (p, c.root)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut cache = self.checkouts.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 256 {
+            cache.retain(|_, (at, _)| now.duration_since(*at) < CHECKOUT_TTL);
+        }
+        cache.insert(cwd.to_string(), (now, chain.clone()));
+        chain
+    }
+
+    fn resolver_with<'a>(
+        &'a self,
+        store: &'a Store,
+        roots: DeviceRoots,
+    ) -> crag_core::CachedRoots<'a> {
+        let resolver = crag_core::CachedRoots::new(store, roots);
         match self.port.get() {
             Some(port) => resolver.answering_itself(*port, move |path| match path {
                 "/health" => (200, health_body(self).to_string()),
@@ -102,6 +171,14 @@ impl Engine {
         }
     }
 }
+
+/// When one caller directory's checkout chain was resolved, and its
+/// projects with their roots, innermost first.
+type Checkout = (std::time::Instant, Vec<(String, PathBuf)>);
+
+/// How long a caller directory's checkout chain is reused before it is
+/// resolved again.
+const CHECKOUT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The five calls: the route, and the name a caller knows it by.
 ///
@@ -173,6 +250,7 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
         maintains: false,
         arrivals: Mutex::new(Default::default()),
         quiet_looked: Mutex::new(None),
+        checkouts: Mutex::new(Default::default()),
         started: std::time::Instant::now(),
         semantic: OnceLock::new(),
         port: OnceLock::new(),
@@ -729,7 +807,7 @@ async fn save(
             crag_core::instruction::propose::check_id(&c.asks, c.kind, &c.spec, c.spec.expect())
         })
         .collect();
-    let resolver = app.resolver(&store);
+    let resolver = app.resolver_at(&store, &headers);
     let mut rejected = Vec::new();
     let mut born = Vec::new();
     for item in body.checks {
@@ -977,7 +1055,14 @@ async fn recall(
         .get()
         .zip(query_vector.as_deref())
         .map(|(s, v)| (s.as_ref(), v));
-    let recalled = match embed::recall(store.conn(), meaning, query, &scope, body.limit) {
+    // The pool is wider than the reply: ranking chose it by the readings it
+    // had, and a note re-read on the way out can rise or fall. It is ranked
+    // again by what this delivery read, then cut to `limit`.
+    let pool = body
+        .limit
+        .saturating_add(body.limit / 2 + 1)
+        .min(RERANK_POOL_CAP);
+    let recalled = match embed::recall(store.conn(), meaning, query, &scope, pool) {
         Ok(r) => r,
         Err(e) => return fail(e).into_response(),
     };
@@ -994,7 +1079,7 @@ async fn recall(
     // read: `deliver_checks_until` takes it only per check, for the record
     // step, so a slow filesystem stat on one note's check no longer queues
     // every other request sharing this daemon behind it.
-    let resolver = app.resolver(&store);
+    let resolver = app.resolver_at(&store, &headers);
     // The re-read of ALL the delivered notes' checks is bounded, not each
     // note's: past it a check is delivered with its last reading, dated.
     // The bound is the caller's when it says how long it can wait, and
@@ -1043,8 +1128,10 @@ async fn recall(
         }
         out.push((rank, hit));
     }
-    // Best first, with a note nothing verifies ranked at half again.
+    // Best first by what this delivery read, with a note nothing verifies
+    // ranked at half again; then cut to what was asked for.
     out.sort_by(|a, b| b.0.total_cmp(&a.0));
+    out.truncate(body.limit);
     let elapsed_ms = started.elapsed().as_millis();
     eprintln!(
         "{}",
@@ -1086,6 +1173,9 @@ fn last_standings(
         })
         .collect()
 }
+
+/// The most candidates one recall re-reads and re-ranks.
+const RERANK_POOL_CAP: usize = 24;
 
 /// The most time one recall spends re-reading the checks of the notes it
 /// delivers, all of them together.
@@ -1200,7 +1290,7 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
         Err(e) => return fail(e).into_response(),
     };
     let session = session_of(headers);
-    let resolver = app.resolver(&store);
+    let resolver = app.resolver_at(&store, headers);
     let until = std::time::Instant::now() + REREAD_BUDGET;
     let standings = crag_core::store::ask::deliver_checks_until(
         &store,
@@ -2079,7 +2169,7 @@ async fn propose(
     // retired, is not born and is not read here; one whose reader found its
     // target and could not read it as its kind is refused on its line with
     // the reader's reason, never admitted.
-    let resolver = app.resolver(&store);
+    let resolver = app.resolver_at(&store, &headers);
     let content_id = |claim: &str, kind: Kind, spec: &Spec| {
         crag_core::instruction::propose::check_id(claim, kind, spec, spec.expect())
     };
@@ -2464,7 +2554,7 @@ fn explain(app: &Engine, headers: &HeaderMap, check_id: i64) -> axum::response::
     // What the check says now: a fresh local read, recorded like any
     // delivery's, with the sentence every other view shows for it.
     let session = session_of(headers);
-    let resolver = app.resolver(&store);
+    let resolver = app.resolver_at(&store, headers);
     // A retired check is not asked again: it is shown as it last stood.
     let now = (!check.is_retired())
         .then(|| {
@@ -6039,6 +6129,137 @@ with the hooks and the daemon",
         assert_eq!(
             recall_log_line("q", &crag_core::Scope::All, &fts, 7, 0),
             "recall \"q\" scope=- ranking=fts top=[] floor=- dropped=0 ms=7"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_asked_from_a_linked_worktree_answers_about_that_worktree() {
+        // A5: two checkouts of one project disagree. The project's recorded
+        // root is the main checkout; the agent stands in a linked worktree
+        // where the file was removed. Its recall reads the worktree, never
+        // whichever checkout crag saw last.
+        let Bed { app, db, .. } = bed("worktree-pin");
+        let main = db.parent().unwrap().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        git_in(&main, &["init", "-q"]);
+        std::fs::write(main.join("settings.toml"), "[server]\nport = 8786\n").unwrap();
+        git_in(&main, &["add", "."]);
+        git_in(&main, &["commit", "-q", "-m", "first"]);
+        let wt = db.parent().unwrap().join("feature");
+        git_in(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                wt.to_str().unwrap(),
+            ],
+        );
+        git_in(&wt, &["rm", "-q", "settings.toml"]);
+        git_in(&wt, &["commit", "-q", "-m", "drop settings"]);
+        register_project(&db, "widget", &main);
+
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "the widget config lives in settings.toml",
+                "project": "widget",
+                "checks": [{ "claim": "settings.toml exists", "kind": "path",
+                             "spec": { "path": "settings.toml" } }]
+            }),
+        )
+        .await;
+        assert!(saved["ok"].as_bool().unwrap(), "{saved}");
+
+        let ask = |cwd: &std::path::Path| {
+            Request::builder()
+                .method("POST")
+                .uri("/recall")
+                .header("content-type", "application/json")
+                .header(CWD_HEADER, cwd.to_string_lossy().replace('\\', "/"))
+                .body(Body::from(
+                    serde_json::json!({ "query": "widget config settings.toml", "project": "widget" })
+                        .to_string(),
+                ))
+                .unwrap()
+        };
+        let read = |req: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+        let from_main = read(ask(&main)).await;
+        assert_eq!(
+            from_main["hits"][0]["statements"][0]["verdict"], "verified",
+            "{from_main}"
+        );
+        let from_wt = read(ask(&wt)).await;
+        assert_eq!(
+            from_wt["hits"][0]["statements"][0]["verdict"], "out of date",
+            "the worktree the agent stands in has no settings.toml: {from_wt}"
+        );
+        // And the main checkout is still read as itself afterwards.
+        let again = read(ask(&main)).await;
+        assert_eq!(
+            again["hits"][0]["statements"][0]["verdict"], "verified",
+            "{again}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_note_that_broke_since_ranking_is_ranked_by_what_this_recall_read() {
+        // A6: ranking picks its pool from stored readings. A note whose
+        // check broke since must fall below one that still holds, on the
+        // first recall after the break, not the second.
+        let Bed { app, db, .. } = bed("rerank");
+        let dir = db.parent().unwrap();
+        let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+        std::fs::write(&a, "loopback\n").unwrap();
+        std::fs::write(&b, "loopback\n").unwrap();
+        let save = |story: &str, file: &std::path::Path| {
+            serde_json::json!({
+                "story": story,
+                "checks": [{ "claim": "it binds loopback", "kind": "file_contains",
+                             "spec": { "path": file.to_string_lossy().replace('\\', "/"),
+                                       "pattern": "loopback" } }]
+            })
+        };
+        // The first note matches the query best by words.
+        let first = post(
+            &app,
+            "/save",
+            save("daemon binds loopback port alpha beta", &a),
+        )
+        .await;
+        let second = post(&app, "/save", save("daemon binds loopback port alpha", &b)).await;
+        let (first, second) = (
+            first["source_id"].as_i64().unwrap(),
+            second["source_id"].as_i64().unwrap(),
+        );
+        let ids = |r: &serde_json::Value| -> Vec<i64> {
+            r["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["id"].as_i64().unwrap())
+                .collect()
+        };
+        let q = serde_json::json!({ "query": "daemon binds loopback port alpha beta", "limit": 1 });
+        let r = post(&app, "/recall", q.clone()).await;
+        assert_eq!(ids(&r), vec![first], "{r}");
+
+        std::fs::write(&a, "nothing here\n").unwrap();
+        let r = post(&app, "/recall", q).await;
+        assert_eq!(
+            ids(&r),
+            vec![second],
+            "the broken note fell on the first recall: {r}"
         );
     }
 

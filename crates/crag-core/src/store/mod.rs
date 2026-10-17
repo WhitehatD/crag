@@ -943,6 +943,11 @@ fn msys_to_native(s: &str) -> String {
 #[derive(Clone)]
 pub struct DeviceRoots {
     overrides: std::collections::HashMap<String, String>,
+    /// Projects pinned to the checkout a request stands in. Checked before
+    /// everything else: a check asked on behalf of an agent editing a linked
+    /// worktree answers about that worktree, not about whichever checkout of
+    /// the project was seen last.
+    pins: std::collections::HashMap<String, PathBuf>,
 }
 
 impl DeviceRoots {
@@ -974,7 +979,19 @@ impl DeviceRoots {
                 }
             }
         }
-        Self { overrides }
+        Self {
+            overrides,
+            pins: Default::default(),
+        }
+    }
+
+    /// Pin `project` to `root` for every resolution through this value: the
+    /// checkout the caller stands in.
+    pub fn pin(mut self, project: &str, root: PathBuf) -> Self {
+        if !project.trim().is_empty() && root.is_dir() {
+            self.pins.insert(project.trim().to_string(), root);
+        }
+        self
     }
 
     pub fn resolve(&self, store: &Store, project: &str) -> Option<PathBuf> {
@@ -987,6 +1004,9 @@ impl DeviceRoots {
         let project = project.trim();
         if project.is_empty() {
             return None;
+        }
+        if let Some(root) = self.pins.get(project) {
+            return Some(root.clone());
         }
         if let Some(root) = self.overrides.get(project).and_then(|r| normalize_root(r)) {
             return Some(root);
