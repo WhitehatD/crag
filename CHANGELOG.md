@@ -71,6 +71,11 @@ The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
   return the note with an empty statements list, indistinguishable from a
   note with no checks. It now returns the last readings with
   `refresh_failed` on the hit and on the reply, and logs the cause.
+- **A session rule needs a genuinely earlier call.** `precedes` and
+  `before_any` accepted one call that matched both sides (`git commit &&
+  cargo test` held "tests before commit"): the log records a call, not what
+  ran inside it, so such a call proves no order and no longer licenses
+  itself. A call that was itself preceded still arms the rule for the next.
 - **Every hook run and every recall is timed.** `harness_sightings` gains
   `elapsed_ms`, `elapsed_max_ms` and `elapsed_runs` (migration 21), one row
   per harness and moment; the daemon's recall log line carries `scope=` and

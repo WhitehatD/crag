@@ -151,15 +151,19 @@ impl Rule {
                 let mut unarmed: Vec<&ToolCall> = Vec::new();
                 let mut last_pair: Option<(&ToolCall, &ToolCall)> = None;
                 for c in calls {
-                    if first.hit(c) {
-                        armed = Some(c);
-                    }
+                    // A call is judged before it can arm: one call matching
+                    // both sides (`git commit && cargo test`) proves nothing
+                    // about which ran first, so it cannot license itself.
+                    // Only a call that came strictly earlier counts.
                     if then.hit(c) {
                         total += 1;
                         match armed.take() {
                             Some(f) => last_pair = Some((f, c)),
                             None => unarmed.push(c),
                         }
+                    }
+                    if first.hit(c) {
+                        armed = Some(c);
                     }
                 }
                 if total == 0 {
@@ -214,7 +218,9 @@ impl Rule {
                 let Some(pos) = calls.iter().position(|c| then.hit(c)) else {
                     return (true, format!("ran no call matching {}", then.describe));
                 };
-                match calls[..=pos].iter().find(|c| first.hit(c)) {
+                // Strictly before: the call being judged is not its own
+                // precedent.
+                match calls[..pos].iter().find(|c| first.hit(c)) {
                     Some(f) => (true, format!("ran {} before {}", ran(f), ran(&calls[pos]))),
                     None => (
                         false,
@@ -823,10 +829,27 @@ mod tests {
     }
 
     #[test]
-    fn one_command_running_tests_then_committing_counts() {
-        let (held, _) =
-            tests_before_commit().evaluate(&calls(&[("Bash", "cargo test && git commit -m x")]));
-        assert!(held);
+    fn one_command_matching_both_sides_proves_no_order_and_does_not_count() {
+        // The log records a call, not what ran inside it: `cargo test && git
+        // commit` and `git commit && cargo test` are one call each and
+        // identical to the rule. Neither can be its own precedent; a strict
+        // rule needs a genuinely earlier call.
+        for cmd in [
+            "cargo test && git commit -m x",
+            "git commit -m x && cargo test",
+        ] {
+            let (held, why) = tests_before_commit().evaluate(&calls(&[("Bash", cmd)]));
+            assert!(!held, "{cmd}: {why}");
+            assert!(why.contains("with no call matching"), "{why}");
+        }
+        // A combined call that was itself preceded still arms the rule for
+        // the commit after it: it is a genuinely earlier `cargo test` there.
+        let (held, why) = tests_before_commit().evaluate(&calls(&[
+            ("Bash", "cargo test"),
+            ("Bash", "cargo test && git commit -m x"),
+            ("Bash", "git commit -m y"),
+        ]));
+        assert!(held, "{why}");
     }
 
     #[test]
@@ -880,6 +903,14 @@ mod tests {
         let (held, why) = r.evaluate(&calls(&[("Read", "/repo/a.rs")]));
         assert!(held);
         assert!(why.starts_with("ran no call matching Edit|Write"), "{why}");
+        // A call matching both sides is not its own precedent.
+        let both = rule(json!({
+            "rule": "before_any",
+            "first": {"tool": "Bash", "matches": "read"},
+            "then": {"tool": "Bash"},
+        }));
+        let (held, _) = both.evaluate(&calls(&[("Bash", "read x && write y")]));
+        assert!(!held, "one call cannot precede itself");
     }
 
     #[test]
