@@ -92,6 +92,21 @@ pub fn target(raw: &str) -> Option<Target> {
             });
         }
     }
+    // `/c/Users/x`, as Git Bash and MSYS write `C:/Users/x`.
+    if cfg!(windows) {
+        let b = raw.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/' {
+            let path = PathBuf::from(format!(
+                "{}:/{}",
+                (b[1] as char).to_ascii_uppercase(),
+                &raw[3..]
+            ));
+            return Some(Target::Outside {
+                directory: raw.ends_with(is_sep),
+                path,
+            });
+        }
+    }
     let b = raw.as_bytes();
     let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
     let directory = raw.ends_with(is_sep) || raw.rsplit(is_sep).next() == Some(".");
@@ -452,6 +467,14 @@ mod tests {
                 assert!(!directory);
             }
             other => panic!("{other:?}"),
+        }
+        if cfg!(windows) {
+            match target("/c/Users/x.txt") {
+                Some(Target::Outside { path, .. }) => {
+                    assert_eq!(path, PathBuf::from("C:/Users/x.txt"))
+                }
+                other => panic!("{other:?}"),
+            }
         }
         // `~name` is not the home directory: a relative name.
         assert!(matches!(target("~x/y"), Some(Target::Relative { .. })));
