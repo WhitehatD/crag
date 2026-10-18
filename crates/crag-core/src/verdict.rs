@@ -199,12 +199,11 @@ pub fn verdict(
     }
 }
 
-/// The text of the statement a check verifies. On this branch a check IS its
-/// statement, so this is the claim it asks (`checks.asks`); every renderer
-/// reads a statement's words through here, so when statements are sited of
-/// their own this is the one place that changes.
+/// The text of the statement a check verifies: the instruction-file line it
+/// was proposed on, else its claim (`checks.asks`), which for a note's check
+/// IS its statement. Every renderer reads a statement's words through here.
 pub fn statement_text(check: &crate::store::Check) -> &str {
-    &check.asks
+    check.statement_text()
 }
 
 /// How much of its statement a check covers, when its verdict said

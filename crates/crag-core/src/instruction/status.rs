@@ -194,6 +194,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
     let mut hidden = Vec::new();
     let mut away = Vec::new();
     let mut not_yet = Vec::new();
+    let mut unanchored = Vec::new();
 
     let mut edited_holds = Vec::new();
     for e in entries {
@@ -209,6 +210,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
             (Fact::Answer, _) => ask.push(e),
             (Fact::Unknown, Some(Unknown::CannotLook)) => away.push(e),
             (Fact::Unknown, Some(Unknown::NeverHeld)) => never_held.push(e),
+            (Fact::Unknown, Some(Unknown::Unanchored)) => unanchored.push(e),
             (Fact::Unknown, _) => not_yet.push(e),
         }
     }
@@ -240,7 +242,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
             .collect::<Vec<_>>(),
     );
     let elsewhere = lines_in(&away);
-    let unknown = lines_in(&never_held) + lines_in(&not_yet) + elsewhere;
+    let unknown = lines_in(&never_held) + lines_in(&not_yet) + lines_in(&unanchored) + elsewhere;
     let uncheckable = coverage.uncheckable.len();
     let partial = {
         let mut ids: Vec<i64> = entries
@@ -286,6 +288,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
         && gone.is_empty()
         && ask.is_empty()
         && never_held.is_empty()
+        && unanchored.is_empty()
         && uncheckable == 0
         && edited_holds.is_empty()
     {
@@ -352,6 +355,15 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
             if let Some(note) = &e.note {
                 out.push_str(&format!("            {note}\n"));
             }
+        }
+    }
+    if !unanchored.is_empty() {
+        out.push_str(&format!(
+            "\n{}: these lines do not name what their checks read, so nothing is said from them. Propose the section again.\n",
+            Fact::Unknown.heading()
+        ));
+        for e in &unanchored {
+            out.push_str(&format!("  {} {}{}\n", e.at(), e.claim, e.marks()));
         }
     }
     if uncheckable > 0 {
@@ -1418,14 +1430,14 @@ the daemon binds loopback only
 
     #[test]
     fn a_check_that_never_held_is_unproven_and_never_stale() {
-        let (db, note) = answered_ledger_with("trust", "0.0.0.0");
+        let (db, note) = answered_ledger_with("trust", "loopback only 0.0.0.0");
         let store = crate::store::Store::open_readonly(&db).unwrap();
         let entries = entries_for(&store, note, "dev", &view(&db)).unwrap();
         assert_eq!(entries[0].verdict, Verdict::Stale);
         assert!(entries.iter().all(|e| e.trust == Trust::Unproven));
 
         let block = render(&entries, "20:52", "abc1234");
-        assert!(block.contains("UNKNOWN"));
+        assert!(block.contains("UNKNOWN"), "{block}");
         assert!(!block.contains("CHANGED"));
     }
 

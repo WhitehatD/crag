@@ -270,6 +270,7 @@ mod tests {
             trust: "trusted".into(),
             covers: None,
             gap: None,
+            statement: None,
         }
     }
 

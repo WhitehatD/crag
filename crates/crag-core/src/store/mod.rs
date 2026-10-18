@@ -51,6 +51,10 @@ pub struct Check {
     /// With `covers = partial`: what the check does not read of its
     /// statement.
     pub gap: Option<String>,
+    /// The instruction-file statement the check was proposed on, when it was
+    /// placed on one (its first site). A note's check has none: its claim
+    /// is its statement.
+    pub statement: Option<String>,
 }
 
 impl Check {
@@ -58,9 +62,17 @@ impl Check {
         self.retired_at.is_some()
     }
 
-    /// Whether the check's claim names what it reads ([`crate::anchor`]).
+    /// Whether the check's statement names what it reads
+    /// ([`crate::anchor`]): the instruction-file line it was proposed on,
+    /// else its claim. The line, not the agent's paraphrase of it, is what
+    /// a fact about the statement is about.
     pub fn anchored(&self) -> bool {
-        crate::anchor::is_named(self.kind, &self.spec, &[&self.asks])
+        crate::anchor::is_named(self.kind, &self.spec, &[self.statement_text()])
+    }
+
+    /// The words of the statement the check verifies.
+    pub fn statement_text(&self) -> &str {
+        self.statement.as_deref().unwrap_or(&self.asks)
     }
 
     /// What the answer depends on. For a kind crag reads, derived from the
@@ -224,11 +236,15 @@ pub struct RecentReading {
 
 /// The `checks` columns a [`Check`] is read from, in [`CheckRow::read`]'s order.
 const CHECK_COLUMNS: &str = "id, insight_id, label, asks, proposition_fp, kind, spec_json, \
-     retired_at, substrate_fp, reads_json, trust, covers, gap";
+     retired_at, substrate_fp, reads_json, trust, covers, gap, \
+     (SELECT s.statement_text FROM check_sites s WHERE s.check_id = checks.id \
+       ORDER BY s.rowid LIMIT 1)";
 
 /// [`CHECK_COLUMNS`] qualified by the alias `c`.
 const CHECK_COLUMNS_OF_C: &str = "c.id, c.insight_id, c.label, c.asks, c.proposition_fp, \
-     c.kind, c.spec_json, c.retired_at, c.substrate_fp, c.reads_json, c.trust, c.covers, c.gap";
+     c.kind, c.spec_json, c.retired_at, c.substrate_fp, c.reads_json, c.trust, c.covers, c.gap, \
+     (SELECT s.statement_text FROM check_sites s WHERE s.check_id = c.id \
+       ORDER BY s.rowid LIMIT 1)";
 
 /// The kind of check `check_id`, retired or not. `None` when there is no
 /// such check or its kind no longer parses.
@@ -390,11 +406,12 @@ struct CheckRow {
     trust: String,
     covers: Option<String>,
     gap: Option<String>,
+    statement: Option<String>,
 }
 
 impl CheckRow {
     /// How many columns [`CHECK_COLUMNS`] spans.
-    const WIDTH: usize = 13;
+    const WIDTH: usize = 14;
 
     fn read(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -411,6 +428,7 @@ impl CheckRow {
             trust: r.get(at + 10)?,
             covers: r.get(at + 11)?,
             gap: r.get(at + 12)?,
+            statement: r.get(at + 13)?,
         })
     }
 
@@ -435,6 +453,7 @@ impl CheckRow {
             trust: self.trust,
             covers: self.covers,
             gap: self.gap,
+            statement: self.statement,
         })
     }
 }

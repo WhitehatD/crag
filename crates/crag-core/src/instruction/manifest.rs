@@ -169,7 +169,7 @@ pub fn evaluate(root: &Path, manifest: &Manifest) -> Vec<Finding> {
                 kind: e.kind.clone(),
                 verdict: crate::fact::Fact::of(
                     false,
-                    crate::anchor::is_named(kind, &spec, &[&e.claim]),
+                    crate::anchor::is_named(kind, &spec, &[&e.statement]),
                     e.trusted,
                     v,
                     false,

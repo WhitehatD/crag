@@ -2327,14 +2327,21 @@ async fn propose(
         .into_response();
     }
 
-    // ANCHOR: every check's claim names what it reads (crag_core::anchor).
+    // ANCHOR: the statement's own line names what each of its checks reads
+    // (crag_core::anchor). The line, not the claim: a claim is the agent's
+    // paraphrase, and a fact is about what the file says.
     let unanchored: Vec<serde_json::Value> = drafted
         .iter()
         .flat_map(|(statement, drafts)| {
+            let line = section
+                .statements
+                .get(*statement)
+                .map(|s| s.text.clone())
+                .unwrap_or_default();
             drafts
                 .iter()
                 .filter(|d| crag_core::spec::validate(d.kind, &d.spec).is_ok())
-                .filter(|d| !crag_core::anchor::is_named(d.kind, &d.spec, &[&d.claim]))
+                .filter(move |d| !crag_core::anchor::is_named(d.kind, &d.spec, &[&line]))
                 .map(move |d| {
                     serde_json::json!({
                         "statement": statement,
@@ -3202,7 +3209,7 @@ mod tests {
         git_in(&repo, &["init", "-q"]);
         std::fs::write(
             repo.join("AGENTS.md"),
-            "# Rules\n\n## Build and test\n- cargo test runs before every commit\n- clippy is clean\n",
+            "# Rules\n\n## Build and test\n- cargo test runs before every commit, as Cargo.toml declares\n- clippy is clean\n",
         )
         .unwrap();
         std::fs::write(repo.join("Cargo.toml"), "[package]\n").unwrap();
@@ -3743,7 +3750,7 @@ mod tests {
         std::fs::write(repo.join("bin/tool.js"), "console.log('hi');\n").unwrap();
         std::fs::write(
             repo.join("AGENTS.md"),
-            "# One\nthe entry point is bin/tool.js\n\n## Two\nmore",
+            "# One\nthe entry point bin/tool.js calls console.log\n\n## Two\nmore",
         )
         .unwrap();
         git(&repo, &["add", "-A"]);
@@ -3998,7 +4005,36 @@ mod tests {
     }
 
     fn agents_md_fixture() -> &'static str {
-        "# One\nthe file AGENTS.md contains \"# One\"\n\n## Two\nmore"
+        "# One\nthe file AGENTS.md contains \"# One\"; one.txt exists; NOTES.md says \"# Nowhere\"\n\n## Two\nmore"
+    }
+
+    #[tokio::test]
+    async fn a_proposed_check_is_anchored_by_its_line_not_by_its_claim() {
+        // The claim names Cargo.toml; the line does not. A fact about the
+        // line cannot come from a file the line never mentions, however the
+        // agent paraphrased it.
+        let ProposeBed {
+            app, section_hash, ..
+        } = propose_bed("propose-anchor-line", agents_md_fixture()).await;
+        let resp = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [
+                    { "statement": 0, "covers": "existence", "checks": [{
+                        "claim": "Cargo.toml exists", "kind": "path",
+                        "spec": { "path": "Cargo.toml" }
+                    }]},
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(resp["ok"], false, "{resp}");
+        assert!(
+            resp["error"].as_str().unwrap().starts_with("unanchored"),
+            "{resp}"
+        );
     }
 
     #[tokio::test]
@@ -4046,9 +4082,9 @@ mod tests {
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
                 "verdicts": [
                     { "statement": 0, "covers": "full", "checks": [{
-                        "claim": "AGENTS.md has a heading # Nowhere",
+                        "claim": "NOTES.md has a heading # Nowhere",
                         "kind": "file_contains",
-                        "spec": { "path": "AGENTS.md", "pattern": "# Nowhere" }
+                        "spec": { "path": "NOTES.md", "pattern": "# Nowhere" }
                     }]},
                 ]
             }),
@@ -4064,9 +4100,9 @@ mod tests {
             resp["born_failing"],
             serde_json::json!([{
                 "check_id": id,
-                "claim": "AGENTS.md has a heading # Nowhere",
+                "claim": "NOTES.md has a heading # Nowhere",
                 "fact": "unknown",
-                "found": "not found in AGENTS.md: \"# Nowhere\"",
+                "found": "NOTES.md does not exist",
                 "exits": format!(
                     "fix the check: propose the section again with the check corrected \
                      · the claim is stale: edit the line · retire({id})"
@@ -4306,7 +4342,7 @@ mod tests {
         assert!(
             block.contains(
                 "UNCHECKABLE: stated, but nothing crag can read answers it.\n  \
-                 line 2    the file AGENTS.md contains \"# One\": a matter of taste\n"
+                 line 2    the file AGENTS.md contains \"# One\"; one.txt exists; NOTES.md says \"# Nowhere\": a matter of taste\n"
             ),
             "{block}"
         );
@@ -4923,7 +4959,7 @@ mod tests {
         std::fs::write(repo.join("bin/tool.js"), "console.log('hi');\n").unwrap();
         std::fs::write(
             repo.join("AGENTS.md"),
-            "# One\nthe entry point is bin/tool.js\n\n## Two\nmore",
+            "# One\nthe entry point bin/tool.js calls console.log\n\n## Two\nmore",
         )
         .unwrap();
         git(&repo, &["add", "-A"]);
@@ -4978,6 +5014,11 @@ mod tests {
     /// The trust a check `propose` admits on line 2 of the fixture with
     /// `pattern`, in a directory with no git history to corroborate against.
     async fn trust_of_a_check_admitted_with_no_history(tag: &str, pattern: &str) -> String {
+        let file = if pattern == "# One" {
+            "AGENTS.md"
+        } else {
+            "NOTES.md"
+        };
         let ProposeBed {
             app,
             db,
@@ -4990,9 +5031,9 @@ mod tests {
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
                 "verdicts": [
                     { "statement": 0, "covers": "full", "checks": [{
-                        "claim": format!("AGENTS.md contains {pattern}"),
+                        "claim": format!("{file} contains {pattern}"),
                         "kind": "file_contains",
-                        "spec": { "path": "AGENTS.md", "pattern": pattern }
+                        "spec": { "path": file, "pattern": pattern }
                     }]},
                 ]
             }),
@@ -5265,7 +5306,7 @@ mod tests {
         std::fs::write(repo.join("bin/tool.js"), "console.log('hi');\n").unwrap();
         std::fs::write(
             repo.join("AGENTS.md"),
-            "# One\nthe entry point is bin/tool.js\n\n## Two\nmore",
+            "# One\nthe entry point bin/tool.js calls console.log\n\n## Two\nmore",
         )
         .unwrap();
         git(&repo, &["add", "-A"]);
@@ -5334,7 +5375,7 @@ mod tests {
         std::fs::write(repo.join("bin/tool.js"), "console.log('hi');\n").unwrap();
         std::fs::write(
             repo.join("AGENTS.md"),
-            "# One\nthe entry point is bin/tool.js\n\n## Two\nmore",
+            "# One\nthe entry point bin/tool.js calls console.log\n\n## Two\nmore",
         )
         .unwrap();
         git(&repo, &["add", "-A"]);

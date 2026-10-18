@@ -467,7 +467,8 @@ pub(crate) fn standing(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
     let marks = vec!["?"; ids.len()].join(",");
     let sql = format!(
         "SELECT c.insight_id, c.kind, c.spec_json, r.outcome, r.reply, r.holds, r.state,
-                c.trust, c.asks
+                c.trust, COALESCE((SELECT s.statement_text FROM check_sites s
+                                    WHERE s.check_id = c.id ORDER BY s.rowid LIMIT 1), c.asks)
            FROM checks c
            LEFT JOIN check_lanes l
              ON l.id = (SELECT MIN(id) FROM check_lanes WHERE check_id = c.id)
