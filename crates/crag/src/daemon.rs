@@ -1834,12 +1834,44 @@ async fn first_prompt(
                         "opens": crate::hook::excerpt(&content, HANDOFF_CHARS),
                     })
                 });
-            Json(serde_json::json!({ "ok": true, "broken": broken, "handoff": handoff }))
-                .into_response()
+            // What asks for action in these projects and no session has
+            // been shown yet, worst first: a first prompt is where it is
+            // handed over, so no fact waits for a prompt that happens to
+            // recall its note.
+            let pending = Store::open_readonly(&app.db)
+                .ok()
+                .and_then(|s| crag_core::store::acted::tally(&s, &app.device).ok())
+                .map(|t| {
+                    let mine: Vec<_> = t
+                        .unseen
+                        .into_iter()
+                        .filter(|p| {
+                            p.project
+                                .as_deref()
+                                .is_some_and(|p| body.projects.iter().any(|b| b == p))
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "total": mine.len(),
+                        "shown": mine.iter().take(PENDING_AT_FIRST_PROMPT).map(|p| serde_json::json!({
+                            "check_id": p.check_id,
+                            "source_id": p.source_id,
+                            "fact": p.fact.as_str(),
+                            "claim": p.claim,
+                        })).collect::<Vec<_>>(),
+                    })
+                });
+            Json(serde_json::json!({
+                "ok": true, "broken": broken, "handoff": handoff, "pending": pending,
+            }))
+            .into_response()
         }
         Err(e) => fail(e).into_response(),
     }
 }
+
+/// The most never-shown facts asking for action one first prompt hands over.
+const PENDING_AT_FIRST_PROMPT: usize = 3;
 
 /// How much of the last session's handoff a first prompt carries.
 const HANDOFF_CHARS: usize = 600;

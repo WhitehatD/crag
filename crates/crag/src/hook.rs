@@ -753,7 +753,7 @@ fn first_prompt_via_daemon(
     here: &Standing,
     caller: &crag_core::Session,
     incoming: &Incoming,
-) -> Asked<(Vec<Broken>, Option<Handoff>)> {
+) -> Asked<(Vec<Broken>, Option<Handoff>, Pending)> {
     let req = located(
         declared(ureq::post(&format!("{daemon_url}/first-prompt")), caller),
         here.root(),
@@ -769,12 +769,65 @@ fn first_prompt_via_daemon(
             Ok(broken) => Asked::Answered((
                 broken,
                 serde_json::from_value(v["handoff"].clone()).ok().flatten(),
+                serde_json::from_value(v["pending"].clone()).unwrap_or_default(),
             )),
             Err(_) => Asked::Failed("daemon reply not understood".into()),
         },
         Asked::Unreachable => Asked::Unreachable,
         Asked::Failed(why) => Asked::Failed(why),
     }
+}
+
+/// What asks for action in the projects a first prompt stands in and no
+/// session has been shown, as the daemon hands it over.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct Pending {
+    #[serde(default)]
+    total: usize,
+    #[serde(default)]
+    shown: Vec<PendingFact>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct PendingFact {
+    check_id: i64,
+    source_id: i64,
+    #[serde(default)]
+    fact: String,
+    #[serde(default)]
+    claim: String,
+}
+
+/// `Waiting on you since before this session: ...`, or nothing.
+fn pending_paragraph(p: &Pending) -> Option<String> {
+    if p.shown.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = p
+        .shown
+        .iter()
+        .map(|f| {
+            format!(
+                "  {}: {} (#{} of note #{}): recall(check_id={}), then fix it or retire({}).",
+                f.fact.to_uppercase(),
+                crag_core::verdict::quote(&clip(&f.claim, STATEMENT_CHARS)),
+                f.check_id,
+                f.source_id,
+                f.check_id,
+                f.check_id
+            )
+        })
+        .collect();
+    let more = p.total.saturating_sub(p.shown.len());
+    let tail = if more > 0 {
+        format!("\n  {more} more: `crag pending`.")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "Asking for action, and no session has been shown it yet:\n{}{tail}",
+        lines.join("\n")
+    ))
 }
 
 /// The last session's handoff, as a first prompt is handed it.
@@ -870,9 +923,22 @@ fn prompt(
     // session exists and answers the one before it.
     let broken = if is_first_prompt(store, here)? {
         match first_prompt_via_daemon(daemon_url, here, caller, incoming).answered()? {
-            Some((broken, handoff)) => {
+            Some((broken, handoff, pending)) => {
                 let mut opening: Vec<String> = handoff.iter().map(handoff_paragraph).collect();
                 opening.extend(broken_paragraphs(&broken));
+                opening.extend(pending_paragraph(&pending));
+                // Handed over: logged as delivered, so the next first prompt
+                // moves on to what is still unseen.
+                let shown: Vec<(i64, String)> = pending
+                    .shown
+                    .iter()
+                    .map(|p| (p.check_id, p.fact.clone()))
+                    .collect();
+                if here.identified() && !shown.is_empty() {
+                    let body =
+                        serde_json::json!({ "session_id": here.session_id, "statements": shown });
+                    let _ = ask_daemon(ureq::post(&format!("{daemon_url}/delivered")), &body);
+                }
                 opening
             }
             None => return Ok(DAEMON_DOWN_MEMORY.to_string()),
@@ -3537,6 +3603,26 @@ Full notes: recall(source_id={note})
             "{block}"
         );
         assert!(block.contains("(read 2026-10-01)"), "{block}");
+    }
+
+    #[test]
+    fn a_first_prompt_hands_over_what_no_session_has_been_shown() {
+        let p = Pending {
+            total: 4,
+            shown: vec![PendingFact {
+                check_id: 802,
+                source_id: 4967,
+                fact: "violated".into(),
+                claim: "The MCP registration lists only crag.".into(),
+            }],
+        };
+        assert_eq!(
+            pending_paragraph(&p).unwrap(),
+            "Asking for action, and no session has been shown it yet:\n  VIOLATED: \
+             \"The MCP registration lists only crag.\" (#802 of note #4967): \
+             recall(check_id=802), then fix it or retire(802).\n  3 more: `crag pending`."
+        );
+        assert!(pending_paragraph(&Pending::default()).is_none());
     }
 
     #[test]
