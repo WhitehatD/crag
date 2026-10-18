@@ -39,8 +39,9 @@ impl Surface {
     }
 }
 
-/// Log that `fact` of `check_id` reached `session` through `surface`. Only
-/// facts that ask for action are logged: a `HOLDS` shown needs nothing done.
+/// Log that `fact` of `check_id` reached `session` through `surface`: the one
+/// delivery log. Every fact is logged; the loop ([`tally`]) counts only those
+/// that ask for action.
 pub fn record(
     conn: &Connection,
     session: &str,
@@ -49,15 +50,30 @@ pub fn record(
     surface: Surface,
     now: &str,
 ) -> Result<bool> {
-    if !fact.asks_for_action() {
-        return Ok(false);
-    }
     conn.execute(
         "INSERT INTO fact_deliveries (session_id, check_id, fact, surface, delivered_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![session, check_id, fact.as_str(), surface.as_str(), now],
     )?;
     Ok(true)
+}
+
+/// The fact `check_id` was last shown to `session` as through `surface`, if
+/// it ever was.
+pub fn last_shown(
+    conn: &Connection,
+    session: &str,
+    check_id: i64,
+    surface: Surface,
+) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT fact FROM fact_deliveries
+              WHERE session_id = ?1 AND check_id = ?2 AND surface = ?3
+              ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row(params![session, check_id, surface.as_str()], |r| r.get(0))
+        .optional()?)
 }
 
 /// What followed one delivered fact.
@@ -191,7 +207,8 @@ pub fn tally(store: &Store, device: &str) -> Result<Tally> {
     } else {
         let mut stmt = conn.prepare(
             "SELECT check_id, MIN(delivered_at), MAX(delivered_at)
-               FROM fact_deliveries GROUP BY check_id ORDER BY check_id",
+               FROM fact_deliveries WHERE fact IN ('violated', 'changed', 'answer')
+              GROUP BY check_id ORDER BY check_id",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -311,8 +328,9 @@ mod tests {
         );
         assert_eq!(t.unseen[0].fact, Fact::Changed);
 
-        // A HOLDS reaching a session is not logged: it asks nothing.
-        assert!(!record(
+        // A HOLDS reaching a session is logged, and the loop does not count
+        // it: it asks nothing.
+        assert!(record(
             &conn,
             "s1",
             holds,

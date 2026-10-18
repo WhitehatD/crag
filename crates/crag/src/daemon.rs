@@ -1244,18 +1244,18 @@ fn mark_delivered(store: &Store, session_id: &str, hit: &mut serde_json::Value) 
     let Some(statements) = hit["statements"].as_array_mut() else {
         return;
     };
-    let Ok(mut stmt) = store.conn().prepare_cached(
-        "SELECT fact FROM session_delivered WHERE session_id = ?1 AND check_id = ?2",
-    ) else {
-        return;
-    };
     for s in statements {
         let (Some(id), Some(fact)) = (s["check_id"].as_i64(), s["fact"].as_str()) else {
             continue;
         };
-        let was: Option<String> = stmt
-            .query_row(rusqlite::params![session_id, id], |r| r.get(0))
-            .ok();
+        let was = crag_core::store::acted::last_shown(
+            store.conn(),
+            session_id,
+            id,
+            crag_core::store::acted::Surface::Prompt,
+        )
+        .ok()
+        .flatten();
         if was.as_deref() == Some(fact) {
             s["delivered"] = serde_json::json!(true);
         }
@@ -1980,13 +1980,6 @@ async fn delivered(State(app): State<App>, Json(body): Json<DeliveredIn>) -> imp
     let wrote = (|| -> rusqlite::Result<()> {
         let tx = conn.unchecked_transaction()?;
         for (check_id, fact) in &body.statements {
-            tx.execute(
-                "INSERT INTO session_delivered (session_id, check_id, fact, delivered_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(session_id, check_id) DO UPDATE SET
-                     fact = excluded.fact, delivered_at = excluded.delivered_at",
-                rusqlite::params![body.session_id, check_id, fact, now],
-            )?;
             if let Some(f) = crag_core::fact::Fact::parse(fact) {
                 crag_core::store::acted::record(
                     &tx,
@@ -2021,29 +2014,32 @@ struct ShownIn {
 async fn shown(State(app): State<App>, Json(body): Json<ShownIn>) -> impl IntoResponse {
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
     let now = crag_core::store::record::utcnow_iso();
-    let first = conn.execute(
-        "INSERT INTO post_tool_shown (session_id, check_id, shown_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(session_id, check_id) DO NOTHING",
-        rusqlite::params![body.session_id, body.check_id, now],
-    );
-    // Logged only when the line is actually printed: the first time.
-    if let (Ok(1), Some(fact)) = (
-        &first,
-        body.fact.as_deref().and_then(crag_core::fact::Fact::parse),
-    ) {
-        if let Err(e) = crag_core::store::acted::record(
+    // The line is printed only the first time a session's post-tool hook
+    // names the check; that first naming is the delivery logged.
+    let first = (|| -> anyhow::Result<bool> {
+        let surface = crag_core::store::acted::Surface::PostTool;
+        if crag_core::store::acted::last_shown(&conn, &body.session_id, body.check_id, surface)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let fact = body
+            .fact
+            .as_deref()
+            .and_then(crag_core::fact::Fact::parse)
+            .unwrap_or(crag_core::fact::Fact::Unknown);
+        crag_core::store::acted::record(
             &conn,
             &body.session_id,
             body.check_id,
             fact,
-            crag_core::store::acted::Surface::PostTool,
+            surface,
             &now,
-        ) {
-            return fail(e).into_response();
-        }
-    }
+        )?;
+        Ok(true)
+    })();
     match first {
-        Ok(n) => Json(serde_json::json!({ "ok": true, "first": n == 1 })).into_response(),
+        Ok(first) => Json(serde_json::json!({ "ok": true, "first": first })).into_response(),
         Err(e) => fail(e).into_response(),
     }
 }
@@ -6828,7 +6824,7 @@ with the hooks and the daemon",
     }
 
     #[tokio::test]
-    async fn a_fact_that_asks_for_action_is_logged_each_place_it_reaches_a_session() {
+    async fn every_fact_is_logged_each_place_it_reaches_a_session() {
         let Bed { app, file, db } = bed("fact-log");
         let check = seeded_check(&app, &file, "the daemon binds loopback only").await;
         let logged = || {
@@ -6841,14 +6837,15 @@ with the hooks and the daemon",
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap()
         };
-        // A HOLDS asks nothing and is not logged.
+        // One log: a HOLDS is logged too; the loop counts only what asks
+        // for action.
         post(
             &app,
             "/delivered",
             serde_json::json!({ "session_id": "s1", "statements": [[check, "holds"]] }),
         )
         .await;
-        assert!(logged().is_empty());
+        assert_eq!(logged(), vec![("prompt".to_string(), "holds".to_string())]);
         post(
             &app,
             "/delivered",
@@ -6867,6 +6864,7 @@ with the hooks and the daemon",
         assert_eq!(
             logged(),
             vec![
+                ("prompt".to_string(), "holds".to_string()),
                 ("prompt".to_string(), "changed".to_string()),
                 ("post-tool".to_string(), "changed".to_string())
             ]

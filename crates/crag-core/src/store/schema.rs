@@ -77,7 +77,42 @@ const MIGRATIONS: &[Migration] = &[
     (25, "tool_call_outcome", tool_call_outcome),
     (26, "reading_stamp", reading_stamp),
     (27, "ground_note_checks", ground_note_checks),
+    (28, "one_delivery_log", one_delivery_log),
 ];
+
+/// One log of what reached a session: `fact_deliveries`, every fact through
+/// every surface. `session_delivered` (what the prompt block showed, with its
+/// fact) and `post_tool_shown` (which checks a post-tool line named) said the
+/// same thing twice more; their rows move into the log and they are dropped.
+fn one_delivery_log(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_fact_deliveries_session
+             ON fact_deliveries (session_id, check_id, surface);",
+    )?;
+    if has_table(conn, "session_delivered")? {
+        conn.execute_batch(
+            "INSERT INTO fact_deliveries (session_id, check_id, fact, surface, delivered_at)
+             SELECT s.session_id, s.check_id, s.fact, 'prompt', s.delivered_at
+               FROM session_delivered s
+              WHERE NOT EXISTS (SELECT 1 FROM fact_deliveries f
+                                 WHERE f.session_id = s.session_id AND f.check_id = s.check_id
+                                   AND f.surface = 'prompt' AND f.fact = s.fact);
+             DROP TABLE session_delivered;",
+        )?;
+    }
+    if has_table(conn, "post_tool_shown")? {
+        conn.execute_batch(
+            "INSERT INTO fact_deliveries (session_id, check_id, fact, surface, delivered_at)
+             SELECT p.session_id, p.check_id, 'unknown', 'post-tool', p.shown_at
+               FROM post_tool_shown p
+              WHERE NOT EXISTS (SELECT 1 FROM fact_deliveries f
+                                 WHERE f.session_id = p.session_id AND f.check_id = p.check_id
+                                   AND f.surface = 'post-tool');
+             DROP TABLE post_tool_shown;",
+        )?;
+    }
+    Ok(())
+}
 
 /// Every live check of a note that was never placed on a statement is placed
 /// on the sentence of the note's story that names what it reads
@@ -1304,8 +1339,6 @@ mod tests {
                 "harness_sightings",
                 "insights",
                 "insights_fts",
-                "post_tool_shown",
-                "session_delivered",
                 "session_meta",
                 "sessions_answered",
                 "source_embeddings",
