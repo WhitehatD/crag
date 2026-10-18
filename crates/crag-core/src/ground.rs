@@ -800,7 +800,9 @@ fn read_names(kind: Kind, spec: &Spec) -> Vec<String> {
         // uses: what a history check reads is its path or its `matches`.
         Kind::GitHistory => {
             let mut out = crate::anchor::candidates(kind, spec);
-            if let Some(rev) = spec.non_empty("rev") {
+            // A branch name (`main`) is said by every statement about a
+            // branch; a commit (`fd77b82`) names one thing, so it anchors.
+            if let Some(rev) = spec.non_empty("rev").filter(|r| !is_commit(r)) {
                 out.retain(|n| n != rev);
             }
             out.extend(spec.non_empty("matches").map(str::to_string));
@@ -1421,6 +1423,13 @@ mod tests {
         ));
         let log = spec(serde_json::json!({ "rev": "main", "matches": "uncertain occupancy" }));
         assert!(!admits(Kind::GitHistory, &log, "the guard landed on main"));
+        let commit = spec(serde_json::json!({ "rev": "fd77b82" }));
+        assert!(admits(
+            Kind::GitHistory,
+            &commit,
+            "shipped in fd77b82 on 2026-07-03"
+        ));
+        assert!(!admits(Kind::GitHistory, &commit, "shipped on 2026-07-03"));
     }
 
     #[test]
