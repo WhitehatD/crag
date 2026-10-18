@@ -24,6 +24,9 @@ USAGE:
                                             ledger, every harness's hooks and
                                             its MCP registration
     crag uninstall                          Detach it; the ledger is untouched
+    crag connect   <harness>                Print what init would write for one
+                                            harness, to paste by hand; writes
+                                            nothing
     crag daemon    --db <path> [--roots <file>] [--port N]
                                             The one process that writes the
                                             ledger, on 127.0.0.1
@@ -52,6 +55,7 @@ fn main() -> Result<()> {
         Some("check") => std::process::exit(check::run(&args[1..])?),
         Some("init") => init(&args[1..]),
         Some("uninstall") => uninstall_all(),
+        Some("connect") => connect(&args[1..]),
         Some("mcp") => mcp::run(
             &flag(&args[1..], "--url").unwrap_or_else(|| "http://127.0.0.1:8786".to_string()),
         ),
@@ -464,6 +468,21 @@ fn init(argv: &[String]) -> Result<()> {
     } else {
         println!("\nAttached to {attached} harness(es). Start a new session to pick them up.");
     }
+    Ok(())
+}
+
+/// Print what `crag init` would write for one harness, and write nothing: for
+/// a config crag may not touch, or a product installed somewhere it does not
+/// look.
+fn connect(argv: &[String]) -> Result<()> {
+    let names: Vec<&str> = harness::Harness::ALL.iter().map(|h| h.name()).collect();
+    let Some(h) = argv.first().and_then(|n| harness::Harness::parse(n)) else {
+        bail!("crag connect <harness>: one of {}", names.join(", "));
+    };
+    print!(
+        "{}",
+        harness::snippet(h, &home_dir(), &own_exe()?, DAEMON_URL)
+    );
     Ok(())
 }
 
