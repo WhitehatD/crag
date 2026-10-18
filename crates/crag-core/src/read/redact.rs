@@ -1,4 +1,4 @@
-//! The one exception to "crag judges nothing" (THE-LOOP §11): a security
+//! The one exception to "crag judges nothing": a security
 //! boundary, not an epistemic one.
 //!
 //! A check that reads a config file can trivially pull a live credential into

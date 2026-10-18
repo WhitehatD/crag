@@ -14,8 +14,7 @@ cargo run -p crag -- --help
 Rust 1.90 or newer (`rust-version` in `Cargo.toml`). One Cargo workspace,
 two crates: `crates/crag-core` (the library — the ledger, the readers, the
 verdicts) and `crates/crag` (the binary — daemon, hooks, MCP bridge, CLI).
-Read [`docs/THE-LOOP.md`](./docs/THE-LOOP.md) before changing behaviour; it
-is the design, and a change that disagrees with it changes it too.
+The tests are the specification: a change in behaviour changes a test.
 
 ## The gate
 

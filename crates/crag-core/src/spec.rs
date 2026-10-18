@@ -87,8 +87,8 @@ impl Kind {
         matches!(self, Kind::Path | Kind::FileContains | Kind::ConfigKey)
     }
 
-    /// Whether this kind's reader can be asked about a past commit — THE-LOOP
-    /// §2's "can read the past" column, and the gate on corroboration.
+    /// Whether this kind's reader can be asked about a past commit,
+    /// and the gate on corroboration.
     pub fn reads_the_past(self) -> bool {
         matches!(self, Kind::Path | Kind::FileContains | Kind::ConfigKey)
     }
@@ -665,7 +665,7 @@ mod tests {
 
     #[test]
     fn a_socket_to_loopback_is_a_local_read_and_any_other_host_is_remote() {
-        // THE-LOOP calls a loopback socket a local read: the split looks at
+        // crag calls a loopback socket a local read: the split looks at
         // the host, not the kind alone.
         for host in ["127.0.0.1", "localhost", "LOCALHOST", "::1", "[::1]"] {
             let p = spec(serde_json::json!({ "host": host, "port": 1 }));

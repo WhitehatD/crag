@@ -393,7 +393,7 @@ pub fn first_prompt(
     refresh(app, &store, &roots, answered.iter().map(|a| a.source_id));
 
     // A broken rule is news only when crag trusts the check reads its line:
-    // an unproven check is never a finding (THE-LOOP §3).
+    // an unproven check is never a finding.
     let checks = store.live_checks()?;
     Ok(answered
         .iter()

@@ -1,7 +1,7 @@
 //! The block crag writes into the file, and the only thing it ever writes
 //! without being asked.
 //!
-//! THE-LOOP §6. Two jobs kept apart on purpose: deciding what the block SAYS
+//! Two jobs kept apart on purpose: deciding what the block SAYS
 //! is a pure function of states already derived, and putting it INTO a file
 //! is a splice that must never touch a byte outside its own markers. The
 //! second is the dangerous one — it edits a file a person wrote — so it is
@@ -15,11 +15,11 @@ use crate::reply::Verdict;
 pub const START: &str = "<!-- crag:status -->";
 pub const END: &str = "<!-- crag:end -->";
 
-/// THE-LOOP §3's trust: whether crag has established that a check reads
+/// trust: whether crag has established that a check reads
 /// the line it claims to. Distinct from the verdict — a check can be
 /// perfectly true about the world and still unproven as a reading of its
 /// line — and read before the verdict ([`crate::verdict::word`]), because
-/// §6 puts an unproven check in the unproven group whatever it read.
+/// An unproven check goes in the unproven group whatever it read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trust {
     Trusted,
@@ -280,7 +280,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
         out.push('\n');
     }
 
-    // §6: "When everything holds, the block is one line": two, when a
+    // "When everything holds, the block is one line": two, when a
     // section has been edited since its checks were written.
     if found.is_empty()
         && gone.is_empty()
@@ -687,7 +687,7 @@ fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry 
             .as_deref()
             .map(|at| crate::verdict::agent_answer(verdict, Some(at)))
     } else if trust == Trust::Unproven {
-        // §6: an unproven line says what Corroborate found when the rule was
+        // an unproven line says what Corroborate found when the rule was
         // written, when it found the rule did not hold then.
         match corroboration {
             Some(crate::instruction::corroborate::Corroboration::DidNotHoldThen {

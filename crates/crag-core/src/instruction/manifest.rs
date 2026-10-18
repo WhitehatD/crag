@@ -7,7 +7,7 @@
 //! polarity, the statement it is stated in (its text and first line), how
 //! much of that statement it reads, and whether it earned trust. `crag
 //! check` reads that file anywhere the repository is — no ledger, no daemon —
-//! and answers every entry (THE-LOOP §8: CI answers only `repo` checks).
+//! and answers every entry (CI answers only `repo` checks).
 //!
 //! The file is committed, so it holds only what a checkout can answer:
 //! repository-relative paths and the patterns, keys and polarity read in
@@ -72,7 +72,7 @@ impl Entry {
         Spec(self.spec.clone())
     }
 
-    /// THE-LOOP §8's `repo` check, derived: a check reading a path inside the
+    /// `repo` check, derived: a check reading a path inside the
     /// repository is about the repository and answerable anywhere it is
     /// checked out. Absolute paths, parent escapes, and every network read
     /// are about a machine.
@@ -108,7 +108,7 @@ pub struct Finding {
     pub verdict: &'static str,
     pub trusted: bool,
     /// Whether this finding fails the gate: a trusted check that is stale
-    /// or violated. An unproven check is never a finding (THE-LOOP §3), and
+    /// or violated. An unproven check is never a finding, and
     /// `not_here` is a statement about the vantage, not the repository.
     pub fails: bool,
     /// What was read and what came back, in one line

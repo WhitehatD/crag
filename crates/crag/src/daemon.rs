@@ -800,7 +800,7 @@ async fn save(
     // a memory that refuses to save because one question was malformed is a
     // memory that teaches you not to save.
     //
-    // THE-LOOP §5: every new check runs once, now. The read happens before
+    // every new check runs once, now. The read happens before
     // the check is stored and outside the lock: a check whose reader found
     // its target and could not read it as its kind is refused with the
     // reader's reason, never admitted. A check this note already asks is
@@ -1020,8 +1020,8 @@ fn default_limit() -> usize {
 /// This endpoint is called by the harness prompt hook on every user turn,
 /// unattended — reads of another host keep their own cadence and are NOT
 /// asked here:
-/// THE-LOOP §9: checks that reach another host are never read on delivery;
-/// the daemon's sweep reads them (§10).
+/// checks that reach another host are never read on delivery;
+/// the daemon's sweep reads them.
 /// Agent-answered kinds are handed over as they last stood, named so the
 /// agent can answer them.
 ///
@@ -1520,7 +1520,7 @@ async fn report(
 
     // What the answer was taken against: the content under the check's
     // declared reads, now. A later delivery compares against it to say the
-    // question is due again (THE-LOOP §2, `judged`).
+    // question is due again.
     let reads_fp = {
         let store = Store::open_readonly(&app.db).ok();
         let roots = DeviceRoots::load(app.roots.as_deref());
@@ -1629,7 +1629,7 @@ async fn reconcile(
 
 /// Ask what git triggered, and only then say the watermark has moved.
 ///
-/// Not one of §5's five: an agent never reaches this. The daemon runs it
+/// Not one of the five calls: an agent never reaches this. The daemon runs it
 /// itself ([`crate::arrival`]) when a call arrives from a checkout whose
 /// HEAD differs from its watermark. The "single consistent snapshot of what
 /// just moved" this reconciles against is `checks = store.live_checks()`
@@ -1656,7 +1656,7 @@ pub(crate) fn reconcile_repos(
     let mut news = Vec::new();
     // Every source with at least one answer that moved this pass, so its
     // status block gets rewritten once reconcile is done: the fast loop's
-    // half of THE-LOOP §6's promise that a verdict lands in the file, not
+    // half of the promise that a verdict lands in the file, not
     // just in the ledger. A check that came back `same` gives no reason to
     // write, and writing anyway would put a changed "checked at" timestamp
     // in the file on every pass that found nothing, a diff nobody made.
@@ -1935,7 +1935,7 @@ async fn touch(
     }
 }
 
-/// THE-LOOP §6: write the status block for one `repo` source between its own
+/// write the status block for one `repo` source between its own
 /// markers, and nowhere else.
 ///
 /// Shared between `/propose`, which calls this every time it admits, and
@@ -2028,7 +2028,7 @@ struct ProposeIn {
 /// One statement's answer. A statement that says two things carries two
 /// checks; with any check, `covers` says how much of the statement they read
 /// and `gap` what they do not, when that is not all of it. `checks` empty
-/// means the statement yields none, and then THE-LOOP §6 wants it said why:
+/// means the statement yields none, and then it is said why:
 /// `ambiguous` carries the rewrite the agent proposes, which is reported back
 /// untouched and never applied; otherwise `reason` names why no check is
 /// possible, and `why` says it in a sentence when the reason is
@@ -2062,7 +2062,7 @@ enum Proposing {
 const NOTE_CORROBORATION: &str =
     "skipped: a note's statements were written in no commit; trust comes from the birth read";
 
-/// THE-LOOP §5's `propose`, in three shapes by what it is given.
+/// `propose`, in three shapes by what it is given.
 ///
 /// No `path`: the project's instruction files, each file's sections with
 /// their hashes and the statements a verdict is owed for, and which
@@ -2075,7 +2075,7 @@ const NOTE_CORROBORATION: &str =
 /// crag skips corroboration and writes no status block: nothing on disk
 /// holds the story; its coverage is returned instead.
 ///
-/// crag counts, not the caller (§6): the section is re-split from the text
+/// crag counts, not the caller: the section is re-split from the text
 /// and every statement it makes must appear among the verdicts, or nothing
 /// is admitted and the missing statements are named. A caller cannot buy a
 /// partial admission by answering only the statements it found interesting.
@@ -2378,7 +2378,7 @@ async fn propose(
         }
     }
 
-    // THE-LOOP §5: every new check runs once, now — read before it is stored
+    // every new check runs once, now — read before it is stored
     // and outside the lock. A proposal the file already asks, or one someone
     // retired, is not born and is not read here; one whose reader found its
     // target and could not read it as its kind is refused on its line with
@@ -2428,7 +2428,7 @@ async fn propose(
     });
 
     // Admission. Identity is matched against every live check the file has
-    // (THE-LOOP §2: content, never position), so a claim restated in a
+    // (content, never position), so a claim restated in a
     // second section, or attached directly, is kept rather than admitted
     // twice. What this section stated replaces the sites it held; a check is
     // retired only when no section of the file states it any more
@@ -2606,7 +2606,7 @@ async fn propose(
         to_corroborate.push((*id, p.statement, p.kind, p.spec.clone()));
     }
 
-    // THE-LOOP §6's Corroborate: find when the rule's line entered the file
+    // Corroborate: find when the rule's line entered the file
     // and read the check at that commit. Shells out to git, so it runs with
     // no lock held; each finding is stored under the lock, and one that held
     // raises trust by the same rule as any measured reading. A note's story
@@ -2683,7 +2683,7 @@ async fn propose(
     Json(reply).into_response()
 }
 
-/// THE-LOOP §5's `recall(check_id)`: one check's verdict — the word every
+/// `recall(check_id)`: one check's verdict — the word every
 /// other view shows for it ([`crag_core::verdict::word`]) — claim, site,
 /// what was found, and either the candidate cause or the corroboration
 /// result.
@@ -2859,7 +2859,7 @@ fn explain(app: &Engine, headers: &HeaderMap, check_id: i64) -> axum::response::
     Json(out).into_response()
 }
 
-/// THE-LOOP §6's Sections, reached through `propose` without a section: the
+/// Sections, reached through `propose` without a section: the
 /// instruction files in `project`'s repository (or just the one at `only`),
 /// each file's sections with their hashes and the statements a verdict is
 /// owed for, and which sections need extraction: those whose current hash
@@ -3705,7 +3705,7 @@ mod tests {
     #[tokio::test]
     async fn reconcile_alone_rewrites_a_stale_status_block_with_no_second_propose() {
         // `/propose` writing the block covers the SLOW loop. This is the
-        // FAST loop, THE-LOOP §6's other half: a rule that held when it was
+        // FAST loop, the other half: a rule that held when it was
         // admitted rots between two commits, nobody re-runs `/propose` on it,
         // and a reconcile pass alone is what has to put CHANGED in the file.
         let Bed { app, db, .. } = bed("reconcile-writes-block");
@@ -5639,10 +5639,10 @@ crag · 0 rules
 
     #[tokio::test]
     async fn a_judged_check_is_answered_through_report_and_recall_shows_it() {
-        // THE-LOOP §5: a `judged` check is answered through `report`, which
+        // a `judged` check is answered through `report`, which
         // stamps the lane and grade itself, and the post-tool hook names a
         // judged check nobody has answered when the agent touches what it
-        // reads (§4). This test is the whole judged round trip, through the
+        // reads. This test is the whole judged round trip, through the
         // calls that exist.
         let Bed { app, .. } = bed("judged-answer");
         let saved = post(

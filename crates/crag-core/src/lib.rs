@@ -8,11 +8,11 @@
 //! kind and its declared polarity ([`spec::Expect`]), the same for every check.
 //! crag reads, or the agent answers and crag keeps the answer.
 //!
-//! Three capabilities this crate deliberately does not have (THE-LOOP §11):
+//! Three capabilities this crate deliberately does not have:
 //!
 //! * it never runs a command a note supplied — that is the agent's
 //! * it never decides a judgment — that is the agent's; crag owns no model
-//! * it never weighs anything: every verdict is the table in THE-LOOP §3
+//! * it never weighs anything: every verdict is one table, in `verdict.rs`
 
 // What a check asks, the text it belongs to, what one read produced, and
 // whether the claim holds of it.

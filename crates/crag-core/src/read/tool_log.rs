@@ -7,8 +7,7 @@
 //! call into `tool_calls`. The engine evaluates the predicate, with no model,
 //! once the session is over: when it has made no tool call for thirty
 //! minutes ([`About::Ended`]), or at the first prompt of the NEXT session of
-//! the same project ([`About::Previous`]), whichever comes first (THE-LOOP
-//! §2, §4).
+//! the same project ([`About::Previous`]), whichever comes first.
 //!
 //! A quiet session's answer reaches the ledger and the instruction file
 //! without waiting for anyone to start the next session. The next first

@@ -22,11 +22,11 @@ npm/crag-bin/
 
 # Assets — only public GIFs referenced by extension READMEs
 # Everything else (recording scripts, casts, drafts, posts) lives in crag-cloud
-assets/*
-!assets/poster-demo.gif
-!assets/vscode-hero.gif
-!assets/vscode-compile.gif
-!assets/vscode-audit.gif
+assets/
+
+# Design notes, research and the wiki live outside this repository.
+docs/
+study/
 
 # crag self-dogfooding artifacts — GENERATED, not source.
 # The entire .claude/ folder is produced by `crag analyze` / `crag compile`
@@ -145,17 +145,3 @@ link-to-a-file
 # npm lockfile — no external deps, no value
 package-lock.json
 target/
-
-# study/trees/ — 23 MB of cached GitHub git-tree API responses, one per
-# repository in the rot-rate corpus. Regenerable by re-fetching, and the only
-# thing that reads them is rot_final.py. Its OUTPUT (rot_verdict.json) IS
-# committed, so every reported number stays reproducible from a fresh clone:
-# report.py, precision_diff.py and precision_mechanical.py all read the
-# corpus, the claims and the verdict, never the trees. Re-running
-# rot_final.py from scratch is the one thing that needs a network round trip.
-#
-# Everything else under study/ is committed on purpose. corpus/ and claims/
-# are the fixture set — 400 real instruction files pinned at specific commits
-# plus the agent extractions over them — and neither is cheaply reproducible,
-# because GitHub code search returns different results every time you ask.
-study/trees/

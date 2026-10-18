@@ -1,6 +1,6 @@
 //! The unit a verdict is owed for: one statement.
 //!
-//! THE-LOOP §6. A line is not the unit of meaning in an instruction file. A
+//! A line is not the unit of meaning in an instruction file. A
 //! list item wraps over three lines and says one thing; a line of prose
 //! carries two sentences that each want their own check; a table row is a
 //! claim of its own; every line of a fenced block is a command. This module
@@ -764,16 +764,16 @@ after the quote
         assert_eq!(first, SNAPSHOT_FIRST_FIVE);
     }
 
-    const SNAPSHOT_COUNT: usize = 33;
+    const SNAPSHOT_COUNT: usize = 31;
     const SNAPSHOT_FIRST_FIVE: [&str; 5] = [
         "crag verifies the instruction files coding agents read.",
         "It reads AGENTS.md, CLAUDE.md, .cursorrules and .github/copilot-instructions.md, \
          turns each claim into a check an agent proposes, reads every check it can, and \
          writes the verdict back into the file.",
-        "The design is `docs/THE-LOOP.md`: read it first.",
         "A check belongs to a source: a note crag holds (`save`, `recall`) or an \
          instruction file the repository holds (`propose`), and the agent has five \
          tools: `save`, `recall`, `propose`, `report`, `retire`.",
         "One Cargo workspace, two crates, one binary named `crag`.",
+        "`crates/crag-core/`: the library (the ledger, the readers, the verdicts).",
     ];
 }

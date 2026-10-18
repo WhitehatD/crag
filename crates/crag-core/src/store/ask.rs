@@ -339,9 +339,9 @@ pub struct StandingCause {
 /// this device alone and the answer is the whole point of handing the note
 /// over. Reads of another host keep their own cadence:
 /// this function is called from the prompt hook's automatic recall on EVERY
-/// user turn, which is exactly the load-generator case THE-LOOP §9 rules
+/// user turn, which is exactly the load-generator case ruled
 /// out: checks that reach another host are never read on delivery; the
-/// daemon's sweep reads them (§10). (An earlier version of this
+/// daemon's sweep reads them. (An earlier version of this
 /// function asked remote checks here too, reasoning that any recall was
 /// "the moment someone asks"; verification measured 60 outbound requests
 /// for 60 delivered turns, including live SSH probes and an unauthenticated
@@ -1128,8 +1128,8 @@ mod tests {
     #[test]
     fn a_remote_read_is_never_asked_by_an_unattended_delivery() {
         // A prompt hook's automatic recall fires on every user turn with no
-        // human deciding to ask — the load-generator case THE-LOOP §9 rules
-        // out: a remote check is read by the daemon's sweep (§10), never on
+        // human deciding to ask — the load-generator case ruled
+        // out: a remote check is read by the daemon's sweep, never on
         // delivery. An earlier version of this function
         // asked remote checks here too, reasoning that any delivery through
         // `recall` qualified; verification measured 60 outbound requests for
@@ -1190,7 +1190,7 @@ mod tests {
 
     #[test]
     fn a_loopback_read_is_asked_by_a_delivery_like_a_file_is() {
-        // THE-LOOP counts a socket to this device's own loopback as a local
+        // crag counts a socket to this device's own loopback as a local
         // read — it costs nobody else's latency, rate limit or audit log —
         // so it refreshes on delivery like a file does.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

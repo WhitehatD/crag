@@ -659,7 +659,7 @@ fn replace_call(source_id: i64, check_id: i64) -> String {
 
 /// A rule the previous session broke, as the daemon reported it at this
 /// session's first prompt. The daemon reports only trusted checks: an
-/// unproven one is never a finding (THE-LOOP §3).
+/// unproven one is never a finding.
 #[derive(Debug, Clone, serde::Deserialize)]
 struct Broken {
     #[serde(default)]
@@ -866,7 +866,7 @@ fn prompt(
     incoming: &Incoming,
     daemon_url: &str,
 ) -> Result<String> {
-    // THE-LOOP §4: a session's first prompt is where the daemon learns the
+    // a session's first prompt is where the daemon learns the
     // session exists and answers the one before it.
     let broken = if is_first_prompt(store, here)? {
         match first_prompt_via_daemon(daemon_url, here, caller, incoming).answered()? {
@@ -1038,8 +1038,8 @@ const OBSERVED_CHARS: usize = 360;
 /// this checkout that bear on the prompt, each with what crag saw of it just
 /// now. Only a note with at least one statement that holds or is out of
 /// date is delivered at all, and only those statements of it: a note with no
-/// checks, or none crag has seen hold, is never delivered unattended
-/// (THE-LOOP §4). Out-of-date statements come first, then verified, then
+/// checks, or none crag has seen hold, is never delivered unattended.
+/// Out-of-date statements come first, then verified, then
 /// partly verified; within each, by the note's rank.
 ///
 /// ```text

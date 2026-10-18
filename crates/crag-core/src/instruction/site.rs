@@ -1,7 +1,7 @@
 //! Where an instruction file states a check's claim, and which of its
 //! sections have been extracted.
 //!
-//! THE-LOOP §6's Admit: a check's site is a pointer, re-resolved on every
+//! Admit: a check's site is a pointer, re-resolved on every
 //! extraction, never identity. A site is stored against the CONTENT of its
 //! section (the section's hash) plus the statement's index among that
 //! section's statements, and the statement's text. Editing one section shifts

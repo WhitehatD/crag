@@ -1,6 +1,6 @@
 //! Splitting an instruction file into the units extraction operates on.
 //!
-//! THE-LOOP §6: a file is split into sections — everything under one
+//! a file is split into sections — everything under one
 //! heading; a file with no headings is one section. Editing a line changes
 //! its section's hash, and the whole section is proposed again, because a
 //! line's meaning depends on its surroundings. This is the mechanical half of that: finding the
@@ -8,7 +8,7 @@
 //! whether a line changed meaning — that is `propose`'s job, over what this
 //! produces.
 //!
-//! §6: each section is hashed with crag's own status block cut out first,
+//! each section is hashed with crag's own status block cut out first,
 //! and the block is never a line a verdict is owed for. A status block inside a section would otherwise hash itself
 //! into its own trigger — every time crag wrote an answer, the next scan
 //! would see the section as changed and re-extract it, forever.
@@ -38,7 +38,7 @@ pub struct Section {
     pub hash: String,
     /// The absolute line numbers `content` is made of, in order. Not derivable
     /// from the range alone once a status block has been excised out of the
-    /// middle of it, and extraction is counted against exactly these: §6's
+    /// middle of it, and extraction is counted against exactly these:
     /// "a section of forty lines needs forty verdicts" is a statement about
     /// the lines an agent was actually shown.
     pub lines: Vec<usize>,
@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn heading_levels_are_not_nested_every_one_is_a_boundary() {
-        // THE-LOOP names no nesting rule -- "everything under one heading" is
+        // The design names no nesting rule -- "everything under one heading" is
         // read flat, so a level-3 heading closes its level-2 parent's section
         // rather than living inside it.
         let out = split("## Parent\ntext\n### Child\nmore text");

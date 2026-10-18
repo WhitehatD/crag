@@ -1,6 +1,6 @@
 //! Which commit made a claim stop holding.
 //!
-//! THE-LOOP §6's Cause: crag records the commits that touched the target since the
+//! Cause: crag records the commits that touched the target since the
 //! claim last held — candidates, not the cause — and names a cause only when
 //! the state flipped across one of them: the claim held at that commit's
 //! first parent and does not at the commit.
@@ -41,7 +41,7 @@ const HISTORY_LIMIT: usize = 5000;
 /// Candidates whose contents are read to find the flip, newest first.
 const FLIP_READS: usize = 200;
 
-/// One stale check's attribution, as §6's STALE group prints it.
+/// One stale check's attribution, as the STALE group prints it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cause {
     /// The commit across which the claim stopped holding.
@@ -56,7 +56,7 @@ pub enum Cause {
 }
 
 impl Cause {
-    /// The label §6 groups stale lines under, prefixed with what happened.
+    /// The label stale lines are grouped under, prefixed with what happened.
     pub fn label(&self, what: &str) -> String {
         match self {
             Cause::Likely { commit, subject } => format!("{what}, likely {commit} \"{subject}\""),

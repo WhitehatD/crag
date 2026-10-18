@@ -27,7 +27,7 @@
 //!
 //! A tally, never a log. One row per pair, forever, so this costs a bounded
 //! dozen rows regardless of how many sessions run — and it is crag counting
-//! its own failures (THE-LOOP §4, "When a hook fails"), never observing the
+//! its own failures, never observing the
 //! user's work.
 
 use anyhow::Result;

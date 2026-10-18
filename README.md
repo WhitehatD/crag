@@ -66,8 +66,7 @@ that a statement is false. Every statement has one of five facts:
 
 The same five words are in the hook, the status block, `crag check` and
 every reply. A note is summarised by counts, never by a verdict of its own:
-`2 changed · 6 hold`. The 1.0 design: [`docs/DESIGN-1.0.md`](./docs/DESIGN-1.0.md). The design, every rule and every table: [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
-The same, drawn for a person: [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md).
+`2 changed · 6 hold`.
 
 ## Install
 
@@ -117,9 +116,8 @@ One Cargo workspace, two crates: `crag-core` (the ledger, the readers, the
 verdicts; a library, never published on its own) and `crag` (the binary:
 daemon, hooks, MCP bridge, CLI). One SQLite ledger, written by one daemon.
 `recall` ranks by words and, with the local embedding model, by meaning.
-Hooks for Claude Code, Codex and Cursor: see
-[`docs/harnesses.md`](./docs/harnesses.md); the bridge:
-[`docs/mcp.md`](./docs/mcp.md).
+Hooks for Claude Code, Codex, Cursor, Grok Build, Copilot CLI and Gemini
+CLI; `crag connect <harness>` prints what would be written for one of them.
 
 ## Contributing
 

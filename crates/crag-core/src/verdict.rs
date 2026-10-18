@@ -1,4 +1,4 @@
-//! Whether a claim holds — THE-LOOP §3's table.
+//! Whether a claim holds: the one table of facts.
 //!
 //! [`crate::reply`] says what a read produced and whether the world looks the
 //! same as last time; this module says whether the claim is true of that
@@ -7,7 +7,7 @@
 
 use crate::reply::{canonical, Outcome, PreviousResult, State};
 
-/// Whether the claim holds — THE-LOOP §3's first question, as opposed to
+/// Whether the claim holds, the table's first question, as opposed to
 /// [`State`], which answers only whether the world looks the same as the last
 /// time it was read. The two are independent: a file whose matching line was
 /// reworded is `changed` as a state and still `holds` as a verdict.
@@ -92,7 +92,7 @@ pub fn stale_detail(outcome: Outcome) -> &'static str {
 }
 
 /// Whether a reply that came back is the thing the claim names — the
-/// "matches" column of THE-LOOP §3.
+/// "matches" column of the verdict table.
 ///
 /// A spec's `equals` is an explicit answer and wins for every kind. Without
 /// one, each kind's reply already says it:
@@ -138,7 +138,7 @@ pub fn matches(
     }
 }
 
-/// THE-LOOP §3's table, a pure function of the latest reading and the
+/// The table, a pure function of the latest reading and the
 /// claim's polarity:
 ///
 /// | reading           | `present`  | `absent`   |

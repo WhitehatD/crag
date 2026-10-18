@@ -54,7 +54,7 @@ jobs:
 
       - name: crag check (AGENTS.md's repo checks)
         # Answers every repo check in .crag/checks.json against this checkout
-        # and exits 1 when a trusted one is stale or violated (THE-LOOP §8).
+        # and exits 1 when a trusted one is stale or violated.
         shell: bash
         run: target/release/crag check --root .
 

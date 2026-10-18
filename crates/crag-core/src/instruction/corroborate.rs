@@ -1,6 +1,6 @@
 //! Whether a rule held when it was written.
 //!
-//! THE-LOOP §6's Corroborate: a rule was probably true when it was written.
+//! Corroborate: a rule was probably true when it was written.
 //! For each check whose kind can read the past, crag finds the commit that
 //! introduced the line's text and reads the check at that commit. The finding is kept in
 //! `corroborations` — held then, did not hold then, no evidence — and a check

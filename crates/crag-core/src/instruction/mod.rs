@@ -1,6 +1,6 @@
 //! Finding the instruction files in a repository, and what is in them.
 //!
-//! THE-LOOP §6's Sections: `propose` with no path lists every instruction
+//! Sections: `propose` with no path lists every instruction
 //! file, each section's heading, hash, and whether it needs extraction.
 //! Finding and splitting are here;
 //! deciding which need extraction is a comparison against hashes already

@@ -29,17 +29,6 @@
         "gap": "that every check an agent proposes is actually read"
       },
       {
-        "line": 6,
-        "statement": "The design is `docs/THE-LOOP.md`: read it first.",
-        "claim": "the design document THE-LOOP.md exists",
-        "kind": "path",
-        "spec": {
-          "path": "docs/THE-LOOP.md"
-        },
-        "trusted": true,
-        "covers": "existence"
-      },
-      {
         "line": 7,
         "statement": "A check belongs to a source: a note crag holds (`save`, `recall`) or an instruction file the repository holds (`propose`), and the agent has five tools: `save`, `recall`, `propose`, `report`, `retire`.",
         "claim": "a source has an origin, note or instruction file",
@@ -127,7 +116,7 @@
       },
       {
         "line": 18,
-        "statement": "`crates/crag-core/src/verdict.rs`: `verdict()`, THE-LOOP §3's table.",
+        "statement": "`crates/crag-core/src/verdict.rs`: `verdict()`, the one table of facts.",
         "claim": "verdict.rs defines verdict()",
         "kind": "file_contains",
         "spec": {
@@ -189,17 +178,6 @@
         "kind": "path",
         "spec": {
           "path": "crates/crag/src/check.rs"
-        },
-        "trusted": true,
-        "covers": "existence"
-      },
-      {
-        "line": 24,
-        "statement": "`study/`: the rot-rate and extraction-precision measurements and their corpus.",
-        "claim": "study/ exists",
-        "kind": "path",
-        "spec": {
-          "path": "study"
         },
         "trusted": true,
         "covers": "existence"

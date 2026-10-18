@@ -3,7 +3,7 @@
 //! surface reads through (reader, verdict, [`Fact::of`]). One disagreement
 //! fails the build.
 //!
-//! What "true" means is fixed by the design (docs/DESIGN-1.0.md §2): a fact
+//! What "true" means is fixed by the design: a fact
 //! is about the thing the statement names, as the statement says it. So a
 //! function renamed to a name that still contains the old one HOLDS (the
 //! named text is there), a key moved to another file is CHANGED in the file
