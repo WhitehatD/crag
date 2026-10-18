@@ -33,11 +33,17 @@ use std::path::PathBuf;
 /// see the SAME spec attach() would persist, or a check proposed twice with
 /// an unqualified path silently fails to match itself the second time.
 pub fn stamp_project(kind: Kind, mut spec: Spec, note_project: Option<&str>) -> Spec {
-    let applies = kind.reads_a_path()
-        && spec.project().is_none()
-        && spec
-            .str("path")
-            .is_some_and(|p| !crate::identity::author::is_device_path(p));
+    // A history check with no repo, or a relative one, reads the note's
+    // project's repository, so it needs the project as much as a file does.
+    let relative = |key: &str| {
+        spec.str(key)
+            .is_none_or(|p| !crate::identity::author::is_device_path(p))
+    };
+    let applies = spec.project().is_none()
+        && match kind {
+            Kind::GitHistory => relative("repo"),
+            _ => kind.reads_a_path() && spec.str("path").is_some() && relative("path"),
+        };
     if !applies {
         return spec;
     }
@@ -1247,6 +1253,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stored_spec(&conn, check)["project"], "crag");
+    }
+
+    #[test]
+    fn a_history_check_on_a_relative_repo_inherits_the_notes_project() {
+        let log =
+            |v: serde_json::Value| stamp_project(Kind::GitHistory, Spec(v), Some("metrichost"));
+        assert_eq!(
+            log(serde_json::json!({ "repo": "backend", "rev": "2f02e98" })).0["project"],
+            "metrichost"
+        );
+        assert_eq!(
+            log(serde_json::json!({ "rev": "2f02e98" })).0["project"],
+            "metrichost"
+        );
+        assert!(log(serde_json::json!({ "repo": "D:/x", "rev": "2f02e98" }))
+            .0
+            .get("project")
+            .is_none());
     }
 
     #[test]
