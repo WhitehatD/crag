@@ -900,10 +900,33 @@ async fn save(
         .map_or(0, |src| {
             crag_core::instruction::site::statements_owed(&src.text)
         });
+    // A note that replaces another inherits its live checks. Each was a
+    // question about the OLD story; the new one may no longer say it, so
+    // every one is named with its fact, to be kept or retired, never moved
+    // across in silence.
+    let inherited: Vec<serde_json::Value> = if created && body.supersedes.is_some() {
+        live_before
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "check_id": c.id,
+                    "claim": crag_core::verdict::statement_text(c),
+                    "named_by_story": crag_core::anchor::is_named(
+                        c.kind,
+                        &c.spec,
+                        &[body.story.as_deref().unwrap_or_default()],
+                    ),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Json(serde_json::json!({
         "ok": true, "source_id": id, "project": note_project, "created": created,
         "accepted": accepted, "rejected": rejected,
         "born_failing": born_failing, "statements_owed": statements_owed,
+        "inherited": inherited, "superseded": body.supersedes,
     }))
     .into_response()
 }
@@ -4006,6 +4029,37 @@ mod tests {
 
     fn agents_md_fixture() -> &'static str {
         "# One\nthe file AGENTS.md contains \"# One\"; one.txt exists; NOTES.md says \"# Nowhere\"\n\n## Two\nmore"
+    }
+
+    #[tokio::test]
+    async fn a_note_that_supersedes_another_names_every_check_it_inherits() {
+        let Bed { app, file, .. } = bed("inherit");
+        let old = seeded_check(&app, &file, "the daemon binds loopback only").await;
+        let old_note = post(&app, "/recall", serde_json::json!({ "check_id": old })).await
+            ["source_id"]
+            .as_i64()
+            .unwrap();
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "the daemon is reached through the bridge",
+                "project": "crag",
+                "supersedes": old_note,
+            }),
+        )
+        .await;
+        assert_eq!(saved["inherited"][0]["check_id"], old, "{saved}");
+        // The new story does not say "loopback": the inherited question is
+        // flagged for retirement, never kept silently.
+        assert_eq!(saved["inherited"][0]["named_by_story"], false, "{saved}");
+        let said = crag_core::text::saved(&saved);
+        assert!(
+            said.contains(&format!(
+                "which the new story does not name: retire({old})?"
+            )),
+            "{said}"
+        );
     }
 
     #[tokio::test]

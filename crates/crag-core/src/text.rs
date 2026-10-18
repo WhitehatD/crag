@@ -550,6 +550,27 @@ pub fn saved(v: &Value) -> String {
             .collect();
         parts.push(format!("{} rejected: {}", rejected.len(), each.join(" ")));
     }
+    let inherited = v["inherited"].as_array().cloned().unwrap_or_default();
+    if !inherited.is_empty() {
+        let old = n(v, "superseded").unwrap_or_default();
+        let each: Vec<String> = inherited
+            .iter()
+            .map(|c| {
+                let check = n(c, "check_id").unwrap_or_default();
+                let tail = if c["named_by_story"].as_bool().unwrap_or(false) {
+                    String::new()
+                } else {
+                    format!(", which the new story does not name: retire({check})?")
+                };
+                format!("{} (#{check}{tail})", quote(s(c, "claim")))
+            })
+            .collect();
+        parts.push(format!(
+            "{} from #{old} came with it, each a question about the old story: {}.",
+            crate::verdict::plural(inherited.len(), "check"),
+            each.join("; ")
+        ));
+    }
     let owed = n(v, "statements_owed").unwrap_or_default();
     if owed > 0 {
         parts.push(format!(
