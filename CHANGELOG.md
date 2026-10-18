@@ -37,6 +37,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   existing check that does not name its target is `UNKNOWN (not named by its
   statement)` whatever it reads: it can no longer produce a `CHANGED` about a
   statement that never mentioned the thing that changed.
+- **A reading is reused while its file is byte for byte the same.** A
+  `path`, single-file `file_contains` or `config_key` check whose target
+  hashes to what it held at the reading shown is not read or recorded again:
+  that reading is exact. Measured on a copy of the live ledger, the re-read
+  phase of a warm recall fell from 76-219 ms to 14-110 ms, and a cold one
+  from 656-1466 ms to 137-281 ms.
+- **A prompt the harness wrote is not recalled for.** Claude Code hands a
+  finished background task to the model as a `<task-notification>` prompt;
+  the hook now delivers nothing for it, instead of a full recall that could
+  time out while agents run.
+- The recall log line carries `embed_ms`, `rank_ms` and `read_ms`.
 - A history note (superseded, or naming tools that no longer exist) is never
   put in the prompt block. It is still found by `recall`.
 

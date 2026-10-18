@@ -497,9 +497,16 @@ fn deliver(
         let mut trusted = d.check.trust == crate::store::record::TRUSTED;
         let in_time = until.is_none_or(|u| std::time::Instant::now() < u);
         let mut read_now = false;
-        if in_time && is_local_read(d.check.kind, &d.check.spec) {
+        // The file this check reads is byte for byte what it was at the
+        // reading shown: that reading is exact now, so it is not taken again.
+        let content = content_of(resolver, &d.check);
+        let key = (store.path().to_path_buf(), d.check.id);
+        if d.latest.is_some() && content.is_some() && unchanged(&key, content.as_ref()) {
+            read_now = true;
+        } else if in_time && is_local_read(d.check.kind, &d.check.spec) {
             if let Some(result) = ask(resolver, &d.check) {
                 let recorded = record(&d, &result)?;
+                remember(key, content);
                 trusted = recorded.trusted;
                 recorded_lane = Some(recorded.lane_id);
                 // A check with no lane before this answer is shown from the
@@ -534,6 +541,68 @@ fn deliver(
         out.push(standing);
     }
     Ok(out)
+}
+
+/// What a `path`, `file_contains` (one file) or `config_key` check's target
+/// holds now: the target's absolute path with a hash of its bytes, or
+/// `missing`, or a directory. `None` for every other check, and for one whose
+/// target cannot be located here: those are always read again.
+fn content_of(resolver: &CachedRoots<'_>, check: &Check) -> Option<(PathBuf, String)> {
+    if !check.kind.reads_a_path() || check.spec.glob().is_some() {
+        return None;
+    }
+    let raw = crate::read::file::spec_path(&check.spec)?;
+    let p = std::path::Path::new(raw);
+    let abs = if p.is_absolute() || raw.as_bytes().get(1) == Some(&b':') {
+        p.to_path_buf()
+    } else {
+        resolver
+            .root_for(check.spec.project()?)?
+            .join(raw.trim_start_matches("./"))
+    };
+    let stamp = match std::fs::metadata(&abs) {
+        Err(_) => "missing".to_string(),
+        Ok(m) if m.is_dir() => "directory".to_string(),
+        Ok(_) => {
+            let bytes = std::fs::read(&abs).ok()?;
+            crate::identity::author::hex(&crate::identity::author::sha256(&bytes))
+        }
+    };
+    Some((abs, stamp))
+}
+
+/// What each check's target held at the reading this process last recorded
+/// for it.
+type Seen = HashMap<(PathBuf, i64), (PathBuf, String)>;
+
+fn seen() -> &'static std::sync::Mutex<Seen> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<Seen>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Whether a check's target holds what it held at its last recorded
+/// reading, in this process.
+fn unchanged(key: &(PathBuf, i64), now: Option<&(PathBuf, String)>) -> bool {
+    let Some(now) = now else { return false };
+    seen()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(key).cloned())
+        .is_some_and(|was| &was == now)
+}
+
+/// Remember what a check's target held at the reading just recorded.
+fn remember(key: (PathBuf, i64), content: Option<(PathBuf, String)>) {
+    if let Ok(mut m) = seen().lock() {
+        match content {
+            Some(c) => {
+                m.insert(key, c);
+            }
+            None => {
+                m.remove(&key);
+            }
+        }
+    }
 }
 
 /// The root of the repository a source's project resolves to on this
@@ -896,8 +965,14 @@ mod tests {
         );
         assert!(first[0].reply.as_deref().unwrap().contains("loopback"));
 
-        // Deliver again with the world unchanged: the promise is being kept.
-        assert_eq!(ask_all(&bed, id)[0].state, Some("same"));
+        // Deliver again with the world unchanged: the reading shown is still
+        // exact, so it is shown again and nothing is read or recorded.
+        let again = ask_all(&bed, id);
+        assert_eq!(
+            (again[0].state, again[0].fact.as_str()),
+            (Some("first"), "holds")
+        );
+        assert!(!again[0].late, "an exact reading is current, not late");
 
         // Now the world moves, and the very next delivery says so — not the
         // next scheduled sweep, not the next session.
@@ -1191,8 +1266,20 @@ mod tests {
         crate::attach(&conn, id, &draft(&bed, "claim"), &no_roots, None).unwrap();
         drop(conn);
 
-        for _ in 0..5 {
+        // A file that does not change is read once: the reading shown is
+        // exact while its bytes are the same. Each change is read again.
+        for i in 0..5 {
             ask_all(&bed, id);
+            ask_all(&bed, id);
+            std::fs::write(
+                &bed.file,
+                format!(
+                    "the daemon binds loopback only
+{i}
+"
+                ),
+            )
+            .unwrap();
         }
         let conn = Connection::open(&bed.db).unwrap();
         let lanes: i64 = conn
@@ -1420,6 +1507,22 @@ mod tests {
         let first = deliver(&mut reads, &mut writes);
         assert_eq!(first.len(), 10);
         assert!(first.iter().all(|s| s.state == Some("first")));
+        let unchanged = deliver(&mut reads, &mut writes);
+        assert!(
+            unchanged.iter().all(|s| s.state == Some("first")),
+            "not read again: {unchanged:?}"
+        );
+        assert!(
+            writes.is_empty(),
+            "nothing recorded for an unchanged file: {writes:?}"
+        );
+        std::fs::write(
+            &bed.file,
+            "the daemon binds loopback only
+and more
+",
+        )
+        .unwrap();
         let second = deliver(&mut reads, &mut writes);
         assert!(second.iter().all(|s| s.state == Some("same")), "{second:?}");
         eprintln!(

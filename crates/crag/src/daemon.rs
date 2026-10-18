@@ -1040,6 +1040,7 @@ async fn recall(
     };
     let started = std::time::Instant::now();
     let query_vector = vector_for(&app, query.to_string(), true).await;
+    let embed_ms = started.elapsed().as_millis();
     let session = session_of(&headers);
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
@@ -1083,6 +1084,7 @@ async fn recall(
         embed::Ranking::Fts => "words",
     };
     let hits = &recalled.hits;
+    let rank_ms = started.elapsed().as_millis() - embed_ms;
 
     // Refreshing appends results, so each one still goes through the write
     // mutex `record` uses everywhere else — two refreshes racing on one lane
@@ -1141,8 +1143,9 @@ async fn recall(
     out.truncate(body.limit);
     let elapsed_ms = started.elapsed().as_millis();
     eprintln!(
-        "{}",
-        recall_log_line(query, &scope, &recalled, elapsed_ms, refresh_failed)
+        "{} embed_ms={embed_ms} rank_ms={rank_ms} read_ms={}",
+        recall_log_line(query, &scope, &recalled, elapsed_ms, refresh_failed),
+        elapsed_ms.saturating_sub(embed_ms + rank_ms)
     );
     let mut reply = serde_json::json!({
         "ok": true,
@@ -6495,6 +6498,13 @@ with the hooks and the daemon",
         // The ledger refuses the row a refresh records. Ranking still reads;
         // delivery fails; the note is still delivered, with the failure
         // named, never as a note that was just verified.
+        // The file changes, so this recall must record a new reading.
+        std::fs::write(
+            &file,
+            "the daemon binds loopback only, still
+",
+        )
+        .unwrap();
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
             "CREATE TRIGGER refuse_results BEFORE INSERT ON check_results

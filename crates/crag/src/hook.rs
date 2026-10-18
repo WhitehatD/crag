@@ -822,6 +822,11 @@ fn prompt(
     let Some(query) = incoming.prompt.as_deref().filter(|q| !q.trim().is_empty()) else {
         return Ok(memory_block(&[], "", &checked, &broken));
     };
+    // A prompt no person typed (a harness's own notice that a background task
+    // finished) is not a question to recall for: nothing is delivered for it.
+    if from_the_harness(query) {
+        return Ok(memory_block(&[], "", &checked, &broken));
+    }
     let conn = rusqlite::Connection::open_with_flags(
         store.path(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -873,6 +878,24 @@ fn prompt(
     // recall gave each note.
     hits.sort_by(|a, b| b.relevance.rank.total_cmp(&a.relevance.rank));
     Ok(memory_block(&hits, query, &checked, &broken))
+}
+
+/// The tags a harness wraps its own notices in when it hands them to the
+/// model as a prompt: Claude Code's background task and agent notifications.
+const HARNESS_NOTICES: &[&str] = &["<task-notification>", "<agent-notification>"];
+
+/// Whether `prompt` is a notice the harness wrote, not something a person
+/// typed: it opens with one of [`HARNESS_NOTICES`], after any leading
+/// whitespace or system reminder.
+fn from_the_harness(prompt: &str) -> bool {
+    let mut rest = prompt.trim_start();
+    while let Some(after) = rest.strip_prefix("<system-reminder>") {
+        match after.find("</system-reminder>") {
+            Some(end) => rest = after[end + "</system-reminder>".len()..].trim_start(),
+            None => return false,
+        }
+    }
+    HARNESS_NOTICES.iter().any(|tag| rest.starts_with(tag))
 }
 
 /// How many notes one prompt asks the daemon for, across every project in
@@ -3521,6 +3544,25 @@ Full notes: recall(source_id=11)
             memory_block(&hits, "anything at all", "2026-10-02 14:03", &[]),
             ""
         );
+    }
+
+    #[test]
+    fn a_notice_the_harness_wrote_is_not_a_prompt_to_recall_for() {
+        assert!(from_the_harness(
+            "<task-notification>
+<task-id>a1</task-id>"
+        ));
+        assert!(from_the_harness(
+            "  <system-reminder>x</system-reminder>
+<task-notification>done"
+        ));
+        assert!(!from_the_harness(
+            "why did the <task-notification> fire twice?"
+        ));
+        assert!(!from_the_harness("keep going"));
+        assert!(!from_the_harness(
+            "<system-reminder>unterminated <task-notification>"
+        ));
     }
 
     #[test]
