@@ -186,13 +186,14 @@ fn moved_checkouts(store: &Store, here: &crate::hook::Standing) -> Result<Vec<Mo
             continue;
         }
         seen.push(root.clone());
-        // The cheap check, before anything else: a HEAD that is still the
-        // watermark has nothing to reconcile.
-        let lane = crag_core::lane_binding(Some(&root));
-        let visit = store.watermark(&lane)?;
+        // Only a git checkout has a lane: a folder that is not one gets no
+        // `.crag/` written into it. Then the cheap check: a HEAD that is
+        // still the watermark has nothing to reconcile.
         let Some(head) = crag_core::head_commit(&root) else {
             continue;
         };
+        let lane = crag_core::lane_binding(Some(&root));
+        let visit = store.watermark(&lane)?;
         if visit.as_ref().is_some_and(|w| w.commit == head) {
             continue;
         }
