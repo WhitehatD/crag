@@ -302,7 +302,7 @@ pub fn anchors(text: &str) -> Vec<Anchor> {
         }
         // `port 8786`, `on :8786`.
         if w.eq_ignore_ascii_case("port") {
-            if let Some(&(ns, ne)) = words.get(k + 1) {
+            if let Some(&(ns, ne)) = words.get(k + 1).filter(|n| adjacent(text, e, n.0)) {
                 let next = &text[ns..ne];
                 if is_port(next) {
                     out.push(anchor(ns, ne, AnchorKind::Port, next));
@@ -313,8 +313,8 @@ pub fn anchors(text: &str) -> Vec<Anchor> {
         }
         // `npm run x` in prose.
         if matches!(w, "npm" | "pnpm" | "yarn" | "bun") {
-            if let (Some(&(_, re)), Some(&(_, ne))) = (words.get(k + 1), words.get(k + 2)) {
-                if &text[words[k + 1].0..re] == "run" {
+            if let (Some(&(rs, re)), Some(&(ns, ne))) = (words.get(k + 1), words.get(k + 2)) {
+                if &text[rs..re] == "run" && adjacent(text, e, rs) && adjacent(text, re, ns) {
                     out.push(anchor(s, ne, AnchorKind::Command, &text[s..ne]));
                     k += 3;
                     continue;
@@ -364,6 +364,13 @@ fn anchor(start: usize, end: usize, kind: AnchorKind, value: &str) -> Anchor {
     }
 }
 
+/// Whether two words are neighbours in `text`: only whitespace between them.
+/// A name of several words is never stitched across a quoted or backticked
+/// span, or across punctuation.
+fn adjacent(text: &str, end: usize, start: usize) -> bool {
+    start > end && text[end..start].chars().all(char::is_whitespace)
+}
+
 fn inside(taken: &[(usize, usize)], at: usize) -> bool {
     taken.iter().any(|(s, e)| at >= *s && at < *e)
 }
@@ -375,6 +382,9 @@ fn overlaps(taken: &[(usize, usize)], s: usize, e: usize) -> bool {
 /// A backticked span as anchors: one command line, or `key = value` as two,
 /// or one word of whatever shape it has, or a literal.
 fn classify_span(value: &str, start: usize) -> Vec<Anchor> {
+    if !value.chars().any(char::is_alphanumeric) {
+        return Vec::new();
+    }
     let first = value.split_whitespace().next().unwrap_or_default();
     if value.contains(char::is_whitespace) && COMMAND_TOOLS.contains(&first) {
         return vec![anchor(
@@ -414,7 +424,7 @@ fn key_value(text: &str, words: &[(usize, usize)], k: usize) -> Option<Vec<Ancho
     let (ks, ke) = *words.get(k)?;
     let (ss, se) = *words.get(k + 1)?;
     let (vs, ve) = *words.get(k + 2)?;
-    if &text[ss..se] != "=" {
+    if &text[ss..se] != "=" || !adjacent(text, ke, ss) || !adjacent(text, se, vs) {
         return None;
     }
     let key = &text[ks..ke];
@@ -1147,9 +1157,15 @@ pub fn residue(text: &str, anchors: &[Anchor]) -> Vec<String> {
         }
     };
     for (s, e) in words_of(text) {
-        if anchors.iter().any(|a| s < a.end && e > a.start) {
+        // An anchor on this word, or between the run and this word (one
+        // whose text is punctuation the words leave out), ends the run: a
+        // run never spans a name.
+        let from = run.map_or(s, |(_, re)| re);
+        if anchors.iter().any(|a| from < a.end && e > a.start) {
             flush(&mut run, &mut out);
-            continue;
+            if anchors.iter().any(|a| s < a.end && e > a.start) {
+                continue;
+            }
         }
         let w = text[s..e].to_lowercase();
         let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'');
@@ -1236,6 +1252,7 @@ pub fn coverage(text: &str, checks: &[(Kind, Spec)]) -> Coverage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn kinds(text: &str) -> Vec<(AnchorKind, String)> {
         anchors(text)
@@ -1455,6 +1472,234 @@ mod tests {
             }
             for x in &a {
                 assert_eq!(&text[x.start..x.end], x.value, "{text}");
+            }
+        }
+    }
+
+    /// A deterministic generator: the same seed is the same run, so a
+    /// failure is a test case, never a flake.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
+            xs[(self.next() % xs.len() as u64) as usize]
+        }
+    }
+
+    /// The pieces generated statements are made of: prose, every shape of
+    /// name, every delimiter, and the text that breaks naive parsers
+    /// (unterminated quotes and ticks, multi-byte characters, apostrophes).
+    const PIECES: &[&str] = &[
+        "the",
+        "config",
+        "lives",
+        "in",
+        "never",
+        "deploy",
+        "with",
+        "and/or",
+        "isn't",
+        "crag's",
+        "settings.toml",
+        "src/daemon.rs",
+        "./a/b/",
+        ".env",
+        "C:\\x\\y.rs",
+        "~/.crag/bin",
+        "https://docs.example.com/api?x=1",
+        "docs.example.com",
+        "127.0.0.1:8786",
+        ":8443",
+        "port",
+        "8786",
+        "server.port",
+        "=",
+        "a=b",
+        "STRIPE_KEY",
+        "$HOME_DIR",
+        "deliver_checks",
+        "fooBar()",
+        "a::b::c",
+        "v1.2.3",
+        "a41f2c9",
+        "2026-10-18",
+        "0x08",
+        "KNOWN",
+        "GAP",
+        "npm",
+        "run",
+        "build",
+        "`",
+        "``",
+        "`make ship`",
+        "`server.port = 8786`",
+        "\"",
+        "'",
+        "\u{201c}",
+        "\u{201d}",
+        "\u{2018}",
+        "\u{2019}",
+        "é",
+        "漢字",
+        "🦀",
+        "(",
+        ")",
+        ",",
+        ";",
+        ".",
+        ":",
+        "!",
+        "?",
+        "*",
+        "_",
+        "\\",
+        "/",
+        "-",
+        "\t",
+        "\n",
+        "e.g.",
+        "i.e.",
+    ];
+
+    fn statement(r: &mut Rng) -> String {
+        let n = 1 + r.next() % 14;
+        let mut out = String::new();
+        for _ in 0..n {
+            out.push_str(r.pick(PIECES));
+            if !r.next().is_multiple_of(3) {
+                out.push(' ');
+            }
+        }
+        out
+    }
+
+    /// Over thousands of generated statements: extraction never panics, is
+    /// the same every time, and every anchor is a real span of the text,
+    /// sorted and never overlapping; every word of residue is text no anchor
+    /// covers.
+    #[test]
+    fn anchors_and_residue_are_exact_spans_of_any_text() {
+        let mut r = Rng(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..20_000 {
+            let text = statement(&mut r);
+            let a = anchors(&text);
+            assert_eq!(a, anchors(&text), "deterministic: {text:?}");
+            for x in &a {
+                assert!(x.start < x.end && x.end <= text.len(), "{text:?}: {x:?}");
+                assert!(text.is_char_boundary(x.start) && text.is_char_boundary(x.end));
+                assert_eq!(&text[x.start..x.end], x.value, "{text:?}");
+            }
+            for w in a.windows(2) {
+                assert!(w[0].end <= w[1].start, "{text:?}: {a:?}");
+            }
+            for piece in residue(&text, &a) {
+                let at = text.find(&piece).expect("residue is verbatim text");
+                assert!(
+                    a.iter().all(|x| at + piece.len() <= x.start || at >= x.end)
+                        || text.matches(&piece).count() > 1,
+                    "{text:?}: residue {piece:?} overlaps an anchor"
+                );
+            }
+        }
+    }
+
+    /// Soundness: a check whose target the statement does not write is
+    /// never admitted, whatever else the statement says. Completeness: the
+    /// same check is admitted once the statement writes it, backticked or
+    /// bare.
+    #[test]
+    fn a_check_is_admitted_exactly_when_its_statement_writes_its_target() {
+        let mut r = Rng(0xD1B5_4A32_D192_ED03);
+        for i in 0..5_000 {
+            let text = statement(&mut r);
+            let token = format!("zq{i}x");
+            assert!(!text.to_lowercase().contains("zq"));
+            let checks = [
+                (Kind::Path, json!({ "path": format!("lib/{token}.rs") })),
+                (
+                    Kind::FileContains,
+                    json!({ "path": "a.rs", "pattern": format!("{token}_fn") }),
+                ),
+                (
+                    Kind::ConfigKey,
+                    json!({ "path": "a.toml", "key": format!("{token}.limit_x") }),
+                ),
+                (
+                    Kind::Http,
+                    json!({ "url": format!("https://{token}.example.dev/") }),
+                ),
+                (
+                    Kind::GitHistory,
+                    json!({ "rev": "main", "matches": format!("{token} landed") }),
+                ),
+            ];
+            for (kind, spec) in checks {
+                let spec = Spec(spec);
+                assert!(!admits(kind, &spec, &text), "{kind:?} {spec:?} in {text:?}");
+                let name = crate::anchor::candidates(kind, &spec)
+                    .into_iter()
+                    .chain(spec.non_empty("matches").map(str::to_string))
+                    .find(|n| n.contains(&token))
+                    .unwrap();
+                for written in [
+                    format!("{text} `{name}` {text}"),
+                    format!("{text} {name} ."),
+                ] {
+                    assert!(
+                        admits(kind, &spec, &written),
+                        "{kind:?} {spec:?} in {written:?}"
+                    );
+                }
+            }
+            let port = 40_000 + (i % 20_000) as u64;
+            if !text.contains(&port.to_string()) {
+                let spec = Spec(json!({ "host": "127.0.0.1", "port": port }));
+                assert!(!admits(Kind::Port, &spec, &text), "{port} in {text:?}");
+                assert!(admits(Kind::Port, &spec, &format!("{text} on port {port}")));
+            }
+        }
+    }
+
+    /// Coverage is a function of the statement and its checks alone: full
+    /// only when every anchor is read and nothing is left over, and adding a
+    /// check never makes a statement less covered.
+    #[test]
+    fn coverage_never_shrinks_as_checks_are_added_and_is_full_only_when_nothing_is_left() {
+        let mut r = Rng(0x2545_F491_4F6C_DD1D);
+        let rank = |c: &str| match c {
+            "none" => 0,
+            "partial" => 1,
+            _ => 2,
+        };
+        for _ in 0..5_000 {
+            let text = statement(&mut r);
+            let a = anchors(&text);
+            let mut checks: Vec<(Kind, Spec)> = Vec::new();
+            let mut last = coverage(&text, &checks);
+            assert_eq!(last.covers(), "none");
+            for x in &a {
+                checks.push((
+                    Kind::FileContains,
+                    Spec(json!({ "path": "a", "pattern": x.value })),
+                ));
+                let now = coverage(&text, &checks);
+                assert!(rank(now.covers()) >= rank(last.covers()), "{text:?}");
+                assert!(now.unchecked.len() <= last.unchecked.len().max(now.anchors.len()));
+                if now.covers() == "full" {
+                    assert!(
+                        now.unchecked.is_empty() && now.residue.is_empty() && now.gap().is_none()
+                    );
+                } else if now.covers() == "partial" {
+                    assert!(now.gap().is_some(), "{text:?}");
+                }
+                last = now;
             }
         }
     }
