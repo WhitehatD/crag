@@ -2,8 +2,13 @@
 //!
 //! A `path`, `file_contains` or `config_key` reading that no longer finds
 //! what its claim names is most useful with one more fact beside it: the file
-//! was renamed, and to what; the pattern now lives in another file; another
-//! config file sets the key. That fact is looked for ONCE, when the failing
+//! was renamed, and to what; the commit that took the pattern out of the file,
+//! and where that same commit put it; another config file sets the key.
+//!
+//! What is said about a pattern comes only from the commit that removed it:
+//! never from a search of the whole repository, which finds the pattern in
+//! whatever file happens to mention it (a test, a doc) and presents that as
+//! where it went. That fact is looked for ONCE, when the failing
 //! reading is recorded, bounded to [`BUDGET`] in all, and stored on the
 //! result row (`check_results.whereabouts`) so every later render reads it
 //! instead of asking git again. A reading that cannot be looked into in time
@@ -60,11 +65,20 @@ pub struct Whereabouts {
     /// `path`: the commit that deleted the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_in: Option<CommitRef>,
-    /// `file_contains`: where the pattern is now; `config_key`: the sibling
-    /// config files that set the key.
+    /// `file_contains`: where the change that removed the pattern added it
+    /// ([`Whereabouts::changed_in`]); `config_key`: the sibling config files
+    /// that set the key.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub now_in: Vec<Place>,
-    /// `file_contains`: nothing in the repository contains the pattern.
+    /// `file_contains`: the commit that took the pattern out of the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_in: Option<CommitRef>,
+    /// `file_contains`: the pattern left the file in the working tree, not
+    /// yet committed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncommitted: bool,
+    /// Read from rows an older engine stored: nothing in the repository
+    /// contained the pattern. Never set now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nowhere: bool,
 }
@@ -74,6 +88,8 @@ impl Whereabouts {
     pub fn says_something(&self) -> bool {
         self.renamed_to.is_some()
             || self.deleted_in.is_some()
+            || self.changed_in.is_some()
+            || self.uncommitted
             || !self.now_in.is_empty()
             || self.nowhere
     }
@@ -148,7 +164,7 @@ pub fn find(root: &Path, rel: &str, kind: Kind, spec: &Spec) -> Option<Whereabou
         .filter(|s| !s.is_empty());
     let mut found = match kind {
         Kind::Path => moved_path(root, rel, until)?,
-        Kind::FileContains => moved_pattern(root, spec, until)?,
+        Kind::FileContains => moved_pattern(root, rel, spec, until)?,
         Kind::ConfigKey => moved_key(root, rel, spec, until)?,
         _ => return None,
     };
@@ -304,46 +320,100 @@ fn moved_path(root: &Path, rel: &str, until: Instant) -> Option<Whereabouts> {
     })
 }
 
-/// Where in the repository a `file_contains` pattern is now: the first
-/// [`PLACES`] matching lines `git grep` finds, or nowhere.
-fn moved_pattern(root: &Path, spec: &Spec, until: Instant) -> Option<Whereabouts> {
+/// The commit that took a `file_contains` pattern out of `rel`, and the
+/// lines that same commit added it on, at most [`PLACES`]. The working tree
+/// is the change when the file in it no longer has the pattern but HEAD's
+/// does. Nothing outside that one change is looked at.
+fn moved_pattern(root: &Path, rel: &str, spec: &Spec, until: Instant) -> Option<Whereabouts> {
     let pattern = spec.non_empty("pattern")?;
-    let mut args = vec!["grep", "-n", "-I", "--no-color"];
-    if spec.bool("ignore_case") {
-        args.push("-i");
-    }
-    args.push(if spec.match_mode() == crate::spec::MatchMode::Regex {
-        "-E"
+    let source = if spec.match_mode() == crate::spec::MatchMode::Regex {
+        pattern.to_string()
     } else {
-        "-F"
-    });
-    args.extend(["-e", pattern]);
-    let out = bounded_git(root, &args, until)?;
-    match out.code {
-        // git grep exits 1 when nothing matched.
-        Some(1) => Some(Whereabouts {
-            nowhere: true,
+        regex::escape(pattern)
+    };
+    let rx = regex::RegexBuilder::new(&source)
+        .case_insensitive(spec.bool("ignore_case"))
+        .build()
+        .ok()?;
+
+    // Uncommitted: HEAD's file has the pattern and the working tree's does not.
+    let at_head = bounded_git(root, &["show", &format!("HEAD:{rel}")], until)?;
+    if at_head.code == Some(0) && at_head.stdout.lines().any(|l| rx.is_match(l)) {
+        let diff = bounded_git(root, &["diff", "-U0", "--no-color", "HEAD"], until)?;
+        return Some(Whereabouts {
+            uncommitted: true,
+            now_in: added_lines(&diff.stdout, &rx, rel),
             ..Whereabouts::default()
-        }),
-        Some(0) => {
-            let now_in = out
-                .stdout
-                .lines()
-                .filter_map(|l| {
-                    let mut cols = l.splitn(3, ':');
-                    let path = cols.next()?.to_string();
-                    let line = cols.next()?.parse().ok();
-                    Some(Place { path, line })
-                })
-                .take(PLACES)
-                .collect();
-            Some(Whereabouts {
-                now_in,
-                ..Whereabouts::default()
-            })
-        }
-        _ => None,
+        });
     }
+
+    // Committed: the newest commit that changed the pattern's lines in the file.
+    let pick = format!("-G{source}");
+    let mut args = vec!["log", "-1", "--format=%h%x09%as%x09%s", pick.as_str()];
+    if spec.bool("ignore_case") {
+        args.push("--regexp-ignore-case");
+    }
+    args.extend(["--", rel]);
+    let log = bounded_git(root, &args, until)?;
+    let head = log.stdout.lines().next().unwrap_or_default();
+    if head.is_empty() {
+        return Some(Whereabouts::default());
+    }
+    let mut parts = head.splitn(3, '\t');
+    let commit = CommitRef {
+        commit: parts.next()?.to_string(),
+        date: parts.next().unwrap_or_default().to_string(),
+        subject: parts.next().unwrap_or_default().to_string(),
+    };
+    let show = bounded_git(
+        root,
+        &["show", "-U0", "--no-color", "--format=", &commit.commit],
+        until,
+    )?;
+    Some(Whereabouts {
+        now_in: added_lines(&show.stdout, &rx, rel),
+        changed_in: Some(commit),
+        ..Whereabouts::default()
+    })
+}
+
+/// The lines a unified diff with no context adds that match `rx`, outside
+/// `rel` (the file the pattern left), each with its file and new line number.
+fn added_lines(diff: &str, rx: &regex::Regex, rel: &str) -> Vec<Place> {
+    let mut out = Vec::new();
+    let mut file: Option<String> = None;
+    let mut line = 0usize;
+    for l in diff.lines() {
+        if let Some(path) = l.strip_prefix("+++ ") {
+            file = path.strip_prefix("b/").map(str::to_string);
+            continue;
+        }
+        if l.starts_with("--- ") {
+            continue;
+        }
+        if let Some(hunk) = l.strip_prefix("@@ ") {
+            // `@@ -a,b +c,d @@`: the new side starts at c.
+            line = hunk
+                .split_whitespace()
+                .find_map(|w| w.strip_prefix('+'))
+                .and_then(|w| w.split(',').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            continue;
+        }
+        if let Some(added) = l.strip_prefix('+') {
+            if let Some(f) = file.as_deref().filter(|f| *f != rel) {
+                if rx.is_match(added) && out.len() < PLACES {
+                    out.push(Place {
+                        path: f.to_string(),
+                        line: Some(line),
+                    });
+                }
+            }
+            line += 1;
+        }
+    }
+    out
 }
 
 /// The sibling config files, of the same extension, that set the key.
@@ -495,13 +565,23 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_pattern_names_where_it_is_now() {
+    fn a_pattern_moved_in_a_commit_names_that_commit_and_where_it_put_it() {
         let dir = repo("pattern");
+        // A test file mentions the pattern too: it is never offered as where
+        // the pattern went, because the commit that moved it did not touch it.
+        std::fs::write(dir.join("src/test.ts"), "expect('hook failed')\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "a test"]);
         std::fs::write(dir.join("src/index.ts"), "export const x = 1;\n").unwrap();
         std::fs::write(dir.join("src/main.ts"), "a\nb\n// hook failed\n").unwrap();
         git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "move the hook message"]);
         let s = spec(serde_json::json!({ "path": "src/index.ts", "pattern": "hook failed" }));
         let w = find_twice(&dir, "src/index.ts", Kind::FileContains, &s).unwrap();
+        assert_eq!(
+            w.changed_in.as_ref().unwrap().subject,
+            "move the hook message"
+        );
         assert_eq!(
             w.now_in,
             vec![Place {
@@ -509,15 +589,37 @@ mod tests {
                 line: Some(3)
             }]
         );
+        assert!(!w.uncommitted && !w.nowhere);
     }
 
     #[test]
-    fn a_pattern_nothing_holds_is_nowhere() {
-        let dir = repo("nowhere");
-        let s = spec(serde_json::json!({ "path": "src/index.ts", "pattern": "never written" }));
+    fn a_pattern_removed_with_nothing_in_its_place_names_only_the_commit() {
+        let dir = repo("removed");
+        std::fs::write(dir.join("src/other.ts"), "// hook failed, says the doc\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "a doc"]);
+        std::fs::write(dir.join("src/index.ts"), "export const x = 1;\n").unwrap();
+        git(&dir, &["commit", "-qam", "drop the message"]);
+        let s = spec(serde_json::json!({ "path": "src/index.ts", "pattern": "hook failed" }));
         let w = find_twice(&dir, "src/index.ts", Kind::FileContains, &s).unwrap();
-        assert!(w.nowhere);
-        assert!(w.now_in.is_empty());
+        assert_eq!(w.changed_in.as_ref().unwrap().subject, "drop the message");
+        assert!(
+            w.now_in.is_empty(),
+            "src/other.ts was not part of the change: {w:?}"
+        );
+    }
+
+    #[test]
+    fn a_pattern_removed_in_the_working_tree_says_so_and_where_the_tree_added_it() {
+        let dir = repo("uncommitted");
+        std::fs::write(dir.join("src/index.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(dir.join("src/main.ts"), "// hook failed\n").unwrap();
+        git(&dir, &["add", "src/main.ts"]);
+        let s = spec(serde_json::json!({ "path": "src/index.ts", "pattern": "hook failed" }));
+        let w = find_twice(&dir, "src/index.ts", Kind::FileContains, &s).unwrap();
+        assert!(w.uncommitted, "{w:?}");
+        assert!(w.changed_in.is_none());
+        assert_eq!(w.now_in[0].path, "src/main.ts");
     }
 
     #[test]

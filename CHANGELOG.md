@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An unanswered question is not put in the prompt block; it is asked where
   the agent works on what it reads. An answer that is due again still is.
 - docs/DESIGN-1.0.md: the architecture this release builds to.
+- A pattern that left a file is attributed to the commit that removed it,
+  and "where it went" is only what that same commit (or the working tree)
+  added. The search of the whole repository is gone: it offered whatever file
+  mentioned the pattern, a test or a doc, as its new home.
+- A history note (superseded, or naming tools that no longer exist) is never
+  put in the prompt block. It is still found by `recall`.
 
 ## [25.0.0] - Unreleased
 

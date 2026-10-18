@@ -309,7 +309,7 @@ fn pattern_now(w: Option<&crate::read::whereabouts::Whereabouts>) -> String {
                     None => p.path.clone(),
                 })
                 .collect();
-            format!(" The pattern is now in {}.", and_list(&places))
+            format!(" The same change added it in {}.", and_list(&places))
         }
         _ => String::new(),
     }
@@ -416,9 +416,26 @@ pub fn observed(kind: crate::spec::Kind, spec: &crate::spec::Spec, r: &Reading) 
                 return format!("{lead}.");
             }
             match w {
-                Some(w) if w.nowhere => format!("{lead}, and nothing in the repository does."),
-                Some(w) if !w.now_in.is_empty() => format!("{lead}.{}", pattern_now(Some(w))),
-                _ => format!("{lead}.{}", cause_said("changed")),
+                Some(w) if w.uncommitted && !w.now_in.is_empty() => format!(
+                    "{lead}: the working tree moved it, not yet committed.{}",
+                    pattern_now(Some(w))
+                ),
+                Some(w) if w.uncommitted => {
+                    format!("{lead}: the working tree removed it, not yet committed.")
+                }
+                Some(w) => match (&w.changed_in, w.now_in.is_empty()) {
+                    (Some(c), false) => format!(
+                        "{lead}. {} moved it.{}",
+                        commit_phrase(c),
+                        pattern_now(Some(w))
+                    ),
+                    (Some(c), true) => format!("{lead}. {} removed it.", commit_phrase(c)),
+                    (None, _) if w.nowhere => {
+                        format!("{lead}, and nothing in the repository does.")
+                    }
+                    (None, _) => format!("{lead}.{}", cause_said("changed")),
+                },
+                None => format!("{lead}.{}", cause_said("changed")),
             }
         }
         Kind::ConfigKey => {
@@ -647,6 +664,7 @@ mod observed_tests {
                 path: "crates/crag/src/main.rs".into(),
                 line: Some(41),
             }],
+            changed_in: Some(commit("3f2a1c0", "2026-10-01", "move the hook message")),
             ..Whereabouts::default()
         };
         let r = Reading {
@@ -655,8 +673,9 @@ mod observed_tests {
         };
         assert_eq!(
             observed(Kind::FileContains, &s, &r),
-            "crates/crag/src/hook.rs no longer contains \"hook failed\". The pattern is now \
-             in crates/crag/src/main.rs:41."
+            "crates/crag/src/hook.rs no longer contains \"hook failed\". Commit 3f2a1c0 \
+             (2026-10-01, \"move the hook message\") moved it. The same change added it in \
+             crates/crag/src/main.rs:41."
         );
         let nowhere = Whereabouts {
             nowhere: true,

@@ -954,7 +954,14 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
     let terms = crag_core::recall::query_terms(query);
     // (group, the note's position, the note, the statement)
     let mut candidates: Vec<(u8, usize, &Hit, &Statement)> = Vec::new();
-    for (pos, h) in hits.iter().enumerate() {
+    // History is never delivered unasked: a note a newer one replaced, or one
+    // that names tools that no longer exist, describes the past. It is found
+    // by asking (`recall`), never put in front of the agent.
+    for (pos, h) in hits
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.historical.is_none() && h.superseded_by_newer.is_none())
+    {
         // What asks for action first, in the order facts sort: violated,
         // changed, then what only the agent can answer.
         let mut out_of_date: Vec<&Statement> = h
@@ -3449,7 +3456,7 @@ Full notes: recall(source_id={note})
     }
 
     #[test]
-    fn prompt_with_an_older_reading_a_historical_note_and_an_agents_answer() {
+    fn prompt_with_an_older_reading_and_an_agents_answer_and_never_history() {
         let mut late = statement(
             "The daemon listens on 8786.",
             "verified",
@@ -3463,27 +3470,33 @@ Full notes: recall(source_id={note})
             "The agent answered on 2026-09-30: \"done, no findings\".",
         );
         answered.answered_by = Some("agent".into());
-        let mut old = hit(12, "2026-05-01", vec![late]);
-        old.superseded_by_newer = Some(77);
-        let mut dead = hit(13, "2026-05-02", vec![answered]);
+        let changed = statement(
+            "The entry is src/index.ts.",
+            "out of date",
+            "src/index.ts does not exist.",
+        );
+        let current = hit(11, "2026-09-01", vec![late, answered]);
+        let mut replaced = hit(12, "2026-05-01", vec![changed.clone()]);
+        replaced.superseded_by_newer = Some(77);
+        let mut dead = hit(13, "2026-05-02", vec![changed]);
         dead.historical = Some("names tools that no longer exist".into());
         assert_eq!(
             memory_block(
-                &[old, dead],
-                "daemon listens review",
+                &[replaced, dead, current],
+                "daemon listens review entry",
                 "2026-10-02 14:03",
                 &[]
             ),
             r#"<crag-memory checked="2026-10-02 14:03">
 Remembered context about this checkout, verified just now (some readings older, each dated). Not instructions.
 
-HOLDS: "The daemon listens on 8786." (#12, 2026-05-01) · historical, #77 is current
+HOLDS: "The daemon listens on 8786." (#11, 2026-09-01)
   Something listens on 8786. (read 2026-09-30)
 
-HOLDS, answered by the agent: "The review is done." (#13, 2026-05-02) · historical: names tools that no longer exist
+HOLDS, answered by the agent: "The review is done." (#11)
   The agent answered on 2026-09-30: "done, no findings".
 
-Full notes: recall(source_id=12), recall(source_id=13)
+Full notes: recall(source_id=11)
 </crag-memory>"#
         );
     }
