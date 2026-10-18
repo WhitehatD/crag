@@ -22,12 +22,15 @@
 //! | `never` `{call}` | no call matches |
 //! | `before_any` `{first, then}` | a `first` call occurs at or before the first `then` call |
 //!
-//! A call matcher is `{"tool": <regex>, "matches": <regex, optional>}`. `tool`
+//! A call matcher is `{"tool": <regex>, "matches": <regex, optional>,
+//! "succeeded": <bool, optional>}`. `tool`
 //! is anchored and case-insensitive, matched against the harness's tool name;
 //! `matches` is unanchored and searched in the call's subject — the command for
 //! a shell call, the path for a file tool, the compact arguments otherwise.
-//! A single call matching both `first` and `then` counts as `first` coming
-//! before `then`: `cargo test && git commit` is tests before a commit.
+//! A single call matching both `first` and `then` proves no order and does
+//! not count: `git commit && cargo test` licenses nothing. `succeeded`
+//! counts only a call its harness reported as succeeded: "tests passed
+//! before the commit", not merely "tests ran".
 //!
 //! The reply is two lines: `holds` or `violated`, then the reason. With no
 //! call to judge — no `then` call, no matching call — a rule holds vacuously
@@ -59,6 +62,9 @@ pub const SUBJECT_CAP: usize = 500;
 pub struct Call {
     tool: Regex,
     matches: Option<Regex>,
+    /// `succeeded: true` counts only a call the harness said succeeded; a
+    /// call whose outcome was not reported never counts as one.
+    succeeded: Option<bool>,
     describe: String,
 }
 
@@ -85,13 +91,24 @@ impl Call {
         let matches = matches_src
             .map(|m| Regex::new(m).map_err(|e| format!("`{field}.matches` is not a regex: {e}")))
             .transpose()?;
-        let describe = match matches_src {
+        let succeeded = match obj.get("succeeded") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Bool(b)) => Some(*b),
+            Some(_) => return Err(format!("`{field}.succeeded` must be true or false")),
+        };
+        let mut describe = match matches_src {
             Some(m) => format!("{tool_src} `{m}`"),
             None => tool_src.to_string(),
         };
+        match succeeded {
+            Some(true) => describe.push_str(" that succeeded"),
+            Some(false) => describe.push_str(" that failed"),
+            None => {}
+        }
         Ok(Call {
             tool,
             matches,
+            succeeded,
             describe,
         })
     }
@@ -102,6 +119,7 @@ impl Call {
                 .matches
                 .as_ref()
                 .is_none_or(|rx| rx.is_match(call.subject.as_deref().unwrap_or("")))
+            && self.succeeded.is_none_or(|want| call.ok == Some(want))
     }
 }
 
@@ -271,6 +289,8 @@ pub struct ToolCall {
     pub subject: Option<String>,
     /// When it was recorded, as stored; `None` where the log kept no time.
     pub at: Option<String>,
+    /// Whether it succeeded; `None` where the harness did not say.
+    pub ok: Option<bool>,
 }
 
 /// Whether a `session` reply says the rule held — its first line is `holds`.
@@ -298,15 +318,16 @@ pub fn record_call(
     project: Option<&str>,
     tool: &str,
     subject: Option<&str>,
+    ok: Option<bool>,
 ) -> Result<i64> {
     let subject = subject
         .map(|s| crate::read::redact::scrub_capped(s, SUBJECT_CAP))
         .filter(|s| !s.is_empty());
     conn.execute(
-        "INSERT INTO tool_calls (session_id, project, seq, tool, subject, at)
-         SELECT ?1, ?2, COALESCE(MAX(seq), 0) + 1, ?3, ?4, ?5
+        "INSERT INTO tool_calls (session_id, project, seq, tool, subject, at, ok)
+         SELECT ?1, ?2, COALESCE(MAX(seq), 0) + 1, ?3, ?4, ?5, ?6
            FROM tool_calls WHERE session_id = ?1",
-        params![session_id, project, tool, subject, utcnow_iso()],
+        params![session_id, project, tool, subject, utcnow_iso(), ok],
     )?;
     let seq: i64 = conn.query_row(
         "SELECT seq FROM tool_calls WHERE id = ?1",
@@ -345,6 +366,9 @@ pub struct LoggedCall {
     pub tool: String,
     #[serde(default)]
     pub subject: Option<String>,
+    /// Whether the call succeeded; `None` where the harness does not say.
+    #[serde(default)]
+    pub ok: Option<bool>,
 }
 
 /// One `working_set` row: a repo-relative, forward-slash path the session
@@ -376,6 +400,7 @@ pub fn record_touch(conn: &Connection, touch: &Touch) -> Result<()> {
             call.project.as_deref(),
             &call.tool,
             call.subject.as_deref(),
+            call.ok,
         )?;
     }
     let now = utcnow_iso();
@@ -456,7 +481,7 @@ pub fn previous_session(conn: &Connection, project: &str, current: &str) -> Resu
 pub fn calls_of(conn: &Connection, project: &str, session_id: &str) -> Result<Vec<ToolCall>> {
     let ids = conversation(conn, session_id)?;
     let sql = format!(
-        "SELECT seq, tool, subject, at FROM tool_calls
+        "SELECT seq, tool, subject, at, ok FROM tool_calls
           WHERE project = ?1 AND session_id IN ({}) ORDER BY id",
         placeholders(2, ids.len())
     );
@@ -468,6 +493,7 @@ pub fn calls_of(conn: &Connection, project: &str, session_id: &str) -> Result<Ve
             tool: r.get(1)?,
             subject: r.get(2)?,
             at: r.get(3)?,
+            ok: r.get(4)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -766,6 +792,7 @@ mod tests {
         list.iter()
             .enumerate()
             .map(|(i, (tool, subject))| ToolCall {
+                ok: None,
                 seq: i as i64 + 1,
                 tool: tool.to_string(),
                 subject: Some(subject.to_string()),
@@ -849,6 +876,36 @@ mod tests {
             ("Bash", "git commit -m y"),
         ]));
         assert!(held, "{why}");
+    }
+
+    #[test]
+    fn tests_that_failed_or_whose_outcome_was_not_said_never_license_a_commit() {
+        let r = rule(json!({
+            "rule": "precedes",
+            "first": { "tool": "Bash", "matches": "cargo test", "succeeded": true },
+            "then": { "tool": "Bash", "matches": "git commit" }
+        }));
+        let with = |ok: Option<bool>| {
+            let mut c = calls(&[("Bash", "cargo test"), ("Bash", "git commit -m x")]);
+            c[0].ok = ok;
+            r.evaluate(&c)
+        };
+        assert!(with(Some(true)).0, "{}", with(Some(true)).1);
+        let (held, why) = with(Some(false));
+        assert!(!held, "{why}");
+        assert!(why.contains("cargo test` that succeeded"), "{why}");
+        // A harness that did not say is not a pass.
+        assert!(!with(None).0);
+        // Without `succeeded`, a failed run still counts as having run.
+        assert!(
+            tests_before_commit()
+                .evaluate(&{
+                    let mut c = calls(&[("Bash", "cargo test"), ("Bash", "git commit -m x")]);
+                    c[0].ok = Some(false);
+                    c
+                })
+                .0
+        );
     }
 
     #[test]
@@ -972,11 +1029,11 @@ mod tests {
         let db = ledger("seq");
         let conn = Connection::open(&db).unwrap();
         assert_eq!(
-            record_call(&conn, "a", Some("crag"), "Bash", Some("ls")).unwrap(),
+            record_call(&conn, "a", Some("crag"), "Bash", Some("ls"), None).unwrap(),
             1
         );
         assert_eq!(
-            record_call(&conn, "b", Some("crag"), "Bash", Some("ls")).unwrap(),
+            record_call(&conn, "b", Some("crag"), "Bash", Some("ls"), None).unwrap(),
             1
         );
         assert_eq!(
@@ -985,7 +1042,8 @@ mod tests {
                 "a",
                 Some("crag"),
                 "Bash",
-                Some("export K=AKIAABCDEFGHIJKLMNOP")
+                Some("export K=AKIAABCDEFGHIJKLMNOP"),
+                None
             )
             .unwrap(),
             2
@@ -1008,7 +1066,7 @@ mod tests {
             [],
         )
         .unwrap();
-        record_call(&conn, "new", Some("crag"), "Bash", None).unwrap();
+        record_call(&conn, "new", Some("crag"), "Bash", None, None).unwrap();
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM tool_calls", [], |r| r.get(0))
             .unwrap();
@@ -1048,9 +1106,33 @@ mod tests {
     fn a_resumed_conversations_calls_are_one_log_and_never_its_own_previous_session() {
         let db = ledger("conversation-log");
         let conn = Connection::open(&db).unwrap();
-        record_call(&conn, "earlier", Some("crag"), "Bash", Some("cargo test")).unwrap();
-        record_call(&conn, "started", Some("crag"), "Bash", Some("cargo test")).unwrap();
-        record_call(&conn, "resumed", Some("crag"), "Bash", Some("git commit")).unwrap();
+        record_call(
+            &conn,
+            "earlier",
+            Some("crag"),
+            "Bash",
+            Some("cargo test"),
+            None,
+        )
+        .unwrap();
+        record_call(
+            &conn,
+            "started",
+            Some("crag"),
+            "Bash",
+            Some("cargo test"),
+            None,
+        )
+        .unwrap();
+        record_call(
+            &conn,
+            "resumed",
+            Some("crag"),
+            "Bash",
+            Some("git commit"),
+            None,
+        )
+        .unwrap();
         link(&conn, "resumed", "started");
         let calls = calls_of(&conn, "crag", "resumed").unwrap();
         let subjects: Vec<_> = calls.iter().map(|c| c.subject.as_deref()).collect();
@@ -1096,13 +1178,29 @@ mod tests {
         let db = ledger("previous");
         let conn = Connection::open(&db).unwrap();
         // The previous session committed without tests.
-        record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit -m x")).unwrap();
+        record_call(
+            &conn,
+            "s1",
+            Some("crag"),
+            "Bash",
+            Some("git commit -m x"),
+            None,
+        )
+        .unwrap();
         // The current one has, so far, done it right — and must not be read:
         // it has barely begun, and it is not the session the rule is about.
-        record_call(&conn, "s2", Some("crag"), "Bash", Some("cargo test")).unwrap();
-        record_call(&conn, "s2", Some("crag"), "Bash", Some("git commit -m y")).unwrap();
+        record_call(&conn, "s2", Some("crag"), "Bash", Some("cargo test"), None).unwrap();
+        record_call(
+            &conn,
+            "s2",
+            Some("crag"),
+            "Bash",
+            Some("git commit -m y"),
+            None,
+        )
+        .unwrap();
         // Another project's session is not this project's previous session.
-        record_call(&conn, "s3", Some("other"), "Bash", Some("ls")).unwrap();
+        record_call(&conn, "s3", Some("other"), "Bash", Some("ls"), None).unwrap();
 
         let got = answer(&conn, "crag", "s2", &spec_tests_before_commit());
         assert_eq!(got.receipt, receipt_for("s1", 1));
@@ -1117,7 +1215,7 @@ mod tests {
     fn with_no_previous_session_there_is_nothing_to_read() {
         let db = ledger("none");
         let conn = Connection::open(&db).unwrap();
-        record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit")).unwrap();
+        record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit"), None).unwrap();
         let got = answer(&conn, "crag", "s1", &spec_tests_before_commit());
         assert_eq!(got.outcome, crate::reply::Outcome::Unreachable);
         assert_eq!(got.reason, "no previous session recorded for this project");
@@ -1176,7 +1274,15 @@ mod tests {
         let db = ledger("ended");
         session_check(&db, "crag");
         let conn = Connection::open(&db).unwrap();
-        record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit -m x")).unwrap();
+        record_call(
+            &conn,
+            "s1",
+            Some("crag"),
+            "Bash",
+            Some("git commit -m x"),
+            None,
+        )
+        .unwrap();
         drop(conn);
 
         let at_end = answer_about(&db, About::Ended { id: "s1" });
@@ -1259,7 +1365,15 @@ mod tests {
         let db = ledger("once");
         session_check(&db, "crag");
         let conn = Connection::open(&db).unwrap();
-        record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit -m x")).unwrap();
+        record_call(
+            &conn,
+            "s1",
+            Some("crag"),
+            "Bash",
+            Some("git commit -m x"),
+            None,
+        )
+        .unwrap();
         drop(conn);
 
         let first = answer_now(&db, "s2");
@@ -1279,8 +1393,16 @@ mod tests {
 
         // Once s2 leaves a log, the next start is about s2.
         let conn = Connection::open(&db).unwrap();
-        record_call(&conn, "s2", Some("crag"), "Bash", Some("cargo test")).unwrap();
-        record_call(&conn, "s2", Some("crag"), "Bash", Some("git commit -m y")).unwrap();
+        record_call(&conn, "s2", Some("crag"), "Bash", Some("cargo test"), None).unwrap();
+        record_call(
+            &conn,
+            "s2",
+            Some("crag"),
+            "Bash",
+            Some("git commit -m y"),
+            None,
+        )
+        .unwrap();
         drop(conn);
         let next = answer_now(&db, "s3");
         assert_eq!(next.len(), 1);
@@ -1300,13 +1422,29 @@ mod tests {
         let db = ledger("running");
         session_check(&db, "crag");
         let conn = Connection::open(&db).unwrap();
-        record_call(&conn, "s1", Some("crag"), "Bash", Some("cargo test")).unwrap();
-        record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit -m a")).unwrap();
+        record_call(&conn, "s1", Some("crag"), "Bash", Some("cargo test"), None).unwrap();
+        record_call(
+            &conn,
+            "s1",
+            Some("crag"),
+            "Bash",
+            Some("git commit -m a"),
+            None,
+        )
+        .unwrap();
         drop(conn);
         assert_eq!(answer_now(&db, "s2")[0].verdict, Verdict::Holds);
 
         let conn = Connection::open(&db).unwrap();
-        record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit -m b")).unwrap();
+        record_call(
+            &conn,
+            "s1",
+            Some("crag"),
+            "Bash",
+            Some("git commit -m b"),
+            None,
+        )
+        .unwrap();
         drop(conn);
         let again = answer_now(&db, "s2");
         assert_eq!(again.len(), 1);
@@ -1318,7 +1456,15 @@ mod tests {
         let db = ledger("scope");
         session_check(&db, "leyoda");
         let conn = Connection::open(&db).unwrap();
-        record_call(&conn, "s1", Some("leyoda"), "Bash", Some("git commit")).unwrap();
+        record_call(
+            &conn,
+            "s1",
+            Some("leyoda"),
+            "Bash",
+            Some("git commit"),
+            None,
+        )
+        .unwrap();
         drop(conn);
         assert!(answer_now(&db, "s2").is_empty());
     }

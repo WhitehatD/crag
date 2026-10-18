@@ -140,6 +140,15 @@ pub struct Dialect {
     pub named_in_command: bool,
     /// The `type` an MCP registration carries, where the harness wants one.
     pub mcp_type: Option<&'static str>,
+    /// A second key the post-tool hook is installed under, for a harness that
+    /// reports a FAILED call through an event of its own (Claude Code's
+    /// `PostToolUseFailure`). Without it a failed call never reaches the
+    /// tool log, and every `session` rule judges a log missing its failures.
+    pub failure_key: Option<&'static str>,
+    /// Where a payload says its call failed: a field present and non-empty
+    /// on a failed call only. EMPTY where the harness is not known to say;
+    /// such a harness's calls are logged with no outcome, never as passed.
+    pub failed_at: &'static [&'static str],
     /// Payload fields, in priority order, dotted for one level of nesting.
     /// These ARE the payload contract: what crag believes this harness sends.
     pub session_id_at: &'static [&'static str],
@@ -231,6 +240,8 @@ impl Harness {
                 timeouts: [8, 5],
                 timeout_ms: false,
                 named_in_command: false,
+                failure_key: Some("PostToolUseFailure"),
+                failed_at: &["error"],
                 session_id_at: &["session_id"],
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path"],
@@ -278,6 +289,8 @@ impl Harness {
                 timeouts: [8, 5],
                 timeout_ms: false,
                 named_in_command: false,
+                failure_key: None,
+                failed_at: &[],
                 session_id_at: &["session_id", "conversation_id"],
                 cwd_at: &["cwd"],
                 // Codex edits through `apply_patch`, whose patch text rides
@@ -329,6 +342,8 @@ impl Harness {
                 timeouts: [8, 5],
                 timeout_ms: false,
                 named_in_command: false,
+                failure_key: None,
+                failed_at: &[],
                 session_id_at: &["conversation_id", "session_id"],
                 // Cursor has no cwd: it reports the workspace roots instead,
                 // and the first is the one the session is anchored to.
@@ -373,6 +388,8 @@ impl Harness {
                 named_in_command: false,
                 // camelCase, with a snake_case copy of most fields for
                 // Claude-compatible hooks; `cwd` has only the one spelling.
+                failure_key: None,
+                failed_at: &[],
                 session_id_at: &["sessionId", "session_id"],
                 cwd_at: &["cwd", "workspaceRoot"],
                 // `search_replace` and `write` both name `file_path`.
@@ -414,6 +431,8 @@ impl Harness {
                 // The prompt payload is `sessionId`, `timestamp`, `cwd` and
                 // `prompt`: nothing Grok does not send too.
                 named_in_command: true,
+                failure_key: None,
+                failed_at: &[],
                 session_id_at: &["sessionId"],
                 cwd_at: &["cwd"],
                 // `view` and `create` name `path`. `toolArgs` has been seen
@@ -454,6 +473,8 @@ impl Harness {
                 timeout_ms: true,
                 // Claude Code's field names, every one of them.
                 named_in_command: true,
+                failure_key: None,
+                failed_at: &["tool_response.error"],
                 session_id_at: &["session_id"],
                 cwd_at: &["cwd"],
                 // `write_file`, `replace` and `read_file` all name `file_path`.
@@ -555,6 +576,16 @@ impl Event {
     pub fn key_for(self, harness: Harness) -> Option<&'static str> {
         harness.dialect().event_keys[self.slot()]
     }
+
+    /// Every key this moment's hook is installed under: its own, and for the
+    /// post-tool moment the harness's failure event too.
+    pub fn keys_for(self, harness: Harness) -> Vec<&'static str> {
+        let failure = match self {
+            Event::PostTool => harness.dialect().failure_key,
+            Event::Prompt => None,
+        };
+        self.key_for(harness).into_iter().chain(failure).collect()
+    }
 }
 
 /// One hook payload, after the dialect is stripped off.
@@ -581,6 +612,9 @@ pub struct Incoming {
     /// Why a session started (`startup`, `resume`, ...), when the harness's
     /// prompt payload declares it.
     pub start_source: Option<String>,
+    /// Whether the call failed: `Some` only for a harness that says
+    /// ([`Dialect::failed_at`]).
+    pub failed: Option<bool>,
 }
 
 /// One tool call as the tool log records it.
@@ -591,6 +625,8 @@ pub struct LoggedCall {
     /// else the call's arguments as compact JSON. Unscrubbed: the log
     /// scrubs on write.
     pub subject: Option<String>,
+    /// Whether the call succeeded, when the harness says.
+    pub ok: Option<bool>,
 }
 
 /// One declared field, resolved against a payload.
@@ -684,6 +720,13 @@ pub fn normalize(harness: Harness, v: &Value) -> Incoming {
             .into_iter()
             .collect(),
     };
+    let failed = (!d.failed_at.is_empty()).then(|| {
+        d.failed_at.iter().any(|f| match raw_at(v, f) {
+            None | Some(Value::Null) => false,
+            Some(Value::String(e)) => !e.trim().is_empty(),
+            Some(_) => true,
+        })
+    });
     let call = match (d.arguments_at.iter().find_map(|f| raw_at(v, f)), &tool) {
         (Some(arguments), Some(tool)) => Some(LoggedCall {
             tool: tool.clone(),
@@ -697,6 +740,7 @@ pub fn normalize(harness: Harness, v: &Value) -> Incoming {
                 .or_else(|| first(v, d.command_at))
                 .or_else(|| touched.first().map(crag_core::paths::slash))
                 .or_else(|| serde_json::to_string(arguments).ok()),
+            ok: failed.map(|f| !f),
         }),
         _ => None,
     };
@@ -711,6 +755,7 @@ pub fn normalize(harness: Harness, v: &Value) -> Incoming {
         // A patch's text is not a command line; its files are in `touched`.
         command: first(v, d.command_at).filter(|_| patched.is_none()),
         start_source: first(v, d.start_source_at),
+        failed,
     }
 }
 
@@ -836,8 +881,22 @@ fn command_path(exe: &str) -> String {
     }
 }
 
+/// Every entry one moment installs: under its own key, and for the post-tool
+/// moment under the harness's failure key too, with the same command.
+fn entries_for(harness: Harness, exe: &str, event: Event) -> Vec<(String, Value)> {
+    event
+        .keys_for(harness)
+        .into_iter()
+        .filter_map(|key| entry_under(harness, exe, event, key))
+        .collect()
+}
+
+#[cfg(test)]
 fn entry_for(harness: Harness, exe: &str, event: Event) -> Option<(String, Value)> {
-    let key = event.key_for(harness)?;
+    entry_under(harness, exe, event, event.key_for(harness)?)
+}
+
+fn entry_under(harness: Harness, exe: &str, event: Event, key: &str) -> Option<(String, Value)> {
     let d = harness.dialect();
     let mut command = format!("{} hook {}", command_path(exe), event.as_str());
     if d.named_in_command {
@@ -1007,7 +1066,7 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
     // thing as "installing after the Dialect changed".
     let current_keys: Vec<&str> = Event::ALL
         .into_iter()
-        .filter_map(|e| e.key_for(harness))
+        .flat_map(|e| e.keys_for(harness))
         .collect();
     let mut replaced = 0usize;
     for (key, list) in hooks.iter_mut() {
@@ -1024,21 +1083,24 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
 
     let mut events = Vec::new();
     for event in Event::ALL {
-        let Some((key, entry)) = entry_for(harness, exe, event) else {
-            continue;
-        };
-        let list = hooks.entry(key).or_insert_with(|| json!([]));
-        let Some(arr) = list.as_array_mut() else {
-            continue;
-        };
-        // Drop every crag entry first — including ones an older install wrote
-        // under a different command shape — then add exactly one. Installing
-        // twice must leave one hook, not two.
-        let before = arr.len();
-        arr.retain(|e| !is_crag_entry(e));
-        replaced += before - arr.len();
-        arr.push(entry);
-        events.push(event);
+        let mut installed = false;
+        for (key, entry) in entries_for(harness, exe, event) {
+            let list = hooks.entry(key).or_insert_with(|| json!([]));
+            let Some(arr) = list.as_array_mut() else {
+                continue;
+            };
+            // Drop every crag entry first — including ones an older install
+            // wrote under a different command shape — then add exactly one.
+            // Installing twice must leave one hook, not two.
+            let before = arr.len();
+            arr.retain(|e| !is_crag_entry(e));
+            replaced += before - arr.len();
+            arr.push(entry);
+            installed = true;
+        }
+        if installed {
+            events.push(event);
+        }
     }
 
     if let Some(dir) = path.parent() {
@@ -1313,7 +1375,7 @@ pub fn snippet(harness: Harness, home: &Path, exe: &str, daemon_url: &str) -> St
     let d = harness.dialect();
     let mut hooks = serde_json::Map::new();
     for event in Event::ALL {
-        if let Some((key, entry)) = entry_for(harness, exe, event) {
+        for (key, entry) in entries_for(harness, exe, event) {
             hooks.insert(key, json!([entry]));
         }
     }
@@ -2546,6 +2608,45 @@ inherit = "core"
         .unwrap();
         let m: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(m["mcpServers"]["crag"]["type"], "local");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_failed_call_reaches_the_log_through_claude_codes_failure_event() {
+        let home = tmphome("failure-event");
+        install(Harness::ClaudeCode, &home, "/bin/crag").unwrap();
+        let v: Value = serde_json::from_str(
+            &std::fs::read_to_string(Harness::ClaudeCode.config_path(&home)).unwrap(),
+        )
+        .unwrap();
+        let failure = &v["hooks"]["PostToolUseFailure"][0];
+        assert_eq!(failure["matcher"], "*", "{v}");
+        assert_eq!(failure["hooks"][0]["command"], "/bin/crag hook post-tool");
+        assert_eq!(uninstall(Harness::ClaudeCode, &home).unwrap(), 3);
+
+        // The documented payload: the call, and an `error` beside it.
+        let failed = json!({
+            "session_id": "s", "cwd": "/repo", "hook_event_name": "PostToolUseFailure",
+            "tool_name": "Bash", "tool_input": { "command": "npm test" },
+            "error": "Exit code 1\nError: Cannot find module 'express'"
+        });
+        let call = normalize(Harness::ClaudeCode, &failed).call.unwrap();
+        assert_eq!(
+            (call.subject.as_deref(), call.ok),
+            (Some("npm test"), Some(false))
+        );
+        let passed = json!({
+            "session_id": "s", "cwd": "/repo", "hook_event_name": "PostToolUse",
+            "tool_name": "Bash", "tool_input": { "command": "npm test" }
+        });
+        assert_eq!(
+            normalize(Harness::ClaudeCode, &passed).call.unwrap().ok,
+            Some(true)
+        );
+        // A harness that does not say leaves the outcome unknown.
+        let codex = json!({ "turn_id": "t", "cwd": "/r", "tool_name": "Bash",
+                            "tool_input": { "command": "npm test" } });
+        assert_eq!(normalize(Harness::Codex, &codex).call.unwrap().ok, None);
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -73,7 +73,15 @@ const MIGRATIONS: &[Migration] = &[
     (22, "answer_reads_fp", answer_reads_fp),
     (23, "session_delivered", session_delivered),
     (24, "fact_deliveries", fact_deliveries),
+    (25, "tool_call_outcome", tool_call_outcome),
 ];
+
+/// Whether each logged call succeeded: 1, 0, or NULL where the harness did
+/// not say. A `session` rule asking for a call that succeeded never counts a
+/// NULL as one.
+fn tool_call_outcome(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "tool_calls", "ok", "INTEGER")
+}
 
 /// Every fact that asked for action, each time it reached a session, and
 /// through which surface: the log [`crate::store::acted`] measures the loop

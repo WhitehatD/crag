@@ -537,7 +537,15 @@ mod tests {
             .as_i64()
             .expect("session check admitted");
         let conn = rusqlite::Connection::open(db).unwrap();
-        tool_log::record_call(&conn, "s1", Some("crag"), "Bash", Some("git commit -m x")).unwrap();
+        tool_log::record_call(
+            &conn,
+            "s1",
+            Some("crag"),
+            "Bash",
+            Some("git commit -m x"),
+            None,
+        )
+        .unwrap();
         conn.execute(
             "UPDATE tool_calls SET at = ?1 WHERE session_id = 's1'",
             [crag_core::store::record::utc_iso_seconds_ago(ago.as_secs())],
@@ -616,7 +624,15 @@ mod tests {
         let check = broken_rule(&app, &db, QUIET_AFTER + Duration::from_secs(60)).await;
         // One still making calls is not quiet.
         let conn = rusqlite::Connection::open(&db).unwrap();
-        tool_log::record_call(&conn, "busy", Some("other"), "Bash", Some("git commit")).unwrap();
+        tool_log::record_call(
+            &conn,
+            "busy",
+            Some("other"),
+            "Bash",
+            Some("git commit"),
+            None,
+        )
+        .unwrap();
         drop(conn);
 
         assert_eq!(answer_quiet_sessions(&engine).unwrap(), 1);

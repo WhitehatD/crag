@@ -1726,6 +1726,7 @@ fn touch_of(
             project: here.projects().first().map(|p| p.to_string()),
             tool: call.tool.clone(),
             subject: call.subject.clone(),
+            ok: call.ok,
         });
     let tool = incoming.tool.as_deref().unwrap_or("unknown").to_string();
     let mut touched = Vec::new();
