@@ -6,6 +6,7 @@
 //! still holds into the instruction file the agent reads while standing there.
 
 mod arrival;
+mod backfill;
 mod check;
 mod daemon;
 mod harness;
@@ -42,6 +43,8 @@ USAGE:
                                             hooks are doing. Read-only
     crag pending   [--project <slug>]       Every remembered statement that asks for
                                             action, and whether a session heard it
+    crag backfill  <answers.jsonl> [--out]  Submit propose answers written by an agent
+                                            without crag's tools, one section per line
     crag scan      [--root <dir>] [--json]  Check what this repository's instruction
                                             files name (paths, scripts, make targets)
                                             with no agent; report what changed
@@ -124,6 +127,7 @@ fn main() -> Result<()> {
                 &flag(&args[1..], "--url").unwrap_or_else(|| hook::DAEMON_URL.to_string()),
             )?)
         }
+        Some("backfill") => std::process::exit(backfill::run(&args[1..])?),
         Some("pending") => {
             let db = flag(&args[1..], "--db")
                 .map(PathBuf::from)
@@ -177,7 +181,7 @@ fn parse_args(argv: &[String]) -> Result<Args> {
 // Attaching to the machine
 // ---------------------------------------------------------------------------
 
-fn flag(argv: &[String], name: &str) -> Option<String> {
+pub(crate) fn flag(argv: &[String], name: &str) -> Option<String> {
     let mut it = argv.iter();
     while let Some(a) = it.next() {
         if a == name {
@@ -291,7 +295,7 @@ fn own_exe() -> Result<String> {
 }
 
 /// Where the bridge looks for the engine. One machine, one daemon, one port.
-const DAEMON_URL: &str = "http://127.0.0.1:8786";
+pub(crate) const DAEMON_URL: &str = "http://127.0.0.1:8786";
 
 /// Whether whatever answers on this URL can be asked crag's five calls.
 ///

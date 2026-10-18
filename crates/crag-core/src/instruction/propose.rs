@@ -150,6 +150,17 @@ pub enum LineReason {
     Conditional,
     /// A real claim no reader crag has can answer; carries the agent's why.
     Uncheckable,
+    /// Something that happened ("on 10-18 the docs moved"): true once it is
+    /// dated, and never read again.
+    Event,
+    /// A choice that stands until a later note supersedes it ("we use
+    /// SQLite, not Postgres").
+    Decision,
+    /// How someone wants things done ("no pushing without asking"): stands
+    /// until superseded, like a decision.
+    Preference,
+    /// A judgment of taste with no reading behind it ("this module is ugly").
+    Opinion,
 }
 
 impl LineReason {
@@ -159,6 +170,10 @@ impl LineReason {
             "example" => Some(Self::Example),
             "conditional" => Some(Self::Conditional),
             "uncheckable" => Some(Self::Uncheckable),
+            "event" => Some(Self::Event),
+            "decision" => Some(Self::Decision),
+            "preference" => Some(Self::Preference),
+            "opinion" => Some(Self::Opinion),
             _ => None,
         }
     }
@@ -169,6 +184,10 @@ impl LineReason {
             Self::Example => "example",
             Self::Conditional => "conditional",
             Self::Uncheckable => "uncheckable",
+            Self::Event => "event",
+            Self::Decision => "decision",
+            Self::Preference => "preference",
+            Self::Opinion => "opinion",
         }
     }
 }
