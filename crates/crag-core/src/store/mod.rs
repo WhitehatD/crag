@@ -186,6 +186,9 @@ pub struct Latest {
     /// For an answer the agent gave: what its declared reads looked like
     /// then ([`crate::read::reads_fp`]); `None` for a reading crag took.
     pub reads_fp: Option<String>,
+    /// For a file reading: what its target held when it was taken
+    /// (`check_results.stamp`).
+    pub stamp: Option<String>,
 }
 
 impl Latest {
@@ -296,7 +299,7 @@ fn checks_with_latest(columns: &str, joins: &str, predicate: &str, order: &str) 
     format!(
         "SELECT {CHECK_COLUMNS_OF_C},
                 l.id, r.state, r.reply, r.ran_at, r.outcome, r.receipt_json, r.holds,
-                r.whereabouts, r.locations_json, r.reads_fp{columns}
+                r.whereabouts, r.locations_json, r.reads_fp, r.stamp{columns}
            FROM checks c
            LEFT JOIN check_lanes l
              ON l.id = COALESCE(
@@ -328,6 +331,7 @@ fn delivery_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Delivery>> {
     let whereabouts: Option<String> = r.get(CheckRow::WIDTH + 7)?;
     let locations: Option<String> = r.get(CheckRow::WIDTH + 8)?;
     let reads_fp: Option<String> = r.get(CheckRow::WIDTH + 9)?;
+    let stamp: Option<String> = r.get(CheckRow::WIDTH + 10)?;
     let reason = receipt
         .as_deref()
         .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
@@ -349,6 +353,7 @@ fn delivery_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Delivery>> {
                 .as_deref()
                 .and_then(crate::read::whereabouts::Whereabouts::parse),
             reads_fp,
+            stamp,
         }),
         _ => None,
     };

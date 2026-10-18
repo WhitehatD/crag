@@ -46,7 +46,7 @@ tools: `save`, `recall`, `propose`, `report`, `retire`.
 - Never write an absolute local path into an instruction file or a doc; paths are repository-relative.
 
 <!-- crag:status -->
-crag · 30 rules · 1 hold · 0 changed · 0 violated · 4 to answer · 28 unknown · 5 partly covered · checked 2026-10-18T19:06 · HEAD fce1bba
+crag · 30 rules · 1 hold · 0 changed · 0 violated · 4 to answer · 28 unknown · 5 partly covered · checked 2026-10-18T19:20 · HEAD c241819
 2 sections edited since their checks were written: propose "# AGENTS.md", "## Layout"
 
 ANSWER: only the agent can answer these, with report.

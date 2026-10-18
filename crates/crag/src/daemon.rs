@@ -360,6 +360,7 @@ pub fn serve(
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         tokio::spawn(remote_sweeps(engine.clone()));
+        tokio::spawn(warm_standings(engine.clone()));
         if let Some(models) = models {
             tokio::spawn(semantic_start(engine, models));
         }
@@ -450,6 +451,42 @@ fn fail(e: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
         StatusCode::BAD_REQUEST,
         Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
     )
+}
+
+/// Work out every live check's standing once, in the background, at start:
+/// what a stretch of failures began across is a walk through git, the same
+/// answer on every delivery, and the first prompt after a restart should not
+/// be the one that pays for it. Reads only; records nothing.
+async fn warm_standings(app: App) {
+    let started = std::time::Instant::now();
+    let warmed = tokio::task::spawn_blocking(move || -> Result<usize> {
+        let store = Store::open_readonly(&app.db)?;
+        let resolver = app.resolver(&store);
+        let mut n = 0usize;
+        for check in store.live_checks()? {
+            if crag_core::store::ask::standing_now(
+                &store,
+                &resolver,
+                &app.device,
+                check.source_id,
+                check.id,
+            )?
+            .is_some()
+            {
+                n += 1;
+            }
+        }
+        Ok(n)
+    })
+    .await;
+    match warmed {
+        Ok(Ok(n)) => eprintln!(
+            "crag: {n} standings worked out in {} ms",
+            started.elapsed().as_millis()
+        ),
+        Ok(Err(e)) => eprintln!("crag: working out standings at start failed: {e:#}"),
+        Err(e) => eprintln!("crag: working out standings at start failed: {e}"),
+    }
 }
 
 /// Load the model, then embed every source that has no vector from it.

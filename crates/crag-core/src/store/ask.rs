@@ -206,6 +206,27 @@ pub fn record(
     )
 }
 
+/// [`record`], keeping beside the reading what its target held
+/// ([`content_of`]), so a later delivery, in this process or after a
+/// restart, can show it as current without reading again.
+fn record_stamped(
+    conn: &Connection,
+    device: &str,
+    check: &Check,
+    result: &CheckResult,
+    session: &Session,
+    stamp: Option<&str>,
+) -> Result<Recorded> {
+    let recorded = record(conn, device, check, result, session)?;
+    if let Some(stamp) = stamp {
+        conn.execute(
+            "UPDATE check_results SET stamp = ?1 WHERE check_lane_id = ?2 AND seq = ?3",
+            rusqlite::params![stamp, recorded.lane_id, recorded.seq],
+        )?;
+    }
+    Ok(recorded)
+}
+
 /// Ask one check crag can read itself, and append the answer to its lane.
 ///
 /// Composes `ask` and `record` for a caller that owns its connection
@@ -365,7 +386,7 @@ pub fn deliver_checks(
         source_id,
         None,
         None,
-        |d, result| record(conn, device, &d.check, result, session),
+        |d, result, stamp| record_stamped(conn, device, &d.check, result, session, stamp),
     )
 }
 
@@ -406,9 +427,9 @@ pub fn deliver_checks_until(
         source_id,
         until,
         None,
-        |d, result| {
+        |d, result, stamp| {
             let conn = write.lock().unwrap_or_else(|e| e.into_inner());
-            record(&conn, device, &d.check, result, session)
+            record_stamped(&conn, device, &d.check, result, session, stamp)
         },
     )
 }
@@ -462,9 +483,9 @@ pub fn deliver_check_locked(
         source_id,
         None,
         Some(check_id),
-        |d, result| {
+        |d, result, stamp| {
             let conn = write.lock().unwrap_or_else(|e| e.into_inner());
-            record(&conn, device, &d.check, result, session)
+            record_stamped(&conn, device, &d.check, result, session, stamp)
         },
     )?
     .into_iter()
@@ -488,7 +509,7 @@ fn deliver(
     source_id: i64,
     until: Option<std::time::Instant>,
     only: Option<i64>,
-    record: impl Fn(&Delivery, &CheckResult) -> Result<Recorded>,
+    record: impl Fn(&Delivery, &CheckResult, Option<&str>) -> Result<Recorded>,
 ) -> Result<Vec<Standing>> {
     let mut out = Vec::new();
     let root = SourceRoot::new(store, resolver, source_id);
@@ -505,12 +526,19 @@ fn deliver(
         // The file this check reads is byte for byte what it was at the
         // reading shown: that reading is exact now, so it is not taken again.
         let content = content_of(resolver, &d.check);
+        let stamp = content
+            .as_ref()
+            .map(|(p, h)| format!("{}|{h}", p.display()));
         let key = (store.path().to_path_buf(), d.check.id);
-        if d.latest.is_some() && content.is_some() && unchanged(&key, content.as_ref()) {
+        let stamped = stamp.is_some()
+            && d.latest.as_ref().and_then(|l| l.stamp.as_deref()) == stamp.as_deref();
+        if d.latest.is_some()
+            && (stamped || (content.is_some() && unchanged(&key, content.as_ref())))
+        {
             read_now = true;
         } else if in_time && is_local_read(d.check.kind, &d.check.spec) {
             if let Some(result) = ask(resolver, &d.check) {
-                let recorded = record(&d, &result)?;
+                let recorded = record(&d, &result, stamp.as_deref())?;
                 remember(key, content);
                 trusted = recorded.trusted;
                 recorded_lane = Some(recorded.lane_id);
@@ -533,6 +561,7 @@ fn deliver(
                             .map(|l| l.line),
                         whereabouts: result.whereabouts.clone(),
                         reads_fp: None,
+                        stamp: stamp.clone(),
                     });
                 }
             }
@@ -1552,6 +1581,14 @@ mod tests {
         assert!(
             writes.is_empty(),
             "nothing recorded for an unchanged file: {writes:?}"
+        );
+        // A restarted daemon has no memory of this process: the stamp kept
+        // beside each reading is what says the file is unchanged.
+        seen().lock().unwrap().clear();
+        let restarted = deliver(&mut reads, &mut writes);
+        assert!(
+            restarted.iter().all(|s| s.state == Some("first")) && writes.is_empty(),
+            "read again after a restart: {writes:?}"
         );
         std::fs::write(
             &bed.file,

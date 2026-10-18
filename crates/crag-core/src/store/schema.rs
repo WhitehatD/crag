@@ -74,7 +74,16 @@ const MIGRATIONS: &[Migration] = &[
     (23, "session_delivered", session_delivered),
     (24, "fact_deliveries", fact_deliveries),
     (25, "tool_call_outcome", tool_call_outcome),
+    (26, "reading_stamp", reading_stamp),
 ];
+
+/// What a file reading's target held when it was taken: its absolute path
+/// and a hash of its bytes (`missing`, `directory`). A delivery whose target
+/// still holds exactly that shows the reading as current without reading
+/// again, across restarts. NULL for every reading of anything else.
+fn reading_stamp(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "check_results", "stamp", "TEXT")
+}
 
 /// Whether each logged call succeeded: 1, 0, or NULL where the harness did
 /// not say. A `session` rule asking for a call that succeeded never counts a
