@@ -61,6 +61,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prompt block showed (`session_delivered`, migration 23); a statement shown
   to a session with the same fact is not shown to it again. A changed fact
   is news, and is shown.
+- **The tool list every session carries is half its size**, 14.5 KB to 7.1
+  KB. `propose`'s rules for answering a section travel with its listing
+  reply (`how_to_answer`, `spec_fields`), read when needed; each tool's
+  description is at most 420 characters; the server gives `instructions` at
+  `initialize`. A test holds both budgets.
 - The recall log line carries `embed_ms`, `rank_ms` and `read_ms`.
 - A history note (superseded, or naming tools that no longer exist) is never
   put in the prompt block. It is still found by `recall`.
