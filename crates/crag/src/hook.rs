@@ -519,6 +519,10 @@ fn try_run(
     let caller = caller_of(harness, &incoming);
     set_wait(event.wait_for(harness));
     let context = match event {
+        // A harness that drops what a prompt hook prints is told nothing
+        // there: the first prompt hands the handoff and each broken rule over
+        // once, and a reply nobody reads would spend them.
+        Event::Prompt if !harness.dialect().prompt_context => String::new(),
         Event::Prompt => prompt(&store, &here, &caller, &incoming, daemon_url)?,
         Event::PostTool => {
             let touch = post_tool(&store, &roots, &here, &incoming, daemon_url)?;

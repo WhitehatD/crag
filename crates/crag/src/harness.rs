@@ -66,6 +66,9 @@ pub enum Reply {
     /// A JSON object with `continue` and `additional_context`. Cursor PARSES
     /// stdout, so plain text there surfaces as a parse error, not as context.
     ContinueObject,
+    /// `{"additionalContext": ...}` at the top level: Copilot CLI's
+    /// `postToolUse`, which reads no envelope.
+    AdditionalContext,
 }
 
 /// Everything that differs between one harness and another, in one record.
@@ -76,7 +79,8 @@ pub enum Reply {
 pub struct Dialect {
     /// crag's own name for it, used in `--harness` and in the ledger.
     pub name: &'static str,
-    /// The directory whose existence means this product is installed here.
+    /// The directory, or file, whose existence means this product is
+    /// installed here.
     pub marker_dir: &'static str,
     /// The user-level file crag writes its hooks into.
     ///
@@ -109,6 +113,11 @@ pub struct Dialect {
     /// How stdout is read at a prompt and after a tool.
     pub reply_at_prompt: Reply,
     pub reply_after_tool: Reply,
+    /// Whether what a prompt hook prints reaches the model at all. Where it
+    /// does not, the prompt hook recalls nothing and marks nothing shown: a
+    /// handoff or a broken rule handed over once into a dropped stdout is
+    /// one the agent never hears.
+    pub prompt_context: bool,
     /// Whether what a post-tool hook prints reaches the model at all. Where
     /// it does not, crag puts nothing there but its failure line.
     pub tool_context: bool,
@@ -118,6 +127,19 @@ pub struct Dialect {
     /// ([`Event::wait_for`]), so a slow daemon is a failure line the agent
     /// reads, never a hook the harness killed mid-sentence.
     pub timeouts: [u64; 2],
+    /// Whether the entry's `timeout` is written in milliseconds rather than
+    /// seconds. Gemini CLI reads milliseconds; a `5` there kills the hook
+    /// after five of them.
+    pub timeout_ms: bool,
+    /// Whether the hook command names this harness (`--harness <name>`), for
+    /// a harness whose payload has no field of its own to be told apart by.
+    /// Never for one that also runs another product's config and drops a
+    /// second copy of an identical command: there the command must be
+    /// byte-identical to the other product's, and the payload says who sent
+    /// it.
+    pub named_in_command: bool,
+    /// The `type` an MCP registration carries, where the harness wants one.
+    pub mcp_type: Option<&'static str>,
     /// Payload fields, in priority order, dotted for one level of nesting.
     /// These ARE the payload contract: what crag believes this harness sends.
     pub session_id_at: &'static [&'static str],
@@ -171,10 +193,20 @@ pub enum Harness {
     ClaudeCode,
     Codex,
     Cursor,
+    GrokBuild,
+    Copilot,
+    GeminiCli,
 }
 
 impl Harness {
-    pub const ALL: [Harness; 3] = [Harness::ClaudeCode, Harness::Codex, Harness::Cursor];
+    pub const ALL: [Harness; 6] = [
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Cursor,
+        Harness::GrokBuild,
+        Harness::Copilot,
+        Harness::GeminiCli,
+    ];
 
     /// THE declaration. Everything harness-specific in crag is here or is a
     /// bug.
@@ -189,12 +221,16 @@ impl Harness {
                 mcp_config: Some(".claude.json"),
                 mcp_format: McpFormat::Json,
                 mcp_key: &["mcpServers", "crag"],
+                mcp_type: None,
                 shape: Shape::Matcher,
                 event_keys: [Some("UserPromptSubmit"), Some("PostToolUse")],
                 reply_at_prompt: Reply::Text,
                 reply_after_tool: Reply::HookSpecificOutput,
+                prompt_context: true,
                 tool_context: true,
                 timeouts: [8, 5],
+                timeout_ms: false,
+                named_in_command: false,
                 session_id_at: &["session_id"],
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path"],
@@ -226,6 +262,7 @@ impl Harness {
                 mcp_config: Some(".codex/config.toml"),
                 mcp_format: McpFormat::Toml,
                 mcp_key: &["mcp_servers", "crag"],
+                mcp_type: None,
                 shape: Shape::Matcher,
                 // Both names are Claude Code's, checked against OpenAI's hook
                 // docs (learn.chatgpt.com/docs/hooks, read 2026-10-01).
@@ -236,8 +273,11 @@ impl Harness {
                 // Codex ignores plain stdout after a tool; the envelope's
                 // `additionalContext` is added as developer context.
                 reply_after_tool: Reply::HookSpecificOutput,
+                prompt_context: true,
                 tool_context: true,
                 timeouts: [8, 5],
+                timeout_ms: false,
+                named_in_command: false,
                 session_id_at: &["session_id", "conversation_id"],
                 cwd_at: &["cwd"],
                 // Codex edits through `apply_patch`, whose patch text rides
@@ -270,6 +310,7 @@ impl Harness {
                 mcp_config: Some(".cursor/mcp.json"),
                 mcp_format: McpFormat::Json,
                 mcp_key: &["mcpServers", "crag"],
+                mcp_type: None,
                 shape: Shape::Flat,
                 event_keys: [
                     Some("beforeSubmitPrompt"),
@@ -279,9 +320,15 @@ impl Harness {
                 ],
                 reply_at_prompt: Reply::ContinueObject,
                 reply_after_tool: Reply::ContinueObject,
+                // beforeSubmitPrompt answers only `continue` and
+                // `user_message`: it has no field for context
+                // (cursor.com/docs/agent/hooks, read 2026-10-18).
+                prompt_context: false,
                 // afterFileEdit has no output that reaches the model.
                 tool_context: false,
                 timeouts: [8, 5],
+                timeout_ms: false,
+                named_in_command: false,
                 session_id_at: &["conversation_id", "session_id"],
                 // Cursor has no cwd: it reports the workspace roots instead,
                 // and the first is the one the session is anchored to.
@@ -297,11 +344,140 @@ impl Harness {
                 start_source_at: &[],
                 detect_by: &["workspace_roots", "conversation_id"],
             },
+            // Pinned from xai-org/grok-build's own source (crates/codegen/
+            // xai-grok-hooks: event.rs, runner/, discovery.rs), read
+            // 2026-10-18. Grok also runs the hooks in ~/.claude/settings.json
+            // and drops a second copy of a handler with the same event,
+            // command and matcher, so crag's entry here is byte-identical to
+            // Claude Code's and the payload says which product sent it.
+            Harness::GrokBuild => Dialect {
+                name: "grok-build",
+                marker_dir: ".grok",
+                config: ".grok/hooks/crag.json",
+                // `[mcp_servers.<name>]`; the first definition of a name
+                // wins, and config.toml is read before ~/.claude.json.
+                mcp_config: Some(".grok/config.toml"),
+                mcp_format: McpFormat::Toml,
+                mcp_key: &["mcp_servers", "crag"],
+                mcp_type: None,
+                shape: Shape::Matcher,
+                event_keys: [Some("UserPromptSubmit"), Some("PostToolUse")],
+                reply_at_prompt: Reply::HookSpecificOutput,
+                reply_after_tool: Reply::HookSpecificOutput,
+                // A prompt hook's reply is read for `decision` and `reason`
+                // alone: `additionalContext` there is discarded.
+                prompt_context: false,
+                tool_context: true,
+                timeouts: [8, 5],
+                timeout_ms: false,
+                named_in_command: false,
+                // camelCase, with a snake_case copy of most fields for
+                // Claude-compatible hooks; `cwd` has only the one spelling.
+                session_id_at: &["sessionId", "session_id"],
+                cwd_at: &["cwd", "workspaceRoot"],
+                // `search_replace` and `write` both name `file_path`.
+                touched_at: &["toolInput.file_path"],
+                prompt_at: &["prompt"],
+                tool_at: &["toolName", "tool_name"],
+                // An MCP call goes through a dispatcher whose arguments sit
+                // one level below `toolInput`, deeper than `at` reads.
+                project_at: &[],
+                command_at: &["toolInput.command"],
+                arguments_at: &["toolInput"],
+                start_source_at: &[],
+                // Claude Code sends `hook_event_name`; only Grok sends the
+                // camelCase one, carrying its own snake_case event name.
+                detect_by: &["hookEventName"],
+            },
+            // docs.github.com/en/copilot/reference/hooks-configuration, read
+            // 2026-10-18. Every `*.json` in ~/.copilot/hooks/ is loaded, with
+            // a `version` of 1 and the camelCase events.
+            Harness::Copilot => Dialect {
+                name: "copilot",
+                marker_dir: ".copilot",
+                config: ".copilot/hooks/crag.json",
+                mcp_config: Some(".copilot/mcp-config.json"),
+                mcp_format: McpFormat::Json,
+                mcp_key: &["mcpServers", "crag"],
+                mcp_type: Some("local"),
+                shape: Shape::Flat,
+                event_keys: [Some("userPromptSubmitted"), Some("postToolUse")],
+                reply_at_prompt: Reply::AdditionalContext,
+                reply_after_tool: Reply::AdditionalContext,
+                // "Command and HTTP config-file userPromptSubmitted hooks
+                // have their output dropped."
+                prompt_context: false,
+                tool_context: true,
+                // `timeout` is documented as an alias of `timeoutSec`.
+                timeouts: [8, 5],
+                timeout_ms: false,
+                // The prompt payload is `sessionId`, `timestamp`, `cwd` and
+                // `prompt`: nothing Grok does not send too.
+                named_in_command: true,
+                session_id_at: &["sessionId"],
+                cwd_at: &["cwd"],
+                // `view` and `create` name `path`. `toolArgs` has been seen
+                // both as an object and as a JSON-encoded string; `normalize`
+                // reads either.
+                touched_at: &["toolArgs.path"],
+                prompt_at: &["prompt"],
+                tool_at: &["toolName"],
+                project_at: &["toolArgs.project"],
+                // An `apply_patch` call's `toolArgs` is the patch text itself.
+                command_at: &["toolArgs.command", "toolArgs"],
+                arguments_at: &["toolArgs"],
+                start_source_at: &[],
+                detect_by: &["toolArgs"],
+            },
+            // google-gemini/gemini-cli's source (packages/core/src/hooks/),
+            // read 2026-10-18. Hooks are on by default
+            // (`hooksConfig.enabled`).
+            Harness::GeminiCli => Dialect {
+                name: "gemini-cli",
+                // The settings file, not the directory: ~/.gemini also holds
+                // Antigravity's files on a machine that never ran Gemini CLI.
+                marker_dir: ".gemini/settings.json",
+                config: ".gemini/settings.json",
+                mcp_config: Some(".gemini/settings.json"),
+                mcp_format: McpFormat::Json,
+                mcp_key: &["mcpServers", "crag"],
+                mcp_type: None,
+                shape: Shape::Matcher,
+                event_keys: [Some("BeforeAgent"), Some("AfterTool")],
+                // stdout must be one JSON object or nothing: plain text is
+                // shown to the user as a system message.
+                reply_at_prompt: Reply::HookSpecificOutput,
+                reply_after_tool: Reply::HookSpecificOutput,
+                prompt_context: true,
+                tool_context: true,
+                timeouts: [8, 5],
+                timeout_ms: true,
+                // Claude Code's field names, every one of them.
+                named_in_command: true,
+                session_id_at: &["session_id"],
+                cwd_at: &["cwd"],
+                // `write_file`, `replace` and `read_file` all name `file_path`.
+                touched_at: &["tool_input.file_path"],
+                prompt_at: &["prompt"],
+                tool_at: &["tool_name"],
+                project_at: &["tool_input.project"],
+                command_at: &["tool_input.command"],
+                arguments_at: &["tool_input"],
+                start_source_at: &[],
+                detect_by: &[],
+            },
         }
     }
 
     pub fn name(self) -> &'static str {
         self.dialect().name
+    }
+
+    /// The harness a payload that names no one and carries no tell is read
+    /// as. A harness named in its own command is never guessed at.
+    fn is_fallback(self) -> bool {
+        let d = self.dialect();
+        d.detect_by.is_empty() && !d.named_in_command
     }
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -319,7 +495,7 @@ impl Harness {
     /// Whether this harness is present, judged by the shape of what it leaves
     /// on disk rather than by asking.
     pub fn is_present(self, home: &Path) -> bool {
-        join_rel(home, self.dialect().marker_dir).is_dir()
+        join_rel(home, self.dialect().marker_dir).exists()
     }
 }
 
@@ -461,7 +637,7 @@ pub fn detect_from_payload(v: &Value) -> Harness {
         .unwrap_or_else(|| {
             Harness::ALL
                 .into_iter()
-                .find(|h| h.dialect().detect_by.is_empty())
+                .find(|h| h.is_fallback())
                 .expect("exactly one harness declares the empty fallback")
         })
 }
@@ -478,6 +654,8 @@ pub fn detect_from_payload(v: &Value) -> Harness {
 /// the session it was supposed to help.
 pub fn normalize(harness: Harness, v: &Value) -> Incoming {
     let d = harness.dialect();
+    let decoded = decode_encoded_objects(v, &d);
+    let v = &decoded;
     let tool = first(v, d.tool_at);
     let cwd = first(v, d.cwd_at).map(PathBuf::from);
     // `apply_patch` names its files inside the patch text rather than in a
@@ -496,8 +674,13 @@ pub fn normalize(harness: Harness, v: &Value) -> Incoming {
                 _ => PathBuf::from(p),
             })
             .collect(),
+        // Grok's `search_replace` takes a workspace-relative path as readily
+        // as an absolute one.
         None => first(v, d.touched_at)
-            .map(PathBuf::from)
+            .map(|p| match &cwd {
+                Some(cwd) if Path::new(&p).is_relative() => cwd.join(p),
+                _ => PathBuf::from(p),
+            })
             .into_iter()
             .collect(),
     };
@@ -568,6 +751,27 @@ pub fn apply_patch_paths(patch: &str) -> Vec<String> {
     out
 }
 
+/// The payload with every declared outer field that arrived as a
+/// JSON-encoded OBJECT, as a string, decoded in place. Copilot CLI has been
+/// seen sending `toolArgs` both ways. A string that is not an encoded object
+/// (a patch, a truncated input) is left as the string it is.
+fn decode_encoded_objects(v: &Value, d: &Dialect) -> Value {
+    let mut out = v.clone();
+    let outers = [d.touched_at, d.project_at, d.command_at, d.arguments_at]
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.split_once('.').map(|(o, _)| o));
+    for outer in outers {
+        let Some(Value::String(text)) = out.get(outer) else {
+            continue;
+        };
+        if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(text) {
+            out[outer] = parsed;
+        }
+    }
+    out
+}
+
 /// One declared field as the raw JSON it is, at most one level deep — for a
 /// field whose value is an object rather than a string.
 fn raw_at<'a>(v: &'a Value, field: &str) -> Option<&'a Value> {
@@ -609,6 +813,7 @@ pub fn render_context(harness: Harness, event: Event, context: &str) -> String {
         Reply::ContinueObject => {
             json!({ "continue": true, "additional_context": context }).to_string()
         }
+        Reply::AdditionalContext => json!({ "additionalContext": context }).to_string(),
     }
 }
 
@@ -633,9 +838,13 @@ fn command_path(exe: &str) -> String {
 
 fn entry_for(harness: Harness, exe: &str, event: Event) -> Option<(String, Value)> {
     let key = event.key_for(harness)?;
-    let command = format!("{} hook {}", command_path(exe), event.as_str());
-    let timeout = event.timeout_for(harness);
-    Some(match harness.dialect().shape {
+    let d = harness.dialect();
+    let mut command = format!("{} hook {}", command_path(exe), event.as_str());
+    if d.named_in_command {
+        command.push_str(&format!(" --harness {}", d.name));
+    }
+    let timeout = event.timeout_for(harness) * if d.timeout_ms { 1000 } else { 1 };
+    Some(match d.shape {
         // Nested: groups, each with a hooks array. A `matcher` names WHICH
         // TOOL, so it belongs on the one moment that has a tool — and only
         // there. Claude Code documents UserPromptSubmit as having no matcher
@@ -760,8 +969,13 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
             }
         }
     } else {
-        // Cursor requires a version; the others ignore an unknown key.
-        json!({ "version": 1 })
+        // Cursor and Copilot require a version. A settings file that holds
+        // everything else (Gemini CLI's) is not given a key it never asked
+        // for.
+        match harness.dialect().shape {
+            Shape::Flat => json!({ "version": 1 }),
+            Shape::Matcher => json!({}),
+        }
     };
 
     if !root.is_object() {
@@ -865,7 +1079,14 @@ pub fn register_mcp(
         );
     };
     match harness.dialect().mcp_format {
-        McpFormat::Json => register_mcp_json(&path, outer, leaf, exe, daemon_url)?,
+        McpFormat::Json => register_mcp_json(
+            &path,
+            outer,
+            leaf,
+            exe,
+            daemon_url,
+            harness.dialect().mcp_type,
+        )?,
         McpFormat::Toml => register_mcp_toml(&path, outer, leaf, exe, daemon_url)?,
     }
     Ok(Some(path))
@@ -877,6 +1098,7 @@ fn register_mcp_json(
     leaf: &str,
     exe: &str,
     daemon_url: &str,
+    kind: Option<&str>,
 ) -> Result<()> {
     let mut root: Value = if path.exists() {
         let raw = std::fs::read_to_string(path)?;
@@ -922,6 +1144,9 @@ fn register_mcp_json(
     let entry = entry.as_object_mut().unwrap();
     entry.insert("command".to_string(), json!(exe));
     entry.insert("args".to_string(), json!(["mcp", "--url", daemon_url]));
+    if let Some(kind) = kind {
+        entry.insert("type".to_string(), json!(kind));
+    }
 
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -1103,10 +1328,14 @@ pub fn snippet(harness: Harness, home: &Path, exe: &str, daemon_url: &str) -> St
     );
     if let (Some(path), [outer, leaf]) = (harness.mcp_config_path(home), d.mcp_key) {
         let mcp = match d.mcp_format {
-            McpFormat::Json => serde_json::to_string_pretty(&json!({
-                *outer: { *leaf: { "command": exe, "args": ["mcp", "--url", daemon_url] } }
-            }))
-            .unwrap_or_default(),
+            McpFormat::Json => {
+                let mut entry = json!({ "command": exe, "args": ["mcp", "--url", daemon_url] });
+                if let Some(kind) = d.mcp_type {
+                    entry["type"] = json!(kind);
+                }
+                serde_json::to_string_pretty(&json!({ *outer: { *leaf: entry } }))
+                    .unwrap_or_default()
+            }
             McpFormat::Toml => format!(
                 "[{outer}.{leaf}]\ncommand = {}\nargs = [\"mcp\", \"--url\", {}]",
                 toml_edit::Value::from(exe).to_string().trim(),
@@ -1194,7 +1423,9 @@ mod tests {
             }
             // And the config must live under the marker, or `is_present` is
             // answering a different question than `config_path` asks.
-            let under_marker = d.config.starts_with(&format!("{}/", d.marker_dir));
+            // A marker that is a file is the config itself.
+            let under_marker =
+                d.config.starts_with(&format!("{}/", d.marker_dir)) || d.config == d.marker_dir;
             let beside_marker = d.mcp_config.is_some_and(|m| !m.contains('/'));
             assert!(
                 under_marker || beside_marker,
@@ -1447,7 +1678,9 @@ mod tests {
                     Reply::Text => assert_eq!(out, "hello", "{} {}", d.name, e.as_str()),
                     // A harness that parses stdout must never receive
                     // anything that is not valid JSON.
-                    Reply::HookSpecificOutput | Reply::ContinueObject => {
+                    Reply::HookSpecificOutput
+                    | Reply::ContinueObject
+                    | Reply::AdditionalContext => {
                         let v: Value = serde_json::from_str(&out)
                             .unwrap_or_else(|_| panic!("{} {}: not JSON", d.name, e.as_str()));
                         assert!(v.to_string().contains("hello"));
@@ -1466,11 +1699,18 @@ mod tests {
         // empty detect_by lists would make the fallback ambiguous; zero would
         // make the function panic on the payload shape it exists to handle —
         // a real product's whose fields none of the others claim.
-        let fallbacks: Vec<_> = Harness::ALL
-            .iter()
-            .filter(|h| h.dialect().detect_by.is_empty())
-            .collect();
+        let fallbacks: Vec<_> = Harness::ALL.iter().filter(|h| h.is_fallback()).collect();
         assert_eq!(fallbacks.len(), 1, "{fallbacks:?}");
+        // A harness with no tell of its own is named in its command instead,
+        // and that name is never overruled by another's tell in the payload.
+        for h in Harness::ALL {
+            let d = h.dialect();
+            assert!(
+                !d.detect_by.is_empty() || d.named_in_command || h.is_fallback(),
+                "{}: no way to be told apart",
+                d.name
+            );
+        }
     }
 
     #[test]
@@ -1776,16 +2016,23 @@ mod tests {
                     Shape::Matcher => &entry["hooks"][0],
                     Shape::Flat => entry,
                 };
+                let named = if h.dialect().named_in_command {
+                    format!(" --harness {}", h.name())
+                } else {
+                    String::new()
+                };
                 assert_eq!(
                     hook["command"],
-                    format!("/bin/crag hook {}", e.as_str()),
+                    format!("/bin/crag hook {}{named}", e.as_str()),
                     "{} {key}",
                     h.name()
                 );
-                let want = match e {
-                    Event::Prompt => 8,
-                    Event::PostTool => 5,
-                };
+                let unit = if h.dialect().timeout_ms { 1000 } else { 1 };
+                let want = unit
+                    * match e {
+                        Event::Prompt => 8,
+                        Event::PostTool => 5,
+                    };
                 assert_eq!(hook["timeout"], want, "{} {key}", h.name());
                 assert!(e.wait_for(h).as_secs() < want, "{} {key}", h.name());
             }
@@ -2177,6 +2424,129 @@ inherit = "core"
             }
             let _ = std::fs::remove_dir_all(&home);
         }
+    }
+
+    #[test]
+    fn grok_is_told_apart_from_claude_code_by_its_camel_case_event_field() {
+        // The same command runs from ~/.claude/settings.json for both, so the
+        // payload is all there is to go on.
+        let grok = json!({
+            "hookEventName": "post_tool_use", "hook_event_name": "PostToolUse",
+            "sessionId": "g1", "session_id": "g1", "cwd": "/repo", "workspaceRoot": "/repo",
+            "toolName": "search_replace", "tool_name": "search_replace",
+            "toolInput": { "file_path": "src/a.rs", "old_string": "a", "new_string": "b" }
+        });
+        assert_eq!(detect_from_payload(&grok), Harness::GrokBuild);
+        let got = normalize(Harness::GrokBuild, &grok);
+        assert_eq!(got.session_id.as_deref(), Some("g1"));
+        assert_eq!(got.touched, vec![PathBuf::from("/repo").join("src/a.rs")]);
+        let claude = json!({ "hook_event_name": "PostToolUse", "session_id": "c1", "cwd": "/r" });
+        assert_eq!(detect_from_payload(&claude), Harness::ClaudeCode);
+    }
+
+    #[test]
+    fn copilot_tool_args_are_read_as_an_object_or_as_encoded_json() {
+        let object = json!({
+            "sessionId": "s", "cwd": "/repo", "toolName": "bash",
+            "toolArgs": { "command": "cargo test" }
+        });
+        let encoded = json!({
+            "sessionId": "s", "cwd": "/repo", "toolName": "bash",
+            "toolArgs": "{\"command\":\"cargo test\"}"
+        });
+        for v in [&object, &encoded] {
+            assert_eq!(detect_from_payload(v), Harness::Copilot);
+            let got = normalize(Harness::Copilot, v);
+            assert_eq!(got.command.as_deref(), Some("cargo test"), "{v}");
+            assert_eq!(got.call.unwrap().subject.as_deref(), Some("cargo test"));
+        }
+        let view = json!({
+            "sessionId": "s", "cwd": "/repo", "toolName": "view",
+            "toolArgs": "{\"path\":\"/repo/README.md\"}"
+        });
+        assert_eq!(
+            normalize(Harness::Copilot, &view).touched,
+            vec![PathBuf::from("/repo/README.md")]
+        );
+        // A patch is a string that is not an object, and stays one.
+        let patch = json!({
+            "sessionId": "s", "cwd": "/repo", "toolName": "apply_patch",
+            "toolArgs": "*** Begin Patch\n*** Update File: src/a.rs\n*** End Patch"
+        });
+        assert_eq!(
+            normalize(Harness::Copilot, &patch).touched,
+            vec![PathBuf::from("/repo").join("src/a.rs")]
+        );
+        let out = render_context(Harness::Copilot, Event::PostTool, "touched");
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap(),
+            json!({ "additionalContext": "touched" })
+        );
+    }
+
+    #[test]
+    fn gemini_cli_is_given_milliseconds_and_its_settings_keep_every_other_key() {
+        let home = tmphome("gemini");
+        assert!(!Harness::GeminiCli.is_present(&home));
+        // Antigravity's directory alone is not Gemini CLI.
+        std::fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
+        assert!(!Harness::GeminiCli.is_present(&home));
+        let cfg = Harness::GeminiCli.config_path(&home);
+        std::fs::write(
+            &cfg,
+            r#"{"theme":"dark","mcpServers":{"other":{"command":"x"}}}"#,
+        )
+        .unwrap();
+        assert!(Harness::GeminiCli.is_present(&home));
+        install(Harness::GeminiCli, &home, "/bin/crag").unwrap();
+        register_mcp(
+            Harness::GeminiCli,
+            &home,
+            "/bin/crag",
+            "http://127.0.0.1:8786",
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(v["theme"], "dark");
+        assert!(v.get("version").is_none(), "{v}");
+        assert_eq!(v["mcpServers"]["other"]["command"], "x");
+        assert_eq!(v["mcpServers"]["crag"]["command"], "/bin/crag");
+        let prompt = &v["hooks"]["BeforeAgent"][0];
+        assert!(prompt.get("matcher").is_none());
+        assert_eq!(prompt["hooks"][0]["timeout"], 8000);
+        assert_eq!(
+            prompt["hooks"][0]["command"],
+            "/bin/crag hook prompt --harness gemini-cli"
+        );
+        assert_eq!(v["hooks"]["AfterTool"][0]["hooks"][0]["timeout"], 5000);
+        assert_eq!(uninstall(Harness::GeminiCli, &home).unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn copilot_registers_a_local_server_and_a_versioned_hook_file() {
+        let home = tmphome("copilot");
+        install(Harness::Copilot, &home, "/bin/crag").unwrap();
+        let v: Value = serde_json::from_str(
+            &std::fs::read_to_string(Harness::Copilot.config_path(&home)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["version"], 1);
+        assert_eq!(
+            v["hooks"]["postToolUse"][0]["command"],
+            "/bin/crag hook post-tool --harness copilot"
+        );
+        let path = register_mcp(
+            Harness::Copilot,
+            &home,
+            "/bin/crag",
+            "http://127.0.0.1:8786",
+        )
+        .unwrap()
+        .unwrap();
+        let m: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(m["mcpServers"]["crag"]["type"], "local");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
