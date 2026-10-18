@@ -293,6 +293,22 @@ pub fn attach(
     if let Some(old) = replaces {
         crate::store::record::retire_check(conn, old)?;
     }
+
+    // A note's check is placed on the sentence of its story that names what
+    // it reads, here, so no path into the ledger can leave one unplaced. One
+    // no sentence names stays unplaced and is never anchored. An instruction
+    // file's checks are placed by `propose`, on the line they were proposed
+    // for.
+    if source.origin == crate::source::Origin::Ledger
+        && !matches!(draft.kind, Kind::Session | Kind::Judged)
+    {
+        if let Some(site) =
+            crate::instruction::site::naming_statement(&source.text, draft.kind, &spec)
+        {
+            crate::instruction::site::place(conn, new_id, &site)?;
+            crate::instruction::site::cover(conn, &site.0, site.1)?;
+        }
+    }
     Ok(new_id)
 }
 

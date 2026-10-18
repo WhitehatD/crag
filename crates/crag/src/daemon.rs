@@ -863,25 +863,22 @@ async fn save(
                 continue;
             }
         };
-        // ANCHOR: a statement of the story names what the check reads, and
-        // the check is placed on it (crag_core::ground). The story, not the
-        // claim: the claim is the agent's question, and a fact is about what
-        // the note says.
-        let site = if !matches!(draft.kind, Kind::Session | Kind::Judged) {
-            match crag_core::instruction::site::naming_statement(&story, draft.kind, &draft.spec) {
-                Some(site) => Some(site),
-                None if crag_core::spec::validate(draft.kind, &draft.spec).is_err() => None,
-                None => {
-                    rejected.push(serde_json::json!({
-                        "claim": claim,
-                        "reason": crag_core::anchor::refusal(draft.kind, &draft.spec),
-                    }));
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
+        // ANCHOR: a statement of the story names what the check reads
+        // (crag_core::ground); `attach` places the check on it. The story,
+        // not the claim: the claim is the agent's question, and a fact is
+        // about what the note says. A check no sentence names is refused
+        // here rather than stored unplaced and forever unknown.
+        if !matches!(draft.kind, Kind::Session | Kind::Judged)
+            && crag_core::spec::validate(draft.kind, &draft.spec).is_ok()
+            && crag_core::instruction::site::naming_statement(&story, draft.kind, &draft.spec)
+                .is_none()
+        {
+            rejected.push(serde_json::json!({
+                "claim": claim,
+                "reason": crag_core::anchor::refusal(draft.kind, &draft.spec),
+            }));
+            continue;
+        }
         let spec = crag_core::recall::stamp_project(
             draft.kind,
             draft.spec.clone(),
@@ -904,25 +901,16 @@ async fn save(
                 }
             }
         };
-        born.push((claim, draft, replaces, reading, site));
+        born.push((claim, draft, replaces, reading));
     }
 
     let mut accepted = Vec::new();
     let mut first_readings = std::collections::HashMap::new();
     {
         let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-        for (claim, draft, replaces, reading, site) in born {
+        for (claim, draft, replaces, reading) in born {
             match crag_core::attach(&conn, id, &draft, &resolve, replaces) {
                 Ok(check_id) => {
-                    if let Some(site) = &site {
-                        let placed = crag_core::instruction::site::place(&conn, check_id, site)
-                            .and_then(|()| {
-                                crag_core::instruction::site::cover(&conn, &site.0, site.1)
-                            });
-                        if let Err(e) = placed {
-                            eprintln!("crag: placing check {check_id} on its statement: {e:#}");
-                        }
-                    }
                     accepted.push(check_id);
                     if let Some(r) = reading {
                         first_readings.entry(check_id).or_insert(r);
@@ -4895,10 +4883,7 @@ mod tests {
         assert_eq!(explained["covers"], "partial", "{explained}");
         // The gap is crag's, not the verdict's: the words of the sentence
         // the existence check does not read.
-        assert_eq!(
-            explained["gap"], "not checked: \"Retry logic\"",
-            "{explained}"
-        );
+        assert_eq!(explained["gap"], "\"Retry logic\"", "{explained}");
 
         // A file's source by id, or a path beside a source_id, is refused.
         let both = post(
@@ -4938,7 +4923,6 @@ mod tests {
         let explained = post(&app, "/recall", serde_json::json!({ "check_id": id })).await;
         assert_eq!(explained["covers"], "partial", "{explained}");
         let gap = explained["gap"].as_str().unwrap();
-        assert!(gap.starts_with("not checked: "), "{gap}");
         assert!(
             gap.contains("AGENTS.md") && gap.contains("NOTES.md"),
             "{gap}"

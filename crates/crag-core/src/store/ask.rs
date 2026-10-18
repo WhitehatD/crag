@@ -954,7 +954,8 @@ mod tests {
             "{}",
             first[0].observed
         );
-        assert_eq!(first[0].statement, "says loopback");
+        // The statement is the note's sentence, not the check's claim.
+        assert_eq!(first[0].statement, "loopback only");
 
         // The world moves, and the budget is already spent: the check is
         // shown with the reading it had, marked late, and nothing is read.
@@ -1100,7 +1101,7 @@ mod tests {
         let conn = Connection::open(&bed.db).unwrap();
         let id = save_note(
             &conn,
-            "the tool is there",
+            "the tool is there, in bin/tool.js",
             Some("widget"),
             "decision",
             None,

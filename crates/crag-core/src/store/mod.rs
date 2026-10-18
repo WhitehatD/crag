@@ -62,12 +62,18 @@ impl Check {
         self.retired_at.is_some()
     }
 
-    /// Whether the check's statement names what it reads
-    /// ([`crate::anchor`]): the instruction-file line it was proposed on,
-    /// else its claim. The line, not the agent's paraphrase of it, is what
-    /// a fact about the statement is about.
+    /// Whether the statement the check is placed on names what it reads
+    /// ([`crate::ground`]). A check placed on no statement is never
+    /// anchored, whatever its claim says: the claim is the agent's own
+    /// words, and a check cannot vouch for itself. Rules about the agent
+    /// (`session`) and the agent's answers (`judged`) are their own reading.
     pub fn anchored(&self) -> bool {
-        crate::anchor::is_named(self.kind, &self.spec, &[self.statement_text()])
+        if matches!(self.kind, Kind::Session | Kind::Judged) {
+            return true;
+        }
+        self.statement
+            .as_deref()
+            .is_some_and(|s| crate::anchor::is_named(self.kind, &self.spec, &[s]))
     }
 
     /// The words of the statement the check verifies.

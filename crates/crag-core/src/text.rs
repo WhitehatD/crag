@@ -392,7 +392,6 @@ pub fn check(v: &Value) -> String {
     match s(v, "covers") {
         "partial" => {
             let gap = v["gap"].as_str().unwrap_or("what it does not read");
-            let gap = gap.strip_prefix("not checked: ").unwrap_or(gap);
             out.push_str(&format!(
                 "Covers: partial. Not checked: {}.\n",
                 gap.trim().trim_end_matches('.')

@@ -1191,7 +1191,7 @@ impl Coverage {
     }
 
     /// The gap in one line, or `None` when nothing is left over:
-    /// `not checked: \`make ship\`; "deploy with"`.
+    /// `` `make ship`; "Deploy" ``, the names and words no check reads.
     pub fn gap(&self) -> Option<String> {
         let mut parts: Vec<String> = self
             .unchecked
@@ -1199,7 +1199,7 @@ impl Coverage {
             .map(|i| format!("`{}`", self.anchors[*i].value))
             .collect();
         parts.extend(self.residue.iter().map(|r| crate::verdict::quote(r)));
-        (!parts.is_empty()).then(|| format!("not checked: {}", parts.join("; ")))
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 }
 
@@ -1428,10 +1428,7 @@ mod tests {
         );
         let c = coverage(text, std::slice::from_ref(&ship));
         assert_eq!(c.covers(), "partial");
-        assert_eq!(
-            c.gap().as_deref(),
-            Some("not checked: `npm run deploy`; \"Deploy\"")
-        );
+        assert_eq!(c.gap().as_deref(), Some("`npm run deploy`; \"Deploy\""));
         let c = coverage(
             "`settings.toml` exists.",
             &[(

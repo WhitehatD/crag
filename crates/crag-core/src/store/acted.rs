@@ -261,7 +261,8 @@ mod tests {
     /// A trusted check on its own note whose one reading is `reply` on lane
     /// `here`: an empty reply is a file read with no match, so `CHANGED`.
     fn check(conn: &Connection, claim: &str, readings: &[&str]) -> i64 {
-        let note = save_note(conn, "a story", Some("p"), "decision", None, None).unwrap();
+        let story = format!("a.rs holds {claim}");
+        let note = save_note(conn, &story, Some("p"), "decision", None, None).unwrap();
         let draft = CheckDraft {
             claim: format!("{claim} in a.rs"),
             kind: Kind::FileContains,

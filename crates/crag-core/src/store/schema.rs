@@ -19,9 +19,10 @@
 //! migration above it, each in its own transaction, after the batch.
 
 use crate::reply::{derive_state, Outcome, PreviousResult};
+use crate::spec::Kind;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Bring a connection's ledger up to the shape crag reads. Idempotent.
 pub fn ensure(conn: &Connection) -> Result<()> {
@@ -75,7 +76,50 @@ const MIGRATIONS: &[Migration] = &[
     (24, "fact_deliveries", fact_deliveries),
     (25, "tool_call_outcome", tool_call_outcome),
     (26, "reading_stamp", reading_stamp),
+    (27, "ground_note_checks", ground_note_checks),
 ];
+
+/// Every live check of a note that was never placed on a statement is placed
+/// on the sentence of the note's story that names what it reads
+/// ([`crate::instruction::site::naming_statement`]), and what that
+/// sentence's checks cover of it is worked out. A check no sentence names
+/// stays unplaced: its claim was the agent's own words, so it is never
+/// anchored by them ([`crate::store::Check::anchored`]) and shows UNKNOWN
+/// until it is replaced, or its note says what it reads.
+fn ground_note_checks(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT c.id, c.kind, c.spec_json, i.content
+           FROM checks c JOIN insights i ON i.id = c.insight_id
+          WHERE c.retired_at IS NULL AND i.origin = 'ledger'
+            AND c.kind NOT IN ('session', 'judged')
+            AND NOT EXISTS (SELECT 1 FROM check_sites s WHERE s.check_id = c.id)",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let mut placed = BTreeSet::new();
+    for (id, kind, spec, story) in rows {
+        let (Some(kind), Ok(spec)) = (Kind::parse(&kind), crate::spec::Spec::parse(&spec)) else {
+            continue;
+        };
+        if let Some(site) = crate::instruction::site::naming_statement(&story, kind, &spec) {
+            crate::instruction::site::place(conn, id, &site)?;
+            placed.insert((site.0, site.1));
+        }
+    }
+    for (hash, index) in placed {
+        crate::instruction::site::cover(conn, &hash, index)?;
+    }
+    Ok(())
+}
 
 /// What a file reading's target held when it was taken: its absolute path
 /// and a hash of its bytes (`missing`, `directory`). A delivery whose target
@@ -2317,6 +2361,52 @@ mod tests {
         assert_eq!(trust_of(1), "trusted", "an accepted check keeps its trust");
         assert_eq!(trust_of(3), "trusted", "a judged check is never unproven");
         assert_eq!(trust_of(4), "unproven", "a readable check is untouched");
+    }
+
+    /// A v26 ledger with a note whose story names one check's file and not
+    /// the other's.
+    #[test]
+    fn migration_27_places_a_notes_check_on_the_sentence_that_names_it_and_no_other() {
+        let conn = version_zero_ledger();
+        let to_26: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 <= 26).collect();
+        migrate(&conn, &to_26).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO insights (id, origin, type, content, status, created_at, updated_at)
+               VALUES (1, 'ledger', 'decision',
+                       'Retries are idempotent. Config lives in settings.toml.', 'active', 't', 't');
+               INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
+                                   reads_json, trust, created_at, updated_at)
+               VALUES (1, 1, 'l', 'settings.toml exists', 'f1', 'path',
+                       '{"path":"settings.toml"}', '[]', 'trusted', 't', 't'),
+                      (2, 1, 'l', 'daemon.rs has retry', 'f2', 'file_contains',
+                       '{"path":"daemon.rs","pattern":"retry_loop"}', '[]', 'trusted', 't', 't'),
+                      (3, 1, 'l', 'reviewed', 'f3', 'judged', '{}', '["src/"]', 'trusted', 't', 't');"#,
+        )
+        .unwrap();
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), latest());
+        let site = |id: i64| -> Option<String> {
+            conn.query_row(
+                "SELECT statement_text FROM check_sites WHERE check_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .ok()
+        };
+        assert_eq!(site(1).as_deref(), Some("Config lives in settings.toml."));
+        assert_eq!(
+            site(2),
+            None,
+            "the story never names daemon.rs or retry_loop"
+        );
+        assert_eq!(site(3), None, "a judged check is not placed");
+        let (covers, gap): (Option<String>, Option<String>) = conn
+            .query_row("SELECT covers, gap FROM checks WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(covers.as_deref(), Some("partial"));
+        assert_eq!(gap.as_deref(), Some("\"Config\""));
     }
 
     #[test]

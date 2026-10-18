@@ -2388,7 +2388,9 @@ mod tests {
     /// A note whose one statement, its whole story, is checked by a `path`
     /// check on a file that exists: a note an unattended delivery may state.
     fn note(db: &Path, project: Option<&str>, content: &str) -> i64 {
-        let id = bare_note(db, project, content);
+        // The story names the file its check reads: a check is placed on
+        // the sentence that names it, never on its own claim.
+        let id = bare_note(db, project, &format!("{content}, pinned in Cargo.toml"));
         let conn = rusqlite::Connection::open(db).unwrap();
         let draft = crag_core::recall::CheckDraft {
             claim: format!("{content} (Cargo.toml)"),
