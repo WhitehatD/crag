@@ -57,6 +57,11 @@ impl Check {
         self.retired_at.is_some()
     }
 
+    /// Whether the check's claim names what it reads ([`crate::anchor`]).
+    pub fn anchored(&self) -> bool {
+        crate::anchor::is_named(self.kind, &self.spec, &[&self.asks])
+    }
+
     /// What the answer depends on. For a kind crag reads, derived from the
     /// spec ([`derive_reads`]) — `reads[0]` is the repository or project
     /// reference for a repo-level check, the tail its narrowing. For `judged`,
@@ -130,7 +135,7 @@ impl Delivery {
         });
         crate::fact::Fact::of(
             !self.check.kind.is_readable(),
-            self.check.spec.expect() == crate::spec::Expect::Absent,
+            self.check.anchored(),
             self.check.trust == record::TRUSTED,
             crate::verdict::verdict(
                 self.check.kind,

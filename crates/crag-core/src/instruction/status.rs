@@ -52,8 +52,8 @@ pub struct Entry {
     /// Whether this check is answered by the agent rather than read by crag.
     /// Its verdict is the agent's answer, and its line says so.
     pub judged: bool,
-    /// Whether the line forbids the thing (`expect: absent`).
-    pub absent: bool,
+    /// Whether the check's claim names what it reads ([`crate::anchor`]).
+    pub anchored: bool,
     /// What the read actually returned, for the groups that report it.
     pub found: Option<String>,
     /// The line printed beside the claim: a stale check's likely cause, an
@@ -105,7 +105,7 @@ impl Entry {
     pub fn fact(&self) -> Fact {
         Fact::of(
             self.judged,
-            self.absent,
+            self.anchored,
             self.trust == Trust::Trusted,
             self.verdict,
             self.due.is_some(),
@@ -114,7 +114,12 @@ impl Entry {
 
     /// Why the entry is `not read`, when it is.
     pub fn unknown(&self) -> Option<Unknown> {
-        Unknown::of(self.judged, self.trust == Trust::Trusted, self.verdict)
+        Unknown::of(
+            self.judged,
+            self.anchored,
+            self.trust == Trust::Trusted,
+            self.verdict,
+        )
     }
 }
 
@@ -728,7 +733,7 @@ fn entry_of(r: &Recorded, line: usize, root: Option<&std::path::Path>) -> Entry 
         verdict,
         trust,
         judged,
-        absent: check.spec.expect() == crate::spec::Expect::Absent,
+        anchored: check.anchored(),
         found,
         note,
         holds,
@@ -812,7 +817,7 @@ mod tests {
             verdict,
             trust,
             judged: false,
-            absent: false,
+            anchored: true,
             found: None,
             note: None,
             holds: None,
@@ -1243,7 +1248,7 @@ block
         crate::store::schema::ensure(&conn).unwrap();
         let note = crate::source::find_or_create_repo(&conn, "widget", "AGENTS.md").unwrap();
         let draft = crate::recall::CheckDraft {
-            claim: "AGENTS.md still says loopback".into(),
+            claim: format!("AGENTS.md still says {pattern}"),
             kind: crate::Kind::FileContains,
             spec: crate::spec::Spec(serde_json::json!({
                 "path": subject.to_string_lossy().replace('\\', "/"),

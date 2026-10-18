@@ -29,6 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and "where it went" is only what that same commit (or the working tree)
   added. The search of the whole repository is gone: it offered whatever file
   mentioned the pattern, a test or a doc, as its new home.
+- **Anchors.** A check's claim must name what the check reads, word for
+  word (`crag-core/src/anchor.rs`): a path or its file name, a pattern (a
+  regex by one of its literal runs), a config key or its leaf, a port, a URL
+  or its host. `save` and `propose` refuse an unanchored check with the
+  reason and the name to use. Every fact takes `anchored` as an input, so an
+  existing check that does not name its target is `UNKNOWN (not named by its
+  statement)` whatever it reads: it can no longer produce a `CHANGED` about a
+  statement that never mentioned the thing that changed.
 - A history note (superseded, or naming tools that no longer exist) is never
   put in the prompt block. It is still found by `recall`.
 

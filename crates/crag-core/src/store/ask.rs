@@ -668,13 +668,18 @@ fn standing_of(
         due,
         fact: crate::fact::Fact::of(
             !check.kind.is_readable(),
-            check.spec.expect() == crate::spec::Expect::Absent,
+            check.anchored(),
             trusted,
             verdict,
             due_now,
         ),
-        unknown: crate::fact::Unknown::of(!check.kind.is_readable(), trusted, verdict)
-            .map(crate::fact::Unknown::as_str),
+        unknown: crate::fact::Unknown::of(
+            !check.kind.is_readable(),
+            check.anchored(),
+            trusted,
+            verdict,
+        )
+        .map(crate::fact::Unknown::as_str),
         outcome,
         state,
         reply: reply.map(|r| {

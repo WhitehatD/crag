@@ -169,7 +169,7 @@ pub fn evaluate(root: &Path, manifest: &Manifest) -> Vec<Finding> {
                 kind: e.kind.clone(),
                 verdict: crate::fact::Fact::of(
                     false,
-                    spec.expect() == crate::spec::Expect::Absent,
+                    crate::anchor::is_named(kind, &spec, &[&e.claim]),
                     e.trusted,
                     v,
                     false,
@@ -295,7 +295,7 @@ mod tests {
         Entry {
             line: 0,
             statement: format!("rule about {spec}"),
-            claim: "c".into(),
+            claim: format!("rule about {spec}"),
             kind: kind.into(),
             spec,
             trusted: true,

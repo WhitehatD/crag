@@ -467,7 +467,7 @@ pub(crate) fn standing(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
     let marks = vec!["?"; ids.len()].join(",");
     let sql = format!(
         "SELECT c.insight_id, c.kind, c.spec_json, r.outcome, r.reply, r.holds, r.state,
-                c.trust
+                c.trust, c.asks
            FROM checks c
            LEFT JOIN check_lanes l
              ON l.id = (SELECT MIN(id) FROM check_lanes WHERE check_id = c.id)
@@ -489,10 +489,11 @@ pub(crate) fn standing(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
             r.get::<_, Option<bool>>(5)?,
             r.get::<_, Option<String>>(6)?,
             r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
         ))
     })?;
     for row in rows {
-        let (source, kind, spec, outcome, reply, holds, state, trust) = row?;
+        let (source, kind, spec, outcome, reply, holds, state, trust, asks) = row?;
         let (Some(kind), Ok(spec)) = (Kind::parse(&kind), Spec::parse(&spec)) else {
             continue;
         };
@@ -507,7 +508,7 @@ pub(crate) fn standing(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
         let drift = state.as_deref().and_then(crate::reply::State::parse);
         facts.entry(source).or_default().push(Fact::of(
             !kind.is_readable(),
-            spec.expect() == crate::spec::Expect::Absent,
+            crate::anchor::is_named(kind, &spec, &[&asks]),
             trust == crate::store::record::TRUSTED,
             verdict(kind, &spec, reading.as_ref(), drift),
             false,

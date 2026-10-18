@@ -819,6 +819,17 @@ async fn save(
                 continue;
             }
         };
+        // ANCHOR: the claim must name what the check reads, or no fact the
+        // check yields is a fact about the statement (crag_core::anchor).
+        if crag_core::spec::validate(draft.kind, &draft.spec).is_ok()
+            && !crag_core::anchor::is_named(draft.kind, &draft.spec, &[&draft.claim])
+        {
+            rejected.push(serde_json::json!({
+                "claim": claim,
+                "reason": crag_core::anchor::refusal(draft.kind, &draft.spec),
+            }));
+            continue;
+        }
         let spec = crag_core::recall::stamp_project(
             draft.kind,
             draft.spec.clone(),
@@ -915,7 +926,7 @@ fn birth_record(
     // trusted at birth (a prohibition).
     let fact = crag_core::fact::Fact::of(
         !check.kind.is_readable(),
-        check.spec.expect() == crag_core::spec::Expect::Absent,
+        check.anchored(),
         recorded
             .as_ref()
             .map_or(check.trust == crag_core::store::record::TRUSTED, |r| {
@@ -1474,24 +1485,18 @@ async fn report(
     // What the answer was taken against: the content under the check's
     // declared reads, now. A later delivery compares against it to say the
     // question is due again (THE-LOOP §2, `judged`).
-    let (reads_fp, absent) = {
+    let reads_fp = {
         let store = Store::open_readonly(&app.db).ok();
         let roots = DeviceRoots::load(app.roots.as_deref());
-        store
-            .as_ref()
-            .and_then(|store| {
-                let check = store.check(body.check_id).ok().flatten()?;
-                let root = crag_core::source::head(store.conn(), check.source_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.project)
-                    .and_then(|p| roots.resolve(store, &p));
-                Some((
-                    crag_core::read::reads_fp::fingerprint(root.as_deref(), &check.reads()),
-                    check.spec.expect() == crag_core::spec::Expect::Absent,
-                ))
-            })
-            .unwrap_or((None, false))
+        store.as_ref().and_then(|store| {
+            let check = store.check(body.check_id).ok().flatten()?;
+            let root = crag_core::source::head(store.conn(), check.source_id)
+                .ok()
+                .flatten()
+                .and_then(|s| s.project)
+                .and_then(|p| roots.resolve(store, &p));
+            crag_core::read::reads_fp::fingerprint(root.as_deref(), &check.reads())
+        })
     };
 
     match crag_core::record_result(
@@ -1511,7 +1516,7 @@ async fn report(
         Ok(r) => Json(serde_json::json!({
             "ok": true, "check_id": r.check_id, "lane_id": r.lane_id,
             "seq": r.seq,
-            "fact": crag_core::fact::Fact::of(true, absent, true, r.verdict, false).as_str(),
+            "fact": crag_core::fact::Fact::of(true, true, true, r.verdict, false).as_str(),
             "outcome": r.outcome.as_str(), "state": r.state.as_str(),
             "checked": crag_core::clock::now_minute(),
         }))
@@ -1650,7 +1655,7 @@ pub(crate) fn reconcile_repos(
                             "claim": check.asks,
                             "fact": crag_core::fact::Fact::of(
                                 !check.kind.is_readable(),
-                                check.spec.expect() == crag_core::spec::Expect::Absent,
+                                check.anchored(),
                                 recorded.trusted,
                                 recorded.verdict,
                                 false,
@@ -2116,6 +2121,32 @@ async fn propose(
             "error": "inadequate: a verdict's covers does not match what its checks read",
             "heading": heading,
             "inadequate": inadequate,
+        }))
+        .into_response();
+    }
+
+    // ANCHOR: every check's claim names what it reads (crag_core::anchor).
+    let unanchored: Vec<serde_json::Value> = drafted
+        .iter()
+        .flat_map(|(statement, drafts)| {
+            drafts
+                .iter()
+                .filter(|d| crag_core::spec::validate(d.kind, &d.spec).is_ok())
+                .filter(|d| !crag_core::anchor::is_named(d.kind, &d.spec, &[&d.claim]))
+                .map(move |d| {
+                    serde_json::json!({
+                        "statement": statement,
+                        "error": crag_core::anchor::refusal(d.kind, &d.spec),
+                    })
+                })
+        })
+        .collect();
+    if !unanchored.is_empty() {
+        return Json(serde_json::json!({
+            "ok": false,
+            "error": "unanchored: a check's claim does not name what it reads",
+            "heading": heading,
+            "inadequate": unanchored,
         }))
         .into_response();
     }
@@ -3139,7 +3170,7 @@ mod tests {
                 "story": "a story worth a question",
                 "project": "crag",
                 "checks": [{
-                    "claim": claim,
+                    "claim": format!("{claim}: it says loopback"),
                     "kind": "file_contains",
                     "spec": {
                         "path": file.to_string_lossy().replace('\\', "/"),
@@ -3256,7 +3287,7 @@ mod tests {
                       "spec": { "path": path, "pattern": "loopback" } },
                     { "claim": "says 0.0.0.0", "kind": "file_contains",
                       "spec": { "path": path, "pattern": "0.0.0.0" } },
-                    { "claim": "the old file is there", "kind": "path",
+                    { "claim": "subject.txt.gone is there", "kind": "path",
                       "spec": { "path": missing } },
                 ],
             }),
@@ -3288,7 +3319,7 @@ mod tests {
                 },
                 {
                     "check_id": ids[2],
-                    "claim": "the old file is there",
+                    "claim": "subject.txt.gone is there",
                     "fact": "unknown",
                     "found": format!("{missing} does not exist"),
                     "exits": exits(ids[2]),
@@ -3541,7 +3572,7 @@ mod tests {
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
                 "verdicts": [
                     { "statement": 0, "covers": "full", "checks": [{
-                        "claim": "the entry point is bin/tool.js",
+                        "claim": "bin/tool.js calls console.log",
                         "kind": "file_contains",
                         "spec": { "path": "bin/tool.js", "pattern": "console.log" }
                     }]},
@@ -4408,7 +4439,7 @@ mod tests {
                 "verdicts": [
                     { "statement": 0, "covers": "partial",
                       "gap": "that the retry logic is in it",
-                      "checks": [{ "claim": "subject exists", "kind": "path",
+                      "checks": [{ "claim": "subject.txt exists", "kind": "path",
                                    "spec": { "path": path } }] },
                     { "statement": 1, "covers": "full",
                       "checks": [{ "claim": "subject says loopback",
@@ -4440,7 +4471,7 @@ mod tests {
                 "source_id": note, "section": sections[1]["hash"],
                 "verdicts": [
                     { "statement": 0, "covers": "existence",
-                      "checks": [{ "claim": "the old file is gone", "kind": "path",
+                      "checks": [{ "claim": "subject.txt.gone is gone", "kind": "path",
                                    "spec": { "path": format!("{path}.gone"),
                                              "expect": "absent" } }] },
                     { "statement": 1, "reason": "uncheckable", "why": "dry run" },
@@ -4722,7 +4753,7 @@ mod tests {
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
                 "verdicts": [
                     { "statement": 0, "covers": "full", "checks": [{
-                        "claim": "the entry point is bin/tool.js",
+                        "claim": "bin/tool.js calls console.log",
                         "kind": "file_contains",
                         "spec": { "path": "bin/tool.js", "pattern": "console.log" }
                     }]},
@@ -4788,7 +4819,7 @@ mod tests {
                 "story": "the bundle carries its banner",
                 "project": "crag",
                 "checks": [
-                    { "claim": "cli.js has the banner", "kind": "file_contains",
+                    { "claim": "cli.js starts with #!/usr/bin/env node", "kind": "file_contains",
                       "spec": { "path": path, "pattern": "#!/usr/bin/env node" } },
                     { "claim": "cli.js exists", "kind": "path", "spec": { "path": path } },
                 ],
@@ -4831,7 +4862,7 @@ mod tests {
                 "project": "crag",
                 "checks": [
                     {
-                        "claim": "the daemon serves /health",
+                        "claim": "the daemon at 127.0.0.1 serves /health",
                         "kind": "http",
                         "spec": {
                             "url": format!("http://127.0.0.1:{port}/health"),
@@ -4840,7 +4871,7 @@ mod tests {
                         },
                     },
                     {
-                        "claim": "something else serves /health",
+                        "claim": "something else at 127.0.0.1 serves /health",
                         "kind": "http",
                         "spec": { "url": format!("http://127.0.0.1:{other}/health"), "expect_status": 200 },
                     },
@@ -5063,7 +5094,7 @@ mod tests {
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
                 "verdicts": [
                     { "statement": 0, "covers": "full", "checks": [{
-                        "claim": "the entry point is bin/tool.js",
+                        "claim": "bin/tool.js calls console.log",
                         "kind": "file_contains",
                         "spec": { "path": "bin/tool.js", "pattern": "console.log" }
                     }]},
@@ -5075,7 +5106,7 @@ mod tests {
 
         let resp = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert!(resp["ok"].as_bool().unwrap(), "{resp}");
-        assert_eq!(resp["claim"], "the entry point is bin/tool.js");
+        assert_eq!(resp["claim"], "bin/tool.js calls console.log");
         assert_eq!(
             resp["fact"], "holds",
             "corroborated, and the target contains the pattern on its first reading"
@@ -5147,7 +5178,7 @@ mod tests {
                 "project": "widget", "path": "AGENTS.md", "section": section_hash,
                 "verdicts": [
                     { "statement": 0, "covers": "full", "checks": [{
-                        "claim": "the entry point is bin/tool.js",
+                        "claim": "bin/tool.js calls console.log",
                         "kind": "file_contains",
                         "spec": { "path": "bin/tool.js", "pattern": "console.log" }
                     }]},
@@ -5886,7 +5917,7 @@ crag · 0 rules
             serde_json::json!({
                 "story": "a note with one good check and four malformed ones",
                 "checks": [
-                    { "claim": "good", "kind": "file_contains",
+                    { "claim": "good: it says loopback", "kind": "file_contains",
                       "spec": { "path": path, "pattern": "loopback" } },
                     { "claim": "no pattern", "kind": "file_contains",
                       "spec": { "path": path } },
@@ -6021,9 +6052,9 @@ crag · 0 rules
                         { "claim": "AGENTS.md contains the heading # One",
                           "kind": "file_contains",
                           "spec": { "path": "AGENTS.md", "pattern": "# One" } },
-                        { "claim": "AGENTS.md has a regex",
+                        { "claim": "AGENTS.md has a regex (Nowhere",
                           "kind": "file_contains",
-                          "spec": { "path": "AGENTS.md", "pattern": "(", "mode": "regex" } },
+                          "spec": { "path": "AGENTS.md", "pattern": "(Nowhere", "mode": "regex" } },
                     ]},
                 ]
             }),
@@ -6489,18 +6520,18 @@ with the hooks and the daemon",
                 "story": "what the sweep may and may not ask",
                 "project": "crag",
                 "checks": [
-                    { "claim": "the site answers", "kind": "http",
+                    { "claim": "example.invalid answers", "kind": "http",
                       "spec": { "url": "https://example.invalid/health" } },
-                    { "claim": "the database host listens", "kind": "port",
+                    { "claim": "db.example.invalid listens on 5432", "kind": "port",
                       "spec": { "host": "db.example.invalid", "port": 5432 } },
-                    { "claim": "the local daemon answers", "kind": "http",
+                    { "claim": "the local daemon at 127.0.0.1 answers", "kind": "http",
                       "spec": { "url": "http://127.0.0.1:1/health" } },
-                    { "claim": "the local port is open", "kind": "port",
+                    { "claim": "port 1 is open", "kind": "port",
                       "spec": { "host": "localhost", "port": 1 } },
                     { "claim": "the file says loopback", "kind": "file_contains",
                       "spec": { "path": file.to_string_lossy().replace('\\', "/"),
                                 "pattern": "loopback" } },
-                    { "claim": "the retired site answers", "kind": "http",
+                    { "claim": "retired.example.invalid answers", "kind": "http",
                       "spec": { "url": "https://retired.example.invalid/" } },
                 ],
             }),

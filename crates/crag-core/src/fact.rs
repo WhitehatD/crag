@@ -94,9 +94,16 @@ impl Fact {
     ///   reads and never saw hold is `Unknown` whatever it read: it may be
     ///   reading the wrong thing, and crag says nothing from a reading it has
     ///   not established.
+    /// * `anchored`: the statement names what the check reads
+    ///   ([`crate::anchor`]). An unanchored check is `Unknown` whatever it
+    ///   read: a change to something the statement never mentions is not a
+    ///   change to what it says, so no fact about the statement comes of it.
     /// * `due`: an answer that held whose reads changed since, or that is
     ///   older than the check asks to be answered again.
-    pub fn of(judged: bool, _absent: bool, trusted: bool, verdict: Verdict, due: bool) -> Fact {
+    pub fn of(judged: bool, anchored: bool, trusted: bool, verdict: Verdict, due: bool) -> Fact {
+        if !anchored {
+            return Fact::Unknown;
+        }
         if judged {
             return match verdict {
                 Verdict::Holds if due => Fact::Answer,
@@ -122,6 +129,9 @@ impl Fact {
 /// Why a check's fact is `Unknown`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unknown {
+    /// The statement does not name what the check reads: name it in the
+    /// claim, or check what the statement does name.
+    Unanchored,
     /// crag reads it and has never seen it hold: fix the check or retire it.
     NeverHeld,
     /// This machine cannot look: the repository is not here, the host does
@@ -134,7 +144,10 @@ pub enum Unknown {
 impl Unknown {
     /// Why a check whose fact is `Unknown` is unknown, from the same inputs
     /// as [`Fact::of`]; `None` for any other fact.
-    pub fn of(judged: bool, trusted: bool, verdict: Verdict) -> Option<Unknown> {
+    pub fn of(judged: bool, anchored: bool, trusted: bool, verdict: Verdict) -> Option<Unknown> {
+        if !anchored {
+            return Some(Unknown::Unanchored);
+        }
         match verdict {
             Verdict::NotHere => Some(Unknown::CannotLook),
             _ if judged => None,
@@ -144,9 +157,11 @@ impl Unknown {
         }
     }
 
-    /// `never seen to hold`, `cannot look from here`, `not read yet`.
+    /// `not named by its statement`, `never seen to hold`, `cannot look
+    /// from here`, `not read yet`.
     pub fn as_str(self) -> &'static str {
         match self {
+            Unknown::Unanchored => "not named by its statement",
             Unknown::NeverHeld => "never seen to hold",
             Unknown::CannotLook => "cannot look from here",
             Unknown::NotYet => "not read yet",
@@ -236,7 +251,7 @@ mod tests {
 
     #[test]
     fn a_check_crag_reads_says_what_it_saw_once_it_has_seen_it_hold() {
-        let read = |trusted, v| Fact::of(false, false, trusted, v, false);
+        let read = |trusted, v| Fact::of(false, true, trusted, v, false);
         assert_eq!(read(true, Holds), Fact::Holds);
         assert_eq!(read(true, Stale), Fact::Changed);
         assert_eq!(read(true, Violated), Fact::Violated);
@@ -245,18 +260,45 @@ mod tests {
         // Never seen to hold: whatever it read, crag says nothing from it.
         for v in [Holds, Stale, Violated, Unproven, NotHere] {
             assert_eq!(read(false, v), Fact::Unknown, "{v:?}");
-            assert!(Unknown::of(false, false, v).is_some(), "{v:?}");
+            assert!(Unknown::of(false, true, false, v).is_some(), "{v:?}");
         }
-        assert_eq!(Unknown::of(false, false, Stale), Some(Unknown::NeverHeld));
-        assert_eq!(Unknown::of(false, true, NotHere), Some(Unknown::CannotLook));
-        assert_eq!(Unknown::of(false, true, Unproven), Some(Unknown::NotYet));
-        assert_eq!(Unknown::of(false, true, Holds), None);
+        assert_eq!(
+            Unknown::of(false, true, false, Stale),
+            Some(Unknown::NeverHeld)
+        );
+        assert_eq!(
+            Unknown::of(false, true, true, NotHere),
+            Some(Unknown::CannotLook)
+        );
+        assert_eq!(
+            Unknown::of(false, true, true, Unproven),
+            Some(Unknown::NotYet)
+        );
+        assert_eq!(Unknown::of(false, true, true, Holds), None);
+    }
+
+    #[test]
+    fn an_unanchored_check_says_nothing_about_its_statement_whatever_it_read() {
+        for judged in [true, false] {
+            for v in [Holds, Stale, Violated, Unproven, Unanswered, NotHere] {
+                assert_eq!(
+                    Fact::of(judged, false, true, v, false),
+                    Fact::Unknown,
+                    "{v:?}"
+                );
+                assert_eq!(
+                    Unknown::of(judged, false, true, v),
+                    Some(Unknown::Unanchored),
+                    "{v:?}"
+                );
+            }
+        }
     }
 
     #[test]
     fn a_judged_check_is_said_by_the_agents_answer_whatever_its_trust() {
         for trusted in [true, false] {
-            let j = |absent, v, due| Fact::of(true, absent, trusted, v, due);
+            let j = |_absent: bool, v, due| Fact::of(true, true, trusted, v, due);
             assert_eq!(j(false, Holds, false), Fact::Holds);
             assert_eq!(j(false, Holds, true), Fact::Answer, "due again");
             assert_eq!(j(false, Violated, false), Fact::Violated);

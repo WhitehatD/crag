@@ -2274,7 +2274,7 @@ mod tests {
         let id = bare_note(db, project, content);
         let conn = rusqlite::Connection::open(db).unwrap();
         let draft = crag_core::recall::CheckDraft {
-            claim: content.to_string(),
+            claim: format!("{content} (Cargo.toml)"),
             kind: crag_core::Kind::Path,
             spec: crag_core::spec::Spec(serde_json::json!({
                 "path": crag_core::paths::slash(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))

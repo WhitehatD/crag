@@ -663,7 +663,7 @@ mod tests {
                 "story": "The tool lives in bin/tool.js. Its plan lives in PLAN.md.",
                 "project": "widget",
                 "checks": [
-                    { "claim": "bin/tool.js logs", "kind": "file_contains",
+                    { "claim": "bin/tool.js calls console.log", "kind": "file_contains",
                       "spec": { "path": "bin/tool.js", "pattern": "console.log" } },
                     { "claim": "PLAN.md exists", "kind": "path", "spec": { "path": "PLAN.md" } },
                 ],
