@@ -79,6 +79,19 @@ pub fn target(raw: &str) -> Option<Target> {
         return None;
     }
     let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    // `~/x` is the user's home, as every shell and every note writes it.
+    if let Some(rest) = raw.strip_prefix('~').filter(|r| r.starts_with(is_sep)) {
+        if let Some(home) = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE"))
+        {
+            let path = PathBuf::from(home).join(rest.trim_start_matches(is_sep));
+            return Some(Target::Outside {
+                directory: raw.ends_with(is_sep),
+                path,
+            });
+        }
+    }
     let b = raw.as_bytes();
     let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
     let directory = raw.ends_with(is_sep) || raw.rsplit(is_sep).next() == Some(".");
@@ -425,6 +438,24 @@ pub(crate) fn line_match_reply(matches: &[(usize, String)]) -> (String, Option<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_under_the_home_directory_is_read_there() {
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap();
+        match target("~/.claude/settings.json") {
+            Some(Target::Outside { path, directory }) => {
+                assert_eq!(path, home.join(".claude/settings.json"));
+                assert!(!directory);
+            }
+            other => panic!("{other:?}"),
+        }
+        // `~name` is not the home directory: a relative name.
+        assert!(matches!(target("~x/y"), Some(Target::Relative { .. })));
+    }
 
     #[test]
     fn a_spelling_is_resolved_lexically_and_the_same_everywhere() {
