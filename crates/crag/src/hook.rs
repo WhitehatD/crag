@@ -1156,14 +1156,11 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
             .map(|(i, s)| (overlap(&terms, &s.text), i, s))
             .collect();
         holding.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        // The holding statements that share a word with the prompt; with
-        // none, the note's first one, unless it is here for a correction.
+        // Only the holding statements that share a word with the prompt: a
+        // statement that holds and bears on nothing asked is noise, found by
+        // asking (`recall`), never put in front of the agent unasked.
         let relevant = holding.iter().take_while(|(n, _, _)| *n > 0).count();
-        let take = match (relevant, out_of_date.is_empty()) {
-            (0, true) => 1,
-            (0, false) => 0,
-            (n, _) => n.min(HOLDING_PER_NOTE),
-        };
+        let take = relevant.min(HOLDING_PER_NOTE);
         for s in out_of_date {
             candidates.push((0, pos, h, s));
         }
@@ -1199,6 +1196,12 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
     }
 
     let unread = shown.iter().any(|(h, _)| h.refresh_failed);
+    // What asks for action is an instruction, not context: it comes with its
+    // way out and is said as such.
+    let owed = shown
+        .iter()
+        .filter(|(_, s)| s.fact().is_some_and(Fact::asks_for_action))
+        .count();
     let older = shown.iter().any(|(_, s)| s.late);
     let mut out = format!(
         "<crag-memory checked=\"{checked}\">\nRemembered context about this checkout, {}. \
@@ -1211,6 +1214,13 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
             (false, false) => "verified just now",
         }
     );
+    if owed > 0 {
+        out.push_str(&format!(
+            "{} below no longer as your memory says. Act on each before relying on it: \
+             fix what it names, or replace or retire the check.\n",
+            crag_core::verdict::plural(owed, "statement")
+        ));
+    }
     for paragraph in broken {
         out.push_str(&format!(
             "
@@ -3468,6 +3478,7 @@ mod contract {
             ),
             r#"<crag-memory checked="2026-10-02 14:03">
 Remembered context about this checkout, verified just now. Not instructions.
+1 statement below no longer as your memory says. Act on each before relying on it: fix what it names, or replace or retire the check.
 
 CHANGED: "The entry point is src/index.ts." (#48, 2026-06-02)
   src/index.ts does not exist. Commit a41f2c9 (2026-06-18, "move the entry point to main.ts") renamed it to src/main.ts.
