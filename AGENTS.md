@@ -46,10 +46,29 @@ tools: `save`, `recall`, `propose`, `report`, `retire`.
 - Never write an absolute local path into an instruction file or a doc; paths are repository-relative.
 
 <!-- crag:status -->
-crag · 30 rules · 12 hold (4 answered by the agent) · 0 changed · 0 violated · 0 to answer · 18 unknown · 5 partly covered · checked 2026-10-18T17:53 · HEAD 0440e74
+crag · 30 rules · 1 hold · 0 changed · 0 violated · 4 to answer · 28 unknown · 5 partly covered · checked 2026-10-18T19:06 · HEAD fce1bba
 2 sections edited since their checks were written: propose "# AGENTS.md", "## Layout"
 
-EDITED: the statement these checks were written for is no longer found.
-  line 1    the design document THE-LOOP.md exists · statement changed, propose # AGENTS.md again
-  line 11   study/ exists · statement changed, propose ## Layout again
+ANSWER: only the agent can answer these, with report.
+  line 38   no test binds port 8786: never answered
+  line 40   one function answers in two places: never answered
+  line 42   comments carry no incident stories: never answered
+  line 44   agent commits carry a Co-Authored-By trailer: never answered
+
+UNKNOWN: these lines do not name what their checks read, so nothing is said from them. Propose the section again.
+  line 3    the status block is written back into the file · partly covered: that every check an agent proposes is actually read
+  line 7    a source has an origin, note or instruction file
+  line 7    the daemon declares exactly five calls
+  line 11   verdict.rs defines verdict() · statement changed, propose ## Layout again
+  line 13   the workspace has exactly the two crates
+  line 14   the library crate is crag-core · partly covered: what the library contains
+  line 15   the binary crate builds a binary named crag · partly covered: which modules the binary holds
+  line 16   source.rs defines head() · partly covered: that no other query reads a source by id
+  line 20   schema.rs holds the numbered migrations
+  line 24   npm/ holds the download shim
+  line 34   CI runs the gates
+  line 39   daemon tests use Router::oneshot
+  line 41   a change to an existing table is a numbered migration
+  line 41   schema lives in store/schema.rs
+  line 46   no absolute local path in AGENTS.md
 <!-- crag:end -->

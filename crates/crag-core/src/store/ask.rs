@@ -477,6 +477,10 @@ pub fn deliver_check_locked(
 ///
 /// A check asked now is shown with the answer just recorded when that answer
 /// landed in the lane it is shown from; otherwise with what the read found.
+/// A check whose delivery takes this long is named in the daemon's log, with
+/// how much of it was the read and how much the judging after it.
+const SLOW_CHECK: std::time::Duration = std::time::Duration::from_millis(50);
+
 fn deliver(
     store: &Store,
     resolver: &CachedRoots<'_>,
@@ -492,6 +496,7 @@ fn deliver(
         if only.is_some_and(|id| id != d.check.id) {
             continue;
         }
+        let started = std::time::Instant::now();
         let mut latest = d.latest.clone();
         let mut recorded_lane = None;
         let mut trusted = d.check.trust == crate::store::record::TRUSTED;
@@ -533,7 +538,18 @@ fn deliver(
             }
         }
         let lane = latest.as_ref().and(d.shown_lane.or(recorded_lane));
+        let judged_at = std::time::Instant::now();
         let mut standing = standing_of(store, resolver, &d.check, latest, trusted, lane, &root);
+        let total = started.elapsed();
+        if total >= SLOW_CHECK {
+            eprintln!(
+                "crag: slow check #{} {} read_ms={} judge_ms={}",
+                d.check.id,
+                d.check.kind.as_str(),
+                (judged_at - started).as_millis(),
+                judged_at.elapsed().as_millis()
+            );
+        }
         // Shown with a reading older than this delivery: one crag reads but
         // did not read now (another host's, a session rule's, or one past
         // the budget). An answer the agent gave dates itself.
@@ -788,12 +804,33 @@ fn cause_of(
     check: &Check,
     run: &crate::store::Run,
 ) -> Option<StandingCause> {
-    use crate::instruction::cause::{attribute, commit_at, Cause};
     let last_held = run.last_held.as_deref()?;
     if !check.kind.reads_the_past() {
         return None;
     }
     let root = resolver.root_for(check.spec.project()?)?;
+    // Which commit a stretch of failures began across is history: it is the
+    // same answer on every delivery of the stretch, so git is walked for it
+    // once per process, not on every prompt.
+    type Causes = std::sync::Mutex<HashMap<(PathBuf, i64, String), Option<StandingCause>>>;
+    static CAUSES: std::sync::OnceLock<Causes> = std::sync::OnceLock::new();
+    let key = (root.clone(), check.id, last_held.to_string());
+    let causes = CAUSES.get_or_init(Default::default);
+    if let Some(known) = causes.lock().ok().and_then(|m| m.get(&key).cloned()) {
+        return known;
+    }
+    let found = attributed(&root, check, last_held);
+    if let Ok(mut m) = causes.lock() {
+        m.insert(key, found.clone());
+    }
+    found
+}
+
+/// The commit `check`'s claim stopped holding across, walking git from
+/// `last_held`, the last reading that held.
+fn attributed(root: &std::path::Path, check: &Check, last_held: &str) -> Option<StandingCause> {
+    use crate::instruction::cause::{attribute, commit_at, Cause};
+    let root = root.to_path_buf();
     let held_at = commit_at(&root, last_held)?;
     match attribute(
         &root,
