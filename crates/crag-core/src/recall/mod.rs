@@ -447,7 +447,7 @@ pub fn recall(conn: &Connection, query: &str, scope: &Scope, limit: usize) -> Re
 /// statements whatever the number of hits (at most [`STANDING_CAP`] are
 /// weighed; the rest are left unmarked).
 ///
-/// Dated is decided by [`crate::verdict::dated`] over the [`crate::verdict::word`]
+/// Dated is [`crate::fact::Summary::mostly_changed`] over the [`crate::fact::Fact`]
 /// of each of a note's live checks, each from the latest reading of its
 /// first lane — the lane a delivery shows on a device that has none of its
 /// own. Recall takes no device, and a check has one lane per device that
@@ -458,7 +458,8 @@ pub(crate) fn standing(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
     if hits.is_empty() {
         return Ok(());
     }
-    use crate::verdict::{dated, verdict, word, Verdict};
+    use crate::fact::{Fact, Summary};
+    use crate::verdict::verdict;
     use rusqlite::types::Value;
     use std::collections::HashMap;
 
@@ -476,7 +477,7 @@ pub(crate) fn standing(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
           WHERE c.insight_id IN ({marks})
             AND c.retired_at IS NULL"
     );
-    let mut words: HashMap<i64, Vec<Verdict>> = HashMap::new();
+    let mut facts: HashMap<i64, Vec<Fact>> = HashMap::new();
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(ids.clone()), |r| {
         Ok((
@@ -504,14 +505,18 @@ pub(crate) fn standing(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
                 holds,
             });
         let drift = state.as_deref().and_then(crate::reply::State::parse);
-        words.entry(source).or_default().push(word(
+        facts.entry(source).or_default().push(Fact::of(
             !kind.is_readable(),
+            spec.expect() == crate::spec::Expect::Absent,
             trust == crate::store::record::TRUSTED,
             verdict(kind, &spec, reading.as_ref(), drift),
+            false,
         ));
     }
     for h in hits.iter_mut() {
-        h.dated = words.remove(&h.id).is_some_and(|w| dated(w).is_some());
+        h.dated = facts
+            .remove(&h.id)
+            .is_some_and(|f| Summary::of(f).mostly_changed());
     }
 
     // The session records of every project the hits belong to, newest first.
@@ -1426,8 +1431,8 @@ mod tests {
         trusted_reading(&conn, dated, true);
         let fresh = note(&conn, "The daemon binds loopback port 8786 too.", None);
         trusted_reading(&conn, fresh, true);
-        // A check crag never saw hold counts as not holding — it is
-        // `unproven` wherever it is shown — so this note is dated too.
+        // A check crag never saw hold is `unknown`: crag draws nothing from
+        // it, so it counts neither for the note nor against it.
         let unproven = note(&conn, "The daemon binds loopback port 8786 also.", None);
         let never = trusted_reading(&conn, unproven, false);
         conn.execute(
@@ -1445,9 +1450,9 @@ mod tests {
         )
         .unwrap();
         let order: Vec<(i64, bool)> = hits.iter().map(|h| (h.id, h.dated)).collect();
-        assert_eq!(order[0], (fresh, false), "{order:?}");
+        assert_eq!(order[2], (dated, true), "{order:?}");
         assert!(
-            order[1..].contains(&(dated, true)) && order[1..].contains(&(unproven, true)),
+            order[..2].contains(&(fresh, false)) && order[..2].contains(&(unproven, false)),
             "{order:?}"
         );
         assert_eq!(hits[2].score, 1.0, "the score itself is not demoted");

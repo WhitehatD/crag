@@ -55,39 +55,30 @@ fn opening(story: &str) -> String {
     format!("{} ...", cut.trim_end())
 }
 
-/// What a note stands as, the way a header says it: `OUT OF DATE`,
-/// `UNVERIFIED (no checks)`, `HISTORICAL (#5302 is current)`.
+/// What a note's statements stand as, the way a header says it: its facts
+/// counted, `2 changed · 6 hold`, or `no checks`, and `history (#5302 is
+/// current)` for a note a newer one replaced or that names tools that no
+/// longer exist.
 fn standing_word(hit: &Value) -> String {
-    let standing = s(hit, "standing");
-    match standing {
-        "historical" => {
-            let current = n(hit, "superseded_by_newer").or_else(|| n(hit, "superseded_by"));
-            match (current, hit["historical"].as_str()) {
-                (Some(id), _) => format!("HISTORICAL (#{id} is current)"),
-                (None, Some(why)) => format!("HISTORICAL ({why})"),
-                (None, None) => "HISTORICAL".into(),
-            }
-        }
-        "unverified" => {
-            let checks = hit["statements"].as_array().map_or(0, Vec::len);
-            if checks == 0 {
-                "UNVERIFIED (no checks)".into()
-            } else {
-                "UNVERIFIED (none trusted)".into()
-            }
-        }
-        other => other.to_uppercase(),
+    let summary = crate::fact::Summary::from_json(&hit["facts"]);
+    let counts = summary.line();
+    let current = n(hit, "superseded_by_newer").or_else(|| n(hit, "superseded_by"));
+    match (current, hit["historical"].as_str()) {
+        (Some(id), _) => format!("history (#{id} is current) · {counts}"),
+        (None, Some(why)) => format!("history ({why}) · {counts}"),
+        (None, None) => counts,
     }
 }
 
-/// Where a standing sorts in a list of notes: what needs correcting first.
+/// Where a note sorts in a list of notes: what asks for action first, then
+/// notes with something that holds, then the rest; history last.
 fn standing_rank(hit: &Value) -> u8 {
-    match s(hit, "standing") {
-        "out of date" => 0,
-        "verified" => 1,
-        "partly verified" => 2,
-        "unverified" => 3,
-        _ => 4,
+    if hit["historical"].is_string() {
+        return 9;
+    }
+    match crate::fact::Summary::from_json(&hit["facts"]).first() {
+        Some(f) => f as u8,
+        None => 5,
     }
 }
 
@@ -101,33 +92,41 @@ pub enum Owner<'a> {
 }
 
 /// ` (check 812: ...)` with the way out of a statement that needs one, by
-/// its label; nothing for one that does not.
+/// its fact; nothing for one that does not.
 fn exits(statement: &Value, owner: Owner) -> String {
     let Some(id) = n(statement, "check_id") else {
         return String::new();
     };
-    match (s(statement, "verdict"), owner) {
-        ("out of date", Owner::Note(_)) => {
-            format!(" (check {id}: retire({id}) if the note is simply old)")
-        }
-        ("out of date", Owner::File { .. }) => {
+    let fact = crate::fact::Fact::parse(s(statement, "fact"));
+    let never_held = s(statement, "unknown") == crate::fact::Unknown::NeverHeld.as_str();
+    use crate::fact::Fact;
+    match (fact, owner) {
+        (Some(Fact::Changed | Fact::Violated), Owner::Note(source)) => format!(
+            " (check {id}: if it moved, save(source_id={source}, checks=[{{..., \"replaces\": \
+             {id}}}]); if the note is simply old, retire({id}))"
+        ),
+        (Some(Fact::Changed), Owner::File { .. }) => {
             format!(" (check {id}: fix the line, or retire({id}))")
         }
-        ("unproven", Owner::Note(source)) => format!(
-            " (check {id}, never proven: save(source_id={source}, checks=[{{..., \"replaces\": \
-             {id}}}]) or retire({id}))"
-        ),
-        ("unproven", Owner::File { project, path }) => format!(
-            " (check {id}, never proven: propose(project=\"{project}\", path=\"{path}\") with a \
-             better check, or retire({id}))"
-        ),
-        ("unanswered", _) => {
-            format!(" (check {id}, never answered: report({id}, reply, holds) or retire({id}))")
+        (Some(Fact::Violated), Owner::File { .. }) => {
+            format!(" (check {id}: fix the code, or change the rule and retire({id}))")
         }
-        ("due", _) => {
-            let why = s(statement, "due");
-            format!(" (check {id}, due again, {why}: report({id}, reply, holds) or retire({id}))")
-        }
+        (Some(Fact::Unknown), Owner::Note(source)) if never_held => format!(
+            " (check {id}, never seen to hold: save(source_id={source}, checks=[{{..., \
+             \"replaces\": {id}}}]) or retire({id}))"
+        ),
+        (Some(Fact::Unknown), Owner::File { project, path }) if never_held => format!(
+            " (check {id}, never seen to hold: propose(project=\"{project}\", path=\"{path}\") \
+             with a better check, or retire({id}))"
+        ),
+        (Some(Fact::Answer), _) => match statement["due"].as_str() {
+            Some(why) => format!(
+                " (check {id}, due again, {why}: report({id}, reply, holds) or retire({id}))"
+            ),
+            None => {
+                format!(" (check {id}, never answered: report({id}, reply, holds) or retire({id}))")
+            }
+        },
         _ => String::new(),
     }
 }
@@ -138,12 +137,14 @@ fn exits(statement: &Value, owner: Owner) -> String {
 ///
 /// `"Config lives in settings.toml." settings.toml exists. Not checked: that the app loads it.`
 pub fn statement_line(statement: &Value, owner: Owner) -> String {
+    let fact = crate::fact::Fact::parse(s(statement, "fact")).unwrap_or(crate::fact::Fact::Unknown);
     let mut line = format!(
-        "{} {}",
+        "{} {} {}",
+        fact.heading(),
         quote(s(statement, "text")),
         s(statement, "observed").trim()
     );
-    if s(statement, "verdict") == "partly verified" {
+    if s(statement, "fact") == crate::fact::Fact::Holds.as_str() {
         if let Some(gap) = statement["gap"].as_str().filter(|g| !g.trim().is_empty()) {
             line.push_str(&format!(
                 " Not checked: {}.",
@@ -364,7 +365,13 @@ pub fn check(v: &Value) -> String {
         }
         out.push('\n');
     } else {
-        out.push_str(&format!(". {}\n", s(v, "verdict").to_uppercase()));
+        let fact = crate::fact::Fact::parse(s(v, "fact")).unwrap_or(crate::fact::Fact::Unknown);
+        match v["unknown"].as_str() {
+            Some(why) if fact == crate::fact::Fact::Unknown => {
+                out.push_str(&format!(". {} ({why})\n", fact.heading()))
+            }
+            _ => out.push_str(&format!(". {}\n", fact.heading())),
+        }
     }
     out.push_str(&format!("Statement: {}\n", quote(s(v, "statement"))));
     let lines: Vec<i64> = site["lines"]
@@ -444,7 +451,7 @@ pub fn check(v: &Value) -> String {
             Some(p) => Owner::File { project, path: p },
             None => Owner::Note(source),
         };
-        let line = check_exits(id, s(v, "verdict"), owner);
+        let line = check_exits(id, v, owner);
         if !line.is_empty() {
             out.push_str(&line);
             out.push('\n');
@@ -454,28 +461,35 @@ pub fn check(v: &Value) -> String {
 }
 
 /// The ways out of one check, as `recall(check_id)` ends: a sentence by its
-/// label, nothing when none is expected.
-fn check_exits(id: i64, label: &str, owner: Owner) -> String {
-    match (label, owner) {
-        ("out of date", Owner::Note(source)) => format!(
-            "If the note is simply old: retire({id}). If what it says moved: \
-             save(source_id={source}, checks=[{{..., \"replaces\": {id}}}])."
+/// fact, nothing when none is expected.
+fn check_exits(id: i64, v: &Value, owner: Owner) -> String {
+    use crate::fact::Fact;
+    let never_held = s(v, "unknown") == crate::fact::Unknown::NeverHeld.as_str();
+    match (Fact::parse(s(v, "fact")), owner) {
+        (Some(Fact::Changed | Fact::Violated), Owner::Note(source)) => format!(
+            "If what it says moved: save(source_id={source}, checks=[{{..., \"replaces\": {id}}}]). \
+             If the note is simply old: retire({id})."
         ),
-        ("out of date", Owner::File { .. }) => {
+        (Some(Fact::Changed), Owner::File { .. }) => {
             format!("Fix the line it is sited on, or retire({id}).")
         }
-        ("unproven", Owner::Note(source)) => format!(
-            "Never proven: save(source_id={source}, checks=[{{..., \"replaces\": {id}}}]) or \
-             retire({id})."
-        ),
-        ("unproven", Owner::File { project, path }) => format!(
-            "Never proven: propose(project=\"{project}\", path=\"{path}\") with a better check, \
+        (Some(Fact::Violated), Owner::File { .. }) => {
+            format!("Fix the code, or change the rule on purpose and retire({id}).")
+        }
+        (Some(Fact::Unknown), Owner::Note(source)) if never_held => format!(
+            "Never seen to hold: save(source_id={source}, checks=[{{..., \"replaces\": {id}}}]) \
              or retire({id})."
         ),
-        ("unanswered", _) => {
+        (Some(Fact::Unknown), Owner::File { project, path }) if never_held => format!(
+            "Never seen to hold: propose(project=\"{project}\", path=\"{path}\") with a better \
+             check, or retire({id})."
+        ),
+        (Some(Fact::Answer), _) if v["due"].is_string() => {
+            format!("Due again: report({id}, reply, holds) or retire({id}).")
+        }
+        (Some(Fact::Answer), _) => {
             format!("Never answered: report({id}, reply, holds) or retire({id}).")
         }
-        ("due", _) => format!("Due again: report({id}, reply, holds) or retire({id})."),
         _ => String::new(),
     }
 }
@@ -560,11 +574,13 @@ fn sentence(text: &str) -> String {
 /// 2026-10-02 14:03.`
 pub fn reported(v: &Value) -> String {
     let id = n(v, "check_id").unwrap_or_default();
-    let said = match s(v, "verdict") {
-        "holds" => "holds".to_string(),
-        "violated" => "does not hold".to_string(),
-        "stale" => "changed since the last answer".to_string(),
-        other => other.replace('_', " "),
+    let said = match crate::fact::Fact::parse(s(v, "fact")) {
+        Some(crate::fact::Fact::Holds) => "holds".to_string(),
+        Some(crate::fact::Fact::Violated | crate::fact::Fact::Changed) => {
+            "does not hold".to_string()
+        }
+        Some(crate::fact::Fact::Answer) => "changed since the last answer".to_string(),
+        _ => s(v, "fact").to_string(),
     };
     format!(
         "Check {id} answered: {said}. Recorded on this device, {}.",
@@ -769,19 +785,19 @@ mod tests {
             "checked": "2026-10-02 14:03", "ranking": "words",
             "hits": [
                 { "id": 3737, "project": "crag", "type": "decision", "saved": "2026-07-20",
-                  "standing": "unverified", "statements": [],
+                  "facts": {}, "statements": [],
                   "story": "THE LOOP is how crag keeps every claim it holds honest, one reading at a time.",
                   "chars": 3900 },
                 { "id": 48, "project": "crag", "type": "decision", "saved": "2026-06-02",
-                  "standing": "out of date",
+                  "facts": { "changed": 1, "answer": 1, "holds": 1 },
                   "statements": [
-                      { "text": "The entry point is src/index.ts.", "verdict": "out of date",
+                      { "text": "The entry point is src/index.ts.", "fact": "changed",
                         "observed": "src/index.ts does not exist. Commit a41f2c9 (2026-06-18, \"move the entry point to main.ts\") renamed it to src/main.ts.",
                         "check_id": 812 },
-                      { "text": "Config lives in settings.toml.", "verdict": "partly verified",
+                      { "text": "Config lives in settings.toml.", "fact": "holds",
                         "observed": "settings.toml exists.", "gap": "that the app loads it",
                         "check_id": 813 },
-                      { "text": "The release build passes.", "verdict": "unanswered",
+                      { "text": "The release build passes.", "fact": "answer",
                         "observed": "Never answered.", "check_id": 814 }
                   ],
                   "story": "Entry points and config: the app starts in src/index.ts and reads settings.toml.",
@@ -796,13 +812,13 @@ mod tests {
             recall_hits(&hits()),
             r#"2 notes match "where is the entry point" (checked 2026-10-02 14:03)
 
-#48 crag, 2026-06-02. OUT OF DATE
-  "The entry point is src/index.ts." src/index.ts does not exist. Commit a41f2c9 (2026-06-18, "move the entry point to main.ts") renamed it to src/main.ts. (check 812: retire(812) if the note is simply old)
-  "Config lives in settings.toml." settings.toml exists. Not checked: that the app loads it.
-  "The release build passes." Never answered. (check 814, never answered: report(814, reply, holds) or retire(814))
+#48 crag, 2026-06-02. 1 changed · 1 to answer · 1 holds
+  CHANGED "The entry point is src/index.ts." src/index.ts does not exist. Commit a41f2c9 (2026-06-18, "move the entry point to main.ts") renamed it to src/main.ts. (check 812: if it moved, save(source_id=48, checks=[{..., "replaces": 812}]); if the note is simply old, retire(812))
+  HOLDS "Config lives in settings.toml." settings.toml exists. Not checked: that the app loads it.
+  ANSWER "The release build passes." Never answered. (check 814, never answered: report(814, reply, holds) or retire(814))
   The note opens: "Entry points and config: the app starts in src/index.ts and ..." (2410 chars; all of it: recall(source_id=48))
 
-#3737 crag, 2026-07-20. UNVERIFIED (no checks)
+#3737 crag, 2026-07-20. no checks
   The note opens: "THE LOOP is how crag keeps every claim it holds honest, one ..." (3900 chars; all of it: recall(source_id=3737))"#
         );
     }
@@ -816,10 +832,11 @@ mod tests {
     #[test]
     fn a_historical_note_names_the_one_that_is_current_and_a_never_proven_check_its_ways_out() {
         let v = json!({ "query": "handoff", "checked": "2026-10-02 14:03", "hits": [
-            { "id": 5300, "project": "crag", "saved": "2026-09-01", "standing": "historical",
+            { "id": 5300, "project": "crag", "saved": "2026-09-01", "facts": { "unknown": 1 },
               "historical": "a newer handoff is current", "superseded_by_newer": 5302,
               "statements": [
-                  { "text": "occasion.rs ends at NeverAnswered.", "verdict": "unproven",
+                  { "text": "occasion.rs ends at NeverAnswered.", "fact": "unknown",
+                    "unknown": "never seen to hold",
                     "observed": "crates/x/occasion.rs does not exist.", "check_id": 795 }
               ] }
         ]});
@@ -827,8 +844,8 @@ mod tests {
             recall_hits(&v),
             r#"1 note matches "handoff" (checked 2026-10-02 14:03)
 
-#5300 crag, 2026-09-01. HISTORICAL (#5302 is current)
-  "occasion.rs ends at NeverAnswered." crates/x/occasion.rs does not exist. (check 795, never proven: save(source_id=5300, checks=[{..., "replaces": 795}]) or retire(795))"#
+#5300 crag, 2026-09-01. history (#5302 is current) · 1 unknown
+  UNKNOWN "occasion.rs ends at NeverAnswered." crates/x/occasion.rs does not exist. (check 795, never seen to hold: save(source_id=5300, checks=[{..., "replaces": 795}]) or retire(795))"#
         );
     }
 
@@ -836,22 +853,22 @@ mod tests {
     fn a_whole_note_is_its_header_its_story_fenced_and_its_statements() {
         let v = json!({
             "id": 48, "origin": "ledger", "project": "crag", "type": "decision",
-            "standing": "partly verified", "saved": "2026-06-02", "updated": "2026-09-30",
+            "facts": { "holds": 1 }, "saved": "2026-06-02", "updated": "2026-09-30",
             "story": "Config lives in settings.toml.\n\n```\ncat settings.toml\n```",
             "coverage": { "statements_owed": 14, "statements_answered": 12, "checks": 3,
                           "uncheckable": 1, "partial": 1 },
             "statements": [
-                { "text": "Config lives in settings.toml.", "verdict": "partly verified",
+                { "text": "Config lives in settings.toml.", "fact": "holds",
                   "observed": "settings.toml exists.", "gap": "that the app loads it",
                   "check_id": 813 }
             ]
         });
         assert_eq!(
             whole_note(&v),
-            "#48 crag, decision, saved 2026-06-02, updated 2026-09-30. PARTLY VERIFIED\n\n\
+            "#48 crag, decision, saved 2026-06-02, updated 2026-09-30. 1 holds\n\n\
              ````\nConfig lives in settings.toml.\n\n```\ncat settings.toml\n```\n````\n\n\
              Statements (12 of 14 answered, 1 partly covered):\n  \
-             \"Config lives in settings.toml.\" settings.toml exists. Not checked: that the app \
+             HOLDS \"Config lives in settings.toml.\" settings.toml exists. Not checked: that the app \
              loads it."
         );
     }
@@ -860,19 +877,18 @@ mod tests {
     fn an_instruction_files_source_is_its_statements_never_the_file() {
         let v = json!({
             "id": 7, "origin": "repo", "project": "crag", "path": "AGENTS.md",
-            "standing": "out of date",
             "statements": [
-                { "text": "Never run rm -rf inside the repo.", "verdict": "verified",
+                { "text": "Never run rm -rf inside the repo.", "fact": "holds",
                   "observed": "The previous session ran no call matching rm -rf.", "check_id": 1 },
-                { "text": "Tests live in tests/.", "verdict": "unproven",
+                { "text": "Tests live in tests/.", "fact": "unknown", "unknown": "never seen to hold",
                   "observed": "tests/ does not exist.", "check_id": 2 }
             ]
         });
         assert_eq!(
             whole_note(&v),
             "AGENTS.md in crag (instruction file), 2 statements\n  \
-             \"Never run rm -rf inside the repo.\" The previous session ran no call matching rm -rf.\n  \
-             \"Tests live in tests/.\" tests/ does not exist. (check 2, never proven: \
+             HOLDS \"Never run rm -rf inside the repo.\" The previous session ran no call matching rm -rf.\n  \
+             UNKNOWN \"Tests live in tests/.\" tests/ does not exist. (check 2, never seen to hold: \
              propose(project=\"crag\", path=\"AGENTS.md\") with a better check, or retire(2))"
         );
     }
@@ -882,7 +898,7 @@ mod tests {
         let v = json!({
             "check_id": 812, "source_id": 48, "project": "crag", "origin": "ledger",
             "statement": "The entry point is src/index.ts.", "kind": "path",
-            "reads": "path src/index.ts", "verdict": "out of date", "word": "stale",
+            "reads": "path src/index.ts", "fact": "changed",
             "observed": "src/index.ts does not exist. Commit a41f2c9 (2026-06-18, \"move the entry point\") renamed it to src/main.ts.",
             "site": { "note": 48, "lines": [], "statement": null },
             "trust": "trusted", "trusted_since": "2026-03-04", "covers": "existence",
@@ -899,7 +915,7 @@ mod tests {
         });
         assert_eq!(
             check(&v),
-            r#"Check 812 of #48 (crag). OUT OF DATE
+            r#"Check 812 of #48 (crag). CHANGED
 Statement: "The entry point is src/index.ts."
 Sited: note #48
 Reads: path src/index.ts
@@ -911,7 +927,7 @@ Readings:
   2026-03-04 device abcdef12: found
 Cause: a41f2c9 "move the entry point"
 Where it went: renamed to src/main.ts in a41f2c9
-If the note is simply old: retire(812). If what it says moved: save(source_id=48, checks=[{..., "replaces": 812}])."#
+If what it says moved: save(source_id=48, checks=[{..., "replaces": 812}]). If the note is simply old: retire(812)."#
         );
     }
 
@@ -920,7 +936,7 @@ If the note is simply old: retire(812). If what it says moved: save(source_id=48
         let v = json!({
             "check_id": 9, "source_id": 3, "project": "crag",
             "statement": "PLAN.md exists", "kind": "path", "reads": "path PLAN.md",
-            "verdict": "unproven", "site": { "note": 3, "lines": [] }, "trust": "unproven",
+            "fact": "unknown", "site": { "note": 3, "lines": [] }, "trust": "unproven",
             "covers": "coverage not stated", "device": "d1",
             "readings": [ { "at": "2026-09-20T10:00:00+00:00", "lane": "d1",
                             "grade": "measured", "outcome": "missing" } ],
@@ -942,7 +958,7 @@ If the note is simply old: retire(812). If what it says moved: save(source_id=48
             "accepted": [9930, 9931, 9932],
             "rejected": [ { "claim": "the port is open", "reason": "a port check needs a host" } ],
             "born_failing": [ { "check_id": 9931, "claim": "the hook has a 3 s timeout",
-                "verdict": "unproven",
+                "fact": "unknown",
                 "found": "crates/crag/src/hook.rs does not contain \"3_000\"" } ],
             "statements_owed": 6
         });
@@ -962,12 +978,12 @@ If the note is simply old: retire(812). If what it says moved: save(source_id=48
 
     #[test]
     fn a_report_and_a_retire_are_one_sentence_each() {
-        let v = json!({ "check_id": 812, "verdict": "holds", "checked": "2026-10-02 14:03" });
+        let v = json!({ "check_id": 812, "fact": "holds", "checked": "2026-10-02 14:03" });
         assert_eq!(
             reported(&v),
             "Check 812 answered: holds. Recorded on this device, 2026-10-02 14:03."
         );
-        let v = json!({ "check_id": 812, "verdict": "violated", "checked": "2026-10-02 14:03" });
+        let v = json!({ "check_id": 812, "fact": "changed", "checked": "2026-10-02 14:03" });
         assert_eq!(
             reported(&v),
             "Check 812 answered: does not hold. Recorded on this device, 2026-10-02 14:03."

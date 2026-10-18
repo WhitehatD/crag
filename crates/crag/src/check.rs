@@ -50,7 +50,7 @@ fn report(root: &Path, findings: &[Finding], github: bool) -> String {
     let failing: Vec<&Finding> = findings.iter().filter(|f| f.fails).collect();
     let unproven = findings.iter().filter(|f| !f.trusted).count();
     let mut out = format!(
-        "crag check · {} repo checks · {} failing · {} unproven (never gated) · {}\n",
+        "crag check · {} repo checks · {} failing · {} unknown (never gated) · {}\n",
         findings.len(),
         failing.len(),
         unproven,
@@ -60,7 +60,7 @@ fn report(root: &Path, findings: &[Finding], github: bool) -> String {
         let found = f.found.as_deref().unwrap_or("nothing read");
         let what = match f.verdict {
             "violated" => format!("violated: {found}. The rule stands; the repository breaks it"),
-            _ => format!("stale: {found}. Fix the file"),
+            _ => format!("changed: {found}. Check the line"),
         };
         out.push_str(&format!(
             "  {}:{}  {}\n      {what}\n",

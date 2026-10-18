@@ -27,7 +27,7 @@ The agent does all of it, through five calls:
 | call | what it does |
 |---|---|
 | `save` | Write a note with checks beside it, or, with a `source_id`, add checks to a note that exists. Every new check is read at once; any that does not hold is named in the reply, with the call that fixes it, to be fixed on the spot. |
-| `recall` | Ask what is known, answered in plain text. Each note is what it stands as (`VERIFIED`, `PARTLY VERIFIED`, `OUT OF DATE`, `UNVERIFIED`, `HISTORICAL`) and its statements, each with what crag saw of it just now in one sentence, and a check id only where the agent is expected to act; its local checks are read again right then, so a stale answer never rides along unverified. With a `source_id`, one note whole; with a `check_id`, one check read again, with its last readings. |
+| `recall` | Ask what is known, answered in plain text. Each note comes with how many of its statements have each fact (`2 changed · 6 hold`) and its statements, each with its fact and what crag saw of it just now in one sentence, and a check id only where the agent is expected to act; its local checks are read again right then, so a stale answer never rides along unverified. With a `source_id`, one note whole; with a `check_id`, one check read again, with its last readings. |
 | `propose` | Turn an instruction file into checks: list its sections, then answer one section with a verdict for every statement, saying how much of each statement its checks read. crag reconciles, corroborates each rule against the commit it was written in, and writes the status block. |
 | `report` | Answer a `judged` check, a question only the agent can answer, with what came back and whether it holds. |
 | `retire` | Stop asking a question. History stays, in full. |
@@ -52,23 +52,21 @@ directory matching a `glob`), `config_key`, `git_history`, `port`, `http`,
 `judged` (a question only the agent can answer: crag records the answer,
 and never runs the `command` it may name).
 
-Every reading is `found`, `missing` or `unreachable`, and every check says
-one of these about its claim:
+Every reading is `found`, `missing` or `unreachable`. crag says what it
+saw, in the statement's own terms, with where and when; it never concludes
+that a statement is false. Every statement has one of five facts:
 
-| word | means | who acts |
+| fact | means | who acts |
 |---|---|---|
-| `holds` | the claim is true | no one |
-| `stale` | the thing is gone, or there without what the claim says | fix the line or the note |
-| `violated` | a prohibition is broken, or a session broke a rule | fix the code |
-| `unproven` | crag has never seen this check hold: it may misread its line | fix or retire the check |
-| `unanswered` | a `judged` check nobody has answered | the agent, with `report` |
-| `due` | a `judged` answer that held, but what it reads changed since, or it is older than its `every_days` | the agent, with `report` again |
-| `not_here` | this machine cannot look | no one |
+| `VIOLATED` | what the statement forbids is there, or a session broke the rule, or the agent answered that it is not met | fix the code, or change the rule on purpose |
+| `CHANGED` | what the statement names is no longer as it says: not there, or there with another value; what is there now is shown | the agent judges it: fix the line or the note, or rebind the check |
+| `ANSWER` | only the agent can answer: never answered, its answer changed, or what the answer read changed since | the agent, with `report` |
+| `HOLDS` | what the statement names is there, as it says | no one |
+| `UNKNOWN` | crag cannot say, and says why: never seen to hold (the check may misread its line), cannot look from here, or not read yet | fix or retire a check never seen to hold; otherwise no one |
 
-The same words are in the hook, the status block, and every reply. What an
-agent reads them as: `VERIFIED`, `PARTLY VERIFIED` (holds through a check
-that covers part of its statement), `OUT OF DATE` (stale or violated),
-`DUE AGAIN`, `UNPROVEN`, `UNANSWERED`, `NOT HERE`. The design, every rule and every table: [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
+The same five words are in the hook, the status block, `crag check` and
+every reply. A note is summarised by counts, never by a verdict of its own:
+`2 changed · 6 hold`. The 1.0 design: [`docs/DESIGN-1.0.md`](./docs/DESIGN-1.0.md). The design, every rule and every table: [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
 The same, drawn for a person: [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md).
 
 ## Install

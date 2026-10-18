@@ -12,8 +12,9 @@ use crate::reply::{canonical, Outcome, PreviousResult, State};
 /// time it was read. The two are independent: a file whose matching line was
 /// reworded is `changed` as a state and still `holds` as a verdict.
 ///
-/// These six are the only words a person is shown about a check, and
-/// [`word`] is the one place that picks which of them a check is shown as.
+/// Internal: the table a reading is judged by. No surface shows these words;
+/// what a person or an agent reads is the [`crate::fact::Fact`] made from
+/// one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Holds,
@@ -58,62 +59,6 @@ impl Verdict {
             _ => return None,
         })
     }
-}
-
-/// The one word crag shows for a check, wherever it shows it — the prompt
-/// hook, the post-tool line, `recall`, `recall(check_id)`, the status block,
-/// `crag check` — and the word [`dated`] weighs. `verdict` is the latest
-/// reading's ([`verdict`]); `judged` whether the agent answers the check
-/// rather than crag reading it; `trusted` the check's stored trust.
-///
-/// * A `judged` check is shown by the agent's answer: `holds`, `violated`
-///   when the answer says it does not hold, `stale` when an answer that
-///   stated nothing changed, `unanswered` with no answer. Trust says nothing
-///   about it: crag never reads one.
-/// * Any other check crag has never seen hold is `unproven`, whatever its
-///   latest reading says: a stale or violated verdict from a reading crag
-///   has not established is not one crag is entitled to assert.
-/// * A trusted check is shown by its verdict.
-pub fn word(judged: bool, trusted: bool, verdict: Verdict) -> Verdict {
-    if judged {
-        return match verdict {
-            Verdict::Unproven | Verdict::Unanswered => Verdict::Unanswered,
-            v => v,
-        };
-    }
-    match verdict {
-        _ if !trusted => Verdict::Unproven,
-        Verdict::Unanswered => Verdict::Unproven,
-        v => v,
-    }
-}
-
-/// How many of a dated note's counted checks no longer hold, of how many.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Dated {
-    pub failing: usize,
-    pub counted: usize,
-}
-
-/// Whether a note is dated, from the [`word`] of each of its live checks:
-/// at least half of the counted ones are not `holds`. Every word counts but
-/// `unanswered` (nobody has said anything yet) and `not_here` (this device
-/// cannot look); `stale`, `violated` and `unproven` are failing. `None` when
-/// the note is not dated. Recall ranks a dated note lower and the prompt
-/// hook says so above it; both decide it here, from the same words.
-pub fn dated(words: impl IntoIterator<Item = Verdict>) -> Option<Dated> {
-    let (mut failing, mut counted) = (0, 0);
-    for w in words {
-        match w {
-            Verdict::Unanswered | Verdict::NotHere => {}
-            Verdict::Holds => counted += 1,
-            Verdict::Stale | Verdict::Violated | Verdict::Unproven => {
-                counted += 1;
-                failing += 1;
-            }
-        }
-    }
-    (failing > 0 && 2 * failing >= counted).then_some(Dated { failing, counted })
 }
 
 /// What a `judged` check's line says beside its claim: the agent's answer
@@ -272,86 +217,6 @@ pub struct Covers {
     /// What the statement says that the check does not read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<String>,
-}
-
-/// What a statement is called to an agent: the [`word`] of the check that
-/// verifies it, in the words a person reads. Eleven words became six here
-/// because an agent needs to know only whether to rely on it, correct it, or
-/// ask for more.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Label {
-    Verified,
-    /// Holds, and the check covers only part of the statement.
-    PartlyVerified,
-    /// Stale or violated: the statement no longer describes the world.
-    OutOfDate,
-    Unproven,
-    Unanswered,
-    NotHere,
-    /// Answered by the agent and holding then, but due again now: what the
-    /// check reads changed since, or the answer is older than it asks.
-    Due,
-}
-
-impl Label {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Label::Verified => "verified",
-            Label::PartlyVerified => "partly verified",
-            Label::OutOfDate => "out of date",
-            Label::Unproven => "unproven",
-            Label::Unanswered => "unanswered",
-            Label::NotHere => "not here",
-            Label::Due => "due",
-        }
-    }
-
-    /// Whether an unattended delivery may state it as true now.
-    pub fn holds(self) -> bool {
-        matches!(self, Label::Verified | Label::PartlyVerified)
-    }
-}
-
-/// The label of a check shown as `word`, with what its check covers.
-/// `PartlyVerified` only when `covers` says the check reads less than the
-/// statement says (`covers: "partial"`); a holding check whose coverage was
-/// never stated is `Verified`.
-pub fn label(word: Verdict, covers: Option<&Covers>) -> Label {
-    match word {
-        Verdict::Holds if covers.is_some_and(|c| !c.whole) => Label::PartlyVerified,
-        Verdict::Holds => Label::Verified,
-        Verdict::Stale | Verdict::Violated => Label::OutOfDate,
-        Verdict::Unproven => Label::Unproven,
-        Verdict::Unanswered => Label::Unanswered,
-        Verdict::NotHere => Label::NotHere,
-    }
-}
-
-/// What a whole note stands as, from its statements' labels and whether it
-/// is historical (names a tool that no longer exists, or a newer handoff
-/// replaced it, or most of its claims no longer hold):
-///
-/// * `historical`: whatever its checks say
-/// * `out of date`: at least one statement is
-/// * `verified`: at least one holds, every statement does
-/// * `partly verified`: some hold, others are unproven, unanswered or not
-///   readable here, or a holding check covers part of its statement
-/// * `unverified`: none holds (including a note with no checks at all)
-pub fn note_standing(labels: &[Label], historical: bool) -> &'static str {
-    if historical {
-        return "historical";
-    }
-    if labels.contains(&Label::OutOfDate) {
-        return "out of date";
-    }
-    let holding = labels.iter().filter(|l| l.holds()).count();
-    if holding == 0 {
-        "unverified"
-    } else if holding == labels.len() && !labels.contains(&Label::PartlyVerified) {
-        "verified"
-    } else {
-        "partly verified"
-    }
 }
 
 /// `n` and a noun, the noun plural unless `n` is one: `1 file`, `4 files`,
@@ -951,30 +816,6 @@ mod observed_tests {
     }
 
     #[test]
-    fn a_statement_is_labelled_by_its_word_and_a_note_by_its_statements() {
-        use Label::*;
-        assert_eq!(label(Verdict::Holds, None), Verified);
-        let part = Covers {
-            whole: false,
-            gap: Some("that the app loads it".into()),
-        };
-        assert_eq!(label(Verdict::Holds, Some(&part)), PartlyVerified);
-        assert_eq!(label(Verdict::Stale, None), OutOfDate);
-        assert_eq!(label(Verdict::Violated, None), OutOfDate);
-        assert_eq!(label(Verdict::Unproven, None).as_str(), "unproven");
-        assert_eq!(note_standing(&[Verified, Verified], false), "verified");
-        assert_eq!(
-            note_standing(&[Verified, Unproven], false),
-            "partly verified"
-        );
-        assert_eq!(note_standing(&[PartlyVerified], false), "partly verified");
-        assert_eq!(note_standing(&[Verified, OutOfDate], false), "out of date");
-        assert_eq!(note_standing(&[Unproven, Unanswered], false), "unverified");
-        assert_eq!(note_standing(&[], false), "unverified");
-        assert_eq!(note_standing(&[Verified], true), "historical");
-    }
-
-    #[test]
     fn a_count_is_a_number_and_a_real_plural() {
         assert_eq!(plural(1, "file"), "1 file");
         assert_eq!(plural(4, "file"), "4 files");
@@ -1276,45 +1117,6 @@ mod tests {
             verdict(k, &s, Some(&r), Some(State::Changed)),
             Verdict::Stale
         );
-    }
-
-    #[test]
-    fn a_note_is_dated_when_half_its_counted_words_are_not_holds() {
-        use Verdict::*;
-        let d = |failing, counted| Some(Dated { failing, counted });
-        assert_eq!(dated([Stale, Holds]), d(1, 2));
-        assert_eq!(dated([Stale, Holds, Holds]), None, "less than half");
-        assert_eq!(dated([Holds]), None, "nothing failing");
-        assert_eq!(dated([]), None);
-        // Unproven is failing: three checks crag never saw hold date their
-        // note, as every view of them calls them unproven.
-        assert_eq!(dated([Unproven, Unproven, Unproven]), d(3, 3));
-        assert_eq!(dated([Violated, Unproven, Holds]), d(2, 3));
-        // Not counted: nobody answered; this device cannot look.
-        assert_eq!(dated([Unanswered, NotHere, Holds]), None);
-        assert_eq!(dated([Unanswered, NotHere, Stale, Holds]), d(1, 2));
-    }
-
-    #[test]
-    fn the_word_reads_kind_then_trust_then_verdict() {
-        use Verdict::*;
-        let (judged, path) = (true, false);
-        // A judged check: the agent's answer, whatever the trust column says.
-        for trusted in [true, false] {
-            assert_eq!(word(judged, trusted, Holds), Holds);
-            assert_eq!(word(judged, trusted, Violated), Violated);
-            assert_eq!(word(judged, trusted, Stale), Stale);
-            assert_eq!(word(judged, trusted, Unanswered), Unanswered);
-            assert_eq!(word(judged, trusted, Unproven), Unanswered);
-        }
-        // A check crag reads and never saw hold: unproven, whatever it read.
-        for v in [Holds, Stale, Violated, Unproven, NotHere] {
-            assert_eq!(word(path, false, v), Unproven, "{v:?}");
-        }
-        // A trusted one: its verdict.
-        for v in [Holds, Stale, Violated, Unproven, NotHere] {
-            assert_eq!(word(path, true, v), v);
-        }
     }
 
     #[test]

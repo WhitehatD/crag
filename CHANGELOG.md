@@ -5,6 +5,27 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased: crag 1.0
+
+- **One fact vocabulary.** What a person or an agent reads about a statement
+  is one of five facts: `VIOLATED`, `CHANGED`, `ANSWER`, `HOLDS`, `UNKNOWN`
+  (with why: never seen to hold, cannot look from here, not read yet). It is
+  decided in one place, `crag-core/src/fact.rs`, and every surface renders it:
+  the prompt block, the post-tool line, every MCP reply, the status block,
+  `crag check`. The labels `OUT OF DATE`, `VERIFIED`, `PARTLY VERIFIED`,
+  `DUE AGAIN`, `UNVERIFIED` and the internal `word`, `dated` and note
+  standing are gone. crag says what it saw and never concludes that a
+  statement is false: a reading that no longer finds what a statement names
+  is `CHANGED`, the agent's to judge.
+- A note is summarised by counts per fact (`2 changed · 6 hold`), never by a
+  verdict of its own. Recall replies carry `facts` in place of `standing`,
+  and each statement `fact` (and `unknown`) in place of `verdict`.
+- A check crag has never seen hold no longer counts against its note in
+  ranking: crag draws nothing from a reading it has not established.
+- An unanswered question is not put in the prompt block; it is asked where
+  the agent works on what it reads. An answer that is due again still is.
+- docs/DESIGN-1.0.md: the architecture this release builds to.
+
 ## [25.0.0] - Unreleased
 
 crag is one Rust binary. It keeps, beside every claim an agent can check

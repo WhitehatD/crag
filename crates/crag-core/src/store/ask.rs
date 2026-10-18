@@ -255,10 +255,15 @@ pub struct Standing {
     pub check_id: i64,
     pub label: String,
     pub kind: &'static str,
-    /// The word crag shows for the check ([`crate::verdict::word`]) —
-    /// `holds`, `stale`, `violated`, `unproven`, `unanswered` or `not_here` —
-    /// of the latest reading shown and the check's trust.
-    pub verdict: &'static str,
+    /// What crag says of the statement ([`crate::fact::Fact::of`]), from the
+    /// latest reading shown, the check's trust and, for an answer the agent
+    /// gave, whether it is due again.
+    #[serde(serialize_with = "fact_str")]
+    pub fact: crate::fact::Fact,
+    /// Why the fact is `not read`, when it is: `never held`, `cannot look
+    /// here` or `not read yet`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<&'static str>,
     /// The latest reading's outcome — `found`, `missing`, `unreachable` —
     /// or `None` when nothing has been read or answered.
     pub outcome: Option<&'static str>,
@@ -315,20 +320,8 @@ pub struct Standing {
     pub due: Option<String>,
 }
 
-impl Standing {
-    /// What the statement is called to an agent ([`crate::verdict::label`]):
-    /// `due` for an answer the agent gave that is due again, else by its
-    /// word and coverage.
-    pub fn label(&self) -> crate::verdict::Label {
-        if self.due.is_some() {
-            return crate::verdict::Label::Due;
-        }
-        crate::verdict::label(
-            crate::verdict::Verdict::parse(self.verdict)
-                .unwrap_or(crate::verdict::Verdict::Unproven),
-            self.covers.as_ref(),
-        )
-    }
+fn fact_str<S: serde::Serializer>(f: &crate::fact::Fact, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(f.as_str())
 }
 
 /// A commit a claim stopped holding across.
@@ -643,6 +636,7 @@ fn standing_of(
                 crate::read::reads_fp::now_unix(),
             )
         });
+    let due_now = due.is_some();
     let (outcome, state, reply, ran_at, found, holds) = match latest {
         Some(l) => (
             Some(l.outcome.as_str()),
@@ -672,7 +666,15 @@ fn standing_of(
         whereabouts,
         covers: covers_of(check),
         due,
-        verdict: crate::verdict::word(!check.kind.is_readable(), trusted, verdict).as_str(),
+        fact: crate::fact::Fact::of(
+            !check.kind.is_readable(),
+            check.spec.expect() == crate::spec::Expect::Absent,
+            trusted,
+            verdict,
+            due_now,
+        ),
+        unknown: crate::fact::Unknown::of(!check.kind.is_readable(), trusted, verdict)
+            .map(crate::fact::Unknown::as_str),
         outcome,
         state,
         reply: reply.map(|r| {
@@ -805,7 +807,7 @@ mod tests {
         crate::attach(&conn, id, &draft(&bed, "says loopback"), &no_roots, None).unwrap();
         drop(conn);
         let first = ask_all(&bed, id);
-        assert_eq!(first[0].verdict, "holds");
+        assert_eq!(first[0].fact.as_str(), "holds");
         assert!(!first[0].late, "read just now");
         assert!(
             first[0].observed.ends_with(" contains \"loopback\"."),
@@ -830,7 +832,11 @@ mod tests {
             Some(std::time::Instant::now()),
         )
         .unwrap();
-        assert_eq!(spent[0].verdict, "holds", "the last reading, not a new one");
+        assert_eq!(
+            spent[0].fact.as_str(),
+            "holds",
+            "the last reading, not a new one"
+        );
         assert!(spent[0].late);
         assert_eq!(
             spent[0].ran_at, first[0].ran_at,
@@ -879,7 +885,7 @@ mod tests {
         let first = ask_all(&bed, id);
         assert_eq!(first.len(), 1);
         assert_eq!(
-            (first[0].state, first[0].outcome, first[0].verdict),
+            (first[0].state, first[0].outcome, first[0].fact.as_str()),
             (Some("first"), Some("found"), "holds"),
             "the first delivery is the first reading"
         );
@@ -897,15 +903,15 @@ mod tests {
         // of absence — the file itself not existing — and conflating the two
         // would report an edit as a disappearance.
         assert_eq!(
-            (after[0].state, after[0].outcome, after[0].verdict),
-            (Some("changed"), Some("found"), "stale")
+            (after[0].state, after[0].outcome, after[0].fact.as_str()),
+            (Some("changed"), Some("found"), "changed")
         );
 
         std::fs::remove_file(&bed.file).unwrap();
         let gone = ask_all(&bed, id);
         assert_eq!(
-            (gone[0].state, gone[0].outcome, gone[0].verdict),
-            (Some("changed"), Some("missing"), "stale"),
+            (gone[0].state, gone[0].outcome, gone[0].fact.as_str()),
+            (Some("changed"), Some("missing"), "changed"),
             "now it is actually absent"
         );
 
@@ -975,7 +981,7 @@ mod tests {
         };
         let held = deliver();
         assert_eq!(
-            (held.verdict, held.since, held.cause),
+            (held.fact.as_str(), held.since, held.cause),
             ("holds", None, None)
         );
 
@@ -988,7 +994,10 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(1100));
 
         let stale = deliver();
-        assert_eq!((stale.verdict, stale.outcome), ("stale", Some("missing")));
+        assert_eq!(
+            (stale.fact.as_str(), stale.outcome),
+            ("changed", Some("missing"))
+        );
         assert_eq!(
             stale.since.as_deref(),
             stale.ran_at.as_deref().map(|t| &t[..10]),
@@ -1086,9 +1095,9 @@ mod tests {
             (
                 delivered[0].outcome,
                 delivered[0].state,
-                delivered[0].verdict
+                delivered[0].fact.as_str()
             ),
-            (None, None, "unproven")
+            (None, None, "unknown")
         );
         assert_eq!(delivered[0].reply, None);
 
@@ -1226,8 +1235,8 @@ mod tests {
         assert_eq!(got[0].kind, "judged");
         assert_eq!(got[0].command.as_deref(), Some("cargo test"));
         assert_eq!(
-            (got[0].outcome, got[0].state, got[0].verdict),
-            (None, None, "unanswered"),
+            (got[0].outcome, got[0].state, got[0].fact.as_str()),
+            (None, None, "answer"),
             "never answered: no reading at all"
         );
         assert!(got[0].reply.is_none());

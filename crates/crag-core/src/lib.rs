@@ -16,6 +16,7 @@
 
 // What a check asks, the text it belongs to, what one read produced, and
 // whether the claim holds of it.
+pub mod fact;
 pub mod reply;
 pub mod source;
 pub mod spec;

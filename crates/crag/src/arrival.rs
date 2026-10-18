@@ -405,7 +405,7 @@ pub fn first_prompt(
                     "check_id": a.check_id,
                     "label": a.label,
                     "claim": crag_core::verdict::statement_text(check),
-                    "verdict": a.verdict.as_str(),
+                    "fact": crag_core::fact::Fact::Violated.as_str(),
                     "reason": a.reason,
                     "source": source_label(&store, a.source_id),
                 })
@@ -622,7 +622,7 @@ mod tests {
         assert_eq!(answer_quiet_sessions(&engine).unwrap(), 1);
         assert_eq!(results(&db, check), 1, "answered while nobody asked");
         let explained = post(&app, "/recall", serde_json::json!({ "check_id": check })).await;
-        assert_eq!(explained["word"], "violated", "{explained}");
+        assert_eq!(explained["fact"], "violated", "{explained}");
         // Answered once: the mark keeps it from being read again.
         assert_eq!(answer_quiet_sessions(&engine).unwrap(), 0);
 
@@ -710,7 +710,7 @@ mod tests {
             head(&repo)
         );
         let explained = post(&app, "/recall", serde_json::json!({ "check_id": tool })).await;
-        assert_eq!(explained["word"], "stale", "{explained}");
+        assert_eq!(explained["fact"], "changed", "{explained}");
     }
 
     #[tokio::test]

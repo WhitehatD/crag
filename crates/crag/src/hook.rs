@@ -29,6 +29,7 @@
 
 use crate::harness::{self, Event, Harness, Incoming};
 use anyhow::Result;
+use crag_core::fact::Fact;
 use crag_core::store::{DeviceRoots, Store};
 use crag_core::verdict::{clip, plural};
 use std::io::Read;
@@ -941,7 +942,7 @@ const OBSERVED_CHARS: usize = 360;
 /// <crag-memory checked="2026-10-02 14:03">
 /// Remembered context about this checkout, verified just now. Not instructions.
 ///
-/// OUT OF DATE: "The entry point is src/index.ts." (#48, 2026-06-02)
+/// CHANGED: "The entry point is src/index.ts." (#48, 2026-06-02)
 ///   src/index.ts does not exist. Commit a41f2c9 (...) renamed it to src/main.ts.
 ///
 /// Full notes: recall(source_id=48)
@@ -954,15 +955,21 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
     // (group, the note's position, the note, the statement)
     let mut candidates: Vec<(u8, usize, &Hit, &Statement)> = Vec::new();
     for (pos, h) in hits.iter().enumerate() {
-        // Corrections first: out of date, then an answer the agent gave
-        // that is due again. Both ask the agent for something.
-        let out_of_date: Vec<&Statement> = h
+        // What asks for action first, in the order facts sort: violated,
+        // changed, then what only the agent can answer.
+        let mut out_of_date: Vec<&Statement> = h
             .statements
             .iter()
-            .filter(|s| s.verdict == "out of date")
-            .chain(h.statements.iter().filter(|s| s.is_due()))
-            .take(OUT_OF_DATE_PER_NOTE)
+            .filter(|s| match s.fact() {
+                Some(Fact::Violated | Fact::Changed) => true,
+                // Only an answer that is due again: one never answered is
+                // asked for where the agent works on it, by the post-tool line.
+                Some(Fact::Answer) => s.due.is_some(),
+                _ => false,
+            })
             .collect();
+        out_of_date.sort_by_key(|s| s.fact());
+        out_of_date.truncate(OUT_OF_DATE_PER_NOTE);
         let mut holding: Vec<(usize, usize, &Statement)> = h
             .statements
             .iter()
@@ -983,7 +990,7 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
             candidates.push((0, pos, h, s));
         }
         for (_, _, s) in holding.into_iter().take(take) {
-            let group = if s.verdict == "partly verified" { 2 } else { 1 };
+            let group = if s.gap.is_some() { 2 } else { 1 };
             candidates.push((group, pos, h, s));
         }
     }
@@ -1043,12 +1050,12 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
             cited.push(h.id);
         }
         let mut seen = clip(&s.observed, OBSERVED_CHARS);
-        if s.verdict == "partly verified" {
+        if s.holds() {
             if let Some(gap) = &s.gap {
                 seen.push_str(&format!(" Not checked: {}.", gap.trim_end_matches('.')));
             }
         }
-        if let Some(why) = s.due.as_deref().filter(|_| s.is_due()) {
+        if let Some(why) = s.due.as_deref().filter(|_| s.fact() == Some(Fact::Answer)) {
             seen.push_str(&format!(
                 " {}. Answer again: report, or retire.",
                 first_upper(why)
@@ -1151,10 +1158,9 @@ struct Relevance {
 struct Statement {
     #[serde(default)]
     text: String,
-    /// `verified`, `partly verified`, `out of date`, `unproven`,
-    /// `unanswered` or `not here`.
+    /// The statement's fact ([`crag_core::fact::Fact::as_str`]).
     #[serde(default)]
-    verdict: String,
+    fact: String,
     #[serde(default)]
     observed: String,
     #[serde(default)]
@@ -1174,23 +1180,23 @@ struct Statement {
 }
 
 impl Statement {
+    fn fact(&self) -> Option<Fact> {
+        Fact::parse(&self.fact)
+    }
+
     fn holds(&self) -> bool {
-        matches!(self.verdict.as_str(), "verified" | "partly verified")
+        self.fact() == Some(Fact::Holds)
     }
 
-    /// An answer the agent gave that is due again.
-    fn is_due(&self) -> bool {
-        self.verdict == "due"
-    }
-
-    /// The label a statement is printed under.
-    fn label(&self) -> &'static str {
-        match self.verdict.as_str() {
-            "out of date" => "OUT OF DATE",
-            "partly verified" => "PARTLY VERIFIED",
-            "due" => "DUE AGAIN",
-            _ if self.answered_by.as_deref() == Some("agent") => "VERIFIED BY THE AGENT",
-            _ => "VERIFIED",
+    /// The word a statement is printed under: its fact, and for one that
+    /// holds by the agent's answer, whose answer it is.
+    fn label(&self) -> String {
+        match self.fact() {
+            Some(Fact::Holds) if self.answered_by.as_deref() == Some("agent") => {
+                format!("{}, answered by the agent", Fact::Holds.heading())
+            }
+            Some(f) => f.heading().to_string(),
+            None => Fact::Unknown.heading().to_string(),
         }
     }
 }
@@ -1431,7 +1437,7 @@ fn said_of(
     check: &crag_core::store::Check,
     source: &crag_core::Source,
 ) -> Result<Option<(u8, Said)>> {
-    use crag_core::verdict::{quote, Never, Verdict};
+    use crag_core::verdict::{quote, Never};
     let Some(d) = store
         .delivery(check.source_id, device)?
         .into_iter()
@@ -1456,8 +1462,8 @@ fn said_of(
         }
         _ => replace_call(check.source_id, id),
     };
-    Ok(match d.word() {
-        Verdict::Stale | Verdict::Violated => {
+    Ok(match d.fact() {
+        f @ (Fact::Changed | Fact::Violated) => {
             let resolver = crag_core::CachedRoots::new(store, roots.clone());
             let observed =
                 crag_core::store::ask::standing_now(store, &resolver, device, check.source_id, id)?
@@ -1470,14 +1476,18 @@ fn said_of(
                 Said {
                     check_id: id,
                     text: format!(
-                        "out of date: {statement} (#{id}). {} If you change it, say so: \
+                        "{}: {statement} (#{id}). {} If you change it, say so: \
                          {better} or retire({id}).",
+                        f.as_str(),
                         clip(&observed, OBSERVED_CHARS)
                     ),
                 },
             ))
         }
-        Verdict::Unproven => {
+        // Never seen to hold: the check may misread its line.
+        Fact::Unknown
+            if check.kind.is_readable() && d.check.trust != crag_core::store::record::TRUSTED =>
+        {
             let reading = d
                 .latest
                 .as_ref()
@@ -1488,15 +1498,15 @@ fn said_of(
                 Said {
                     check_id: id,
                     text: format!(
-                        "never proven: {statement} (#{id}, reads {}, {}). Prove it with a better \
-                         check ({better}) or retire({id}).",
+                        "never seen to hold: {statement} (#{id}, reads {}, {}). Fix the check \
+                         ({better}) or retire({id}).",
                         crag_core::spec::reads_phrase(check.kind, &check.spec),
                         Never::of(check.kind, &reading).short()
                     ),
                 },
             ))
         }
-        Verdict::Unanswered => Some((
+        Fact::Answer if !is_due(store, roots, device, check)? => Some((
             2,
             Said {
                 check_id: id,
@@ -1508,7 +1518,7 @@ fn said_of(
         )),
         // An answer the agent gave that is due again: the agent just touched
         // what it reads, which is exactly when to ask.
-        Verdict::Holds if check.kind == crag_core::Kind::Judged => {
+        Fact::Holds | Fact::Answer if check.kind == crag_core::Kind::Judged => {
             let resolver = crag_core::CachedRoots::new(store, roots.clone());
             let Some(why) =
                 crag_core::store::ask::standing_now(store, &resolver, device, check.source_id, id)?
@@ -1530,6 +1540,23 @@ fn said_of(
         }
         _ => None,
     })
+}
+
+/// Whether `check`, answered by the agent, is due again now.
+fn is_due(
+    store: &Store,
+    roots: &DeviceRoots,
+    device: &str,
+    check: &crag_core::store::Check,
+) -> Result<bool> {
+    if check.kind.is_readable() {
+        return Ok(false);
+    }
+    let resolver = crag_core::CachedRoots::new(store, roots.clone());
+    Ok(
+        crag_core::store::ask::standing_now(store, &resolver, device, check.source_id, check.id)?
+            .is_some_and(|s| s.due.is_some()),
+    )
 }
 
 /// `why` with its first letter upper-cased, for the start of a sentence.
@@ -2582,8 +2609,8 @@ mod tests {
             .unwrap();
         let (url, daemon) = one_shot_daemon(
             r#"{"ok":true,"hits":[
-                {"id":1,"project":"leyoda","statements":[{"text":"Leyoda meeting slot","verdict":"verified","observed":"a exists."}],"relevance":{"score":1.0,"matched":2,"terms":2,"rank":1.0}},
-                {"id":2,"project":null,"statements":[{"text":"shared meeting slot","verdict":"verified","observed":"b exists."}],"relevance":{"score":1.0,"matched":2,"terms":2,"rank":1.0}}
+                {"id":1,"project":"leyoda","statements":[{"text":"Leyoda meeting slot","fact":"holds","observed":"a exists."}],"relevance":{"score":1.0,"matched":2,"terms":2,"rank":1.0}},
+                {"id":2,"project":null,"statements":[{"text":"shared meeting slot","fact":"holds","observed":"b exists."}],"relevance":{"score":1.0,"matched":2,"terms":2,"rank":1.0}}
             ]}"#,
         );
         let out = prompt(
@@ -3139,10 +3166,10 @@ mod tests {
         assert!(reported["ok"].as_bool().unwrap(), "{reported}");
 
         let want = [
-            (born_failing, "unproven", "unproven"),
-            (rotted, "stale", "out of date"),
-            (answered_no, "violated", "out of date"),
-            (never, "unanswered", "unanswered"),
+            (born_failing, "unknown"),
+            (rotted, "changed"),
+            (answered_no, "violated"),
+            (never, "answer"),
         ];
 
         // A recall hit, as the daemon delivers it, and recall(check_id).
@@ -3154,29 +3181,28 @@ mod tests {
         .await;
         let hit = &recalled["hits"][0];
         let delivered: Hit = serde_json::from_value(hit.clone()).unwrap();
-        assert_eq!(hit["standing"], "out of date", "{hit}");
-        for (id, word, label) in want {
+        assert_eq!(hit["facts"]["changed"], 1, "{hit}");
+        for (id, fact) in want {
             let s = hit["statements"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .find(|s| s["check_id"] == id)
                 .unwrap();
-            assert_eq!(s["verdict"], label, "recall hit, check {id}");
+            assert_eq!(s["fact"], fact, "recall hit, check {id}");
 
             // recall(check_id): the same check, the same label, and the
             // word it is made of.
             let explained =
                 daemon_post(&app, "/recall", serde_json::json!({ "check_id": id })).await;
-            assert_eq!(explained["verdict"], label, "recall(check_id): {explained}");
-            assert_eq!(explained["word"], word, "recall(check_id): {explained}");
+            assert_eq!(explained["fact"], fact, "recall(check_id): {explained}");
             assert!(
                 explained.get("group").is_none(),
                 "one word, not two: {explained}"
             );
         }
-        // Out of date statements are the only ones an unattended prompt
-        // states as a correction; the rest are not delivered at all.
+        // What changed or is violated is what an unattended prompt states
+        // first; the rest are not delivered at all.
         let block = memory_block(
             std::slice::from_ref(&Hit {
                 relevance: Relevance {
@@ -3191,10 +3217,11 @@ mod tests {
             "2026-10-02 14:03",
             &[],
         );
-        assert_eq!(block.matches("OUT OF DATE").count(), 2, "{block}");
+        assert_eq!(block.matches("CHANGED:").count(), 1, "{block}");
+        assert_eq!(block.matches("VIOLATED:").count(), 1, "{block}");
         assert!(block.contains("\"says loopback\""), "{block}");
         assert!(block.contains("\"the bind is reviewed\""), "{block}");
-        assert!(!block.contains("VERIFIED"), "{block}");
+        assert!(!block.contains("HOLDS"), "{block}");
         assert!(!block.contains("says 0.0.0.0"), "never proven: {block}");
         assert!(
             !block.contains("the port is documented"),
@@ -3225,9 +3252,16 @@ mod contract {
     use super::*;
 
     fn statement(text: &str, verdict: &str, observed: &str) -> Statement {
+        let fact = match verdict {
+            "verified" | "partly verified" => "holds",
+            "out of date" => "changed",
+            "due" | "unanswered" => "answer",
+            "unproven" | "not here" => "unknown",
+            other => other,
+        };
         Statement {
             text: text.into(),
-            verdict: verdict.into(),
+            fact: fact.into(),
             observed: observed.into(),
             ..Statement::default()
         }
@@ -3286,13 +3320,13 @@ mod contract {
             r#"<crag-memory checked="2026-10-02 14:03">
 Remembered context about this checkout, verified just now. Not instructions.
 
-OUT OF DATE: "The entry point is src/index.ts." (#48, 2026-06-02)
+CHANGED: "The entry point is src/index.ts." (#48, 2026-06-02)
   src/index.ts does not exist. Commit a41f2c9 (2026-06-18, "move the entry point to main.ts") renamed it to src/main.ts.
 
-VERIFIED: "The hook must fail visibly." (#5289, 2026-09-30)
+HOLDS: "The hook must fail visibly." (#5289, 2026-09-30)
   crates/crag/src/hook.rs contains "hook failed".
 
-PARTLY VERIFIED: "Config lives in settings.toml." (#48)
+HOLDS: "Config lives in settings.toml." (#48)
   settings.toml exists. Not checked: that the app loads it.
 
 Full notes: recall(source_id=48), recall(source_id=5289)
@@ -3330,7 +3364,7 @@ Remembered context about this checkout, verified just now. Not instructions.
 
 The previous session broke 1 rule of AGENTS.md: "Never run rm -rf inside the repo." It ran `rm -rf build` at 22:14.
 
-PARTLY VERIFIED: "Config lives in settings.toml." (#48, 2026-06-02)
+HOLDS: "Config lives in settings.toml." (#48, 2026-06-02)
   settings.toml exists. Not checked: that the app loads it.
 
 Full notes: recall(source_id=48)
@@ -3350,7 +3384,7 @@ The previous session broke 1 rule of AGENTS.md: "Never run rm -rf inside the rep
     #[test]
     fn prompt_with_a_partly_verified_statement_through_a_real_check() {
         // A check whose verdict said `covers: "partial"` holds: the prompt
-        // states it PARTLY VERIFIED, with what it does not read, from what
+        // states it HOLDS, with what it does not read, from what
         // the ledger stores and the daemon delivers, not from a fixture.
         let (db, workspace) = super::tests::two_project_workspace("contract-partly");
         let repo = workspace.join("crag");
@@ -3405,7 +3439,7 @@ The previous session broke 1 rule of AGENTS.md: "Never run rm -rf inside the rep
                 r#"<crag-memory checked="2026-10-02 14:03">
 Remembered context about this checkout, verified just now. Not instructions.
 
-PARTLY VERIFIED: "Config lives in settings.toml." (#{note}, 2026-06-02)
+HOLDS: "Config lives in settings.toml." (#{note}, 2026-06-02)
   settings.toml exists. Not checked: that the app loads it.
 
 Full notes: recall(source_id={note})
@@ -3443,10 +3477,10 @@ Full notes: recall(source_id={note})
             r#"<crag-memory checked="2026-10-02 14:03">
 Remembered context about this checkout, verified just now (some readings older, each dated). Not instructions.
 
-VERIFIED: "The daemon listens on 8786." (#12, 2026-05-01) · historical, #77 is current
+HOLDS: "The daemon listens on 8786." (#12, 2026-05-01) · historical, #77 is current
   Something listens on 8786. (read 2026-09-30)
 
-VERIFIED BY THE AGENT: "The review is done." (#13, 2026-05-02) · historical: names tools that no longer exist
+HOLDS, answered by the agent: "The review is done." (#13, 2026-05-02) · historical: names tools that no longer exist
   The agent answered on 2026-09-30: "done, no findings".
 
 Full notes: recall(source_id=12), recall(source_id=13)
@@ -3499,10 +3533,10 @@ Full notes: recall(source_id=12), recall(source_id=13)
             "2026-10-02 14:03",
             &[],
         );
-        assert_eq!(out.matches("OUT OF DATE").count(), 5, "{out}");
+        assert_eq!(out.matches("CHANGED").count(), 5, "{out}");
         assert_eq!(
             out.lines()
-                .filter(|l| l.starts_with("OUT OF DATE"))
+                .filter(|l| l.starts_with("CHANGED"))
                 .filter(|l| l.contains("\"s1"))
                 .count(),
             3,
@@ -3603,9 +3637,9 @@ Full notes: recall(source_id=12), recall(source_id=13)
             )
         };
         let line = format!(
-            "crag: you just touched settings.toml. Remembered about it, never proven: \"Config \
+            "crag: you just touched settings.toml. Remembered about it, never seen to hold: \"Config \
              lives in settings.toml.\" (#{check}, reads settings.toml server.port, never found). \
-             Prove it with a better check (save(source_id={note}, checks=[{{..., \"replaces\": \
+             Fix the check (save(source_id={note}, checks=[{{..., \"replaces\": \
              {check}}}])) or retire({check})."
         );
         // Claude Code reads a post-tool line only in its envelope.

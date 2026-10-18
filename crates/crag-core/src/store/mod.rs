@@ -118,16 +118,19 @@ pub struct Delivery {
 }
 
 impl Delivery {
-    /// The word crag shows for this check ([`crate::verdict::word`]), from
-    /// its latest reading in the lane it is shown from and its trust.
-    pub fn word(&self) -> crate::verdict::Verdict {
+    /// What crag says of this check ([`crate::fact::Fact::of`]), from its
+    /// latest reading in the lane it is shown from and its trust. Whether an
+    /// answer the agent gave is due again is not read here: a holding answer
+    /// is `holds`, and the caller that needs it asks [`crate::read::reads_fp::due`].
+    pub fn fact(&self) -> crate::fact::Fact {
         let latest = self.latest.as_ref().map(|l| PreviousResult {
             outcome: l.outcome,
             reply: l.reply.clone(),
             holds: l.holds,
         });
-        crate::verdict::word(
+        crate::fact::Fact::of(
             !self.check.kind.is_readable(),
+            self.check.spec.expect() == crate::spec::Expect::Absent,
             self.check.trust == record::TRUSTED,
             crate::verdict::verdict(
                 self.check.kind,
@@ -135,6 +138,7 @@ impl Delivery {
                 latest.as_ref(),
                 self.latest.as_ref().and_then(|l| l.state),
             ),
+            false,
         )
     }
 }

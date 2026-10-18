@@ -891,17 +891,16 @@ async fn save(
     .into_response()
 }
 
-/// Record the birth reading of a check just admitted, and return the word it
-/// is shown as ([`crag_core::verdict::word`]) with — when that is not
-/// `holds` — its `born_failing` entry:
-/// `{check_id, claim, verdict, found, exits}`.
+/// Record the birth reading of a check just admitted, and return the fact it
+/// is shown as ([`crag_core::fact::Fact::of`]) with, when that is not
+/// `holds`, its `born_failing` entry: `{check_id, claim, fact, found, exits}`.
 fn birth_record(
     app: &Engine,
     session: &Session,
     origin: crag_core::Origin,
     check: &crag_core::store::Check,
     reading: &crag_core::CheckResult,
-) -> (crag_core::reply::Verdict, Option<serde_json::Value>) {
+) -> (crag_core::fact::Fact, Option<serde_json::Value>) {
     let recorded = {
         let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
         crag_core::store::ask::record(&conn, &app.device, check, reading, session).ok()
@@ -911,11 +910,12 @@ fn birth_record(
         reply: reading.reply.clone(),
         holds: None,
     };
-    // The word every other view shows for this check: a check that did not
-    // hold at birth was never seen to hold, so it is `unproven` unless it is
+    // The fact every other view shows for this check: a check that did not
+    // hold at birth was never seen to hold, so it is `unknown` unless it is
     // trusted at birth (a prohibition).
-    let verdict = crag_core::verdict::word(
+    let fact = crag_core::fact::Fact::of(
         !check.kind.is_readable(),
+        check.spec.expect() == crag_core::spec::Expect::Absent,
         recorded
             .as_ref()
             .map_or(check.trust == crag_core::store::record::TRUSTED, |r| {
@@ -927,17 +927,18 @@ fn birth_record(
             Some(&latest),
             recorded.as_ref().map(|r| r.state),
         ),
+        false,
     );
-    let failing = (verdict != crag_core::reply::Verdict::Holds).then(|| {
+    let failing = (fact != crag_core::fact::Fact::Holds).then(|| {
         serde_json::json!({
             "check_id": check.id,
             "claim": check.asks,
-            "verdict": verdict.as_str(),
+            "fact": fact.as_str(),
             "found": reading.gist(check.kind, &check.spec),
             "exits": born_failing_exits(origin, check.source_id, check.id),
         })
     });
-    (verdict, failing)
+    (fact, failing)
 }
 
 /// The ways out of a check that did not hold at birth: fix the check, say
@@ -1113,15 +1114,10 @@ async fn recall(
                 (last_standings(&store, &resolver, &app.device, h.id), false)
             }
         };
-        // `dated` is said from the words its checks are delivered with, so
+        // `dated` is said from the facts its checks are delivered with, so
         // the hit and its checks never disagree; recall ranked it by the
         // same rule over the readings it had before this refresh.
-        let dated = crag_core::verdict::dated(
-            standings
-                .iter()
-                .filter_map(|c| crag_core::reply::Verdict::parse(c.verdict)),
-        )
-        .is_some();
+        let dated = crag_core::fact::Summary::of(standings.iter().map(|c| c.fact)).mostly_changed();
         let (mut hit, rank) = hit_json(&store, h, &standings, dated);
         if !refreshed {
             hit["refresh_failed"] = serde_json::json!(true);
@@ -1184,13 +1180,15 @@ const REREAD_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 /// One statement as `recall` states it: the words of the claim, what it
 /// stands as, and what was seen of it just now.
 fn statement_json(s: &crag_core::store::ask::Standing) -> serde_json::Value {
-    let label = s.label();
     let mut v = serde_json::json!({
         "text": s.statement,
-        "verdict": label.as_str(),
+        "fact": s.fact.as_str(),
         "observed": s.observed,
         "check_id": s.check_id,
     });
+    if let Some(why) = s.unknown {
+        v["unknown"] = serde_json::json!(why);
+    }
     if let Some(c) = &s.covers {
         v["covers"] = serde_json::json!(if c.whole { "whole" } else { "part" });
         if let Some(gap) = &c.gap {
@@ -1224,21 +1222,24 @@ fn historical_of(h: &crag_core::Hit) -> Option<&'static str> {
     crag_core::recall::retired_tool_named(&h.content).map(|_| "names tools that no longer exist")
 }
 
-/// One recall hit: the note's standing, its statements, and the first of its
-/// story, never the whole of it, which `recall(source_id=N)` returns. The
-/// second value is its rank: the hit's score, halved for being dated or
-/// superseded, and again for being unverified.
+/// One recall hit: how many of its statements have each fact, its
+/// statements, and the first of its story, never the whole of it, which
+/// `recall(source_id=N)` returns. The second value is its rank: the hit's
+/// score, halved for being dated or superseded, and again when none of its
+/// statements holds.
 fn hit_json(
     store: &Store,
     h: &crag_core::Hit,
     standings: &[crag_core::store::ask::Standing],
     dated: bool,
 ) -> (serde_json::Value, f64) {
-    use crag_core::verdict::{note_standing, Label};
-    let labels: Vec<Label> = standings.iter().map(|s| s.label()).collect();
+    let summary = crag_core::fact::Summary::of(standings.iter().map(|s| s.fact));
     let historical = historical_of(h);
-    let standing = note_standing(&labels, historical.is_some());
-    let unverified = if standing == "unverified" { 0.5 } else { 1.0 };
+    let unverified = if summary.count(crag_core::fact::Fact::Holds) == 0 {
+        0.5
+    } else {
+        1.0
+    };
     let rank = h.fused.unwrap_or(h.score)
         * crag_core::recall::demotion(dated, h.superseded_by_newer)
         * unverified;
@@ -1248,7 +1249,7 @@ fn hit_json(
         "project": h.project,
         "type": h.note_type,
         "saved": h.created_at.as_deref().map(crag_core::clock::date),
-        "standing": standing,
+        "facts": summary.json(),
         "statements": standings.iter().map(statement_json).collect::<Vec<_>>(),
         "story": story,
         "chars": h.content.chars().count(),
@@ -1279,7 +1280,6 @@ const STORY_CHARS: usize = 300;
 /// every statement as a hit carries it, the coverage of its lines) or, for
 /// an instruction file's source, its path and statements, never the file.
 fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::response::Response {
-    use crag_core::verdict::{note_standing, Label};
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
@@ -1302,7 +1302,7 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
         Some(until),
     )
     .unwrap_or_default();
-    let labels: Vec<Label> = standings.iter().map(|s| s.label()).collect();
+    let summary = crag_core::fact::Summary::of(standings.iter().map(|s| s.fact));
     let (tags, created, updated, superseded_by): (
         Option<String>,
         Option<String>,
@@ -1332,7 +1332,7 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
         "origin": source.origin.as_str(),
         "project": source.project,
         "type": source.note_type,
-        "standing": note_standing(&labels, historical.is_some()),
+        "facts": summary.json(),
         "saved": created.as_deref().map(crag_core::clock::date),
         "updated": updated.as_deref().map(crag_core::clock::date),
         "checked": crag_core::clock::now_minute(),
@@ -1474,18 +1474,24 @@ async fn report(
     // What the answer was taken against: the content under the check's
     // declared reads, now. A later delivery compares against it to say the
     // question is due again (THE-LOOP §2, `judged`).
-    let reads_fp = {
+    let (reads_fp, absent) = {
         let store = Store::open_readonly(&app.db).ok();
         let roots = DeviceRoots::load(app.roots.as_deref());
-        store.as_ref().and_then(|store| {
-            let check = store.check(body.check_id).ok().flatten()?;
-            let root = crag_core::source::head(store.conn(), check.source_id)
-                .ok()
-                .flatten()
-                .and_then(|s| s.project)
-                .and_then(|p| roots.resolve(store, &p));
-            crag_core::read::reads_fp::fingerprint(root.as_deref(), &check.reads())
-        })
+        store
+            .as_ref()
+            .and_then(|store| {
+                let check = store.check(body.check_id).ok().flatten()?;
+                let root = crag_core::source::head(store.conn(), check.source_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.project)
+                    .and_then(|p| roots.resolve(store, &p));
+                Some((
+                    crag_core::read::reads_fp::fingerprint(root.as_deref(), &check.reads()),
+                    check.spec.expect() == crag_core::spec::Expect::Absent,
+                ))
+            })
+            .unwrap_or((None, false))
     };
 
     match crag_core::record_result(
@@ -1504,7 +1510,8 @@ async fn report(
     ) {
         Ok(r) => Json(serde_json::json!({
             "ok": true, "check_id": r.check_id, "lane_id": r.lane_id,
-            "seq": r.seq, "verdict": r.verdict.as_str(),
+            "seq": r.seq,
+            "fact": crag_core::fact::Fact::of(true, absent, true, r.verdict, false).as_str(),
             "outcome": r.outcome.as_str(), "state": r.state.as_str(),
             "checked": crag_core::clock::now_minute(),
         }))
@@ -1641,10 +1648,12 @@ pub(crate) fn reconcile_repos(
                         news.push(serde_json::json!({
                             "check_id": check.id, "label": check.label,
                             "claim": check.asks,
-                            "verdict": crag_core::verdict::word(
+                            "fact": crag_core::fact::Fact::of(
                                 !check.kind.is_readable(),
+                                check.spec.expect() == crag_core::spec::Expect::Absent,
                                 recorded.trusted,
                                 recorded.verdict,
+                                false,
                             )
                             .as_str(),
                             "outcome": recorded.outcome.as_str(),
@@ -2371,20 +2380,20 @@ async fn propose(
             Some(r) => Some(r.clone()),
             None => crag_core::store::ask::ask(&resolver, check),
         };
-        let verdict = reading.as_ref().map(|r| {
+        let fact = reading.as_ref().map(|r| {
             let origin = match target {
                 Proposing::Repo { .. } => crag_core::Origin::Repo,
                 Proposing::Note { .. } => crag_core::Origin::Ledger,
             };
-            let (verdict, failing) = birth_record(&app, &session, origin, check, r);
+            let (fact, failing) = birth_record(&app, &session, origin, check, r);
             born_failing.extend(failing);
-            verdict.as_str()
+            fact.as_str()
         });
         admitted.push(serde_json::json!({
             "check_id": id,
             "statement": line,
             "line": first_line(line),
-            "verdict": verdict,
+            "fact": fact,
         }));
         to_corroborate.push((id, line, kind, spec));
     }
@@ -2571,18 +2580,15 @@ fn explain(app: &Engine, headers: &HeaderMap, check_id: i64) -> axum::response::
             .flatten()
         })
         .flatten();
-    let word = now.as_ref().map_or(entry.word(), |s| {
-        crag_core::verdict::Verdict::parse(s.verdict).unwrap_or(entry.word())
-    });
+    let fact = now.as_ref().map_or(entry.fact(), |s| s.fact);
+    let unknown = match &now {
+        Some(s) => s.unknown,
+        None => entry.unknown().map(crag_core::fact::Unknown::as_str),
+    };
     let due = now
         .as_ref()
         .and_then(|s| s.due.clone())
         .or_else(|| entry.due.clone());
-    let standing = if due.is_some() {
-        crag_core::verdict::Label::Due
-    } else {
-        crag_core::verdict::label(word, now.as_ref().and_then(|s| s.covers.as_ref()))
-    };
     let readings = store.recent_readings(check, 5).unwrap_or_default();
     let trusted_since = store.trusted_since(check).ok().flatten();
     let mut out = serde_json::json!({
@@ -2597,8 +2603,7 @@ fn explain(app: &Engine, headers: &HeaderMap, check_id: i64) -> axum::response::
         "kind": check.kind.as_str(),
         "spec": check.spec.0,
         "reads": crag_core::spec::read_of(check.kind, &check.spec),
-        "verdict": standing.as_str(),
-        "word": word.as_str(),
+        "fact": fact.as_str(),
         "observed": now.as_ref().map(|s| s.observed.clone()),
         "checked": crag_core::clock::now_minute(),
         "holds": entry.holds,
@@ -2612,6 +2617,9 @@ fn explain(app: &Engine, headers: &HeaderMap, check_id: i64) -> axum::response::
     });
     if let Some(why) = due {
         out["due"] = serde_json::json!(why);
+    }
+    if let Some(why) = unknown {
+        out["unknown"] = serde_json::json!(why);
     }
     if check.covers.as_deref() == Some("partial") {
         out["gap"] = serde_json::json!(check.gap);
@@ -2850,12 +2858,11 @@ mod tests {
             "{hits}"
         );
         assert!(hits.contains(&format!("#{note} crag, ")), "{hits}");
-        // Born failing, it was never seen to hold: never proven, not out of
-        // date, and the note is partly verified.
-        assert!(hits.contains("PARTLY VERIFIED\n"), "{hits}");
+        // Born failing, it was never seen to hold: unknown, never changed.
+        assert!(hits.contains(" · 1 unknown\n"), "{hits}");
         assert!(
             hits.contains(&format!(
-                "(check {failing}, never proven: save(source_id={note}, checks=[{{..., \"replaces\": {failing}}}]) or retire({failing}))"
+                "(check {failing}, never seen to hold: save(source_id={note}, checks=[{{..., \"replaces\": {failing}}}]) or retire({failing}))"
             )),
             "{hits}"
         );
@@ -3061,13 +3068,13 @@ mod tests {
         let hit = &r["hits"][0];
         println!("{}", serde_json::to_string_pretty(hit).unwrap());
         assert_eq!(hit["id"], note, "{r}");
-        assert_eq!(hit["standing"], "out of date", "{hit}");
+        assert_eq!(hit["facts"]["changed"], 1, "{hit}");
         assert_eq!(hit["whole"], format!("recall(source_id={note})"));
         assert!(hit.get("content").is_none(), "no whole story: {hit}");
         let s = &hit["statements"][0];
         assert_eq!(s["check_id"], check);
         assert_eq!(s["text"], "The entry point is src/index.ts.");
-        assert_eq!(s["verdict"], "out of date");
+        assert_eq!(s["fact"], "changed");
         assert_eq!(s["whereabouts"]["renamed_to"]["path"], "src/main.ts", "{s}");
         let observed = s["observed"].as_str().unwrap();
         assert!(
@@ -3094,8 +3101,8 @@ mod tests {
             whole["story"],
             "The entry point is src/index.ts. Everything starts there."
         );
-        assert_eq!(whole["standing"], "out of date");
-        assert_eq!(whole["statements"][0]["verdict"], "out of date");
+        assert_eq!(whole["facts"]["changed"], 1);
+        assert_eq!(whole["statements"][0]["fact"], "changed");
         assert_eq!(whole["origin"], "ledger");
 
         // The failing reading's whereabouts were stored once, on its row.
@@ -3275,14 +3282,14 @@ mod tests {
                 {
                     "check_id": ids[1],
                     "claim": "says 0.0.0.0",
-                    "verdict": "unproven",
+                    "fact": "unknown",
                     "found": format!("not found in {path}: \"0.0.0.0\""),
                     "exits": exits(ids[1]),
                 },
                 {
                     "check_id": ids[2],
                     "claim": "the old file is there",
-                    "verdict": "unproven",
+                    "fact": "unknown",
                     "found": format!("{missing} does not exist"),
                     "exits": exits(ids[2]),
                 },
@@ -3487,7 +3494,7 @@ mod tests {
         assert_eq!(news[0]["check_id"].as_i64().unwrap(), same_check);
         assert_eq!(news[0]["state"].as_str().unwrap(), "changed");
         assert_eq!(news[0]["outcome"].as_str().unwrap(), "found");
-        assert_eq!(news[0]["verdict"].as_str().unwrap(), "stale");
+        assert_eq!(news[0]["fact"].as_str().unwrap(), "changed");
     }
 
     #[tokio::test]
@@ -3495,7 +3502,7 @@ mod tests {
         // `/propose` writing the block covers the SLOW loop. This is the
         // FAST loop, THE-LOOP §6's other half: a rule that held when it was
         // admitted rots between two commits, nobody re-runs `/propose` on it,
-        // and a reconcile pass alone is what has to put STALE in the file.
+        // and a reconcile pass alone is what has to put CHANGED in the file.
         let Bed { app, db, .. } = bed("reconcile-writes-block");
         let repo = db.parent().unwrap().join("repo");
         std::fs::create_dir_all(repo.join("bin")).unwrap();
@@ -3547,7 +3554,7 @@ mod tests {
         let agents_md = repo.join("AGENTS.md");
         let after_propose = std::fs::read_to_string(&agents_md).unwrap();
         assert!(
-            !after_propose.contains("STALE"),
+            !after_propose.contains("CHANGED"),
             "the target still exists at admission: {after_propose}"
         );
 
@@ -3567,14 +3574,14 @@ mod tests {
         let news = reconciled["news"].as_array().unwrap();
         assert_eq!(news.len(), 1, "{reconciled}");
         assert_eq!(
-            (news[0]["verdict"].as_str(), news[0]["outcome"].as_str()),
-            (Some("stale"), Some("missing")),
+            (news[0]["fact"].as_str(), news[0]["outcome"].as_str()),
+            (Some("changed"), Some("missing")),
             "{reconciled}"
         );
 
         let after_reconcile = std::fs::read_to_string(&agents_md).unwrap();
         assert!(
-            after_reconcile.contains("STALE"),
+            after_reconcile.contains("CHANGED"),
             "reconcile alone should have rewritten the block: {after_reconcile}"
         );
 
@@ -3583,7 +3590,7 @@ mod tests {
         // this as `first`, not `changed`, because nothing was observed
         // across the gap. `news` stays quiet (this is not a fact worth a
         // transcript line), but the file must still stop asserting rot that
-        // is no longer true — a block frozen on STALE forever, waiting on a
+        // is no longer true — a block frozen on CHANGED forever, waiting on a
         // `/propose` nothing here triggers, is worse than not writing at all.
         std::fs::write(repo.join("bin/tool.js"), "console.log('hi again');\n").unwrap();
         let recovered = post(
@@ -3602,7 +3609,7 @@ mod tests {
         );
         let after_recovery = std::fs::read_to_string(&agents_md).unwrap();
         assert!(
-            !after_recovery.contains("STALE"),
+            !after_recovery.contains("CHANGED"),
             "the block must clear once crag has re-read the target and found it fine: {after_recovery}"
         );
     }
@@ -3789,7 +3796,7 @@ mod tests {
         assert!(admitted[0]["check_id"].as_i64().is_some());
         // The birth test ran: the check read its target immediately, and
         // the file does contain the pattern.
-        assert_eq!(admitted[0]["verdict"], "holds");
+        assert_eq!(admitted[0]["fact"], "holds");
         assert!(resp["kept"].as_array().unwrap().is_empty());
         assert!(resp["retired"].as_array().unwrap().is_empty());
     }
@@ -3818,14 +3825,14 @@ mod tests {
         let id = resp["admitted"][0]["check_id"].as_i64().unwrap();
         // A check that did not hold at birth was never seen to hold: it is
         // shown as `unproven`, and `found` says what the reading was.
-        assert_eq!(resp["admitted"][0]["verdict"], "unproven");
+        assert_eq!(resp["admitted"][0]["fact"], "unknown");
         assert!(resp.get("uncorroborated").is_none(), "{resp}");
         assert_eq!(
             resp["born_failing"],
             serde_json::json!([{
                 "check_id": id,
                 "claim": "AGENTS.md has a heading # Nowhere",
-                "verdict": "unproven",
+                "fact": "unknown",
                 "found": "not found in AGENTS.md: \"# Nowhere\"",
                 "exits": format!(
                     "fix the check: propose the section again with the check corrected \
@@ -4060,7 +4067,7 @@ mod tests {
         );
         let block = std::fs::read_to_string(&agents_md).unwrap();
         assert!(
-            block.contains("· 0 unanswered · 1 uncheckable · checked "),
+            block.contains("· 0 unknown · 1 uncheckable · checked "),
             "{block}"
         );
         assert!(
@@ -4673,7 +4680,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_admitted_check_that_held_when_written_is_corroborated_trusted() {
-        // The one thing that makes the status block able to say STALE or
+        // The one thing that makes the status block able to say CHANGED or
         // VIOLATED at all: a check with real commit history behind it earns
         // trust the moment it is admitted, not on some later pass.
         let Bed { app, db, .. } = bed("corroborate");
@@ -4846,7 +4853,7 @@ mod tests {
         let failing = saved["born_failing"].as_array().unwrap();
         assert_eq!(failing.len(), 1, "only the other port: {saved}");
         assert_eq!(failing[0]["check_id"], ids[1]);
-        assert_eq!(failing[0]["verdict"], "unproven", "a socket, refused");
+        assert_eq!(failing[0]["fact"], "unknown", "a socket, refused");
 
         let conn = rusqlite::Connection::open(&db).unwrap();
         let (outcome, reply, receipt): (String, String, String) = conn
@@ -4868,8 +4875,8 @@ mod tests {
         );
 
         let explained = post(&app, "/recall", serde_json::json!({ "check_id": ids[0] })).await;
-        assert_eq!(explained["verdict"], "verified", "{explained}");
-        assert_eq!(explained["word"], "holds", "{explained}");
+        assert_eq!(explained["fact"], "holds", "{explained}");
+        assert_eq!(explained["fact"], "holds", "{explained}");
     }
 
     #[tokio::test]
@@ -5070,7 +5077,7 @@ mod tests {
         assert!(resp["ok"].as_bool().unwrap(), "{resp}");
         assert_eq!(resp["claim"], "the entry point is bin/tool.js");
         assert_eq!(
-            resp["verdict"], "verified",
+            resp["fact"], "holds",
             "corroborated, and the target contains the pattern on its first reading"
         );
         assert_eq!(resp["site"]["path"], "AGENTS.md");
@@ -5153,7 +5160,7 @@ mod tests {
         let resp = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert!(resp["ok"].as_bool().unwrap(), "{resp}");
         assert_eq!(
-            resp["verdict"], "out of date",
+            resp["fact"], "changed",
             "trusted and Gone together read as stale"
         );
         assert_eq!(resp["corroboration"]["outcome"], "held_then");
@@ -5164,7 +5171,7 @@ mod tests {
         );
         let block = std::fs::read_to_string(repo.join("AGENTS.md")).unwrap();
         assert!(block.contains("delete the tool, leave the rule"), "{block}");
-        assert!(block.contains("lines 2: do not rely on these"), "{block}");
+        assert!(block.contains("lines 2\n"), "{block}");
 
         let manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(repo.join(".crag/checks.json")).unwrap())
@@ -5422,7 +5429,7 @@ crag · 0 rules
             }
         })
         .await;
-        assert_eq!(results[0]["admitted"][0]["verdict"], "holds", "{results:?}");
+        assert_eq!(results[0]["admitted"][0]["fact"], "holds", "{results:?}");
     }
 
     #[tokio::test]
@@ -5452,7 +5459,7 @@ crag · 0 rules
         let check_id = saved["accepted"][0].as_i64().unwrap();
 
         let before = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
-        assert_eq!(before["verdict"], "unanswered", "{before}");
+        assert_eq!(before["fact"], "answer", "{before}");
         assert!(
             before["found"].is_null(),
             "nobody has answered it yet: {before}"
@@ -5468,7 +5475,7 @@ crag · 0 rules
 
         let after = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert_eq!(
-            after["verdict"], "verified",
+            after["fact"], "holds",
             "an answer with no conclusion holds: {after}"
         );
         assert!(
@@ -5530,19 +5537,19 @@ crag · 0 rules
             .unwrap());
 
         let r = post(&app, "/recall", serde_json::json!({ "source_id": note })).await;
-        assert_eq!(r["statements"][0]["verdict"], "verified", "{r}");
+        assert_eq!(r["statements"][0]["fact"], "holds", "{r}");
         assert!(r["statements"][0].get("due").is_none(), "{r}");
 
         // An edit elsewhere: still verified.
         std::fs::write(repo.join("README.md"), "changed\n").unwrap();
         let r = post(&app, "/recall", serde_json::json!({ "source_id": note })).await;
-        assert_eq!(r["statements"][0]["verdict"], "verified", "{r}");
+        assert_eq!(r["statements"][0]["fact"], "holds", "{r}");
 
         // An edit under what it reads: due, and the reason names the read.
         std::fs::write(repo.join("src/errors/mod.rs"), "fn e() { panic!() }\n").unwrap();
         let r = post(&app, "/recall", serde_json::json!({ "source_id": note })).await;
         let s = &r["statements"][0];
-        assert_eq!(s["verdict"], "due", "{r}");
+        assert_eq!(s["fact"], "answer", "{r}");
         assert!(
             s["due"]
                 .as_str()
@@ -5551,11 +5558,11 @@ crag · 0 rules
             "{s}"
         );
         assert_eq!(
-            r["standing"], "unverified",
-            "a due answer no longer verifies the note: {r}"
+            r["facts"]["holds"], 0,
+            "a due answer no longer holds for the note: {r}"
         );
         let one = post(&app, "/recall", serde_json::json!({ "check_id": check })).await;
-        assert_eq!(one["verdict"], "due", "{one}");
+        assert_eq!(one["fact"], "answer", "{one}");
         assert!(one["due"].is_string(), "{one}");
         let text = crag_core::text::check(&one);
         assert!(text.contains("\nDue: src/errors/ changed since"), "{text}");
@@ -5571,7 +5578,7 @@ crag · 0 rules
             .as_bool()
             .unwrap());
         let r = post(&app, "/recall", serde_json::json!({ "source_id": note })).await;
-        assert_eq!(r["statements"][0]["verdict"], "verified", "{r}");
+        assert_eq!(r["statements"][0]["fact"], "holds", "{r}");
     }
 
     #[tokio::test]
@@ -5609,9 +5616,8 @@ crag · 0 rules
             assert!(reported["ok"].as_bool().unwrap(), "{reported}");
         }
         let after = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
-        assert_eq!(after["verdict"], "out of date", "{after}");
         assert_eq!(after["holds"], false, "{after}");
-        assert_eq!(after["word"], "violated", "{after}");
+        assert_eq!(after["fact"], "violated", "{after}");
 
         let reported = post(
             &app,
@@ -5621,7 +5627,7 @@ crag · 0 rules
         .await;
         assert!(reported["ok"].as_bool().unwrap(), "{reported}");
         let after = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
-        assert_eq!(after["verdict"], "verified", "{after}");
+        assert_eq!(after["fact"], "holds", "{after}");
         assert_eq!(after["holds"], true, "{after}");
     }
 
@@ -5963,7 +5969,7 @@ crag · 0 rules
         );
         assert!(elsewhere["rejected"].as_array().unwrap().is_empty());
         assert_eq!(
-            elsewhere["born_failing"][0]["verdict"], "unproven",
+            elsewhere["born_failing"][0]["fact"], "unknown",
             "{elsewhere}"
         );
     }
@@ -6196,18 +6202,18 @@ with the hooks and the daemon",
         };
         let from_main = read(ask(&main)).await;
         assert_eq!(
-            from_main["hits"][0]["statements"][0]["verdict"], "verified",
+            from_main["hits"][0]["statements"][0]["fact"], "holds",
             "{from_main}"
         );
         let from_wt = read(ask(&wt)).await;
         assert_eq!(
-            from_wt["hits"][0]["statements"][0]["verdict"], "out of date",
+            from_wt["hits"][0]["statements"][0]["fact"], "changed",
             "the worktree the agent stands in has no settings.toml: {from_wt}"
         );
         // And the main checkout is still read as itself afterwards.
         let again = read(ask(&main)).await;
         assert_eq!(
-            again["hits"][0]["statements"][0]["verdict"], "verified",
+            again["hits"][0]["statements"][0]["fact"], "holds",
             "{again}"
         );
     }
@@ -6296,9 +6302,8 @@ with the hooks and the daemon",
         let hits = r["hits"].as_array().unwrap();
         assert_eq!(hits[0]["id"].as_i64(), Some(ids[1]), "{r}");
         assert!(hits[0]["superseded_by_newer"].is_null(), "{r}");
-        assert_eq!(hits[0]["standing"], "unverified", "{r}");
+        assert_eq!(hits[0]["facts"]["holds"], 0, "{r}");
         assert_eq!(hits[1]["superseded_by_newer"].as_i64(), Some(ids[1]), "{r}");
-        assert_eq!(hits[1]["standing"], "historical", "{r}");
         assert_eq!(hits[1]["historical"], "a newer handoff is current", "{r}");
     }
 
