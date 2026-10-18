@@ -3022,6 +3022,12 @@ fn section_json(s: &crag_core::instruction::section::Section, needs: bool) -> se
                 "lines": st.lines,
                 "text": st.text,
                 "kind": st.kind.as_str(),
+                // What the statement names, found in its own text: a check
+                // is admitted only on one of these (crag_core::ground).
+                "anchors": crag_core::ground::anchors(&st.text)
+                    .into_iter()
+                    .map(|a| serde_json::json!({ "kind": a.kind.as_str(), "value": a.value }))
+                    .collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -4758,7 +4764,7 @@ mod tests {
             sections[0]["statements"][1],
             serde_json::json!({
                 "index": 1, "lines": [4], "text": "The subject still says loopback.",
-                "kind": "sentence"
+                "kind": "sentence", "anchors": []
             })
         );
         assert_eq!(sections[1]["statements"][0]["kind"], "list_item");
