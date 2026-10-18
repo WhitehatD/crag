@@ -1225,6 +1225,20 @@ impl Coverage {
     }
 }
 
+/// `gap` as a prompt says it: at most `keep` of its parts, then how many
+/// more. The whole gap stays on the check, for `recall(check_id)`.
+pub fn brief_gap(gap: &str, keep: usize) -> String {
+    let parts: Vec<&str> = gap.split("; ").collect();
+    if parts.len() <= keep {
+        return gap.to_string();
+    }
+    format!(
+        "{} and {} more",
+        parts[..keep].join("; "),
+        parts.len() - keep
+    )
+}
+
 /// The coverage of `text` by the checks `checks`.
 pub fn coverage(text: &str, checks: &[(Kind, Spec)]) -> Coverage {
     let mut anchors = anchors(text);
@@ -1475,6 +1489,15 @@ mod tests {
         assert_eq!(c.covers(), "full");
         assert_eq!(c.gap(), None);
         assert_eq!(coverage(text, &[]).covers(), "none");
+    }
+
+    #[test]
+    fn a_long_gap_is_cut_to_three_parts_and_a_count_in_a_prompt() {
+        assert_eq!(brief_gap("`a`; `b`", 3), "`a`; `b`");
+        assert_eq!(
+            brief_gap("`a`; `b`; `c`; `d`; \"e f\"", 3),
+            "`a`; `b`; `c` and 2 more"
+        );
     }
 
     #[test]

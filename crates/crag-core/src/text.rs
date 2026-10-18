@@ -148,7 +148,7 @@ pub fn statement_line(statement: &Value, owner: Owner) -> String {
         if let Some(gap) = statement["gap"].as_str().filter(|g| !g.trim().is_empty()) {
             line.push_str(&format!(
                 " Not checked: {}.",
-                gap.trim().trim_end_matches('.')
+                crate::ground::brief_gap(gap.trim().trim_end_matches('.'), 3)
             ));
         }
     }

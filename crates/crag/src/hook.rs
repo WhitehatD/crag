@@ -1236,7 +1236,8 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
         let mut seen = clip(&s.observed, OBSERVED_CHARS);
         if s.holds() {
             if let Some(gap) = &s.gap {
-                seen.push_str(&format!(" Not checked: {}.", gap.trim_end_matches('.')));
+                let gap = crag_core::ground::brief_gap(gap.trim_end_matches('.'), 3);
+                seen.push_str(&format!(" Not checked: {gap}."));
             }
         }
         if let Some(why) = s.due.as_deref().filter(|_| s.fact() == Some(Fact::Answer)) {
