@@ -40,6 +40,8 @@ USAGE:
     crag status    [--db <path>]            The ledger, the daemon, how much of
                                             the memory is checked, and how the
                                             hooks are doing. Read-only
+    crag pending   [--project <slug>]       Every remembered statement that asks for
+                                            action, and whether a session heard it
     crag scan      [--root <dir>] [--json]  Check what this repository's instruction
                                             files name (paths, scripts, make targets)
                                             with no agent; report what changed
@@ -120,6 +122,15 @@ fn main() -> Result<()> {
             std::process::exit(status::run(
                 &db,
                 &flag(&args[1..], "--url").unwrap_or_else(|| hook::DAEMON_URL.to_string()),
+            )?)
+        }
+        Some("pending") => {
+            let db = flag(&args[1..], "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_db);
+            std::process::exit(status::pending(
+                &db,
+                flag(&args[1..], "--project").as_deref(),
             )?)
         }
         Some("-V") | Some("--version") | Some("version") => {

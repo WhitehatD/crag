@@ -1472,7 +1472,7 @@ fn nudge(
         for (_, said) in found {
             // Named once per session: the daemon marks it, and says whether
             // this is the first time. With no daemon, nothing is named.
-            if !first_shown_via_daemon(daemon_url, &here.session_id, said.check_id) {
+            if !first_shown_via_daemon(daemon_url, &here.session_id, said.check_id, said.fact) {
                 continue;
             }
             return Ok(format!(
@@ -1534,6 +1534,8 @@ fn reads_touched(check: &crag_core::store::Check, root: &Path, rel: &str) -> boo
 /// "Remembered about it, ".
 struct Said {
     check_id: i64,
+    /// The fact the line names, for the delivery log.
+    fact: Fact,
     text: String,
 }
 
@@ -1584,6 +1586,7 @@ fn said_of(
                 0,
                 Said {
                     check_id: id,
+                    fact: f,
                     text: format!(
                         "{}: {statement} (#{id}). {} If you change it, say so: \
                          {better} or retire({id}).",
@@ -1606,6 +1609,7 @@ fn said_of(
                 1,
                 Said {
                     check_id: id,
+                    fact: Fact::Unknown,
                     text: format!(
                         "never seen to hold: {statement} (#{id}, reads {}, {}). Fix the check \
                          ({better}) or retire({id}).",
@@ -1619,6 +1623,7 @@ fn said_of(
             2,
             Said {
                 check_id: id,
+                fact: Fact::Answer,
                 text: format!(
                     "never answered: {statement} (#{id}). {}",
                     answer_exits(id, check.command())
@@ -1639,6 +1644,7 @@ fn said_of(
                 1,
                 Said {
                     check_id: id,
+                    fact: Fact::Answer,
                     text: format!(
                         "due again: {statement} (#{id}). {}. {}",
                         first_upper(&why),
@@ -1680,8 +1686,10 @@ fn first_upper(why: &str) -> String {
 /// Ask the daemon to mark that a post-tool line of this session named
 /// `check_id`: `true` when this is the first time, `false` when it was named
 /// before or no daemon answered.
-fn first_shown_via_daemon(daemon_url: &str, session_id: &str, check_id: i64) -> bool {
-    let body = serde_json::json!({ "session_id": session_id, "check_id": check_id });
+fn first_shown_via_daemon(daemon_url: &str, session_id: &str, check_id: i64, fact: Fact) -> bool {
+    let body = serde_json::json!({
+        "session_id": session_id, "check_id": check_id, "fact": fact.as_str(),
+    });
     match ask_daemon(ureq::post(&format!("{daemon_url}/shown")), &body) {
         Asked::Answered(v) => v["first"].as_bool().unwrap_or(false),
         _ => false,

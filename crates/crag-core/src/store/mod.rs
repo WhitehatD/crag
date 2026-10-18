@@ -4,6 +4,7 @@
 //! connection the caller owns (the daemon's single writer, or a CLI's own),
 //! which keeps the single-writer discipline visible at each call site.
 
+pub mod acted;
 pub mod ask;
 pub mod record;
 pub mod retire;

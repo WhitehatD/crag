@@ -91,6 +91,11 @@ fn render(db: &Path, daemon_url: &str) -> String {
         "checks    {} live · {} of {} crag reads trusted · {} the agent answers\n",
         live, trusted, readable, judged
     ));
+    if let Ok(store) = crag_core::store::Store::open_readonly(db) {
+        if let Ok(t) = crag_core::store::acted::tally(&store, &crag_core::device_id(db)) {
+            out.push_str(&loop_line(&t));
+        }
+    }
 
     out.push_str("\nhooks     harness      moment      runs   failed  mean   worst\n");
     let rows = crag_core::harness::all(&conn).unwrap_or_default();
@@ -146,6 +151,67 @@ fn uptime(secs: u64) -> String {
         s if s < 172_800 => format!("{} h", s / 3600),
         s => format!("{} days", s / 86_400),
     }
+}
+
+/// The loop in two lines: what reached a session and what followed, and what
+/// asks for action that no session has been shown.
+fn loop_line(t: &crag_core::store::acted::Tally) -> String {
+    let followed: Vec<String> = t
+        .acted
+        .iter()
+        .map(|(f, n)| format!("{n} {}", f.as_str()))
+        .collect();
+    let mut out = format!(
+        "\nloop      {} delivered · {} acted on{} · {} open\n",
+        crag_core::verdict::plural(t.delivered, "fact"),
+        t.acted_total(),
+        if followed.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", followed.join(", "))
+        },
+        t.open.len(),
+    );
+    out.push_str(&format!(
+        "          {} asking for action, never shown to a session: `crag pending`\n",
+        t.unseen.len()
+    ));
+    out
+}
+
+/// `crag pending`: every check whose fact asks for action, open ones first,
+/// then the ones no session has heard. `--project` narrows it.
+pub fn pending(db: &Path, project: Option<&str>) -> Result<i32> {
+    let store = crag_core::store::Store::open_readonly(db)?;
+    let t = crag_core::store::acted::tally(&store, &crag_core::device_id(db))?;
+    let keep =
+        |p: &crag_core::store::acted::Pending| project.is_none() || p.project.as_deref() == project;
+    let mut n = 0;
+    for (title, list) in [
+        ("delivered, nothing followed yet", &t.open),
+        ("never shown to a session", &t.unseen),
+    ] {
+        let rows: Vec<_> = list.iter().filter(|p| keep(p)).collect();
+        if rows.is_empty() {
+            continue;
+        }
+        println!("{title} ({})", rows.len());
+        for p in rows {
+            n += 1;
+            println!(
+                "  {:<9} #{:<5} note #{:<5} {:<14} {}",
+                p.fact.heading(),
+                p.check_id,
+                p.source_id,
+                p.project.as_deref().unwrap_or("-"),
+                crag_core::verdict::clip(&crag_core::verdict::one_line(&p.claim), 90)
+            );
+        }
+    }
+    if n == 0 {
+        println!("nothing asks for action");
+    }
+    Ok(0)
 }
 
 #[cfg(test)]

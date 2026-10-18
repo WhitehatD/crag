@@ -115,18 +115,6 @@
         "covers": "existence"
       },
       {
-        "line": 18,
-        "statement": "`crates/crag-core/src/verdict.rs`: `verdict()`, the one table of facts.",
-        "claim": "verdict.rs defines verdict()",
-        "kind": "file_contains",
-        "spec": {
-          "path": "crates/crag-core/src/verdict.rs",
-          "pattern": "pub fn verdict("
-        },
-        "trusted": true,
-        "covers": "full"
-      },
-      {
         "line": 19,
         "statement": "`crates/crag-core/src/instruction/statement.rs`: reads a section into statements, the unit a `propose` verdict is owed for.",
         "claim": "instruction/statement.rs exists",
@@ -183,7 +171,7 @@
         "covers": "existence"
       },
       {
-        "line": 25,
+        "line": 24,
         "statement": "`npm/`: the download shim that fetches the release binary; it holds no logic.",
         "claim": "npm/ holds the download shim",
         "kind": "path",
@@ -194,7 +182,7 @@
         "covers": "existence"
       },
       {
-        "line": 29,
+        "line": 28,
         "statement": "Toolchain: Rust 1.90 or newer (`rust-version` in `Cargo.toml`).",
         "claim": "rust-version is declared",
         "kind": "file_contains",
@@ -205,7 +193,7 @@
         "trusted": true
       },
       {
-        "line": 31,
+        "line": 30,
         "statement": "`cargo fmt --all -- --check`",
         "claim": "fmt is a gate",
         "kind": "file_contains",
@@ -216,7 +204,7 @@
         "trusted": true
       },
       {
-        "line": 32,
+        "line": 31,
         "statement": "`cargo clippy --workspace --all-targets -- -D warnings`",
         "claim": "clippy is a gate",
         "kind": "file_contains",
@@ -227,7 +215,7 @@
         "trusted": true
       },
       {
-        "line": 33,
+        "line": 32,
         "statement": "`cargo test --workspace`",
         "claim": "tests are a gate",
         "kind": "file_contains",
@@ -238,7 +226,7 @@
         "trusted": true
       },
       {
-        "line": 34,
+        "line": 33,
         "statement": "`cargo test --workspace --no-default-features`",
         "claim": "the no-feature build is a gate",
         "kind": "file_contains",
@@ -249,7 +237,7 @@
         "trusted": true
       },
       {
-        "line": 35,
+        "line": 34,
         "statement": "CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS.",
         "claim": "CI runs on three OSes",
         "kind": "file_contains",
@@ -260,7 +248,7 @@
         "trusted": true
       },
       {
-        "line": 35,
+        "line": 34,
         "statement": "CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS.",
         "claim": "CI runs the gates",
         "kind": "file_contains",
@@ -271,7 +259,7 @@
         "trusted": true
       },
       {
-        "line": 40,
+        "line": 39,
         "statement": "Daemon tests drive the router with `Router::oneshot`; they do not start a server.",
         "claim": "daemon tests use Router::oneshot",
         "kind": "file_contains",
@@ -282,7 +270,7 @@
         "trusted": true
       },
       {
-        "line": 42,
+        "line": 41,
         "statement": "A new ledger column or table is declared in `crates/crag-core/src/store/schema.rs`, and a change to an existing one is a numbered migration there.",
         "claim": "a change to an existing table is a numbered migration",
         "kind": "file_contains",
@@ -293,7 +281,7 @@
         "trusted": true
       },
       {
-        "line": 42,
+        "line": 41,
         "statement": "A new ledger column or table is declared in `crates/crag-core/src/store/schema.rs`, and a change to an existing one is a numbered migration there.",
         "claim": "schema lives in store/schema.rs",
         "kind": "file_contains",
@@ -304,7 +292,7 @@
         "trusted": true
       },
       {
-        "line": 46,
+        "line": 45,
         "statement": "No secrets in the tree; `.gitleaks.toml` configures the scan.",
         "claim": "gitleaks is configured",
         "kind": "path",
@@ -314,7 +302,7 @@
         "trusted": true
       },
       {
-        "line": 47,
+        "line": 46,
         "statement": "Never write an absolute local path into an instruction file or a doc; paths are repository-relative.",
         "claim": "no absolute local path in AGENTS.md",
         "kind": "file_contains",

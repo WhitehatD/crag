@@ -72,7 +72,27 @@ const MIGRATIONS: &[Migration] = &[
     (21, "sightings_elapsed", sightings_elapsed),
     (22, "answer_reads_fp", answer_reads_fp),
     (23, "session_delivered", session_delivered),
+    (24, "fact_deliveries", fact_deliveries),
 ];
+
+/// Every fact that asked for action, each time it reached a session, and
+/// through which surface: the log [`crate::store::acted`] measures the loop
+/// against. Append-only; whether anything followed is derived, never stored.
+fn fact_deliveries(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS fact_deliveries (
+             id           INTEGER PRIMARY KEY,
+             session_id   TEXT    NOT NULL,
+             check_id     INTEGER NOT NULL,
+             fact         TEXT    NOT NULL,
+             surface      TEXT    NOT NULL,
+             delivered_at TEXT    NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_fact_deliveries_check
+             ON fact_deliveries (check_id, delivered_at);",
+    )?;
+    Ok(())
+}
 
 /// What the prompt block has already put in front of each session: a
 /// statement (by its check) with the fact it was shown as. It is not shown
@@ -345,7 +365,7 @@ fn current_text(
     }
 }
 
-fn has_table(conn: &Connection, table: &str) -> Result<bool> {
+pub fn has_table(conn: &Connection, table: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
         [table],
@@ -1218,6 +1238,7 @@ mod tests {
                 "checks",
                 "corroborations",
                 "extractions",
+                "fact_deliveries",
                 "git_watermarks",
                 "harness_sightings",
                 "insights",

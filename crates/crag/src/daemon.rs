@@ -1889,6 +1889,17 @@ async fn delivered(State(app): State<App>, Json(body): Json<DeliveredIn>) -> imp
                      fact = excluded.fact, delivered_at = excluded.delivered_at",
                 rusqlite::params![body.session_id, check_id, fact, now],
             )?;
+            if let Some(f) = crag_core::fact::Fact::parse(fact) {
+                crag_core::store::acted::record(
+                    &tx,
+                    &body.session_id,
+                    *check_id,
+                    f,
+                    crag_core::store::acted::Surface::Prompt,
+                    &now,
+                )
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+            }
         }
         tx.commit()
     })();
@@ -1902,21 +1913,38 @@ async fn delivered(State(app): State<App>, Json(body): Json<DeliveredIn>) -> imp
 struct ShownIn {
     session_id: String,
     check_id: i64,
+    /// The fact the line named, for the delivery log; an older hook omits it.
+    #[serde(default)]
+    fact: Option<String>,
 }
 
 /// `/shown`: mark that a post-tool line of a session named a check, and say
 /// whether this was the first time.
 async fn shown(State(app): State<App>, Json(body): Json<ShownIn>) -> impl IntoResponse {
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    match conn.execute(
+    let now = crag_core::store::record::utcnow_iso();
+    let first = conn.execute(
         "INSERT INTO post_tool_shown (session_id, check_id, shown_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(session_id, check_id) DO NOTHING",
-        rusqlite::params![
-            body.session_id,
-            body.check_id,
-            crag_core::store::record::utcnow_iso()
-        ],
+        rusqlite::params![body.session_id, body.check_id, now],
+    );
+    // Logged only when the line is actually printed: the first time.
+    if let (Ok(1), Some(fact)) = (
+        &first,
+        body.fact.as_deref().and_then(crag_core::fact::Fact::parse),
     ) {
+        if let Err(e) = crag_core::store::acted::record(
+            &conn,
+            &body.session_id,
+            body.check_id,
+            fact,
+            crag_core::store::acted::Surface::PostTool,
+            &now,
+        ) {
+            return fail(e).into_response();
+        }
+    }
+    match first {
         Ok(n) => Json(serde_json::json!({ "ok": true, "first": n == 1 })).into_response(),
         Err(e) => fail(e).into_response(),
     }
@@ -6652,6 +6680,52 @@ with the hooks and the daemon",
         .await;
         assert_eq!(ids(&r).len(), 4, "{r}");
         assert_eq!(r["projects"], serde_json::json!([]), "{r}");
+    }
+
+    #[tokio::test]
+    async fn a_fact_that_asks_for_action_is_logged_each_place_it_reaches_a_session() {
+        let Bed { app, file, db } = bed("fact-log");
+        let check = seeded_check(&app, &file, "the daemon binds loopback only").await;
+        let logged = || {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT surface, fact FROM fact_deliveries ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        // A HOLDS asks nothing and is not logged.
+        post(
+            &app,
+            "/delivered",
+            serde_json::json!({ "session_id": "s1", "statements": [[check, "holds"]] }),
+        )
+        .await;
+        assert!(logged().is_empty());
+        post(
+            &app,
+            "/delivered",
+            serde_json::json!({ "session_id": "s1", "statements": [[check, "changed"]] }),
+        )
+        .await;
+        // A post-tool line is logged the one time it is printed.
+        for _ in 0..2 {
+            post(
+                &app,
+                "/shown",
+                serde_json::json!({ "session_id": "s1", "check_id": check, "fact": "changed" }),
+            )
+            .await;
+        }
+        assert_eq!(
+            logged(),
+            vec![
+                ("prompt".to_string(), "changed".to_string()),
+                ("post-tool".to_string(), "changed".to_string())
+            ]
+        );
     }
 
     #[tokio::test]
