@@ -161,7 +161,10 @@ impl Engine {
             Some(port) => resolver.answering_itself(*port, move |path| match path {
                 "/health" => (200, health_body(self).to_string()),
                 p if CALLS.iter().any(|(route, _)| *route == p)
-                    || matches!(p, "/first-prompt" | "/touch" | "/sighting" | "/shown") =>
+                    || matches!(
+                        p,
+                        "/first-prompt" | "/touch" | "/sighting" | "/shown" | "/delivered"
+                    ) =>
                 {
                     (405, String::new())
                 }
@@ -288,7 +291,8 @@ fn router(engine: App) -> Router {
         .route("/first-prompt", post(first_prompt))
         .route("/touch", post(touch))
         .route("/sighting", post(sighting))
-        .route("/shown", post(shown));
+        .route("/shown", post(shown))
+        .route("/delivered", post(delivered));
     // A test asks a reconcile pass directly; nothing outside the daemon
     // does: the daemon runs it itself when a checkout's HEAD moved.
     #[cfg(test)]
@@ -1134,6 +1138,9 @@ async fn recall(
         // same rule over the readings it had before this refresh.
         let dated = crag_core::fact::Summary::of(standings.iter().map(|c| c.fact)).mostly_changed();
         let (mut hit, rank) = hit_json(&store, h, &standings, dated);
+        if let Some(sid) = session.session_id.as_deref() {
+            mark_delivered(&store, sid, &mut hit);
+        }
         if !refreshed {
             hit["refresh_failed"] = serde_json::json!(true);
         }
@@ -1163,6 +1170,30 @@ async fn recall(
         reply["refresh_failed"] = serde_json::json!(refresh_failed);
     }
     Json(reply).into_response()
+}
+
+/// Set `"delivered": true` on each statement of `hit` this session was
+/// already shown with the fact it has now.
+fn mark_delivered(store: &Store, session_id: &str, hit: &mut serde_json::Value) {
+    let Some(statements) = hit["statements"].as_array_mut() else {
+        return;
+    };
+    let Ok(mut stmt) = store.conn().prepare_cached(
+        "SELECT fact FROM session_delivered WHERE session_id = ?1 AND check_id = ?2",
+    ) else {
+        return;
+    };
+    for s in statements {
+        let (Some(id), Some(fact)) = (s["check_id"].as_i64(), s["fact"].as_str()) else {
+            continue;
+        };
+        let was: Option<String> = stmt
+            .query_row(rusqlite::params![session_id, id], |r| r.get(0))
+            .ok();
+        if was.as_deref() == Some(fact) {
+            s["delivered"] = serde_json::json!(true);
+        }
+    }
 }
 
 /// What a note's checks last said, read nothing: what a recall delivers
@@ -1728,10 +1759,30 @@ async fn first_prompt(
     on_arrival(&app, &headers);
     let caller = session_of(&headers);
     match crate::arrival::first_prompt(&app, &caller, &body) {
-        Ok(broken) => Json(serde_json::json!({ "ok": true, "broken": broken })).into_response(),
+        Ok(broken) => {
+            // Where the last session left off: the newest session record of
+            // the projects the prompt stands in, opened, never whole.
+            let handoff = Store::open_readonly(&app.db)
+                .ok()
+                .and_then(|s| crag_core::recall::latest_handoff(s.conn(), &body.projects).ok())
+                .flatten()
+                .map(|(id, project, created, content)| {
+                    serde_json::json!({
+                        "id": id,
+                        "project": project,
+                        "saved": crag_core::clock::date(&created),
+                        "opens": crate::hook::excerpt(&content, HANDOFF_CHARS),
+                    })
+                });
+            Json(serde_json::json!({ "ok": true, "broken": broken, "handoff": handoff }))
+                .into_response()
+        }
         Err(e) => fail(e).into_response(),
     }
 }
+
+/// How much of the last session's handoff a first prompt carries.
+const HANDOFF_CHARS: usize = 600;
 
 /// A call arrived. When the daemon maintains its ledger, the work no caller
 /// waits for runs beside it, on a blocking thread: the checkout the call
@@ -1811,6 +1862,37 @@ async fn sighting(State(app): State<App>, Json(body): Json<SightingIn>) -> impl 
         Ok(())
     })();
     match recorded {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => fail(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeliveredIn {
+    session_id: String,
+    /// `(check_id, fact)` for each statement the prompt block showed.
+    statements: Vec<(i64, String)>,
+}
+
+/// `/delivered`: record what a prompt block put in front of a session, so
+/// the same statement with the same fact is not shown to it again.
+async fn delivered(State(app): State<App>, Json(body): Json<DeliveredIn>) -> impl IntoResponse {
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+    let now = crag_core::store::record::utcnow_iso();
+    let wrote = (|| -> rusqlite::Result<()> {
+        let tx = conn.unchecked_transaction()?;
+        for (check_id, fact) in &body.statements {
+            tx.execute(
+                "INSERT INTO session_delivered (session_id, check_id, fact, delivered_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(session_id, check_id) DO UPDATE SET
+                     fact = excluded.fact, delivered_at = excluded.delivered_at",
+                rusqlite::params![body.session_id, check_id, fact, now],
+            )?;
+        }
+        tx.commit()
+    })();
+    match wrote {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => fail(e).into_response(),
     }
@@ -6570,6 +6652,68 @@ with the hooks and the daemon",
         .await;
         assert_eq!(ids(&r).len(), 4, "{r}");
         assert_eq!(r["projects"], serde_json::json!([]), "{r}");
+    }
+
+    #[tokio::test]
+    async fn a_statement_shown_to_a_session_is_marked_delivered_until_its_fact_changes() {
+        let Bed { app, file, .. } = bed("delivered");
+        let check = seeded_check(&app, &file, "the daemon binds loopback only").await;
+        let ask = |session: &'static str| {
+            Request::builder()
+                .method("POST")
+                .uri("/recall")
+                .header("content-type", "application/json")
+                .header(SESSION_HEADER, session)
+                .body(Body::from(
+                    serde_json::json!({ "query": "a story worth a question", "project": "crag" })
+                        .to_string(),
+                ))
+                .unwrap()
+        };
+        let read = |req: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+        let first = read(ask("s1")).await;
+        assert!(
+            first["hits"][0]["statements"][0]["delivered"].is_null(),
+            "{first}"
+        );
+        post(
+            &app,
+            "/delivered",
+            serde_json::json!({ "session_id": "s1", "statements": [[check, "holds"]] }),
+        )
+        .await;
+        let again = read(ask("s1")).await;
+        assert_eq!(
+            again["hits"][0]["statements"][0]["delivered"], true,
+            "{again}"
+        );
+        let other = read(ask("s2")).await;
+        assert!(
+            other["hits"][0]["statements"][0]["delivered"].is_null(),
+            "another session: {other}"
+        );
+        std::fs::write(
+            &file,
+            "the daemon binds every interface
+",
+        )
+        .unwrap();
+        let changed = read(ask("s1")).await;
+        assert_eq!(
+            changed["hits"][0]["statements"][0]["fact"], "changed",
+            "{changed}"
+        );
+        assert!(
+            changed["hits"][0]["statements"][0]["delivered"].is_null(),
+            "a new fact is news again: {changed}"
+        );
     }
 
     #[tokio::test]

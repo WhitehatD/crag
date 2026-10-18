@@ -587,6 +587,41 @@ const SESSION_RECORD_TYPES: [&str; 3] = ["reference", "decision", "project-conte
 /// [`SESSION_RECORD_TYPES`] as an SQL list.
 const SESSION_RECORD_TYPES_SQL: &str = "'reference', 'decision', 'project-context'";
 
+/// The newest session record ([`is_session_record`]) of the first of
+/// `projects` that has one, innermost first: `(id, project, created_at,
+/// content)`. What a session's first prompt is handed as where the last
+/// session left off.
+pub fn latest_handoff(
+    conn: &Connection,
+    projects: &[String],
+) -> Result<Option<(i64, String, String, String)>> {
+    for project in projects {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, type, created_at, content FROM insights
+              WHERE project = ?1 AND status = 'active' AND superseded_by IS NULL
+                AND origin = 'ledger' AND type IN ({SESSION_RECORD_TYPES_SQL})
+                AND (substr(content, 1, {HEADLINE_SCAN}) LIKE '%session%'
+                     OR substr(content, 1, {HEADLINE_SCAN}) LIKE '%handoff%')
+              ORDER BY created_at DESC, id DESC LIMIT 20"
+        ))?;
+        let rows = stmt.query_map([project], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, note_type, created_at, content) = row?;
+            if is_session_record(&note_type, &content) {
+                return Ok(Some((id, project.clone(), created_at, content)));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Whether a note is a session's record of itself — a handoff: a
 /// `reference`, `decision` or `project-context` note whose headline has the
 /// word `session` or `handoff` in it, any case.
@@ -1421,6 +1456,48 @@ mod tests {
             None
         );
         assert_eq!(named("recall and save are the calls"), None);
+    }
+
+    #[test]
+    fn the_latest_handoff_is_the_newest_session_record_of_the_innermost_project() {
+        let conn = ledger("latest-handoff");
+        let old = handoff(
+            &conn,
+            "crag",
+            "reference",
+            "SESSION HANDOFF one",
+            "2026-09-01T00:00:00Z",
+        );
+        let new = handoff(
+            &conn,
+            "crag",
+            "decision",
+            "Session handoff two",
+            "2026-10-01T00:00:00Z",
+        );
+        handoff(
+            &conn,
+            "crag",
+            "pattern",
+            "a lesson about a session later on",
+            "2026-10-02T00:00:00Z",
+        );
+        handoff(
+            &conn,
+            "outer",
+            "reference",
+            "SESSION HANDOFF outer",
+            "2026-10-03T00:00:00Z",
+        );
+        let got = latest_handoff(&conn, &["crag".into(), "outer".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.0, new, "not {old}");
+        let outer = latest_handoff(&conn, &["none".into(), "outer".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(outer.1, "outer");
+        assert!(latest_handoff(&conn, &["none".into()]).unwrap().is_none());
     }
 
     #[test]

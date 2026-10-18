@@ -71,7 +71,24 @@ const MIGRATIONS: &[Migration] = &[
     (20, "sessions_answered", sessions_answered),
     (21, "sightings_elapsed", sightings_elapsed),
     (22, "answer_reads_fp", answer_reads_fp),
+    (23, "session_delivered", session_delivered),
 ];
+
+/// What the prompt block has already put in front of each session: a
+/// statement (by its check) with the fact it was shown as. It is not shown
+/// to that session again until its fact changes.
+fn session_delivered(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_delivered (
+             session_id   TEXT    NOT NULL,
+             check_id     INTEGER NOT NULL,
+             fact         TEXT    NOT NULL,
+             delivered_at TEXT    NOT NULL,
+             PRIMARY KEY (session_id, check_id)
+         );",
+    )?;
+    Ok(())
+}
 
 /// What a `judged` answer was taken against: `check_results.reads_fp`, the
 /// fingerprint of the content under the check's declared `reads` when the
@@ -1206,6 +1223,7 @@ mod tests {
                 "insights",
                 "insights_fts",
                 "post_tool_shown",
+                "session_delivered",
                 "session_meta",
                 "sessions_answered",
                 "source_embeddings",

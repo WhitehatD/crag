@@ -54,6 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   written and nothing is delivered. The hook no longer creates or migrates
   the ledger. A test fails the build if the hook or the MCP bridge gains a
   write.
+- **A session's first prompt opens with where the last one left off**: the
+  newest session record (handoff) of the projects it stands in, its opening
+  and the call that returns it whole.
+- **Nothing is said twice to one session.** The daemon records what each
+  prompt block showed (`session_delivered`, migration 23); a statement shown
+  to a session with the same fact is not shown to it again. A changed fact
+  is news, and is shown.
 - The recall log line carries `embed_ms`, `rank_ms` and `read_ms`.
 - A history note (superseded, or naming tools that no longer exist) is never
   put in the prompt block. It is still found by `recall`.

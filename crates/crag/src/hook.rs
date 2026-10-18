@@ -749,7 +749,7 @@ fn first_prompt_via_daemon(
     here: &Standing,
     caller: &crag_core::Session,
     incoming: &Incoming,
-) -> Asked<Vec<Broken>> {
+) -> Asked<(Vec<Broken>, Option<Handoff>)> {
     let req = located(
         declared(ureq::post(&format!("{daemon_url}/first-prompt")), caller),
         here.root(),
@@ -762,12 +762,41 @@ fn first_prompt_via_daemon(
     });
     match ask_daemon(req, &body) {
         Asked::Answered(v) => match serde_json::from_value(v["broken"].clone()) {
-            Ok(broken) => Asked::Answered(broken),
+            Ok(broken) => Asked::Answered((
+                broken,
+                serde_json::from_value(v["handoff"].clone()).ok().flatten(),
+            )),
             Err(_) => Asked::Failed("daemon reply not understood".into()),
         },
         Asked::Unreachable => Asked::Unreachable,
         Asked::Failed(why) => Asked::Failed(why),
     }
+}
+
+/// The last session's handoff, as a first prompt is handed it.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct Handoff {
+    id: i64,
+    #[serde(default)]
+    saved: Option<String>,
+    #[serde(default)]
+    opens: String,
+}
+
+/// `Where the last session left off (#5422, 2026-10-18): ...`, the paragraph
+/// a session's first prompt opens with.
+fn handoff_paragraph(h: &Handoff) -> String {
+    let when = h
+        .saved
+        .as_deref()
+        .map(|d| format!(", {d}"))
+        .unwrap_or_default();
+    format!(
+        "Where the last session left off (#{}{when}): {} (all of it: recall(source_id={}))",
+        h.id,
+        crag_core::verdict::one_line(&h.opens),
+        h.id
+    )
 }
 
 /// Say where the caller stands on a request to the daemon: the daemon
@@ -837,7 +866,11 @@ fn prompt(
     // session exists and answers the one before it.
     let broken = if is_first_prompt(store, here)? {
         match first_prompt_via_daemon(daemon_url, here, caller, incoming).answered()? {
-            Some(broken) => broken_paragraphs(&broken),
+            Some((broken, handoff)) => {
+                let mut opening: Vec<String> = handoff.iter().map(handoff_paragraph).collect();
+                opening.extend(broken_paragraphs(&broken));
+                opening
+            }
             None => return Ok(DAEMON_DOWN_MEMORY.to_string()),
         }
     } else {
@@ -902,7 +935,26 @@ fn prompt(
     // automatically outrank the outer one: the query decides, at the rank
     // recall gave each note.
     hits.sort_by(|a, b| b.relevance.rank.total_cmp(&a.relevance.rank));
-    Ok(memory_block(&hits, query, &checked, &broken))
+    let block = memory_block(&hits, query, &checked, &broken);
+    // What the block put in front of the session, so the next prompt does
+    // not say it again unless its fact changed.
+    let shown: Vec<(i64, String)> = hits
+        .iter()
+        .flat_map(|h| h.statements.iter())
+        .filter_map(|s| s.check_id.map(|id| (id, s)))
+        .filter(|(_, s)| in_block(&block, s))
+        .map(|(id, s)| (id, s.fact.clone()))
+        .collect();
+    if here.identified() && !shown.is_empty() {
+        let body = serde_json::json!({ "session_id": here.session_id, "statements": shown });
+        let _ = ask_daemon(ureq::post(&format!("{daemon_url}/delivered")), &body);
+    }
+    Ok(block)
+}
+
+/// Whether the block printed `s`: its quoted text is in it.
+fn in_block(block: &str, s: &Statement) -> bool {
+    block.contains(&crag_core::verdict::quote(&clip(&s.text, STATEMENT_CHARS)))
 }
 
 /// The tags a harness wraps its own notices in when it hands them to the
@@ -1015,6 +1067,7 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
         let mut out_of_date: Vec<&Statement> = h
             .statements
             .iter()
+            .filter(|s| !s.delivered)
             .filter(|s| match s.fact() {
                 Some(Fact::Violated | Fact::Changed) => true,
                 // Only an answer that is due again: one never answered is
@@ -1029,7 +1082,7 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
             .statements
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.holds())
+            .filter(|(_, s)| s.holds() && !s.delivered)
             .map(|(i, s)| (overlap(&terms, &s.text), i, s))
             .collect();
         holding.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -1232,6 +1285,11 @@ struct Statement {
     /// For an answer that is due again: why.
     #[serde(default)]
     due: Option<String>,
+    #[serde(default)]
+    check_id: Option<i64>,
+    /// This session was already shown it with the fact it has now.
+    #[serde(default)]
+    delivered: bool,
 }
 
 impl Statement {
@@ -3503,6 +3561,25 @@ Full notes: recall(source_id=11)
         assert_eq!(
             memory_block(&hits, "anything at all", "2026-10-02 14:03", &[]),
             ""
+        );
+    }
+
+    #[test]
+    fn a_first_prompt_opens_with_where_the_last_session_left_off() {
+        let h = Handoff {
+            id: 5422,
+            saved: Some("2026-10-18".into()),
+            opens: "CRAG 1.0 PROGRESS:\nsteps 1, 3 and 4 are on master.".into(),
+        };
+        assert_eq!(
+            handoff_paragraph(&h),
+            "Where the last session left off (#5422, 2026-10-18): CRAG 1.0 PROGRESS: steps 1, \
+             3 and 4 are on master. (all of it: recall(source_id=5422))"
+        );
+        let block = memory_block(&[], "", "2026-10-18 03:00", &[handoff_paragraph(&h)]);
+        assert!(
+            block.contains("Where the last session left off (#5422"),
+            "{block}"
         );
     }
 
