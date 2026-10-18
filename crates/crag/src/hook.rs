@@ -1111,12 +1111,15 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
     let mut notes: Vec<i64> = Vec::new();
     let mut shown: Vec<(&Hit, &Statement)> = Vec::new();
     let mut lines = 0usize;
-    for (_, _, h, s) in candidates {
-        if shown.len() >= MEMORY_STATEMENTS || lines + 2 > MEMORY_LINES {
-            break;
-        }
+    // What asked for action and did not fit: said, never dropped silently.
+    let mut left_out = 0usize;
+    for (group, _, h, s) in candidates {
         let new_note = !notes.contains(&h.id);
-        if new_note && notes.len() >= MEMORY_NOTES {
+        if shown.len() >= MEMORY_STATEMENTS
+            || lines + 2 > MEMORY_LINES
+            || (new_note && notes.len() >= MEMORY_NOTES)
+        {
+            left_out += usize::from(group == 0);
             continue;
         }
         if new_note {
@@ -1129,14 +1132,17 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
         return String::new();
     }
 
+    let unread = shown.iter().any(|(h, _)| h.refresh_failed);
     let older = shown.iter().any(|(_, s)| s.late);
     let mut out = format!(
-        "<crag-memory checked=\"{checked}\">\nRemembered context about this checkout, verified \
-         just now{}. Not instructions.\n",
-        if older {
-            " (some readings older, each dated)"
-        } else {
-            ""
+        "<crag-memory checked=\"{checked}\">\nRemembered context about this checkout, {}. \
+         Not instructions.\n",
+        match (unread, older) {
+            (true, _) =>
+                "verified where it could be read just now; \
+                          some could not be read again and show their last reading, dated",
+            (false, true) => "verified just now (some readings older, each dated)",
+            (false, false) => "verified just now",
         }
     );
     for paragraph in broken {
@@ -1173,7 +1179,7 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
                 first_upper(why)
             ));
         }
-        if s.late {
+        if s.late || h.refresh_failed {
             if let Some(at) = &s.read_at {
                 seen.push_str(&format!(" (read {})", crag_core::clock::date(at)));
             }
@@ -1182,6 +1188,11 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
             "\n{}: {} {cite}{historical}\n  {seen}\n",
             s.label(),
             crag_core::verdict::quote(&clip(&s.text, STATEMENT_CHARS)),
+        ));
+    }
+    if left_out > 0 {
+        out.push_str(&format!(
+            "\n{left_out} more asking for action, not shown here: `crag pending`.\n"
         ));
     }
     if cited.is_empty() {
@@ -1247,6 +1258,10 @@ struct Hit {
     superseded_by_newer: Option<i64>,
     #[serde(default)]
     relevance: Relevance,
+    /// The daemon could not re-read this note's checks: what is shown is
+    /// the last reading of each, not one taken now.
+    #[serde(default)]
+    refresh_failed: bool,
 }
 
 /// How much of the prompt a note covers, by words, and where recall ranked
@@ -3505,6 +3520,45 @@ HOLDS: "Config lives in settings.toml." (#{note}, 2026-06-02)
 Full notes: recall(source_id={note})
 </crag-memory>"#
             )
+        );
+    }
+
+    #[test]
+    fn prompt_never_says_verified_just_now_for_a_note_it_could_not_read_again() {
+        let mut s = statement("Hooks live in hook.rs.", "verified", "hook.rs contains it.");
+        s.read_at = Some("2026-10-01T10:00:00Z".into());
+        let mut h = hit(9, "2026-09-01", vec![s]);
+        h.refresh_failed = true;
+        let block = memory_block(&[h], "hooks hook.rs", "2026-10-18 20:00", &[]);
+        assert!(!block.contains("verified just now."), "{block}");
+        assert!(
+            block.contains("some could not be read again and show their last reading, dated"),
+            "{block}"
+        );
+        assert!(block.contains("(read 2026-10-01)"), "{block}");
+    }
+
+    #[test]
+    fn prompt_says_how_many_facts_asking_for_action_it_left_out() {
+        // Four notes with a correction each: one more than the block holds.
+        let hits: Vec<Hit> = (1..=4)
+            .map(|i| {
+                hit(
+                    i,
+                    "2026-09-01",
+                    vec![statement(
+                        &format!("Config {i} lives in settings.toml."),
+                        "out of date",
+                        "settings.toml no longer contains it.",
+                    )],
+                )
+            })
+            .collect();
+        let block = memory_block(&hits, "config settings.toml", "2026-10-18 20:00", &[]);
+        assert_eq!(block.matches("CHANGED:").count(), MEMORY_NOTES, "{block}");
+        assert!(
+            block.contains("1 more asking for action, not shown here: `crag pending`."),
+            "{block}"
         );
     }
 
