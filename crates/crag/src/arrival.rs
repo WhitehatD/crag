@@ -676,7 +676,7 @@ mod tests {
             &app,
             "/save",
             serde_json::json!({
-                "story": "The tool lives in bin/tool.js. Its plan lives in PLAN.md.",
+                "story": "The tool lives in bin/tool.js and calls console.log. Its plan lives in PLAN.md.",
                 "project": "widget",
                 "checks": [
                     { "claim": "bin/tool.js calls console.log", "kind": "file_contains",

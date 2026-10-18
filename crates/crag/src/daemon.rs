@@ -827,10 +827,11 @@ async fn save(
         }
     };
 
-    let note_project = crag_core::source::head(store.conn(), id)
+    let (note_project, story) = crag_core::source::head(&conn, id)
         .ok()
         .flatten()
-        .and_then(|s| s.project);
+        .map(|s| (s.project, s.text))
+        .unwrap_or_default();
     drop(conn);
 
     // A rejected check costs the check and never the note. Capture is sacred:
@@ -862,17 +863,25 @@ async fn save(
                 continue;
             }
         };
-        // ANCHOR: the claim must name what the check reads, or no fact the
-        // check yields is a fact about the statement (crag_core::anchor).
-        if crag_core::spec::validate(draft.kind, &draft.spec).is_ok()
-            && !crag_core::anchor::is_named(draft.kind, &draft.spec, &[&draft.claim])
-        {
-            rejected.push(serde_json::json!({
-                "claim": claim,
-                "reason": crag_core::anchor::refusal(draft.kind, &draft.spec),
-            }));
-            continue;
-        }
+        // ANCHOR: a statement of the story names what the check reads, and
+        // the check is placed on it (crag_core::ground). The story, not the
+        // claim: the claim is the agent's question, and a fact is about what
+        // the note says.
+        let site = if !matches!(draft.kind, Kind::Session | Kind::Judged) {
+            match crag_core::instruction::site::naming_statement(&story, draft.kind, &draft.spec) {
+                Some(site) => Some(site),
+                None if crag_core::spec::validate(draft.kind, &draft.spec).is_err() => None,
+                None => {
+                    rejected.push(serde_json::json!({
+                        "claim": claim,
+                        "reason": crag_core::anchor::refusal(draft.kind, &draft.spec),
+                    }));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let spec = crag_core::recall::stamp_project(
             draft.kind,
             draft.spec.clone(),
@@ -895,16 +904,25 @@ async fn save(
                 }
             }
         };
-        born.push((claim, draft, replaces, reading));
+        born.push((claim, draft, replaces, reading, site));
     }
 
     let mut accepted = Vec::new();
     let mut first_readings = std::collections::HashMap::new();
     {
         let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-        for (claim, draft, replaces, reading) in born {
+        for (claim, draft, replaces, reading, site) in born {
             match crag_core::attach(&conn, id, &draft, &resolve, replaces) {
                 Ok(check_id) => {
+                    if let Some(site) = &site {
+                        let placed = crag_core::instruction::site::place(&conn, check_id, site)
+                            .and_then(|()| {
+                                crag_core::instruction::site::cover(&conn, &site.0, site.1)
+                            });
+                        if let Err(e) = placed {
+                            eprintln!("crag: placing check {check_id} on its statement: {e:#}");
+                        }
+                    }
                     accepted.push(check_id);
                     if let Some(r) = reading {
                         first_readings.entry(check_id).or_insert(r);
@@ -2146,8 +2164,8 @@ struct ProposeIn {
 }
 
 /// One statement's answer. A statement that says two things carries two
-/// checks; with any check, `covers` says how much of the statement they read
-/// and `gap` what they do not, when that is not all of it. `checks` empty
+/// checks; how much of it they read is computed from its anchors, never
+/// declared (`covers` and `gap` from an older client are ignored). `checks` empty
 /// means the statement yields none, and then it is said why:
 /// `ambiguous` carries the rewrite the agent proposes, which is reported back
 /// untouched and never applied; otherwise `reason` names why no check is
@@ -2158,10 +2176,6 @@ struct VerdictIn {
     statement: usize,
     #[serde(default)]
     checks: Vec<CheckIn>,
-    #[serde(default)]
-    covers: Option<String>,
-    #[serde(default)]
-    gap: Option<String>,
     #[serde(default)]
     ambiguous: Option<String>,
     #[serde(default)]
@@ -2391,33 +2405,10 @@ async fn propose(
         drafted.push((v.statement, drafts));
     }
 
-    // ADEQUACY: a check reads an observation, never the sentence. Every
-    // verdict with checks says how much of its statement they read, and an
-    // existence probe never claims a statement in full.
-    let inadequate: Vec<serde_json::Value> = body
-        .verdicts
-        .iter()
-        .zip(&drafted)
-        .filter_map(|(v, (_, drafts))| {
-            let probes: Vec<(Kind, Spec)> =
-                drafts.iter().map(|d| (d.kind, d.spec.clone())).collect();
-            crag_core::instruction::propose::inadequate(
-                v.covers.as_deref(),
-                v.gap.as_deref(),
-                &probes,
-            )
-            .map(|why| serde_json::json!({ "statement": v.statement, "error": why }))
-        })
-        .collect();
-    if !inadequate.is_empty() {
-        return Json(serde_json::json!({
-            "ok": false,
-            "error": "inadequate: a verdict's covers does not match what its checks read",
-            "heading": heading,
-            "inadequate": inadequate,
-        }))
-        .into_response();
-    }
+    // ADEQUACY is computed, never declared: once the section is restated,
+    // each statement's checks are measured against its anchors
+    // (`site::cover`). A verdict's `covers` and `gap` are accepted and
+    // ignored.
 
     // ANCHOR: the statement's own line names what each of its checks reads
     // (crag_core::anchor). The line, not the claim: a claim is the agent's
@@ -2445,7 +2436,7 @@ async fn propose(
     if !unanchored.is_empty() {
         return Json(serde_json::json!({
             "ok": false,
-            "error": "unanchored: a check's claim does not name what it reads",
+            "error": "unanchored: a check reads something its statement does not name",
             "heading": heading,
             "inadequate": unanchored,
         }))
@@ -2471,21 +2462,6 @@ async fn propose(
         .filter_map(|v| {
             let reason = LineReason::parse(v.reason.as_deref()?)?;
             Some((v.statement, reason, v.why.clone()))
-        })
-        .collect();
-    // What each verdict said about its checks' reach, by statement.
-    let adequacy: std::collections::HashMap<
-        usize,
-        (crag_core::instruction::propose::Covers, Option<String>),
-    > = body
-        .verdicts
-        .iter()
-        .filter_map(|v| {
-            let covers = crag_core::instruction::propose::Covers::parse(v.covers.as_deref()?)?;
-            let gap = (covers == crag_core::instruction::propose::Covers::Partial)
-                .then(|| v.gap.clone())
-                .flatten();
-            Some((v.statement, (covers, gap)))
         })
         .collect();
     let first_line = |i: usize| section.statements.get(i).map_or(0, |st| st.first_line());
@@ -2653,14 +2629,30 @@ async fn propose(
 
         let result = (|| -> anyhow::Result<Vec<i64>> {
             let touched = crag_core::instruction::site::stated_in(&conn, source_id, &section.hash)?;
+            // A note's section proposed for the first time holds only the
+            // sites `save` placed its checks on: they are kept, never read as
+            // checks the section stopped stating.
+            let first_time =
+                !crag_core::instruction::site::extracted(&conn, source_id)?.contains(&section.hash);
+            if first_time && matches!(target, Proposing::Note { .. }) {
+                let named: std::collections::HashSet<i64> =
+                    stated.iter().map(|(id, _)| *id).collect();
+                for site in crag_core::instruction::site::sites_for_source(&conn, source_id)? {
+                    if site.section_hash == section.hash && !named.contains(&site.check_id) {
+                        if let Some(i) = site.statement_index {
+                            stated.push((site.check_id, i));
+                        }
+                    }
+                }
+            }
             crag_core::instruction::site::restate(&conn, source_id, &section, &stated)?;
-            // What the verdict said about each check's reach is the latest
-            // word on it: a kept check's is rewritten, never its identity.
-            for &(id, statement) in &stated {
-                let (covers, gap) = adequacy
-                    .get(&statement)
-                    .map_or((None, None), |(c, g)| (Some(*c), g.as_deref()));
-                crag_core::instruction::site::set_adequacy(&conn, id, covers, gap)?;
+            // What each statement's checks cover of it, measured again now
+            // that the section's sites are what it states.
+            let mut statements: Vec<usize> = stated.iter().map(|(_, i)| *i).collect();
+            statements.sort_unstable();
+            statements.dedup();
+            for i in statements {
+                crag_core::instruction::site::cover(&conn, &section.hash, i)?;
             }
             crag_core::instruction::site::restate_reasons(&conn, source_id, &section, &reasons)?;
             crag_core::instruction::site::name_extractions(&conn, source_id, &all_sections)?;
@@ -3144,7 +3136,7 @@ mod tests {
             &app,
             "/save",
             serde_json::json!({
-                "story": "Config lives in settings.toml. The entry point is src/index.ts.",
+                "story": "Config lives in settings.toml. The entry point is src/index.ts. The daemon binds loopback.",
                 "project": "crag",
                 "checks": [
                     { "claim": "Config lives in settings.toml.", "kind": "path",
@@ -3171,7 +3163,7 @@ mod tests {
             "{text_of_save}"
         );
         assert!(
-            text_of_save.contains("2 statements of the story owed a verdict"),
+            text_of_save.contains("3 statements of the story owed a verdict"),
             "{text_of_save}"
         );
         let failing = saved["born_failing"][0]["check_id"].as_i64().unwrap();
@@ -3241,7 +3233,11 @@ mod tests {
             "{one}"
         );
         assert!(one.contains("\nReads: path "), "{one}");
-        assert!(one.contains("\nCovers: not stated\n"), "{one}");
+        // What the check does not read of its sentence, worked out by crag.
+        assert!(
+            one.contains("\nCovers: partial. Not checked: \"entry point\".\n"),
+            "{one}"
+        );
         assert!(one.contains("\nNever held\n"), "{one}");
         assert!(one.contains("\nReadings:\n  "), "{one} ");
 
@@ -3274,7 +3270,7 @@ mod tests {
         .await;
         assert_eq!(
             text::saved(&judged),
-            format!("Added to #{note} in crag. 1 check admitted, 1 holds now. 2 statements of the story owed a verdict: propose(source_id={note}).")
+            format!("Added to #{note} in crag. 1 check admitted, 1 holds now. 3 statements of the story owed a verdict: propose(source_id={note}).")
         );
         let judged_id = judged["accepted"][0].as_i64().unwrap();
         let reported = post(
@@ -3468,7 +3464,7 @@ mod tests {
             app,
             "/save",
             serde_json::json!({
-                "story": "a story worth a question",
+                "story": "a story worth a question: the subject says loopback",
                 "project": "crag",
                 "checks": [{
                     "claim": format!("{claim}: it says loopback"),
@@ -3532,7 +3528,12 @@ mod tests {
     async fn save_with_a_source_id_adds_checks_to_that_note_and_can_replace_one() {
         let Bed { app, file, .. } = bed("save-source-id");
         let first = seeded_check(&app, &file, "still says loopback").await;
-        let saved = post(&app, "/save", serde_json::json!({ "story": "x" })).await;
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({ "story": "the file still mentions loopback" }),
+        )
+        .await;
         let note = saved["source_id"].as_i64().unwrap();
 
         let added = post(
@@ -3582,7 +3583,7 @@ mod tests {
             &app,
             "/save",
             serde_json::json!({
-                "story": "the daemon binds loopback",
+                "story": "the daemon binds loopback, never 0.0.0.0; subject.txt.gone is there",
                 "checks": [
                     { "claim": "still says loopback", "kind": "file_contains",
                       "spec": { "path": path, "pattern": "loopback" } },
@@ -4551,7 +4552,8 @@ mod tests {
         // The check whose statement was rewritten is still listed, saying
         // where to propose: never silently dropped.
         assert!(
-            block.contains("one.txt exists \u{b7} statement changed, propose # One again"),
+            block.contains("one.txt exists \u{b7} ")
+                && block.contains("\u{b7} statement changed, propose # One again"),
             "{block}"
         );
 
@@ -4806,8 +4808,8 @@ mod tests {
                       "checks": [{ "claim": "subject says loopback",
                                    "kind": "file_contains",
                                    "spec": { "path": path, "pattern": "loopback" } },
-                                 { "claim": "subject says the", "kind": "file_contains",
-                                   "spec": { "path": path, "pattern": "the" } }] },
+                                 { "claim": "subject says subject", "kind": "file_contains",
+                                   "spec": { "path": path, "pattern": "subject" } }] },
                 ],
             }),
         )
@@ -4820,8 +4822,11 @@ mod tests {
             .starts_with("skipped"));
         assert_eq!(
             first["coverage"],
-            serde_json::json!({"statements_owed": 4, "statements_answered": 2, "checks": 3,
-                               "uncheckable": 0, "partial": 1})
+            // The check saved beside the story sits on the sentence that
+            // names the subject, so it counts too; "Retry logic lives in"
+            // and "still" are left unread by the path and pattern checks.
+            serde_json::json!({"statements_owed": 4, "statements_answered": 2, "checks": 4,
+                               "uncheckable": 0, "partial": 2})
         );
         assert_eq!(first["retired"], serde_json::json!([]), "{first}");
 
@@ -4841,8 +4846,10 @@ mod tests {
         )
         .await;
         assert_eq!(second["ok"], true, "{second}");
+        // Every checked sentence leaves a word unread ("Retry logic",
+        // "still", "old"), and crag says so.
         let full = serde_json::json!({"statements_owed": 4, "statements_answered": 4,
-                                      "checks": 4, "uncheckable": 1, "partial": 1});
+                                      "checks": 5, "uncheckable": 1, "partial": 3});
         assert_eq!(second["coverage"], full);
         assert_eq!(second["born_failing"], serde_json::json!([]), "{second}");
 
@@ -4866,11 +4873,14 @@ mod tests {
         )
         .await;
         assert_eq!(explained["coverage"], full, "{explained}");
+        // A check saved beside the story is placed on the sentence of the
+        // story that names what it reads.
         assert_eq!(
             explained["site"],
-            serde_json::json!({"note": note, "lines": [], "statement": null})
+            serde_json::json!({"note": note, "lines": [3],
+                               "statement": format!("Retry logic lives in {path}.")})
         );
-        assert_eq!(explained["covers"], "coverage not stated", "{explained}");
+        assert_eq!(explained["covers"], "partial", "{explained}");
         let placed = second["admitted"][0]["check_id"].as_i64().unwrap();
         let explained = post(&app, "/recall", serde_json::json!({ "check_id": placed })).await;
         assert_eq!(
@@ -4878,12 +4888,15 @@ mod tests {
             serde_json::json!({"note": note, "lines": [7],
                                "statement": format!("the old file {path}.gone is gone")})
         );
-        assert_eq!(explained["covers"], "existence", "{explained}");
+        // "old file" is left unread by the absence check.
+        assert_eq!(explained["covers"], "partial", "{explained}");
         let partial = first["admitted"][0]["check_id"].as_i64().unwrap();
         let explained = post(&app, "/recall", serde_json::json!({ "check_id": partial })).await;
         assert_eq!(explained["covers"], "partial", "{explained}");
+        // The gap is crag's, not the verdict's: the words of the sentence
+        // the existence check does not read.
         assert_eq!(
-            explained["gap"], "that the retry logic is in it",
+            explained["gap"], "not checked: \"Retry logic\"",
             "{explained}"
         );
 
@@ -4898,16 +4911,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_path_check_claiming_full_coverage_is_refused_with_the_way_out() {
+    async fn what_a_statements_checks_cover_is_computed_from_its_anchors() {
         let ProposeBed {
             app,
             db,
             section_hash,
         } = propose_bed("propose-existence", agents_md_fixture()).await;
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::write(repo.join("one.txt"), "x").unwrap();
         let path_check = serde_json::json!([{
-            "claim": "AGENTS.md exists", "kind": "path", "spec": { "path": "AGENTS.md" }
+            "claim": "one.txt exists", "kind": "path", "spec": { "path": "one.txt" }
         }]);
-        let resp = post(
+        // A declared `covers` is ignored: one anchor of three is read, so the
+        // check covers part of its statement and the gap names the rest.
+        let partial = post(
             &app,
             "/propose",
             serde_json::json!({
@@ -4916,50 +4933,22 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(resp["ok"], false, "{resp}");
-        assert_eq!(
-            resp["inadequate"],
-            serde_json::json!([{
-                "statement": 0,
-                "error": "path only proves the thing exists. If the statement says nothing \
-                          more, answer covers: \"existence\". Otherwise add a check that reads \
-                          what it says (file_contains, config_key, http, judged with a \
-                          command), or covers: \"partial\" with the gap."
-            }])
-        );
-        assert!(resp.get("admitted").is_none(), "nothing admitted: {resp}");
-
-        // No covers at all is refused the same way.
-        let bare = post(
-            &app,
-            "/propose",
-            serde_json::json!({
-                "project": "widget", "path": "AGENTS.md", "section": section_hash,
-                "verdicts": [{ "statement": 0, "checks": path_check }]
-            }),
-        )
-        .await;
-        assert_eq!(bare["ok"], false, "{bare}");
-
-        // Partial with the gap named is admitted, and the block says so.
-        let partial = post(
-            &app,
-            "/propose",
-            serde_json::json!({
-                "project": "widget", "path": "AGENTS.md", "section": section_hash,
-                "verdicts": [{ "statement": 0, "covers": "partial",
-                               "gap": "that it says # One", "checks": path_check }]
-            }),
-        )
-        .await;
         assert_eq!(partial["ok"], true, "{partial}");
-        let agents =
-            std::fs::read_to_string(db.parent().unwrap().join("repo").join("AGENTS.md")).unwrap();
-        assert!(agents.contains(" \u{b7} 1 partly covered"), "{agents}");
-
-        // Re-proposing with full coverage and a content check updates the
-        // same check's covers: identity does not include it.
         let id = partial["admitted"][0]["check_id"].as_i64().unwrap();
+        let explained = post(&app, "/recall", serde_json::json!({ "check_id": id })).await;
+        assert_eq!(explained["covers"], "partial", "{explained}");
+        let gap = explained["gap"].as_str().unwrap();
+        assert!(gap.starts_with("not checked: "), "{gap}");
+        assert!(
+            gap.contains("AGENTS.md") && gap.contains("NOTES.md"),
+            "{gap}"
+        );
+        assert!(!gap.contains("one.txt"), "{gap}");
+        let agents = std::fs::read_to_string(repo.join("AGENTS.md")).unwrap();
+        assert!(agents.contains("1 partly covered"), "{agents}");
+
+        // Checks on every name it points at cover it in full; the same check
+        // is kept and its coverage measured again.
         let listed = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
         let hash = listed["files"][0]["sections"][0]["hash"].clone();
         let full = post(
@@ -4967,10 +4956,12 @@ mod tests {
             "/propose",
             serde_json::json!({
                 "project": "widget", "path": "AGENTS.md", "section": hash,
-                "verdicts": [{ "statement": 0, "covers": "full", "checks": [
+                "verdicts": [{ "statement": 0, "checks": [
                     path_check[0].clone(),
                     { "claim": "AGENTS.md says # One", "kind": "file_contains",
-                      "spec": { "path": "AGENTS.md", "pattern": "# One" } }
+                      "spec": { "path": "AGENTS.md", "pattern": "# One" } },
+                    { "claim": "NOTES.md says # Nowhere", "kind": "file_contains",
+                      "spec": { "path": "NOTES.md", "pattern": "# Nowhere" } }
                 ]}]
             }),
         )
@@ -5182,7 +5173,7 @@ mod tests {
             &app,
             "/save",
             serde_json::json!({
-                "story": "the bundle carries its banner",
+                "story": "the bundle cli.js carries its banner `#!/usr/bin/env node`",
                 "project": "crag",
                 "checks": [
                     { "claim": "cli.js starts with #!/usr/bin/env node", "kind": "file_contains",
@@ -5224,7 +5215,7 @@ mod tests {
             &app,
             "/save",
             serde_json::json!({
-                "story": "the daemon answers its own health",
+                "story": "the daemon at 127.0.0.1 answers its own /health",
                 "project": "crag",
                 "checks": [
                     {
@@ -6281,7 +6272,7 @@ crag · 0 rules
             &app,
             "/save",
             serde_json::json!({
-                "story": "a note with one good check and four malformed ones",
+                "story": "a note with one good check and four malformed ones: the subject says loopback",
                 "checks": [
                     { "claim": "good: it says loopback", "kind": "file_contains",
                       "spec": { "path": path, "pattern": "loopback" } },
@@ -6331,7 +6322,7 @@ crag · 0 rules
                     &app,
                     "/save",
                     serde_json::json!({
-                        "story": "the crates mention x",
+                        "story": "the crates mention `x`",
                         "project": project,
                         "checks": [{ "claim": "crates mention x", "kind": "file_contains",
                                      "spec": { "path": "crates", "pattern": "x" } }],
@@ -6998,7 +6989,7 @@ with the hooks and the daemon",
             &app,
             "/save",
             serde_json::json!({
-                "story": "what the sweep may and may not ask",
+                "story": "what the sweep may and may not ask: example.invalid, db.example.invalid on 5432, the daemon at 127.0.0.1, localhost port 1, the file that says loopback, retired.example.invalid",
                 "project": "crag",
                 "checks": [
                     { "claim": "example.invalid answers", "kind": "http",

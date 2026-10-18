@@ -3274,7 +3274,7 @@ mod tests {
             &app,
             "/save",
             serde_json::json!({
-                "story": "The daemon binds loopback only, on port 8786.",
+                "story": "The daemon binds loopback only, never 0.0.0.0, on port 8786.",
                 "project": "crag",
                 "checks": [
                     { "claim": "says 0.0.0.0", "kind": "file_contains",
@@ -3361,7 +3361,11 @@ mod tests {
         );
         assert_eq!(block.matches("CHANGED:").count(), 1, "{block}");
         assert_eq!(block.matches("VIOLATED:").count(), 1, "{block}");
-        assert!(block.contains("\"says loopback\""), "{block}");
+        // The fact quotes what the note says, not the agent's claim.
+        assert!(
+            block.contains("\"The daemon binds loopback only, never 0.0.0.0, on port 8786.\""),
+            "{block}"
+        );
         assert!(block.contains("\"the bind is reviewed\""), "{block}");
         assert!(!block.contains("HOLDS"), "{block}");
         assert!(!block.contains("says 0.0.0.0"), "never proven: {block}");

@@ -72,24 +72,10 @@ pub fn candidates(kind: Kind, spec: &Spec) -> Vec<String> {
     out
 }
 
-/// The anchor `texts` name for `kind`/`spec`: the first candidate found in
-/// any of them. `Some("")` for a kind that is always anchored; `None` when
-/// no text names what the check reads.
-pub fn named(kind: Kind, spec: &Spec, texts: &[&str]) -> Option<String> {
-    let names = candidates(kind, spec);
-    if matches!(kind, Kind::Session | Kind::Judged) {
-        return Some(String::new());
-    }
-    let haystacks: Vec<String> = texts.iter().map(|t| normal(t)).collect();
-    names.into_iter().find(|n| {
-        let n = normal(n);
-        haystacks.iter().any(|h| contains_word(h, &n))
-    })
-}
-
-/// Whether `texts` name what `kind`/`spec` reads.
+/// Whether `texts` name what `kind`/`spec` reads: one of them has an anchor
+/// ([`crate::ground`]) the check reads, or writes its name verbatim.
 pub fn is_named(kind: Kind, spec: &Spec, texts: &[&str]) -> bool {
-    named(kind, spec, texts).is_some()
+    texts.iter().any(|t| crate::ground::admits(kind, spec, t))
 }
 
 /// Why a check is refused for reading what its statement does not name, with
@@ -99,12 +85,12 @@ pub fn refusal(kind: Kind, spec: &Spec) -> String {
     let read = crate::spec::read_of(kind, spec);
     match names.first() {
         Some(name) => format!(
-            "unanchored: the check reads {read}, and its claim does not name it. A change \
-             to something the statement never mentions is not a change to what it says. \
-             Name it in the claim (for example \"... {name} ...\"), or check what the \
-             statement does name"
+            "unanchored: the check reads {read}, and no statement it is about names it. A \
+             change to something the statement never mentions is not a change to what it \
+             says. Say it where the statement is (for example \"... `{name}` ...\"), or \
+             check what the statement does name"
         ),
-        None => format!("unanchored: the check reads {read}, which nothing in its claim names"),
+        None => format!("unanchored: the check reads {read}, which no statement it is about names"),
     }
 }
 
@@ -173,7 +159,7 @@ fn normal(text: &str) -> String {
 
 /// Whether `needle` occurs in `hay` not glued to a longer word: `8786` is
 /// not named by `87860`, `port` not by `export`.
-fn contains_word(hay: &str, needle: &str) -> bool {
+pub fn contains_word(hay: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
@@ -261,6 +247,9 @@ mod tests {
         let key = spec(serde_json::json!({ "path": "a.toml", "key": "server.port" }));
         assert!(is_named(Kind::ConfigKey, &key, &["server.port is 8786"]));
         assert!(is_named(Kind::ConfigKey, &key, &["the port is 8786"]));
+        let valued =
+            spec(serde_json::json!({ "path": "a.toml", "key": "server.port", "equals": "8786" }));
+        assert!(is_named(Kind::ConfigKey, &valued, &["the port is 8786"]));
         assert!(!is_named(Kind::ConfigKey, &key, &["we export it"]));
     }
 
@@ -318,6 +307,6 @@ mod tests {
             why.starts_with("unanchored: the check reads file_contains crates/x.rs"),
             "{why}"
         );
-        assert!(why.contains("\"... fn main ...\""), "{why}");
+        assert!(why.contains("\"... `fn main` ...\""), "{why}");
     }
 }

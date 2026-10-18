@@ -285,6 +285,88 @@ pub fn resite_legacy_reason(
         .map(|st| st.index)
 }
 
+/// The statement of `text` (a note's story, split the way a file is) that
+/// names what `kind`/`spec` reads ([`crate::ground`]): its section's hash,
+/// its index and its text. `None` when no statement names it. A note's check
+/// is placed on that statement, so a fact about it is a fact about what the
+/// note says, not about a claim the agent wrote beside it.
+pub fn naming_statement(
+    text: &str,
+    kind: crate::spec::Kind,
+    spec: &crate::spec::Spec,
+) -> Option<(String, usize, String)> {
+    crate::instruction::section::split(text)
+        .into_iter()
+        .find_map(|section| {
+            section
+                .statements
+                .iter()
+                .find(|st| crate::ground::admits(kind, spec, &st.text))
+                .map(|st| (section.hash.clone(), st.index, st.text.clone()))
+        })
+}
+
+/// Place `check_id` on one statement: a site, without marking the section
+/// extracted (only a proposal of the whole section does that).
+pub fn place(
+    conn: &Connection,
+    check_id: i64,
+    (hash, index, text): &(String, usize, String),
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO check_sites
+           (check_id, section_hash, statement_index, statement_text)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![check_id, hash, *index as i64, text],
+    )?;
+    Ok(())
+}
+
+/// Work out again what the live checks placed on one statement cover of it
+/// ([`crate::ground::coverage`]), and store it on each: `covers` (`full` or
+/// `partial`) and the gap, the anchors and words of the statement none of
+/// them reads. Computed from the statement and the checks, never declared.
+pub fn cover(conn: &Connection, hash: &str, index: usize) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT c.id, c.kind, c.spec_json, s.statement_text
+           FROM check_sites s JOIN checks c ON c.id = s.check_id
+          WHERE s.section_hash = ?1 AND s.statement_index = ?2 AND c.retired_at IS NULL",
+    )?;
+    let rows = stmt
+        .query_map(params![hash, index as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let Some(text) = rows.first().map(|r| r.3.clone()) else {
+        return Ok(());
+    };
+    let checks: Vec<(crate::spec::Kind, crate::spec::Spec)> = rows
+        .iter()
+        .filter_map(|(_, k, s, _)| {
+            Some((
+                crate::spec::Kind::parse(k)?,
+                crate::spec::Spec::parse(s).ok()?,
+            ))
+        })
+        .collect();
+    let coverage = crate::ground::coverage(&text, &checks);
+    let covers = match coverage.covers() {
+        "full" => Some(crate::instruction::propose::Covers::Full),
+        "partial" => Some(crate::instruction::propose::Covers::Partial),
+        _ => None,
+    };
+    let gap = coverage.gap();
+    for (id, ..) in &rows {
+        set_adequacy(conn, *id, covers, gap.as_deref())?;
+    }
+    Ok(())
+}
+
 /// Replace every site the note's checks hold in `section` with `stated`:
 /// the (check, statement index) pairs this extraction of the section
 /// produced. Records the section as extracted.
