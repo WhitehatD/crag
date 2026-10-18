@@ -47,6 +47,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   finished background task to the model as a `<task-notification>` prompt;
   the hook now delivers nothing for it, instead of a full recall that could
   time out while agents run.
+- **The daemon is the only writer.** The hook writes nothing: its run tally
+  (seen, read, failed, how long) goes to a new `/sighting` route when the run
+  ends, the once-per-session post-tool mark to `/shown`, and a tool call to
+  `/touch` as before, with no direct fallback. With no daemon, nothing is
+  written and nothing is delivered. The hook no longer creates or migrates
+  the ledger. A test fails the build if the hook or the MCP bridge gains a
+  write.
 - The recall log line carries `embed_ms`, `rank_ms` and `read_ms`.
 - A history note (superseded, or naming tools that no longer exist) is never
   put in the prompt block. It is still found by `recall`.

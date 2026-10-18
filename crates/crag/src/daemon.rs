@@ -161,7 +161,7 @@ impl Engine {
             Some(port) => resolver.answering_itself(*port, move |path| match path {
                 "/health" => (200, health_body(self).to_string()),
                 p if CALLS.iter().any(|(route, _)| *route == p)
-                    || matches!(p, "/first-prompt" | "/touch") =>
+                    || matches!(p, "/first-prompt" | "/touch" | "/sighting" | "/shown") =>
                 {
                     (405, String::new())
                 }
@@ -286,7 +286,9 @@ fn router(engine: App) -> Router {
         )
         // Harness-internal, not one of the five: see the module doc.
         .route("/first-prompt", post(first_prompt))
-        .route("/touch", post(touch));
+        .route("/touch", post(touch))
+        .route("/sighting", post(sighting))
+        .route("/shown", post(shown));
     // A test asks a reconcile pass directly; nothing outside the daemon
     // does: the daemon runs it itself when a checkout's HEAD moved.
     #[cfg(test)]
@@ -1751,6 +1753,93 @@ fn on_arrival(app: &App, headers: &HeaderMap) {
 /// `/touch`: record what one tool call left behind — the call in the
 /// session's tool log, each touched path in the working set — under the
 /// write mutex, in one transaction.
+/// One hook run's tally, sent by the hook when the run ends.
+#[derive(Deserialize)]
+struct SightingIn {
+    harness: String,
+    event: String,
+    /// `understood`, `not_understood` or `subjectless`; `None` when the
+    /// payload never parsed.
+    #[serde(default)]
+    reading: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    failed: bool,
+    #[serde(default)]
+    elapsed_ms: Option<i64>,
+}
+
+/// `/sighting`: record one hook run in `harness_sightings`. The hook is a
+/// relay and writes nothing itself; this is where its run is counted.
+async fn sighting(State(app): State<App>, Json(body): Json<SightingIn>) -> impl IntoResponse {
+    use crag_core::harness::Reading;
+    let reading = match body.reading.as_deref() {
+        Some("understood") => Some(Reading::Understood),
+        Some("subjectless") => Some(Reading::Subjectless),
+        Some("not_understood") => Some(Reading::NotUnderstood),
+        _ => None,
+    };
+    let now = crag_core::store::record::utcnow_iso();
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+    let recorded = (|| -> anyhow::Result<()> {
+        if let Some(r) = reading {
+            crag_core::harness::record(
+                &conn,
+                &body.harness,
+                &body.event,
+                r,
+                body.cwd.as_deref(),
+                body.session.as_deref(),
+                &now,
+            )?;
+        }
+        if body.failed {
+            crag_core::harness::record_error(
+                &conn,
+                &body.harness,
+                &body.event,
+                reading.is_none(),
+                &now,
+            )?;
+        }
+        if let Some(ms) = body.elapsed_ms {
+            crag_core::harness::record_elapsed(&conn, &body.harness, &body.event, ms)?;
+        }
+        Ok(())
+    })();
+    match recorded {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => fail(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ShownIn {
+    session_id: String,
+    check_id: i64,
+}
+
+/// `/shown`: mark that a post-tool line of a session named a check, and say
+/// whether this was the first time.
+async fn shown(State(app): State<App>, Json(body): Json<ShownIn>) -> impl IntoResponse {
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+    match conn.execute(
+        "INSERT INTO post_tool_shown (session_id, check_id, shown_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(session_id, check_id) DO NOTHING",
+        rusqlite::params![
+            body.session_id,
+            body.check_id,
+            crag_core::store::record::utcnow_iso()
+        ],
+    ) {
+        Ok(n) => Json(serde_json::json!({ "ok": true, "first": n == 1 })).into_response(),
+        Err(e) => fail(e).into_response(),
+    }
+}
+
 async fn touch(
     State(app): State<App>,
     headers: HeaderMap,

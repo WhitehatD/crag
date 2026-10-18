@@ -319,7 +319,8 @@ pub fn run(
     if std::io::stdin().read_to_string(&mut raw).is_err() {
         raw.clear();
     }
-    let out = guarded(event, harness_name, db, |attempt| {
+    let attempt = Attempt::new(harness_name);
+    let out = guarded(event, &attempt, |attempt| {
         try_run(&raw, attempt, event, db, roots, captures, daemon_url)
     });
     if !out.is_empty() {
@@ -327,57 +328,86 @@ pub fn run(
         // A closed stdout is the harness's business; the exit stays 0.
         let _ = writeln!(std::io::stdout(), "{out}");
     }
-    // How long the harness waited on this run, once the answer is out: the
-    // number a timeout is diagnosed from, kept with the tally so it costs
-    // one row per (harness, event) and no log. A tally that cannot be
-    // written does not fail the hook.
-    let harness = harness_name
-        .and_then(Harness::parse)
-        .unwrap_or_else(|| harness::detect_from_payload(&parse_payload(&raw).unwrap_or_default()));
-    let _ = record_elapsed(db, harness, event, started.elapsed());
+    // The run's tally, once the answer is out: that it ran, what it read, how
+    // it ended and how long the harness waited. The daemon writes it; with
+    // no daemon nothing is written, and the run is still over.
+    if attempt.harness.get().is_none() {
+        attempt.harness.set(Some(harness::detect_from_payload(
+            &parse_payload(&raw).unwrap_or_default(),
+        )));
+    }
+    tally_via_daemon(daemon_url, &attempt, event, started.elapsed());
     Ok(())
 }
 
-/// Record how long one hook run took, in the sighting tally
-/// ([`crag_core::harness::record_elapsed`]).
-fn record_elapsed(
-    db: &Path,
-    harness: Harness,
+/// What one hook run has established so far: which harness to render for,
+/// what the payload carried, and whether the run failed. Sent to the daemon
+/// as the run's tally when it ends ([`tally_via_daemon`]).
+pub(crate) struct Attempt {
+    harness: std::cell::Cell<Option<Harness>>,
+    /// How much of the payload was read; `None` until it parsed.
+    reading: std::cell::Cell<Option<crag_core::harness::Reading>>,
+    cwd: std::cell::RefCell<Option<String>>,
+    session: std::cell::RefCell<Option<String>>,
+    failed: std::cell::Cell<bool>,
+}
+
+impl Attempt {
+    pub(crate) fn new(harness_name: Option<&str>) -> Self {
+        Self {
+            harness: std::cell::Cell::new(harness_name.and_then(Harness::parse)),
+            reading: std::cell::Cell::new(None),
+            cwd: std::cell::RefCell::new(None),
+            session: std::cell::RefCell::new(None),
+            failed: std::cell::Cell::new(false),
+        }
+    }
+}
+
+/// Send one run's tally to the daemon, which records it in
+/// `harness_sightings`. Bounded and best effort: a daemon that does not
+/// answer leaves the run untallied, and the hook has already printed.
+pub(crate) fn tally_via_daemon(
+    daemon_url: &str,
+    attempt: &Attempt,
     event: Event,
     elapsed: std::time::Duration,
-) -> Result<()> {
-    let conn = rusqlite::Connection::open(db)?;
-    conn.busy_timeout(std::time::Duration::from_secs(2))?;
-    crag_core::harness::record_elapsed(
-        &conn,
-        harness.name(),
-        event.as_str(),
-        elapsed.as_millis().min(i64::MAX as u128) as i64,
-    )
+) {
+    use crag_core::harness::Reading;
+    let Some(harness) = attempt.harness.get() else {
+        return;
+    };
+    let reading = attempt.reading.get().map(|r| match r {
+        Reading::NotUnderstood => "not_understood",
+        Reading::Understood => "understood",
+        Reading::Subjectless => "subjectless",
+    });
+    let body = serde_json::json!({
+        "harness": harness.name(),
+        "event": event.as_str(),
+        "reading": reading,
+        "cwd": *attempt.cwd.borrow(),
+        "session": *attempt.session.borrow(),
+        "failed": attempt.failed.get(),
+        "elapsed_ms": elapsed.as_millis().min(i64::MAX as u128) as i64,
+    });
+    let _ = ureq::post(&format!("{daemon_url}/sighting"))
+        .timeout(std::time::Duration::from_millis(TALLY_WAIT_MS))
+        .send_json(body);
 }
 
-/// What one hook run has established so far, for the failure line if it does
-/// not finish: which harness to render it for, and whether this run's
-/// sighting is already tallied.
-struct Attempt {
-    harness: std::cell::Cell<Option<Harness>>,
-    sighted: std::cell::Cell<bool>,
-}
+/// How long a hook waits for the daemon to take its tally.
+const TALLY_WAIT_MS: u64 = 500;
 
-/// Run `body` and return what the hook prints: `body`'s rendered output, or —
-/// when it returns an error or panics — the one failure line, rendered for
-/// the harness and tallied in `harness_sightings.errored`.
-fn guarded(
+/// Run `body` and return what the hook prints: `body`'s rendered output, or,
+/// when it returns an error or panics, the one failure line, rendered for
+/// the harness and marked failed on `attempt` for its tally.
+pub(crate) fn guarded(
     event: Event,
-    harness_name: Option<&str>,
-    db: &Path,
+    attempt: &Attempt,
     body: impl FnOnce(&Attempt) -> Result<String>,
 ) -> String {
-    let attempt = Attempt {
-        harness: std::cell::Cell::new(harness_name.and_then(Harness::parse)),
-        sighted: std::cell::Cell::new(false),
-    };
-    let reason = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&attempt))) {
+    let reason = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(attempt))) {
         Ok(Ok(out)) => return out,
         Ok(Err(e)) => failure_reason(&e),
         Err(_) => "panicked".to_string(),
@@ -388,7 +418,8 @@ fn guarded(
         .harness
         .get()
         .unwrap_or_else(|| harness::detect_from_payload(&serde_json::Value::Null));
-    let _ = record_failure(db, harness, event, !attempt.sighted.get());
+    attempt.harness.set(Some(harness));
+    attempt.failed.set(true);
     harness::render_context(harness, event, &failure_line(event, &reason))
 }
 
@@ -460,20 +491,14 @@ fn try_run(
     attempt.harness.set(Some(harness));
 
     let incoming = harness::normalize(harness, &payload);
-    // A hook is the first thing that runs on a machine crag was just attached
-    // to, and a read-only open of a file that does not exist yet fails. Bring
-    // the ledger into existence here so no hook depends on a daemon or an
-    // `init` having gone first: attaching is enough.
-    bootstrap(db)?;
-
-    // Leave a mark BEFORE anything can decline to continue. An event that
-    // fires outside a repository still proves the harness dispatched it, and
-    // that proof is the difference between "crag is quiet because there is
-    // nothing to say" and "crag is quiet because it is no longer being called".
-    // Bookkeeping: a tally that cannot be written does not fail the hook.
-    attempt
-        .sighted
-        .set(record_sighting(db, harness, event, &incoming).is_ok());
+    // What the run read, for its tally, set BEFORE anything can decline to
+    // continue. An event that fires outside a repository still proves the
+    // harness dispatched it, and that proof is the difference between "crag
+    // is quiet because there is nothing to say" and "crag is quiet because it
+    // is no longer being called". The daemon records it when the run ends.
+    attempt.reading.set(Some(reading(event, &incoming)));
+    *attempt.cwd.borrow_mut() = incoming.cwd.as_ref().map(crag_core::paths::slash);
+    *attempt.session.borrow_mut() = incoming.session_id.clone();
     // A tool call crag could not read is kept whole, so the next unknown
     // payload shape is captured rather than guessed at. A call that named its
     // tool and simply carried nothing to log is not an unknown shape.
@@ -496,11 +521,11 @@ fn try_run(
     let context = match event {
         Event::Prompt => prompt(&store, &here, &caller, &incoming, daemon_url)?,
         Event::PostTool => {
-            let touch = post_tool(db, &store, &roots, &here, &incoming, daemon_url)?;
+            let touch = post_tool(&store, &roots, &here, &incoming, daemon_url)?;
             // Only where the harness carries what a post-tool hook prints to
             // the model, and never at the cost of the tool call's record.
             if harness.dialect().tool_context {
-                nudge(db, &store, &roots, &here, &touch).unwrap_or_default()
+                nudge(db, &store, &roots, &here, &touch, daemon_url).unwrap_or_default()
             } else {
                 String::new()
             }
@@ -1311,11 +1336,9 @@ fn declared(req: ureq::Request, caller: &crag_core::Session) -> ureq::Request {
 /// intersection is an exact match rather than a guess, and a working set
 /// recorded on Windows means the same thing read on Linux.
 ///
-/// THROUGH THE DAEMON when it is up, because the daemon is the only writer.
-/// The hook writes through a connection of its own only when no daemon
-/// answered at all ([`touch_via_daemon`]).
+/// THROUGH THE DAEMON, because the daemon is the only writer: with no daemon
+/// the call is not logged, and the hook says nothing about it.
 fn post_tool(
-    db: &Path,
     store: &Store,
     roots: &DeviceRoots,
     here: &Standing,
@@ -1326,15 +1349,7 @@ fn post_tool(
     if touch.is_empty() {
         return Ok(touch);
     }
-    if touch_via_daemon(daemon_url, here.root(), &touch)
-        .answered()?
-        .is_some()
-    {
-        return Ok(touch);
-    }
-    let conn = rusqlite::Connection::open(db)?;
-    conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    crag_core::read::tool_log::record_touch(&conn, &touch)?;
+    touch_via_daemon(daemon_url, here.root(), &touch).answered()?;
     Ok(touch)
 }
 
@@ -1355,6 +1370,7 @@ fn nudge(
     roots: &DeviceRoots,
     here: &Standing,
     touch: &crag_core::read::tool_log::Touch,
+    daemon_url: &str,
 ) -> Result<String> {
     if !here.identified() {
         return Ok(String::new());
@@ -1392,10 +1408,11 @@ fn nudge(
         }
         found.sort_by_key(|(order, s)| (*order, s.check_id));
         for (_, said) in found {
-            if shown_this_session(db, &here.session_id, said.check_id)? {
+            // Named once per session: the daemon marks it, and says whether
+            // this is the first time. With no daemon, nothing is named.
+            if !first_shown_via_daemon(daemon_url, &here.session_id, said.check_id) {
                 continue;
             }
-            mark_shown(db, &here.session_id, said.check_id)?;
             return Ok(format!(
                 "crag: you just touched {rel}. Remembered about it, {}",
                 said.text
@@ -1598,31 +1615,15 @@ fn first_upper(why: &str) -> String {
     }
 }
 
-/// Whether a post-tool line of this session already named `check_id`.
-fn shown_this_session(db: &Path, session_id: &str, check_id: i64) -> Result<bool> {
-    use rusqlite::OptionalExtension;
-    let conn = rusqlite::Connection::open(db)?;
-    conn.busy_timeout(std::time::Duration::from_secs(2))?;
-    Ok(conn
-        .query_row(
-            "SELECT 1 FROM post_tool_shown WHERE session_id = ?1 AND check_id = ?2",
-            rusqlite::params![session_id, check_id],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
-}
-
-/// Record that a post-tool line of this session named `check_id`.
-fn mark_shown(db: &Path, session_id: &str, check_id: i64) -> Result<()> {
-    let conn = rusqlite::Connection::open(db)?;
-    conn.busy_timeout(std::time::Duration::from_secs(2))?;
-    conn.execute(
-        "INSERT INTO post_tool_shown (session_id, check_id, shown_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(session_id, check_id) DO NOTHING",
-        rusqlite::params![session_id, check_id, crag_core::store::record::utcnow_iso()],
-    )?;
-    Ok(())
+/// Ask the daemon to mark that a post-tool line of this session named
+/// `check_id`: `true` when this is the first time, `false` when it was named
+/// before or no daemon answered.
+fn first_shown_via_daemon(daemon_url: &str, session_id: &str, check_id: i64) -> bool {
+    let body = serde_json::json!({ "session_id": session_id, "check_id": check_id });
+    match ask_daemon(ureq::post(&format!("{daemon_url}/shown")), &body) {
+        Asked::Answered(v) => v["first"].as_bool().unwrap_or(false),
+        _ => false,
+    }
 }
 
 /// What one tool call left behind, read from the payload; nothing is written.
@@ -1830,67 +1831,6 @@ fn capture_unknown(
     Ok(path)
 }
 
-/// Tally that this harness dispatched this event, and whether crag could read
-/// what came with it. Never fatal: a hook does not fail over its own bookkeeping.
-fn record_sighting(
-    db: &Path,
-    harness: Harness,
-    event: Event,
-    incoming: &harness::Incoming,
-) -> Result<()> {
-    let conn = rusqlite::Connection::open(db)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    crag_core::harness::record(
-        &conn,
-        harness.name(),
-        event.as_str(),
-        reading(event, incoming),
-        incoming
-            .cwd
-            .as_ref()
-            .map(crag_core::paths::slash)
-            .as_deref(),
-        incoming.session_id.as_deref(),
-        &crag_core::store::record::utcnow_iso(),
-    )
-}
-
-/// Tally a run that printed a failure line. `first` when its sighting was
-/// never recorded — the failure came before it, or writing it failed — so the
-/// run still counts as seen. The failure may have come before
-/// [`bootstrap`], so the ledger is brought to its current shape here too.
-fn record_failure(db: &Path, harness: Harness, event: Event, first: bool) -> Result<()> {
-    let conn = rusqlite::Connection::open(db)?;
-    conn.busy_timeout(std::time::Duration::from_secs(2))?;
-    crag_core::store::schema::ensure(&conn)?;
-    crag_core::harness::record_error(
-        &conn,
-        harness.name(),
-        event.as_str(),
-        first,
-        &crag_core::store::record::utcnow_iso(),
-    )
-}
-
-/// Make sure the ledger exists and carries the shape crag reads.
-///
-/// Called at the top of every hook event. It is one `CREATE ... IF NOT EXISTS`
-/// batch against an already-open connection, so on the overwhelmingly common
-/// path — a ledger that has existed for months — it costs a schema lookup and
-/// writes nothing. The rare path it buys is the one that matters: the very
-/// first session after `crag init`, which must not greet a new user with an
-/// error about a missing table.
-fn bootstrap(db: &Path) -> Result<()> {
-    if let Some(dir) = db.parent() {
-        if !dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(dir)?;
-        }
-    }
-    let conn = rusqlite::Connection::open(db)?;
-    conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    crag_core::store::schema::ensure(&conn)
-}
-
 /// Every project this conversation put its hands on at or after `since`,
 /// most recently touched first. The conversation is `session_id` and every
 /// id linked to it ([`crag_core::read::tool_log::conversation`]).
@@ -2089,7 +2029,7 @@ mod tests {
         let incoming = harness::normalize(Harness::ClaudeCode, &payload);
         let (url, daemon) = one_shot_daemon(r#"{"ok":true}"#);
 
-        post_tool(&db, &store, &roots, &here, &incoming, &url).unwrap();
+        post_tool(&store, &roots, &here, &incoming, &url).unwrap();
 
         let (request_line, body) = daemon.join().unwrap();
         assert!(request_line.starts_with("POST /touch "), "{request_line}");
@@ -2114,9 +2054,9 @@ mod tests {
     }
 
     #[test]
-    fn a_post_tool_call_is_recorded_directly_when_a_daemon_does_not_know_the_route() {
-        // An older daemon answers 404 for `/touch`: it recorded nothing, so
-        // the hook does.
+    fn a_daemon_that_does_not_know_the_route_gets_nothing_written_by_the_hook() {
+        // An older daemon answers 404 for `/touch`. The hook is a relay: it
+        // writes nothing of its own, so nothing lands.
         let db = never_answered_ledger("touch-404");
         // leyoda is a project crag knows: a call naming any other is not
         // work anywhere.
@@ -2135,7 +2075,7 @@ mod tests {
         };
         let (url, server) = one_shot_daemon_with("404 Not Found", "");
 
-        post_tool(&db, &store, &roots, &here, &incoming, &url).unwrap();
+        post_tool(&store, &roots, &here, &incoming, &url).unwrap();
         server.join().unwrap();
 
         let conn = rusqlite::Connection::open(&db).unwrap();
@@ -2146,7 +2086,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(n, 1);
+        assert_eq!(n, 0, "the hook never writes the ledger");
     }
 
     #[test]
@@ -2159,6 +2099,7 @@ mod tests {
         // work anywhere.
         note(&db, Some("leyoda"), "a leyoda story");
         let store = Store::open_readonly(&db).unwrap();
+        let url = serve(&db);
         let roots = DeviceRoots::load(None);
         let here = standing_for("crag");
         let incoming = Incoming {
@@ -2170,7 +2111,7 @@ mod tests {
             project: Some("leyoda".to_string()),
             ..Incoming::default()
         };
-        post_tool(&db, &store, &roots, &here, &incoming, &no_daemon()).unwrap();
+        post_tool(&store, &roots, &here, &incoming, &url).unwrap();
 
         let conn = rusqlite::Connection::open(&db).unwrap();
         let (project, path, tool): (String, String, String) = conn
@@ -2200,7 +2141,7 @@ mod tests {
             project: None,
             ..Incoming::default()
         };
-        post_tool(&db, &store, &roots, &here, &incoming, &no_daemon()).unwrap();
+        post_tool(&store, &roots, &here, &incoming, &no_daemon()).unwrap();
 
         let conn = rusqlite::Connection::open(&db).unwrap();
         let n: i64 = conn
@@ -2216,6 +2157,7 @@ mod tests {
         // tests before every commit" could never be answered.
         let db = never_answered_ledger("tool-log");
         let store = Store::open_readonly(&db).unwrap();
+        let url = serve(&db);
         let roots = DeviceRoots::load(None);
         let here = standing_for("crag");
         let payload = serde_json::json!({
@@ -2225,7 +2167,7 @@ mod tests {
         });
         let incoming = harness::normalize(Harness::ClaudeCode, &payload);
         assert!(understood(Event::PostTool, &incoming));
-        post_tool(&db, &store, &roots, &here, &incoming, &no_daemon()).unwrap();
+        post_tool(&store, &roots, &here, &incoming, &url).unwrap();
 
         let conn = rusqlite::Connection::open(&db).unwrap();
         let got = crag_core::read::tool_log::calls_of(&conn, "crag", "s").unwrap();
@@ -2447,6 +2389,7 @@ mod tests {
             "global: the Kustomize calendar slot overlay is booked in UTC",
         );
         let store = Store::open_readonly(&db).unwrap();
+        let url = serve(&db);
         let daemon = serve(&db);
         let roots = DeviceRoots::load(None);
         let cwd = workspace.join("crag");
@@ -2478,7 +2421,7 @@ mod tests {
                 tool,
                 serde_json::json!({ "project": project }),
             );
-            post_tool(&db, &store, &roots, &here, &call, &no_daemon()).unwrap();
+            post_tool(&store, &roots, &here, &call, &url).unwrap();
         }
         let out = prompt(&store, &here, &caller, &asking(ask), &daemon).unwrap();
         assert!(!out.contains("Cilium"), "{out}");
@@ -2498,7 +2441,7 @@ mod tests {
             "mcp__crag__recall",
             serde_json::json!({ "project": "leyoda" }),
         );
-        post_tool(&db, &store, &roots, &blind, &call, &no_daemon()).unwrap();
+        post_tool(&store, &roots, &blind, &call, &url).unwrap();
         touched_row(&db, UNKNOWN_SESSION, "leyoda", 60);
         let rows: i64 = rusqlite::Connection::open(&db)
             .unwrap()
@@ -2520,7 +2463,7 @@ mod tests {
             "mcp__crag__recall",
             serde_json::json!({ "project": "leyoda" }),
         );
-        post_tool(&db, &store, &roots, &here, &call, &no_daemon()).unwrap();
+        post_tool(&store, &roots, &here, &call, &url).unwrap();
         let out = prompt(&store, &here, &caller, &asking(ask), &daemon).unwrap();
         assert!(out.contains("Cilium"), "{out}");
     }
@@ -2709,7 +2652,9 @@ mod tests {
             "session_id": "s", "cwd": "/repo", "hook_event_name": "PostToolUse",
             "tool_name": "Grep", "tool_input": { "pattern": "x" }
         });
-        guarded(Event::PostTool, Some("claude-code"), &db, |attempt| {
+        let url = serve(&db);
+        let attempt = Attempt::new(Some("claude-code"));
+        guarded(Event::PostTool, &attempt, |attempt| {
             try_run(
                 &grep.to_string(),
                 attempt,
@@ -2717,9 +2662,10 @@ mod tests {
                 &db,
                 None,
                 Some(&captures),
-                &no_daemon(),
+                &url,
             )
         });
+        tally_via_daemon(&url, &attempt, Event::PostTool, std::time::Duration::ZERO);
         let conn = rusqlite::Connection::open(&db).unwrap();
         let all = crag_core::harness::all(&conn).unwrap();
         let s = crag_core::harness::find(&all, "claude-code", "post-tool").unwrap();
@@ -2962,15 +2908,19 @@ mod tests {
         raw: &str,
         daemon_url: &str,
     ) -> String {
-        guarded(event, Some(harness), db, |attempt| {
+        let attempt = Attempt::new(Some(harness));
+        let out = guarded(event, &attempt, |attempt| {
             try_run(raw, attempt, event, db, None, None, daemon_url)
-        })
+        });
+        tally_via_daemon(daemon_url, &attempt, event, std::time::Duration::ZERO);
+        out
     }
 
     #[test]
     fn a_payload_crag_cannot_read_prints_the_failure_line_and_tallies_it() {
         let db = never_answered_ledger("fail-payload");
-        let out = hook_run(Event::Prompt, "claude-code", &db, "not json", &no_daemon());
+        let url = serve(&db);
+        let out = hook_run(Event::Prompt, "claude-code", &db, "not json", &url);
         assert_eq!(out, "crag: prompt hook failed: payload not understood.");
         assert_eq!(
             tally(&db, "claude-code", "prompt"),
@@ -2979,7 +2929,7 @@ mod tests {
         );
 
         // Valid JSON that is not an object is no more readable.
-        let out = hook_run(Event::Prompt, "claude-code", &db, "[1, 2]", &no_daemon());
+        let out = hook_run(Event::Prompt, "claude-code", &db, "[1, 2]", &url);
         assert_eq!(out, "crag: prompt hook failed: payload not understood.");
         assert_eq!(tally(&db, "claude-code", "prompt"), (2, 0, 2));
     }
@@ -3046,9 +2996,12 @@ mod tests {
     #[test]
     fn a_panic_inside_a_hook_is_caught_and_printed_as_the_failure_line() {
         let db = never_answered_ledger("fail-panic");
-        let out = guarded(Event::PostTool, Some("codex"), &db, |_| {
+        let url = serve(&db);
+        let attempt = Attempt::new(Some("codex"));
+        let out = guarded(Event::PostTool, &attempt, |_| {
             panic!("a deliberate test panic")
         });
+        tally_via_daemon(&url, &attempt, Event::PostTool, std::time::Duration::ZERO);
         // After a tool, Codex reads a line only in its envelope.
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(
@@ -3061,11 +3014,15 @@ mod tests {
     #[test]
     fn a_failure_after_the_sighting_does_not_count_the_run_twice() {
         let db = never_answered_ledger("fail-after-sighting");
-        let out = guarded(Event::Prompt, Some("codex"), &db, |attempt| {
-            record_sighting(&db, Harness::Codex, Event::Prompt, &Incoming::default())?;
-            attempt.sighted.set(true);
+        let url = serve(&db);
+        let attempt = Attempt::new(Some("codex"));
+        let out = guarded(Event::Prompt, &attempt, |attempt| {
+            attempt
+                .reading
+                .set(Some(crag_core::harness::Reading::Understood));
             Err(Failed("daemon refused: boom".into()).into())
         });
+        tally_via_daemon(&url, &attempt, Event::Prompt, std::time::Duration::ZERO);
         assert_eq!(out, "crag: prompt hook failed: daemon refused: boom.");
         let (seen, _, errored) = tally(&db, "codex", "prompt");
         assert_eq!((seen, errored), (1, 1));
@@ -3085,7 +3042,7 @@ mod tests {
     }
 
     #[test]
-    fn a_daemon_that_is_down_is_not_a_failure_the_hook_records_the_call_itself() {
+    fn a_daemon_that_is_down_is_not_a_failure_and_the_hook_writes_nothing() {
         let db = never_answered_ledger("down-silent");
         let out = hook_run(
             Event::PostTool,
@@ -3094,13 +3051,17 @@ mod tests {
             &bash_call_here(),
             &no_daemon(),
         );
-        assert_eq!(out, "", "the direct fallback is by design and says nothing");
-        assert_eq!(tally(&db, "claude-code", "post-tool"), (1, 1, 0));
+        assert_eq!(out, "", "an absent daemon is not a failure line");
+        assert_eq!(
+            tally(&db, "claude-code", "post-tool"),
+            (0, 0, 0),
+            "no daemon, no tally"
+        );
         let conn = rusqlite::Connection::open(&db).unwrap();
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM tool_calls", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(n, 1, "the hook wrote the call itself");
+        assert_eq!(n, 0, "the hook never writes the ledger");
     }
 
     #[test]
@@ -3117,7 +3078,6 @@ mod tests {
             v["hookSpecificOutput"]["additionalContext"],
             "crag: post tool hook failed: daemon refused: database is locked."
         );
-        assert_eq!(tally(&db, "claude-code", "post-tool"), (1, 1, 1));
         let conn = rusqlite::Connection::open(&db).unwrap();
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM tool_calls", [], |r| r.get(0))
@@ -3682,15 +3642,8 @@ Full notes: recall(source_id=11)
             "tool_input": { "file_path": repo.join("settings.toml").to_string_lossy() }
         })
         .to_string();
-        let run = || {
-            super::tests::hook_run(
-                Event::PostTool,
-                "claude-code",
-                &db,
-                &edit,
-                &super::tests::no_daemon(),
-            )
-        };
+        let url = super::tests::serve(&db);
+        let run = || super::tests::hook_run(Event::PostTool, "claude-code", &db, &edit, &url);
         let line = format!(
             "crag: you just touched settings.toml. Remembered about it, never seen to hold: \"Config \
              lives in settings.toml.\" (#{check}, reads settings.toml server.port, never found). \
@@ -3718,13 +3671,7 @@ Full notes: recall(source_id=11)
         })
         .to_string();
         assert_eq!(
-            super::tests::hook_run(
-                Event::PostTool,
-                "cursor",
-                &db,
-                &cursor,
-                &super::tests::no_daemon()
-            ),
+            super::tests::hook_run(Event::PostTool, "cursor", &db, &cursor, &url),
             ""
         );
     }

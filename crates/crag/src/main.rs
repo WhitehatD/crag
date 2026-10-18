@@ -549,6 +549,32 @@ mod tests {
     }
 
     #[test]
+    fn the_hook_and_the_mcp_bridge_never_write_the_ledger() {
+        // The daemon is the only writer. The hook and the MCP bridge are
+        // relays: outside their tests they open the ledger read-only, if at
+        // all, and every write goes to the daemon.
+        for (name, src) in [
+            ("hook.rs", include_str!("hook.rs")),
+            ("mcp.rs", include_str!("mcp.rs")),
+        ] {
+            let code = src.split("#[cfg(test)]").next().unwrap();
+            for forbidden in [
+                "Connection::open(",
+                "schema::ensure(",
+                ".execute(",
+                "execute_batch(",
+                "record_touch(",
+                "harness::record",
+            ] {
+                assert!(
+                    !code.contains(forbidden),
+                    "{name} writes the ledger: it contains `{forbidden}`"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn no_em_dash_reaches_anything_crag_prints() {
         // What crag prints is built from the string literals in these two
         // crates; a comment line is the only place one may sit. A note an
