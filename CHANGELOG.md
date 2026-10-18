@@ -66,6 +66,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reply (`how_to_answer`, `spec_fields`), read when needed; each tool's
   description is at most 420 characters; the server gives `instructions` at
   `initialize`. A test holds both budgets.
+- **`crag scan`, and the first look at `crag init`.** With no agent and no
+  model, crag reads a repository's instruction files, finds what they name
+  (paths in backticks, `npm`/`pnpm`/`yarn`/`bun run` scripts, `make`
+  targets), and checks each. A reference is reported `CHANGED` only with
+  git's proof: the commit that renamed or deleted the path, or removed the
+  script or target (with what it added in its place). A missing reference
+  the history never had is an example or a plan and is not reported. On this
+  machine's repositories it read 103 references in under 4 s and found one
+  real change: infra-playbook's AGENTS.md names `.crag/governance.src.md`,
+  deleted in cee4787.
 - The recall log line carries `embed_ms`, `rank_ms` and `read_ms`.
 - A history note (superseded, or naming tools that no longer exist) is never
   put in the prompt block. It is still found by `recall`.

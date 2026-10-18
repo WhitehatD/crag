@@ -37,6 +37,9 @@ USAGE:
     crag status    [--db <path>]            The ledger, the daemon, how much of
                                             the memory is checked, and how the
                                             hooks are doing. Read-only
+    crag scan      [--root <dir>] [--json]  Check what this repository's instruction
+                                            files name (paths, scripts, make targets)
+                                            with no agent; report what changed
     crag --version                          The version of this binary
 
 Everything else goes through the agent: save, recall, propose, report and
@@ -85,6 +88,26 @@ fn main() -> Result<()> {
                 args.port.unwrap_or(8786),
                 Some(models_dir()),
             )
+        }
+        Some("scan") => {
+            let root = match flag(&args[1..], "--root") {
+                Some(r) => PathBuf::from(r),
+                None => {
+                    let cwd = std::env::current_dir()?;
+                    crag_core::identity::git_toplevel(&cwd).unwrap_or(cwd)
+                }
+            };
+            let started = std::time::Instant::now();
+            let scan = crag_core::onboard::scan(&root);
+            if args[1..].iter().any(|a| a == "--json") {
+                println!("{}", serde_json::to_string_pretty(&scan)?);
+            } else {
+                print!(
+                    "{}",
+                    crag_core::onboard::render(&scan, started.elapsed().as_millis())
+                );
+            }
+            Ok(())
         }
         Some("status") => {
             let db = flag(&args[1..], "--db")
@@ -421,6 +444,16 @@ fn init(argv: &[String]) -> Result<()> {
                 },
             }
         }
+    }
+
+    if let Some(root) = crag_core::identity::git_toplevel(&cwd) {
+        let started = std::time::Instant::now();
+        let scan = crag_core::onboard::scan(&root);
+        println!();
+        print!(
+            "{}",
+            crag_core::onboard::render(&scan, started.elapsed().as_millis())
+        );
     }
 
     if attached == 0 {
