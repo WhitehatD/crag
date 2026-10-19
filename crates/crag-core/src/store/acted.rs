@@ -176,28 +176,119 @@ fn followed(
     })
 }
 
+/// Every live check of an active note, with its note, project, current fact
+/// and statement: `(source, project, fact, claim)` by check id.
+type Facts = std::collections::HashMap<i64, (i64, Option<String>, Fact, String)>;
+
+/// What a check's fact is worked out from, as one string: its trust and
+/// update time, its latest reading on any lane, and the statement it is
+/// placed on. Equal signatures mean an equal fact.
+const SIGNATURE: &str = "c.trust || '|' || COALESCE(c.updated_at, '') || '|' ||
+       COALESCE((SELECT MAX(r.id) FROM check_lanes l JOIN check_results r
+                  ON r.check_lane_id = l.id WHERE l.check_id = c.id), 0) || '|' ||
+       COALESCE((SELECT MAX(s.rowid) FROM check_sites s WHERE s.check_id = c.id), 0)";
+
+/// Every live check's current fact, working out again only the checks whose
+/// [`SIGNATURE`] moved since `fact_cache` last saw them. With `persist` (the
+/// write connection), what was worked out is kept and rows of checks no longer
+/// live are dropped; without it the cache is only read.
+pub fn facts_now(store: &Store, device: &str, persist: Option<&Connection>) -> Result<Facts> {
+    let conn = store.conn();
+    let cached = crate::store::schema::has_table(conn, "fact_cache")?;
+    let sql = format!(
+        "SELECT c.id, i.id, i.project, {SIGNATURE}, {}
+           FROM checks c JOIN insights i ON i.id = c.insight_id
+           {}
+          WHERE c.retired_at IS NULL AND i.status = 'active' AND i.superseded_by IS NULL",
+        if cached {
+            "f.sig, f.fact, f.claim"
+        } else {
+            "NULL, NULL, NULL"
+        },
+        if cached {
+            "LEFT JOIN fact_cache f ON f.check_id = c.id"
+        } else {
+            ""
+        },
+    );
+    type Row = (
+        i64,
+        i64,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = conn
+        .prepare(&sql)?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut now = Facts::new();
+    let mut fresh: Vec<(i64, String, Fact, String)> = Vec::new();
+    for (id, source, project, sig, old_sig, old_fact, old_claim) in rows {
+        let kept = if old_sig.as_deref() == Some(sig.as_str()) {
+            old_fact.as_deref().and_then(Fact::parse).zip(old_claim)
+        } else {
+            None
+        };
+        let (fact, claim) = match kept {
+            Some(k) => k,
+            None => {
+                let Some(d) = store.delivery_of(id, device)? else {
+                    continue;
+                };
+                let claim = crate::verdict::statement_text(&d.check).to_string();
+                let fact = d.fact();
+                fresh.push((id, sig, fact, claim.clone()));
+                (fact, claim)
+            }
+        };
+        now.insert(id, (source, project, fact, claim));
+    }
+    if let (Some(w), true) = (persist, cached) {
+        let tx = w.unchecked_transaction()?;
+        for (id, sig, fact, claim) in &fresh {
+            tx.execute(
+                "INSERT INTO fact_cache (check_id, sig, fact, claim) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(check_id) DO UPDATE SET
+                     sig = excluded.sig, fact = excluded.fact, claim = excluded.claim",
+                params![id, sig, fact.as_str(), claim],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM fact_cache WHERE check_id IN
+               (SELECT id FROM checks WHERE retired_at IS NOT NULL)",
+            [],
+        )?;
+        tx.commit()?;
+    }
+    Ok(now)
+}
+
 /// Count the loop over the whole ledger, from each live check's latest
 /// reading on `device`. Reads nothing new: this is what is recorded.
 pub fn tally(store: &Store, device: &str) -> Result<Tally> {
+    tally_with(store, facts_now(store, device, None)?)
+}
+
+/// [`tally`], keeping what it worked out in `fact_cache` through `write`.
+pub fn tally_cached(store: &Store, device: &str, write: &Connection) -> Result<Tally> {
+    tally_with(store, facts_now(store, device, Some(write))?)
+}
+
+fn tally_with(store: &Store, now: Facts) -> Result<Tally> {
     let conn = store.conn();
-    // Every live check's current fact, with its source's project.
-    let mut now: std::collections::HashMap<i64, (i64, Option<String>, Fact, String)> =
-        std::collections::HashMap::new();
-    let sources: Vec<(i64, Option<String>)> = {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT i.id, i.project FROM insights i
-               JOIN checks c ON c.insight_id = i.id
-              WHERE c.retired_at IS NULL AND i.status = 'active' AND i.superseded_by IS NULL",
-        )?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for (source, project) in sources {
-        for d in store.delivery(source, device)? {
-            let claim = crate::verdict::statement_text(&d.check).to_string();
-            now.insert(d.check.id, (source, project.clone(), d.fact(), claim));
-        }
-    }
 
     // A ledger an older daemon has not migrated has no log yet: nothing
     // has been delivered that the log could have seen.
@@ -420,5 +511,43 @@ mod tests {
         assert_eq!(by.get("replaced"), Some(&1), "{t:?}");
         assert_eq!(by.get("fixed"), Some(&1), "{t:?}");
         assert_eq!((t.delivered, t.open.len()), (3, 0));
+    }
+
+    /// The cache never changes an answer: facts read through a warm cache
+    /// equal facts worked out from scratch, and a new reading moves only the
+    /// check it belongs to.
+    #[test]
+    fn the_fact_cache_gives_the_facts_worked_out_from_scratch() {
+        let (db, conn) = ledger("cache");
+        let a = check(&conn, "fn alpha", &["a.rs: fn alpha", ""]);
+        let b = check(&conn, "fn beta", &["a.rs: fn beta"]);
+        let store = Store::open_readonly(&db).unwrap();
+        let scratch = facts_now(&store, "here", None).unwrap();
+        let warm = facts_now(&store, "here", Some(&conn)).unwrap();
+        assert_eq!(scratch, warm);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM fact_cache", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+        assert_eq!(facts_now(&store, "here", Some(&conn)).unwrap(), scratch);
+
+        // b's file loses its text: only b's signature moves, and its fact
+        // follows the new reading.
+        let lane: i64 = conn
+            .query_row("SELECT id FROM check_lanes WHERE check_id = ?1", [b], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        conn.execute(
+            "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade,
+                                        receipt_json, ran_at)
+             VALUES (?1, 99, 'found', '', 'stale', 'measured', '{}', 't9')",
+            [lane],
+        )
+        .unwrap();
+        let after = facts_now(&store, "here", Some(&conn)).unwrap();
+        assert_eq!(after[&a], scratch[&a]);
+        assert_eq!(after[&b].2, Fact::Changed);
+        assert_eq!(after, facts_now(&store, "here", None).unwrap());
     }
 }

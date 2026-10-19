@@ -78,7 +78,25 @@ const MIGRATIONS: &[Migration] = &[
     (26, "reading_stamp", reading_stamp),
     (27, "ground_note_checks", ground_note_checks),
     (28, "one_delivery_log", one_delivery_log),
+    (29, "fact_cache", fact_cache),
 ];
+
+/// Each live check's current fact, kept beside a signature of everything it
+/// is worked out from (its latest reading, its trust and update time, the
+/// statement it is placed on). A reader works out again only the checks whose
+/// signature moved ([`crate::store::acted::facts_now`]), so what asks for
+/// action is found without working out every check again.
+fn fact_cache(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS fact_cache (
+             check_id  INTEGER PRIMARY KEY,
+             sig       TEXT    NOT NULL,
+             fact      TEXT    NOT NULL,
+             claim     TEXT    NOT NULL
+         );",
+    )?;
+    Ok(())
+}
 
 /// One log of what reached a session: `fact_deliveries`, every fact through
 /// every surface. `session_delivered` (what the prompt block showed, with its
@@ -1334,6 +1352,7 @@ mod tests {
                 "checks",
                 "corroborations",
                 "extractions",
+                "fact_cache",
                 "fact_deliveries",
                 "git_watermarks",
                 "harness_sightings",

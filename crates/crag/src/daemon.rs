@@ -476,6 +476,10 @@ async fn warm_standings(app: App) {
                 n += 1;
             }
         }
+        // Every fact worked out once and kept: what asks for action is then
+        // found from the cache, working out only checks that moved since.
+        let w = app.write.lock().unwrap_or_else(|e| e.into_inner());
+        crag_core::store::acted::facts_now(&store, &app.device, Some(&w))?;
         Ok(n)
     })
     .await;
@@ -1846,7 +1850,10 @@ async fn first_prompt(
             // recall its note.
             let pending = Store::open_readonly(&app.db)
                 .ok()
-                .and_then(|s| crag_core::store::acted::tally(&s, &app.device).ok())
+                .and_then(|s| {
+                    let w = app.write.lock().unwrap_or_else(|e| e.into_inner());
+                    crag_core::store::acted::tally_cached(&s, &app.device, &w).ok()
+                })
                 .map(|t| {
                     let mine: Vec<_> = t
                         .unseen

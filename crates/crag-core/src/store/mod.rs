@@ -541,6 +541,14 @@ impl Store {
         Ok(out)
     }
 
+    /// One live check as [`Store::delivery`] reads it, or `None`.
+    pub fn delivery_of(&self, check_id: i64, device: &str) -> Result<Option<Delivery>> {
+        let sql = checks_with_latest("", "", "c.id = ?1 AND c.retired_at IS NULL", "c.id");
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query_map(rusqlite::params![check_id, device], delivery_row)?;
+        Ok(rows.next().transpose()?.flatten())
+    }
+
     /// Everything one delivery of a source reads, in ONE query: each live
     /// check and the lane it is shown from — this device's lane, else its
     /// lowest-id lane anywhere — with that lane's latest result.
