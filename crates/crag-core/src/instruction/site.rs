@@ -708,6 +708,19 @@ pub fn statement_coverage(
     }))
 }
 
+/// How many of `source_id`'s typed statements are events, of how many typed:
+/// `Some((events, typed))` when at least half are events, so a check on the
+/// note is likely about the past. `None` otherwise, or when nothing is typed.
+pub fn mostly_history(conn: &Connection, source_id: i64) -> Result<Option<(usize, usize)>> {
+    let (events, typed): (i64, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(reason = 'event'), 0), COUNT(*) FROM statement_reasons
+          WHERE source_id = ?1",
+        [source_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((typed > 0 && events * 2 >= typed).then_some((events as usize, typed as usize)))
+}
+
 /// The hashes of `source_id`'s sections that have been extracted.
 pub fn extracted(conn: &Connection, source_id: i64) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare("SELECT section_hash FROM extractions WHERE note_id = ?1")?;

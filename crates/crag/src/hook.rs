@@ -1680,10 +1680,22 @@ fn said_of(
                     check_id: id,
                     fact: f,
                     text: format!(
-                        "{}: {statement} (#{id}). {} If you change it, say so: \
-                         {better} or retire({id}).",
+                        "{}: {statement} (#{id}). {} {}",
                         f.as_str(),
-                        clip(&observed, OBSERVED_CHARS)
+                        clip(&observed, OBSERVED_CHARS),
+                        match crag_core::instruction::site::mostly_history(
+                            store.conn(),
+                            check.source_id
+                        )? {
+                            // A note that is mostly history: the check most
+                            // likely pinned the past, not a claim about now.
+                            Some((events, typed)) => format!(
+                                "Its note is mostly history ({events} of {typed} statements \
+                                 are events): retire({id}) if this records the past; else \
+                                 {better}."
+                            ),
+                            None => format!("If you change it, say so: {better} or retire({id})."),
+                        }
                     ),
                 },
             ))
