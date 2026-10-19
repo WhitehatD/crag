@@ -3241,11 +3241,8 @@ mod tests {
             "{one}"
         );
         assert!(one.contains("\nReads: path "), "{one}");
-        // What the check does not read of its sentence, worked out by crag.
-        assert!(
-            one.contains("\nCovers: partial. Not checked: \"entry point\".\n"),
-            "{one}"
-        );
+        // Every name of its sentence is read: covered in full.
+        assert!(one.contains("\nCovers: full\n"), "{one}");
         assert!(one.contains("\nNever held\n"), "{one}");
         assert!(one.contains("\nReadings:\n  "), "{one} ");
 
@@ -4834,7 +4831,7 @@ mod tests {
             // names the subject, so it counts too; "Retry logic lives in"
             // and "still" are left unread by the path and pattern checks.
             serde_json::json!({"statements_owed": 4, "statements_answered": 2, "checks": 4,
-                               "uncheckable": 0, "partial": 2})
+                               "uncheckable": 0, "partial": 0})
         );
         assert_eq!(first["retired"], serde_json::json!([]), "{first}");
 
@@ -4857,7 +4854,7 @@ mod tests {
         // Every checked sentence leaves a word unread ("Retry logic",
         // "still", "old"), and crag says so.
         let full = serde_json::json!({"statements_owed": 4, "statements_answered": 4,
-                                      "checks": 5, "uncheckable": 1, "partial": 3});
+                                      "checks": 5, "uncheckable": 1, "partial": 0});
         assert_eq!(second["coverage"], full);
         assert_eq!(second["born_failing"], serde_json::json!([]), "{second}");
 
@@ -4888,7 +4885,9 @@ mod tests {
             serde_json::json!({"note": note, "lines": [3],
                                "statement": format!("Retry logic lives in {path}.")})
         );
-        assert_eq!(explained["covers"], "partial", "{explained}");
+        // Every name of each sentence is read, so each is covered in full:
+        // prose around a name is not a gap in what is checked.
+        assert_eq!(explained["covers"], "full", "{explained}");
         let placed = second["admitted"][0]["check_id"].as_i64().unwrap();
         let explained = post(&app, "/recall", serde_json::json!({ "check_id": placed })).await;
         assert_eq!(
@@ -4896,14 +4895,11 @@ mod tests {
             serde_json::json!({"note": note, "lines": [7],
                                "statement": format!("the old file {path}.gone is gone")})
         );
-        // "old file" is left unread by the absence check.
-        assert_eq!(explained["covers"], "partial", "{explained}");
+        assert_eq!(explained["covers"], "full", "{explained}");
         let partial = first["admitted"][0]["check_id"].as_i64().unwrap();
         let explained = post(&app, "/recall", serde_json::json!({ "check_id": partial })).await;
-        assert_eq!(explained["covers"], "partial", "{explained}");
-        // The gap is crag's, not the verdict's: the words of the sentence
-        // the existence check does not read.
-        assert_eq!(explained["gap"], "\"Retry logic\"", "{explained}");
+        assert_eq!(explained["covers"], "full", "{explained}");
+        assert!(explained.get("gap").is_none(), "{explained}");
 
         // A file's source by id, or a path beside a source_id, is refused.
         let both = post(

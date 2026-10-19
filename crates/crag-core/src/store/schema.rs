@@ -79,7 +79,25 @@ const MIGRATIONS: &[Migration] = &[
     (27, "ground_note_checks", ground_note_checks),
     (28, "one_delivery_log", one_delivery_log),
     (29, "fact_cache", fact_cache),
+    (30, "coverage_by_names", coverage_by_names),
 ];
+
+/// What each placed statement's checks cover is worked out again, now that
+/// only an unread name is a gap ([`crate::ground::Coverage::gap`]): prose
+/// around a name never made a statement partly covered.
+fn coverage_by_names(conn: &Connection) -> Result<()> {
+    let placed: Vec<(String, i64)> = conn
+        .prepare(
+            "SELECT DISTINCT section_hash, statement_index FROM check_sites
+              WHERE statement_index IS NOT NULL",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (hash, index) in placed {
+        crate::instruction::site::cover(conn, &hash, index as usize)?;
+    }
+    Ok(())
+}
 
 /// Each live check's current fact, kept beside a signature of everything it
 /// is worked out from (its latest reading, its trust and update time, the
@@ -2457,8 +2475,9 @@ mod tests {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .unwrap();
-        assert_eq!(covers.as_deref(), Some("partial"));
-        assert_eq!(gap.as_deref(), Some("\"Config\""));
+        // Its one name is read; "Config lives in" is prose, not a gap.
+        assert_eq!(covers.as_deref(), Some("full"));
+        assert_eq!(gap, None);
     }
 
     #[test]

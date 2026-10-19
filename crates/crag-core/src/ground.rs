@@ -1208,22 +1208,23 @@ impl Coverage {
     pub fn covers(&self) -> &'static str {
         if self.checked.is_empty() {
             "none"
-        } else if self.unchecked.is_empty() && self.residue.is_empty() {
+        } else if self.unchecked.is_empty() {
             "full"
         } else {
             "partial"
         }
     }
 
-    /// The gap in one line, or `None` when nothing is left over:
-    /// `` `make ship`; "Deploy" ``, the names and words no check reads.
+    /// The names of the statement no check reads, in one line, or `None`
+    /// when every name is read: `` `make ship`; `npm run deploy` ``. Words
+    /// that name nothing (`residue`) are prose a check cannot read, never a
+    /// gap in what is checked.
     pub fn gap(&self) -> Option<String> {
-        let mut parts: Vec<String> = self
+        let parts: Vec<String> = self
             .unchecked
             .iter()
             .map(|i| format!("`{}`", self.anchors[*i].value))
             .collect();
-        parts.extend(self.residue.iter().map(|r| crate::verdict::quote(r)));
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 }
@@ -1488,7 +1489,7 @@ mod tests {
         );
         let c = coverage(text, std::slice::from_ref(&ship));
         assert_eq!(c.covers(), "partial");
-        assert_eq!(c.gap().as_deref(), Some("`npm run deploy`; \"Deploy\""));
+        assert_eq!(c.gap().as_deref(), Some("`npm run deploy`"));
         let c = coverage(
             "`settings.toml` exists.",
             &[(
@@ -1745,9 +1746,7 @@ mod tests {
                 assert!(rank(now.covers()) >= rank(last.covers()), "{text:?}");
                 assert!(now.unchecked.len() <= last.unchecked.len().max(now.anchors.len()));
                 if now.covers() == "full" {
-                    assert!(
-                        now.unchecked.is_empty() && now.residue.is_empty() && now.gap().is_none()
-                    );
+                    assert!(now.unchecked.is_empty() && now.gap().is_none());
                 } else if now.covers() == "partial" {
                     assert!(now.gap().is_some(), "{text:?}");
                 }
