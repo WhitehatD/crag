@@ -242,6 +242,21 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
     // schema up here means `crag daemon` alone is a complete install, and that
     // a ledger restored from a backup taken before a table existed still boots.
     crag_core::store::schema::ensure(&conn)?;
+    // Answers stored under a split this build no longer makes are moved onto
+    // the statements it makes, before any call is served.
+    let carried = {
+        let tx = conn.unchecked_transaction()?;
+        let c = crag_core::store::schema::carry_answers(&tx)?;
+        tx.commit()?;
+        c
+    };
+    if carried.sections > 0 {
+        eprintln!(
+            "crag: carried answers of {} sections onto their statements ({} still owed)",
+            carried.sections,
+            carried.sections - carried.complete
+        );
+    }
 
     let roots = roots.or_else(|| roots_file(&db));
     let device = crag_core::device_id(&db);
@@ -2671,6 +2686,12 @@ async fn propose(
                     "statement": line, "line": first_line(line), "rejected": e.to_string()
                 })),
             }
+        }
+        // A proposal matching a check someone retired is not asked again,
+        // but its statement was answered: the retired check is placed on it,
+        // so the statement counts as answered and is never owed for ever.
+        for (id, p) in &outcome.ignored {
+            stated.push((*id, p.statement));
         }
         for (id, p) in &outcome.kept {
             let id_key =
@@ -6129,6 +6150,11 @@ crag · 0 rules
         assert!(again[0]["kept"].as_array().unwrap().is_empty());
         assert_eq!(again[0]["ignored"][0]["check_id"], check_id, "{again:?}");
         assert_eq!(again[0]["ignored"][0]["line"], 2);
+        let listed = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
+        assert_eq!(
+            listed["files"][0]["sections"][0]["needs_extraction"], false,
+            "a statement answered by a retired check is answered: {listed}"
+        );
 
         let explained = post(&app, "/recall", serde_json::json!({ "check_id": check_id })).await;
         assert!(

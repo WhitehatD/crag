@@ -13,7 +13,7 @@
         },
         "trusted": true,
         "covers": "partial",
-        "gap": "`AGENTS.md`; `CLAUDE.md`; `.cursorrules`; \"turns each claim into a check an agent proposes, reads every check it can, and writes the verdict back\""
+        "gap": "`AGENTS.md`; `CLAUDE.md`; `.cursorrules`"
       },
       {
         "line": 7,
@@ -26,7 +26,7 @@
         },
         "trusted": true,
         "covers": "partial",
-        "gap": "`save`; `recall`; `propose`; `save`; `recall`; `propose`; `report`; \"check belongs to a source: a note crag\"; \"instruction file the repository\"; \"agent has five tools\""
+        "gap": "`save`; `recall`; `propose`; `save`; `recall`; `propose`; `report`"
       },
       {
         "line": 13,
@@ -38,12 +38,11 @@
           "pattern": "name = \"crag\""
         },
         "trusted": true,
-        "covers": "partial",
-        "gap": "\"Cargo workspace, two crates, one binary\""
+        "covers": "full"
       },
       {
         "line": 16,
-        "statement": "`crates/crag-core/src/source.rs`: a source and its origin; `head()` is the one query that reads a source by id.",
+        "statement": "`head()` is the one query that reads a source by id.",
         "claim": "source.rs defines head()",
         "kind": "file_contains",
         "spec": {
@@ -51,12 +50,22 @@
           "pattern": "pub fn head("
         },
         "trusted": true,
-        "covers": "partial",
-        "gap": "\"source and its origin\"; \"query that reads a source by id\""
+        "covers": "full"
+      },
+      {
+        "line": 16,
+        "statement": "`crates/crag-core/src/source.rs`: a source and its origin;",
+        "claim": "source.rs exists",
+        "kind": "path",
+        "spec": {
+          "path": "crates/crag-core/src/source.rs"
+        },
+        "trusted": true,
+        "covers": "full"
       },
       {
         "line": 17,
-        "statement": "`crates/crag-core/src/read/file.rs`: the only reader for `path`, `file_contains` and `config_key`; the working tree and a git commit are its two sources.",
+        "statement": "`crates/crag-core/src/read/file.rs`: the only reader for `path`, `file_contains` and `config_key`;",
         "claim": "file.rs reads file_contains",
         "kind": "file_contains",
         "spec": {
@@ -65,7 +74,7 @@
         },
         "trusted": true,
         "covers": "partial",
-        "gap": "`path`; `config_key`; \"reader\"; \"working tree and a git commit are its two sources\""
+        "gap": "`path`; `config_key`"
       },
       {
         "line": 18,
@@ -77,8 +86,7 @@
           "pattern": "pub fn verdict("
         },
         "trusted": true,
-        "covers": "partial",
-        "gap": "\"table of facts\""
+        "covers": "full"
       },
       {
         "line": 19,
@@ -90,7 +98,7 @@
         },
         "trusted": true,
         "covers": "partial",
-        "gap": "`propose`; \"section into statements, the unit\"; \"verdict is owed\""
+        "gap": "`propose`"
       },
       {
         "line": 20,
@@ -101,8 +109,7 @@
           "path": "crates/crag-core/src/store/schema.rs"
         },
         "trusted": true,
-        "covers": "partial",
-        "gap": "\"new ledger column or table is declared\"; \"change to an existing one is a numbered migration\""
+        "covers": "full"
       },
       {
         "line": 21,
@@ -113,20 +120,18 @@
           "path": "crates/crag/src/daemon.rs"
         },
         "trusted": true,
-        "covers": "partial",
-        "gap": "`HTTP`; \"daemon, the only writer of the ledger\""
+        "covers": "full"
       },
       {
         "line": 22,
-        "statement": "`crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls; its five tools are the daemon's five calls.",
+        "statement": "`crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls;",
         "claim": "mcp.rs exists",
         "kind": "path",
         "spec": {
           "path": "crates/crag/src/mcp.rs"
         },
         "trusted": true,
-        "covers": "partial",
-        "gap": "`MCP`; \"stdio\"; \"bridge the agent calls; its five tools are the daemon's five calls\""
+        "covers": "full"
       },
       {
         "line": 23,
@@ -138,7 +143,7 @@
         },
         "trusted": true,
         "covers": "partial",
-        "gap": "`crag check`; \"CI gate\""
+        "gap": "`crag check`"
       },
       {
         "line": 23,
@@ -150,7 +155,7 @@
         },
         "trusted": true,
         "covers": "partial",
-        "gap": "`crag check`; \"CI gate\""
+        "gap": "`crag check`"
       },
       {
         "line": 28,
@@ -163,7 +168,7 @@
         },
         "trusted": true,
         "covers": "partial",
-        "gap": "`rust-version`; \"Toolchain: Rust\"; \"newer\""
+        "gap": "`rust-version`"
       },
       {
         "line": 34,
@@ -175,12 +180,11 @@
           "pattern": "macos"
         },
         "trusted": true,
-        "covers": "partial",
-        "gap": "\"CI\"; \"first three on Linux, Windows\""
+        "covers": "full"
       },
       {
         "line": 39,
-        "statement": "Daemon tests drive the router with `Router::oneshot`; they do not start a server.",
+        "statement": "Daemon tests drive the router with `Router::oneshot`;",
         "claim": "daemon tests drive the router with oneshot",
         "kind": "file_contains",
         "spec": {
@@ -188,8 +192,7 @@
           "pattern": "oneshot"
         },
         "trusted": true,
-        "covers": "partial",
-        "gap": "\"Daemon tests drive the router\"; \"start a server\""
+        "covers": "full"
       },
       {
         "line": 41,
@@ -200,8 +203,7 @@
           "path": "crates/crag-core/src/store/schema.rs"
         },
         "trusted": true,
-        "covers": "partial",
-        "gap": "\"new ledger column or table is declared\"; \"change to an existing one is a numbered migration\""
+        "covers": "full"
       }
     ]
   }

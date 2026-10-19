@@ -1102,9 +1102,11 @@ pub fn carry_all(conn: &Connection, text_of: &dyn Fn(i64) -> Option<String>) -> 
 
 /// The hashes of the sections of `sections` (the source's text as it
 /// stands) that are answered: proposed in their current form, and every
-/// statement of which holds a type or a live check now. Worked out from the
-/// answers, never stored: a check retired since, or an answer that never
-/// landed, leaves its statement unanswered and its section asked again.
+/// statement of which holds a type or a live check now, or a check retired
+/// before the section was last proposed (proposing it again was answered
+/// with "already retired, stop asking"). Worked out from the answers, never
+/// stored: a check retired since, or an answer that never landed, leaves its
+/// statement unanswered and its section asked again.
 pub fn answered(
     conn: &Connection,
     source_id: i64,
@@ -1117,7 +1119,10 @@ pub fn answered(
          UNION
          SELECT s.section_hash, s.statement_index FROM check_sites s
            JOIN checks c ON c.id = s.check_id
-          WHERE c.insight_id = ?1 AND c.retired_at IS NULL AND s.statement_index IS NOT NULL",
+          WHERE c.insight_id = ?1 AND s.statement_index IS NOT NULL
+            AND (c.retired_at IS NULL
+                 OR c.retired_at < (SELECT e.extracted_at FROM extractions e
+                                     WHERE e.note_id = ?1 AND e.section_hash = s.section_hash))",
     )?;
     for row in stmt.query_map([source_id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))

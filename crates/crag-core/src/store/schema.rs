@@ -94,9 +94,20 @@ const MIGRATIONS: &[Migration] = &[
 /// which gets an answer stays extracted; any other is asked again.
 fn statement_identity(conn: &Connection) -> Result<()> {
     add_column_if_missing(conn, "extractions", "content_hash", "TEXT")?;
-    let roots = crate::store::DeviceRoots::load(roots_file(conn).as_deref());
-    crate::instruction::site::carry_all(conn, &|id| current_text(conn, &roots, id))?;
+    carry_answers(conn)?;
     Ok(())
+}
+
+/// Carry every answer held under a section identity that no longer exists
+/// onto the statements its text splits into now
+/// ([`crate::instruction::site::carry`]), each source read as it stands on
+/// this device. Run at every daemon start: a build that splits text
+/// differently leaves old identities behind, and they are carried before
+/// anything is listed or delivered. A ledger with nothing to carry costs one
+/// split per answered source.
+pub fn carry_answers(conn: &Connection) -> Result<crate::instruction::site::Carried> {
+    let roots = crate::store::DeviceRoots::load(roots_file(conn).as_deref());
+    crate::instruction::site::carry_all(conn, &|id| current_text(conn, &roots, id))
 }
 
 /// A typed statement keeps its text beside its type, so what a decision
