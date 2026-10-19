@@ -61,7 +61,30 @@ fn opening(story: &str) -> String {
 /// longer exist.
 fn standing_word(hit: &Value) -> String {
     let summary = crate::fact::Summary::from_json(&hit["facts"]);
-    let counts = summary.line();
+    let mut counts = summary.line();
+    // What else the note is made of: `12 decisions · 30 events`. A note
+    // whose statements are all typed has no checks and is not unfinished.
+    if let Some(types) = hit["types"].as_object().filter(|t| !t.is_empty()) {
+        let mut parts: Vec<(u64, String)> = types
+            .iter()
+            .filter_map(|(k, v)| Some((v.as_u64()?, k.clone())))
+            .collect();
+        parts.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        // Nouns are counted (`3 events`); the adjectives are not
+        // (`2 uncheckable`).
+        let said: Vec<String> = parts
+            .iter()
+            .map(|(n, k)| match k.as_str() {
+                "uncheckable" | "structural" | "conditional" => format!("{n} {k}"),
+                _ => crate::verdict::plural(*n as usize, k),
+            })
+            .collect();
+        counts = if counts == "no checks" {
+            said.join(" · ")
+        } else {
+            format!("{counts} · {}", said.join(" · "))
+        };
+    }
     let current = n(hit, "superseded_by_newer").or_else(|| n(hit, "superseded_by"));
     match (current, hit["historical"].as_str()) {
         (Some(id), _) => format!("history (#{id} is current) · {counts}"),

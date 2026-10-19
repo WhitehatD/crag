@@ -708,6 +708,19 @@ pub fn statement_coverage(
     }))
 }
 
+/// What `source_id`'s statements with no check were typed as, by count,
+/// most first: `[("event", 30), ("decision", 12)]`.
+pub fn types_of(conn: &Connection, source_id: i64) -> Result<Vec<(String, usize)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT reason, COUNT(*) FROM statement_reasons WHERE source_id = ?1
+          GROUP BY reason ORDER BY COUNT(*) DESC, reason",
+    )?;
+    let rows = stmt.query_map([source_id], |r| {
+        Ok((r.get(0)?, r.get::<_, i64>(1)? as usize))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 /// How many of `source_id`'s typed statements are events, of how many typed:
 /// `Some((events, typed))` when at least half are events, so a check on the
 /// note is likely about the past. `None` otherwise, or when nothing is typed.

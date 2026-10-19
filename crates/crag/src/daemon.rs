@@ -1387,6 +1387,17 @@ fn hit_json(
     {
         hit["coverage"] = serde_json::json!(c);
     }
+    // What the note is made of beyond its checks: its statements typed as
+    // events, decisions, preferences and the rest.
+    if let Ok(types) = crag_core::instruction::site::types_of(store.conn(), h.id) {
+        if !types.is_empty() {
+            hit["types"] = types
+                .into_iter()
+                .map(|(t, n)| (t, serde_json::json!(n)))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+        }
+    }
     (hit, rank)
 }
 
