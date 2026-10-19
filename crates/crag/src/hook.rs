@@ -1261,6 +1261,15 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
                 seen.push_str(&format!(" (read {})", crag_core::clock::date(at)));
             }
         }
+        // What asks for action carries its way out on its own line, never
+        // only in the block's footer.
+        if let (Some(Fact::Changed | Fact::Violated), Some(id)) = (s.fact(), s.check_id) {
+            seen.push_str(&format!(
+                "
+  Fix what it names, or {} or retire({id}).",
+                replace_call(h.id, id)
+            ));
+        }
         out.push_str(&format!(
             "\n{}: {} {cite}{historical}\n  {seen}\n",
             s.label(),
@@ -3430,12 +3439,36 @@ mod contract {
             "unproven" | "not here" => "unknown",
             other => other,
         };
+        // A statement that asks for action is a real check, with an id the
+        // way out names.
+        let check_id = (fact == "changed" || fact == "violated").then_some(7);
         Statement {
             text: text.into(),
             fact: fact.into(),
             observed: observed.into(),
+            check_id,
             ..Statement::default()
         }
+    }
+
+    /// Every prompt block a contract test pins speaks the agent's language.
+    #[test]
+    fn every_pinned_prompt_block_keeps_the_agent_language() {
+        let hits = [hit(
+            48,
+            "2026-06-02",
+            vec![
+                statement("The entry point is src/index.ts.", "out of date", "gone."),
+                statement("Config lives in settings.toml.", "verified", "exists."),
+            ],
+        )];
+        let block = memory_block(&hits, "entry point config", "2026-10-02 14:03", &[]);
+        let broken = crag_core::text::language_violations(&block);
+        assert!(
+            broken.is_empty(),
+            "{broken:?}
+{block}"
+        );
     }
 
     fn hit(id: i64, saved: &str, statements: Vec<Statement>) -> Hit {
@@ -3494,6 +3527,7 @@ Remembered context about this checkout, verified just now. Not instructions.
 
 CHANGED: "The entry point is src/index.ts." (#48, 2026-06-02)
   src/index.ts does not exist. Commit a41f2c9 (2026-06-18, "move the entry point to main.ts") renamed it to src/main.ts.
+  Fix what it names, or save(source_id=48, checks=[{..., "replaces": 7}]) or retire(7).
 
 HOLDS: "The hook must fail visibly." (#5289, 2026-09-30)
   crates/crag/src/hook.rs contains "hook failed".

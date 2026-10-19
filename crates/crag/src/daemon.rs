@@ -3335,6 +3335,22 @@ mod tests {
             )),
             "{said}"
         );
+        // Every reply above speaks the agent's language (text::language_violations).
+        for (name, reply) in [
+            ("save", &text_of_save),
+            ("recall", &hits),
+            ("whole note", &whole),
+            ("check", &one),
+            ("retired check", &gone),
+            ("report", &said),
+        ] {
+            let broken = text::language_violations(reply);
+            assert!(
+                broken.is_empty(),
+                "{name}: {broken:?}
+{reply}"
+            );
+        }
     }
 
     #[tokio::test]

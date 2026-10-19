@@ -664,6 +664,69 @@ fn owed_tail(v: &Value) -> String {
     }
 }
 
+/// The ways a reply to an agent breaks the language crag speaks, one
+/// sentence each; empty when it keeps it. Every reply an agent reads is held
+/// to it in the tests:
+///
+/// 1. A state is named in the one vocabulary the agent sees: `HOLDS`,
+///    `CHANGED`, `VIOLATED`, `ANSWER`, `UNKNOWN`, never an internal word
+///    (`STALE`, `UNPROVEN`, `NOT_HERE`, `UNANSWERED`).
+/// 2. What asks for action carries its way out: a `CHANGED` or `VIOLATED`
+///    line is followed, within its entry, by a call to make.
+/// 3. Text, never data: no raw JSON object, no `null` or `undefined`.
+pub fn language_violations(reply: &str) -> Vec<String> {
+    const INTERNAL: &[&str] = &["STALE", "UNPROVEN", "NOT_HERE", "UNANSWERED"];
+    const CALLS: &[&str] = &["retire(", "save(", "recall(", "report(", "propose("];
+    let mut out = Vec::new();
+    if reply.trim_start().starts_with('{') {
+        out.push("the reply is raw JSON, not text".to_string());
+    }
+    for word in ["null", "undefined"] {
+        if reply
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|w| w == word)
+        {
+            out.push(format!("the reply says `{word}`"));
+        }
+    }
+    let lines: Vec<&str> = reply.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let head = line.trim_start();
+        for w in INTERNAL {
+            if head.starts_with(&format!("{w}:")) || head.starts_with(&format!("{w} ")) {
+                out.push(format!(
+                    "line {}: `{w}` is not a state the agent sees",
+                    i + 1
+                ));
+            }
+        }
+        let asks = ["CHANGED", "VIOLATED"]
+            .iter()
+            .any(|w| head.starts_with(&format!("{w}:")) || head.starts_with(&format!("{w} ")));
+        if asks {
+            // The entry: this line and the indented lines under it.
+            let mut entry = vec![*line];
+            entry.extend(
+                lines[i + 1..]
+                    .iter()
+                    .take_while(|l| l.starts_with("  ") && !l.trim().is_empty())
+                    .copied(),
+            );
+            let text = entry.join(
+                "
+",
+            );
+            if !CALLS.iter().any(|c| text.contains(c)) {
+                out.push(format!(
+                    "line {}: what asks for action has no call to make",
+                    i + 1
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// `retire`: `Check 812 retired.` / `Check 812 was already retired.`
 pub fn retired(v: &Value) -> String {
     let id = n(v, "check_id").unwrap_or_default();
@@ -1122,5 +1185,32 @@ If what it says moved: save(source_id=48, checks=[{..., "replaces": 812}]). If t
             refused(&json!({ "ok": false, "error": "check 9 not found" })),
             "check 9 not found."
         );
+    }
+
+    #[test]
+    fn the_language_rules_catch_what_they_name_and_pass_what_keeps_them() {
+        assert!(language_violations(
+            "CHANGED \"x\" (#4) gone. (check 4: retire(4))
+HOLDS \"y\" fine."
+        )
+        .is_empty());
+        let bad = language_violations(
+            "STALE: x
+CHANGED: y
+  nothing to do
+{\"ok\":null}",
+        );
+        assert!(bad.iter().any(|b| b.contains("`STALE`")), "{bad:?}");
+        assert!(bad.iter().any(|b| b.contains("no call to make")), "{bad:?}");
+        assert!(bad.iter().any(|b| b.contains("`null`")), "{bad:?}");
+        // A call only in the block's footer does not keep rule 2: the way out
+        // belongs to the entry.
+        assert!(!language_violations(
+            "CHANGED: y
+  gone.
+
+Full notes: recall(source_id=1)"
+        )
+        .is_empty());
     }
 }
