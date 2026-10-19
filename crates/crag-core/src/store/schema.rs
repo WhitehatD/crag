@@ -82,6 +82,7 @@ const MIGRATIONS: &[Migration] = &[
     (30, "coverage_by_names", coverage_by_names),
     (31, "typed_statement_text", typed_statement_text),
     (32, "statement_identity", statement_identity),
+    (33, "gaps_name_only_names", coverage_by_names),
 ];
 
 /// A section is identified by the statements it splits into, not by its
