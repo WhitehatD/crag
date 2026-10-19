@@ -1243,6 +1243,16 @@ pub fn brief_gap(gap: &str, keep: usize) -> String {
     )
 }
 
+/// Whether `a` is a literal made of capitalised words written bare in
+/// `text`, not inside quotes or backticks.
+fn is_bare_shout(text: &str, a: &Anchor) -> bool {
+    let delimited = text[..a.start]
+        .chars()
+        .next_back()
+        .is_some_and(|c| matches!(c, '`' | '"' | '\'' | '\u{201c}' | '\u{2018}'));
+    a.kind == AnchorKind::Literal && !delimited && a.value.split_whitespace().all(is_shout)
+}
+
 /// The coverage of `text` by the checks `checks`.
 pub fn coverage(text: &str, checks: &[(Kind, Spec)]) -> Coverage {
     let mut anchors = anchors(text);
@@ -1263,6 +1273,12 @@ pub fn coverage(text: &str, checks: &[(Kind, Spec)]) -> Coverage {
         .filter(|i| !checked.contains(i))
         // A number beside an anchor that is read is that anchor's value.
         .filter(|i| anchors[*i].kind != AnchorKind::Number || checked.is_empty())
+        // A capitalised run (`CHANGED`, `KNOWN GAP`) admits a check that
+        // quotes it, but names nothing a reader could look for: it is never
+        // a gap.
+        .filter(|i| !is_bare_shout(text, &anchors[*i]))
+        // A date says when, not what: nothing a reader could look for.
+        .filter(|i| anchors[*i].kind != AnchorKind::Date)
         .collect();
     let residue = residue(text, &anchors);
     Coverage {
@@ -1383,6 +1399,29 @@ mod tests {
         let deep = spec(serde_json::json!({ "path": "crates/crag/src/daemon.rs" }));
         assert!(admits(Kind::Path, &deep, "see src/daemon.rs"));
         assert!(!admits(Kind::Path, &deep, "see rs"));
+    }
+
+    #[test]
+    fn a_bare_capitalised_word_is_never_a_gap_but_a_quoted_one_is() {
+        let path = spec(json!({ "path": "crates/x/src/ground.rs" }));
+        let bare = coverage(
+            "It covered grounding in crates/x/src/ground.rs and a way out on every CHANGED line.",
+            &[(Kind::Path, path.clone())],
+        );
+        assert_eq!(bare.covers(), "full", "{:?}", bare.gap());
+        let quoted = coverage(
+            "crates/x/src/ground.rs prints `CHANGED` on that line.",
+            &[(Kind::Path, path)],
+        );
+        assert_eq!(quoted.covers(), "partial");
+        let dated = coverage(
+            "Verified 2026-05-18: crates/x/src/ground.rs is current.",
+            &[(
+                Kind::Path,
+                spec(json!({ "path": "crates/x/src/ground.rs" })),
+            )],
+        );
+        assert_eq!(dated.covers(), "full", "{:?}", dated.gap());
     }
 
     #[test]

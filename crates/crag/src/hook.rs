@@ -1229,7 +1229,22 @@ fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> 
         ));
     }
     let mut cited: Vec<i64> = Vec::new();
+    // A statement read by several checks is one entry: each further reading
+    // goes under it, never as the same statement again.
+    let mut prev: Option<(i64, &str, String)> = None;
     for (h, s) in &shown {
+        if prev
+            .as_ref()
+            .is_some_and(|p| p.0 == h.id && p.1 == s.text && p.2 == s.label())
+        {
+            out.push_str(&format!(
+                "  {}
+",
+                clip(&s.observed, OBSERVED_CHARS)
+            ));
+            continue;
+        }
+        prev = Some((h.id, s.text.as_str(), s.label()));
         let first = !cited.contains(&h.id);
         let cite = match (first, h.saved.as_deref()) {
             (true, Some(saved)) => format!("(#{}, {saved})", h.id),
@@ -3468,6 +3483,36 @@ mod contract {
             broken.is_empty(),
             "{broken:?}
 {block}"
+        );
+    }
+
+    #[test]
+    fn a_statement_read_by_two_checks_is_shown_once_with_both_readings() {
+        let hits = [hit(
+            1988,
+            "2026-05-18",
+            vec![
+                statement(
+                    "Router :8788 and Headroom :8787 are healthy.",
+                    "verified",
+                    "Something listens on 8787.",
+                ),
+                statement(
+                    "Router :8788 and Headroom :8787 are healthy.",
+                    "verified",
+                    "Something listens on 8788.",
+                ),
+            ],
+        )];
+        let block = memory_block(&hits, "router headroom healthy", "2026-10-02 14:03", &[]);
+        assert_eq!(
+            block.matches("Router :8788 and Headroom").count(),
+            1,
+            "{block}"
+        );
+        assert!(
+            block.contains("listens on 8787") && block.contains("listens on 8788"),
+            "{block}"
         );
     }
 

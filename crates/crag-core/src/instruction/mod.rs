@@ -134,7 +134,7 @@ pub fn unread_sections(
     file: &Scanned,
 ) -> std::collections::HashSet<String> {
     let extracted = crate::source::find_repo(conn, project, &file.path)
-        .and_then(|source| site::extracted(conn, source).ok())
+        .and_then(|source| site::answered(conn, source, &file.sections).ok())
         .unwrap_or_default();
     file.sections
         .iter()

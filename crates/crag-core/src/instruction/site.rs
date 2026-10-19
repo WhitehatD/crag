@@ -677,11 +677,11 @@ pub fn statement_coverage(
     source_id: i64,
     text: &str,
 ) -> Result<Option<StatementCoverage>> {
-    let done = extracted(conn, source_id)?;
-    if done.is_empty() {
+    if extracted(conn, source_id)?.is_empty() {
         return Ok(None);
     }
     let sections = crate::instruction::section::split(text);
+    let done = answered(conn, source_id, &sections)?;
     let answered: HashMap<&str, &Section> = sections
         .iter()
         .filter(|s| done.contains(&s.hash))
@@ -1100,7 +1100,40 @@ pub fn carry_all(conn: &Connection, text_of: &dyn Fn(i64) -> Option<String>) -> 
     Ok(total)
 }
 
-/// The hashes of `source_id`'s sections that have been extracted.
+/// The hashes of the sections of `sections` (the source's text as it
+/// stands) that are answered: proposed in their current form, and every
+/// statement of which holds a type or a live check now. Worked out from the
+/// answers, never stored: a check retired since, or an answer that never
+/// landed, leaves its statement unanswered and its section asked again.
+pub fn answered(
+    conn: &Connection,
+    source_id: i64,
+    sections: &[Section],
+) -> Result<HashSet<String>> {
+    let done = extracted(conn, source_id)?;
+    let mut have: HashSet<(String, usize)> = HashSet::new();
+    let mut stmt = conn.prepare_cached(
+        "SELECT section_hash, statement_index FROM statement_reasons WHERE source_id = ?1
+         UNION
+         SELECT s.section_hash, s.statement_index FROM check_sites s
+           JOIN checks c ON c.id = s.check_id
+          WHERE c.insight_id = ?1 AND c.retired_at IS NULL AND s.statement_index IS NOT NULL",
+    )?;
+    for row in stmt.query_map([source_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+    })? {
+        have.insert(row?);
+    }
+    Ok(sections
+        .iter()
+        .filter(|s| done.contains(&s.hash))
+        .filter(|s| (0..s.statements.len()).all(|i| have.contains(&(s.hash.clone(), i))))
+        .map(|s| s.hash.clone())
+        .collect())
+}
+
+/// The hashes of `source_id`'s sections that have been proposed, whether or
+/// not every answer still stands ([`answered`] is what is owed).
 pub fn extracted(conn: &Connection, source_id: i64) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare("SELECT section_hash FROM extractions WHERE note_id = ?1")?;
     let rows = stmt.query_map([source_id], |r| r.get::<_, String>(0))?;
@@ -1587,6 +1620,41 @@ Retries are idempotent.
         );
         // The pieces with no answer leave the section to be asked again.
         assert!(!extracted(&conn, note).unwrap().contains(&section.hash));
+    }
+
+    #[test]
+    fn a_statement_whose_only_check_was_retired_is_owed_again() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let story = "src/a.rs holds the gate. The cache was dropped.";
+        let note =
+            crate::recall::save_note(&conn, story, Some("crag"), "decision", None, None).unwrap();
+        let draft = crate::recall::CheckDraft {
+            claim: "a.rs exists".into(),
+            kind: crate::Kind::Path,
+            spec: crate::spec::Spec(serde_json::json!({ "path": "src/a.rs" })),
+            label: None,
+            reads: Vec::new(),
+        };
+        let check = crate::recall::attach(&conn, note, &draft, &|_| None, None).unwrap();
+        let sections = split(story);
+        restate(&conn, note, &sections[0], &[(check, 0)]).unwrap();
+        restate_reasons(
+            &conn,
+            note,
+            &sections[0],
+            &[(1, crate::instruction::propose::LineReason::Event, None)],
+        )
+        .unwrap();
+        assert!(answered(&conn, note, &sections)
+            .unwrap()
+            .contains(&sections[0].hash));
+        crate::store::record::retire_check(&conn, check).unwrap();
+        assert!(
+            answered(&conn, note, &sections).unwrap().is_empty(),
+            "the statement the retired check answered is owed again"
+        );
+        assert!(extracted(&conn, note).unwrap().contains(&sections[0].hash));
     }
 
     #[test]

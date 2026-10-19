@@ -670,7 +670,9 @@ fn semicolons(text: &str) -> Vec<(usize, usize)> {
 }
 
 /// Words whose trailing `.` does not end a sentence.
-const ABBREVIATIONS: [&str; 5] = ["e.g", "i.e", "etc", "vs", "cf"];
+const ABBREVIATIONS: [&str; 14] = [
+    "e.g", "i.e", "etc", "vs", "cf", "dr", "mr", "mrs", "ms", "prof", "approx", "no", "fig", "st",
+];
 
 /// Whether the word ending at `end` (the byte index of its `.`) is one that
 /// does not end a sentence: a listed abbreviation, a single letter, or
@@ -955,6 +957,20 @@ after the quote
         assert_eq!(
             got,
             vec![st(TableRow, &[1], "a | b"), st(TableRow, &[3], "c | d")]
+        );
+    }
+
+    #[test]
+    fn a_title_or_a_short_form_does_not_end_a_sentence() {
+        let got = show("Ask Dr. Smith about it. See No. 4 and Fig. 2 first. Done.");
+        let texts: Vec<_> = got.iter().map(|s| s.2.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Ask Dr. Smith about it.",
+                "See No. 4 and Fig. 2 first.",
+                "Done."
+            ]
         );
     }
 

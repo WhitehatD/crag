@@ -1887,6 +1887,14 @@ async fn first_prompt(
                 .ok()
                 .and_then(|s| crag_core::recall::latest_handoff(s.conn(), &body.projects).ok())
                 .flatten()
+                // A handoff older than this is history, not where the last
+                // session left off: it is found by asking, never handed over.
+                .filter(|(_, _, created, _)| {
+                    crag_core::clock::unix_seconds(created).is_some_and(|t| {
+                        crag_core::clock::unix_seconds(&crag_core::store::record::utcnow_iso())
+                            .is_some_and(|now| now - t <= HANDOFF_MAX_AGE_DAYS * 86_400)
+                    })
+                })
                 .map(|(id, project, created, content)| {
                     serde_json::json!({
                         "id": id,
@@ -1936,6 +1944,9 @@ async fn first_prompt(
 
 /// The most never-shown facts asking for action one first prompt hands over.
 const PENDING_AT_FIRST_PROMPT: usize = 3;
+
+/// The oldest handoff a first prompt still hands over, in days.
+const HANDOFF_MAX_AGE_DAYS: i64 = 14;
 
 /// How much of the last session's handoff a first prompt carries.
 const HANDOFF_CHARS: usize = 600;
@@ -2803,8 +2814,8 @@ async fn propose(
             Some(NOTE_CORROBORATION),
         ),
     };
-    let extracted =
-        crag_core::instruction::site::extracted(store.conn(), source_id).unwrap_or_default();
+    let extracted = crag_core::instruction::site::answered(store.conn(), source_id, &all_sections)
+        .unwrap_or_default();
     let remaining: Vec<&str> = all_sections
         .iter()
         .filter(|s| !extracted.contains(&s.hash))
@@ -3099,11 +3110,12 @@ fn section_json(s: &crag_core::instruction::section::Section, needs: bool) -> se
 /// statements a verdict is owed for, and whether it needs extraction.
 /// `coverage` is present once any section of the story has been proposed.
 fn list_note_sections(store: &Store, src: &crag_core::Source) -> axum::response::Response {
-    let extracted =
-        crag_core::instruction::site::extracted(store.conn(), src.id).unwrap_or_default();
-    let sections: Vec<serde_json::Value> = crag_core::instruction::section::split(&src.text)
+    let split = crag_core::instruction::section::split(&src.text);
+    let answered =
+        crag_core::instruction::site::answered(store.conn(), src.id, &split).unwrap_or_default();
+    let sections: Vec<serde_json::Value> = split
         .iter()
-        .map(|s| section_json(s, !extracted.contains(&s.hash)))
+        .map(|s| section_json(s, !answered.contains(&s.hash)))
         .collect();
     let coverage =
         crag_core::instruction::site::statement_coverage(store.conn(), src.id, &src.text)
