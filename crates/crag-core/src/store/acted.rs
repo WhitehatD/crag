@@ -276,6 +276,23 @@ pub fn facts_now(store: &Store, device: &str, persist: Option<&Connection>) -> R
     Ok(now)
 }
 
+/// How many live checks of `project` (every project when `None`) ask for
+/// action now, from the fact cache: what a reply that changed one says is
+/// still owed, so the agent knows where it stands without asking again.
+pub fn owed_in(
+    store: &Store,
+    device: &str,
+    project: Option<&str>,
+    write: &Connection,
+) -> Result<usize> {
+    Ok(facts_now(store, device, Some(write))?
+        .values()
+        .filter(|(_, p, fact, _)| {
+            fact.asks_for_action() && (project.is_none() || p.as_deref() == project)
+        })
+        .count())
+}
+
 /// Count the loop over the whole ledger, from each live check's latest
 /// reading on `device`. Reads nothing new: this is what is recorded.
 pub fn tally(store: &Store, device: &str) -> Result<Tally> {

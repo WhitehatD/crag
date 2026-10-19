@@ -1640,16 +1640,41 @@ async fn report(
         },
         &session,
     ) {
-        Ok(r) => Json(serde_json::json!({
-            "ok": true, "check_id": r.check_id, "lane_id": r.lane_id,
-            "seq": r.seq,
-            "fact": crag_core::fact::Fact::of(true, true, true, r.verdict, false).as_str(),
-            "outcome": r.outcome.as_str(), "state": r.state.as_str(),
-            "checked": crag_core::clock::now_minute(),
-        }))
-        .into_response(),
+        Ok(r) => {
+            let mut reply = serde_json::json!({
+                "ok": true, "check_id": r.check_id, "lane_id": r.lane_id,
+                "seq": r.seq,
+                "fact": crag_core::fact::Fact::of(true, true, true, r.verdict, false).as_str(),
+                "outcome": r.outcome.as_str(), "state": r.state.as_str(),
+                "checked": crag_core::clock::now_minute(),
+            });
+            if let Some(owed) = owed_after(&app, &conn, r.check_id) {
+                reply["owed"] = owed;
+            }
+            Json(reply).into_response()
+        }
         Err(e) => fail(e).into_response(),
     }
+}
+
+/// What is still owed in the project of `check_id` once a call changed it:
+/// `{"project": .., "count": n}`, so a reply closes the loop.
+fn owed_after(
+    app: &Engine,
+    write: &rusqlite::Connection,
+    check_id: i64,
+) -> Option<serde_json::Value> {
+    let project: Option<String> = write
+        .query_row(
+            "SELECT i.project FROM checks c JOIN insights i ON i.id = c.insight_id WHERE c.id = ?1",
+            [check_id],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let store = Store::open_readonly(&app.db).ok()?;
+    let n =
+        crag_core::store::acted::owed_in(&store, &app.device, project.as_deref(), write).ok()?;
+    Some(serde_json::json!({ "project": project, "count": n }))
 }
 
 #[derive(Deserialize)]
@@ -1673,10 +1698,15 @@ async fn retire(
     on_arrival(&app, &headers);
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
     match crag_core::retire_check(&conn, body.check_id) {
-        Ok(done) => Json(serde_json::json!({
-            "ok": true, "check_id": body.check_id, "retired": done,
-        }))
-        .into_response(),
+        Ok(done) => {
+            let mut reply = serde_json::json!({
+                "ok": true, "check_id": body.check_id, "retired": done,
+            });
+            if let Some(owed) = owed_after(&app, &conn, body.check_id) {
+                reply["owed"] = owed;
+            }
+            Json(reply).into_response()
+        }
         Err(e) => fail(e).into_response(),
     }
 }
@@ -3258,11 +3288,15 @@ mod tests {
 
         // retire, then the same check recalled as retired.
         let retired = post(&app, "/retire", serde_json::json!({ "check_id": failing })).await;
-        assert_eq!(text::retired(&retired), format!("Check {failing} retired."));
+        // A reply that changed a check says where its project stands.
+        assert_eq!(
+            text::retired(&retired),
+            format!("Check {failing} retired. Nothing else is owed in crag.")
+        );
         let again = post(&app, "/retire", serde_json::json!({ "check_id": failing })).await;
         assert_eq!(
             text::retired(&again),
-            format!("Check {failing} was already retired.")
+            format!("Check {failing} was already retired. Nothing else is owed in crag.")
         );
         let gone =
             text::check(&post(&app, "/recall", serde_json::json!({ "check_id": failing })).await);

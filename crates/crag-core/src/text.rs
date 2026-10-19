@@ -643,18 +643,34 @@ pub fn reported(v: &Value) -> String {
         _ => s(v, "fact").to_string(),
     };
     format!(
-        "Check {id} answered: {said}. Recorded on this device, {}.",
-        s(v, "checked")
+        "Check {id} answered: {said}. Recorded on this device, {}.{}",
+        s(v, "checked"),
+        owed_tail(v)
     )
+}
+
+/// ` Still owed in crag: 2 (crag pending).`, or ` Nothing else is owed in
+/// crag.`: where a call that changed a check leaves its project. Empty when
+/// the reply does not say.
+fn owed_tail(v: &Value) -> String {
+    let Some(count) = v["owed"]["count"].as_u64() else {
+        return String::new();
+    };
+    let project = v["owed"]["project"].as_str().unwrap_or("the ledger");
+    if count == 0 {
+        format!(" Nothing else is owed in {project}.")
+    } else {
+        format!(" Still owed in {project}: {count} (`crag pending --project {project}`).")
+    }
 }
 
 /// `retire`: `Check 812 retired.` / `Check 812 was already retired.`
 pub fn retired(v: &Value) -> String {
     let id = n(v, "check_id").unwrap_or_default();
     if v["retired"].as_bool().unwrap_or(false) {
-        format!("Check {id} retired.")
+        format!("Check {id} retired.{}", owed_tail(v))
     } else {
-        format!("Check {id} was already retired.")
+        format!("Check {id} was already retired.{}", owed_tail(v))
     }
 }
 
