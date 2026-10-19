@@ -918,7 +918,10 @@ pub fn admit(
         // A pattern is named by an anchor it equals, an anchor it contains
         // (`fn deliver_checks(` by `deliver_checks`), or an anchor that
         // contains it (`"fitNda"` in `home.deal.v.fitNda`).
+        // A function named with its call parentheses (`head()`) is the same
+        // name as its declaration (`pub fn head(`).
         let av = norm(&a.value);
+        let av = av.strip_suffix("()").map_or(av.clone(), str::to_string);
         names_read.iter().any(|r| {
             let r = norm(r.trim_matches(['"', '\'']));
             !r.is_empty()
@@ -1439,7 +1442,14 @@ mod tests {
             &key,
             "What is the default of the backend rate-limit trust-proxy flag?"
         ));
+        let decl = spec(serde_json::json!({ "path": "source.rs", "pattern": "pub fn head(" }));
+        assert!(admits(
+            Kind::FileContains,
+            &decl,
+            "`head()` reads a source by id"
+        ));
         let log = spec(serde_json::json!({ "rev": "main", "matches": "uncertain occupancy" }));
+
         assert!(!admits(Kind::GitHistory, &log, "the guard landed on main"));
         let commit = spec(serde_json::json!({ "rev": "fd77b82" }));
         assert!(admits(
