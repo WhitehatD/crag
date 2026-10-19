@@ -394,13 +394,15 @@ pub fn restate(
         )?;
     }
     conn.execute(
-        "INSERT OR REPLACE INTO extractions (note_id, section_hash, extracted_at, heading)
-         VALUES (?1, ?2, ?3, ?4)",
+        "INSERT OR REPLACE INTO extractions
+           (note_id, section_hash, extracted_at, heading, content_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             source_id,
             section.hash,
             crate::store::record::utcnow_iso(),
-            section.heading.as_deref().unwrap_or_default()
+            section.heading.as_deref().unwrap_or_default(),
+            section.content_hash
         ],
     )?;
     Ok(())
@@ -819,6 +821,285 @@ pub fn mostly_history(conn: &Connection, source_id: i64) -> Result<Option<(usize
     Ok((typed > 0 && events * 2 >= typed).then_some((events as usize, typed as usize)))
 }
 
+/// What [`carry`] did across sources: answers moved onto the statements
+/// they now split into, and sections sent back to be answered again.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Carried {
+    /// Sections whose answers moved onto a new identity.
+    pub sections: usize,
+    /// Of those, the ones every statement of which got an answer, and so
+    /// stay extracted. The rest are asked again.
+    pub complete: usize,
+    pub sites: usize,
+    pub reasons: usize,
+}
+
+/// Move the answers `source_id` holds against sections that no longer exist
+/// onto the sections of `text` that say the same text, split differently.
+///
+/// An answer is stored against a section's identity and a statement's
+/// index, and the identity is made of the statements
+/// ([`crate::instruction::section::Section::hash`]): when the same text
+/// splits into other statements, the old identity is simply absent. Its
+/// content hash (`extractions.content_hash`, or the identity itself for a
+/// row stored when identity was the content hash) names the section of
+/// `text` it was. Each new statement is matched to the old statement whose
+/// stored text contains it, in order, never by index: its reason carries
+/// over, and each check of the old statement is placed on the new ones that
+/// name what it reads ([`crate::ground::admits`]), or on the first when none
+/// does. The section stays extracted only when every statement got an
+/// answer; otherwise it is asked again, its answers kept. A section whose
+/// text changed matches no content hash and is left as it is: an edit, which
+/// a proposal settles.
+pub fn carry(conn: &Connection, source_id: i64, text: &str) -> Result<Carried> {
+    let sections = crate::instruction::section::split(text);
+    let current: HashSet<&str> = sections.iter().map(|s| s.hash.as_str()).collect();
+    let by_content: HashMap<&str, &Section> = sections
+        .iter()
+        .map(|s| (s.content_hash.as_str(), s))
+        .collect();
+
+    // Every hash this source holds an answer under that is not a current
+    // identity, with the content hash it was taken over.
+    let mut old: std::collections::BTreeMap<String, String> = Default::default();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT section_hash, COALESCE(content_hash, section_hash) FROM extractions
+              WHERE note_id = ?1",
+        )?;
+        for row in stmt.query_map([source_id], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            let (h, c): (String, String) = row?;
+            old.insert(h, c);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT s.section_hash FROM check_sites s JOIN checks c ON c.id = s.check_id
+              WHERE c.insight_id = ?1
+             UNION SELECT DISTINCT section_hash FROM statement_reasons WHERE source_id = ?1",
+        )?;
+        for row in stmt.query_map([source_id], |r| r.get::<_, String>(0))? {
+            let h = row?;
+            old.entry(h.clone()).or_insert(h);
+        }
+    }
+    old.retain(|h, _| !current.contains(h.as_str()));
+
+    let mut out = Carried::default();
+    for (hash, content) in old {
+        let Some(target) = by_content.get(content.as_str()) else {
+            continue;
+        };
+        out.sections += 1;
+        let c = carry_section(conn, source_id, &hash, target)?;
+        out.complete += c.complete;
+        out.sites += c.sites;
+        out.reasons += c.reasons;
+    }
+    Ok(out)
+}
+
+/// [`carry`] for one old identity `hash` onto `target`, the section with
+/// its text.
+fn carry_section(
+    conn: &Connection,
+    source_id: i64,
+    hash: &str,
+    target: &Section,
+) -> Result<Carried> {
+    let mut out = Carried::default();
+    // What the old split said, statement by statement: its text, its
+    // reason, its checks.
+    let mut texts: std::collections::BTreeMap<usize, String> = Default::default();
+    let mut reasons: HashMap<usize, (String, Option<String>)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT statement_index, reason, why, statement_text FROM statement_reasons
+              WHERE source_id = ?1 AND section_hash = ?2",
+        )?;
+        let rows = stmt.query_map(params![source_id, hash], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as usize,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (i, reason, why, text) = row?;
+            if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
+                texts.insert(i, t);
+                reasons.insert(i, (reason, why));
+            }
+        }
+    }
+    type SiteRow = (i64, Option<i64>, String, String, String);
+    let sites: Vec<SiteRow> = conn
+        .prepare(
+            "SELECT s.check_id, s.statement_index, s.statement_text, c.kind, c.spec_json
+               FROM check_sites s JOIN checks c ON c.id = s.check_id
+              WHERE s.section_hash = ?1 AND c.insight_id = ?2",
+        )?
+        .query_map(params![hash, source_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // A site with no index (carried from a line-based ledger) is an old
+    // statement of its own, after every indexed one.
+    let mut next_free = texts.keys().copied().max().map_or(0, |m| m + 1);
+    next_free = sites
+        .iter()
+        .filter_map(|s| s.1)
+        .map(|i| i as usize + 1)
+        .fold(next_free, usize::max);
+    let mut site_owner: Vec<usize> = Vec::new();
+    for (_, index, text, ..) in &sites {
+        let i = match index {
+            Some(i) => *i as usize,
+            None => {
+                next_free += 1;
+                next_free - 1
+            }
+        };
+        texts.entry(i).or_insert_with(|| text.clone());
+        site_owner.push(i);
+    }
+
+    // Each new statement's owner: the old statement whose text contains it,
+    // the first at or after the previous owner, else any.
+    let old_order: Vec<(usize, String)> = texts.into_iter().collect();
+    let mut owner: Vec<Option<usize>> = vec![None; target.statements.len()];
+    let mut from = 0;
+    for (k, st) in target.statements.iter().enumerate() {
+        let want = st.text.trim();
+        let holds = |(_, t): &(usize, String)| t.contains(want);
+        let pos = old_order[from..]
+            .iter()
+            .position(holds)
+            .map(|p| from + p)
+            .or_else(|| old_order.iter().position(holds));
+        if let Some(pos) = pos {
+            owner[k] = Some(old_order[pos].0);
+            from = pos;
+        }
+    }
+
+    let mut answered = vec![false; target.statements.len()];
+    for (k, o) in owner.iter().enumerate() {
+        let Some((reason, why)) = o.and_then(|j| reasons.get(&j)) else {
+            continue;
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO statement_reasons
+               (source_id, section_hash, statement_index, reason, why, statement_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                source_id,
+                target.hash,
+                k as i64,
+                reason,
+                why,
+                target.statements[k].text
+            ],
+        )?;
+        answered[k] = true;
+        out.reasons += 1;
+    }
+    let mut placed: HashSet<usize> = HashSet::new();
+    for ((check, _, _, kind, spec), j) in sites.iter().zip(&site_owner) {
+        let pieces: Vec<usize> = (0..owner.len()).filter(|k| owner[*k] == Some(*j)).collect();
+        let Some(&first) = pieces.first() else {
+            continue;
+        };
+        let naming: Vec<usize> = match (
+            crate::spec::Kind::parse(kind),
+            crate::spec::Spec::parse(spec).ok(),
+        ) {
+            (Some(kind), Some(spec)) => pieces
+                .iter()
+                .copied()
+                .filter(|k| crate::ground::admits(kind, &spec, &target.statements[*k].text))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let on = if naming.is_empty() {
+            vec![first]
+        } else {
+            naming
+        };
+        for k in on {
+            conn.execute(
+                "INSERT OR IGNORE INTO check_sites
+                   (check_id, section_hash, statement_index, statement_text)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![check, target.hash, k as i64, target.statements[k].text],
+            )?;
+            answered[k] = true;
+            placed.insert(k);
+            out.sites += 1;
+        }
+    }
+
+    let extraction: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT extracted_at, heading FROM extractions
+              WHERE note_id = ?1 AND section_hash = ?2",
+            params![source_id, hash],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((at, heading)) = extraction {
+        if answered.iter().all(|a| *a) {
+            conn.execute(
+                "INSERT OR REPLACE INTO extractions
+                   (note_id, section_hash, extracted_at, heading, content_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![source_id, target.hash, at, heading, target.content_hash],
+            )?;
+            out.complete += 1;
+        }
+    }
+    conn.execute(
+        "DELETE FROM check_sites WHERE section_hash = ?1
+           AND check_id IN (SELECT id FROM checks WHERE insight_id = ?2)",
+        params![hash, source_id],
+    )?;
+    conn.execute(
+        "DELETE FROM statement_reasons WHERE source_id = ?1 AND section_hash = ?2",
+        params![source_id, hash],
+    )?;
+    conn.execute(
+        "DELETE FROM extractions WHERE note_id = ?1 AND section_hash = ?2",
+        params![source_id, hash],
+    )?;
+    for k in placed {
+        cover(conn, &target.hash, k)?;
+    }
+    Ok(out)
+}
+
+/// [`carry`] over every source holding an answer, each with its text as it
+/// stands on this device (`text_of`; a source whose text cannot be read is
+/// left as it is). Totals across sources.
+pub fn carry_all(conn: &Connection, text_of: &dyn Fn(i64) -> Option<String>) -> Result<Carried> {
+    let sources: Vec<i64> = conn
+        .prepare(
+            "SELECT note_id FROM extractions
+             UNION SELECT source_id FROM statement_reasons
+             UNION SELECT c.insight_id FROM check_sites s JOIN checks c ON c.id = s.check_id",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut total = Carried::default();
+    for id in sources {
+        let Some(text) = text_of(id) else { continue };
+        let c = carry(conn, id, &text)?;
+        total.sections += c.sections;
+        total.complete += c.complete;
+        total.sites += c.sites;
+        total.reasons += c.reasons;
+    }
+    Ok(total)
+}
+
 /// The hashes of `source_id`'s sections that have been extracted.
 pub fn extracted(conn: &Connection, source_id: i64) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare("SELECT section_hash FROM extractions WHERE note_id = ?1")?;
@@ -1199,5 +1480,123 @@ Retries are idempotent.
             got.iter().map(|d| d.source_id).collect::<Vec<_>>(),
             vec![old]
         );
+    }
+
+    /// A note answered when its section split into one statement, stored
+    /// the way that split stored it: the old identity, the old index, the
+    /// old statement text.
+    fn answered_under_an_old_split(
+        conn: &Connection,
+        story: &str,
+        reason: &str,
+        check: Option<(&str, serde_json::Value)>,
+    ) -> (i64, Option<i64>, String) {
+        let note =
+            crate::recall::save_note(conn, story, Some("crag"), "decision", None, None).unwrap();
+        let section = &split(story)[0];
+        let old_hash = section.content_hash.clone();
+        let whole = section
+            .statements
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        conn.execute(
+            "INSERT INTO extractions (note_id, section_hash, extracted_at, heading)
+             VALUES (?1, ?2, 't', '')",
+            params![note, old_hash],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO statement_reasons
+               (source_id, section_hash, statement_index, reason, why, statement_text)
+             VALUES (?1, ?2, 0, ?3, 'w', ?4)",
+            params![note, old_hash, reason, whole],
+        )
+        .unwrap();
+        let id = check.map(|(kind, spec)| {
+            conn.execute(
+                "INSERT INTO checks (insight_id, label, asks, proposition_fp, kind, spec_json,
+                                     reads_json, created_at, updated_at)
+                 VALUES (?1, 'l', 'q', 'fp', ?2, ?3, '[]', 't', 't')",
+                params![note, kind, spec.to_string()],
+            )
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            conn.execute(
+                "DELETE FROM statement_reasons WHERE source_id = ?1",
+                params![note],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO check_sites (check_id, section_hash, statement_index, statement_text)
+                 VALUES (?1, ?2, 0, ?3)",
+                params![id, old_hash, whole],
+            )
+            .unwrap();
+            id
+        });
+        (note, id, old_hash)
+    }
+
+    #[test]
+    fn answers_carry_onto_the_statements_a_section_now_splits_into() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let story = "Two fixes: (1) the gate was rewritten. (2) the cache was dropped.";
+        let (note, _, old) = answered_under_an_old_split(&conn, story, "event", None);
+        let carried = carry(&conn, note, story).unwrap();
+        assert_eq!(
+            (carried.sections, carried.complete, carried.reasons),
+            (1, 1, 3)
+        );
+        let section = &split(story)[0];
+        assert_ne!(section.hash, old);
+        assert!(extracted(&conn, note).unwrap().contains(&section.hash));
+        assert!(!extracted(&conn, note).unwrap().contains(&old));
+        let types = types_of(&conn, note).unwrap();
+        assert_eq!(types, vec![("event".to_string(), 3)]);
+        // Carrying again finds nothing left to move.
+        assert_eq!(carry(&conn, note, story).unwrap(), Carried::default());
+    }
+
+    #[test]
+    fn a_check_lands_on_the_piece_that_names_it_and_the_rest_is_asked_again() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let story = "Setup: (1) src/a.rs holds the gate. (2) the cache was dropped.";
+        let (note, check, _) = answered_under_an_old_split(
+            &conn,
+            story,
+            "event",
+            Some(("path", serde_json::json!({ "path": "src/a.rs" }))),
+        );
+        let carried = carry(&conn, note, story).unwrap();
+        assert_eq!(
+            (carried.sections, carried.sites, carried.complete),
+            (1, 1, 0)
+        );
+        let section = &split(story)[0];
+        let sites = sites_for_source(&conn, note).unwrap();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].check_id, check.unwrap());
+        assert_eq!(sites[0].section_hash, section.hash);
+        assert_eq!(
+            section.statements[sites[0].statement_index.unwrap()].text,
+            "(1) src/a.rs holds the gate."
+        );
+        // The pieces with no answer leave the section to be asked again.
+        assert!(!extracted(&conn, note).unwrap().contains(&section.hash));
+    }
+
+    #[test]
+    fn an_edited_section_is_not_carried_and_waits_for_its_proposal() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let story = "Two fixes: (1) the gate was rewritten. (2) the cache was dropped.";
+        let (note, _, old) = answered_under_an_old_split(&conn, story, "event", None);
+        let edited = "Two fixes: (1) the gate was rewritten. (2) the cache stays.";
+        assert_eq!(carry(&conn, note, edited).unwrap(), Carried::default());
+        assert!(extracted(&conn, note).unwrap().contains(&old));
     }
 }

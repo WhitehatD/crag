@@ -4163,7 +4163,7 @@ mod tests {
     }
 
     fn agents_md_fixture() -> &'static str {
-        "# One\nthe file AGENTS.md contains \"# One\"; one.txt exists; NOTES.md says \"# Nowhere\"\n\n## Two\nmore"
+        "# One\nthe file AGENTS.md contains \"# One\", one.txt exists, and NOTES.md says \"# Nowhere\"\n\n## Two\nmore"
     }
 
     #[tokio::test]
@@ -4531,7 +4531,7 @@ mod tests {
         assert!(
             block.contains(
                 "UNCHECKABLE: stated, but nothing crag can read answers it.\n  \
-                 line 2    the file AGENTS.md contains \"# One\"; one.txt exists; NOTES.md says \"# Nowhere\": a matter of taste\n"
+                 line 2    the file AGENTS.md contains \"# One\", one.txt exists, and NOTES.md says \"# Nowhere\": a matter of taste\n"
             ),
             "{block}"
         );

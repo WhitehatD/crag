@@ -420,11 +420,48 @@ fn list_item(rows: &[Row], start: usize, indent: usize, first: &str, push: &mut 
         pieces.push(r.trimmed());
         i += 1;
     }
-    let text = pieces.join(" ");
-    if has_alnum(&text) {
-        push(lines, text, StatementKind::ListItem);
+    let mut joined = String::new();
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    // The first piece is on the marker's line; an item with no text there
+    // starts on its next line.
+    let first_no = if first.is_empty() { 1 } else { 0 };
+    for (k, piece) in pieces.iter().enumerate() {
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        let from = joined.len();
+        joined.push_str(piece);
+        spans.push((from, joined.len(), lines[k + first_no]));
     }
+    push_clauses(&joined, &spans, &lines[..1], StatementKind::ListItem, push);
     i
+}
+
+/// Push each clause of `joined` ([`clauses`]) as a statement of `kind`, on
+/// the lines its bytes come from (`spans`: byte range and line number of
+/// each line's text), or on `fallback` when it spans none.
+fn push_clauses(
+    joined: &str,
+    spans: &[(usize, usize, usize)],
+    fallback: &[usize],
+    kind: StatementKind,
+    push: &mut Push,
+) {
+    for (s, e) in clauses(joined) {
+        let text = &joined[s..e];
+        if !has_alnum(text) {
+            continue;
+        }
+        let mut lines: Vec<usize> = spans
+            .iter()
+            .filter(|&&(from, to, _)| from < e && to > s)
+            .map(|&(_, _, no)| no)
+            .collect();
+        if lines.is_empty() {
+            lines = fallback.to_vec();
+        }
+        push(lines, text.to_string(), kind);
+    }
 }
 
 fn paragraph(rows: &[Row], start: usize, push: &mut Push) -> usize {
@@ -452,19 +489,184 @@ fn paragraph(rows: &[Row], start: usize, push: &mut Push) -> usize {
         spans.push((from, joined.len(), r.no));
         i += 1;
     }
-    for (s, e) in sentences(&joined) {
-        let text = joined[s..e].trim();
-        if !has_alnum(text) {
+    let fallback = [rows[start].no];
+    push_clauses(&joined, &spans, &fallback, StatementKind::Sentence, push);
+    i
+}
+
+/// Byte ranges of the clauses of `text`, each trimmed: what one statement
+/// says. `text` is cut, in this order, before each item of an inline
+/// enumeration (`(1) … (2) …`, [`enumerated`]), at each sentence end
+/// ([`sentences`]) and after each `;` that joins two clauses
+/// ([`semicolons`]). No cut is ever made inside a backtick span or
+/// parentheses, so a name is never split, and the clauses joined by single
+/// spaces give back `text` with its whitespace collapsed.
+pub(crate) fn clauses(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (s, e) in enumerated(text) {
+        for (a, b) in sentences(&text[s..e]) {
+            for (c, d) in semicolons(&text[s + a..s + b]) {
+                let (from, to) = (s + a + c, s + a + d);
+                let piece = &text[from..to];
+                let lead = piece.len() - piece.trim_start().len();
+                let trail = piece.len() - piece.trim_end().len();
+                if from + lead < to - trail {
+                    out.push((from + lead, to - trail));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Where `text` is at depth 0: outside backtick spans and parentheses. One
+/// entry per char: `(byte, char, open)`, `open` true when the char is at
+/// depth 0. A run of backticks toggles code; `(` and `)` count depth, never
+/// below zero.
+fn depth_zero(text: &str) -> Vec<(usize, char, bool)> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut in_code = false;
+    let mut depth = 0usize;
+    let mut prev_tick = false;
+    for (p, c) in text.char_indices() {
+        if c == '`' {
+            if !prev_tick {
+                in_code = !in_code;
+            }
+            prev_tick = true;
+            out.push((p, c, false));
             continue;
         }
-        let lines: Vec<usize> = spans
-            .iter()
-            .filter(|&&(from, to, _)| from < e && to > s)
-            .map(|&(_, _, no)| no)
-            .collect();
-        push(lines, text.to_string(), StatementKind::Sentence);
+        prev_tick = false;
+        let open = !in_code && depth == 0;
+        if !in_code {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        out.push((p, c, open));
     }
-    i
+    out
+}
+
+/// An enumeration marker at byte `at`: `(N)` or `N)` with N from 1 to 99,
+/// at the start or after whitespace or `:`, followed by whitespace. Its
+/// number, whether it is the parenthesised form, and its length in bytes.
+fn marker_at(text: &str, at: usize) -> Option<(u32, bool, usize)> {
+    let before = text[..at].chars().next_back();
+    if before.is_some_and(|c| !c.is_whitespace() && c != ':') {
+        return None;
+    }
+    let rest = &text[at..];
+    let (paren, body) = match rest.strip_prefix('(') {
+        Some(b) => (true, b),
+        None => (false, rest),
+    };
+    let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=2).contains(&digits) || body.as_bytes().get(digits) != Some(&b')') {
+        return None;
+    }
+    let len = usize::from(paren) + digits + 1;
+    if !text[at + len..].starts_with(char::is_whitespace) {
+        return None;
+    }
+    let n: u32 = body[..digits].parse().ok()?;
+    (n >= 1).then_some((n, paren, len))
+}
+
+/// Byte ranges of `text` cut before each item of an inline enumeration: a
+/// marker ([`marker_at`]) at depth 0 whose number follows the marker before
+/// it of the same form, or is followed by the next one (`(1) … (2) …`). A
+/// lone `(3)` cites, it does not enumerate, and is never cut at.
+fn enumerated(text: &str) -> Vec<(usize, usize)> {
+    let chars = depth_zero(text);
+    let mut markers: Vec<(usize, u32, bool)> = Vec::new();
+    let mut k = 0;
+    while k < chars.len() {
+        let (p, c, open) = chars[k];
+        if open && (c == '(' || c.is_ascii_digit()) {
+            if let Some((n, paren, len)) = marker_at(text, p) {
+                markers.push((p, n, paren));
+                // The marker's own `(` and `)` do not change depth.
+                while k < chars.len() && chars[k].0 < p + len {
+                    k += 1;
+                }
+                continue;
+            }
+        }
+        k += 1;
+    }
+    // An item opens a clause: what precedes its marker in its own sentence
+    // is nothing, another item, ends in punctuation, or says something of
+    // its own. `See (3) above` cites; it does not open an item.
+    let opens = |from: usize, at: usize| {
+        let whole = text[from..at].trim();
+        let sentence = whole
+            .rfind(['.', '!', '?'])
+            .filter(|&p| whole[p + 1..].starts_with(char::is_whitespace));
+        let before = sentence.map_or(whole, |p| whole[p + 1..].trim());
+        before.is_empty()
+            || sentence.is_none() && markers.iter().any(|m| m.0 == from)
+            || before.ends_with([':', ';', '.', ',', '!', '?', '\u{2014}', '-'])
+            || before.split_whitespace().filter(|w| has_alnum(w)).count() >= 3
+    };
+    let mut cuts = Vec::new();
+    for form in [true, false] {
+        let of: Vec<(usize, u32)> = markers
+            .iter()
+            .filter(|m| m.2 == form)
+            .map(|m| (m.0, m.1))
+            .collect();
+        for i in 0..of.len() {
+            let after_prev = i > 0 && of[i].1 == of[i - 1].1 + 1;
+            let before_next = of.get(i + 1).is_some_and(|n| n.1 == of[i].1 + 1);
+            if (after_prev || before_next) && of[i].0 > 0 {
+                cuts.push(of[i].0);
+            }
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out = Vec::new();
+    let mut start = 0;
+    for c in cuts {
+        if !opens(start, c) {
+            continue;
+        }
+        out.push((start, c));
+        start = c;
+    }
+    out.push((start, text.len()));
+    out
+}
+
+/// Byte ranges of `text` cut after each `;` at depth 0 that is followed by
+/// whitespace and joins two clauses: at least three words on each side, the
+/// side after counted up to the next such `;`. `80; 443; 8080` is a list,
+/// not clauses, and stays whole.
+fn semicolons(text: &str) -> Vec<(usize, usize)> {
+    let candidates: Vec<usize> = depth_zero(text)
+        .into_iter()
+        .filter(|&(p, c, open)| open && c == ';' && text[p + 1..].starts_with(char::is_whitespace))
+        .map(|(p, ..)| p + 1)
+        .collect();
+    let words = |s: &str| s.split_whitespace().filter(|w| has_alnum(w)).count();
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, &c) in candidates.iter().enumerate() {
+        // Each side is measured to its neighbouring `;`, not to the last
+        // cut, so one short item of a list never becomes a clause.
+        let prev = if i == 0 { 0 } else { candidates[i - 1] };
+        let next = candidates.get(i + 1).copied().unwrap_or(text.len());
+        if words(&text[prev..c]) >= 3 && words(&text[c..next]) >= 3 {
+            out.push((start, c));
+            start = c;
+        }
+    }
+    out.push((start, text.len()));
+    out
 }
 
 /// Words whose trailing `.` does not end a sentence.
@@ -536,11 +738,27 @@ fn sentences(text: &str) -> Vec<(usize, usize)> {
                 let boundary = if rest.trim().is_empty() {
                     true
                 } else if rest.starts_with(char::is_whitespace) {
-                    rest.trim_start()
-                        .trim_start_matches(['"', '\'', '(', '[', '*', '_'])
-                        .chars()
+                    let next = rest
+                        .trim_start()
+                        .trim_start_matches(['"', '\'', '(', '[', '*', '_']);
+                    let word = next.split_whitespace().next().unwrap_or("");
+                    // A sentence may open with a name written as it is
+                    // spelled: `patch-dist.ts is ...`, `` `crag` reads ``.
+                    next.chars()
                         .next()
-                        .is_some_and(char::is_uppercase)
+                        .is_some_and(|c| c.is_uppercase() || c == '`')
+                        || word.len() > 1
+                            && matches!(
+                                crate::ground::classify_word(
+                                    word.trim_end_matches([',', ':', ';'])
+                                ),
+                                Some(
+                                    crate::ground::AnchorKind::Path
+                                        | crate::ground::AnchorKind::Identifier
+                                        | crate::ground::AnchorKind::Env
+                                        | crate::ground::AnchorKind::Url
+                                )
+                            )
                 } else {
                     false
                 };
@@ -635,11 +853,8 @@ after the quote
             st(Sentence, &[2, 3], "intro line one continues here."),
             st(Sentence, &[3], "Second sentence stands alone!"),
             st(Sentence, &[3], "Third?"),
-            st(
-                ListItem,
-                &[5, 6],
-                "first item wraps onto a second line. And says two things.",
-            ),
+            st(ListItem, &[5, 6], "first item wraps onto a second line."),
+            st(ListItem, &[6], "And says two things."),
             st(ListItem, &[7], "nested item"),
             st(ListItem, &[8], "star item"),
             st(ListItem, &[9], "plus item"),
@@ -764,7 +979,7 @@ after the quote
         assert_eq!(first, SNAPSHOT_FIRST_FIVE);
     }
 
-    const SNAPSHOT_COUNT: usize = 31;
+    const SNAPSHOT_COUNT: usize = 40;
     const SNAPSHOT_FIRST_FIVE: [&str; 5] = [
         "crag verifies the instruction files coding agents read.",
         "It reads AGENTS.md, CLAUDE.md, .cursorrules and .github/copilot-instructions.md, \
@@ -776,4 +991,145 @@ after the quote
         "One Cargo workspace, two crates, one binary named `crag`.",
         "`crates/crag-core/`: the library (the ledger, the readers, the verdicts).",
     ];
+
+    #[test]
+    fn an_inline_enumeration_is_one_statement_per_item_and_a_citation_is_not() {
+        let got = show(
+            "Two mistakes: (1) the task path was missing. (2) Two processes were not zombies; \
+             both PIDs are normal. See (3) above.",
+        );
+        let texts: Vec<_> = got.iter().map(|s| s.2.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Two mistakes:",
+                "(1) the task path was missing.",
+                "(2) Two processes were not zombies;",
+                "both PIDs are normal.",
+                "See (3) above.",
+            ]
+        );
+        let list = show("- run it: 1) build 2) test 3) ship");
+        let texts: Vec<_> = list.iter().map(|s| s.2.as_str()).collect();
+        assert_eq!(texts, vec!["run it:", "1) build", "2) test", "3) ship"]);
+    }
+
+    #[test]
+    fn a_sentence_may_open_with_a_name_and_a_short_list_is_not_cut() {
+        let got = show(
+            "The fix landed. patch-dist.ts is not idempotent. `crag` reads it. \
+             Ports 80; 443; 8080 stay open.",
+        );
+        let texts: Vec<_> = got.iter().map(|s| s.2.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "The fix landed.",
+                "patch-dist.ts is not idempotent.",
+                "`crag` reads it.",
+                "Ports 80; 443; 8080 stay open.",
+            ]
+        );
+    }
+
+    /// Seeded generator of adversarial text: prose, names, every delimiter
+    /// a cut is decided on, unbalanced ticks and parentheses, multi-byte
+    /// characters.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    const PIECES: &[&str] = &[
+        "the",
+        "fix",
+        "Then",
+        "patch-dist.ts",
+        "src/a.rs",
+        "`x; y. (1) z`",
+        "`",
+        "``",
+        "(",
+        ")",
+        "(1)",
+        "(2)",
+        "(3)",
+        "1)",
+        "2)",
+        "10)",
+        ";",
+        "; ",
+        ".",
+        ". ",
+        "!",
+        "?",
+        ":",
+        "e.g.",
+        "i.e.",
+        "v1.2",
+        "\u{2014}",
+        "\u{e9}t\u{e9}",
+        "\u{1f600}",
+        "\"",
+        "'",
+        "it's",
+        "snake_case",
+        "Foo",
+        "BAR BAZ",
+        "http://x.io/a.b",
+        "-",
+        "*",
+        "  ",
+        "\t",
+        "a b c d",
+    ];
+
+    fn text(r: &mut Rng) -> String {
+        let n = 1 + r.next() % 30;
+        let mut out = String::new();
+        for _ in 0..n {
+            out.push_str(PIECES[(r.next() % PIECES.len() as u64) as usize]);
+            if !r.next().is_multiple_of(3) {
+                out.push(' ');
+            }
+        }
+        out
+    }
+
+    /// Whether byte `at` of `text` is inside a backtick span or parentheses.
+    fn nested(text: &str, at: usize) -> bool {
+        depth_zero(text)
+            .iter()
+            .find(|(p, ..)| *p == at)
+            .is_some_and(|(_, c, open)| !open && *c != '`')
+    }
+
+    #[test]
+    fn clauses_of_any_text_cover_it_in_order_and_never_cut_inside_a_name() {
+        let mut r = Rng(0x5eed_c1a5);
+        for _ in 0..20_000 {
+            let t = text(&mut r);
+            let cl = clauses(&t);
+            let mut last = 0;
+            for &(s, e) in &cl {
+                assert!(s >= last && s < e && e <= t.len(), "{t:?} {cl:?}");
+                assert!(t.is_char_boundary(s) && t.is_char_boundary(e), "{t:?}");
+                assert!(t[last..s].trim().is_empty(), "text dropped: {t:?} {cl:?}");
+                assert_eq!(t[s..e].trim(), &t[s..e], "{t:?} {cl:?}");
+                if s > 0 {
+                    assert!(!nested(&t, s), "cut inside a name at {s}: {t:?} {cl:?}");
+                }
+                last = e;
+            }
+            assert!(t[last..].trim().is_empty(), "tail dropped: {t:?} {cl:?}");
+            let lines: Vec<(usize, &str)> = vec![(1, t.as_str())];
+            let _ = statements(&lines);
+        }
+    }
 }

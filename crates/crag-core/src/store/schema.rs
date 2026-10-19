@@ -81,7 +81,22 @@ const MIGRATIONS: &[Migration] = &[
     (29, "fact_cache", fact_cache),
     (30, "coverage_by_names", coverage_by_names),
     (31, "typed_statement_text", typed_statement_text),
+    (32, "statement_identity", statement_identity),
 ];
+
+/// A section is identified by the statements it splits into, not by its
+/// bytes alone, so an answer's statement index can never come to name
+/// another statement when splitting improves. Each extraction keeps the
+/// hash of its text beside it, and every answer held under an identity
+/// taken before is moved onto the statements its text splits into now
+/// ([`crate::instruction::site::carry`]): a section every statement of
+/// which gets an answer stays extracted; any other is asked again.
+fn statement_identity(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "extractions", "content_hash", "TEXT")?;
+    let roots = crate::store::DeviceRoots::load(roots_file(conn).as_deref());
+    crate::instruction::site::carry_all(conn, &|id| current_text(conn, &roots, id))?;
+    Ok(())
+}
 
 /// A typed statement keeps its text beside its type, so what a decision
 /// names can be read without splitting its note again. Filled for every

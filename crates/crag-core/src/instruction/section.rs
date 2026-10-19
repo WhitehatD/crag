@@ -35,7 +35,16 @@ pub struct Section {
     /// The section's text with any status-block lines removed. What
     /// `propose` reads and what `hash` is taken over.
     pub content: String,
+    /// The section's identity: a hash of its heading and the statements it
+    /// splits into, each with its kind. Answers are stored against it with
+    /// a statement's index, so a change in how the same text splits changes
+    /// the identity, and an index can never come to name another statement.
     pub hash: String,
+    /// A hash of `content` alone: what the section says as text, however it
+    /// splits. Two identities with one `content_hash` are the same text cut
+    /// differently, which is how answers are carried across a change in
+    /// splitting ([`crate::instruction::site::carry`]).
+    pub content_hash: String,
     /// The absolute line numbers `content` is made of, in order. Not derivable
     /// from the range alone once a status block has been excised out of the
     /// middle of it, and extraction is counted against exactly these:
@@ -141,9 +150,10 @@ pub fn split(text: &str) -> Vec<Section> {
         // separate it from what follows, so adding a section after it — which
         // adds exactly such a line — leaves its identity, and its checks'
         // sites, untouched.
-        let hash = hex(&sha256(content.trim_end().as_bytes()));
+        let content_hash = hex(&sha256(content.trim_end().as_bytes()));
         let numbered: Vec<(usize, &str)> = real_lines.iter().map(|&n| (n, lines[n - 1])).collect();
         let statements = crate::instruction::statement::statements(&numbered);
+        let hash = identity(heading.as_deref(), &statements);
         out.push(Section {
             heading,
             // Anchored to lines that actually survived exclusion, so a
@@ -153,11 +163,28 @@ pub fn split(text: &str) -> Vec<Section> {
             end_line: *real_lines.last().unwrap(),
             content,
             hash,
+            content_hash,
             lines: real_lines,
             statements,
         });
     }
     out
+}
+
+/// A section's identity from its heading and its statements: each
+/// statement's kind and text, in order, one per line. Text that is no
+/// statement (a comment, a blank line, a rule) is not part of it.
+fn identity(heading: Option<&str>, statements: &[Statement]) -> String {
+    let mut s = String::from("statements\n");
+    s.push_str(heading.unwrap_or_default());
+    s.push('\n');
+    for st in statements {
+        s.push_str(st.kind.as_str());
+        s.push('\t');
+        s.push_str(&st.text);
+        s.push('\n');
+    }
+    hex(&sha256(s.as_bytes()))
 }
 
 #[cfg(test)]
