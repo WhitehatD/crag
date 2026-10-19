@@ -230,6 +230,22 @@ fn hit_block(hit: &Value) -> String {
     for st in hit["statements"].as_array().into_iter().flatten() {
         out.push_str(&format!("  {}\n", statement_line(st, Owner::Note(id))));
     }
+    if let Some(decided) = hit["decided"].as_array().filter(|d| !d.is_empty()) {
+        out.push_str(
+            "  DECIDED on the same things, newest first:
+",
+        );
+        for d in decided {
+            out.push_str(&format!(
+                "    {} {} (#{}): {}
+",
+                s(d, "saved"),
+                s(d, "kind"),
+                n(d, "source_id").unwrap_or_default(),
+                quote(&crate::verdict::clip(s(d, "text"), 160))
+            ));
+        }
+    }
     let story = s(hit, "story");
     if !story.trim().is_empty() {
         let chars = n(hit, "chars").unwrap_or(story.chars().count() as i64);

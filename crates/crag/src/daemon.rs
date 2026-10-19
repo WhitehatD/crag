@@ -1387,6 +1387,16 @@ fn hit_json(
     {
         hit["coverage"] = serde_json::json!(c);
     }
+    // The decisions that stand on what this note decides about: its own and
+    // every other live one in the project naming the same things, newest
+    // first, so the agent sees the whole policy at once.
+    if let Ok(decided) =
+        crag_core::instruction::site::decided_with(store.conn(), h.id, h.project.as_deref(), 6)
+    {
+        if decided.iter().any(|d| d.source_id != h.id) {
+            hit["decided"] = serde_json::json!(decided);
+        }
+    }
     // What the note is made of beyond its checks: its statements typed as
     // events, decisions, preferences and the rest.
     if let Ok(types) = crag_core::instruction::site::types_of(store.conn(), h.id) {

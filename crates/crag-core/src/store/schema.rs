@@ -80,7 +80,34 @@ const MIGRATIONS: &[Migration] = &[
     (28, "one_delivery_log", one_delivery_log),
     (29, "fact_cache", fact_cache),
     (30, "coverage_by_names", coverage_by_names),
+    (31, "typed_statement_text", typed_statement_text),
 ];
+
+/// A typed statement keeps its text beside its type, so what a decision
+/// names can be read without splitting its note again. Filled for every
+/// stored type from its note's current story.
+fn typed_statement_text(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "statement_reasons", "statement_text", "TEXT")?;
+    let rows: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT DISTINCT r.source_id, i.content FROM statement_reasons r
+               JOIN insights i ON i.id = r.source_id WHERE i.origin = 'ledger'",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (source, text) in rows {
+        for section in crate::instruction::section::split(&text) {
+            for st in &section.statements {
+                conn.execute(
+                    "UPDATE statement_reasons SET statement_text = ?1
+                      WHERE source_id = ?2 AND section_hash = ?3 AND statement_index = ?4",
+                    params![st.text, source, section.hash, st.index as i64],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// What each placed statement's checks cover is worked out again, now that
 /// only an unread name is a gap ([`crate::ground::Coverage::gap`]): prose

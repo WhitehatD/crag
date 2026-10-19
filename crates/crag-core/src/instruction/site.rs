@@ -476,9 +476,16 @@ pub fn restate_reasons(
         }
         conn.execute(
             "INSERT OR REPLACE INTO statement_reasons
-               (source_id, section_hash, statement_index, reason, why)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![source_id, section.hash, *index as i64, reason.as_str(), why],
+               (source_id, section_hash, statement_index, reason, why, statement_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                source_id,
+                section.hash,
+                *index as i64,
+                reason.as_str(),
+                why,
+                section.statements[*index].text
+            ],
         )?;
     }
     Ok(())
@@ -719,6 +726,84 @@ pub fn types_of(conn: &Connection, source_id: i64) -> Result<Vec<(String, usize)
         Ok((r.get(0)?, r.get::<_, i64>(1)? as usize))
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// One live decision or preference, as recall groups it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Decided {
+    pub source_id: i64,
+    pub kind: String,
+    pub saved: String,
+    pub text: String,
+}
+
+/// The names a statement uses that a decision can be about: paths, commands,
+/// keys, identifiers, hosts, env names. Numbers, dates, versions and quoted
+/// prose name no subject.
+fn subjects(text: &str) -> Vec<String> {
+    use crate::ground::AnchorKind as K;
+    let mut out: Vec<String> = crate::ground::anchors(text)
+        .into_iter()
+        .filter(|a| {
+            matches!(
+                a.kind,
+                K::Path | K::Command | K::Key | K::Identifier | K::Host | K::Url | K::Env
+            )
+        })
+        .map(|a| crate::ground::norm(&a.value))
+        .filter(|v| v.chars().count() >= 3)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The live decisions and preferences of `project` that name something the
+/// decisions of `source_id` name: what else stands on the same subjects,
+/// newest first, at most `limit`, `source_id`'s own first. Empty when
+/// `source_id` decides nothing nameable.
+pub fn decided_with(
+    conn: &Connection,
+    source_id: i64,
+    project: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Decided>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.source_id, r.reason, substr(i.created_at, 1, 10), r.statement_text
+           FROM statement_reasons r JOIN insights i ON i.id = r.source_id
+          WHERE r.reason IN ('decision', 'preference') AND r.statement_text IS NOT NULL
+            AND i.status = 'active' AND i.superseded_by IS NULL
+            AND (i.project IS ?1)
+          ORDER BY i.created_at DESC, r.source_id DESC, r.statement_index",
+    )?;
+    let all: Vec<Decided> = stmt
+        .query_map(params![project], |r| {
+            Ok(Decided {
+                source_id: r.get(0)?,
+                kind: r.get(1)?,
+                saved: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                text: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let own: Vec<&Decided> = all.iter().filter(|d| d.source_id == source_id).collect();
+    let named: HashSet<String> = own.iter().flat_map(|d| subjects(&d.text)).collect();
+    if named.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<Decided> = own
+        .iter()
+        .filter(|d| subjects(&d.text).iter().any(|n| named.contains(n)))
+        .map(|d| (*d).clone())
+        .collect();
+    out.extend(
+        all.iter()
+            .filter(|d| d.source_id != source_id)
+            .filter(|d| subjects(&d.text).iter().any(|n| named.contains(n)))
+            .cloned(),
+    );
+    out.truncate(limit);
+    Ok(out)
 }
 
 /// How many of `source_id`'s typed statements are events, of how many typed:
@@ -1074,5 +1159,45 @@ Retries are idempotent.
         let sections = split(text);
         let sites = vec![site(1, &sections[1], 0), site(1, &sections[0], 0)];
         assert_eq!(lines_of(&sites, text, 1), Some(vec![2, 5]));
+    }
+
+    /// Decisions that name the same things are grouped, newest first; one
+    /// naming nothing shared, another project's, or a replaced note's, is not.
+    #[test]
+    fn decisions_on_the_same_things_are_grouped_and_nothing_else_is() {
+        use crate::instruction::propose::LineReason;
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let decide = |text: &str, project: &str, at: &str| {
+            let id = crate::recall::save_note(&conn, text, Some(project), "decision", None, None)
+                .unwrap();
+            conn.execute(
+                "UPDATE insights SET created_at = ?1 WHERE id = ?2",
+                params![at, id],
+            )
+            .unwrap();
+            let section = &split(text)[0];
+            restate_reasons(&conn, id, section, &[(0, LineReason::Decision, None)]).unwrap();
+            id
+        };
+        let old = decide("Never push `engine.db` to the repo.", "crag", "2026-09-01");
+        let new = decide(
+            "Back up `engine.db` before every migration.",
+            "crag",
+            "2026-10-18",
+        );
+        let other = decide("Use `rustls` for TLS.", "crag", "2026-10-10");
+        let elsewhere = decide("Keep `engine.db` local.", "leyoda", "2026-10-17");
+        let got = decided_with(&conn, old, Some("crag"), 6).unwrap();
+        let ids: Vec<i64> = got.iter().map(|d| d.source_id).collect();
+        assert_eq!(ids, vec![old, new], "its own first, then newest");
+        assert!(!ids.contains(&other) && !ids.contains(&elsewhere));
+        assert_eq!(got[1].saved, "2026-10-18");
+        crate::source::supersede(&conn, other, new).unwrap();
+        let got = decided_with(&conn, old, Some("crag"), 6).unwrap();
+        assert_eq!(
+            got.iter().map(|d| d.source_id).collect::<Vec<_>>(),
+            vec![old]
+        );
     }
 }
