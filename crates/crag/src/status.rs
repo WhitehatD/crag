@@ -80,11 +80,19 @@ fn render(db: &Path, daemon_url: &str) -> String {
     );
     let judged = n("SELECT COUNT(*) FROM checks WHERE retired_at IS NULL AND kind = 'judged'");
     let readable = live - judged;
+    // A note is accounted for once each of its statements has a verdict: a
+    // check, or a type it was answered with (event, decision, ...). Checks
+    // alone undercount a corpus that is mostly history and decisions.
+    let answered = n("SELECT COUNT(*) FROM insights i
+                       WHERE i.status = 'active' AND i.superseded_by IS NULL
+                         AND i.origin = 'ledger'
+                         AND EXISTS (SELECT 1 FROM extractions e WHERE e.note_id = i.id)");
     out.push_str(&format!(
-        "\nmemory    {} · {} with a check ({}) · {}\n",
+        "\nmemory    {} · {} accounted for ({}) · {} with a check · {}\n",
         crag_core::verdict::plural(notes as usize, "note"),
+        answered,
+        percent(answered, notes),
         checked,
-        percent(checked, notes),
         crag_core::verdict::plural(files as usize, "instruction file"),
     ));
     out.push_str(&format!(
@@ -260,7 +268,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains("memory    1 note · 0 with a check (0%)"),
+            out.contains("memory    1 note · 0 accounted for (0%) · 0 with a check"),
             "{out}"
         );
         assert!(
