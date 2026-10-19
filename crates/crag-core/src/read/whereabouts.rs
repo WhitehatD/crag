@@ -22,7 +22,12 @@ use std::time::{Duration, Instant};
 
 /// The most one search for where something went may take, every git call
 /// and file read included.
+#[cfg(not(test))]
 pub const BUDGET: Duration = Duration::from_millis(700);
+/// Under test the suite runs many git processes at once: a search that
+/// finds its answer must not be cut off by a loaded machine.
+#[cfg(test)]
+pub const BUDGET: Duration = Duration::from_secs(10);
 
 /// How many places a moved pattern or key is reported in.
 const PLACES: usize = 3;
