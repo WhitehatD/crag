@@ -244,12 +244,16 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
     crag_core::store::schema::ensure(&conn)?;
     // Answers stored under a split this build no longer makes are moved onto
     // the statements it makes, before any call is served.
-    let carried = {
+    let (carried, grounded) = {
         let tx = conn.unchecked_transaction()?;
         let c = crag_core::store::schema::carry_answers(&tx)?;
+        let g = crag_core::store::schema::ground_unplaced(&tx)?;
         tx.commit()?;
-        c
+        (c, g)
     };
+    if grounded > 0 {
+        eprintln!("crag: placed {grounded} checks back on the statement that names what they read");
+    }
     if carried.sections > 0 {
         eprintln!(
             "crag: carried answers of {} sections onto their statements ({} still owed)",
@@ -1082,11 +1086,11 @@ struct RecallIn {
     projects: Vec<String>,
     #[serde(default = "default_limit")]
     limit: usize,
-    /// How many milliseconds the caller can wait for the delivered notes'
-    /// checks to be read again; past it, a check is delivered with its last
-    /// reading, dated. Absent, [`REREAD_BUDGET`].
+    /// How many milliseconds the caller waits for the reply. The reply is
+    /// sent within it: a check not read again in time is delivered with its
+    /// last reading, dated. Absent, or more than [`RECALL_WAIT`], that.
     #[serde(default)]
-    reread_ms: Option<u64>,
+    wait_ms: Option<u64>,
 }
 
 fn default_limit() -> usize {
@@ -1130,9 +1134,57 @@ async fn recall(
         _ => return fail("give one of query, source_id or check_id, not several").into_response(),
     };
     let started = std::time::Instant::now();
-    let query_vector = vector_for(&app, query.to_string(), true).await;
+    // The reply leaves by `until`, whatever is still being read: a caller
+    // that has given up on it would deliver nothing at all.
+    let wait = body
+        .wait_ms
+        .map(std::time::Duration::from_millis)
+        .map_or(RECALL_WAIT, |w| w.min(RECALL_WAIT));
+    let until = started + wait.saturating_sub(REPLY_MARGIN);
+    let query = query.to_string();
+    // A query the model cannot embed in its share of the wait is ranked by
+    // words alone.
+    let query_vector = tokio::time::timeout(wait / 4, vector_for(&app, query.clone(), true))
+        .await
+        .ok()
+        .flatten();
     let embed_ms = started.elapsed().as_millis();
-    let session = session_of(&headers);
+    // Ranking and reading touch the disk and git: off the async workers, so
+    // one slow recall never holds up a tool call's record.
+    let app2 = app.clone();
+    match tokio::task::spawn_blocking(move || {
+        search(
+            &app2,
+            &headers,
+            &body,
+            &query,
+            query_vector,
+            started,
+            embed_ms,
+            until,
+        )
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => fail(format!("recall failed: {e}")).into_response(),
+    }
+}
+
+/// A recall's search, ranked and with each delivered note's checks read
+/// again until `until`.
+#[allow(clippy::too_many_arguments)]
+fn search(
+    app: &App,
+    headers: &HeaderMap,
+    body: &RecallIn,
+    query: &str,
+    query_vector: Option<Vec<f32>>,
+    started: std::time::Instant,
+    embed_ms: u128,
+    until: std::time::Instant,
+) -> axum::response::Response {
+    let session = session_of(headers);
     let store = match Store::open_readonly(&app.db) {
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
@@ -1141,7 +1193,7 @@ async fn recall(
         crag_core::Scope::project(
             project_or_standing(
                 body.project.as_deref(),
-                &headers,
+                headers,
                 &store,
                 &DeviceRoots::load(app.roots.as_deref()),
             )
@@ -1184,16 +1236,10 @@ async fn recall(
     // read: `deliver_checks_until` takes it only per check, for the record
     // step, so a slow filesystem stat on one note's check no longer queues
     // every other request sharing this daemon behind it.
-    let resolver = app.resolver_at(&store, &headers);
-    // The re-read of ALL the delivered notes' checks is bounded, not each
-    // note's: past it a check is delivered with its last reading, dated.
-    // The bound is the caller's when it says how long it can wait, and
-    // never more than crag's own.
-    let budget = body
-        .reread_ms
-        .map(std::time::Duration::from_millis)
-        .map_or(REREAD_BUDGET, |b| b.min(REREAD_BUDGET));
-    let until = started + budget;
+    let resolver = app.resolver_at(&store, headers);
+    // The re-read of ALL the delivered notes' checks shares one deadline,
+    // not one per note: past it a check is delivered with its last reading,
+    // dated.
 
     let mut out: Vec<(f64, serde_json::Value)> = Vec::with_capacity(hits.len());
     let mut refresh_failed = 0usize;
@@ -1305,8 +1351,16 @@ fn last_standings(
 /// The most candidates one recall re-reads and re-ranks.
 const RERANK_POOL_CAP: usize = 24;
 
-/// The most time one recall spends re-reading the checks of the notes it
-/// delivers, all of them together.
+/// The longest a recall takes to reply, embedding, ranking and re-reading
+/// together; a caller may ask for less.
+const RECALL_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What a recall keeps back from its wait for writing the reply and
+/// sending it.
+const REPLY_MARGIN: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// The most time a call for one note or one check spends reading its checks
+/// again.
 const REREAD_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// One statement as `recall` states it: the words of the claim, what it

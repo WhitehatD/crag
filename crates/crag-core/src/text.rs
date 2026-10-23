@@ -463,10 +463,15 @@ pub fn check(v: &Value) -> String {
             } else {
                 format!("device {}", lane.chars().take(8).collect::<String>())
             };
+            // What was seen, in the words `Now:` uses: an outcome alone
+            // ("found") says the file opened, not what it held.
             let what = if s(r, "grade") == "reported" {
                 "answered by the agent".to_string()
             } else {
-                s(r, "outcome").to_string()
+                match r["found"].as_str().filter(|f| !f.is_empty()) {
+                    Some(found) => found.to_string(),
+                    None => s(r, "outcome").to_string(),
+                }
             };
             out.push_str(&format!(
                 "  {} {who}: {what}\n",

@@ -295,6 +295,35 @@ fn parse_payload(raw: &str) -> Option<serde_json::Value> {
         .filter(serde_json::Value::is_object)
 }
 
+/// A request to the daemon, through one agent whose connect is bounded by
+/// [`CONNECT_WAIT`]. The daemon is on loopback, where a connection is made
+/// in well under a millisecond or refused at once; but Windows retries a
+/// refused connection for about two seconds before it says so, which a hook
+/// would pay twice on every run with the daemon down.
+fn to_daemon(url: &str) -> ureq::Request {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .timeout_connect(CONNECT_WAIT)
+                .build()
+        })
+        .post(url)
+}
+
+thread_local! {
+    /// Set when this run found no daemon to connect to, so nothing else in
+    /// the run waits on one.
+    static DAEMON_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What a prompt hook keeps back from its wait on the daemon's recall: the
+/// first prompt's own call before it, and printing the block after.
+const HOOK_MARGIN: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// How long a hook waits for the daemon to accept a connection.
+const CONNECT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Where the daemon answers. One machine, one daemon, one port.
 pub const DAEMON_URL: &str = "http://127.0.0.1:8786";
 
@@ -374,6 +403,10 @@ pub(crate) fn tally_via_daemon(
     elapsed: std::time::Duration,
 ) {
     use crag_core::harness::Reading;
+    // A daemon this run could not connect to cannot take its tally either.
+    if DAEMON_DOWN.with(|d| d.replace(false)) {
+        return;
+    }
     let Some(harness) = attempt.harness.get() else {
         return;
     };
@@ -391,7 +424,7 @@ pub(crate) fn tally_via_daemon(
         "failed": attempt.failed.get(),
         "elapsed_ms": elapsed.as_millis().min(i64::MAX as u128) as i64,
     });
-    let _ = ureq::post(&format!("{daemon_url}/sighting"))
+    let _ = to_daemon(&format!("{daemon_url}/sighting"))
         .timeout(std::time::Duration::from_millis(TALLY_WAIT_MS))
         .send_json(body);
 }
@@ -630,7 +663,10 @@ fn ask_daemon(req: ureq::Request, body: &impl serde::Serialize) -> Asked<serde_j
             _ => Asked::Failed(format!("daemon answered {code}")),
         },
         Err(ureq::Error::Transport(t)) => match t.kind() {
-            ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns => Asked::Unreachable,
+            ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns => {
+                DAEMON_DOWN.with(|d| d.set(true));
+                Asked::Unreachable
+            }
             _ if timed_out(&t) => Asked::Failed(format!(
                 "the daemon did not answer within {} s",
                 seconds(wait)
@@ -755,7 +791,7 @@ fn first_prompt_via_daemon(
     incoming: &Incoming,
 ) -> Asked<(Vec<Broken>, Option<Handoff>, Pending)> {
     let req = located(
-        declared(ureq::post(&format!("{daemon_url}/first-prompt")), caller),
+        declared(to_daemon(&format!("{daemon_url}/first-prompt")), caller),
         here.root(),
     );
     let body = serde_json::json!({
@@ -937,7 +973,7 @@ fn prompt(
                 if here.identified() && !shown.is_empty() {
                     let body =
                         serde_json::json!({ "session_id": here.session_id, "statements": shown });
-                    let _ = ask_daemon(ureq::post(&format!("{daemon_url}/delivered")), &body);
+                    let _ = ask_daemon(to_daemon(&format!("{daemon_url}/delivered")), &body);
                 }
                 opening
             }
@@ -1017,7 +1053,7 @@ fn prompt(
         .collect();
     if here.identified() && !shown.is_empty() {
         let body = serde_json::json!({ "session_id": here.session_id, "statements": shown });
-        let _ = ask_daemon(ureq::post(&format!("{daemon_url}/delivered")), &body);
+        let _ = ask_daemon(to_daemon(&format!("{daemon_url}/delivered")), &body);
     }
     Ok(block)
 }
@@ -1438,11 +1474,9 @@ impl Statement {
 /// A daemon that is not there is [`Asked::Unreachable`]; one that was
 /// reached and failed is [`Asked::Failed`].
 ///
-/// The daemon is told how long it may spend re-reading the delivered notes'
-/// checks: half of what this hook waits for its answer, so the reply is
-/// back with time to spare for the hook's own work and the harness's
-/// timeout. A check past that budget is delivered with its last reading,
-/// dated, which the block says.
+/// The daemon is told how long this hook waits for it, less what the hook
+/// needs to print the block, and replies within it: a check not read again
+/// in time is delivered with its last reading, dated, which the block says.
 fn recall_via_daemon(
     daemon_url: &str,
     cwd: &Path,
@@ -1451,15 +1485,15 @@ fn recall_via_daemon(
     limit: usize,
     caller: &crag_core::Session,
 ) -> Asked<Vec<Hit>> {
-    let reread_ms = wait_or(std::time::Duration::from_secs(3)).as_millis() / 2;
+    let wait = wait_or(std::time::Duration::from_secs(3));
     let body = serde_json::json!({
         "query": query,
         "projects": projects,
         "limit": limit,
-        "reread_ms": reread_ms,
+        "wait_ms": wait.saturating_sub(HOOK_MARGIN).as_millis(),
     });
     let req = located(
-        declared(ureq::post(&format!("{daemon_url}/recall")), caller),
+        declared(to_daemon(&format!("{daemon_url}/recall")), caller),
         cwd,
     );
     match ask_daemon(req, &body) {
@@ -1818,7 +1852,7 @@ fn first_shown_via_daemon(daemon_url: &str, session_id: &str, check_id: i64, fac
     let body = serde_json::json!({
         "session_id": session_id, "check_id": check_id, "fact": fact.as_str(),
     });
-    match ask_daemon(ureq::post(&format!("{daemon_url}/shown")), &body) {
+    match ask_daemon(to_daemon(&format!("{daemon_url}/shown")), &body) {
         Asked::Answered(v) => v["first"].as_bool().unwrap_or(false),
         _ => false,
     }
@@ -1873,7 +1907,7 @@ fn touch_of(
         // Which repository this FILE belongs to — the innermost containing it,
         // discovered from the path itself, which may be deeper in the chain
         // than where the agent happens to be standing.
-        let Some((_, rel)) = crag_core::decompose(path, Some(here.root())) else {
+        let Some(rel) = crag_core::identity::relative_in_repo(path, Some(here.root())) else {
             continue;
         };
         if rel.is_empty() {
@@ -1943,7 +1977,7 @@ fn touch_via_daemon(
     // is the harness's own timeout for it, less a third. Saying where the
     // call stands lets the daemon reconcile that checkout when its HEAD
     // moved, beside the call.
-    let req = located(ureq::post(&format!("{daemon_url}/touch")), cwd);
+    let req = located(to_daemon(&format!("{daemon_url}/touch")), cwd);
     match ask_daemon(req, touch) {
         Asked::Answered(_) => Asked::Answered(()),
         Asked::Unreachable => Asked::Unreachable,

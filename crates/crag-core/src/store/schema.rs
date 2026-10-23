@@ -212,6 +212,15 @@ fn one_delivery_log(conn: &Connection) -> Result<()> {
 /// anchored by them ([`crate::store::Check::anchored`]) and shows UNKNOWN
 /// until it is replaced, or its note says what it reads.
 fn ground_note_checks(conn: &Connection) -> Result<()> {
+    ground_unplaced(conn).map(|_| ())
+}
+
+/// [`ground_note_checks`], run at every daemon start beside
+/// [`carry_answers`]: a live check that lost its statement (a split that
+/// moved, a section answered again) is placed back on the sentence of its
+/// note that names what it reads, so a check its note names is never left
+/// unanchored. Returns how many were placed.
+pub fn ground_unplaced(conn: &Connection) -> Result<usize> {
     let mut stmt = conn.prepare(
         "SELECT c.id, c.kind, c.spec_json, i.content
            FROM checks c JOIN insights i ON i.id = c.insight_id
@@ -231,6 +240,7 @@ fn ground_note_checks(conn: &Connection) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
     let mut placed = BTreeSet::new();
+    let mut n = 0;
     for (id, kind, spec, story) in rows {
         let (Some(kind), Ok(spec)) = (Kind::parse(&kind), crate::spec::Spec::parse(&spec)) else {
             continue;
@@ -238,12 +248,13 @@ fn ground_note_checks(conn: &Connection) -> Result<()> {
         if let Some(site) = crate::instruction::site::naming_statement(&story, kind, &spec) {
             crate::instruction::site::place(conn, id, &site)?;
             placed.insert((site.0, site.1));
+            n += 1;
         }
     }
     for (hash, index) in placed {
         crate::instruction::site::cover(conn, &hash, index)?;
     }
-    Ok(())
+    Ok(n)
 }
 
 /// What a file reading's target held when it was taken: its absolute path
@@ -1505,6 +1516,56 @@ mod tests {
             )
             .unwrap();
         assert_eq!(found, 1);
+    }
+
+    #[test]
+    fn a_check_that_lost_its_statement_is_placed_back_on_the_one_naming_it() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure(&conn).unwrap();
+        let note = crate::recall::save_note(
+            &conn,
+            "The profile comes from docs/personal-story.md. Nothing else is said.",
+            Some("p"),
+            "decision",
+            None,
+            None,
+        )
+        .unwrap();
+        let draft = crate::recall::CheckDraft {
+            claim: "the story file exists".into(),
+            kind: Kind::Path,
+            spec: crate::spec::Spec::parse(r#"{"path":"docs/personal-story.md"}"#).unwrap(),
+            label: None,
+            reads: Vec::new(),
+        };
+        let check = crate::recall::attach(&conn, note, &draft, &|_| None, None).unwrap();
+        let sited = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM check_sites WHERE check_id = ?1",
+                [check],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(sited(&conn), 1);
+        // What a re-split of the story did on 2026-10-19: the site is gone.
+        conn.execute("DELETE FROM check_sites WHERE check_id = ?1", [check])
+            .unwrap();
+        assert_eq!(ground_unplaced(&conn).unwrap(), 1);
+        assert_eq!(sited(&conn), 1);
+        let text: String = conn
+            .query_row(
+                "SELECT statement_text FROM check_sites WHERE check_id = ?1",
+                [check],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(text.contains("docs/personal-story.md"), "{text}");
+        assert_eq!(
+            ground_unplaced(&conn).unwrap(),
+            0,
+            "a placed check is left as it is"
+        );
     }
 
     #[test]

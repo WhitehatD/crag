@@ -16,6 +16,7 @@
 pub mod config;
 pub mod file;
 pub mod git;
+pub mod gitdir;
 pub mod glob;
 pub mod past;
 pub mod reads_fp;
@@ -424,9 +425,13 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
                 "log".into(),
                 "--pretty=%h%x09%ad%x09%s".into(),
                 "--date=short".into(),
-                "-n".into(),
-                "200".into(),
             ];
+            // A search for a subject reads the whole history: a commit past
+            // any window is still in it. A plain listing is the newest 200.
+            if spec.non_empty("matches").is_none() {
+                a.push("-n".into());
+                a.push("200".into());
+            }
             if let Some(rev) = spec.non_empty("rev") {
                 // `--end-of-options` forces everything after it to be read as a
                 // POSITIONAL rev, never an option, so `rev="--output=/x"` fails
@@ -449,8 +454,63 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
         receipt_path(&repo)
     );
 
+    // History is a function of the refs: the same question asked while no
+    // commit, checkout, fetch, branch or tag moved has the same answer, so it
+    // is asked once per state of the refs, not once per delivery.
+    let state = crate::read::gitdir::discover(&repo).and_then(|r| r.refs_fingerprint());
+    let key = state.map(|s| {
+        format!(
+            "{s}
+{}",
+            argv.join(
+                "
+"
+            )
+        )
+    });
+    if let Some(known) = key.as_deref().and_then(history_known) {
+        return known;
+    }
+    let result = git_history_read(spec, &repo, &argv, receipt, mode);
+    if let Some(key) = key {
+        history_keep(key, &result);
+    }
+    result
+}
+
+/// The most history answers kept; past it the memo starts again.
+const HISTORY_MEMO_CAP: usize = 4096;
+
+fn history_memo() -> &'static std::sync::Mutex<std::collections::HashMap<String, CheckResult>> {
+    static MEMO: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, CheckResult>>,
+    > = std::sync::OnceLock::new();
+    MEMO.get_or_init(Default::default)
+}
+
+fn history_known(key: &str) -> Option<CheckResult> {
+    history_memo().lock().ok()?.get(key).cloned()
+}
+
+fn history_keep(key: String, result: &CheckResult) {
+    if let Ok(mut m) = history_memo().lock() {
+        if m.len() >= HISTORY_MEMO_CAP {
+            m.clear();
+        }
+        m.insert(key, result.clone());
+    }
+}
+
+/// [`git_history`]'s read, by running git.
+fn git_history_read(
+    spec: &Spec,
+    repo: &Path,
+    argv: &[String],
+    receipt: String,
+    mode: GitMode,
+) -> CheckResult {
     let args: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let out = match crate::read::git::run(&args, &repo) {
+    let out = match crate::read::git::run(&args, repo) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return CheckResult::unreachable(receipt, "git is not installed here")
         }
@@ -466,6 +526,18 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
         // nonzero exit means the ADDRESS itself — the rev, the path at that rev
         // — is not there: positive absence.
         return CheckResult::missing(receipt, "rev/path not found in this repository");
+    }
+    // A commit object outlives the history that held it: a rebase or a
+    // filter-repo leaves the old commits on disk, where `git log <sha>`
+    // still finds them. A commit is in this repository's history only when
+    // HEAD, a branch, a remote branch or a tag reaches it.
+    if let Some(rev) = spec.non_empty("rev").filter(|r| is_commit_name(r)) {
+        if !reachable(repo, rev) {
+            return CheckResult::missing(
+                receipt,
+                "the commit is on no branch, tag or remote here: rewritten history",
+            );
+        }
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -513,6 +585,41 @@ pub fn git_history(spec: &Spec, ctx: &ExecContext) -> CheckResult {
             CheckResult::found(reply, receipt, None)
         }
     }
+}
+
+/// A hex object name, abbreviated or full: what a rev written as a commit
+/// looks like, as against a branch, a tag or an expression.
+fn is_commit_name(rev: &str) -> bool {
+    (7..=64).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether HEAD or any branch, remote branch or tag reaches `rev`.
+fn reachable(repo: &Path, rev: &str) -> bool {
+    let ancestor = crate::read::git::run(
+        &[
+            "merge-base",
+            "--is-ancestor",
+            "--end-of-options",
+            rev,
+            "HEAD",
+        ],
+        repo,
+    )
+    .is_ok_and(|o| o.status.success());
+    ancestor
+        || crate::read::git::stdout(
+            &[
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)",
+                &format!("--contains={rev}"),
+                "refs/heads",
+                "refs/remotes",
+                "refs/tags",
+            ],
+            repo,
+        )
+        .is_some_and(|o| !o.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -903,5 +1010,109 @@ mod tests {
         // answer has to stay the whole response.
         let r = reply_for(r#"{"url":"http://x"}"#, "hello");
         assert_eq!(r, "200\nhello");
+    }
+
+    fn history_repo(tag: &str) -> PathBuf {
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let dir = std::env::temp_dir().join(format!("crag-history-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.email", "t@t"]);
+        git(&dir, &["config", "user.name", "t"]);
+        git(&dir, &["config", "commit.gpgsign", "false"]);
+        for i in 0..3 {
+            std::fs::write(
+                dir.join("f.txt"),
+                format!(
+                    "{i}
+"
+                ),
+            )
+            .unwrap();
+            git(&dir, &["add", "."]);
+            git(&dir, &["commit", "-q", "-m", &format!("commit number {i}")]);
+        }
+        dir
+    }
+
+    fn history(dir: &Path, spec: serde_json::Value) -> CheckResult {
+        let root = dir.to_path_buf();
+        let resolve = move |_: &str| Some(root.clone());
+        git_history(
+            &Spec::parse(&spec.to_string()).unwrap(),
+            &ExecContext {
+                resolve_root: &resolve,
+            },
+        )
+    }
+
+    #[test]
+    fn a_commit_only_rewritten_history_holds_is_not_in_the_history() {
+        let dir = history_repo("rewrite");
+        let sha = |rev: &str| {
+            crate::read::git::stdout(&["rev-parse", "--short", rev], &dir)
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let old = sha("HEAD");
+        let spec = serde_json::json!({ "project": "p", "rev": old });
+        assert_eq!(history(&dir, spec.clone()).outcome, Outcome::Found);
+        // Amending leaves the old commit object on disk, on no branch.
+        crate::read::git::run(&["commit", "-q", "--amend", "-m", "rewritten"], &dir).unwrap();
+        assert!(crate::read::git::run(&["cat-file", "-e", &old], &dir)
+            .unwrap()
+            .status
+            .success());
+        let after = history(&dir, spec);
+        assert_eq!(after.outcome, Outcome::Missing, "{}", after.reason);
+        // A tag reaching it puts it back in the history.
+        crate::read::git::run(&["tag", "kept", &old], &dir).unwrap();
+        let tagged = history(&dir, serde_json::json!({ "project": "p", "rev": old }));
+        assert_eq!(tagged.outcome, Outcome::Found);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_subject_search_reads_the_whole_history_and_answers_again_only_when_it_moves() {
+        let dir = history_repo("search");
+        let spec = serde_json::json!({ "project": "p", "matches": "commit number 0" });
+        let first = history(&dir, spec.clone());
+        assert!(first
+            .reply
+            .as_deref()
+            .unwrap_or_default()
+            .contains("commit number 0"));
+        assert_eq!(
+            history(&dir, spec.clone()),
+            first,
+            "the same refs, the same answer"
+        );
+        crate::read::git::run(
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "commit number 0 again",
+            ],
+            &dir,
+        )
+        .unwrap();
+        let moved = history(&dir, spec);
+        assert!(
+            moved.reply.as_deref().unwrap_or_default().contains("again"),
+            "a new commit is read"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

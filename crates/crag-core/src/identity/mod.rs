@@ -48,6 +48,25 @@ pub fn anchor_for(repo_path: &Path) -> Option<String> {
     if !repo_path.exists() {
         return None;
     }
+    // The root commits change only with the history: kept per repository
+    // and HEAD, so a hook run that decomposes many paths asks git once.
+    type Anchors = std::sync::Mutex<std::collections::HashMap<(PathBuf, String), String>>;
+    static ANCHORS: std::sync::OnceLock<Anchors> = std::sync::OnceLock::new();
+    let key =
+        crate::read::gitdir::discover(repo_path).and_then(|r| Some((r.work.clone(), r.head()?)));
+    if let Some(k) = &key {
+        if let Some(a) = ANCHORS.get_or_init(Default::default).lock().ok()?.get(k) {
+            return Some(a.clone());
+        }
+    }
+    let anchor = anchor_from_git(repo_path)?;
+    if let (Some(k), Ok(mut m)) = (key, ANCHORS.get_or_init(Default::default).lock()) {
+        m.insert(k, anchor.clone());
+    }
+    Some(anchor)
+}
+
+fn anchor_from_git(repo_path: &Path) -> Option<String> {
     let out = crate::read::git::stdout(&["rev-list", "--max-parents=0", "HEAD"], repo_path)?;
     let mut roots = nonempty_lines(&out);
     roots.sort();
@@ -55,23 +74,17 @@ pub fn anchor_for(repo_path: &Path) -> Option<String> {
     (!roots.is_empty()).then(|| roots.join(ANCHOR_SEP))
 }
 
-/// The working tree's top-level directory containing `path`.
 /// This checkout's current commit, abbreviated. `None` outside a repository
 /// or on a history with no commits yet — a status block written at either
 /// simply names no HEAD rather than inventing one.
 pub fn head_short(repo: &Path) -> Option<String> {
-    let out = crate::read::git::stdout(&["rev-parse", "--short", "HEAD"], repo)?;
-    let head = out.lines().next()?.trim().to_string();
-    (!head.is_empty()).then_some(head)
+    head_commit(repo).map(|h| h[..7].to_string())
 }
 
+/// The top of the working tree holding `path`, read from what git keeps on
+/// disk ([`crate::read::gitdir`]); `None` outside every repository.
 pub fn git_toplevel(path: &Path) -> Option<PathBuf> {
-    if !path.exists() {
-        return None;
-    }
-    let out = crate::read::git::stdout(&["rev-parse", "--show-toplevel"], path)?;
-    let top = out.lines().next()?.trim();
-    (!top.is_empty()).then(|| resolved(Path::new(top)))
+    crate::read::gitdir::discover(path).map(|r| resolved(&r.work))
 }
 
 /// The main working tree of the repository `repo` is a working tree of: the
@@ -80,14 +93,7 @@ pub fn git_toplevel(path: &Path) -> Option<PathBuf> {
 /// checkout the worktree was added from. `None` when git cannot say, or the
 /// common directory is not a `.git` inside a working tree (a bare repository).
 pub fn main_worktree(repo: &Path) -> Option<PathBuf> {
-    if !repo.exists() {
-        return None;
-    }
-    let out = crate::read::git::stdout(
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        repo,
-    )?;
-    let common = PathBuf::from(out.lines().next()?.trim());
+    let common = resolved(&crate::read::gitdir::discover(repo)?.common);
     if common.file_name()? != ".git" {
         return None;
     }
@@ -129,15 +135,24 @@ pub fn strip_verbatim(s: &str) -> &str {
 /// than a guessed one. `relative_path` is empty exactly when `abs_path` IS the
 /// top level — there is no sub-path to name, only the anchor matters.
 pub fn decompose(abs_path: &Path, repo_root: Option<&Path>) -> Option<(String, String)> {
+    let (top, rel) = locate_in_repo(abs_path, repo_root)?;
+    Some((anchor_for(&top)?, rel))
+}
+
+/// [`decompose`]'s `relative_path` alone: where inside its repository a
+/// path is, without naming which repository (no git is run).
+pub fn relative_in_repo(abs_path: &Path, repo_root: Option<&Path>) -> Option<String> {
+    locate_in_repo(abs_path, repo_root).map(|(_, rel)| rel)
+}
+
+fn locate_in_repo(abs_path: &Path, repo_root: Option<&Path>) -> Option<(PathBuf, String)> {
     let top = abs_path
         .parent()
         .and_then(git_toplevel)
         .or_else(|| repo_root.and_then(git_toplevel))?;
-    let anchor = anchor_for(&top)?;
     let ap = resolved(abs_path);
-    let rel = ap.strip_prefix(&top).ok()?;
-    let rel = crate::paths::slash(rel);
-    Some((anchor, if rel == "." { String::new() } else { rel }))
+    let rel = crate::paths::slash(ap.strip_prefix(&top).ok()?);
+    Some((top, if rel == "." { String::new() } else { rel }))
 }
 
 /// This checkout's opaque vantage token, minted and persisted on first use at
@@ -262,16 +277,17 @@ pub fn device_id(db_path: &Path) -> String {
 
 /// The current HEAD sha, or `None` when this machine cannot answer.
 pub fn head_commit(repo: &Path) -> Option<String> {
-    if !is_git_repo(repo) {
-        return None;
-    }
-    let out = crate::read::git::stdout(&["rev-parse", "HEAD"], repo)?;
-    let head = out.lines().next()?.trim().to_string();
-    (!head.is_empty()).then_some(head)
+    let found = crate::read::gitdir::discover(repo)?;
+    found.head().or_else(|| {
+        // A ref store this build does not read: git answers.
+        let out = crate::read::git::stdout(&["rev-parse", "HEAD"], repo)?;
+        let head = out.lines().next()?.trim().to_string();
+        (!head.is_empty()).then_some(head)
+    })
 }
 
 pub fn is_git_repo(repo: &Path) -> bool {
-    repo.join(".git").exists() || git_toplevel(repo).is_some()
+    crate::read::gitdir::discover(repo).is_some()
 }
 
 fn commit_reachable(repo: &Path, sha: &str) -> bool {
