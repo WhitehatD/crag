@@ -535,7 +535,7 @@ fn statements(conn: &Connection) -> Result<()> {
 
 /// The device-roots override file beside the ledger `conn` is open on, as
 /// the daemon reads it; `None` for an in-memory ledger or when there is none.
-fn roots_file(conn: &Connection) -> Option<std::path::PathBuf> {
+pub(crate) fn roots_file(conn: &Connection) -> Option<std::path::PathBuf> {
     let db: String = conn
         .query_row("PRAGMA database_list", [], |r| r.get(2))
         .ok()?;
@@ -547,7 +547,7 @@ fn roots_file(conn: &Connection) -> Option<std::path::PathBuf> {
 
 /// A source's text as it stands on this device: a note's story, or a repo
 /// file read from under its project's root. `None` when it cannot be read.
-fn current_text(
+pub(crate) fn current_text(
     conn: &Connection,
     roots: &crate::store::DeviceRoots,
     source: i64,

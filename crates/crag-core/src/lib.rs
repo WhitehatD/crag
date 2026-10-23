@@ -18,6 +18,7 @@
 // whether the claim holds of it.
 pub mod anchor;
 pub mod fact;
+pub mod fidelity;
 pub mod ground;
 pub mod onboard;
 pub mod reply;

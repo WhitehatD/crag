@@ -9,6 +9,29 @@
 use anyhow::Result;
 use std::path::Path;
 
+/// Notes every section of which is answered.
+fn accounted(conn: &rusqlite::Connection) -> anyhow::Result<i64> {
+    let mut stmt = conn.prepare(
+        "SELECT id, content FROM insights
+          WHERE status = 'active' AND superseded_by IS NULL AND origin = 'ledger'",
+    )?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut n = 0;
+    for (id, text) in rows {
+        let sections: Vec<_> = crag_core::instruction::section::split(&text)
+            .into_iter()
+            .filter(|s| !s.statements.is_empty())
+            .collect();
+        let done = crag_core::instruction::site::answered(conn, id, &sections)?;
+        if sections.iter().all(|s| done.contains(&s.hash)) {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// Print the status of the ledger at `db` and the daemon at `daemon_url`.
 pub fn run(db: &Path, daemon_url: &str) -> Result<i32> {
     print!("{}", render(db, daemon_url));
@@ -80,13 +103,11 @@ fn render(db: &Path, daemon_url: &str) -> String {
     );
     let judged = n("SELECT COUNT(*) FROM checks WHERE retired_at IS NULL AND kind = 'judged'");
     let readable = live - judged;
-    // A note is accounted for once each of its statements has a verdict: a
-    // check, or a type it was answered with (event, decision, ...). Checks
-    // alone undercount a corpus that is mostly history and decisions.
-    let answered = n("SELECT COUNT(*) FROM insights i
-                       WHERE i.status = 'active' AND i.superseded_by IS NULL
-                         AND i.origin = 'ledger'
-                         AND EXISTS (SELECT 1 FROM extractions e WHERE e.note_id = i.id)");
+    // A note is accounted for once every statement of every section of its
+    // story, as it stands, has a verdict: a check or a type. Worked out from
+    // the answers (`site::answered`), the rule `propose` and recall use, so
+    // the count never disagrees with what is owed.
+    let answered = accounted(&conn).unwrap_or(0);
     out.push_str(&format!(
         "\nmemory    {} · {} accounted for ({}) · {} with a check · {}\n",
         crag_core::verdict::plural(notes as usize, "note"),
@@ -99,6 +120,16 @@ fn render(db: &Path, daemon_url: &str) -> String {
         "checks    {} live · {} of {} crag reads trusted · {} the agent answers\n",
         live, trusted, readable, judged
     ));
+    // FIDELITY: whether each placed check means what its statement means
+    // (crag_core::fidelity). A fault is a check that does not answer its
+    // statement; a warning is said beside it.
+    if let Ok(a) = crag_core::fidelity::audit(&conn) {
+        out.push_str(&format!(
+            "fidelity  {} placed checks · {} do not mean what their statement means · {} to look at
+",
+            a.placed, a.faults, a.warnings
+        ));
+    }
     if let Ok(store) = crag_core::store::Store::open_readonly(db) {
         if let Ok(t) = crag_core::store::acted::tally(&store, &crag_core::device_id(db)) {
             out.push_str(&loop_line(&t));

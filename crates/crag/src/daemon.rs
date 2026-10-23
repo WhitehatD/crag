@@ -924,6 +924,22 @@ async fn save(
                 }
             }
         };
+        if let Some(fault) =
+            crag_core::instruction::site::naming_statement(&story, draft.kind, &draft.spec)
+                .and_then(|(_, _, text)| {
+                    crag_core::fidelity::birth_fault(
+                        draft.kind,
+                        &spec,
+                        &text,
+                        reading.as_ref().and_then(|r| r.reply.as_deref()),
+                    )
+                })
+        {
+            rejected.push(serde_json::json!({
+                "claim": claim, "reason": crag_core::fidelity::refusal(&fault)
+            }));
+            continue;
+        }
         born.push((claim, draft, replaces, reading));
     }
 
@@ -2638,6 +2654,24 @@ async fn propose(
         }
         match crag_core::store::ask::birth(&resolver, p.kind, &p.spec) {
             Ok(reading) => {
+                // FIDELITY: a check that reads its statement's name only in
+                // a comment answers what the code says of itself, never what
+                // it does (crag_core::fidelity).
+                let said = section.statements.get(p.statement).map(|s| s.text.as_str());
+                if let Some(fault) = said.and_then(|text| {
+                    crag_core::fidelity::birth_fault(
+                        p.kind,
+                        &p.spec,
+                        text,
+                        reading.as_ref().and_then(|r| r.reply.as_deref()),
+                    )
+                }) {
+                    refused_lines.push(serde_json::json!({
+                        "statement": p.statement, "line": first_line(p.statement),
+                        "rejected": crag_core::fidelity::refusal(&fault)
+                    }));
+                    return false;
+                }
                 if let Some(r) = reading {
                     first_readings.insert(id, r);
                 }
@@ -5830,6 +5864,54 @@ mod tests {
             "{inside}"
         );
         assert_eq!(project(&outside["source_id"]), None, "{outside}");
+    }
+
+    #[tokio::test]
+    async fn a_check_that_reads_its_name_only_in_a_comment_is_refused_at_birth() {
+        let Bed { app, db, .. } = bed("fidelity-birth");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("build.gradle.kts"),
+            "// oauth2-client is not needed and was removed\nimplementation(\"web\")\n",
+        )
+        .unwrap();
+        register_project(&db, "widget", &repo);
+        let save = |pattern: &str| {
+            let app = app.clone();
+            let body = serde_json::json!({
+                "story": "The backend depends on oauth2-client and web in build.gradle.kts.",
+                "project": "widget",
+                "checks": [{ "claim": "depends", "kind": "file_contains",
+                             "spec": { "path": "build.gradle.kts", "pattern": pattern } }],
+            });
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/save")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+        let comment = save("oauth2-client").await;
+        assert_eq!(
+            comment["accepted"].as_array().unwrap().len(),
+            0,
+            "{comment}"
+        );
+        assert!(
+            comment["rejected"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("does not mean what its statement means"),
+            "{comment}"
+        );
+        let code = save("web").await;
+        assert_eq!(code["accepted"].as_array().unwrap().len(), 1, "{code}");
     }
 
     #[tokio::test]
