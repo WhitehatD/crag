@@ -16,14 +16,9 @@ assignees: ''
 
 ## Relevant files
 
-<!-- Your governance.md, any error output, the workspace layout. Redact secrets. -->
-
-```markdown
-# governance.md
-...
-```
+<!-- The instruction file (AGENTS.md, CLAUDE.md, ...), any error output, `crag status`. Redact secrets. -->
 
 ## Environment
 
-- **crag version:** (run `crag version`)
-- **Project type:** (monorepo, single package, polyglot, etc.)
+- **crag version:** (run `crag --version`)
+- **Harness:** (Claude Code, Codex, Cursor, ...)

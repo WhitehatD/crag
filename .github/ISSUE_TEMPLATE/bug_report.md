@@ -24,8 +24,8 @@ assignees: ''
 
 ## Environment
 
-- **crag version:** (run `crag version`)
-- **Node version:** (run `node --version`)
+- **crag version:** (run `crag --version`)
+- **Harness:** (Claude Code, Codex, Cursor, ...)
 - **OS:** (e.g. macOS 14.2, Windows 11, Ubuntu 22.04)
 - **Shell:** (bash / zsh / fish / Git Bash / PowerShell)
 
@@ -37,6 +37,10 @@ assignees: ''
 $ crag <command>
 <output>
 ```
+
+## `crag status`
+
+<!-- Paste its output: it says which ledger, which daemon, and how the hooks are doing. -->
 
 ## Additional context
 

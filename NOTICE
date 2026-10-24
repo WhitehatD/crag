@@ -1,11 +1,4 @@
 crag
 Copyright 2026 Alexandru Cioc (WhitehatD)
 
-This product is part of the crag ecosystem (https://crag.sh) — the
-reliability layer for AI coding agents.
-
 Licensed under the Apache License, Version 2.0 (see LICENSE).
-
-crag ships zero runtime dependencies. The optional memory backend
-(crag Anchor, in this repository's anchor/ directory) is a separate
-install and is likewise Apache-2.0.

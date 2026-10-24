@@ -34,8 +34,8 @@ Example output:
 
 ## Scope
 
-- [ ] This fits in existing commands (no new command needed)
-- [ ] This needs a new compile target
-- [ ] This needs a new workspace type
+- [ ] This fits the five calls (`save`, `recall`, `propose`, `report`, `retire`)
+- [ ] This needs a new kind of check
+- [ ] This needs a new harness
 - [ ] This is a breaking change
 - [ ] I'd be willing to submit a PR for this
