@@ -1,129 +1,173 @@
-# crag
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-dark.svg">
+    <img src="./assets/logo.svg" width="340" alt="crag">
+  </picture>
+</p>
 
-**Memory that has to keep proving itself.**
+<h3 align="center">Your coding agent's memory, checked against your code before every use.</h3>
 
-An `AGENTS.md` line says *"the app's configuration lives in
-`config/app.toml`"*. crag turns it into a question, *does `config/app.toml`
-exist?*, asks it, and writes the answer back into the file, beside the
-line, where the agent reads it next session:
+<p align="center">
+  Works with Claude Code · Codex · Cursor · Copilot CLI · Gemini CLI · Grok Build
+</p>
 
-```markdown
-<!-- crag:status -->
-crag · 12 rules · 11 hold · 1 stale · 0 violated · 0 unproven · 0 unanswered · checked 2026-10-01T21:21 · HEAD 86d3bf2
-
-STALE: no longer true. Fix the file.
-  1 gone, likely a1b2c3d "move config under etc/"
-     lines 14: do not rely on these
-<!-- crag:end -->
-```
-
-A note an agent saves mid-session is checked the same way: *"retry logic
-moved to `src/net/retry.rs`"* carries the check *does `src/net/retry.rs`
-exist?*, and the check is read again every time the note is handed back. A
-fact that has gone stale is caught before it reaches the model, not after.
-
-The agent does all of it, through five calls:
-
-| call | what it does |
-|---|---|
-| `save` | Write a note with checks beside it, or, with a `source_id`, add checks to a note that exists. Every new check is read at once; any that does not hold is named in the reply, with the call that fixes it, to be fixed on the spot. |
-| `recall` | Ask what is known, answered in plain text. Each note comes with how many of its statements have each fact (`2 changed · 6 hold`) and its statements, each with its fact and what crag saw of it just now in one sentence, and a check id only where the agent is expected to act; its local checks are read again right then, so a stale answer never rides along unverified. With a `source_id`, one note whole; with a `check_id`, one check read again, with its last readings. |
-| `propose` | Turn an instruction file into checks: list its sections, then answer one section with a verdict for every statement, saying how much of each statement its checks read. crag reconciles, corroborates each rule against the commit it was written in, and writes the status block. |
-| `report` | Answer a `judged` check, a question only the agent can answer, with what came back and whether it holds. |
-| `retire` | Stop asking a question. History stays, in full. |
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/WhitehatD/crag/master/install.sh | sh   # macOS / Linux
-irm https://raw.githubusercontent.com/WhitehatD/crag/master/install.ps1 | iex        # Windows
-```
-
-[![npm version](https://img.shields.io/npm/v/%40whitehatd%2Fcrag?color=%23e8bb3a&label=npm&logo=npm)](https://www.npmjs.com/package/@whitehatd/crag)
-[![Test](https://github.com/WhitehatD/crag/actions/workflows/test.yml/badge.svg)](https://github.com/WhitehatD/crag/actions/workflows/test.yml)
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
-[![Zero dependencies](https://img.shields.io/badge/runtime%20deps-0-brightgreen)](./crates/crag/Cargo.toml)
+<p align="center">
+  <a href="https://github.com/WhitehatD/crag/actions/workflows/test.yml"><img src="https://github.com/WhitehatD/crag/actions/workflows/test.yml/badge.svg" alt="Test"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue.svg" alt="Apache 2.0"></a>
+  <img src="https://img.shields.io/badge/runs-100%25_on_your_machine-brightgreen.svg" alt="Runs locally">
+</p>
 
 ---
 
-## What a check can ask
+## The problem
 
-Eight kinds: `path`, `file_contains` (one file, or every file under a
-directory matching a `glob`), `config_key`, `git_history`, `port`, `http`,
-`session` (a rule about what the agent did, read from the tool log) and
-`judged` (a question only the agent can answer: crag records the answer,
-and never runs the `command` it may name).
+Your agent remembers things: in `AGENTS.md`, in `CLAUDE.md`, in its memory
+tool. *"Config is in `config/app.toml`." "Run tests with `make test`."
+"Never write to the production database."*
 
-Every reading is `found`, `missing` or `unreachable`. crag says what it
-saw, in the statement's own terms, with where and when; it never concludes
-that a statement is false. Every statement has one of five facts:
+Then the code changes, and nobody updates the memory. The agent reads the
+old sentence, believes it, and acts on something that is no longer true.
+Every memory tool works like this: it stores text and hands it back.
 
-| fact | means | who acts |
+## What crag does
+
+crag attaches a **check** to every claim, and re-runs the check before the
+claim reaches your agent.
+
+| | Without crag | With crag |
 |---|---|---|
-| `VIOLATED` | what the statement forbids is there, or a session broke the rule, or the agent answered that it is not met | fix the code, or change the rule on purpose |
-| `CHANGED` | what the statement names is no longer as it says: not there, or there with another value; what is there now is shown | the agent judges it: fix the line or the note, or rebind the check |
-| `ANSWER` | only the agent can answer: never answered, its answer changed, or what the answer read changed since | the agent, with `report` |
-| `HOLDS` | what the statement names is there, as it says | no one |
-| `UNKNOWN` | crag cannot say, and says why: never seen to hold (the check may misread its line), cannot look from here, or not read yet | fix or retire a check never seen to hold; otherwise no one |
+| **The agent reads** | "Config is in `config/app.toml`." | **CHANGED:** "Config is in `config/app.toml`." That file is gone: commit `a41f2c9` moved it to `etc/app.toml`. |
+| **What happens** | It edits a file that doesn't exist, or recreates it | It uses the right file and fixes the memory |
+| **You find out** | When something breaks | Never: the agent fixed it in the same turn |
 
-The same five words are in the hook, the status block, `crag check` and
-every reply. A note is summarised by counts, never by a verdict of its own:
-`2 changed · 6 hold`.
+A check reads something real, and never runs code:
+
+- a file exists, or contains a line
+- a config key has a value
+- a commit is in the history
+- a port or URL answers
+- a rule about what the agent did, read from its tool log
+
+Every claim then comes back with one of five labels: **HOLDS**, **CHANGED**,
+**VIOLATED**, **ANSWER** (only the agent can tell) or **UNKNOWN**, together
+with what crag actually saw.
+
+## It runs itself
+
+You don't operate crag. Your agent does:
+
+1. **The agent saves** a note, with checks on the things it names.
+2. **crag re-checks** them whenever they're about to matter: when your prompt
+   is about that note, or the moment the agent touches a file a check reads.
+3. **The agent sees** the claim next to what crag just saw. If they differ,
+   it fixes the code or the memory right there.
+
+Your instruction files get the same treatment. crag checks every line of
+`AGENTS.md` and writes the result into the file itself:
+
+```markdown
+<!-- crag:status -->
+crag · 15 rules · 15 hold · 0 changed · 0 violated · checked 2026-10-23T21:20 · HEAD 22b5163
+<!-- crag:end -->
+```
+
+In CI, `crag check` fails a pull request that breaks a rule your
+instruction files state.
+
+## How often memory goes stale
+
+`crag bench` replays a repository's git history and finds every time an
+instruction file kept pointing at a file that had been deleted or moved.
+Across **59 popular public repositories** (77,135 commits):
+
+- **25 times** an instruction file pointed at a path that no longer existed.
+- When someone eventually noticed, the broken line had sat there for a
+  **median of 14 days**. One in ten went unnoticed for over two months.
+- **18 are still broken today.**
+- crag names every confirmed case **at the commit that broke it**.
+
+Try it on your own repositories: `crag bench path/to/repo`.
+
+## At scale
+
+On the author's machine, crag manages **3,915 notes** with **2,899 live
+checks** across 12 projects. It re-checks them in **~60 ms** after a tool
+call. It's one Rust binary and one local SQLite file. There's no cloud
+service, no API key and no telemetry.
 
 ## Install
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/WhitehatD/crag/master/install.sh | sh   # macOS / Linux
 irm https://raw.githubusercontent.com/WhitehatD/crag/master/install.ps1 | iex        # Windows
-npx @whitehatd/crag                                                                  # same asset, via a download shim
-cargo binstall --git https://github.com/WhitehatD/crag crag                          # no crates.io yet
-cargo install --git https://github.com/WhitehatD/crag crag                           # build from source
 ```
 
-Every channel fetches the same signed release asset and verifies its
-checksum; none of them contain product logic of their own, see
-[`install.sh`](./install.sh) / [`install.ps1`](./install.ps1) /
-[`npm/`](./npm) if you want to read exactly what runs before you pipe it to
-a shell.
-
-Then, from inside a git repository:
+Then, once:
 
 ```bash
-crag daemon --db ~/.crag/engine.db   # the one process that records answers; keep it running
-crag init                            # the ledger, every harness's hooks (Claude Code, Codex,
-                                     # Cursor), and the MCP bridge. Idempotent.
+crag daemon --db ~/.crag/engine.db   # keep it running (it's the memory)
+crag init                            # wires up every agent it finds on this machine
 ```
 
-`crag init` registers the MCP bridge only against a daemon that answers the
-five calls, so start the daemon first.
+Start a session in your agent. That's all. `crag status` shows what it's
+doing.
 
-## Commands
+<details>
+<summary><b>The five tools your agent gets</b></summary>
 
+| tool | what it does |
+|---|---|
+| `save` | Write a note with checks. Each check runs at once; one that fails is named with its fix. |
+| `recall` | Search memory. Every result comes back re-checked, with what crag saw just now. |
+| `propose` | Turn an instruction file into checks, one per statement. |
+| `report` | Answer a question only the agent can answer (`judged` checks). |
+| `retire` | Stop checking something. Its history stays. |
+
+</details>
+
+<details>
+<summary><b>The five labels</b></summary>
+
+| label | means |
+|---|---|
+| `HOLDS` | what the claim names is there, as it says |
+| `CHANGED` | it's no longer as it says; what's there now is shown |
+| `VIOLATED` | what the claim forbids is there, or a session broke the rule |
+| `ANSWER` | only the agent can tell, and the answer is missing or due again |
+| `UNKNOWN` | crag can't tell from here, and says why |
+
+crag reports what it saw. It never decides that a claim is false.
+
+</details>
+
+<details>
+<summary><b>Commands</b></summary>
+
+```text
+crag init                     attach crag to this machine (safe to re-run)
+crag uninstall                detach it; the memory is kept
+crag daemon --db <path>       the memory process, on 127.0.0.1 only
+crag status                   what crag holds and how it's doing
+crag pending                  every claim that needs action
+crag check [--root <dir>]     check the repository's rules, for CI
+crag scan  [--root <dir>]     check what the instruction files name, no agent needed
+crag bench <repo>...          replay history for stale instructions
+crag connect <harness>        print the config for one agent, to paste by hand
 ```
-crag init      [--db <path>]             attach crag to this machine
-crag uninstall                           detach it; the ledger is untouched
-crag daemon    --db <path>               the one process that records answers, on 127.0.0.1
-crag mcp       [--url <daemon-url>]      stdio MCP bridge, five tools
-crag hook      <prompt|post-tool> [--url <daemon-url>]  what a harness runs when a prompt is submitted and after a tool
-crag check     [--root <dir>] [--json]   answer .crag/checks.json for CI; exit 1 on a broken trusted rule
-crag status    [--db <path>]             the ledger, the daemon, coverage and hook timings, read-only
-crag --version                           this binary's version
-```
 
-Everything else goes through the agent, over the five MCP calls.
+</details>
 
-## How it is built
+<details>
+<summary><b>How it's built</b></summary>
 
-One Cargo workspace, two crates: `crag-core` (the ledger, the readers, the
-verdicts; a library, never published on its own) and `crag` (the binary:
-daemon, hooks, MCP bridge, CLI). One SQLite ledger, written by one daemon.
-`recall` ranks by words and, with the local embedding model, by meaning.
-Hooks for Claude Code, Codex, Cursor, Grok Build, Copilot CLI and Gemini
-CLI; `crag connect <harness>` prints what would be written for one of them.
+One Cargo workspace with two crates: `crag-core` (the ledger, the readers and
+the labels) and `crag` (one binary: the memory process, the MCP bridge, the
+hooks and the CLI). One SQLite file, written only by the memory process, on
+`127.0.0.1`. Search ranks by words, and by meaning with a local embedding
+model. The gate every commit passes is in [`CONTRIBUTING.md`](./CONTRIBUTING.md).
 
-## Contributing
-
-Issues and PRs at [github.com/WhitehatD/crag](https://github.com/WhitehatD/crag).
-See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for the gate every commit passes.
+</details>
 
 ---
 
-Apache-2.0: [Alexandru Cioc (WhitehatD)](https://github.com/WhitehatD)
+<p align="center">Apache-2.0 · <a href="https://github.com/WhitehatD">Alexandru Cioc</a> · <a href="https://crag.sh">crag.sh</a></p>

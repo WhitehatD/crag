@@ -16,6 +16,7 @@ package-lock.json
 # The logo ships; every other asset (recordings, drafts) lives elsewhere.
 assets/*
 !assets/logo.svg
+!assets/logo-dark.svg
 !assets/logo-mark.svg
 
 # Design notes, research and the study corpus live outside this repository.

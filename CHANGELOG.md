@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased: crag 1.0
 
+- **`crag bench <repo>...`** replays a repository's history and counts how
+  often its instruction files went on naming a path that was gone: begun
+  when the path was removed under the line (or the line was written about a
+  path already gone), ended when a person fixed the line or the path came
+  back, else open and never counted as confirmed. At each drift's first
+  commit crag's own reader is asked whether the path is there. Over 59
+  public repositories (77,135 commits): 25 drifts, 7 confirmed, a fixed one
+  stayed a median 14 days, and crag's reader names 7 of 7 at the commit it
+  began. `--json` for the drifts themselves.
+- **Reviewed.** A check is reviewed once a session was shown it beside its
+  statement, or when it replaced a check a session was shown. `crag status`
+  counts them and `recall(check_id)` says when. The agent reading a
+  delivery is the judge of whether a check means its statement, and the MCP
+  instructions say to replace or retire one that does not.
+- **Fidelity.** A check whose pattern matches only in a comment is refused
+  at birth; `crag status` counts placed checks that do not mean what their
+  statement means.
 - **One fact vocabulary.** What a person or an agent reads about a statement
   is one of five facts: `VIOLATED`, `CHANGED`, `ANSWER`, `HOLDS`, `UNKNOWN`
   (with why: never seen to hold, cannot look from here, not read yet). It is
@@ -24,7 +41,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ranking: crag draws nothing from a reading it has not established.
 - An unanswered question is not put in the prompt block; it is asked where
   the agent works on what it reads. An answer that is due again still is.
-- docs/DESIGN-1.0.md: the architecture this release builds to.
 - A pattern that left a file is attributed to the commit that removed it,
   and "where it went" is only what that same commit (or the working tree)
   added. The search of the whole repository is gone: it offered whatever file
@@ -85,7 +101,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 crag is one Rust binary. It keeps, beside every claim an agent can check
 (a line of an instruction file, or a note the agent saved), the answer to
 whether it still holds, and writes that answer where the agent reads it.
-The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
 
 ### What it is
 - **One binary, six commands.** `crag init`, `uninstall`, `daemon`, `mcp`,
@@ -243,7 +258,6 @@ The design is [`docs/THE-LOOP.md`](./docs/THE-LOOP.md).
   deletes the stored acceptances.
 - `save` and `propose` name every spec field each reader takes, and
   `born_failing` carries `verdict`; a test holds the text to the readers.
-- Code comments cite THE-LOOP's sections by their current numbers.
 - A `judged` check is never `unproven`: it is born trusted (migration 16
   rewrites older rows), counted only as judged, swept only when unanswered,
   and a note's `dated` weighs its last answer.
