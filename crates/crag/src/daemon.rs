@@ -3077,6 +3077,9 @@ fn explain(app: &Engine, headers: &HeaderMap, check_id: i64) -> axum::response::
         .or_else(|| entry.due.clone());
     let readings = store.recent_readings(check, 5).unwrap_or_default();
     let trusted_since = store.trusted_since(check).ok().flatten();
+    let reviewed = crag_core::store::acted::reviewed_at(store.conn(), check.id)
+        .ok()
+        .flatten();
     let mut out = serde_json::json!({
         "ok": true,
         "check_id": check.id,
@@ -3098,6 +3101,7 @@ fn explain(app: &Engine, headers: &HeaderMap, check_id: i64) -> axum::response::
         "note": entry.note,
         "trust": check.trust,
         "trusted_since": trusted_since.as_deref().map(crag_core::clock::date),
+        "reviewed": reviewed.as_deref().map(crag_core::clock::date),
         "readings": readings,
         "covers": check.covers.as_deref().unwrap_or(crag_core::instruction::site::COVERAGE_NOT_STATED),
     });

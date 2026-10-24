@@ -130,6 +130,17 @@ fn render(db: &Path, daemon_url: &str) -> String {
             a.placed, a.faults, a.warnings
         ));
     }
+    // REVIEWED: a check an agent was shown beside its statement and kept.
+    // Recorded, never judged (crag_core::store::acted::reviews).
+    if let Ok(r) = crag_core::store::acted::reviews(&conn) {
+        out.push_str(&format!(
+            "reviewed  {} of {} live checks shown to an agent beside their statement · {} no session has needed yet
+",
+            r.reviewed,
+            r.reviewed + r.unreviewed,
+            r.unreviewed
+        ));
+    }
     if let Ok(store) = crag_core::store::Store::open_readonly(db) {
         if let Ok(t) = crag_core::store::acted::tally(&store, &crag_core::device_id(db)) {
             out.push_str(&loop_line(&t));

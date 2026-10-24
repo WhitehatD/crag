@@ -452,6 +452,12 @@ pub fn check(v: &Value) -> String {
             None => out.push_str("Never held\n"),
         }
     }
+    match v["reviewed"].as_str() {
+        Some(d) => out.push_str(&format!(
+            "Reviewed {d}: an agent was shown it beside its statement\n"
+        )),
+        None => out.push_str("Unreviewed: no agent has been shown it beside its statement yet\n"),
+    }
     let readings = v["readings"].as_array().cloned().unwrap_or_default();
     if !readings.is_empty() {
         out.push_str("Readings:\n");
@@ -1046,7 +1052,7 @@ mod tests {
             "observed": "src/index.ts does not exist. Commit a41f2c9 (2026-06-18, \"move the entry point\") renamed it to src/main.ts.",
             "site": { "note": 48, "lines": [], "statement": null },
             "trust": "trusted", "trusted_since": "2026-03-04", "covers": "existence",
-            "device": "d1",
+            "reviewed": "2026-06-19", "device": "d1",
             "readings": [
                 { "at": "2026-06-18T10:00:00+00:00", "lane": "d1", "grade": "measured",
                   "outcome": "missing" },
@@ -1066,6 +1072,7 @@ Reads: path src/index.ts
 Covers: existence
 Now: src/index.ts does not exist. Commit a41f2c9 (2026-06-18, "move the entry point") renamed it to src/main.ts.
 Trusted since 2026-03-04
+Reviewed 2026-06-19: an agent was shown it beside its statement
 Readings:
   2026-06-18 this device: missing
   2026-03-04 device abcdef12: found
@@ -1091,7 +1098,8 @@ If what it says moved: save(source_id=48, checks=[{..., "replaces": 812}]). If t
             check(&v),
             "Check 9 of #3 (crag), retired on 2026-10-02: never held, target never existed\n\
              Statement: \"PLAN.md exists\"\nSited: note #3\nReads: path PLAN.md\n\
-             Covers: not stated\nNever held\nReadings:\n  2026-09-20 this device: missing"
+             Covers: not stated\nNever held\n\
+             Unreviewed: no agent has been shown it beside its statement yet\nReadings:\n  2026-09-20 this device: missing"
         );
     }
 

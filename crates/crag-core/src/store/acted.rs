@@ -299,6 +299,66 @@ pub fn tally(store: &Store, device: &str) -> Result<Tally> {
     tally_with(store, facts_now(store, device, None)?)
 }
 
+/// Whether a check was reviewed: an agent was shown it beside its statement
+/// and kept it. Recorded, never judged: a check is reviewed once a session
+/// was delivered it (any surface), or when it replaced a check a session was
+/// delivered before it was written, since the agent that wrote it had both
+/// in front of it. The only check never reviewed is one no session needed.
+const REVIEWED: &str = "(EXISTS (SELECT 1 FROM fact_deliveries f WHERE f.check_id = c.id)
+     OR EXISTS (SELECT 1 FROM fact_deliveries f
+                 WHERE f.check_id = c.replaces_check_id AND f.delivered_at < c.created_at))";
+
+/// Live checks, reviewed and not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reviews {
+    pub reviewed: usize,
+    pub unreviewed: usize,
+}
+
+/// [`REVIEWED`], counted over every live check.
+pub fn reviews(conn: &Connection) -> Result<Reviews> {
+    let live: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM checks WHERE retired_at IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    if !crate::store::schema::has_table(conn, "fact_deliveries")? {
+        return Ok(Reviews {
+            reviewed: 0,
+            unreviewed: live as usize,
+        });
+    }
+    let reviewed: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM checks c WHERE c.retired_at IS NULL AND {REVIEWED}"),
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(Reviews {
+        reviewed: reviewed as usize,
+        unreviewed: (live - reviewed) as usize,
+    })
+}
+
+/// When `check_id` was first reviewed ([`REVIEWED`]), if it was.
+pub fn reviewed_at(conn: &Connection, check_id: i64) -> Result<Option<String>> {
+    if !crate::store::schema::has_table(conn, "fact_deliveries")? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT MIN(at) FROM (
+               SELECT f.delivered_at AS at FROM fact_deliveries f WHERE f.check_id = ?1
+               UNION ALL
+               SELECT c.created_at FROM checks c
+                WHERE c.id = ?1 AND EXISTS (SELECT 1 FROM fact_deliveries f
+                       WHERE f.check_id = c.replaces_check_id AND f.delivered_at < c.created_at))",
+            [check_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
 /// [`tally`], keeping what it worked out in `fact_cache` through `write`.
 pub fn tally_cached(store: &Store, device: &str, write: &Connection) -> Result<Tally> {
     tally_with(store, facts_now(store, device, Some(write))?)
@@ -460,6 +520,66 @@ mod tests {
         assert_eq!(
             (t.delivered, t.acted_total(), t.open.len(), t.unseen.len()),
             (1, 0, 1, 0)
+        );
+    }
+
+    #[test]
+    fn a_check_is_reviewed_once_delivered_or_written_to_replace_a_delivered_one() {
+        let (_db, conn) = ledger("reviewed");
+        let shown = check(&conn, "fn a", &["a.rs: fn a"]);
+        let never = check(&conn, "fn b", &["a.rs: fn b"]);
+        assert_eq!(
+            reviews(&conn).unwrap(),
+            Reviews {
+                reviewed: 0,
+                unreviewed: 2
+            }
+        );
+        record(
+            &conn,
+            "s",
+            shown,
+            Fact::Holds,
+            Surface::Prompt,
+            "2026-10-15T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(
+            reviews(&conn).unwrap(),
+            Reviews {
+                reviewed: 1,
+                unreviewed: 1
+            }
+        );
+        assert_eq!(
+            reviewed_at(&conn, shown).unwrap().as_deref(),
+            Some("2026-10-15T00:00:00Z")
+        );
+        assert_eq!(reviewed_at(&conn, never).unwrap(), None);
+        // The agent that replaced a delivered check had both in front of it:
+        // the replacement is reviewed from the moment it was written.
+        let note: i64 = conn
+            .query_row(
+                "SELECT insight_id FROM checks WHERE id = ?1",
+                [shown],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let draft = CheckDraft {
+            claim: "fn a2 in a.rs".into(),
+            kind: Kind::FileContains,
+            spec: Spec(json!({ "path": "a.rs", "pattern": "fn a2" })),
+            label: None,
+            reads: Vec::new(),
+        };
+        let better = attach(&conn, note, &draft, &|_| None, Some(shown)).unwrap();
+        assert!(reviewed_at(&conn, better).unwrap().is_some());
+        assert_eq!(
+            reviews(&conn).unwrap(),
+            Reviews {
+                reviewed: 1,
+                unreviewed: 1
+            }
         );
     }
 
