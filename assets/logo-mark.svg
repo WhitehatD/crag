@@ -1,20 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="crag">
-  <title>crag</title>
-  <!-- A crag with a survey benchmark on its summit: the fixed point every
-       reading is checked against. Self-contained tile: reads on any background. -->
-  <defs>
-    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1e293b"/>
-      <stop offset="1" stop-color="#0f172a"/>
-    </linearGradient>
-    <linearGradient id="rock" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#5eead4"/>
-      <stop offset="1" stop-color="#0d9488"/>
-    </linearGradient>
-  </defs>
-  <rect x=".5" y=".5" width="127" height="127" rx="28" fill="url(#sky)" stroke="#334155"/>
-  <path d="M14 104 L44 62 L56 74 L76 38 L114 104 Z" fill="url(#rock)"/>
-  <path d="M76 38 L66 56 L76 50 L84 60 Z" fill="#0f172a" opacity=".22"/>
-  <circle cx="76" cy="27" r="9" fill="none" stroke="#fbbf24" stroke-width="4"/>
-  <circle cx="76" cy="27" r="3" fill="#fbbf24"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-3 -1 28 26" width="112" height="104" role="img" aria-label="crag">
+<title>crag</title>
+<!-- The split peak: a summit above its bedrock, the gap between them is the check. -->
+<path d="M11 3 L15.2 9.8 H6.8 Z M5.75 11.5 H16.25 L22 20.72 H0 Z" fill="#059669" stroke="#059669" stroke-width=".6" stroke-linejoin="round"/>
 </svg>

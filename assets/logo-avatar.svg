@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="512" height="512" role="img" aria-label="crag">
+<title>crag</title>
+<!-- Avatar, favicon and social tile: the mark in ink on the accent. -->
+<rect width="32" height="32" rx="7" fill="#0A0A0A"/>
+<g transform="translate(5 4.6)"><path d="M11 3 L15.2 9.8 H6.8 Z M5.75 11.5 H16.25 L22 20.72 H0 Z" fill="#34D399" stroke="#34D399" stroke-width=".6" stroke-linejoin="round"/></g>
+</svg>
