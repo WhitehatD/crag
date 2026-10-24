@@ -46,7 +46,7 @@ tools: `save`, `recall`, `propose`, `report`, `retire`.
 - Never write an absolute local path into an instruction file or a doc; paths are repository-relative.
 
 <!-- crag:status -->
-crag · 15 rules · 15 hold · 0 changed · 0 violated · 0 to answer · 0 unknown · 4 uncheckable · 7 partly covered · checked 2026-10-19T04:41 · HEAD bafe17d
+crag · 15 rules · 15 hold · 0 changed · 0 violated · 0 to answer · 0 unknown · 4 uncheckable · 7 partly covered · checked 2026-10-23T21:20 · HEAD 22b5163
 
 UNCHECKABLE: stated, but nothing crag can read answers it.
   line 3    crag verifies the instruction files coding agents read.: what the product does, as a whole
