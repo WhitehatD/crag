@@ -1,93 +1,54 @@
 # Security Policy
 
-## Supported Versions
+## Supported versions
 
-crag ships from `master`. Security fixes land in the latest major version
-and are released as a patch bump. Older versions do not receive backports.
+crag ships from `master`. Security fixes land in the latest release and are
+released as a patch bump. Older versions do not receive backports.
 
-| Version | Supported |
-| ------- | --------- |
-| 25.x    | yes       |
-| < 25    | no        |
-
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
 **Do not open a public GitHub issue for security reports.**
 
-Email `alexc.forbusiness@gmail.com` with:
+Email `alexc.forbusiness@gmail.com`, or use "Report a vulnerability" on the
+repository's Security tab, with:
 
-1. A description of the issue and the threat model it breaks (attacker
-   capabilities, access assumed, impact).
-2. A minimal reproducer — ideally a `governance.md` or workspace layout plus
-   the exact `crag` command that triggers the bug.
-3. The crag version (`crag version`) and platform (OS + Node version).
+1. What the issue is and the threat model it breaks: what an attacker can
+   do, what access is assumed, and the impact.
+2. A minimal reproducer: the instruction file or note, the check, and the
+   `crag` command or MCP call that triggers it.
+3. `crag --version` and the platform.
 
-You can expect:
+You can expect an acknowledgment within 72 hours, an assessment within a
+week, and a fix and advisory coordinated with you.
 
-- An acknowledgment within 72 hours.
-- An initial assessment (confirmed / not a vuln / needs more info) within
-  one week.
-- A fix, release, and public advisory coordinated with you once the patch
-  lands on npm.
+## Threat model
 
-GitHub Security Advisories are also accepted via the "Report a vulnerability"
-button on the Security tab of the repository.
+crag runs on a developer's machine and in CI.
 
-## Threat Model
-
-crag is designed to run on developer machines and in CI with the following
-assumptions:
-
-- **`governance.md` is trusted-but-authored-by-humans.** The parser rejects
-  absolute paths and `..` in path/condition annotations, and every downstream
-  generator escapes user values for its target format (shell, YAML, markdown).
-  However, governance content can still contain arbitrary commands that crag
-  will faithfully wire into CI hooks. Review changes to `governance.md` in PRs
-  the same way you review CI configs.
-- **crag never executes code from the npm registry at install time.** The
-  package has no `postinstall` / `preinstall` scripts. It has zero runtime
-  dependencies, so there is no transitive supply chain.
-- **The auto-update check contacts `registry.npmjs.org` over HTTPS** with a
-  3-second timeout, 100 KB response cap, and 24-hour cache. It fails silently
-  on any error. Set `CRAG_NO_UPDATE_CHECK=1` to disable entirely.
-
-## Hardening Already in Place
-
-- **Shell injection** — all user-controlled values interpolated into shell
-  commands are routed through `shellEscapeDoubleQuoted()` which escapes
-  `\`, `` ` ``, `$`, `"` in the correct order.
-- **YAML injection** — all user-controlled values interpolated into YAML
-  (GitHub Actions, pre-commit config) go through `yamlScalar()` which quotes
-  colons, `#`, control chars, boolean-like and number-like strings.
-- **Path traversal** — workspace enumeration uses `fs.realpathSync` to resolve
-  symlinks and rejects any path whose real location falls outside the
-  workspace root. Gate annotations are rejected if absolute or containing
-  `..` segments.
-- **ReDoS** — `parseGovernance()` caps input at 256 KB and uses line-scan
-  extraction instead of complex regexes.
-- **CRLF portability** — content hashes are computed after `\r\n → \n`
-  normalization so Windows and Unix contributors produce identical integrity
-  values.
-- **Atomic writes** — every compile target writes via `atomicWrite()` (temp
-  file with unpredictable crypto-random suffix + rename). Partial failures
-  leave the old state intact.
-- **CI secrets** — `NPM_TOKEN` is scoped to the publish job only. `id-token:
-  write` is scoped to the release workflow for SLSA provenance.
+- **The daemon listens on `127.0.0.1` only.** It is the one writer of one
+  SQLite ledger and has no authentication: anything that can open a socket
+  on loopback as the same user can call it.
+- **A check reads; it never runs.** `path`, `file_contains` and
+  `config_key` read files; `git_history` reads the repository; `port` and
+  `http` connect to what the check names. A `judged` check may name a
+  `command`, and crag never runs it: the agent does, and reports what came
+  back.
+- **What a check reads comes from its statement.** A check may only read a
+  name its own statement writes, so a note cannot make crag read a path or
+  URL it does not mention.
+- **The hooks are bounded.** A prompt hook answers within its wait and a
+  post-tool hook within its budget; with the daemon down, both return at
+  once and say nothing.
+- **Installers verify what they fetch.** `install.sh`, `install.ps1` and the
+  npm shim download one release asset and check it against the release's
+  checksum before running it.
 
 ## Scope
 
-In scope:
+In scope: the binary (daemon, MCP bridge, hooks, CLI), what `crag init`
+writes into a harness's configuration, the installers, and the release
+pipeline (`.github/workflows/release.yml`).
 
-- Any of the command surface (`compile`, `analyze`, `audit`, `workspace`,
-  `hook`, `hooks`, `mcp`, `distill`, `memory`, `status`, `inbox`, `why`,
-  `session-start`, `session-end`, `auto`).
-- The generated artifacts (CI configs, hooks, AI agent rule files).
-- The auto-update machinery.
-- The release pipeline (`.github/workflows/release.yml`).
-
-Out of scope:
-
-- Vulnerabilities in Claude Code itself, the npm registry, or GitHub Actions.
-- Configuration mistakes in the user's own `governance.md` (e.g. explicitly
-  writing a destructive command).
-- Social engineering of maintainers.
+Out of scope: vulnerabilities in a harness itself (Claude Code, Codex,
+Cursor, ...), in GitHub Actions, or in the npm registry; and an instruction
+file or note that names something harmful on purpose.

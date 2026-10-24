@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="96" height="96" role="img" aria-label="crag">
+<title>crag</title>
+<!-- A steep rock face whose left profile is a check mark. Paints in currentColor: #fafafa when the file stands alone, #0a0a0a under a light colour scheme, and the surrounding text colour when inlined. -->
+<style>svg:root{color:#fafafa}@media (prefers-color-scheme:light){svg:root{color:#0a0a0a}}</style>
+<path d="M3 21 L6.5 11 L10 14.5 L16 3.5 L21 5 V21 Z" fill="currentColor" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/>
+</svg>
