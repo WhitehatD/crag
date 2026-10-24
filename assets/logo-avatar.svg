@@ -1,6 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="512" height="512" role="img" aria-label="crag">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 23 23" width="512" height="512" shape-rendering="crispEdges" role="img" aria-label="crag">
 <title>crag</title>
-<!-- Avatar, favicon and social tile: the mark in ink on the accent. -->
-<rect width="32" height="32" rx="7" fill="#0A0A0A"/>
-<g transform="translate(5 4.6)"><path d="M11 3 L15.2 9.8 H6.8 Z M5.75 11.5 H16.25 L22 20.72 H0 Z" fill="#34D399" stroke="#34D399" stroke-width=".6" stroke-linejoin="round"/></g>
+<rect width="23" height="23" fill="#F2555A"/>
+<path fill="#111111" transform="translate(3 6)" d="M1 0h2v1h-2zM4 0h1v1h-1zM12 0h1v1h-1zM14 0h2v1h-2zM1 1h4v1h-4zM12 1h4v1h-4zM2 2h2v1h-2zM13 2h2v1h-2zM3 3h1v1h-1zM13 3h1v1h-1zM3 4h1v1h-1zM6 4h1v1h-1zM10 4h1v1h-1zM13 4h1v1h-1zM3 5h11v1h-11zM2 6h4v1h-4zM7 6h3v1h-3zM11 6h4v1h-4zM1 7h15v1h-15zM0 8h1v1h-1zM2 8h13v1h-13zM16 8h1v1h-1zM0 9h1v1h-1zM2 9h1v1h-1zM4 9h1v1h-1zM12 9h1v1h-1zM14 9h1v1h-1zM16 9h1v1h-1zM2 10h1v1h-1zM4 10h1v1h-1zM12 10h1v1h-1zM14 10h1v1h-1z"/>
 </svg>
