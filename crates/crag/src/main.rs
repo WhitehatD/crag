@@ -48,11 +48,60 @@ USAGE:
     crag scan      [--root <dir>] [--json]  Check what this repository's instruction
                                             files name (paths, scripts, make targets)
                                             with no agent; report what changed
+    crag bench     <repo>... [--rev <rev>] [--json]
+                                            Replay each repository's history: how
+                                            often its instruction files named a
+                                            path that was gone, and whether crag
+                                            saw it at the commit it broke
     crag --version                          The version of this binary
 
 Everything else goes through the agent: save, recall, propose, report and
 retire are the daemon's five calls, reached through `crag mcp`.
 ";
+
+/// `crag bench <repo>...`: replay each repository's history
+/// ([`crag_core::bench`]). Exits 2 when no repository could be replayed.
+fn bench(args: &[String]) -> Result<i32> {
+    let rev = flag(args, "--rev").unwrap_or_else(|| "HEAD".to_string());
+    let json = args.iter().any(|a| a == "--json");
+    let mut repos = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--rev" => {
+                it.next();
+            }
+            "--json" => {}
+            _ => repos.push(PathBuf::from(a)),
+        }
+    }
+    if repos.is_empty() {
+        bail!("crag bench: name at least one repository");
+    }
+    let mut replays = Vec::new();
+    for repo in &repos {
+        match crag_core::bench::replay(repo, &rev) {
+            Ok(r) => replays.push(r),
+            Err(e) => eprintln!("crag bench: {e:#}"),
+        }
+    }
+    if replays.is_empty() {
+        return Ok(2);
+    }
+    let totals = crag_core::bench::totals(&replays);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "totals": totals,
+                "repos": replays,
+            }))?
+        );
+    } else {
+        print!("{}", crag_core::bench::render(&replays, &totals));
+    }
+    Ok(0)
+}
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -128,6 +177,7 @@ fn main() -> Result<()> {
             )?)
         }
         Some("backfill") => std::process::exit(backfill::run(&args[1..])?),
+        Some("bench") => std::process::exit(bench(&args[1..])?),
         Some("pending") => {
             let db = flag(&args[1..], "--db")
                 .map(PathBuf::from)

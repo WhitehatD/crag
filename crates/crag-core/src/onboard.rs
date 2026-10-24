@@ -138,6 +138,18 @@ fn references(text: &str, kind: StatementKind) -> Vec<Reference> {
     out
 }
 
+/// The repository paths one statement names, by the rule [`scan`] reads them
+/// with; `crag bench` replays the same rule over history.
+pub fn named_paths(text: &str, kind: StatementKind) -> Vec<String> {
+    references(text, kind)
+        .into_iter()
+        .filter_map(|r| match r {
+            Reference::Path(p) => Some(p),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The text between each pair of backticks.
 fn backticked(text: &str) -> Vec<&str> {
     let parts: Vec<&str> = text.split('`').collect();

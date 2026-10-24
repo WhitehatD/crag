@@ -17,6 +17,7 @@
 // What a check asks, the text it belongs to, what one read produced, and
 // whether the claim holds of it.
 pub mod anchor;
+pub mod bench;
 pub mod fact;
 pub mod fidelity;
 pub mod ground;
