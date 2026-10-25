@@ -5,10 +5,10 @@
   </picture>
 </p>
 
-<h3 align="center">Your coding agent's memory, checked against your code before every use.</h3>
+<h3 align="center">Memory for AI agents that checks itself against the real world before every use.</h3>
 
 <p align="center">
-  Works with Claude Code · Codex · Cursor · Copilot CLI · Gemini CLI · Grok Build
+  Hooks for Claude Code · Codex · Cursor · Copilot CLI · Gemini CLI · Grok Build, and any agent that speaks MCP
 </p>
 
 <p align="center">
@@ -22,12 +22,14 @@
 ## The problem
 
 Your agent remembers things: in `AGENTS.md`, in `CLAUDE.md`, in its memory
-tool. *"Config is in `config/app.toml`." "Run tests with `make test`."
-"Never write to the production database."*
+tool. *"Config is in `config/app.toml`." "The API runs on port 8080."
+"The staging site is at staging.example.com." "Never write to the
+production database."*
 
-Then the code changes, and nobody updates the memory. The agent reads the
-old sentence, believes it, and acts on something that is no longer true.
-Every memory tool works like this: it stores text and hands it back.
+Then the world changes: a file moves, a server is migrated, a site goes
+down, a rule is broken. Nobody updates the memory. The agent reads the old
+sentence, believes it, and acts on something that is no longer true. Every
+memory tool works like this: it stores text and hands it back.
 
 ## What crag does
 
@@ -40,13 +42,19 @@ claim reaches your agent.
 | **What happens** | It edits a file that doesn't exist, or recreates it | It uses the right file and fixes the memory |
 | **You find out** | When something breaks | Right away: the agent sees it in the same turn |
 
-A check reads something real, and never runs code:
+If a claim names something a machine can look at, crag checks it. A check
+reads, and never runs anything:
 
-- a file exists, or contains a line
-- a config key has a value
-- a commit is in the history
-- a port or URL answers
-- a rule about what the agent did, read from its tool log
+- **files anywhere on the machine**: one exists, or contains a line
+- **settings**: a key in a JSON, TOML, YAML, INI or `.env` file has a value
+- **history**: a commit is in a repository
+- **services**: a port is open, a URL answers with what it should
+- **behaviour**: a rule about what the agent did, read from its tool log
+- **judgement**: a question only the agent can answer ("is this still the
+  plan?"), asked again when what it depends on changes
+
+A claim nothing can look at (a preference, an opinion, a past event) is
+kept as context and marked unchecked, never presented as verified.
 
 Every claim then comes back with one of five labels: **HOLDS**, **CHANGED**,
 **VIOLATED**, **ANSWER** (only the agent can tell) or **UNKNOWN**, together
@@ -60,7 +68,7 @@ You don't operate crag. Your agent does:
 2. **crag re-checks** them whenever they're about to matter: when your prompt
    is about that note, or the moment the agent touches a file a check reads.
 3. **The agent sees** the claim next to what crag just saw. If they differ,
-   it fixes the code or the memory right there.
+   it fixes the thing or the memory right there.
 
 Your instruction files get the same treatment. crag checks every line of
 `AGENTS.md` and writes the result into the file itself:
@@ -91,7 +99,9 @@ Try it on your own repositories: `crag bench path/to/repo`.
 ## At scale
 
 On the author's machine, crag manages **3,915 notes** with **2,899 live
-checks** across 12 projects. It re-checks them in **~60 ms** after a tool
+checks** across 25 projects: code, servers, websites, research and a job
+search. 443 of those checks read files outside any repository, 236 check a
+live server or site. It re-checks them in **~60 ms** after a tool
 call. It's one Rust binary and one local SQLite file. There's no cloud
 service, no API key and no telemetry.
 
