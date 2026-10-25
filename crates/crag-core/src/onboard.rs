@@ -96,7 +96,7 @@ pub fn scan(root: &Path) -> Scan {
 
 /// What a statement can name that the scan reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Reference {
+pub(crate) enum Reference {
     Path(String),
     /// `npm`/`pnpm`/`yarn`/`bun` and the script.
     Script(&'static str, String),
@@ -115,7 +115,7 @@ impl Reference {
 
 /// The references in one statement: commands in a fenced block or in
 /// backticks, and paths in backticks.
-fn references(text: &str, kind: StatementKind) -> Vec<Reference> {
+pub(crate) fn references(text: &str, kind: StatementKind) -> Vec<Reference> {
     let mut spans: Vec<&str> = if kind == StatementKind::Command {
         vec![text]
     } else {
@@ -151,7 +151,7 @@ pub fn named_paths(text: &str, kind: StatementKind) -> Vec<String> {
 }
 
 /// The text between each pair of backticks.
-fn backticked(text: &str) -> Vec<&str> {
+pub(crate) fn backticked(text: &str) -> Vec<&str> {
     let parts: Vec<&str> = text.split('`').collect();
     parts.iter().skip(1).step_by(2).copied().collect()
 }
@@ -196,7 +196,7 @@ const PATH_EXTENSIONS: &[&str] = &[
 /// Whether a backticked span names a path in the repository: one word,
 /// relative, with a directory or a known extension, and no glob, variable,
 /// placeholder or scheme in it.
-fn looks_like_path(s: &str) -> bool {
+pub(crate) fn looks_like_path(s: &str) -> bool {
     if s.is_empty()
         || s.len() > 200
         || s.contains(char::is_whitespace)
