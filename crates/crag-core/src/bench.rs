@@ -153,6 +153,84 @@ struct Commit {
     time: i64,
     /// `(status, path)`: `A`, `D` or `M`, renames shown as both.
     changes: Vec<(char, String)>,
+    /// The blob each change left at its path, beside `changes`; empty for a
+    /// deletion.
+    blobs: Vec<String>,
+}
+
+impl Commit {
+    /// The blob this commit left at `path`, when it changed it.
+    fn blob(&self, path: &str) -> Option<&str> {
+        self.changes
+            .iter()
+            .position(|(_, p)| p == path)
+            .map(|i| self.blobs[i].as_str())
+            .filter(|b| !b.is_empty())
+    }
+}
+
+/// Fetch `blobs` in one request when the repository is a partial clone
+/// (`git clone --filter=blob:none`) missing them. Without it every blob a
+/// replay reads would be fetched on its own, one round trip each; with it a
+/// replay of a large repository needs its history's trees and only the file
+/// versions it reads. Nothing happens in a complete clone.
+fn prefetch(repo: &Path, blobs: &[&str]) {
+    use std::io::Write;
+    let Some(remote) = crate::read::git::stdout(&["config", "extensions.partialclone"], repo)
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+    else {
+        return;
+    };
+    let check = std::process::Command::new("git")
+        .args(["cat-file", "--batch-check"])
+        .current_dir(repo)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = check else { return };
+    let input: String = blobs.iter().map(|b| format!("{b}\n")).collect();
+    if let Some(mut stdin) = child.stdin.take() {
+        std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return;
+    };
+    let missing: Vec<&str> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.ends_with(" missing"))
+        .filter_map(|l| l.split_whitespace().next())
+        .map(|b| *blobs.iter().find(|x| **x == b).unwrap_or(&""))
+        .filter(|b| !b.is_empty())
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let fetch = std::process::Command::new("git")
+        .args([
+            "-c",
+            "fetch.negotiationAlgorithm=noop",
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--filter=blob:none",
+            "--stdin",
+            &remote,
+        ])
+        .current_dir(repo)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = fetch else { return };
+    let input: String = missing.iter().map(|b| format!("{b}\n")).collect();
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let _ = child.wait();
 }
 
 /// Replay the history of the repository at `repo` up to `rev`.
@@ -183,6 +261,11 @@ pub fn replay(repo: &Path, rev: &str) -> anyhow::Result<Replay> {
         .iter()
         .map(|(i, p)| format!("{}:{p}", history[*i].id))
         .collect();
+    let blobs: Vec<&str> = wanted
+        .iter()
+        .filter_map(|(i, p)| history[*i].blob(p))
+        .collect();
+    prefetch(repo, &blobs);
     let read = objects(repo, &names, true)
         .ok_or_else(|| anyhow::anyhow!("git cat-file could not read {}", repo.display()))?;
     let mut defs: BTreeMap<String, Claim> = BTreeMap::new();
@@ -404,6 +487,11 @@ fn timelines(
             .or_default()
             .push((k.as_str(), c));
     }
+    let blobs: Vec<&str> = history
+        .iter()
+        .flat_map(|c| by_file.keys().filter_map(|f| c.blob(f)))
+        .collect();
+    prefetch(repo, &blobs);
     for (file, claims) in by_file {
         let Some(target) = crate::read::file::target(file) else {
             continue;
@@ -460,7 +548,8 @@ fn walk(repo: &Path, rev: &str) -> anyhow::Result<Vec<Commit>> {
             "--diff-merges=first-parent",
             "--reverse",
             "--no-renames",
-            "--name-status",
+            "--raw",
+            "--no-abbrev",
             "--format=%x00%H%x09%ct",
             rev,
             "--",
@@ -481,17 +570,21 @@ fn walk(repo: &Path, rev: &str) -> anyhow::Result<Vec<Commit>> {
         .filter_map(|block| {
             let mut lines = block.lines();
             let (id, time) = lines.next()?.split_once('\t')?;
-            let changes = lines
+            // `:100644 100644 <old> <new> M\tpath`
+            let (changes, blobs) = lines
                 .filter_map(|l| {
-                    let (status, path) = l.split_once('\t')?;
-                    let s = status.chars().next()?;
-                    matches!(s, 'A' | 'D' | 'M').then(|| (s, path.to_string()))
+                    let (meta, path) = l.split_once('\t')?;
+                    let fields: Vec<&str> = meta.split_whitespace().collect();
+                    let s = fields.get(4)?.chars().next()?;
+                    let blob = if s == 'D' { "" } else { fields.get(3)? };
+                    matches!(s, 'A' | 'D' | 'M').then(|| ((s, path.to_string()), blob.to_string()))
                 })
-                .collect();
+                .unzip();
             Some(Commit {
                 id: id.to_string(),
                 time: time.trim().parse().unwrap_or(0),
                 changes,
+                blobs,
             })
         })
         .collect())
