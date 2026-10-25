@@ -97,13 +97,20 @@ try {
     & $dest --help 2>&1 | Select-Object -First 1 | ForEach-Object { Write-Host "  $_" }
     Write-Host ""
 
-    $pathDirs = $env:PATH -split ';'
-    if ($pathDirs -notcontains $BinDir) {
-        Say "add it to your PATH:"
-        Write-Host "`n    [Environment]::SetEnvironmentVariable('PATH', `"`$env:PATH;$BinDir`", 'User')`n"
+    # On PATH for every new terminal (user scope, no administrator needed).
+    $userPath = [Environment]::GetEnvironmentVariable('PATH', 'User')
+    if (($userPath -split ';') -notcontains $BinDir) {
+        [Environment]::SetEnvironmentVariable('PATH', "$userPath;$BinDir", 'User')
+        $env:PATH = "$env:PATH;$BinDir"
+        Say "added $BinDir to PATH (new terminals)"
     }
 
-    Say "next: crag init"
+    # Set everything up: the memory, the background service, every agent
+    # found. $env:CRAG_NO_INIT installs the binary and stops there.
+    if (-not $env:CRAG_NO_INIT) {
+        Write-Host ""
+        & $dest init
+    }
 } finally {
     Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

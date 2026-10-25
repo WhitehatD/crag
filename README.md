@@ -87,12 +87,8 @@ curl -fsSL https://raw.githubusercontent.com/WhitehatD/crag/master/install.sh | 
 irm https://raw.githubusercontent.com/WhitehatD/crag/master/install.ps1 | iex
 ```
 
-Then run once:
-
-```bash
-crag daemon --db ~/.crag/engine.db   # crag's memory, keep it running
-crag init                            # connects every AI agent on this machine
-```
+That one line installs crag, starts it in the background (and at every
+login), and connects every AI agent it finds on your machine.
 
 Open your agent and work as usual. `crag status` shows what crag is doing.
 
@@ -127,8 +123,8 @@ crag check | scan              check a repository's rules, for CI or by hand
 crag bench <repo>...           replay history for stale instructions
 ```
 
-**How it's built:** one Rust binary and one SQLite file. Search ranks by
-words and by meaning with a local model. See [`CONTRIBUTING.md`](./CONTRIBUTING.md).
+**How it's built:** one program and one file on your machine. Search ranks by
+words and by meaning, with a local model. See [`CONTRIBUTING.md`](./CONTRIBUTING.md).
 
 </details>
 

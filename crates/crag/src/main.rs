@@ -12,6 +12,7 @@ mod daemon;
 mod harness;
 mod hook;
 mod mcp;
+mod service;
 mod status;
 
 use anyhow::{bail, Result};
@@ -21,14 +22,15 @@ const USAGE: &str = "\
 crag: the governance engine for coding agents
 
 USAGE:
-    crag init      [--db <path>]            Attach crag to this machine: the
-                                            ledger, every harness's hooks and
-                                            its MCP registration
+    crag init      [--db <path>] [--no-service]
+                                            Set crag up on this machine: the
+                                            memory, the daemon as a background
+                                            service, and every agent found
     crag uninstall                          Detach it; the ledger is untouched
     crag connect   <harness>                Print what init would write for one
                                             harness, to paste by hand; writes
                                             nothing
-    crag daemon    --db <path> [--roots <file>] [--port N]
+    crag daemon    [--db <path>] [--roots <file>] [--port N]
                                             The one process that writes the
                                             ledger, on 127.0.0.1
     crag mcp       [--url <daemon-url>]     stdio MCP bridge to the daemon
@@ -221,10 +223,11 @@ fn parse_args(argv: &[String]) -> Result<Args> {
             other => bail!("unknown flag {other:?}"),
         }
     }
-    let Some(db) = db else {
-        bail!("--db <path to engine.db> is required")
-    };
-    Ok(Args { db, roots, port })
+    Ok(Args {
+        db: db.unwrap_or_else(default_db),
+        roots,
+        port,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -394,20 +397,10 @@ fn init(argv: &[String]) -> Result<()> {
     let home = home_dir();
     let exe = own_exe()?;
 
-    // crag depends on git. A directory outside a repository has no identity two
-    // machines could agree on, so there is no project to attach to and init
-    // refuses rather than half-attaching.
+    // Setting up is per machine, not per repository: a project is identified
+    // when a session stands in it. Run inside a repository, init also takes a
+    // first look at its instruction files.
     let cwd = std::env::current_dir()?;
-    match crag_core::identity::git_toplevel(&cwd) {
-        Some(root) => println!("repository  {}", root.display()),
-        None => bail!(
-            "{} is not inside a git repository.\n\
-             crag identifies a project by its repository: git's root commits are the one name \
-             for it that survives a rename, a move and a clone.\n\
-             Run `git init` here, or run crag init from inside a repository.",
-            cwd.display()
-        ),
-    }
 
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
@@ -467,7 +460,26 @@ fn init(argv: &[String]) -> Result<()> {
     // starts, and every save 404s. So ask first, and say so when the answer
     // is no. Reads capability, never a version or an engine name: a future
     // engine that answers the five calls is a fine thing to register against.
-    let speaks = daemon_speaks_the_five_calls(DAEMON_URL);
+    let mut speaks = daemon_speaks_the_five_calls(DAEMON_URL);
+    // Nothing answers: register the daemon to start at every login and start
+    // it now, then wait for it to answer before anything is registered
+    // against it. A daemon already answering is left as it is.
+    if speaks.is_err() && !argv.iter().any(|a| a == "--no-service") {
+        match service::install(&home, &crag_home(), &exe, &db) {
+            Ok(service::Started::Service(how) | service::Started::Detached(how)) => {
+                println!("service     {how}");
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while std::time::Instant::now() < until {
+                    speaks = daemon_speaks_the_five_calls(DAEMON_URL);
+                    if speaks.is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+            Err(e) => println!("service     could not start the daemon: {e}"),
+        }
+    }
     match &speaks {
         Ok(()) => println!("daemon      {DAEMON_URL} answers the five calls"),
         Err(why) => println!("daemon      {why}"),
@@ -531,7 +543,9 @@ fn init(argv: &[String]) -> Result<()> {
             home.display()
         );
     } else {
-        println!("\nAttached to {attached} harness(es). Start a new session to pick them up.");
+        println!(
+            "\nReady. crag is connected to {attached} agent(s): start a new session in any of them."
+        );
     }
     Ok(())
 }
@@ -577,6 +591,10 @@ fn uninstall_all() -> Result<()> {
             Ok(false) => {}
             Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
         }
+    }
+    if service::uninstall(&home) {
+        removed += 1;
+        println!("  {:<12} background service removed", "daemon");
     }
     if removed == 0 {
         println!("nothing to remove");

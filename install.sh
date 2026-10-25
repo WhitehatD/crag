@@ -6,6 +6,7 @@
 # Env:
 #   CRAG_VERSION  pin a tag (default: the latest release)
 #   CRAG_HOME     install root (default: ~/.crag; binary lands in $CRAG_HOME/bin)
+#   CRAG_NO_INIT  set to install the binary only, without running `crag init`
 #
 # POSIX sh, not bash: this runs on whatever a stranger's machine has.
 
@@ -113,12 +114,23 @@ mv -f "$BIN_DIR/crag.new" "$BIN_DIR/crag"
 say "installed $BIN_DIR/crag"
 printf '\n%s\n\n' "$("$BIN_DIR/crag" --help 2>&1 | head -n 1)"
 
+# On PATH for every new shell: one line in each profile this user has.
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *)
-        say "add it to your PATH:"
-        printf '\n    export PATH="%s:$PATH"\n\n' "$BIN_DIR"
+        line="export PATH=\"$BIN_DIR:\$PATH\""
+        for rc in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.zshrc"; do
+            if [ -f "$rc" ] && ! grep -qF "$BIN_DIR" "$rc"; then
+                printf '\n# crag\n%s\n' "$line" >> "$rc"
+            fi
+        done
+        say "added $BIN_DIR to PATH (new shells)"
         ;;
 esac
 
-say "next: crag init"
+# Set everything up: the memory, the background service, every agent found.
+# CRAG_NO_INIT=1 installs the binary and stops there.
+if [ -z "${CRAG_NO_INIT:-}" ]; then
+    echo
+    "$BIN_DIR/crag" init
+fi

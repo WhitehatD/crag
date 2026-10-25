@@ -130,6 +130,33 @@ async function main() {
   fs.rmSync(tmp, { recursive: true, force: true });
 
   console.log(`  installed ${outBin}\n`);
+
+  // Agents are registered against a path that must outlive this package (an
+  // npm update replaces node_modules), so the binary that gets set up is
+  // the one in ~/.crag/bin, where every installer puts it.
+  if (process.env.CRAG_NO_INIT || process.env.CI || process.env.npm_config_global !== 'true') {
+    console.log('  next: crag init');
+    return;
+  }
+  const home = path.join(os.homedir(), '.crag', 'bin');
+  fs.mkdirSync(home, { recursive: true });
+  const stable = path.join(home, plat.bin);
+  if (fs.existsSync(stable)) {
+    // A running daemon holds the old file open: rename it aside, never
+    // overwrite it in place.
+    try {
+      fs.renameSync(stable, `${stable}.old-${Date.now()}`);
+    } catch (_) {
+      /* not running, or not ours to move: the copy below says so */
+    }
+  }
+  fs.copyFileSync(outBin, stable);
+  fs.chmodSync(stable, 0o755);
+  try {
+    execFileSync(stable, ['init'], { stdio: 'inherit' });
+  } catch (e) {
+    console.log(`  crag init did not finish (${e.message}); run: crag init`);
+  }
 }
 
 main().catch((e) => die(e.message));
