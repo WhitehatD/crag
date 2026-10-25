@@ -38,7 +38,7 @@ claim reaches your agent.
 |---|---|---|
 | **The agent reads** | "Config is in `config/app.toml`." | **CHANGED:** "Config is in `config/app.toml`." That file is gone: commit `a41f2c9` moved it to `etc/app.toml`. |
 | **What happens** | It edits a file that doesn't exist, or recreates it | It uses the right file and fixes the memory |
-| **You find out** | When something breaks | Never: the agent fixed it in the same turn |
+| **You find out** | When something breaks | Right away: the agent sees it in the same turn |
 
 A check reads something real, and never runs code:
 
@@ -83,7 +83,7 @@ Across **59 popular public repositories** (77,135 commits):
 - **25 times** an instruction file pointed at a path that no longer existed.
 - When someone eventually noticed, the broken line had sat there for a
   **median of 14 days**. One in ten went unnoticed for over two months.
-- **18 are still broken today.**
+- **18 still point at a missing path** at the latest commit (some may be on purpose, so they aren't counted as confirmed).
 - crag names every confirmed case **at the commit that broke it**.
 
 Try it on your own repositories: `crag bench path/to/repo`.
