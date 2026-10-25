@@ -13,10 +13,6 @@
   <img src="https://img.shields.io/badge/runs-100%25_on_your_machine-22D3EE.svg" alt="Runs locally">
 </p>
 
-<p align="center">
-  <img src="./assets/hero.svg" width="900" alt="crag sits between every AI agent you use and the real world: one shared memory, every fact checked against files, configs, git, servers, websites and the agent's own actions">
-</p>
-
 **crag gives every AI agent you use one long-term memory**: your projects,
 decisions, conventions, servers, where things live, what broke last
 time and how it was fixed. It carries across sessions, across projects and
@@ -27,10 +23,6 @@ check against the real world. Every time the fact is about to be used, crag
 re-runs that check, in milliseconds, and tells the agent whether it still
 holds, what changed, and what is there now. An agent with crag never acts on
 a memory that has silently gone wrong.
-
-<p align="center">
-  <img src="./assets/delivery.svg" width="900" alt="Before the agent answers, crag hands it three remembered facts, each checked moments ago: a file that moved and where to, a port that still answers, and a rule the previous session broke">
-</p>
 
 ## Why this changes what agents can do
 
