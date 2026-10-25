@@ -2040,13 +2040,46 @@ async fn first_prompt(
                         })).collect::<Vec<_>>(),
                     })
                 });
+            let unread = Store::open_readonly(&app.db)
+                .ok()
+                .map(|s| unread_instructions(s.conn(), &body))
+                .unwrap_or_default();
             Json(serde_json::json!({
                 "ok": true, "broken": broken, "handoff": handoff, "pending": pending,
+                "unread": unread,
             }))
             .into_response()
         }
         Err(e) => fail(e).into_response(),
     }
+}
+
+/// The instruction files of the repository a first prompt stands in that
+/// still have statements no `propose` has answered, each with how many: what
+/// the session is asked to check, so a file's lines are verified from the
+/// first session on, not only once an agent thinks of it.
+fn unread_instructions(
+    conn: &rusqlite::Connection,
+    body: &crate::arrival::FirstPrompt,
+) -> Vec<serde_json::Value> {
+    let (Some(project), Some(cwd)) = (body.projects.first(), body.cwd.as_deref()) else {
+        return Vec::new();
+    };
+    crag_core::instruction::scan(std::path::Path::new(cwd))
+        .iter()
+        .filter_map(|file| {
+            let unread = crag_core::instruction::unread_sections(conn, project, file);
+            let statements: usize = file
+                .sections
+                .iter()
+                .filter(|s| unread.contains(&s.hash))
+                .map(|s| s.statements.len())
+                .sum();
+            (statements > 0).then(|| {
+                serde_json::json!({ "project": project, "path": file.path, "statements": statements })
+            })
+        })
+        .collect()
 }
 
 /// The most never-shown facts asking for action one first prompt hands over.
@@ -4311,6 +4344,55 @@ mod tests {
 
     fn agents_md_fixture() -> &'static str {
         "# One\nthe file AGENTS.md contains \"# One\", one.txt exists, and NOTES.md says \"# Nowhere\"\n\n## Two\nmore"
+    }
+
+    #[tokio::test]
+    async fn a_first_prompt_names_the_instruction_statements_no_propose_answered() {
+        let ProposeBed {
+            app,
+            db,
+            section_hash,
+        } = propose_bed("first-unread", agents_md_fixture()).await;
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::write(repo.join("one.txt"), "x").unwrap();
+        let listed = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
+        let owed = |i: usize| {
+            listed["files"][0]["sections"][i]["statements"]
+                .as_array()
+                .unwrap()
+                .len() as u64
+        };
+        let first = |session: &str| {
+            serde_json::json!({
+                "session": session, "projects": ["widget"],
+                "cwd": crag_core::paths::slash(&repo),
+            })
+        };
+
+        let before = post(&app, "/first-prompt", first("s1")).await;
+        assert_eq!(before["unread"][0]["path"], "AGENTS.md", "{before}");
+        assert_eq!(
+            before["unread"][0]["statements"],
+            owed(0) + owed(1),
+            "{before}"
+        );
+
+        let check = serde_json::json!({
+            "claim": "one.txt exists", "kind": "path", "spec": { "path": "one.txt" }
+        });
+        let resp = post(
+            &app,
+            "/propose",
+            serde_json::json!({
+                "project": "widget", "path": "AGENTS.md", "section": section_hash,
+                "verdicts": [ { "statement": 0, "checks": [check] } ]
+            }),
+        )
+        .await;
+        assert!(resp["ok"].as_bool().unwrap(), "{resp}");
+
+        let after = post(&app, "/first-prompt", first("s2")).await;
+        assert_eq!(after["unread"][0]["statements"], owed(1), "{after}");
     }
 
     #[tokio::test]

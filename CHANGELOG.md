@@ -13,6 +13,13 @@ have run it.
 
 ### Latest
 
+- **Day one.** A repository crag has never seen is a project from its
+  first prompt, named after its directory (`my-shop`; `work-crag` when
+  another repository on this machine already holds `crag`). Before this, it
+  stayed nameless and nothing was delivered or checked in it. Each session's
+  first prompt also names the instruction files whose statements no
+  `propose` has answered, with the call that checks them, until they are
+  answered.
 - **The daemon runs at normal priority.** Task Scheduler starts a task
   below normal, and with every core busy (a build, other agents) a
   below-normal daemon answered a prompt's recall in up to 8.5 s, past the

@@ -167,9 +167,10 @@ fn try_standing(
     loop {
         // Which project this repository is, by matching its root — or, for a
         // linked worktree, its main checkout's root — against the device's
-        // known roots. An unregistered repository is still a repository —
-        // crag reconciles it and answers about it — it simply has no slug yet.
-        let project = project_among(&known, store, roots, &probe);
+        // known roots; a repository none is rooted at is named here
+        // ([`new_project`]).
+        let project = project_among(&known, store, roots, &probe)
+            .or_else(|| new_project(&known, store, roots, &probe));
         chain.push(RepoContext {
             root: probe.clone(),
             project,
@@ -285,6 +286,51 @@ fn project_among(
             .filter(|main| !same_dir(main, repo))
             .and_then(|main| rooted_at(&main))
     })
+}
+
+/// The project a repository no project is rooted at becomes: its directory's
+/// name (its main checkout's, for a linked worktree), as a slug. A known
+/// project of that name with no root on this device is this one, checked out
+/// here (a second machine, a moved directory); one rooted elsewhere here is
+/// another repository, and this one becomes the parent's name and its own.
+/// The first prompt records the session under it, which is what makes it
+/// known from then on: without this a repository crag had never seen stayed
+/// nameless, and nothing was ever delivered or checked in it.
+fn new_project(
+    known: &[String],
+    store: &Store,
+    roots: &DeviceRoots,
+    repo: &Path,
+) -> Option<String> {
+    let main = crag_core::identity::main_worktree(repo).unwrap_or_else(|| repo.to_path_buf());
+    let own = slug(&main.file_name()?.to_string_lossy())?;
+    let taken = |name: &str| {
+        known.iter().any(|k| k == name)
+            && roots
+                .resolve(store, name)
+                .is_some_and(|r| !same_dir(&r, &main))
+    };
+    if !taken(&own) {
+        return Some(own);
+    }
+    let parent = slug(&main.parent()?.file_name()?.to_string_lossy())?;
+    let both = format!("{parent}-{own}");
+    (!taken(&both)).then_some(both)
+}
+
+/// `name` lowercased, each run of characters other than ASCII letters and
+/// digits one `-`, none at either end; `None` when nothing is left.
+fn slug(name: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out.trim_end_matches('-').to_string();
+    (!out.is_empty()).then_some(out)
 }
 
 /// A harness payload: one JSON object. Anything else — nothing on stdin, text
@@ -780,6 +826,11 @@ fn is_first_prompt(store: &Store, here: &Standing) -> Result<bool> {
         .is_none())
 }
 
+/// What a first prompt opens with: the rules the previous session broke,
+/// where it left off, what asks for action unseen, and the instruction files
+/// nothing checks yet.
+type Opening = (Vec<Broken>, Option<Handoff>, Pending, Vec<Unread>);
+
 /// Tell the daemon a session's first prompt arrived: it records the session
 /// (and the conversation it resumes, when the payload says so) and answers
 /// the previous session's `session` checks, returning each trusted rule it
@@ -789,7 +840,7 @@ fn first_prompt_via_daemon(
     here: &Standing,
     caller: &crag_core::Session,
     incoming: &Incoming,
-) -> Asked<(Vec<Broken>, Option<Handoff>, Pending)> {
+) -> Asked<Opening> {
     let req = located(
         declared(to_daemon(&format!("{daemon_url}/first-prompt")), caller),
         here.root(),
@@ -806,6 +857,7 @@ fn first_prompt_via_daemon(
                 broken,
                 serde_json::from_value(v["handoff"].clone()).ok().flatten(),
                 serde_json::from_value(v["pending"].clone()).unwrap_or_default(),
+                serde_json::from_value(v["unread"].clone()).unwrap_or_default(),
             )),
             Err(_) => Asked::Failed("daemon reply not understood".into()),
         },
@@ -832,6 +884,40 @@ struct PendingFact {
     fact: String,
     #[serde(default)]
     claim: String,
+}
+
+/// An instruction file of the repository a first prompt stands in, with how
+/// many of its statements no `propose` has answered.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct Unread {
+    project: String,
+    path: String,
+    statements: usize,
+}
+
+/// The instruction files whose lines nothing checks yet, and the call that
+/// checks them, or nothing.
+fn unread_paragraph(files: &[Unread]) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = files
+        .iter()
+        .map(|f| {
+            format!(
+                "  {} ({}): propose(project=\"{}\", path=\"{}\")",
+                f.path,
+                plural(f.statements, "statement"),
+                f.project,
+                f.path
+            )
+        })
+        .collect();
+    Some(format!(
+        "Instruction files crag does not check yet. When this session has a moment, \
+         propose each, so every later session is told the moment a line stops holding:\n{}",
+        lines.join("\n")
+    ))
 }
 
 /// `Waiting on you since before this session: ...`, or nothing.
@@ -959,10 +1045,11 @@ fn prompt(
     // session exists and answers the one before it.
     let broken = if is_first_prompt(store, here)? {
         match first_prompt_via_daemon(daemon_url, here, caller, incoming).answered()? {
-            Some((broken, handoff, pending)) => {
+            Some((broken, handoff, pending, unread)) => {
                 let mut opening: Vec<String> = handoff.iter().map(handoff_paragraph).collect();
                 opening.extend(broken_paragraphs(&broken));
                 opening.extend(pending_paragraph(&pending));
+                opening.extend(unread_paragraph(&unread));
                 // Handed over: logged as delivered, so the next first prompt
                 // moves on to what is still unseen.
                 let shown: Vec<(i64, String)> = pending
@@ -2445,6 +2532,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_repository_crag_has_never_seen_is_named_after_its_directory() {
+        let db = never_answered_ledger("new-project");
+        let base = db.parent().unwrap();
+        git_repo(&base.join("work").join("My Shop"));
+        git_repo(&base.join("elsewhere").join("crag"));
+        git_repo(&base.join("other").join("crag"));
+        register_project(&db, "crag", &base.join("elsewhere").join("crag"));
+        let store = Store::open_readonly(&db).unwrap();
+        let roots = DeviceRoots::load(None);
+        let at = |dir: &Path| {
+            let incoming = Incoming {
+                session_id: Some("s".into()),
+                cwd: Some(dir.to_path_buf()),
+                ..Incoming::default()
+            };
+            standing(&incoming, &store, &roots).unwrap().chain[0]
+                .project
+                .clone()
+        };
+        assert_eq!(
+            at(&base.join("work").join("My Shop")).as_deref(),
+            Some("my-shop")
+        );
+        // Its own root keeps its name; another repository of the same name
+        // takes its parent's too.
+        assert_eq!(
+            at(&base.join("elsewhere").join("crag")).as_deref(),
+            Some("crag")
+        );
+        assert_eq!(
+            at(&base.join("other").join("crag")).as_deref(),
+            Some("other-crag")
+        );
+        assert_eq!(slug("--Ünïcode__x--").as_deref(), Some("n-code-x"));
+        assert_eq!(slug("..."), None);
+    }
+
     /// A git repository at `dir`, with one commit.
     pub(super) fn git_repo(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
@@ -3858,6 +3983,30 @@ Full notes: recall(source_id=11)
             memory_block(&hits, "anything at all", "2026-10-02 14:03", &[]),
             ""
         );
+    }
+
+    #[test]
+    fn a_first_prompt_asks_for_the_instruction_files_nothing_checks_yet() {
+        let files = vec![
+            Unread {
+                project: "shop".into(),
+                path: "AGENTS.md".into(),
+                statements: 14,
+            },
+            Unread {
+                project: "shop".into(),
+                path: "CLAUDE.md".into(),
+                statements: 1,
+            },
+        ];
+        assert_eq!(
+            unread_paragraph(&files).unwrap(),
+            "Instruction files crag does not check yet. When this session has a moment, \
+             propose each, so every later session is told the moment a line stops holding:\n  \
+             AGENTS.md (14 statements): propose(project=\"shop\", path=\"AGENTS.md\")\n  \
+             CLAUDE.md (1 statement): propose(project=\"shop\", path=\"CLAUDE.md\")"
+        );
+        assert!(unread_paragraph(&[]).is_none());
     }
 
     #[test]
