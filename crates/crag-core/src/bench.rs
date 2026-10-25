@@ -176,10 +176,24 @@ impl Commit {
 /// versions it reads. Nothing happens in a complete clone.
 fn prefetch(repo: &Path, blobs: &[&str]) {
     use std::io::Write;
-    let Some(remote) = crate::read::git::stdout(&["config", "extensions.partialclone"], repo)
-        .map(|r| r.trim().to_string())
-        .filter(|r| !r.is_empty())
-    else {
+    // The remote a partial clone fetches missing objects from: git marks it
+    // `remote.<name>.promisor` (older clones, `extensions.partialclone`).
+    let promisor = crate::read::git::stdout(
+        &["config", "--get-regexp", r"^remote\..*\.promisor$"],
+        repo,
+    )
+    .and_then(|out| {
+        out.lines()
+            .find(|l| l.ends_with(" true"))
+            .and_then(|l| l.split_whitespace().next())
+            .and_then(|k| k.strip_prefix("remote."))
+            .and_then(|k| k.strip_suffix(".promisor"))
+            .map(str::to_string)
+    })
+    .or_else(|| crate::read::git::stdout(&["config", "extensions.partialclone"], repo))
+    .map(|r| r.trim().to_string())
+    .filter(|r| !r.is_empty());
+    let Some(remote) = promisor else {
         return;
     };
     let check = std::process::Command::new("git")
