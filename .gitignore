@@ -19,8 +19,8 @@ assets/*
 !assets/logo-dark.svg
 !assets/logo-mark.svg
 !assets/logo-avatar.svg
-!assets/demo-session.svg
-!assets/how-it-works.svg
+!assets/hero.svg
+!assets/delivery.svg
 
 # Design notes, research and the study corpus live outside this repository.
 docs/
