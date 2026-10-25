@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 -1 19 13" width="304" height="208" shape-rendering="crispEdges" role="img" aria-label="crag">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 -1 25 16" width="350" height="224" shape-rendering="crispEdges" role="img" aria-label="crag">
 <title>crag</title>
-<!-- An 8-bit crab, claws raised level: one holds what the memory says, the other what the code shows, side by side. -->
-<path fill="#F2555A" d="M1 0h2v1h-2zM4 0h1v1h-1zM12 0h1v1h-1zM14 0h2v1h-2zM1 1h4v1h-4zM12 1h4v1h-4zM2 2h2v1h-2zM13 2h2v1h-2zM3 3h1v1h-1zM13 3h1v1h-1zM3 4h1v1h-1zM6 4h1v1h-1zM10 4h1v1h-1zM13 4h1v1h-1zM3 5h11v1h-11zM2 6h4v1h-4zM7 6h3v1h-3zM11 6h4v1h-4zM1 7h15v1h-15zM0 8h1v1h-1zM2 8h13v1h-13zM16 8h1v1h-1zM0 9h1v1h-1zM2 9h1v1h-1zM4 9h1v1h-1zM12 9h1v1h-1zM14 9h1v1h-1zM16 9h1v1h-1zM2 10h1v1h-1zM4 10h1v1h-1zM12 10h1v1h-1zM14 10h1v1h-1z"/>
+<!-- An 8-bit crab with both claws raised level: what the memory says in one, what the code shows in the other. -->
+<path fill="#F2555A" d="M0 0h2v1h-2zM3 0h2v1h-2zM18 0h2v1h-2zM21 0h2v1h-2zM0 1h2v1h-2zM3 1h2v1h-2zM18 1h2v1h-2zM21 1h2v1h-2zM0 2h5v1h-5zM7 2h2v1h-2zM14 2h2v1h-2zM18 2h5v1h-5zM0 3h5v1h-5zM7 3h2v1h-2zM14 3h2v1h-2zM18 3h5v1h-5zM1 4h3v1h-3zM8 4h1v1h-1zM14 4h1v1h-1zM19 4h3v1h-3zM2 5h2v1h-2zM8 5h1v1h-1zM14 5h1v1h-1zM19 5h2v1h-2zM2 6h2v1h-2zM6 6h11v1h-11zM19 6h2v1h-2zM3 7h17v1h-17zM4 8h15v1h-15zM4 9h4v1h-4zM9 9h5v1h-5zM15 9h4v1h-4zM4 10h5v1h-5zM14 10h5v1h-5zM5 11h13v1h-13zM3 12h1v1h-1zM5 12h1v1h-1zM7 12h1v1h-1zM15 12h1v1h-1zM17 12h1v1h-1zM19 12h1v1h-1zM2 13h1v1h-1zM4 13h1v1h-1zM6 13h1v1h-1zM16 13h1v1h-1zM18 13h1v1h-1zM20 13h1v1h-1z"/>
 </svg>
