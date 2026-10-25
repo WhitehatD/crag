@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" role="img" aria-label="crag inside a Claude Code session">
+<title>crag inside a Claude Code session</title>
+<style>
+ text{font-family:'JetBrains Mono','Cascadia Code','SF Mono',Menlo,Consolas,monospace;font-size:14.5px}
+ .d{fill:#8b949e}.w{fill:#e6edf3}.c{fill:#22d3ee;font-weight:700}.r{fill:#f0883e;font-weight:700}.g{fill:#3fb950;font-weight:700}.b{font-weight:700}
+</style>
+<rect width="920" height="560" rx="14" fill="#0d1117"/>
+<rect width="920" height="40" rx="14" fill="#161b22"/><rect y="26" width="920" height="14" fill="#161b22"/>
+<circle cx="24" cy="20" r="6" fill="#ff5f57"/><circle cx="44" cy="20" r="6" fill="#febc2e"/><circle cx="64" cy="20" r="6" fill="#28c840"/>
+<text x="460" y="25" text-anchor="middle" class="d">Claude Code · ~/shop-api</text>
+<text x="28" y="80" class="w"><tspan class="b">&gt;</tspan> the payments API keeps timing out, fix the retry logic</text>
+<rect x="28" y="102" width="864" height="196" rx="8" fill="#0b2a33" stroke="#155e75"/>
+<text x="48" y="130" class="c">crag · checked just now, before Claude reads its memory</text>
+<text x="48" y="164"><tspan class="r">CHANGED </tspan><tspan class="w">"Retry logic lives in src/net/retry.rs."</tspan><tspan class="d">  saved 3 weeks ago</tspan></text>
+<text x="48" y="188" class="d">         That file is gone. Commit a41f2c9 "split the net layer"</text>
+<text x="48" y="210" class="d">         moved it to src/transport/retry.rs.</text>
+<text x="48" y="244"><tspan class="g">HOLDS   </tspan><tspan class="w">"The payments API runs on port 8443."</tspan></text>
+<text x="48" y="268" class="d">         Port 8443 answers.</text>
+<text x="28" y="336"><tspan class="w b">●</tspan><tspan class="w"> My notes say retry logic is in src/net/retry.rs, but crag shows it</tspan></text>
+<text x="28" y="360" class="w">  moved to src/transport/retry.rs. I'll work there and fix the note.</text>
+<text x="28" y="400"><tspan class="d">  ⎿ </tspan><tspan class="w">Edit </tspan><tspan class="w b">src/transport/retry.rs</tspan><tspan class="d">  (timeout 5s → 15s, backoff added)</tspan></text>
+<text x="28" y="430"><tspan class="d">  ⎿ </tspan><tspan class="w">crag · save </tspan><tspan class="d">note updated, new check: src/transport/retry.rs exists</tspan></text>
+<text x="28" y="476"><tspan class="w b">●</tspan><tspan class="w"> Fixed. Requests now retry 3 times with backoff, and my memory</tspan></text>
+<text x="28" y="500" class="w">  points at the right file for next time.</text>
+<text x="28" y="538" class="d">Without crag, Claude would have recreated src/net/retry.rs from the stale note.</text>
+</svg>

@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 300" role="img" aria-label="How crag works">
+<title>How crag works</title>
+<style>
+ text{font-family:Inter,'Segoe UI',system-ui,-apple-system,Helvetica,Arial,sans-serif}
+ .n{font-size:13px;font-weight:700;fill:#0891B2;letter-spacing:1px}.h{font-size:19px;font-weight:700;fill:#0f172a}.p{font-size:14px;fill:#475569}.m{font-family:'JetBrains Mono',Consolas,monospace;font-size:12.5px}
+</style>
+<rect width="920" height="300" rx="16" fill="#f8fafc"/>
+<g transform="translate(24 24)">
+ <rect width="272" height="252" rx="12" fill="#fff" stroke="#e2e8f0"/>
+ <text x="22" y="36" class="n">1 · REMEMBER</text>
+ <text x="22" y="66" class="h">Your agent saves a fact</text>
+ <text x="22" y="92" class="p">…and attaches a check on</text>
+ <text x="22" y="112" class="p">what the fact names.</text>
+ <rect x="22" y="140" width="228" height="86" rx="8" fill="#f1f5f9"/>
+ <text x="34" y="166" class="m" fill="#0f172a">"API runs on port 8443"</text>
+ <text x="34" y="194" class="m" fill="#0891B2">check: port 8443 open</text>
+</g>
+<g transform="translate(324 24)">
+ <rect width="272" height="252" rx="12" fill="#fff" stroke="#e2e8f0"/>
+ <text x="22" y="36" class="n">2 · RE-CHECK</text>
+ <text x="22" y="66" class="h">crag looks again</text>
+ <text x="22" y="92" class="p">whenever the fact is about to</text>
+ <text x="22" y="112" class="p">matter: files, servers, sites.</text>
+ <rect x="22" y="140" width="228" height="86" rx="8" fill="#f1f5f9"/>
+ <text x="34" y="166" class="m" fill="#0f172a">files · configs · git</text>
+ <text x="34" y="194" class="m" fill="#0f172a">ports · URLs · rules</text>
+</g>
+<g transform="translate(624 24)">
+ <rect width="272" height="252" rx="12" fill="#fff" stroke="#e2e8f0"/>
+ <text x="22" y="36" class="n">3 · ACT ON THE TRUTH</text>
+ <text x="22" y="66" class="h">Your agent sees what's real</text>
+ <text x="22" y="92" class="p">Still true, or changed and</text>
+ <text x="22" y="112" class="p">what's there now. It fixes both.</text>
+ <rect x="22" y="140" width="228" height="86" rx="8" fill="#f1f5f9"/>
+ <text x="34" y="166" class="m" fill="#16a34a" font-weight="700">HOLDS   port 8443 answers</text>
+ <text x="34" y="194" class="m" fill="#ea580c" font-weight="700">CHANGED file moved → new path</text>
+</g>
+<path d="M302 150h16m-6-6 6 6-6 6M602 150h16m-6-6 6 6-6 6" stroke="#94a3b8" stroke-width="2" fill="none"/>
+</svg>

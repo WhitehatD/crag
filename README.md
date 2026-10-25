@@ -1,14 +1,14 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-dark.svg">
-    <img src="./assets/logo.svg" width="340" alt="crag">
+    <img src="./assets/logo.svg" width="320" alt="crag">
   </picture>
 </p>
 
-<h3 align="center">Memory for AI agents that checks itself against the real world before every use.</h3>
+<h3 align="center">Your AI agent's memory, fact-checked before every use.</h3>
 
 <p align="center">
-  Hooks for Claude Code · Codex · Cursor · Copilot CLI · Gemini CLI · Grok Build, and any agent that speaks MCP
+  Works with Claude Code · Codex · Cursor · Copilot · Gemini CLI · any MCP agent
 </p>
 
 <p align="center">
@@ -17,164 +17,118 @@
   <img src="https://img.shields.io/badge/runs-100%25_on_your_machine-brightgreen.svg" alt="Runs locally">
 </p>
 
----
+<p align="center">
+  <img src="./assets/demo-session.svg" width="860" alt="crag in a Claude Code session: a remembered file location has changed, crag shows where it moved, and Claude works in the right file and fixes its memory">
+</p>
 
-## The problem
+## AI agents remember things that stop being true
 
-Your agent remembers things: in `AGENTS.md`, in `CLAUDE.md`, in its memory
-tool. *"Config is in `config/app.toml`." "The API runs on port 8080."
-"The staging site is at staging.example.com." "Never write to the
-production database."*
+Your agent keeps notes: where the config lives, which port the API runs on,
+the staging URL, the rules of the project. Then a file moves, a server is
+migrated, a site goes down. The notes don't change. The agent trusts them
+anyway, and confidently does the wrong thing.
 
-Then the world changes: a file moves, a server is migrated, a site goes
-down, a rule is broken. Nobody updates the memory. The agent reads the old
-sentence, believes it, and acts on something that is no longer true. Every
-memory tool works like this: it stores text and hands it back.
+**crag fixes that.** Every fact your agent remembers carries a small check.
+Before the fact reaches the agent, crag runs the check. The agent sees what
+is still true, what changed, and what is there now.
 
-## What crag does
+<p align="center">
+  <img src="./assets/how-it-works.svg" width="860" alt="1. Your agent saves a fact with a check. 2. crag re-checks it whenever it is about to matter. 3. Your agent sees what is real and fixes the code and its memory.">
+</p>
 
-crag attaches a **check** to every claim, and re-runs the check before the
-claim reaches your agent.
+## What it means for you
 
-| | Without crag | With crag |
+- **No more stale instructions.** Your agent never acts on a file, port or
+  URL that is no longer there without being told.
+- **Memory that repairs itself.** When something changed, the agent updates
+  its own notes in the same turn.
+- **Rules that hold.** "Never touch production" is checked against what the
+  agent actually did.
+- **Nothing to operate.** You install it once. Your agent does the rest.
+- **Private.** One small program and one file on your machine. No cloud, no
+  account, no telemetry.
+
+## What crag can check
+
+Anything a fact names that a computer can look at:
+
+| | example fact | what crag checks |
 |---|---|---|
-| **The agent reads** | "Config is in `config/app.toml`." | **CHANGED:** "Config is in `config/app.toml`." That file is gone: commit `a41f2c9` moved it to `etc/app.toml`. |
-| **What happens** | It edits a file that doesn't exist, or recreates it | It uses the right file and fixes the memory |
-| **You find out** | When something breaks | Right away: the agent sees it in the same turn |
+| 📄 Files | "Config is in `config/app.toml`" | the file exists, and holds what it should |
+| ⚙️ Settings | "Debug is off in production" | the key's value in the config file |
+| 🌐 Services | "The API runs on port 8443" | the port answers |
+| 🔗 Websites | "Docs are at docs.example.com" | the page loads |
+| 🕓 History | "The login fix shipped in a41f2c9" | the commit exists |
+| 🛡️ Rules | "Never run `rm -rf`" | the agent's own actions |
+| 💬 Judgement | "Is this still the plan?" | asks the agent again when things change |
 
-If a claim names something a machine can look at, crag checks it. A check
-reads, and never runs anything:
+Facts nothing can check (preferences, opinions, past events) are kept, and
+clearly marked as unchecked.
 
-- **files anywhere on the machine**: one exists, or contains a line
-- **settings**: a key in a JSON, TOML, YAML, INI or `.env` file has a value
-- **history**: a commit is in a repository
-- **services**: a port is open, a URL answers with what it should
-- **behaviour**: a rule about what the agent did, read from its tool log
-- **judgement**: a question only the agent can answer ("is this still the
-  plan?"), asked again when what it depends on changes
+## How often memory goes wrong
 
-A claim nothing can look at (a preference, an opinion, a past event) is
-kept as context and marked unchecked, never presented as verified.
+We replayed the full history of **59 popular open-source projects**
+(77,135 commits) with `crag bench`:
 
-Every claim then comes back with one of five labels: **HOLDS**, **CHANGED**,
-**VIOLATED**, **ANSWER** (only the agent can tell) or **UNKNOWN**, together
-with what crag actually saw.
+- Their agent instruction files pointed at a **missing file or folder 25 times**.
+- When someone finally noticed, it had been wrong for a **median of 2 weeks**,
+  and for **over 2 months** one time in ten.
+- crag flags each one **the moment it breaks**.
 
-## It runs itself
-
-You don't operate crag. Your agent does:
-
-1. **The agent saves** a note, with checks on the things it names.
-2. **crag re-checks** them whenever they're about to matter: when your prompt
-   is about that note, or the moment the agent touches a file a check reads.
-3. **The agent sees** the claim next to what crag just saw. If they differ,
-   it fixes the thing or the memory right there.
-
-Your instruction files get the same treatment. crag checks every line of
-`AGENTS.md` and writes the result into the file itself:
-
-```markdown
-<!-- crag:status -->
-crag · 15 rules · 15 hold · 0 changed · 0 violated · checked 2026-10-23T21:20 · HEAD 22b5163
-<!-- crag:end -->
-```
-
-In CI, `crag check` fails a pull request that breaks a rule your
-instruction files state.
-
-## How often memory goes stale
-
-`crag bench` replays a repository's git history and finds every time an
-instruction file kept pointing at a file that had been deleted or moved.
-Across **59 popular public repositories** (77,135 commits):
-
-- **25 times** an instruction file pointed at a path that no longer existed.
-- When someone eventually noticed, the broken line had sat there for a
-  **median of 14 days**. One in ten went unnoticed for over two months.
-- **18 still point at a missing path** at the latest commit (some may be on purpose, so they aren't counted as confirmed).
-- crag names every confirmed case **at the commit that broke it**.
-
-Try it on your own repositories: `crag bench path/to/repo`.
-
-## At scale
-
-On the author's machine, crag manages **3,915 notes** with **2,899 live
-checks** across 25 projects: code, servers, websites, research and a job
-search. 443 of those checks read files outside any repository, 236 check a
-live server or site. It re-checks them in **~60 ms** after a tool
-call. It's one Rust binary and one local SQLite file. There's no cloud
-service, no API key and no telemetry.
+Run it on your own projects: `crag bench path/to/repo`.
 
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/WhitehatD/crag/master/install.sh | sh   # macOS / Linux
-irm https://raw.githubusercontent.com/WhitehatD/crag/master/install.ps1 | iex        # Windows
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/WhitehatD/crag/master/install.sh | sh
+
+# Windows
+irm https://raw.githubusercontent.com/WhitehatD/crag/master/install.ps1 | iex
 ```
 
-Then, once:
+Then run once:
 
 ```bash
-crag daemon --db ~/.crag/engine.db   # keep it running (it's the memory)
-crag init                            # wires up every agent it finds on this machine
+crag daemon --db ~/.crag/engine.db   # crag's memory, keep it running
+crag init                            # connects every AI agent on this machine
 ```
 
-Start a session in your agent. That's all. `crag status` shows what it's
-doing.
+Open your agent and work as usual. `crag status` shows what crag is doing.
+
+## In real use
+
+On the author's machine crag holds **3,915 notes** with **2,899 checks**
+across 25 projects (apps, servers, websites, research), and re-checks them in
+about **60 ms** after each step the agent takes.
 
 <details>
-<summary><b>The five tools your agent gets</b></summary>
+<summary><b>For developers: tools, labels, commands</b></summary>
 
-| tool | what it does |
-|---|---|
-| `save` | Write a note with checks. Each check runs at once; one that fails is named with its fix. |
-| `recall` | Search memory. Every result comes back re-checked, with what crag saw just now. |
-| `propose` | Turn an instruction file into checks, one per statement. |
-| `report` | Answer a question only the agent can answer (`judged` checks). |
-| `retire` | Stop checking something. Its history stays. |
+<br>
 
-</details>
+**The five tools your agent gets (MCP):** `save` a note with checks ·
+`recall` notes, re-checked · `propose` checks for an instruction file such as
+`AGENTS.md` · `report` an answer only the agent can give · `retire` a check.
 
-<details>
-<summary><b>The five labels</b></summary>
+**The five labels:** `HOLDS` still true · `CHANGED` no longer as remembered,
+with what is there now · `VIOLATED` a rule was broken · `ANSWER` the agent
+needs to answer · `UNKNOWN` crag can't tell from here, and says why.
 
-| label | means |
-|---|---|
-| `HOLDS` | what the claim names is there, as it says |
-| `CHANGED` | it's no longer as it says; what's there now is shown |
-| `VIOLATED` | what the claim forbids is there, or a session broke the rule |
-| `ANSWER` | only the agent can tell, and the answer is missing or due again |
-| `UNKNOWN` | crag can't tell from here, and says why |
-
-crag reports what it saw. It never decides that a claim is false.
-
-</details>
-
-<details>
-<summary><b>Commands</b></summary>
+**Instruction files check themselves.** crag checks every line of
+`AGENTS.md` or `CLAUDE.md` and writes the result into the file. In CI,
+`crag check` fails a pull request that breaks a rule.
 
 ```text
-crag init                     attach crag to this machine (safe to re-run)
-crag uninstall                detach it; the memory is kept
-crag daemon --db <path>       the memory process, on 127.0.0.1 only
-crag status                   what crag holds and how it's doing
-crag pending                  every claim that needs action
-crag check [--root <dir>]     check the repository's rules, for CI
-crag scan  [--root <dir>]     check what the instruction files name, no agent needed
-crag bench <repo>...          replay history for stale instructions
-crag connect <harness>        print the config for one agent, to paste by hand
+crag init | uninstall          connect or disconnect your agents
+crag daemon --db <path>        crag's memory, on 127.0.0.1 only
+crag status | pending          what crag holds, and what needs action
+crag check | scan              check a repository's rules, for CI or by hand
+crag bench <repo>...           replay history for stale instructions
 ```
 
-</details>
-
-<details>
-<summary><b>How it's built</b></summary>
-
-One Cargo workspace with two crates: `crag-core` (the ledger, the readers and
-the labels) and `crag` (one binary: the memory process, the MCP bridge, the
-hooks and the CLI). One SQLite file, written only by the memory process, on
-`127.0.0.1`. Search ranks by words, and by meaning with a local embedding
-model. The gate every commit passes is in [`CONTRIBUTING.md`](./CONTRIBUTING.md).
+**How it's built:** one Rust binary and one SQLite file. Search ranks by
+words and by meaning with a local model. See [`CONTRIBUTING.md`](./CONTRIBUTING.md).
 
 </details>
 
