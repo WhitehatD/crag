@@ -364,12 +364,34 @@ async fn catch_panic(
 /// loaded from (or fetched into) that directory in the background, and every
 /// ledger source without a vector is embedded after it; requests are served
 /// from the first moment either way.
+/// Run at normal priority, whatever started the daemon. Task Scheduler
+/// starts a task below normal, and on a machine whose every core is busy (a
+/// build, other agents) a below-normal daemon answered a prompt's recall in
+/// up to 8.5 s, past the hook's wait, where at normal it answered in 0.3 s.
+#[cfg(windows)]
+fn normal_priority() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetPriorityClass(process: *mut std::ffi::c_void, class: u32) -> i32;
+    }
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    // SAFETY: the pseudo-handle of this process, which is always valid.
+    if unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) } == 0 {
+        eprintln!("crag: could not run at normal priority");
+    }
+}
+
+#[cfg(not(windows))]
+fn normal_priority() {}
+
 pub fn serve(
     db: PathBuf,
     roots: Option<PathBuf>,
     port: u16,
     models: Option<PathBuf>,
 ) -> Result<()> {
+    normal_priority();
     let mut engine = engine(db, roots)?;
     Arc::get_mut(&mut engine)
         .expect("a fresh engine has one owner")

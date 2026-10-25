@@ -19,7 +19,7 @@ use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "\
-crag: the governance engine for coding agents
+crag: the memory layer for AI agents, checked before every use
 
 USAGE:
     crag init      [--db <path>] [--no-service]

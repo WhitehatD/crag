@@ -1,6 +1,6 @@
 [package]
 name = "crag"
-description = "The governance engine for coding agents — one binary that attaches to the device."
+description = "The memory layer for AI agents: one long-term memory every agent shares, checked against the real world before every use."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

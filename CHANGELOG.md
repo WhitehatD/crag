@@ -5,8 +5,19 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased: crag 1.0
+## [1.0.0-alpha.1] - Unreleased
 
+The first release of crag as one Rust binary. A prerelease: the loop runs
+end to end on its author's machine; `1.0.0` follows once outside users
+have run it.
+
+### Latest
+
+- **The daemon runs at normal priority.** Task Scheduler starts a task
+  below normal, and with every core busy (a build, other agents) a
+  below-normal daemon answered a prompt's recall in up to 8.5 s, past the
+  hook's wait, where at normal it answered in 0.3 s. The daemon raises
+  itself at start, and the task `crag init` registers asks for normal.
 - **`crag bench <repo>...`** replays a repository's history and counts how
   often its instruction files went on naming a path that was gone: begun
   when the path was removed under the line (or the line was written about a
@@ -96,13 +107,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A history note (superseded, or naming tools that no longer exist) is never
   put in the prompt block. It is still found by `recall`.
 
-## [25.0.0] - Unreleased
+### The product
 
 crag is one Rust binary. It keeps, beside every claim an agent can check
 (a line of an instruction file, or a note the agent saved), the answer to
 whether it still holds, and writes that answer where the agent reads it.
 
-### What it is
+#### What it is
 - **One binary, six commands.** `crag init`, `uninstall`, `daemon`, `mcp`,
   `hook`, `check`. Everything else goes through the agent.
 - **Five tools.** `save`, `recall`, `propose`, `report`, `retire`, over a
@@ -146,7 +157,7 @@ whether it still holds, and writes that answer where the agent reads it.
 - **Harnesses.** Claude Code, Codex and Cursor, declared once each and
   watched for drift.
 
-### Since the entry above
+#### Since the entry above
 - **One recall per prompt, however many projects are in scope.** The prompt
   hook used to recall once per project, in series: standing in a workspace
   directory above nine registered repositories cost nine daemon calls and
@@ -325,7 +336,7 @@ as it was written.
   removes APIs the stdio server relies on; an unpinned install would break
   the server on the next major.
 
-## [1.0.0-alpha.1] - 2026-07-19
+## JS CLI 1.0.0-alpha.1 (never tagged or published) - 2026-07-19
 
 First complete-loop prerelease. This is a SemVer prerelease, not GA, see
 "GA criteria" below for what still has to happen before `1.0.0` ships.

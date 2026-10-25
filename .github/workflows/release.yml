@@ -5,7 +5,7 @@ name: Release
 # fit an ecosystem where every push is a patch; a single native binary is a
 # deliberate artifact, so this triggers on a human-pushed tag, not on push.
 #
-# Trigger: `git tag v25.0.0 && git push origin v25.0.0` (or workflow_dispatch
+# Trigger: `git tag v1.0.0-alpha.1 && git push origin v1.0.0-alpha.1` (or workflow_dispatch
 # with an explicit tag, for a re-run).
 #
 # Four native targets — no cross-compilation toolchain, each build runs on

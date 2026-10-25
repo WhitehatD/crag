@@ -82,6 +82,7 @@ pub fn windows_task_xml(exe: &str, db: &Path, user: &str) -> String {
          \x20   <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
          \x20   <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
          \x20   <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n\
+         \x20   <Priority>5</Priority>\n\
          \x20   <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>\n\
          \x20 </Settings>\n\
          \x20 <Actions Context=\"Author\"><Exec><Command>conhost.exe</Command>\
@@ -267,6 +268,7 @@ mod tests {
             "{task}"
         );
         assert!(task.contains("<LogonTrigger>"), "{task}");
+        assert!(task.contains("<Priority>5</Priority>"), "{task}");
         assert_eq!(&utf16("a")[..], &[0xFF, 0xFE, b'a', 0][..]);
     }
 }
