@@ -174,6 +174,10 @@ pub struct Dialect {
     /// that is not known: a partial log would make every `never` rule hold
     /// over the calls it happened to miss, so such a harness logs nothing.
     pub arguments_at: &'static [&'static str],
+    /// Where a post-tool payload carries what the tool returned, which is
+    /// what the observation stream keeps. EMPTY where that is not known: the
+    /// call is then observed by its subject alone.
+    pub response_at: &'static [&'static str],
     /// Where a payload says why the session started (`startup`, `resume`,
     /// `clear`, `compact`), for a harness whose prompt payload carries it. A
     /// `resume` is when a harness may hand one conversation a second id (the
@@ -255,6 +259,7 @@ impl Harness {
                 // arguments are the `tool_input` object itself.
                 command_at: &["tool_input.command"],
                 arguments_at: &["tool_input"],
+                response_at: &["tool_response"],
                 start_source_at: &["source"],
                 // The fallback: recognised by having none of the others'
                 // distinguishing fields, never by a field of its own.
@@ -310,6 +315,7 @@ impl Harness {
                 // so the tool log is whole.
                 command_at: &["tool_input.command"],
                 arguments_at: &["tool_input"],
+                response_at: &["tool_response"],
                 start_source_at: &["source"],
                 detect_by: &["turn_id"],
             },
@@ -356,6 +362,7 @@ impl Harness {
                 // reads — so it is not a tool log.
                 command_at: &[],
                 arguments_at: &[],
+                response_at: &[],
                 start_source_at: &[],
                 detect_by: &["workspace_roots", "conversation_id"],
             },
@@ -401,6 +408,7 @@ impl Harness {
                 project_at: &[],
                 command_at: &["toolInput.command"],
                 arguments_at: &["toolInput"],
+                response_at: &[],
                 start_source_at: &[],
                 // Claude Code sends `hook_event_name`; only Grok sends the
                 // camelCase one, carrying its own snake_case event name.
@@ -445,6 +453,7 @@ impl Harness {
                 // An `apply_patch` call's `toolArgs` is the patch text itself.
                 command_at: &["toolArgs.command", "toolArgs"],
                 arguments_at: &["toolArgs"],
+                response_at: &[],
                 start_source_at: &[],
                 detect_by: &["toolArgs"],
             },
@@ -484,6 +493,8 @@ impl Harness {
                 project_at: &["tool_input.project"],
                 command_at: &["tool_input.command"],
                 arguments_at: &["tool_input"],
+                // `failed_at` already reads `tool_response.error`.
+                response_at: &["tool_response"],
                 start_source_at: &[],
                 detect_by: &[],
             },
@@ -615,6 +626,9 @@ pub struct Incoming {
     /// Whether the call failed: `Some` only for a harness that says
     /// ([`Dialect::failed_at`]).
     pub failed: Option<bool>,
+    /// What the tool returned, as text ([`response_text`]). `None` where the
+    /// harness does not say.
+    pub response: Option<String>,
 }
 
 /// One tool call as the tool log records it.
@@ -756,7 +770,30 @@ pub fn normalize(harness: Harness, v: &Value) -> Incoming {
         command: first(v, d.command_at).filter(|_| patched.is_none()),
         start_source: first(v, d.start_source_at),
         failed,
+        response: d
+            .response_at
+            .iter()
+            .find_map(|f| raw_at(v, f))
+            .map(response_text)
+            .filter(|t| !t.trim().is_empty()),
     }
+}
+
+/// A tool result as text: a string as it is, anything else as every string
+/// inside it, depth first, one per line. A file read is its content and a
+/// shell call its output, without the JSON around them.
+pub fn response_text(v: &Value) -> String {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) if !s.trim().is_empty() => out.push(s.clone()),
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(v, &mut out);
+    out.join("\n")
 }
 
 /// Codex's file-editing tool. Its `tool_input.command` is the patch text,
@@ -1598,6 +1635,7 @@ mod tests {
                 d.tool_at,
                 d.command_at,
                 d.arguments_at,
+                d.response_at,
                 d.start_source_at,
             ];
             for field in all.iter().flat_map(|g| g.iter()) {
@@ -2660,5 +2698,43 @@ inherit = "core"
         assert!(Harness::ClaudeCode.is_present(&home));
         assert!(!Harness::Cursor.is_present(&home));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_tool_result_is_read_as_the_text_inside_it() {
+        // Claude Code's Read returns an object holding the file; Bash returns
+        // stdout and stderr. What is kept is the text, not the JSON around it.
+        let payload = serde_json::json!({
+            "session_id": "s", "cwd": "/repo", "hook_event_name": "PostToolUse",
+            "tool_name": "Bash", "tool_input": { "command": "date" },
+            "tool_response": { "stdout": "deadline 7 Dec", "stderr": "", "interrupted": false }
+        });
+        let got = normalize(Harness::ClaudeCode, &payload);
+        assert_eq!(got.response.as_deref(), Some("deadline 7 Dec"));
+
+        let read = serde_json::json!({
+            "session_id": "s", "cwd": "/repo", "tool_name": "Read",
+            "tool_input": { "file_path": "/repo/a.md" },
+            "tool_response": { "type": "text", "file": { "filePath": "/repo/a.md", "content": "line one\nline two" } }
+        });
+        let text = normalize(Harness::ClaudeCode, &read).response.unwrap();
+        assert!(text.contains("line one\nline two"), "{text}");
+
+        // A plain string result is kept as it is.
+        let plain =
+            serde_json::json!({ "cwd": "/repo", "tool_name": "X", "tool_response": "done" });
+        assert_eq!(
+            normalize(Harness::ClaudeCode, &plain).response.as_deref(),
+            Some("done")
+        );
+    }
+
+    #[test]
+    fn a_harness_that_does_not_declare_where_results_ride_reads_none() {
+        let payload = serde_json::json!({
+            "toolName": "edit", "toolArgs": { "path": "/repo/a" }, "cwd": "/repo",
+            "tool_response": "should not be read"
+        });
+        assert_eq!(normalize(Harness::Copilot, &payload).response, None);
     }
 }

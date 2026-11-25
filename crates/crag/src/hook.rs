@@ -590,7 +590,18 @@ fn try_run(
     let store = Store::open_readonly(db)?;
     let roots = DeviceRoots::load(roots_override.or_else(|| roots_file(db)).as_deref());
 
-    let Some(here) = try_standing(&incoming, &store, &roots)? else {
+    let standing = try_standing(&incoming, &store, &roots)?;
+    // Before anything can decline: a folder outside every repository is
+    // still a folder the operator worked in, and what was seen there is
+    // kept. Never at the cost of the hook's own reply.
+    let project = standing
+        .as_ref()
+        .and_then(|h| h.projects().first().map(|p| p.to_string()));
+    if let Some(o) = observation_of(harness, event, &incoming, project) {
+        observe_via_daemon(daemon_url, &o);
+    }
+
+    let Some(here) = standing else {
         // Not in a repository. Nothing to say, and saying so would be noise.
         return Ok(String::new());
     };
@@ -962,6 +973,49 @@ struct Handoff {
     opens: String,
 }
 
+/// Where the last session in the folder the agent stands in stopped, as one
+/// paragraph, for a session that has seen nothing yet but this prompt.
+fn left_off_here(store: &Store, here: &Standing) -> Option<String> {
+    // A session the harness gave no id cannot be told from the last one, and
+    // would be told where it left off on every prompt.
+    if !here.identified() {
+        return None;
+    }
+    let folder = crag_core::paths::slash(here.root());
+    let left =
+        crag_core::observe::left_off(store.conn(), &folder, Some(&here.session_id)).ok()??;
+    Some(left_off_paragraph(&left))
+}
+
+/// ```text
+/// Where work here stopped (claude-code, last seen 2026-11-25 21:58):
+///   The operator's last words: "restart and then continue"
+///   Last done: Edit crates/crag-core/src/observe.rs; Bash cargo test
+/// ```
+fn left_off_paragraph(left: &crag_core::observe::LeftOff) -> String {
+    let who = left.harness.as_deref().unwrap_or("a session");
+    let mut out = format!(
+        "Where work here stopped ({who}, last seen {}):",
+        crag_core::clock::local_minute(&left.last_seen_at)
+    );
+    if !left.said.is_empty() {
+        let said: Vec<String> = left.said.iter().map(|t| format!("\"{t}\"")).collect();
+        out.push_str(&format!(
+            "
+  The operator's last words: {}",
+            said.join(" / ")
+        ));
+    }
+    if !left.did.is_empty() {
+        out.push_str(&format!(
+            "
+  Last done: {}",
+            left.did.join("; ")
+        ));
+    }
+    out
+}
+
 /// `Where the last session left off (#5422, 2026-10-18): ...`, the paragraph
 /// a session's first prompt opens with.
 fn handoff_paragraph(h: &Handoff) -> String {
@@ -1043,10 +1097,19 @@ fn prompt(
 ) -> Result<String> {
     // a session's first prompt is where the daemon learns the
     // session exists and answers the one before it.
-    let broken = if is_first_prompt(store, here)? {
+    // Where the last session in this folder stopped, read from what it saw:
+    // it was closed, not ended, so nothing it wrote is waited for.
+    let left = left_off_here(store, here);
+    let mut broken = if is_first_prompt(store, here)? {
         match first_prompt_via_daemon(daemon_url, here, caller, incoming).answered()? {
             Some((broken, handoff, pending, unread)) => {
-                let mut opening: Vec<String> = handoff.iter().map(handoff_paragraph).collect();
+                // A saved handoff only where the record has nothing: it says
+                // what one session chose to write, the record what happened.
+                let mut opening: Vec<String> = if left.is_some() {
+                    Vec::new()
+                } else {
+                    handoff.iter().map(handoff_paragraph).collect()
+                };
                 opening.extend(broken_paragraphs(&broken));
                 opening.extend(pending_paragraph(&pending));
                 opening.extend(unread_paragraph(&unread));
@@ -1069,6 +1132,9 @@ fn prompt(
     } else {
         Vec::new()
     };
+    if let Some(left) = left {
+        broken.insert(0, left);
+    }
     let checked = crag_core::clock::now_minute();
     let Some(query) = incoming.prompt.as_deref().filter(|q| !q.trim().is_empty()) else {
         return Ok(memory_block(&[], "", &checked, &broken));
@@ -1114,15 +1180,22 @@ fn prompt(
     else {
         return Ok(DAEMON_DOWN_MEMORY.to_string());
     };
+    // The daemon searched every project and ranked these first. Another
+    // project's note is delivered too, at most [`ELSEWHERE`] of them, so a
+    // prompt is never filled with notes from somewhere it is not working.
     let mut hits: Vec<Hit> = Vec::new();
-    for hit in batch
-        .into_iter()
-        .filter(worth_delivering)
-        .filter(|h| in_scope(h.project.as_deref(), &names))
-    {
-        if !hits.iter().any(|h| h.id == hit.id) {
-            hits.push(hit);
+    let mut elsewhere = 0;
+    for hit in batch.into_iter().filter(worth_delivering) {
+        if hits.iter().any(|h| h.id == hit.id) {
+            continue;
         }
+        if !in_scope(hit.project.as_deref(), &names) {
+            if elsewhere == ELSEWHERE {
+                continue;
+            }
+            elsewhere += 1;
+        }
+        hits.push(hit);
     }
     // Best first across the whole chain. The innermost project does not
     // automatically outrank the outer one: the query decides, at the rank
@@ -1206,6 +1279,10 @@ fn in_scope(project: Option<&str>, names: &[String]) -> bool {
         Some(p) => names.iter().any(|n| n == p),
     }
 }
+
+/// The most notes of a project the agent is not standing in that one prompt
+/// delivers.
+const ELSEWHERE: usize = 1;
 
 /// The most statements one prompt delivers.
 const MEMORY_STATEMENTS: usize = 5;
@@ -2043,6 +2120,69 @@ fn touch_of(
     }
 }
 
+/// What this event saw, as one observation: the operator's prompt, or a
+/// tool's name, subject and result. `None` for a payload with no folder or
+/// nothing to keep.
+///
+/// crag's own MCP calls are not observed: what they return is the ledger
+/// itself, and keeping it would make every recall a new observation of the
+/// memories it delivered.
+fn observation_of(
+    harness: Harness,
+    event: Event,
+    incoming: &Incoming,
+    project: Option<String>,
+) -> Option<crag_core::observe::Observation> {
+    use crag_core::observe::{Observation, Seen};
+    let cwd = incoming.cwd.as_deref()?;
+    let (seen, tool, subject, text) = match event {
+        Event::Prompt => (Seen::Message, None, None, incoming.prompt.clone()?),
+        Event::PostTool => {
+            let tool = incoming.tool.clone()?;
+            if tool.starts_with(CRAG_TOOL_PREFIX) {
+                return None;
+            }
+            let subject = incoming
+                .call
+                .as_ref()
+                .and_then(|c| c.subject.clone())
+                .or_else(|| incoming.command.clone())
+                .or_else(|| incoming.touched.first().map(crag_core::paths::slash));
+            (
+                Seen::Tool,
+                Some(tool),
+                subject,
+                incoming.response.clone().unwrap_or_default(),
+            )
+        }
+    };
+    let o = Observation {
+        folder: crag_core::paths::slash(cwd),
+        project,
+        harness: Some(harness.name().to_string()),
+        session_id: incoming.session_id.clone(),
+        seen,
+        tool,
+        subject,
+        text,
+    };
+    (!o.is_empty()).then_some(o)
+}
+
+/// Hand one observation to the daemon's `/observe`. Quiet either way: with
+/// no daemon nothing is kept, because the daemon is the only writer, and the
+/// hook's reply must never wait on or fail for the record.
+fn observe_via_daemon(daemon_url: &str, o: &crag_core::observe::Observation) {
+    let _ = to_daemon(&format!("{daemon_url}/observe"))
+        .timeout(OBSERVE_WAIT)
+        .send_json(o);
+}
+
+/// The most one observation may take from a hook's wait. An append is a
+/// single insert; a daemon slower than this is busy, and the record yields
+/// to the reply the hook exists to give.
+const OBSERVE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// The prefix of every tool name crag's MCP server serves.
 const CRAG_TOOL_PREFIX: &str = "mcp__crag__";
 
@@ -2330,6 +2470,16 @@ mod tests {
         }
     }
 
+    /// `later`, when it is delivered at all, comes after `first`.
+    fn after(out: &str, first: &str, later: &str) {
+        let f = out
+            .find(first)
+            .unwrap_or_else(|| panic!("{first:?} missing: {out}"));
+        if let Some(l) = out.find(later) {
+            assert!(l > f, "{later:?} outranked {first:?}: {out}");
+        }
+    }
+
     pub(super) fn no_daemon() -> String {
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         format!("http://{}", free.local_addr().unwrap())
@@ -2371,6 +2521,106 @@ mod tests {
                 .is_empty(),
             "the daemon is the writer; the hook recorded nothing of its own"
         );
+    }
+
+    #[test]
+    fn a_tool_call_is_observed_with_its_result_and_a_prompt_with_its_text() {
+        let payload = serde_json::json!({
+            "session_id": "s", "cwd": "/repo/sub", "hook_event_name": "PostToolUse",
+            "tool_name": "Bash", "tool_input": { "command": "cat terms.txt" },
+            "tool_response": { "stdout": "pay before 7 Dec" }
+        });
+        let incoming = harness::normalize(Harness::ClaudeCode, &payload);
+        let o = observation_of(
+            Harness::ClaudeCode,
+            Event::PostTool,
+            &incoming,
+            Some("crag".into()),
+        )
+        .unwrap();
+        assert_eq!(o.folder, "/repo/sub");
+        assert_eq!(o.project.as_deref(), Some("crag"));
+        assert_eq!(o.harness.as_deref(), Some("claude-code"));
+        assert_eq!(o.tool.as_deref(), Some("Bash"));
+        assert_eq!(o.subject.as_deref(), Some("cat terms.txt"));
+        assert_eq!(o.text, "pay before 7 Dec");
+
+        let o = observation_of(
+            Harness::ClaudeCode,
+            Event::Prompt,
+            &Incoming {
+                cwd: Some(PathBuf::from("/elsewhere")),
+                ..asking("the deadline moved")
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (o.text.as_str(), o.project.as_deref()),
+            ("the deadline moved", None)
+        );
+        assert_eq!(o.seen, crag_core::observe::Seen::Message);
+    }
+
+    #[test]
+    fn where_work_stopped_reads_as_the_operators_words_then_what_was_done() {
+        let left = crag_core::observe::LeftOff {
+            session_id: Some("old".into()),
+            harness: Some("codex".into()),
+            last_seen_at: "2026-11-25T20:58:00+00:00".into(),
+            said: vec![
+                "add observations".into(),
+                "restart and then continue".into(),
+            ],
+            did: vec!["Edit src/observe.rs".into(), "Bash cargo test".into()],
+        };
+        let p = left_off_paragraph(&left);
+        assert!(
+            p.starts_with("Where work here stopped (codex, last seen "),
+            "{p}"
+        );
+        assert!(
+            p.contains(
+                "The operator's last words: \"add observations\" / \"restart and then continue\""
+            ),
+            "{p}"
+        );
+        assert!(
+            p.ends_with("Last done: Edit src/observe.rs; Bash cargo test"),
+            "{p}"
+        );
+    }
+
+    #[test]
+    fn crags_own_calls_and_payloads_without_a_folder_are_not_observed() {
+        let own = Incoming {
+            cwd: Some(PathBuf::from("/repo")),
+            tool: Some("mcp__crag__recall".into()),
+            response: Some("#5747 ...".into()),
+            ..Incoming::default()
+        };
+        assert!(observation_of(Harness::ClaudeCode, Event::PostTool, &own, None).is_none());
+        assert!(observation_of(Harness::ClaudeCode, Event::Prompt, &asking("hi"), None).is_none());
+    }
+
+    #[test]
+    fn an_observation_reaches_the_daemons_observe_route() {
+        let o = crag_core::observe::Observation {
+            folder: "/repo".into(),
+            project: None,
+            harness: Some("codex".into()),
+            session_id: Some("s".into()),
+            seen: crag_core::observe::Seen::Message,
+            tool: None,
+            subject: None,
+            text: "hello".into(),
+        };
+        let (url, daemon) = serving("200 OK", r#"{"ok":true,"id":1}"#, false);
+        observe_via_daemon(&url, &o);
+        let (request_line, body) = daemon.join().unwrap();
+        assert!(request_line.starts_with("POST /observe "), "{request_line}");
+        let sent: crag_core::observe::Observation = serde_json::from_str(&body).unwrap();
+        assert_eq!(sent, o);
     }
 
     #[test]
@@ -2731,7 +2981,7 @@ mod tests {
     }
 
     #[test]
-    fn a_codex_session_in_a_repo_recalls_that_project_and_project_less_notes_only() {
+    fn a_codex_session_in_a_repo_ranks_that_project_and_project_less_notes_first() {
         let (db, workspace) = two_project_workspace("codex-scope");
         note(
             &db,
@@ -2766,7 +3016,7 @@ mod tests {
         let out = prompt(&store, &here, &caller, &asking(ask), &daemon).unwrap();
         assert!(out.contains(&format!("#{crag}")), "{out}");
         assert!(out.contains(&format!("#{shared}")), "{out}");
-        assert!(!out.contains("Cilium"), "{out}");
+        after(&out, "crag hook review", "Cilium");
 
         // A tool that is not crag's, arguing `project: leyoda`, is not work
         // in leyoda; neither is a crag call naming a project crag has never
@@ -2784,7 +3034,7 @@ mod tests {
             post_tool(&store, &roots, &here, &call, &url).unwrap();
         }
         let out = prompt(&store, &here, &caller, &asking(ask), &daemon).unwrap();
-        assert!(!out.contains("Cilium"), "{out}");
+        after(&out, "crag hook review", "Cilium");
 
         // A payload with no session id shares the session "unknown" with
         // every other such payload: it records no working set, and reads
@@ -2814,7 +3064,7 @@ mod tests {
         assert_eq!(rows, 1, "only the planted row; the call stored none");
         let out = prompt(&store, &blind, &caller, &asking(ask), &daemon).unwrap();
         assert!(out.contains(&format!("#{crag}")), "{out}");
-        assert!(!out.contains("Cilium"), "{out}");
+        after(&out, "crag hook review", "Cilium");
 
         // A crag call that names a known project IS work there, for an hour.
         let call = codex_payload(
@@ -2910,7 +3160,7 @@ mod tests {
         let out = prompt(&store, &here, &caller, &asking(ask), &daemon).unwrap();
         assert!(out.contains(&format!("#{crag}")), "{out}");
         assert!(out.contains(&format!("#{shared}")), "{out}");
-        assert!(!out.contains("Leyoda bi-weekly"), "{out}");
+        after(&out, "crag meeting notes", "Leyoda bi-weekly");
 
         // A project touched in the last hour is where the agent is working:
         // its notes are recalled.
@@ -2920,10 +3170,10 @@ mod tests {
     }
 
     #[test]
-    fn a_hit_from_another_project_is_dropped_whoever_answered() {
-        // An unscoped recall is answered across every project. Whatever the
-        // daemon hands back, a crag session keeps crag's notes and the
-        // project-less ones.
+    fn notes_of_another_project_are_delivered_at_most_once_per_prompt() {
+        // Recall is answered across every project. Whatever the daemon hands
+        // back, a crag session is given at most ELSEWHERE notes of projects
+        // it is not working in, beside crag's and the project-less ones.
         let (db, workspace) = two_project_workspace("hit-scope");
         let store = Store::open_readonly(&db).unwrap();
         let incoming = Incoming {
@@ -2943,6 +3193,7 @@ mod tests {
         let (url, daemon) = one_shot_daemon(
             r#"{"ok":true,"hits":[
                 {"id":1,"project":"leyoda","statements":[{"text":"Leyoda meeting slot","fact":"holds","observed":"a exists."}],"relevance":{"score":1.0,"matched":2,"terms":2,"rank":1.0}},
+                {"id":3,"project":"infra","statements":[{"text":"infra meeting slot","fact":"holds","observed":"c exists."}],"relevance":{"score":1.0,"matched":2,"terms":2,"rank":0.9}},
                 {"id":2,"project":null,"statements":[{"text":"shared meeting slot","fact":"holds","observed":"b exists."}],"relevance":{"score":1.0,"matched":2,"terms":2,"rank":1.0}}
             ]}"#,
         );
@@ -2955,7 +3206,14 @@ mod tests {
         )
         .unwrap();
         daemon.join().unwrap();
-        assert!(!out.contains("Leyoda meeting"), "{out}");
+        assert!(
+            out.contains("Leyoda meeting"),
+            "the best of elsewhere comes: {out}"
+        );
+        assert!(
+            !out.contains("infra meeting"),
+            "and only one of them: {out}"
+        );
         assert!(out.contains("shared meeting slot"), "{out}");
         assert!(in_scope(None, &[]));
         assert!(!in_scope(Some("leyoda"), &[]));
@@ -3140,10 +3398,22 @@ mod tests {
         status: &'static str,
         body: &'static str,
     ) -> (String, std::thread::JoinHandle<(String, String)>) {
+        serving(status, body, true)
+    }
+
+    /// A daemon that answers ONE request with `status` and `body`, and hands
+    /// back its request line and body. Every hook run first hands what it saw
+    /// to `/observe`; with `past_observe` those requests are answered `ok`
+    /// and not counted, so a test sees the request it is about.
+    fn serving(
+        status: &'static str,
+        body: &'static str,
+        past_observe: bool,
+    ) -> (String, std::thread::JoinHandle<(String, String)>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let handle = std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || loop {
             let (mut sock, _) = listener.accept().unwrap();
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
@@ -3168,12 +3438,19 @@ mod tests {
             let text = String::from_utf8_lossy(&buf).to_string();
             let (head, rest) = text.split_once("\r\n\r\n").unwrap();
             let request_line = head.lines().next().unwrap().to_string();
+            let (status, body) = if past_observe && request_line.starts_with("POST /observe ") {
+                ("200 OK", r#"{"ok":true,"id":1}"#)
+            } else {
+                (status, body)
+            };
             let reply = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             sock.write_all(reply.as_bytes()).unwrap();
-            (request_line, rest.to_string())
+            if !(past_observe && request_line.starts_with("POST /observe ")) {
+                break (request_line, rest.to_string());
+            }
         });
         (url, handle)
     }

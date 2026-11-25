@@ -195,6 +195,47 @@ pub fn statement_line(statement: &Value, owner: Owner) -> String {
 ///   The note opens: "Entry points and config ..." (2410 chars; all of it: recall(source_id=48))
 /// ```
 pub fn recall_hits(v: &Value) -> String {
+    let notes = recall_notes(v);
+    let no_notes = v["hits"].as_array().is_none_or(|h| h.is_empty());
+    match seen_block(v) {
+        // No note, but something seen: the seen lines are the answer.
+        Some(seen) if no_notes => seen,
+        Some(seen) => format!(
+            "{notes}
+
+{seen}"
+        ),
+        None => notes,
+    }
+}
+
+/// What was seen that matches, from any folder, as dated lines:
+///
+/// ```text
+/// Seen, matching (any folder, nearest first):
+///   2026-11-25 21:58 D:/w/leyoda, tool Bash cat terms.txt: "pay [before] 7 Dec"
+/// ```
+fn seen_block(v: &Value) -> Option<String> {
+    let seen = v["seen"].as_array().filter(|a| !a.is_empty())?;
+    let mut out = String::from("Seen, matching (any folder, nearest first):");
+    for o in seen {
+        let what = match (o["tool"].as_str(), o["subject"].as_str()) {
+            (Some(t), Some(sub)) => format!("tool {t} {}", crate::verdict::clip(sub, 80)),
+            (Some(t), None) => format!("tool {t}"),
+            _ => "the operator said".to_string(),
+        };
+        out.push_str(&format!(
+            "
+  {} {}, {what}: {}",
+            crate::clock::local_minute(s(o, "seen_at")),
+            s(o, "folder"),
+            quote(s(o, "snippet"))
+        ));
+    }
+    Some(out)
+}
+
+fn recall_notes(v: &Value) -> String {
     let query = s(v, "query");
     let hits = v["hits"].as_array().cloned().unwrap_or_default();
     if hits.is_empty() {
@@ -562,6 +603,35 @@ pub fn saved(v: &Value) -> String {
     } else {
         format!("Added to #{id} in {project}.")
     }];
+    if let Some(e) = v.get("evidence") {
+        let linked = n(e, "linked").unwrap_or_default();
+        let unseen: Vec<&str> = e["unseen"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if linked > 0 {
+            parts.push(format!(
+                "{} linked to where {} seen.",
+                crate::verdict::plural(linked as usize, "name"),
+                if linked == 1 { "it was" } else { "they were" }
+            ));
+        }
+        if !unseen.is_empty() {
+            let shown: Vec<String> = unseen.iter().take(6).map(|u| quote(u)).collect();
+            parts.push(format!(
+                "Not seen in this folder's last {} days, so stored as your own words: {}{}.",
+                crate::observe::EVIDENCE_DAYS,
+                shown.join(", "),
+                if unseen.len() > 6 {
+                    format!(" and {} more", unseen.len() - 6)
+                } else {
+                    String::new()
+                }
+            ));
+        }
+    }
     if accepted == 0 && rejected.is_empty() {
         parts.push("No checks.".into());
     } else if accepted > 0 {
@@ -977,6 +1047,22 @@ mod tests {
     fn a_recall_that_finds_nothing_says_where_it_looked() {
         let v = json!({ "ok": true, "query": "kubernetes", "project": "crag", "hits": [] });
         assert_eq!(recall_hits(&v), r#"Nothing matches "kubernetes" in crag."#);
+
+        // What was seen is shown under the notes, and alone when no note matches.
+        let v = json!({ "query": "deadline", "project": "crag", "hits": [], "seen": [{
+            "id": 4, "seen_at": "2026-11-25T20:58:00+00:00", "folder": "D:/w/leyoda",
+            "seen": "tool", "tool": "Bash", "subject": "cat terms.txt",
+            "snippet": "pay before 7 Dec [deadline]"
+        }]});
+        let out = recall_hits(&v);
+        assert!(
+            out.starts_with("Seen, matching (any folder, nearest first):"),
+            "{out}"
+        );
+        assert!(
+            out.contains("D:/w/leyoda, tool Bash cat terms.txt: \"pay before 7 Dec [deadline]\""),
+            "{out}"
+        );
     }
 
     #[test]

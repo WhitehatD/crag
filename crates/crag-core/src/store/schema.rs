@@ -83,7 +83,49 @@ const MIGRATIONS: &[Migration] = &[
     (31, "typed_statement_text", typed_statement_text),
     (32, "statement_identity", statement_identity),
     (33, "gaps_name_only_names", coverage_by_names),
+    (34, "observations", observations),
+    (35, "evidence", evidence),
 ];
+
+/// The observation stream ([`crate::observe`]): every prompt and tool result,
+/// keyed by the folder it was seen from and never pruned, with a full-text
+/// index over its subject and text.
+fn observations(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS observations (
+             id         INTEGER PRIMARY KEY AUTOINCREMENT,
+             seen_at    TEXT    NOT NULL,
+             folder     TEXT    NOT NULL,
+             project    TEXT,
+             harness    TEXT,
+             session_id TEXT,
+             seen       TEXT    NOT NULL,
+             tool       TEXT,
+             subject    TEXT,
+             text       TEXT    NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_observations_folder ON observations (folder, id);
+         CREATE INDEX IF NOT EXISTS idx_observations_project ON observations (project, id);
+         CREATE INDEX IF NOT EXISTS idx_observations_session ON observations (session_id, id);
+         CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts
+             USING fts5(subject, text, content='observations', content_rowid='id');",
+    )?;
+    Ok(())
+}
+
+/// Which observation showed each name a note states ([`crate::observe::link_evidence`]).
+fn evidence(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS evidence (
+             note_id        INTEGER NOT NULL,
+             name           TEXT    NOT NULL,
+             observation_id INTEGER NOT NULL,
+             PRIMARY KEY (note_id, name)
+         );
+         CREATE INDEX IF NOT EXISTS idx_evidence_observation ON evidence (observation_id);",
+    )?;
+    Ok(())
+}
 
 /// A section is identified by the statements it splits into, not by its
 /// bytes alone, so an answer's statement index can never come to name
@@ -1418,7 +1460,11 @@ mod tests {
             .unwrap();
         let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
         rows.map(std::result::Result::unwrap)
-            .filter(|n| !n.starts_with("sqlite_") && !n.starts_with("insights_fts_"))
+            .filter(|n| {
+                !n.starts_with("sqlite_")
+                    && !n.starts_with("insights_fts_")
+                    && !n.starts_with("observations_fts_")
+            })
             .collect()
     }
 
@@ -1434,6 +1480,7 @@ mod tests {
                 "check_sites",
                 "checks",
                 "corroborations",
+                "evidence",
                 "extractions",
                 "fact_cache",
                 "fact_deliveries",
@@ -1441,6 +1488,8 @@ mod tests {
                 "harness_sightings",
                 "insights",
                 "insights_fts",
+                "observations",
+                "observations_fts",
                 "session_meta",
                 "sessions_answered",
                 "source_embeddings",

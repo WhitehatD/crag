@@ -35,6 +35,9 @@ pub mod read;
 // The ledger: its shape, its queries, and the one way an answer is written.
 pub mod store;
 
+// Everything a session saw, appended as it happens and never edited.
+pub mod observe;
+
 // Notes, recall by words and by meaning, and the leaked tool-call markup a
 // story is refused for.
 pub mod recall;

@@ -163,7 +163,12 @@ impl Engine {
                 p if CALLS.iter().any(|(route, _)| *route == p)
                     || matches!(
                         p,
-                        "/first-prompt" | "/touch" | "/sighting" | "/shown" | "/delivered"
+                        "/first-prompt"
+                            | "/touch"
+                            | "/observe"
+                            | "/sighting"
+                            | "/shown"
+                            | "/delivered"
                     ) =>
                 {
                     (405, String::new())
@@ -309,6 +314,7 @@ fn router(engine: App) -> Router {
         // Harness-internal, not one of the five: see the module doc.
         .route("/first-prompt", post(first_prompt))
         .route("/touch", post(touch))
+        .route("/observe", post(observe))
         .route("/sighting", post(sighting))
         .route("/shown", post(shown))
         .route("/delivered", post(delivered));
@@ -1026,13 +1032,27 @@ async fn save(
     } else {
         Vec::new()
     };
-    Json(serde_json::json!({
+    // Where each name the new note states was seen. The agent cites
+    // nothing; a name no observation shows is said back, never refused:
+    // memory that will not save teaches nobody to save.
+    let evidence = match (created, body.story.as_deref()) {
+        (true, Some(story)) => {
+            let folder = headers.get(CWD_HEADER).and_then(|v| v.to_str().ok());
+            let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+            crag_core::observe::link_evidence(&conn, id, story, folder).ok()
+        }
+        _ => None,
+    };
+    let mut reply = serde_json::json!({
         "ok": true, "source_id": id, "project": note_project, "created": created,
         "accepted": accepted, "rejected": rejected,
         "born_failing": born_failing, "statements_owed": statements_owed,
         "inherited": inherited, "superseded": body.supersedes,
-    }))
-    .into_response()
+    });
+    if let Some(e) = evidence.filter(|e| e.looked > 0) {
+        reply["evidence"] = serde_json::json!({ "linked": e.linked.len(), "unseen": e.unseen });
+    }
+    Json(reply).into_response()
 }
 
 /// Record the birth reading of a check just admitted, and return the fact it
@@ -1256,7 +1276,11 @@ fn search(
         .limit
         .saturating_add(body.limit / 2 + 1)
         .min(RERANK_POOL_CAP);
-    let recalled = match embed::recall(store.conn(), meaning, query, &scope, pool) {
+    // Every folder is searched: what one project needs was often learnt in
+    // another (30% of real prompts needed a note from another project). The
+    // projects the caller stands in only rank, [`NEAR`] times, below.
+    let near = scope.projects().to_vec();
+    let recalled = match embed::recall(store.conn(), meaning, query, &crag_core::Scope::All, pool) {
         Ok(r) => r,
         Err(e) => return fail(e).into_response(),
     };
@@ -1307,6 +1331,11 @@ fn search(
         // same rule over the readings it had before this refresh.
         let dated = crag_core::fact::Summary::of(standings.iter().map(|c| c.fact)).mostly_changed();
         let (mut hit, rank) = hit_json(&store, h, &standings, dated);
+        let here = near.is_empty()
+            || h.project
+                .as_deref()
+                .is_none_or(|p| p.is_empty() || near.iter().any(|n| n == p));
+        let rank = if here { rank * NEAR } else { rank };
         if let Some(sid) = session.session_id.as_deref() {
             mark_delivered(&store, sid, &mut hit);
         }
@@ -1325,6 +1354,28 @@ fn search(
         recall_log_line(query, &scope, &recalled, elapsed_ms, refresh_failed),
         elapsed_ms.saturating_sub(embed_ms + rank_ms)
     );
+    // What was seen, from any folder, ranked nearest the caller first: the
+    // record the notes were made from, and everything no note was made of.
+    let near = headers
+        .get(CWD_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let seen: Vec<serde_json::Value> =
+        crag_core::observe::search(store.conn(), query, near.as_deref(), body.limit)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| {
+                serde_json::json!({
+                    "id": f.observation.id,
+                    "seen_at": f.observation.seen_at,
+                    "folder": f.observation.folder,
+                    "seen": f.observation.seen,
+                    "tool": f.observation.tool,
+                    "subject": f.observation.subject,
+                    "snippet": f.snippet,
+                })
+            })
+            .collect();
     let mut reply = serde_json::json!({
         "ok": true,
         "query": query,
@@ -1334,12 +1385,19 @@ fn search(
         "ranking": ranking,
         "elapsed_ms": elapsed_ms,
         "hits": out.into_iter().map(|(_, h)| h).collect::<Vec<_>>(),
+        "seen": seen,
     });
     if refresh_failed > 0 {
         reply["refresh_failed"] = serde_json::json!(refresh_failed);
     }
     Json(reply).into_response()
 }
+
+/// How much a note of a project the caller stands in outranks one of another
+/// project. Measured on the replay benchmark (`study/retrieval`, 188 real
+/// prompts): every project at x2 found the needed note in the top 10 48% of
+/// the time, against 45% for searching the caller's projects alone.
+const NEAR: f64 = 2.0;
 
 /// Set `"delivered": true` on each statement of `hit` this session was
 /// already shown with the fact it has now.
@@ -2262,6 +2320,19 @@ async fn touch(
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
     match crag_core::read::tool_log::record_touch(&conn, &body) {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => fail(e).into_response(),
+    }
+}
+
+/// Append one observation to the stream ([`crag_core::observe`]), under the
+/// daemon's writer like every other write.
+async fn observe(
+    State(app): State<App>,
+    Json(body): Json<crag_core::observe::Observation>,
+) -> impl IntoResponse {
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+    match crag_core::observe::record(&conn, &body) {
+        Ok(id) => Json(serde_json::json!({ "ok": true, "id": id })).into_response(),
         Err(e) => fail(e).into_response(),
     }
 }
@@ -3985,6 +4056,25 @@ mod tests {
         .await;
         assert_eq!(submitted["ok"], true, "{submitted}");
         assert_eq!(submitted["section"], hash);
+    }
+
+    #[tokio::test]
+    async fn observe_appends_to_the_stream_under_the_daemons_writer() {
+        let Bed { app, db, .. } = bed("observe");
+        let resp = post(
+            &app,
+            "/observe",
+            serde_json::json!({
+                "folder": "D:/w/notes", "seen": "message", "text": "the deadline is 7 Dec",
+                "harness": "claude-code", "session_id": "s"
+            }),
+        )
+        .await;
+        assert_eq!(resp["ok"], true, "{resp}");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let got = crag_core::observe::recent(&conn, "D:/w/notes", 5).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].text, "the deadline is 7 Dec");
     }
 
     #[tokio::test]
@@ -7097,7 +7187,7 @@ with the hooks and the daemon",
     }
 
     #[tokio::test]
-    async fn one_recall_spans_several_projects_and_keeps_project_less_notes() {
+    async fn one_recall_spans_every_project_and_ranks_the_callers_first() {
         let Bed { app, .. } = bed("recall-scope");
         let mut saved = Vec::new();
         for (project, story) in [
@@ -7133,8 +7223,9 @@ with the hooks and the daemon",
         };
         let of = |p: Option<&str>| saved.iter().find(|(q, _)| *q == p).unwrap().1;
 
-        // Two projects in one call: both, and the project-less note; not
-        // the third project's. One ranking, one `elapsed_ms`.
+        // Two projects in one call: both, and the project-less note, ranked
+        // above the third project's, which is still found. One ranking, one
+        // `elapsed_ms`.
         let r = post(
             &app,
             "/recall",
@@ -7145,7 +7236,7 @@ with the hooks and the daemon",
         assert!(got.contains(&of(Some("crag"))), "{r}");
         assert!(got.contains(&of(Some("infra"))), "{r}");
         assert!(got.contains(&of(None)), "{r}");
-        assert!(!got.contains(&of(Some("leyoda"))), "{r}");
+        assert_eq!(got.last(), Some(&of(Some("leyoda"))), "{r}");
         assert_eq!(r["projects"], serde_json::json!(["crag", "infra"]), "{r}");
         assert!(
             r["project"].is_null(),
@@ -7163,8 +7254,8 @@ with the hooks and the daemon",
         )
         .await;
         let got = ids(&r);
-        assert!(got.contains(&of(Some("crag"))), "{r}");
-        assert!(!got.contains(&of(Some("leyoda"))), "{r}");
+        let at = |id| got.iter().position(|g| *g == id);
+        assert!(at(of(Some("crag"))) < at(of(Some("leyoda"))), "{r}");
         assert_eq!(r["project"], "crag", "{r}");
         assert_eq!(r["projects"], serde_json::json!(["crag"]), "{r}");
 
