@@ -85,6 +85,7 @@ const MIGRATIONS: &[Migration] = &[
     (33, "gaps_name_only_names", coverage_by_names),
     (34, "observations", observations),
     (35, "evidence", evidence),
+    (36, "notes_shown", notes_shown),
 ];
 
 /// The observation stream ([`crate::observe`]): every prompt and tool result,
@@ -109,6 +110,20 @@ fn observations(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_observations_session ON observations (session_id, id);
          CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts
              USING fts5(subject, text, content='observations', content_rowid='id');",
+    )?;
+    Ok(())
+}
+
+/// Which notes a prompt already put in front of a session, so the next
+/// prompt does not say them again.
+fn notes_shown(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS notes_shown (
+             session_id TEXT    NOT NULL,
+             note_id    INTEGER NOT NULL,
+             shown_at   TEXT    NOT NULL,
+             PRIMARY KEY (session_id, note_id)
+         );",
     )?;
     Ok(())
 }
@@ -1488,6 +1503,7 @@ mod tests {
                 "harness_sightings",
                 "insights",
                 "insights_fts",
+                "notes_shown",
                 "observations",
                 "observations_fts",
                 "session_meta",

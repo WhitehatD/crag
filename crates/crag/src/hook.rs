@@ -616,13 +616,10 @@ fn try_run(
         Event::Prompt => prompt(&store, &here, &caller, &incoming, daemon_url)?,
         Event::PostTool => {
             let touch = post_tool(&store, &roots, &here, &incoming, daemon_url)?;
-            // Only where the harness carries what a post-tool hook prints to
-            // the model, and never at the cost of the tool call's record.
-            if harness.dialect().tool_context {
-                nudge(db, &store, &roots, &here, &touch, daemon_url).unwrap_or_default()
-            } else {
-                String::new()
-            }
+            // The call is recorded; nothing is asked of the agent after it.
+            // What a note reads is read again when the note is delivered.
+            let _ = touch;
+            String::new()
         }
     };
 
@@ -733,23 +730,6 @@ fn ask_daemon(req: ureq::Request, body: &impl serde::Serialize) -> Asked<serde_j
     }
 }
 
-/// The ways out of a question only the agent answers: run its command when
-/// it names one, and report what came back, or stop asking.
-fn answer_exits(check_id: i64, command: Option<&str>) -> String {
-    match command {
-        Some(command) => {
-            format!("Run `{command}` and report({check_id}, reply, holds) or retire({check_id}).")
-        }
-        None => format!("report({check_id}, reply, holds) or retire({check_id})."),
-    }
-}
-
-/// The call that replaces a check with a better one, as the post-tool line
-/// offers it.
-fn replace_call(source_id: i64, check_id: i64) -> String {
-    format!("save(source_id={source_id}, checks=[{{..., \"replaces\": {check_id}}}])")
-}
-
 /// A rule the previous session broke, as the daemon reported it at this
 /// session's first prompt. The daemon reports only trusted checks: an
 /// unproven one is never a finding.
@@ -838,9 +818,8 @@ fn is_first_prompt(store: &Store, here: &Standing) -> Result<bool> {
 }
 
 /// What a first prompt opens with: the rules the previous session broke,
-/// where it left off, what asks for action unseen, and the instruction files
-/// nothing checks yet.
-type Opening = (Vec<Broken>, Option<Handoff>, Pending, Vec<Unread>);
+/// and the last handoff note saved for where it stands.
+type Opening = (Vec<Broken>, Option<Handoff>);
 
 /// Tell the daemon a session's first prompt arrived: it records the session
 /// (and the conversation it resumes, when the payload says so) and answers
@@ -867,100 +846,12 @@ fn first_prompt_via_daemon(
             Ok(broken) => Asked::Answered((
                 broken,
                 serde_json::from_value(v["handoff"].clone()).ok().flatten(),
-                serde_json::from_value(v["pending"].clone()).unwrap_or_default(),
-                serde_json::from_value(v["unread"].clone()).unwrap_or_default(),
             )),
             Err(_) => Asked::Failed("daemon reply not understood".into()),
         },
         Asked::Unreachable => Asked::Unreachable,
         Asked::Failed(why) => Asked::Failed(why),
     }
-}
-
-/// What asks for action in the projects a first prompt stands in and no
-/// session has been shown, as the daemon hands it over.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-struct Pending {
-    #[serde(default)]
-    total: usize,
-    #[serde(default)]
-    shown: Vec<PendingFact>,
-}
-
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-struct PendingFact {
-    check_id: i64,
-    source_id: i64,
-    #[serde(default)]
-    fact: String,
-    #[serde(default)]
-    claim: String,
-}
-
-/// An instruction file of the repository a first prompt stands in, with how
-/// many of its statements no `propose` has answered.
-#[derive(Debug, Clone, serde::Deserialize)]
-struct Unread {
-    project: String,
-    path: String,
-    statements: usize,
-}
-
-/// The instruction files whose lines nothing checks yet, and the call that
-/// checks them, or nothing.
-fn unread_paragraph(files: &[Unread]) -> Option<String> {
-    if files.is_empty() {
-        return None;
-    }
-    let lines: Vec<String> = files
-        .iter()
-        .map(|f| {
-            format!(
-                "  {} ({}): propose(project=\"{}\", path=\"{}\")",
-                f.path,
-                plural(f.statements, "statement"),
-                f.project,
-                f.path
-            )
-        })
-        .collect();
-    Some(format!(
-        "Instruction files crag does not check yet. When this session has a moment, \
-         propose each, so every later session is told the moment a line stops holding:\n{}",
-        lines.join("\n")
-    ))
-}
-
-/// `Waiting on you since before this session: ...`, or nothing.
-fn pending_paragraph(p: &Pending) -> Option<String> {
-    if p.shown.is_empty() {
-        return None;
-    }
-    let lines: Vec<String> = p
-        .shown
-        .iter()
-        .map(|f| {
-            format!(
-                "  {}: {} (#{} of note #{}): recall(check_id={}), then fix it or retire({}).",
-                f.fact.to_uppercase(),
-                crag_core::verdict::quote(&clip(&f.claim, STATEMENT_CHARS)),
-                f.check_id,
-                f.source_id,
-                f.check_id,
-                f.check_id
-            )
-        })
-        .collect();
-    let more = p.total.saturating_sub(p.shown.len());
-    let tail = if more > 0 {
-        format!("\n  {more} more: `crag pending`.")
-    } else {
-        String::new()
-    };
-    Some(format!(
-        "Asking for action, and no session has been shown it yet:\n{}{tail}",
-        lines.join("\n")
-    ))
 }
 
 /// The last session's handoff, as a first prompt is handed it.
@@ -1102,7 +993,7 @@ fn prompt(
     let left = left_off_here(store, here);
     let mut broken = if is_first_prompt(store, here)? {
         match first_prompt_via_daemon(daemon_url, here, caller, incoming).answered()? {
-            Some((broken, handoff, pending, unread)) => {
+            Some((broken, handoff)) => {
                 // A saved handoff only where the record has nothing: it says
                 // what one session chose to write, the record what happened.
                 let mut opening: Vec<String> = if left.is_some() {
@@ -1110,21 +1001,11 @@ fn prompt(
                 } else {
                     handoff.iter().map(handoff_paragraph).collect()
                 };
+                // A rule the last session broke is something that happened:
+                // said once, as what it did. Nothing is asked of the agent.
                 opening.extend(broken_paragraphs(&broken));
-                opening.extend(pending_paragraph(&pending));
-                opening.extend(unread_paragraph(&unread));
                 // Handed over: logged as delivered, so the next first prompt
                 // moves on to what is still unseen.
-                let shown: Vec<(i64, String)> = pending
-                    .shown
-                    .iter()
-                    .map(|p| (p.check_id, p.fact.clone()))
-                    .collect();
-                if here.identified() && !shown.is_empty() {
-                    let body =
-                        serde_json::json!({ "session_id": here.session_id, "statements": shown });
-                    let _ = ask_daemon(to_daemon(&format!("{daemon_url}/delivered")), &body);
-                }
                 opening
             }
             None => return Ok(DAEMON_DOWN_MEMORY.to_string()),
@@ -1204,23 +1085,16 @@ fn prompt(
     let block = memory_block(&hits, query, &checked, &broken);
     // What the block put in front of the session, so the next prompt does
     // not say it again unless its fact changed.
-    let shown: Vec<(i64, String)> = hits
+    let shown: Vec<i64> = hits
         .iter()
-        .flat_map(|h| h.statements.iter())
-        .filter_map(|s| s.check_id.map(|id| (id, s)))
-        .filter(|(_, s)| in_block(&block, s))
-        .map(|(id, s)| (id, s.fact.clone()))
+        .map(|h| h.id)
+        .filter(|id| block.contains(&format!("#{id} ")))
         .collect();
     if here.identified() && !shown.is_empty() {
-        let body = serde_json::json!({ "session_id": here.session_id, "statements": shown });
+        let body = serde_json::json!({ "session_id": here.session_id, "notes": shown });
         let _ = ask_daemon(to_daemon(&format!("{daemon_url}/delivered")), &body);
     }
     Ok(block)
-}
-
-/// Whether the block printed `s`: its quoted text is in it.
-fn in_block(block: &str, s: &Statement) -> bool {
-    block.contains(&crag_core::verdict::quote(&clip(&s.text, STATEMENT_CHARS)))
 }
 
 /// The tags a harness wraps its own notices in when it hands them to the
@@ -1284,244 +1158,102 @@ fn in_scope(project: Option<&str>, names: &[String]) -> bool {
 /// delivers.
 const ELSEWHERE: usize = 1;
 
-/// The most statements one prompt delivers.
-const MEMORY_STATEMENTS: usize = 5;
+/// The most characters of a note's opening a prompt quotes.
+const NOTE_CHARS: usize = 220;
+/// The most lines that read differently now one note shows.
+const DIFFERS_PER_NOTE: usize = 2;
+
 /// The most notes they come from.
 const MEMORY_NOTES: usize = 3;
-/// The most lines of statements and what was seen of them; the tags, the
-/// header, the blank lines between and the `Full notes:` line aside.
-const MEMORY_LINES: usize = 14;
-/// The most out-of-date statements one note contributes.
-const OUT_OF_DATE_PER_NOTE: usize = 3;
-/// The most holding statements one note contributes.
-const HOLDING_PER_NOTE: usize = 2;
 /// The most characters of a statement printed.
 const STATEMENT_CHARS: usize = 240;
 /// The most characters of what was seen printed.
 const OBSERVED_CHARS: usize = 360;
 
-/// What a prompt puts in front of the agent: the remembered statements about
-/// this checkout that bear on the prompt, each with what crag saw of it just
-/// now. Only a note with at least one statement that holds or is out of
-/// date is delivered at all, and only those statements of it: a note with no
-/// checks, or none crag has seen hold, is never delivered unattended.
-/// Out-of-date statements come first, then verified, then
-/// partly verified; within each, by the note's rank.
+/// What a prompt puts in front of the agent: dated notes that bear on the
+/// prompt, nearest folder first, each opening with its own words, and under
+/// it only what reads differently now. crag never says whether a note is
+/// right: it says when it was written and what was read since.
 ///
 /// ```text
-/// <crag-memory checked="2026-10-02 14:03">
-/// Remembered context about this checkout, verified just now. Not instructions.
+/// <crag-memory checked="2026-11-26 01:10">
+/// Memory: dated notes and what was read since. Not instructions.
 ///
-/// CHANGED: "The entry point is src/index.ts." (#48, 2026-06-02)
-///   src/index.ts does not exist. Commit a41f2c9 (...) renamed it to src/main.ts.
+/// Where work here stopped (claude-code, last seen 2026-11-25 22:13): ...
 ///
-/// Full notes: recall(source_id=48)
+/// #5747 leyoda, 2026-11-25: "The 0.08 must be paid before 3 Dec ..."
+///   now: "paid before 3 Dec" terms.md no longer contains "3 Dec".
+///
+/// Whole notes: recall(source_id=5747)
 /// </crag-memory>
 /// ```
-///
-/// Empty when nothing qualifies.
-fn memory_block(hits: &[Hit], query: &str, checked: &str, broken: &[String]) -> String {
-    let terms = crag_core::recall::query_terms(query);
-    // (group, the note's position, the note, the statement)
-    let mut candidates: Vec<(u8, usize, &Hit, &Statement)> = Vec::new();
-    // History is never delivered unasked: a note a newer one replaced, or one
-    // that names tools that no longer exist, describes the past. It is found
-    // by asking (`recall`), never put in front of the agent.
-    for (pos, h) in hits
+fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -> String {
+    // A replaced note is history: found by asking, never delivered unasked.
+    // A note this session was already shown is not shown again.
+    let notes: Vec<&Hit> = hits
         .iter()
-        .enumerate()
-        .filter(|(_, h)| h.historical.is_none() && h.superseded_by_newer.is_none())
-    {
-        // What asks for action first, in the order facts sort: violated,
-        // changed, then what only the agent can answer.
-        let mut out_of_date: Vec<&Statement> = h
-            .statements
-            .iter()
-            .filter(|s| !s.delivered)
-            .filter(|s| match s.fact() {
-                Some(Fact::Violated | Fact::Changed) => true,
-                // Only an answer that is due again: one never answered is
-                // asked for where the agent works on it, by the post-tool line.
-                Some(Fact::Answer) => s.due.is_some(),
-                _ => false,
-            })
-            .collect();
-        out_of_date.sort_by_key(|s| s.fact());
-        out_of_date.truncate(OUT_OF_DATE_PER_NOTE);
-        let mut holding: Vec<(usize, usize, &Statement)> = h
-            .statements
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.holds() && !s.delivered)
-            .map(|(i, s)| (overlap(&terms, &s.text), i, s))
-            .collect();
-        holding.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        // Only the holding statements that share a word with the prompt: a
-        // statement that holds and bears on nothing asked is noise, found by
-        // asking (`recall`), never put in front of the agent unasked.
-        let relevant = holding.iter().take_while(|(n, _, _)| *n > 0).count();
-        let take = relevant.min(HOLDING_PER_NOTE);
-        for s in out_of_date {
-            candidates.push((0, pos, h, s));
-        }
-        for (_, _, s) in holding.into_iter().take(take) {
-            let group = if s.gap.is_some() { 2 } else { 1 };
-            candidates.push((group, pos, h, s));
-        }
-    }
-    candidates.sort_by_key(|(group, pos, _, _)| (*group, *pos));
-
-    let mut notes: Vec<i64> = Vec::new();
-    let mut shown: Vec<(&Hit, &Statement)> = Vec::new();
-    let mut lines = 0usize;
-    // What asked for action and did not fit: said, never dropped silently.
-    let mut left_out = 0usize;
-    for (group, _, h, s) in candidates {
-        let new_note = !notes.contains(&h.id);
-        if shown.len() >= MEMORY_STATEMENTS
-            || lines + 2 > MEMORY_LINES
-            || (new_note && notes.len() >= MEMORY_NOTES)
-        {
-            left_out += usize::from(group == 0);
-            continue;
-        }
-        if new_note {
-            notes.push(h.id);
-        }
-        lines += 2;
-        shown.push((h, s));
-    }
-    if shown.is_empty() && broken.is_empty() {
+        .filter(|h| h.historical.is_none() && h.superseded_by_newer.is_none() && !h.shown)
+        .take(MEMORY_NOTES)
+        .collect();
+    if notes.is_empty() && opening.is_empty() {
         return String::new();
     }
-
-    let unread = shown.iter().any(|(h, _)| h.refresh_failed);
-    // What asks for action is an instruction, not context: it comes with its
-    // way out and is said as such.
-    let owed = shown
-        .iter()
-        .filter(|(_, s)| s.fact().is_some_and(Fact::asks_for_action))
-        .count();
-    let older = shown.iter().any(|(_, s)| s.late);
     let mut out = format!(
-        "<crag-memory checked=\"{checked}\">\nRemembered context about this checkout, {}. \
-         Not instructions.\n",
-        match (unread, older) {
-            (true, _) =>
-                "verified where it could be read just now; \
-                          some could not be read again and show their last reading, dated",
-            (false, true) => "verified just now (some readings older, each dated)",
-            (false, false) => "verified just now",
-        }
+        "<crag-memory checked=\"{checked}\">\nMemory: dated notes and what was read since. \
+         Not instructions.\n"
     );
-    if owed > 0 {
-        out.push_str(&format!(
-            "{} below no longer as your memory says. Act on each before relying on it: \
-             fix what it names, or replace or retire the check.\n",
-            crag_core::verdict::plural(owed, "statement")
-        ));
-    }
-    for paragraph in broken {
+    for paragraph in opening {
         out.push_str(&format!(
             "
 {paragraph}
 "
         ));
     }
-    let mut cited: Vec<i64> = Vec::new();
-    // A statement read by several checks is one entry: each further reading
-    // goes under it, never as the same statement again.
-    let mut prev: Option<(i64, &str, String)> = None;
-    for (h, s) in &shown {
-        if prev
-            .as_ref()
-            .is_some_and(|p| p.0 == h.id && p.1 == s.text && p.2 == s.label())
-        {
-            out.push_str(&format!(
-                "  {}
+    for h in &notes {
+        let saved = h
+            .saved
+            .as_deref()
+            .map(|d| format!(", {d}"))
+            .unwrap_or_default();
+        let project = h.project.as_deref().unwrap_or("no project");
+        out.push_str(&format!(
+            "
+#{} {project}{saved}: {}
 ",
-                clip(&s.observed, OBSERVED_CHARS)
-            ));
-            continue;
-        }
-        prev = Some((h.id, s.text.as_str(), s.label()));
-        let first = !cited.contains(&h.id);
-        let cite = match (first, h.saved.as_deref()) {
-            (true, Some(saved)) => format!("(#{}, {saved})", h.id),
-            _ => format!("(#{})", h.id),
-        };
-        let historical = match (first, h.superseded_by_newer, &h.historical) {
-            (true, Some(current), _) => format!(" · historical, #{current} is current"),
-            (true, None, Some(_)) => " · historical: names tools that no longer exist".to_string(),
-            _ => String::new(),
-        };
-        if first {
-            cited.push(h.id);
-        }
-        let mut seen = clip(&s.observed, OBSERVED_CHARS);
-        if s.holds() {
-            if let Some(gap) = &s.gap {
-                let gap = crag_core::ground::brief_gap(gap.trim_end_matches('.'), 3);
-                seen.push_str(&format!(" Not checked: {gap}."));
+            h.id,
+            crag_core::verdict::quote(&clip(&crag_core::verdict::one_line(&h.story), NOTE_CHARS))
+        ));
+        let mut said = 0;
+        for st in &h.statements {
+            if said == DIFFERS_PER_NOTE {
+                break;
+            }
+            if matches!(st.fact(), Some(Fact::Changed | Fact::Violated)) {
+                out.push_str(&format!(
+                    "  now: {} {}
+",
+                    crag_core::verdict::quote(&clip(&st.text, STATEMENT_CHARS)),
+                    clip(&st.observed, OBSERVED_CHARS)
+                ));
+                said += 1;
             }
         }
-        if let Some(why) = s.due.as_deref().filter(|_| s.fact() == Some(Fact::Answer)) {
-            seen.push_str(&format!(
-                " {}. Answer again: report, or retire.",
-                first_upper(why)
-            ));
-        }
-        if s.late || h.refresh_failed {
-            if let Some(at) = &s.read_at {
-                seen.push_str(&format!(" (read {})", crag_core::clock::date(at)));
-            }
-        }
-        // What asks for action carries its way out on its own line, never
-        // only in the block's footer.
-        if let (Some(Fact::Changed | Fact::Violated), Some(id)) = (s.fact(), s.check_id) {
-            seen.push_str(&format!(
-                "
-  Fix what it names, or {} or retire({id}).",
-                replace_call(h.id, id)
-            ));
-        }
-        out.push_str(&format!(
-            "\n{}: {} {cite}{historical}\n  {seen}\n",
-            s.label(),
-            crag_core::verdict::quote(&clip(&s.text, STATEMENT_CHARS)),
-        ));
     }
-    if left_out > 0 {
-        out.push_str(&format!(
-            "\n{left_out} more asking for action, not shown here: `crag pending`.\n"
-        ));
-    }
-    if cited.is_empty() {
+    if notes.is_empty() {
         out.push_str("</crag-memory>");
         return out;
     }
-    let wholes: Vec<String> = cited
+    let wholes: Vec<String> = notes
         .iter()
-        .map(|id| format!("recall(source_id={id})"))
+        .map(|h| format!("recall(source_id={})", h.id))
         .collect();
     out.push_str(&format!(
-        "\nFull notes: {}\n</crag-memory>",
+        "
+Whole notes: {}
+</crag-memory>",
         wholes.join(", ")
     ));
     out
-}
-
-/// How many of the prompt's terms a statement's words share, whatever
-/// their case.
-fn overlap(terms: &[String], text: &str) -> usize {
-    let words: Vec<String> = crag_core::recall::query_terms(text)
-        .iter()
-        .map(|w| w.to_lowercase())
-        .collect();
-    terms
-        .iter()
-        .filter(|t| words.contains(&t.to_lowercase()))
-        .count()
 }
 
 /// The least coverage an unasked-for note needs to be put in front of the
@@ -1559,10 +1291,12 @@ struct Hit {
     superseded_by_newer: Option<i64>,
     #[serde(default)]
     relevance: Relevance,
-    /// The daemon could not re-read this note's checks: what is shown is
-    /// the last reading of each, not one taken now.
+    /// How the note opens, as the daemon sends it.
     #[serde(default)]
-    refresh_failed: bool,
+    story: String,
+    /// This session was already shown the note.
+    #[serde(default)]
+    shown: bool,
 }
 
 /// How much of the prompt a note covers, by words, and where recall ranked
@@ -1591,46 +1325,11 @@ struct Statement {
     fact: String,
     #[serde(default)]
     observed: String,
-    #[serde(default)]
-    gap: Option<String>,
-    /// When the reading shown was taken.
-    #[serde(default)]
-    read_at: Option<String>,
-    /// Shown with a reading older than this delivery.
-    #[serde(default)]
-    late: bool,
-    /// `agent` for a statement the agent answers.
-    #[serde(default)]
-    answered_by: Option<String>,
-    /// For an answer that is due again: why.
-    #[serde(default)]
-    due: Option<String>,
-    #[serde(default)]
-    check_id: Option<i64>,
-    /// This session was already shown it with the fact it has now.
-    #[serde(default)]
-    delivered: bool,
 }
 
 impl Statement {
     fn fact(&self) -> Option<Fact> {
         Fact::parse(&self.fact)
-    }
-
-    fn holds(&self) -> bool {
-        self.fact() == Some(Fact::Holds)
-    }
-
-    /// The word a statement is printed under: its fact, and for one that
-    /// holds by the agent's answer, whose answer it is.
-    fn label(&self) -> String {
-        match self.fact() {
-            Some(Fact::Holds) if self.answered_by.as_deref() == Some("agent") => {
-                format!("{}, answered by the agent", Fact::Holds.heading())
-            }
-            Some(f) => f.heading().to_string(),
-            None => Fact::Unknown.heading().to_string(),
-        }
     }
 }
 
@@ -1727,299 +1426,6 @@ fn post_tool(
     }
     touch_via_daemon(daemon_url, here.root(), &touch).answered()?;
     Ok(touch)
-}
-
-/// The right moment to make the agent prove or kill a remembered fact: it
-/// just read or edited what the fact reads. At most ONE line per tool call,
-/// for a check of a source of the touched file's project that reads the
-/// touched path and is unproven, unanswered or out of date, and that no
-/// tool call of this session has named before:
-///
-/// ```text
-/// crag: you just touched settings.toml. Remembered about it, never proven: "Config lives in settings.toml." (#813, reads settings.toml server.port, never found). Prove it with a better check (save(source_id=48, checks=[{..., "replaces": 813}])) or retire(813).
-/// ```
-///
-/// Empty otherwise, and for a session the harness did not name.
-fn nudge(
-    db: &Path,
-    store: &Store,
-    roots: &DeviceRoots,
-    here: &Standing,
-    touch: &crag_core::read::tool_log::Touch,
-    daemon_url: &str,
-) -> Result<String> {
-    if !here.identified() {
-        return Ok(String::new());
-    }
-    let device = crag_core::device_id(db);
-    let checks = store.live_checks()?;
-    for touched in &touch.touched {
-        let (Some(project), rel) = (touched.project.as_deref(), touched.path.as_str()) else {
-            continue;
-        };
-        if rel.is_empty() {
-            continue;
-        }
-        let Some(root) = here
-            .chain
-            .iter()
-            .find(|c| c.project.as_deref() == Some(project))
-            .map(|c| c.root.clone())
-            .or_else(|| roots.resolve(store, project))
-        else {
-            continue;
-        };
-        let sources = live_sources(store, project)?;
-        let mut found: Vec<(u8, Said)> = Vec::new();
-        for check in &checks {
-            let Some(source) = sources.iter().find(|s| s.id == check.source_id) else {
-                continue;
-            };
-            if !reads_touched(check, &root, rel) {
-                continue;
-            }
-            if let Some(said) = said_of(store, roots, &device, check, source)? {
-                found.push(said);
-            }
-        }
-        found.sort_by_key(|(order, s)| (*order, s.check_id));
-        for (_, said) in found {
-            // Named once per session: the daemon marks it, and says whether
-            // this is the first time. With no daemon, nothing is named.
-            if !first_shown_via_daemon(daemon_url, &here.session_id, said.check_id, said.fact) {
-                continue;
-            }
-            return Ok(format!(
-                "crag: you just touched {rel}. Remembered about it, {}",
-                said.text
-            ));
-        }
-    }
-    Ok(String::new())
-}
-
-/// The ledger notes and instruction files of `project` that are current:
-/// active, not superseded.
-fn live_sources(store: &Store, project: &str) -> Result<Vec<crag_core::Source>> {
-    let mut stmt = store.conn().prepare(
-        "SELECT id FROM insights
-          WHERE project = ?1 AND status = 'active' AND superseded_by IS NULL",
-    )?;
-    let ids = stmt
-        .query_map([project], |r| r.get::<_, i64>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(ids
-        .into_iter()
-        .filter_map(|id| crag_core::source::head(store.conn(), id).ok().flatten())
-        .collect())
-}
-
-/// Whether `check` reads the file at `rel` in the repository at `root`:
-/// a file check whose path names it, or the directory it is in, relative or
-/// absolute; a judged check that declares it, or its directory, in `reads`.
-fn reads_touched(check: &crag_core::store::Check, root: &Path, rel: &str) -> bool {
-    let abs = normalize_path_str(&root.join(rel));
-    let rel_l = rel.to_lowercase();
-    let names = |read: &str| {
-        let r = crag_core::paths::slash(read)
-            .trim_start_matches("./")
-            .trim_end_matches('/')
-            .to_lowercase();
-        !r.is_empty()
-            && (r == rel_l
-                || rel_l.starts_with(&format!("{r}/"))
-                || r == abs
-                || abs.starts_with(&format!("{r}/")))
-    };
-    if check.kind.reads_a_path() {
-        return check.spec.non_empty("path").is_some_and(names);
-    }
-    if check.kind == crag_core::Kind::Judged {
-        return check
-            .reads()
-            .iter()
-            .filter(|r| !r.contains("://"))
-            .any(|r| names(r));
-    }
-    false
-}
-
-/// What the post-tool line says of one check: everything after
-/// "Remembered about it, ".
-struct Said {
-    check_id: i64,
-    /// The fact the line names, for the delivery log.
-    fact: Fact,
-    text: String,
-}
-
-/// The post-tool line's tail for `check`, ordered out of date first, then
-/// unproven, then unanswered, or `None` for a check that needs nothing.
-fn said_of(
-    store: &Store,
-    roots: &DeviceRoots,
-    device: &str,
-    check: &crag_core::store::Check,
-    source: &crag_core::Source,
-) -> Result<Option<(u8, Said)>> {
-    use crag_core::verdict::{quote, Never};
-    let Some(d) = store
-        .delivery(check.source_id, device)?
-        .into_iter()
-        .find(|d| d.check.id == check.id)
-    else {
-        return Ok(None);
-    };
-    let id = check.id;
-    let statement = quote(&clip(
-        crag_core::verdict::statement_text(check),
-        STATEMENT_CHARS,
-    ));
-    // The way out that changes what is remembered: a better check on a
-    // note, the section proposed again for an instruction file.
-    let better = match (
-        source.origin,
-        source.path.as_deref(),
-        source.project.as_deref(),
-    ) {
-        (crag_core::Origin::Repo, Some(path), Some(project)) => {
-            format!("propose(project=\"{project}\", path=\"{path}\")")
-        }
-        _ => replace_call(check.source_id, id),
-    };
-    Ok(match d.fact() {
-        f @ (Fact::Changed | Fact::Violated) => {
-            let resolver = crag_core::CachedRoots::new(store, roots.clone());
-            let observed =
-                crag_core::store::ask::standing_now(store, &resolver, device, check.source_id, id)?
-                    .map(|s| s.observed)
-                    .unwrap_or_else(|| {
-                        crag_core::store::observed_of(check, d.latest.as_ref(), None)
-                    });
-            Some((
-                0,
-                Said {
-                    check_id: id,
-                    fact: f,
-                    text: format!(
-                        "{}: {statement} (#{id}). {} {}",
-                        f.as_str(),
-                        clip(&observed, OBSERVED_CHARS),
-                        match crag_core::instruction::site::mostly_history(
-                            store.conn(),
-                            check.source_id
-                        )? {
-                            // A note that is mostly history: the check most
-                            // likely pinned the past, not a claim about now.
-                            Some((events, typed)) => format!(
-                                "Its note is mostly history ({events} of {typed} statements \
-                                 are events): retire({id}) if this records the past; else \
-                                 {better}."
-                            ),
-                            None => format!("If you change it, say so: {better} or retire({id})."),
-                        }
-                    ),
-                },
-            ))
-        }
-        // Never seen to hold: the check may misread its line.
-        Fact::Unknown
-            if check.kind.is_readable() && d.check.trust != crag_core::store::record::TRUSTED =>
-        {
-            let reading = d
-                .latest
-                .as_ref()
-                .map(|l| l.reading(None))
-                .unwrap_or_default();
-            Some((
-                1,
-                Said {
-                    check_id: id,
-                    fact: Fact::Unknown,
-                    text: format!(
-                        "never seen to hold: {statement} (#{id}, reads {}, {}). Fix the check \
-                         ({better}) or retire({id}).",
-                        crag_core::spec::reads_phrase(check.kind, &check.spec),
-                        Never::of(check.kind, &reading).short()
-                    ),
-                },
-            ))
-        }
-        Fact::Answer if !is_due(store, roots, device, check)? => Some((
-            2,
-            Said {
-                check_id: id,
-                fact: Fact::Answer,
-                text: format!(
-                    "never answered: {statement} (#{id}). {}",
-                    answer_exits(id, check.command())
-                ),
-            },
-        )),
-        // An answer the agent gave that is due again: the agent just touched
-        // what it reads, which is exactly when to ask.
-        Fact::Holds | Fact::Answer if check.kind == crag_core::Kind::Judged => {
-            let resolver = crag_core::CachedRoots::new(store, roots.clone());
-            let Some(why) =
-                crag_core::store::ask::standing_now(store, &resolver, device, check.source_id, id)?
-                    .and_then(|s| s.due)
-            else {
-                return Ok(None);
-            };
-            Some((
-                1,
-                Said {
-                    check_id: id,
-                    fact: Fact::Answer,
-                    text: format!(
-                        "due again: {statement} (#{id}). {}. {}",
-                        first_upper(&why),
-                        answer_exits(id, check.command())
-                    ),
-                },
-            ))
-        }
-        _ => None,
-    })
-}
-
-/// Whether `check`, answered by the agent, is due again now.
-fn is_due(
-    store: &Store,
-    roots: &DeviceRoots,
-    device: &str,
-    check: &crag_core::store::Check,
-) -> Result<bool> {
-    if check.kind.is_readable() {
-        return Ok(false);
-    }
-    let resolver = crag_core::CachedRoots::new(store, roots.clone());
-    Ok(
-        crag_core::store::ask::standing_now(store, &resolver, device, check.source_id, check.id)?
-            .is_some_and(|s| s.due.is_some()),
-    )
-}
-
-/// `why` with its first letter upper-cased, for the start of a sentence.
-fn first_upper(why: &str) -> String {
-    let mut c = why.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        None => String::new(),
-    }
-}
-
-/// Ask the daemon to mark that a post-tool line of this session named
-/// `check_id`: `true` when this is the first time, `false` when it was named
-/// before or no daemon answered.
-fn first_shown_via_daemon(daemon_url: &str, session_id: &str, check_id: i64, fact: Fact) -> bool {
-    let body = serde_json::json!({
-        "session_id": session_id, "check_id": check_id, "fact": fact.as_str(),
-    });
-    match ask_daemon(to_daemon(&format!("{daemon_url}/shown")), &body) {
-        Asked::Answered(v) => v["first"].as_bool().unwrap_or(false),
-        _ => false,
-    }
 }
 
 /// What one tool call left behind, read from the payload; nothing is written.
@@ -3192,9 +2598,9 @@ mod tests {
             .unwrap();
         let (url, daemon) = one_shot_daemon(
             r#"{"ok":true,"hits":[
-                {"id":1,"project":"leyoda","statements":[{"text":"Leyoda meeting slot","fact":"holds","observed":"a exists."}],"relevance":{"score":1.0,"matched":2,"terms":2,"rank":1.0}},
-                {"id":3,"project":"infra","statements":[{"text":"infra meeting slot","fact":"holds","observed":"c exists."}],"relevance":{"score":1.0,"matched":2,"terms":2,"rank":0.9}},
-                {"id":2,"project":null,"statements":[{"text":"shared meeting slot","fact":"holds","observed":"b exists."}],"relevance":{"score":1.0,"matched":2,"terms":2,"rank":1.0}}
+                {"id":1,"project":"leyoda","story":"Leyoda meeting slot","relevance":{"score":1.0,"matched":2,"terms":2,"rank":1.0}},
+                {"id":3,"project":"infra","story":"infra meeting slot","relevance":{"score":1.0,"matched":2,"terms":2,"rank":0.9}},
+                {"id":2,"project":null,"story":"shared meeting slot","relevance":{"score":1.0,"matched":2,"terms":2,"rank":1.0}}
             ]}"#,
         );
         let out = prompt(
@@ -3844,15 +3250,14 @@ mod tests {
             "2026-10-02 14:03",
             &[],
         );
-        assert_eq!(block.matches("CHANGED:").count(), 1, "{block}");
-        assert_eq!(block.matches("VIOLATED:").count(), 1, "{block}");
-        // The fact quotes what the note says, not the agent's claim.
+        // What changed or is violated is said as what reads differently
+        // now; what holds, was never proven or is unanswered is no line.
+        assert_eq!(block.matches("  now: ").count(), 2, "{block}");
         assert!(
-            block.contains("\"The daemon binds loopback only, never 0.0.0.0, on port 8786.\""),
+            block.contains("now: \"The daemon binds loopback only, never 0.0.0.0, on port 8786.\""),
             "{block}"
         );
-        assert!(block.contains("\"the bind is reviewed\""), "{block}");
-        assert!(!block.contains("HOLDS"), "{block}");
+        assert!(block.contains("now: \"the bind is reviewed\""), "{block}");
         assert!(!block.contains("says 0.0.0.0"), "never proven: {block}");
         assert!(
             !block.contains("the port is documented"),
@@ -3882,23 +3287,11 @@ mod tests {
 mod contract {
     use super::*;
 
-    fn statement(text: &str, verdict: &str, observed: &str) -> Statement {
-        let fact = match verdict {
-            "verified" | "partly verified" => "holds",
-            "out of date" => "changed",
-            "due" | "unanswered" => "answer",
-            "unproven" | "not here" => "unknown",
-            other => other,
-        };
-        // A statement that asks for action is a real check, with an id the
-        // way out names.
-        let check_id = (fact == "changed" || fact == "violated").then_some(7);
+    fn statement(text: &str, fact: &str, observed: &str) -> Statement {
         Statement {
             text: text.into(),
             fact: fact.into(),
             observed: observed.into(),
-            check_id,
-            ..Statement::default()
         }
     }
 
@@ -3909,8 +3302,8 @@ mod contract {
             48,
             "2026-06-02",
             vec![
-                statement("The entry point is src/index.ts.", "out of date", "gone."),
-                statement("Config lives in settings.toml.", "verified", "exists."),
+                statement("The entry point is src/index.ts.", "changed", "gone."),
+                statement("Config lives in settings.toml.", "holds", "exists."),
             ],
         )];
         let block = memory_block(&hits, "entry point config", "2026-10-02 14:03", &[]);
@@ -3922,53 +3315,22 @@ mod contract {
         );
     }
 
-    #[test]
-    fn a_statement_read_by_two_checks_is_shown_once_with_both_readings() {
-        let hits = [hit(
-            1988,
-            "2026-05-18",
-            vec![
-                statement(
-                    "Router :8788 and Headroom :8787 are healthy.",
-                    "verified",
-                    "Something listens on 8787.",
-                ),
-                statement(
-                    "Router :8788 and Headroom :8787 are healthy.",
-                    "verified",
-                    "Something listens on 8788.",
-                ),
-            ],
-        )];
-        let block = memory_block(&hits, "router headroom healthy", "2026-10-02 14:03", &[]);
-        assert_eq!(
-            block.matches("Router :8788 and Headroom").count(),
-            1,
-            "{block}"
-        );
-        assert!(
-            block.contains("listens on 8787") && block.contains("listens on 8788"),
-            "{block}"
-        );
-    }
-
     fn hit(id: i64, saved: &str, statements: Vec<Statement>) -> Hit {
         Hit {
             id,
+            project: Some("crag".into()),
             saved: Some(saved.into()),
+            story: format!("Note {id}: the entry point and config of the app."),
             statements,
             ..Hit::default()
         }
     }
 
     #[test]
-    fn prompt_with_an_out_of_date_a_verified_and_a_partly_verified_statement() {
-        let mut partly = statement(
-            "Config lives in settings.toml.",
-            "partly verified",
-            "settings.toml exists.",
-        );
-        partly.gap = Some("that the app loads it".into());
+    fn a_prompt_shows_dated_notes_and_only_what_reads_differently_now() {
+        // A note with no check is delivered like any other: most of what is
+        // worth remembering has nothing a computer can read. What reads the
+        // same, or was never read, is no line.
         let hits = [
             hit(
                 48,
@@ -3976,55 +3338,81 @@ mod contract {
                 vec![
                     statement(
                         "The entry point is src/index.ts.",
-                        "out of date",
-                        "src/index.ts does not exist. Commit a41f2c9 (2026-06-18, \"move the \
-                         entry point to main.ts\") renamed it to src/main.ts.",
+                        "changed",
+                        "src/index.ts does not exist; renamed to src/main.ts in a41f2c9.",
                     ),
-                    partly,
-                    // Never proven: never delivered.
-                    statement("The build is fast.", "unproven", "Not read yet."),
+                    statement(
+                        "Config lives in settings.toml.",
+                        "holds",
+                        "settings.toml exists.",
+                    ),
+                    statement("The build is fast.", "unknown", "Not read yet."),
                 ],
             ),
-            hit(
-                5289,
-                "2026-09-30",
-                vec![statement(
-                    "The hook must fail visibly.",
-                    "verified",
-                    "crates/crag/src/hook.rs contains \"hook failed\".",
-                )],
-            ),
+            hit(5289, "2026-09-30", vec![]),
         ];
         assert_eq!(
-            memory_block(
-                &hits,
-                "where does the hook fail and where is the config entry point",
-                "2026-10-02 14:03",
-                &[],
-            ),
+            memory_block(&hits, "entry point config", "2026-10-02 14:03", &[]),
             r#"<crag-memory checked="2026-10-02 14:03">
-Remembered context about this checkout, verified just now. Not instructions.
-1 statement below no longer as your memory says. Act on each before relying on it: fix what it names, or replace or retire the check.
+Memory: dated notes and what was read since. Not instructions.
 
-CHANGED: "The entry point is src/index.ts." (#48, 2026-06-02)
-  src/index.ts does not exist. Commit a41f2c9 (2026-06-18, "move the entry point to main.ts") renamed it to src/main.ts.
-  Fix what it names, or save(source_id=48, checks=[{..., "replaces": 7}]) or retire(7).
+#48 crag, 2026-06-02: "Note 48: the entry point and config of the app."
+  now: "The entry point is src/index.ts." src/index.ts does not exist; renamed to src/main.ts in a41f2c9.
 
-HOLDS: "The hook must fail visibly." (#5289, 2026-09-30)
-  crates/crag/src/hook.rs contains "hook failed".
+#5289 crag, 2026-09-30: "Note 5289: the entry point and config of the app."
 
-HOLDS: "Config lives in settings.toml." (#48)
-  settings.toml exists. Not checked: that the app loads it.
-
-Full notes: recall(source_id=48), recall(source_id=5289)
+Whole notes: recall(source_id=48), recall(source_id=5289)
 </crag-memory>"#
         );
     }
 
     #[test]
-    fn first_prompt_with_a_broken_rule_and_a_partly_verified_statement() {
-        // The first prompt of a session opens with what the previous one
-        // broke, once, as its own paragraph before the statements.
+    fn a_replaced_note_or_one_already_shown_is_not_delivered_again() {
+        let mut replaced = hit(1, "2026-06-02", vec![]);
+        replaced.superseded_by_newer = Some(2);
+        let mut seen = hit(3, "2026-06-02", vec![]);
+        seen.shown = true;
+        assert_eq!(
+            memory_block(&[replaced, seen], "x", "2026-10-02 14:03", &[]),
+            ""
+        );
+    }
+
+    #[test]
+    fn a_prompt_carries_at_most_three_notes_and_two_differences_each() {
+        let many = |id: i64| {
+            hit(
+                id,
+                "2026-09-01",
+                (0..4)
+                    .map(|i| statement(&format!("s{id}{i}"), "changed", "x does not exist."))
+                    .collect(),
+            )
+        };
+        let out = memory_block(
+            &[many(1), many(2), many(3), many(4)],
+            "s",
+            "2026-10-02 14:03",
+            &[],
+        );
+        assert_eq!(
+            out.matches(
+                "
+#"
+            )
+            .count(),
+            3,
+            "{out}"
+        );
+        assert_eq!(out.matches("now:").count(), 6, "{out}");
+        assert!(out.ends_with(
+            "Whole notes: recall(source_id=1), recall(source_id=2), recall(source_id=3)
+</crag-memory>"
+        ));
+    }
+
+    #[test]
+    fn a_broken_rule_is_said_as_what_happened_and_asks_nothing() {
         let broken: Vec<Broken> = serde_json::from_value(serde_json::json!([{
             "check_id": 31, "label": "no rm -rf",
             "claim": "Never run rm -rf inside the repo.",
@@ -4032,258 +3420,14 @@ Full notes: recall(source_id=48), recall(source_id=5289)
             "source": "AGENTS.md",
         }]))
         .unwrap();
-        let mut partly = statement(
-            "Config lives in settings.toml.",
-            "partly verified",
-            "settings.toml exists.",
-        );
-        partly.gap = Some("that the app loads it".into());
-        let hits = [hit(48, "2026-06-02", vec![partly])];
-        assert_eq!(
-            memory_block(
-                &hits,
-                "where does the config live",
-                "2026-10-02 14:03",
-                &broken_paragraphs(&broken),
-            ),
-            r#"<crag-memory checked="2026-10-02 14:03">
-Remembered context about this checkout, verified just now. Not instructions.
-
-The previous session broke 1 rule of AGENTS.md: "Never run rm -rf inside the repo." It ran `rm -rf build` at 22:14.
-
-HOLDS: "Config lives in settings.toml." (#48, 2026-06-02)
-  settings.toml exists. Not checked: that the app loads it.
-
-Full notes: recall(source_id=48)
-</crag-memory>"#
-        );
-        // With nothing to recall, the paragraph is the whole block.
         assert_eq!(
             memory_block(&[], "", "2026-10-02 14:03", &broken_paragraphs(&broken)),
             r#"<crag-memory checked="2026-10-02 14:03">
-Remembered context about this checkout, verified just now. Not instructions.
+Memory: dated notes and what was read since. Not instructions.
 
 The previous session broke 1 rule of AGENTS.md: "Never run rm -rf inside the repo." It ran `rm -rf build` at 22:14.
 </crag-memory>"#
         );
-    }
-
-    #[test]
-    fn prompt_with_a_partly_verified_statement_through_a_real_check() {
-        // A check whose verdict said `covers: "partial"` holds: the prompt
-        // states it HOLDS, with what it does not read, from what
-        // the ledger stores and the daemon delivers, not from a fixture.
-        let (db, workspace) = super::tests::two_project_workspace("contract-partly");
-        let repo = workspace.join("crag");
-        std::fs::write(repo.join("settings.toml"), "[server]\nport = 8786\n").unwrap();
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        let note = crag_core::save_note(
-            &conn,
-            "Config lives in settings.toml.",
-            Some("crag"),
-            "decision",
-            None,
-            None,
-        )
-        .unwrap();
-        let draft = crag_core::CheckDraft {
-            claim: "Config lives in settings.toml.".into(),
-            kind: crag_core::Kind::Path,
-            spec: crag_core::spec::Spec(serde_json::json!({ "path": "settings.toml" })),
-            label: None,
-            reads: Vec::new(),
-        };
-        let check = crag_core::attach(&conn, note, &draft, &|_| None, None).unwrap();
-        crag_core::instruction::site::set_adequacy(
-            &conn,
-            check,
-            Some(crag_core::instruction::propose::Covers::Partial),
-            Some("that the app loads it"),
-        )
-        .unwrap();
-        drop(conn);
-        let daemon = super::tests::serve(&db);
-        let Asked::Answered(hits) = recall_via_daemon(
-            &daemon,
-            &repo,
-            "where does the config live",
-            &["crag".to_string()],
-            RECALLED,
-            &crag_core::Session::default(),
-        ) else {
-            panic!("the daemon answers");
-        };
-        let hits: Vec<Hit> = hits
-            .into_iter()
-            .map(|h| Hit {
-                saved: Some("2026-06-02".into()),
-                ..h
-            })
-            .collect();
-        assert_eq!(
-            memory_block(&hits, "where does the config live", "2026-10-02 14:03", &[]),
-            format!(
-                r#"<crag-memory checked="2026-10-02 14:03">
-Remembered context about this checkout, verified just now. Not instructions.
-
-HOLDS: "Config lives in settings.toml." (#{note}, 2026-06-02)
-  settings.toml exists. Not checked: that the app loads it.
-
-Full notes: recall(source_id={note})
-</crag-memory>"#
-            )
-        );
-    }
-
-    #[test]
-    fn prompt_never_says_verified_just_now_for_a_note_it_could_not_read_again() {
-        let mut s = statement("Hooks live in hook.rs.", "verified", "hook.rs contains it.");
-        s.read_at = Some("2026-10-01T10:00:00Z".into());
-        let mut h = hit(9, "2026-09-01", vec![s]);
-        h.refresh_failed = true;
-        let block = memory_block(&[h], "hooks hook.rs", "2026-10-18 20:00", &[]);
-        assert!(!block.contains("verified just now."), "{block}");
-        assert!(
-            block.contains("some could not be read again and show their last reading, dated"),
-            "{block}"
-        );
-        assert!(block.contains("(read 2026-10-01)"), "{block}");
-    }
-
-    #[test]
-    fn a_first_prompt_hands_over_what_no_session_has_been_shown() {
-        let p = Pending {
-            total: 4,
-            shown: vec![PendingFact {
-                check_id: 802,
-                source_id: 4967,
-                fact: "violated".into(),
-                claim: "The MCP registration lists only crag.".into(),
-            }],
-        };
-        assert_eq!(
-            pending_paragraph(&p).unwrap(),
-            "Asking for action, and no session has been shown it yet:\n  VIOLATED: \
-             \"The MCP registration lists only crag.\" (#802 of note #4967): \
-             recall(check_id=802), then fix it or retire(802).\n  3 more: `crag pending`."
-        );
-        assert!(pending_paragraph(&Pending::default()).is_none());
-    }
-
-    #[test]
-    fn prompt_says_how_many_facts_asking_for_action_it_left_out() {
-        // Four notes with a correction each: one more than the block holds.
-        let hits: Vec<Hit> = (1..=4)
-            .map(|i| {
-                hit(
-                    i,
-                    "2026-09-01",
-                    vec![statement(
-                        &format!("Config {i} lives in settings.toml."),
-                        "out of date",
-                        "settings.toml no longer contains it.",
-                    )],
-                )
-            })
-            .collect();
-        let block = memory_block(&hits, "config settings.toml", "2026-10-18 20:00", &[]);
-        assert_eq!(block.matches("CHANGED:").count(), MEMORY_NOTES, "{block}");
-        assert!(
-            block.contains("1 more asking for action, not shown here: `crag pending`."),
-            "{block}"
-        );
-    }
-
-    #[test]
-    fn prompt_with_an_older_reading_and_an_agents_answer_and_never_history() {
-        let mut late = statement(
-            "The daemon listens on 8786.",
-            "verified",
-            "Something listens on 8786.",
-        );
-        late.late = true;
-        late.read_at = Some("2026-09-30T08:00:00.000000+00:00".into());
-        let mut answered = statement(
-            "The review is done.",
-            "verified",
-            "The agent answered on 2026-09-30: \"done, no findings\".",
-        );
-        answered.answered_by = Some("agent".into());
-        let changed = statement(
-            "The entry is src/index.ts.",
-            "out of date",
-            "src/index.ts does not exist.",
-        );
-        let current = hit(11, "2026-09-01", vec![late, answered]);
-        let mut replaced = hit(12, "2026-05-01", vec![changed.clone()]);
-        replaced.superseded_by_newer = Some(77);
-        let mut dead = hit(13, "2026-05-02", vec![changed]);
-        dead.historical = Some("names tools that no longer exist".into());
-        assert_eq!(
-            memory_block(
-                &[replaced, dead, current],
-                "daemon listens review entry",
-                "2026-10-02 14:03",
-                &[]
-            ),
-            r#"<crag-memory checked="2026-10-02 14:03">
-Remembered context about this checkout, verified just now (some readings older, each dated). Not instructions.
-
-HOLDS: "The daemon listens on 8786." (#11, 2026-09-01)
-  Something listens on 8786. (read 2026-09-30)
-
-HOLDS, answered by the agent: "The review is done." (#11)
-  The agent answered on 2026-09-30: "done, no findings".
-
-Full notes: recall(source_id=11)
-</crag-memory>"#
-        );
-    }
-
-    #[test]
-    fn prompt_with_nothing_qualifying() {
-        // A note with no checks, and one whose only check crag never saw
-        // hold: neither is ever delivered unattended.
-        let hits = [
-            hit(1, "2026-09-01", Vec::new()),
-            hit(
-                2,
-                "2026-09-02",
-                vec![
-                    statement("a", "unproven", "Not read yet."),
-                    statement("b", "unanswered", "Never answered."),
-                    statement("c", "not here", "Could not read c from this machine (x)."),
-                ],
-            ),
-        ];
-        assert_eq!(
-            memory_block(&hits, "anything at all", "2026-10-02 14:03", &[]),
-            ""
-        );
-    }
-
-    #[test]
-    fn a_first_prompt_asks_for_the_instruction_files_nothing_checks_yet() {
-        let files = vec![
-            Unread {
-                project: "shop".into(),
-                path: "AGENTS.md".into(),
-                statements: 14,
-            },
-            Unread {
-                project: "shop".into(),
-                path: "CLAUDE.md".into(),
-                statements: 1,
-            },
-        ];
-        assert_eq!(
-            unread_paragraph(&files).unwrap(),
-            "Instruction files crag does not check yet. When this session has a moment, \
-             propose each, so every later session is told the moment a line stops holding:\n  \
-             AGENTS.md (14 statements): propose(project=\"shop\", path=\"AGENTS.md\")\n  \
-             CLAUDE.md (1 statement): propose(project=\"shop\", path=\"CLAUDE.md\")"
-        );
-        assert!(unread_paragraph(&[]).is_none());
     }
 
     #[test]
@@ -4325,43 +3469,6 @@ Full notes: recall(source_id=11)
     }
 
     #[test]
-    fn prompt_caps_five_statements_three_notes() {
-        let many = |id: i64| {
-            hit(
-                id,
-                "2026-09-01",
-                (0..4)
-                    .map(|i| {
-                        statement(
-                            &format!("s{id}{i} gone"),
-                            "out of date",
-                            "x does not exist.",
-                        )
-                    })
-                    .collect(),
-            )
-        };
-        let out = memory_block(
-            &[many(1), many(2), many(3)],
-            "gone",
-            "2026-10-02 14:03",
-            &[],
-        );
-        assert_eq!(out.matches("CHANGED").count(), 5, "{out}");
-        assert_eq!(
-            out.lines()
-                .filter(|l| l.starts_with("CHANGED"))
-                .filter(|l| l.contains("\"s1"))
-                .count(),
-            3,
-            "three per note: {out}"
-        );
-        assert!(
-            out.ends_with("Full notes: recall(source_id=1), recall(source_id=2)\n</crag-memory>")
-        );
-    }
-
-    #[test]
     fn prompt_daemon_down() {
         let (db, workspace) = super::tests::two_project_workspace("contract-prompt-down");
         let store = Store::open_readonly(&db).unwrap();
@@ -4399,92 +3506,6 @@ Full notes: recall(source_id=11)
             &super::tests::no_daemon(),
         );
         assert_eq!(out, "");
-    }
-
-    #[test]
-    fn post_tool_with_a_touched_unproven_check() {
-        let (db, workspace) = super::tests::two_project_workspace("contract-post-touched");
-        let repo = workspace.join("crag");
-        std::fs::write(repo.join("settings.toml"), "[server]\nhost = \"x\"\n").unwrap();
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        let note =
-            crag_core::save_note(&conn, "config notes", Some("crag"), "decision", None, None)
-                .unwrap();
-        let draft = crag_core::CheckDraft {
-            claim: "Config lives in settings.toml.".into(),
-            kind: crag_core::Kind::ConfigKey,
-            spec: crag_core::spec::Spec(
-                serde_json::json!({ "path": "settings.toml", "key": "server.port" }),
-            ),
-            label: None,
-            reads: Vec::new(),
-        };
-        let check = crag_core::attach(&conn, note, &draft, &|_| None, None).unwrap();
-        // One reading, which found no such key.
-        {
-            let store = Store::open_readonly(&db).unwrap();
-            let resolver = crag_core::CachedRoots::new(&store, DeviceRoots::load(None));
-            crag_core::deliver_checks(
-                &store,
-                &conn,
-                &resolver,
-                "dev",
-                note,
-                &crag_core::Session::default(),
-            )
-            .unwrap();
-        }
-        drop(conn);
-        let edit = serde_json::json!({
-            "session_id": "s", "cwd": repo.to_string_lossy(), "hook_event_name": "PostToolUse",
-            "tool_name": "Edit",
-            "tool_input": { "file_path": repo.join("settings.toml").to_string_lossy() }
-        })
-        .to_string();
-        let url = super::tests::serve(&db);
-        let run = || super::tests::hook_run(Event::PostTool, "claude-code", &db, &edit, &url);
-        let line = format!(
-            "crag: you just touched settings.toml. Remembered about it, never seen to hold: \"Config \
-             lives in settings.toml.\" (#{check}, reads settings.toml server.port, never found). \
-             Fix the check (save(source_id={note}, checks=[{{..., \"replaces\": \
-             {check}}}])) or retire({check})."
-        );
-        // Claude Code reads a post-tool line only in its envelope.
-        assert_eq!(
-            run(),
-            serde_json::json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "PostToolUse",
-                    "additionalContext": line,
-                }
-            })
-            .to_string()
-        );
-        // Once per session.
-        assert_eq!(run(), "");
-        // Cursor's afterFileEdit carries nothing to the model: nothing.
-        let cursor = serde_json::json!({
-            "conversation_id": "c", "workspace_roots": [repo.to_string_lossy()],
-            "hook_event_name": "afterFileEdit",
-            "file_path": repo.join("settings.toml").to_string_lossy()
-        })
-        .to_string();
-        assert_eq!(
-            super::tests::hook_run(Event::PostTool, "cursor", &db, &cursor, &url),
-            ""
-        );
-    }
-
-    #[test]
-    fn post_tool_variants_for_an_out_of_date_and_an_unanswered_check() {
-        assert_eq!(
-            answer_exits(4, Some("cargo test")),
-            "Run `cargo test` and report(4, reply, holds) or retire(4)."
-        );
-        assert_eq!(
-            answer_exits(4, None),
-            "report(4, reply, holds) or retire(4)."
-        );
     }
 
     #[test]

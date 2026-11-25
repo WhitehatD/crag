@@ -55,56 +55,6 @@ fn opening(story: &str) -> String {
     format!("{} ...", cut.trim_end())
 }
 
-/// What a note's statements stand as, the way a header says it: its facts
-/// counted, `2 changed · 6 hold`, or `no checks`, and `history (#5302 is
-/// current)` for a note a newer one replaced or that names tools that no
-/// longer exist.
-fn standing_word(hit: &Value) -> String {
-    let summary = crate::fact::Summary::from_json(&hit["facts"]);
-    let mut counts = summary.line();
-    // What else the note is made of: `12 decisions · 30 events`. A note
-    // whose statements are all typed has no checks and is not unfinished.
-    if let Some(types) = hit["types"].as_object().filter(|t| !t.is_empty()) {
-        let mut parts: Vec<(u64, String)> = types
-            .iter()
-            .filter_map(|(k, v)| Some((v.as_u64()?, k.clone())))
-            .collect();
-        parts.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        // Nouns are counted (`3 events`); the adjectives are not
-        // (`2 uncheckable`).
-        let said: Vec<String> = parts
-            .iter()
-            .map(|(n, k)| match k.as_str() {
-                "uncheckable" | "structural" | "conditional" => format!("{n} {k}"),
-                _ => crate::verdict::plural(*n as usize, k),
-            })
-            .collect();
-        counts = if counts == "no checks" {
-            said.join(" · ")
-        } else {
-            format!("{counts} · {}", said.join(" · "))
-        };
-    }
-    let current = n(hit, "superseded_by_newer").or_else(|| n(hit, "superseded_by"));
-    match (current, hit["historical"].as_str()) {
-        (Some(id), _) => format!("history (#{id} is current) · {counts}"),
-        (None, Some(why)) => format!("history ({why}) · {counts}"),
-        (None, None) => counts,
-    }
-}
-
-/// Where a note sorts in a list of notes: what asks for action first, then
-/// notes with something that holds, then the rest; history last.
-fn standing_rank(hit: &Value) -> u8 {
-    if hit["historical"].is_string() {
-        return 9;
-    }
-    match crate::fact::Summary::from_json(&hit["facts"]).first() {
-        Some(f) => f as u8,
-        None => 5,
-    }
-}
-
 /// Where a statement's source lives, for the ways out of one of its checks.
 #[derive(Debug, Clone, Copy)]
 pub enum Owner<'a> {
@@ -244,8 +194,7 @@ fn recall_notes(v: &Value) -> String {
             None => format!("Nothing matches {}.", quote(query)),
         };
     }
-    let mut ordered: Vec<&Value> = hits.iter().collect();
-    ordered.sort_by_key(|h| standing_rank(h));
+    let ordered: Vec<&Value> = hits.iter().collect();
     let mut out = format!(
         "{} {} (checked {})\n",
         matching(hits.len()),
@@ -259,7 +208,15 @@ fn recall_notes(v: &Value) -> String {
     out.trim_end().to_string()
 }
 
-/// One recall hit: its header, its statements and how its story opens.
+/// One recall hit: where and when it was written, how it opens, and only
+/// what reads differently now. crag says what it saw, never whether the
+/// note is right:
+///
+/// ```text
+/// #5747 leyoda, 2026-11-25
+///   "The 0.08 must be paid before 3 Dec ..." (612 chars: recall(source_id=5747))
+///   now: "pay before 3 Dec" terms.md no longer contains "3 Dec".
+/// ```
 fn hit_block(hit: &Value) -> String {
     let id = n(hit, "id").unwrap_or_default();
     let project = hit["project"].as_str().unwrap_or("no project");
@@ -267,35 +224,46 @@ fn hit_block(hit: &Value) -> String {
         .as_str()
         .map(|d| format!(", {d}"))
         .unwrap_or_default();
-    let mut out = format!("#{id} {project}{saved}. {}\n", standing_word(hit));
-    for st in hit["statements"].as_array().into_iter().flatten() {
-        out.push_str(&format!("  {}\n", statement_line(st, Owner::Note(id))));
-    }
-    if let Some(decided) = hit["decided"].as_array().filter(|d| !d.is_empty()) {
-        out.push_str(
-            "  DECIDED on the same things, newest first:
-",
-        );
-        for d in decided {
-            out.push_str(&format!(
-                "    {} {} (#{}): {}
-",
-                s(d, "saved"),
-                s(d, "kind"),
-                n(d, "source_id").unwrap_or_default(),
-                quote(&crate::verdict::clip(s(d, "text"), 160))
-            ));
-        }
-    }
+    let replaced = n(hit, "superseded_by_newer")
+        .map(|c| format!(" (replaced by #{c})"))
+        .unwrap_or_default();
+    let mut out = format!(
+        "#{id} {project}{saved}{replaced}
+"
+    );
     let story = s(hit, "story");
     if !story.trim().is_empty() {
         let chars = n(hit, "chars").unwrap_or(story.chars().count() as i64);
         out.push_str(&format!(
-            "  The note opens: {} ({chars} chars; all of it: recall(source_id={id}))\n",
+            "  {} ({chars} chars: recall(source_id={id}))
+",
             quote(&opening(story))
         ));
     }
+    for st in hit["statements"].as_array().into_iter().flatten() {
+        if let Some(now) = differs(st) {
+            out.push_str(&format!(
+                "  {now}
+"
+            ));
+        }
+    }
     out
+}
+
+/// `now: "<statement>" <what was read>` for a statement whose source reads
+/// differently than when it was written; nothing for one that reads the same
+/// or cannot be read again.
+pub fn differs(statement: &Value) -> Option<String> {
+    use crate::fact::Fact;
+    match Fact::parse(s(statement, "fact"))? {
+        Fact::Changed | Fact::Violated => Some(format!(
+            "now: {} {}",
+            quote(&crate::verdict::clip(s(statement, "text"), 160)),
+            s(statement, "observed").trim()
+        )),
+        _ => None,
+    }
 }
 
 /// The fence a story is shown in: three backticks, or more than the
@@ -350,36 +318,20 @@ pub fn whole_note(v: &Value) -> String {
     {
         header.push_str(&format!(", updated {d}"));
     }
+    if let Some(c) = n(v, "superseded_by") {
+        header.push_str(&format!(", replaced by #{c}"));
+    }
     let story = s(v, "story");
     let fence = fence(story);
-    let mut out = format!(
-        "{header}. {}\n\n{fence}\n{}\n{fence}\n\n",
-        standing_word(v),
-        story.trim_end()
-    );
-    let coverage = &v["coverage"];
-    if coverage.is_object() {
-        let owed = n(coverage, "statements_owed").unwrap_or_default();
-        let answered = n(coverage, "statements_answered").unwrap_or_default();
-        let partial = n(coverage, "partial").unwrap_or_default();
-        let partly = if partial > 0 {
-            format!(", {partial} partly covered")
-        } else {
-            String::new()
-        };
+    let mut out = format!("{header}\n\n{fence}\n{}\n{fence}\n", story.trim_end());
+    // Only what reads differently now: crag never says whether a note is
+    // right, and a source that reads the same needs no line.
+    let now: Vec<String> = statements.iter().filter_map(differs).collect();
+    if !now.is_empty() {
         out.push_str(&format!(
-            "Statements ({answered} of {owed} answered{partly}):\n"
+            "\nRead again now, differs:\n  {}\n",
+            now.join("\n  ")
         ));
-    } else {
-        out.push_str(&format!(
-            "Statements (none answered yet: propose(source_id={id})):\n"
-        ));
-    }
-    if statements.is_empty() {
-        out.push_str("  No checks.\n");
-    }
-    for st in &statements {
-        out.push_str(&format!("  {}\n", statement_line(st, Owner::Note(id))));
     }
     out.trim_end().to_string()
 }
@@ -632,9 +584,7 @@ pub fn saved(v: &Value) -> String {
             ));
         }
     }
-    if accepted == 0 && rejected.is_empty() {
-        parts.push("No checks.".into());
-    } else if accepted > 0 {
+    if accepted > 0 {
         parts.push(format!(
             "{} admitted, {} now.",
             crate::verdict::plural(accepted, "check"),
@@ -677,25 +627,13 @@ pub fn saved(v: &Value) -> String {
             .iter()
             .map(|c| {
                 let check = n(c, "check_id").unwrap_or_default();
-                let tail = if c["named_by_story"].as_bool().unwrap_or(false) {
-                    String::new()
-                } else {
-                    format!(", which the new story does not name: retire({check})?")
-                };
-                format!("{} (#{check}{tail})", quote(s(c, "claim")))
+                format!("{} (#{check})", quote(s(c, "claim")))
             })
             .collect();
         parts.push(format!(
-            "{} from #{old} came with it, each a question about the old story: {}.",
+            "{} from #{old} came with it, read again whenever this note is delivered: {}.",
             crate::verdict::plural(inherited.len(), "check"),
             each.join("; ")
-        ));
-    }
-    let owed = n(v, "statements_owed").unwrap_or_default();
-    if owed > 0 {
-        parts.push(format!(
-            "{} of the story owed a verdict: propose(source_id={id}).",
-            crate::verdict::plural(owed as usize, "statement")
         ));
     }
     parts.join(" ")
@@ -1027,22 +965,27 @@ mod tests {
     }
 
     #[test]
-    fn a_recall_lists_notes_out_of_date_first_with_ids_only_where_an_action_is_expected() {
-        assert_eq!(
-            recall_hits(&hits()),
-            r#"2 notes match "where is the entry point" (checked 2026-10-02 14:03)
-
-#48 crag, 2026-06-02. 1 changed · 1 to answer · 1 holds
-  CHANGED "The entry point is src/index.ts." src/index.ts does not exist. Commit a41f2c9 (2026-06-18, "move the entry point to main.ts") renamed it to src/main.ts. (check 812: if it moved, save(source_id=48, checks=[{..., "replaces": 812}]); if the note is simply old, retire(812))
-  HOLDS "Config lives in settings.toml." settings.toml exists. Not checked: that the app loads it.
-  ANSWER "The release build passes." Never answered. (check 814, never answered: report(814, reply, holds) or retire(814))
-  The note opens: "Entry points and config: the app starts in src/index.ts and ..." (2410 chars; all of it: recall(source_id=48))
-
-#3737 crag, 2026-07-20. no checks
-  The note opens: "THE LOOP is how crag keeps every claim it holds honest, one ..." (3900 chars; all of it: recall(source_id=3737))"#
+    fn a_recall_dates_each_note_and_says_only_what_reads_differently_now() {
+        let out = recall_hits(&hits());
+        assert!(
+            out.starts_with(
+                r#"2 notes match "where is the entry point" (checked 2026-10-02 14:03)"#
+            ),
+            "{out}"
         );
+        assert!(out.contains("#48 crag, 2026-06-02\n"), "{out}");
+        assert!(
+            out.contains(
+                r#"  now: "The entry point is src/index.ts." src/index.ts does not exist."#
+            ),
+            "{out}"
+        );
+        assert!(out.contains("#3737 crag, 2026-07-20\n"), "{out}");
+        // What reads the same, and what only the agent could answer, is no line.
+        for gone in ["HOLDS", "ANSWER", "retire(", "report(", "propose("] {
+            assert!(!out.contains(gone), "{gone}: {out}");
+        }
     }
-
     #[test]
     fn a_recall_that_finds_nothing_says_where_it_looked() {
         let v = json!({ "ok": true, "query": "kubernetes", "project": "crag", "hits": [] });
@@ -1066,13 +1009,12 @@ mod tests {
     }
 
     #[test]
-    fn a_historical_note_names_the_one_that_is_current_and_a_never_proven_check_its_ways_out() {
+    fn a_replaced_note_names_the_one_that_replaced_it_and_says_no_verdict() {
         let v = json!({ "query": "handoff", "checked": "2026-10-02 14:03", "hits": [
             { "id": 5300, "project": "crag", "saved": "2026-09-01", "facts": { "unknown": 1 },
-              "historical": "a newer handoff is current", "superseded_by_newer": 5302,
+              "superseded_by_newer": 5302, "story": "occasion.rs ends at NeverAnswered.",
               "statements": [
                   { "text": "occasion.rs ends at NeverAnswered.", "fact": "unknown",
-                    "unknown": "never seen to hold",
                     "observed": "crates/x/occasion.rs does not exist.", "check_id": 795 }
               ] }
         ]});
@@ -1080,35 +1022,30 @@ mod tests {
             recall_hits(&v),
             r#"1 note matches "handoff" (checked 2026-10-02 14:03)
 
-#5300 crag, 2026-09-01. history (#5302 is current) · 1 unknown
-  UNKNOWN "occasion.rs ends at NeverAnswered." crates/x/occasion.rs does not exist. (check 795, never seen to hold: save(source_id=5300, checks=[{..., "replaces": 795}]) or retire(795))"#
+#5300 crag, 2026-09-01 (replaced by #5302)
+  "occasion.rs ends at NeverAnswered." (34 chars: recall(source_id=5300))"#
         );
     }
-
     #[test]
-    fn a_whole_note_is_its_header_its_story_fenced_and_its_statements() {
+    fn a_whole_note_is_its_header_its_story_fenced_and_what_differs() {
         let v = json!({
             "id": 48, "origin": "ledger", "project": "crag", "type": "decision",
-            "facts": { "holds": 1 }, "saved": "2026-06-02", "updated": "2026-09-30",
+            "saved": "2026-06-02", "updated": "2026-09-30",
             "story": "Config lives in settings.toml.\n\n```\ncat settings.toml\n```",
-            "coverage": { "statements_owed": 14, "statements_answered": 12, "checks": 3,
-                          "uncheckable": 1, "partial": 1 },
             "statements": [
                 { "text": "Config lives in settings.toml.", "fact": "holds",
-                  "observed": "settings.toml exists.", "gap": "that the app loads it",
-                  "check_id": 813 }
+                  "observed": "settings.toml exists.", "check_id": 813 },
+                { "text": "The port is 8786.", "fact": "changed",
+                  "observed": "settings.toml says port = 9000.", "check_id": 814 }
             ]
         });
         assert_eq!(
             whole_note(&v),
-            "#48 crag, decision, saved 2026-06-02, updated 2026-09-30. 1 holds\n\n\
+            "#48 crag, decision, saved 2026-06-02, updated 2026-09-30\n\n\
              ````\nConfig lives in settings.toml.\n\n```\ncat settings.toml\n```\n````\n\n\
-             Statements (12 of 14 answered, 1 partly covered):\n  \
-             HOLDS \"Config lives in settings.toml.\" settings.toml exists. Not checked: that the app \
-             loads it."
+             Read again now, differs:\n  now: \"The port is 8786.\" settings.toml says port = 9000."
         );
     }
-
     #[test]
     fn an_instruction_files_source_is_its_statements_never_the_file() {
         let v = json!({
@@ -1205,13 +1142,22 @@ If what it says moved: save(source_id=48, checks=[{..., "replaces": 812}]). If t
             "Saved #5310 in crag. 3 checks admitted, 2 hold now. 1 born failing: \"the hook \
              has a 3 s timeout\": crates/crag/src/hook.rs does not contain \"3_000\". Fix it: \
              save(source_id=5310, checks=[{..., \"replaces\": 9931}]) or retire(9931). 1 \
-             rejected: \"the port is open\": a port check needs a host. 6 statements of the \
-             story owed a verdict: propose(source_id=5310)."
+             rejected: \"the port is open\": a port check needs a host."
         );
         let plain = json!({ "source_id": 12, "project": "crag", "created": false,
                             "accepted": [], "rejected": [], "born_failing": [],
                             "statements_owed": 0 });
-        assert_eq!(saved(&plain), "Added to #12 in crag. No checks.");
+        assert_eq!(saved(&plain), "Added to #12 in crag.");
+        // An agent's save carries no checks: the reply says where its names
+        // were seen, and nothing about verdicts it was never asked for.
+        let note = json!({ "source_id": 13, "project": "crag", "created": true,
+                           "accepted": [], "rejected": [], "born_failing": [],
+                           "evidence": { "linked": 2, "unseen": ["2026-12-03"] } });
+        assert_eq!(
+            saved(&note),
+            "Saved #13 in crag. 2 names linked to where they were seen. Not seen in this \
+             folder's last 3 days, so stored as your own words: \"2026-12-03\"."
+        );
     }
 
     #[test]

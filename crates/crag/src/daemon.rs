@@ -1338,6 +1338,17 @@ fn search(
         let rank = if here { rank * NEAR } else { rank };
         if let Some(sid) = session.session_id.as_deref() {
             mark_delivered(&store, sid, &mut hit);
+            let shown: bool = store
+                .conn()
+                .query_row(
+                    "SELECT 1 FROM notes_shown WHERE session_id = ?1 AND note_id = ?2",
+                    rusqlite::params![sid, h.id],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            if shown {
+                hit["shown"] = serde_json::json!(true);
+            }
         }
         if !refreshed {
             hit["refresh_failed"] = serde_json::json!(true);
@@ -1517,14 +1528,11 @@ fn hit_json(
 ) -> (serde_json::Value, f64) {
     let summary = crag_core::fact::Summary::of(standings.iter().map(|s| s.fact));
     let historical = historical_of(h);
-    let unverified = if summary.count(crag_core::fact::Fact::Holds) == 0 {
-        0.5
-    } else {
-        1.0
-    };
-    let rank = h.fused.unwrap_or(h.score)
-        * crag_core::recall::demotion(dated, h.superseded_by_newer)
-        * unverified;
+    // A note is ranked by how well it answers the query, and lower when it
+    // was replaced or what it reads mostly changed. Never for having no
+    // check: most of what is worth remembering has nothing to read.
+    let rank =
+        h.fused.unwrap_or(h.score) * crag_core::recall::demotion(dated, h.superseded_by_newer);
     let story = crate::hook::excerpt(&h.content, STORY_CHARS);
     let mut hit = serde_json::json!({
         "id": h.id,
@@ -2236,7 +2244,11 @@ async fn sighting(State(app): State<App>, Json(body): Json<SightingIn>) -> impl 
 struct DeliveredIn {
     session_id: String,
     /// `(check_id, fact)` for each statement the prompt block showed.
+    #[serde(default)]
     statements: Vec<(i64, String)>,
+    /// The notes the prompt block showed.
+    #[serde(default)]
+    notes: Vec<i64>,
 }
 
 /// `/delivered`: record what a prompt block put in front of a session, so
@@ -2258,6 +2270,12 @@ async fn delivered(State(app): State<App>, Json(body): Json<DeliveredIn>) -> imp
                 )
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
             }
+        }
+        for note in &body.notes {
+            tx.execute(
+                "INSERT OR IGNORE INTO notes_shown (session_id, note_id, shown_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![body.session_id, note, now],
+            )?;
         }
         tx.commit()
     })();
@@ -3461,10 +3479,6 @@ mod tests {
             text_of_save.contains("1 rejected: \"a port check\":"),
             "{text_of_save}"
         );
-        assert!(
-            text_of_save.contains("3 statements of the story owed a verdict"),
-            "{text_of_save}"
-        );
         let failing = saved["born_failing"][0]["check_id"].as_i64().unwrap();
 
         // recall(query): out of date first, and the check id only where an
@@ -3481,20 +3495,11 @@ mod tests {
             "{hits}"
         );
         assert!(hits.contains(&format!("#{note} crag, ")), "{hits}");
-        // Born failing, it was never seen to hold: unknown, never changed.
-        assert!(hits.contains(" · 1 unknown\n"), "{hits}");
+        // Never seen to hold is no line: only what reads differently now is.
+        assert!(!hits.contains("retire("), "{hits}");
+        assert!(hits.contains("\"Config lives in settings.toml."), "{hits}");
         assert!(
-            hits.contains(&format!(
-                "(check {failing}, never seen to hold: save(source_id={note}, checks=[{{..., \"replaces\": {failing}}}]) or retire({failing}))"
-            )),
-            "{hits}"
-        );
-        assert!(
-            hits.contains("\"Config lives in settings.toml.\" "),
-            "{hits}"
-        );
-        assert!(
-            hits.contains(&format!("all of it: recall(source_id={note}))")),
+            hits.contains(&format!("recall(source_id={note}))")),
             "{hits}"
         );
         let nothing = post(
@@ -3520,7 +3525,7 @@ mod tests {
             whole.contains("The entry point is src/index.ts."),
             "{whole}"
         );
-        assert!(whole.contains("\nStatements ("), "{whole}");
+        assert!(!whole.contains("Statements ("), "{whole}");
         let one =
             text::check(&post(&app, "/recall", serde_json::json!({ "check_id": failing })).await);
         assert!(
@@ -3570,7 +3575,7 @@ mod tests {
         .await;
         assert_eq!(
             text::saved(&judged),
-            format!("Added to #{note} in crag. 1 check admitted, 1 holds now. 3 statements of the story owed a verdict: propose(source_id={note}).")
+            format!("Added to #{note} in crag. 1 check admitted, 1 holds now.")
         );
         let judged_id = judged["accepted"][0].as_i64().unwrap();
         let reported = post(
@@ -4504,16 +4509,10 @@ mod tests {
         )
         .await;
         assert_eq!(saved["inherited"][0]["check_id"], old, "{saved}");
-        // The new story does not say "loopback": the inherited question is
-        // flagged for retirement, never kept silently.
+        // Inherited checks are named in the reply, never kept silently.
         assert_eq!(saved["inherited"][0]["named_by_story"], false, "{saved}");
         let said = crag_core::text::saved(&saved);
-        assert!(
-            said.contains(&format!(
-                "which the new story does not name: retire({old})?"
-            )),
-            "{said}"
-        );
+        assert!(said.contains(&format!("(#{old})")), "{said}");
     }
 
     #[tokio::test]

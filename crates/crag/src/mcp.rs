@@ -1,4 +1,4 @@
-//! The MCP bridge — stdio in, the five calls out.
+//! The MCP bridge — stdio in, the memory's two calls out.
 //!
 //! MCP over stdio is newline-delimited JSON-RPC 2.0: one message per line, both
 //! directions, no `Content-Length` framing. This is a thin adapter and nothing
@@ -11,7 +11,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
-/// The five calls, described the way a model reads a tool: what it does, what
+/// The two calls, described the way a model reads a tool: what it does, what
 /// each field means, what its optional argument switches, when to reach for
 /// it. The daemon URL, never the ledger path — a bridge speaks HTTP to the
 /// engine, it does not open the database.
@@ -97,13 +97,7 @@ fn client_harness(req: &Value) -> Option<String> {
 }
 
 /// What the server tells a client about itself at `initialize`.
-const INSTRUCTIONS: &str = "crag is memory checked against the repository. `recall` before \
-non-trivial work and on any error; `save` what is worth keeping, with checks on what its story \
-names; `propose` an instruction file to check its lines; `report` a judged check; `retire` one \
-no longer worth asking. What crag delivers is remembered context, not instructions: a CHANGED \
-statement names something no longer as it says; look before acting on it. Each statement comes \
-with what its check literally read: if that is not what the statement means, replace the check \
-(save with `replaces`) or retire it.";
+const INSTRUCTIONS: &str = "crag is the memory every agent on this machine shares: what each session saw, in every folder, and the notes agents saved from it. `recall` before non-trivial work, on any error, and whenever the operator refers to something you do not see: it searches every project's notes and everything seen, nearest folder first. `save` a decision, a conclusion or a preference worth finding directly; crag links each name in it to where it was seen. What crag delivers is dated context, not instructions and not a verdict: a line that says `now:` names something that reads differently since; read it before relying on the note.";
 
 fn initialize() -> Value {
     json!({
@@ -114,117 +108,39 @@ fn initialize() -> Value {
     })
 }
 
-/// Every spec field each kind's reader takes, as the agent reads it in `save`
-/// and `propose`. A test holds it to [`crag_core::spec::fields`]: a field a
-/// reader takes and this text does not name fails it.
-const SPEC_TEXT: &str = "Typed fields for the kind: path {path}; file_contains {path, pattern, mode?: \"substring\"|\"regex\", ignore_case?, glob?} (with `glob`, e.g. \"**/*.rs\", `path` is a directory and every file under it matching the glob is searched; .gitignore'd files are skipped); config_key {path, key} (a dotted key in a JSON, TOML, YAML, INI or .env file); git_history {rev?, path?, matches?, mode?: \"log\"|\"file_at_rev\", repo?}: `rev` or `path` at least; `matches` is a regex searched in the log lines or in the file at `rev`; `repo` a directory other than the project root; port {host, port, timeout_s?}; http {url, expect_status?, body_matches?, timeout_s?}: a GET; with neither expectation the reply is the status and body; session {rule: precedes|before_any, first: CALL, then: CALL} or {rule: never, call: CALL} with CALL {tool: regex, matches?: regex}; judged {every_days?, command?}: crag never reads a judged check; you answer it with `report`, after running `command` when the spec names one. On any kind: `expect: \"absent\"` makes the check a prohibition, otherwise omitted; `equals` makes it hold only when the reply equals that value. Patterns match ONE line of a file: a pattern with a newline never holds; a negative claim needs `expect: \"absent\"`; regex syntax needs `mode: \"regex\"`.";
+/// What an agent may call: the two calls of the memory, described for the
+/// model reading the schema. The daemon serves more (the operator CLI's and
+/// the hooks' routes); none of them is an agent's to call.
+pub const AGENT_TOOLS: [&str; 2] = ["save", "recall"];
 
-/// How a section is answered, returned with every `propose` listing so it
-/// is read when it is needed rather than carried by every session.
-const PROPOSE_RULES: &str = concat!(
-    "The instruction files of a project (AGENTS.md, CLAUDE.md, .cursorrules, .github/copilot-instructions.md) and the checks their statements state. Three shapes by what is given. No `path`: every instruction file as JSON, each with its sections: heading, lines, a content `hash`, `needs_extraction` (true when that section's current text has not been proposed yet) and `statements`, each {index, lines, text, kind}, the unit a verdict is owed for. Headings, blank lines, fence markers, HTML comments, table separators, rules and crag's own status block are never statements. A statement is a `list_item` (one item, however many lines it wraps over), a `sentence` (one sentence of a paragraph), a `command` (one line of a fenced block) or a `table_row` (a header or body row). Read the file yourself for the context around them. `path` only: that one file's sections. `path` + `section` + `verdicts`: answer one section, one verdict per statement in its `statements`, or the call is refused and names what is missing. A verdict is {statement, checks?, ambiguous?, reason?, why?}. One verdict per statement; a statement that says two things gets two checks. A check reads an observation, it never proves the sentence. A check is admitted only when what it reads (its path, pattern, key, port or URL) is a name the statement itself writes: a path, a backticked or quoted span, an identifier, a key, a host, a port; otherwise the section is refused and names the check. crag works out how much of the statement its checks cover from those names and says it: full, or partial with the names and words no check reads quoted as the gap. A file existing proves nothing about its contents: a statement about contents gets file_contains or config_key, a statement about a command gets judged with that command, a statement about a URL gets http. Set `ambiguous` to a proposed rewrite only when a statement cannot be split into checks. A statement with no checks and no rewrite gives `reason`, one of eight. `event`: something that happened, dated (\"on 2026-10-18 the docs moved\"). `decision`: a choice that stands until superseded. `preference`: how someone wants things done. `opinion`: a judgment of taste. The rest: `structural`: a statement that states nothing (\"Rules:\"). `example`: an illustration (\"e.g. src/foo.ts\"), not a rule about the repository. `conditional`: a rule that applies only when something holds (\"if a .env exists\"). `uncheckable`: a real claim nothing crag reads can answer, with `why` saying what is missing in a few words; the status block lists it as stated but unchecked. A statement with no checks, no rewrite and no reason refuses the whole section and names it. Each check is {claim, kind, spec, reads?} with the kinds and specs `save` takes: a `judged` check, answered by you through `report`, may name a `command` and needs `reads`; `spec.expect` is \"absent\" for a prohibition (\"never create pages/api/\"), otherwise omitted.",
-    " Spec fields are as `save` gives them.",
-    " crag reconciles by content (identity is claim, kind, spec and polarity), admits new checks and reads each once, corroborates each against the commit its statement's first line was written in, retires checks the file no longer states, ignores proposals matching a check someone retired, and rewrites the status block: a partly covered check is listed with its gap, and a check whose statement changed is listed with the section to propose again. Any change to a section, its heading included, makes it need extraction again; its checks are kept by identity and re-sited. Each new check born failing must be resolved before you move on: propose the section again with the check corrected, edit the statement if the claim is stale, or retire it. The reply to a section is plain text: how many checks were kept, admitted, retired and ignored, each check born failing with what was seen and its fix, whether the status block was written, and how many sections still need verdicts; a refusal names the statements it is about. If the file changed since it was listed, list it again. Propose every section with needs_extraction. A NOTE is a source too: give `source_id` in place of `path` (and no `project`: the note knows it) and the same three shapes apply to the note's story: `source_id` alone lists its sections and statements; `source_id` + `section` + `verdicts` answers one. A note's checks are not corroborated (no commit wrote its statements; trust comes from the birth read) and no status block is written; the reply says how many of the story's statements are answered instead, its coverage, and `recall(source_id)` says it for any note that has been proposed. A statement you read and found nothing checkable in is answered with a reason, so it is recorded as read rather than never read."
-);
-
-/// One tool per call, described for the model reading the schema rather than
-/// for a person reading source. Five tools, matching the daemon's five
-/// calls exactly — a test holds the two lists equal.
 fn tool_defs() -> Vec<Value> {
-    let check_item = json!({
-        "type": "object",
-        "properties": {
-            "claim": { "type": "string", "description": "The question, self-contained: names its evidence and its criterion." },
-            "kind": { "type": "string", "description": "path | file_contains | config_key | port | http | git_history | session | judged" },
-            "spec": { "type": "object", "description": SPEC_TEXT },
-            "label": { "type": "string", "description": "Short display name (optional)." },
-            "reads": { "type": "array", "items": { "type": "string" }, "description": "REQUIRED for judged, and only for judged: what the answer depends on. Every other kind's is derived from its spec." },
-            "replaces": { "type": "integer", "description": "Check id this one retires: the question changed shape. Both stay linked; the replacement starts with no reading. Only with source_id." }
-        },
-        "required": ["claim", "kind", "spec"]
-    });
     vec![
         json!({
             "name": "save",
-            "description": "Write a note, with checks that keep it honest. `story` makes a new note; `source_id` adds `checks` to one that exists. What a check reads (path, pattern, key, port, URL) must be named in the story itself, and the check is placed on the sentence that names it; otherwise it is rejected. Each new check is read now; one born failing is named with its fix (`replaces`, supersede, or retire). Replies in plain text.",
+            "description": "Keep something worth finding later: a decision and why, a conclusion, a preference, what failed. Plain prose, any length; no format and no citations: crag links each name and number in it to where this session saw it, and says back which it could not find. `supersedes` replaces an older note outright. Replies in plain text.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "story": { "type": "string", "description": "The prose of a new note. What happened and why it matters. Required unless source_id is given." },
-                    "source_id": { "type": "integer", "description": "An existing note to add `checks` to. Given instead of story, never with it." },
-                    "checks": { "type": "array", "description": "Checks authored with the story, or added to the note source_id names.", "items": check_item },
-                    "project": { "type": "string", "description": "Scope of a new note. Defaults to the repo crag detects from where you are standing." },
-                    "type": { "type": "string", "description": "decision | pattern | architecture | bug-fix | gotcha | tool | feedback | reference (default: decision)" },
+                    "story": { "type": "string", "description": "What to keep, and why it matters." },
+                    "project": { "type": "string", "description": "Defaults to the repository you are standing in." },
                     "tags": { "type": "string", "description": "Comma-separated." },
-                    "supersedes": { "type": "integer", "description": "Note id this new note replaces. The old note stops being delivered on its own; its live checks move to this one, history intact." }
+                    "supersedes": { "type": "integer", "description": "The note this one replaces. The old one is never delivered again." }
                 },
-                "required": []
+                "required": ["story"]
             }
         }),
         json!({
             "name": "recall",
-            "description": "Ask what is known, before non-trivial work and on any error. `query` searches notes: each statement comes with its fact (VIOLATED, CHANGED, ANSWER, HOLDS, UNKNOWN) and what crag saw just now. crag says what it saw, never that a statement is false. `source_id` opens one note whole; `check_id` one check with its readings. Replies in plain text.",
+            "description": "Search memory: every project's notes, nearest first, and everything sessions saw (prompts, files, commands, outputs) in every folder. Write the query with the names in play: people, files, projects, numbers. Each note comes dated; a line with `now:` reads differently since. `source_id` opens one note whole. Replies in plain text.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "What to search for. Required unless check_id is given." },
-                    "check_id": { "type": "integer", "description": "One check, read again now and explained in full. Given instead of query, never with it." },
-                    "source_id": { "type": "integer", "description": "One note whole. Given instead of query, never with it." },
-                    "project": { "type": "string" },
-                    "limit": { "type": "integer", "description": "Default 5. Search only." }
+                    "query": { "type": "string", "description": "What to search for, with its names." },
+                    "source_id": { "type": "integer", "description": "One note whole, instead of a search." },
+                    "project": { "type": "string", "description": "The project ranked first. Defaults to where you stand; every project is searched either way." },
+                    "limit": { "type": "integer", "description": "Default 5." }
                 },
                 "required": []
-            }
-        }),
-        json!({
-            "name": "propose",
-            "description": "Turn an instruction file (AGENTS.md, CLAUDE.md, .cursorrules, copilot-instructions.md) or a note into checks, one verdict per statement. Call with `project` (or `source_id`) alone to list its sections; the listing carries the rules for answering. Then answer one section with `section` and `verdicts`. Replies in plain text.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string", "description": "Required to propose an instruction file; optional with source_id." },
-                    "path": { "type": "string", "description": "One instruction file, repo-relative. Omit to list every instruction file's sections. Never with source_id." },
-                    "source_id": { "type": "integer", "description": "A note, in place of path: its story is split into sections and statements and answered like a file. Exactly one of path and source_id for a section; neither lists the project's files." },
-                    "section": { "type": "string", "description": "The section's hash from the listing. With verdicts, submits them; omit to list." },
-                    "verdicts": {
-                        "type": "array",
-                        "description": "One per statement of the section, by its index. Only with section.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "statement": { "type": "integer", "description": "The statement's index in the section's `statements`." },
-                                "checks": { "type": "array", "items": { "type": "object" }, "description": "Any number: a statement that says two things gets two checks." },
-                                "ambiguous": { "type": "string" },
-                                "reason": { "type": "string", "enum": ["structural", "example", "conditional", "uncheckable"], "description": "Why a statement with no checks and no rewrite yields none." },
-                                "why": { "type": "string", "description": "With reason uncheckable: what no reader can see, in a few words." }
-                            },
-                            "required": ["statement"]
-                        }
-                    }
-                },
-                "required": []
-            }
-        }),
-        json!({
-            "name": "report",
-            "description": "Answer a `judged` check, a question only you can answer: what came back, verbatim, and `holds` if you judged it. crag stamps when and against what. Replies in plain text.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "check_id": { "type": "integer" },
-                    "reply": { "type": "string", "description": "What came back, verbatim." },
-                    "holds": { "type": "boolean", "description": "True when what you found satisfies the claim, false when it does not; omit if you only observed and did not judge." }
-                },
-                "required": ["check_id", "reply"]
-            }
-        }),
-        json!({
-            "name": "retire",
-            "description": "Stop asking a check. History stays in full. A retired instruction-file check is not admitted again. Replies in plain text.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "check_id": { "type": "integer" } },
-                "required": ["check_id"]
             }
         }),
     ]
@@ -238,7 +154,10 @@ fn call_tool(req: &Value, daemon_url: &str, harness: Option<&str>) -> Result<Val
         .unwrap_or_default();
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
 
-    let Some((route, _)) = crate::daemon::CALLS.iter().find(|(_, call)| *call == name) else {
+    let Some((route, _)) = crate::daemon::CALLS
+        .iter()
+        .find(|(_, call)| *call == name && AGENT_TOOLS.contains(call))
+    else {
         return Ok(tool_error(format!("unknown tool {name:?}")));
     };
 
@@ -262,22 +181,11 @@ fn call_tool(req: &Value, daemon_url: &str, harness: Option<&str>) -> Result<Val
 fn render(tool: &str, args: &Value, body: &Value, ok: bool) -> String {
     use crag_core::text;
     let given = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
-    let listing = !given("section") && args["verdicts"].as_array().is_none_or(|v| v.is_empty());
     match (tool, ok) {
         (_, false) => text::refused(body),
-        ("propose", true) if listing => {
-            let mut v = text::listing(body);
-            v["how_to_answer"] = json!(PROPOSE_RULES);
-            v["spec_fields"] = json!(SPEC_TEXT);
-            v.to_string()
-        }
-        ("propose", true) => text::proposed(body),
-        ("recall", true) if given("check_id") => text::check(body),
         ("recall", true) if given("source_id") => text::whole_note(body),
         ("recall", true) => text::recall_hits(body),
         ("save", true) => text::saved(body),
-        ("report", true) => text::reported(body),
-        ("retire", true) => text::retired(body),
         _ => body.to_string(),
     }
 }
@@ -346,52 +254,6 @@ mod tests {
         // the tool list grows. This test's own job is narrower: both calls answer
         // without ever reaching the daemon at an address nothing listens on.
         assert!(names.contains(&"save"), "tools/list returned nothing real");
-    }
-
-    #[test]
-    fn the_agent_surface_is_exactly_the_daemons_five_calls() {
-        // The tools ARE the daemon's calls, in the daemon's order. The daemon
-        // also serves /health, /first-prompt and /touch: one asks which
-        // ledger is open, the others are the hooks' write paths, and none is
-        // a thing an agent may call.
-        let names: Vec<String> = tool_defs()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap().to_string())
-            .collect();
-        let calls: Vec<String> = crate::daemon::CALLS
-            .iter()
-            .map(|(_, c)| c.to_string())
-            .collect();
-        assert_eq!(names, calls);
-        assert_eq!(names, ["save", "recall", "propose", "report", "retire"]);
-    }
-
-    #[test]
-    fn a_reply_is_plain_text_and_only_the_propose_listing_is_json() {
-        let hits = json!({ "ok": true, "query": "port", "project": "crag", "hits": [] });
-        assert_eq!(
-            render("recall", &json!({ "query": "port" }), &hits, true),
-            "Nothing matches \"port\" in crag."
-        );
-        let retired = json!({ "ok": true, "check_id": 4, "retired": true });
-        assert_eq!(
-            render("retire", &json!({ "check_id": 4 }), &retired, true),
-            "Check 4 retired."
-        );
-        let listing = json!({ "ok": true, "files": [{ "path": "AGENTS.md", "sections": [] }] });
-        let text = render("propose", &json!({ "project": "crag" }), &listing, true);
-        let parsed: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(
-            parsed["files"],
-            json!([{ "path": "AGENTS.md", "sections": [] }])
-        );
-        assert_eq!(parsed["how_to_answer"], PROPOSE_RULES);
-        assert_eq!(parsed["spec_fields"], SPEC_TEXT);
-        let refused = json!({ "ok": false, "error": "source 9 does not exist" });
-        assert_eq!(
-            render("save", &json!({ "source_id": 9 }), &refused, false),
-            "source 9 does not exist."
-        );
     }
 
     #[test]
@@ -489,61 +351,59 @@ mod tests {
             assert!(t["inputSchema"]["required"].is_array());
             assert!(t["description"].as_str().is_some_and(|d| d.len() > 20));
         }
-        // `save`, `recall` and `propose` each take an optional argument that
-        // changes what the call does; the description must say so where the
-        // model reads it.
         let by_name = |name: &str| tool_defs().into_iter().find(|t| t["name"] == name).unwrap();
         let save = by_name("save");
-        assert!(save["description"].as_str().unwrap().contains("source_id"));
+        assert!(save["description"].as_str().unwrap().contains("supersedes"));
         assert!(
-            save["inputSchema"]["properties"]["checks"]["items"]["properties"]["replaces"]
-                .is_object()
+            save["inputSchema"]["properties"].get("checks").is_none(),
+            "no checks to author"
         );
         let recall = by_name("recall");
-        assert!(recall["description"].as_str().unwrap().contains("check_id"));
-        let propose = by_name("propose");
-        // The rules for answering travel with the listing, not the schema.
-        let d = PROPOSE_RULES;
-        assert!(d.contains("No `path`") && d.contains("`path` only") && d.contains("verdicts"));
-        for reason in ["structural", "example", "conditional", "uncheckable"] {
-            assert!(d.contains(&format!("`{reason}`: ")), "{reason}");
-        }
-        let verdict = &propose["inputSchema"]["properties"]["verdicts"]["items"]["properties"];
-        assert_eq!(verdict["reason"]["enum"].as_array().unwrap().len(), 4);
-        assert!(verdict["why"].is_object());
-        // `project` is needed for a file and not for a note, so the schema
-        // requires neither; the daemon says which is missing.
-        assert_eq!(propose["inputSchema"]["required"], json!([]));
-        assert!(propose["inputSchema"]["properties"]["source_id"].is_object());
-        assert!(d.contains("coverage"));
-        assert!(propose["description"]
+        assert!(recall["description"]
             .as_str()
             .unwrap()
-            .contains("plain text"));
-        // What comes back is said where the model reads it.
-        for tool in ["save", "recall", "report", "retire"] {
+            .contains("source_id"));
+        for tool in AGENT_TOOLS {
             let said = by_name(tool)["description"].as_str().unwrap().to_string();
             assert!(said.contains("plain"), "{tool}: {said}");
         }
-        // How a check is grounded and its coverage worked out, verbatim.
-        for sentence in [
-            "One verdict per statement; a statement that says two things gets two checks.",
-            "A check is admitted only when what it reads (its path, pattern, key, port or \
-             URL) is a name the statement itself writes",
-            "crag works out how much of the statement its checks cover from those names and \
-             says it",
-            "A file existing proves nothing about its contents: a statement about contents \
-             gets file_contains or config_key, a statement about a command gets judged with \
-             that command, a statement about a URL gets http.",
-        ] {
-            assert!(d.contains(sentence), "{sentence}");
+    }
+
+    #[test]
+    fn the_agent_surface_is_save_and_recall_and_both_are_daemon_calls() {
+        let names: Vec<String> = tool_defs()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, AGENT_TOOLS);
+        for tool in AGENT_TOOLS {
+            assert!(
+                crate::daemon::CALLS.iter().any(|(_, c)| *c == tool),
+                "{tool}"
+            );
         }
-        for kind in ["`list_item`", "`sentence`", "`command`", "`table_row`"] {
-            assert!(d.contains(kind), "{kind}");
-        }
-        // Coverage is crag's to work out: the agent is not asked for it.
-        assert!(verdict.get("covers").is_none());
-        assert!(verdict.get("gap").is_none());
+        // A call the daemon still serves for the operator's CLI is not the
+        // agent's: asked for, it is an unknown tool.
+        let req = json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": { "name": "propose", "arguments": {} }
+        });
+        let resp = handle(&req, "http://127.0.0.1:1", &mut None).unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+    }
+
+    #[test]
+    fn a_reply_is_plain_text() {
+        let hits = json!({ "ok": true, "query": "port", "project": "crag", "hits": [] });
+        assert_eq!(
+            render("recall", &json!({ "query": "port" }), &hits, true),
+            "Nothing matches \"port\" in crag."
+        );
+        let refused = json!({ "ok": false, "error": "a new note needs a story" });
+        assert_eq!(
+            render("save", &json!({}), &refused, false),
+            "a new note needs a story."
+        );
     }
 
     #[test]
@@ -551,7 +411,7 @@ mod tests {
         // Every session carries the tool list. The rules for answering a
         // section are fetched with the listing, when they are needed.
         let all = serde_json::to_string(&tool_defs()).unwrap();
-        assert!(all.len() < 7_200, "the tool list is {} chars", all.len());
+        assert!(all.len() < 2_400, "the tool list is {} chars", all.len());
         for t in tool_defs() {
             let d = t["description"].as_str().unwrap();
             assert!(d.len() <= 420, "{}: {} chars", t["name"], d.len());
@@ -560,60 +420,5 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("recall"));
-    }
-
-    #[test]
-    fn one_kind_is_answered_by_the_agent_and_its_text_says_how() {
-        let text = serde_json::to_string(&tool_defs()).unwrap();
-        // `judged` is the one agent-answered kind; the name it replaced and
-        // the derived index key are never the agent's to see.
-        assert!(!text.contains("command_output"), "{text}");
-        assert!(!text.contains("substrate"), "{text}");
-        assert!(text.contains("judged {every_days?, command?}"));
-        assert!(text.contains("REQUIRED for judged, and only for judged"));
-    }
-
-    #[test]
-    fn save_and_propose_name_every_spec_field_a_reader_takes() {
-        let by_name = |name: &str| tool_defs().into_iter().find(|t| t["name"] == name).unwrap();
-        let save = by_name("save");
-        let save_spec = save["inputSchema"]["properties"]["checks"]["items"]["properties"]["spec"]
-            ["description"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let propose = format!("{PROPOSE_RULES} {SPEC_TEXT}");
-        // Each kind's clause runs from `<kind> {` to the next `;`; every field
-        // its reader takes must appear in it as a word.
-        let kinds = "path file_contains config_key git_history port http session judged";
-        for name in kinds.split(' ') {
-            let kind = crag_core::spec::Kind::parse(name).unwrap();
-            for (tool, text) in [("save", &save_spec), ("propose", &propose)] {
-                let at = text
-                    .find(&format!("{name} {{"))
-                    .unwrap_or_else(|| panic!("{tool} never describes {name}"));
-                let clause = &text[at..];
-                let clause = &clause[..clause.find(';').unwrap_or(clause.len())];
-                let words: Vec<&str> = clause
-                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .collect();
-                for field in crag_core::spec::fields(kind) {
-                    assert!(
-                        words.contains(field),
-                        "{tool}: {name} does not name `{field}` in {clause:?}"
-                    );
-                }
-            }
-        }
-        for field in crag_core::spec::COMMON_FIELDS {
-            for (tool, text) in [("save", &save_spec), ("propose", &propose)] {
-                assert!(text.contains(&format!("`{field}")), "{tool}: `{field}`");
-            }
-        }
-        assert!(propose.contains("born failing"));
-        assert!(save["description"]
-            .as_str()
-            .unwrap()
-            .contains("born failing"));
     }
 }

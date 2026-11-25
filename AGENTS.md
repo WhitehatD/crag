@@ -4,9 +4,10 @@ crag verifies the instruction files coding agents read. It reads AGENTS.md,
 CLAUDE.md, .cursorrules and .github/copilot-instructions.md, turns each claim
 into a check an agent proposes, reads every check it can, and writes the
 verdict back into the file.
-A check belongs to a source: a note crag holds (`save`, `recall`) or an
-instruction file the repository holds (`propose`), and the agent has five
-tools: `save`, `recall`, `propose`, `report`, `retire`.
+It also keeps everything sessions saw (`crates/crag-core/src/observe.rs`):
+every prompt and tool result, by folder, never edited. The agent has two
+tools, `recall` and `save`; the daemon still serves `propose`, `report` and
+`retire` for `crag check` and the operator CLI.
 
 ## Layout
 

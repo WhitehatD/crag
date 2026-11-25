@@ -104,13 +104,17 @@ one file on your machine. No account, no cloud, no telemetry.
 
 <br>
 
-**Five tools your agent gets (MCP):** `save` a memory with checks ·
-`recall` memories, re-checked · `propose` checks for an instruction file ·
-`report` an answer only the agent can give · `retire` a check.
+**Two tools your agent gets (MCP):** `recall` searches every project's
+notes and everything sessions saw, nearest folder first · `save` keeps a
+decision, a conclusion or a preference, and crag links each name in it to
+where it was seen.
 
-**Five verdicts:** `HOLDS` still true · `CHANGED` no longer as remembered,
-with what is there now · `VIOLATED` a rule was broken · `ANSWER` the agent
-must answer · `UNKNOWN` can't be checked from here, with the reason.
+**What it records on its own:** every prompt and tool result, in the folder
+it happened in, never edited. A new session is told where the last one in
+its folder stopped, however that one ended.
+
+**What it says, never a verdict:** each note dated, and `now:` under it when
+something it names reads differently than when it was written.
 
 ```text
 crag init | uninstall          set up or remove crag on this machine

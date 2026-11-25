@@ -118,8 +118,11 @@ pub struct Dialect {
     /// handoff or a broken rule handed over once into a dropped stdout is
     /// one the agent never hears.
     pub prompt_context: bool,
-    /// Whether what a post-tool hook prints reaches the model at all. Where
-    /// it does not, crag puts nothing there but its failure line.
+    /// Whether what a post-tool hook prints reaches the model at all. crag
+    /// prints nothing after a tool today but its failure line; the fact is
+    /// kept declared so a line there is never added for a harness that
+    /// drops it.
+    #[allow(dead_code)]
     pub tool_context: bool,
     /// The seconds each moment's hook is given before the harness kills it,
     /// in [`Event::ALL`] order, written into every entry crag installs. The
