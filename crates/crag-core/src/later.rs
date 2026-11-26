@@ -117,8 +117,8 @@ pub fn cited(story: &str) -> Vec<i64> {
 /// Record, as edges, what a note saved before refs lines says of earlier
 /// notes: `supersedes` for each note it replaced, `cites` for each it names
 /// as a note ([`cited`]). Only an earlier note (ids only grow) that exists,
-/// never itself. A note with a refs line declared its own. Returns how many
-/// edges were recorded.
+/// never itself. A note with a refs line gets exactly the edges it declares.
+/// Returns how many edges were recorded.
 pub fn backfill_citations(conn: &Connection) -> Result<usize> {
     let rows: Vec<(i64, String)> = {
         let mut stmt = conn.prepare(
@@ -140,7 +140,14 @@ pub fn backfill_citations(conn: &Connection) -> Result<usize> {
     )?;
     let mut n = 0;
     for (id, content) in &rows {
-        if crate::refs::parse(content).is_ok() {
+        // A refs line saved where nothing recorded it (a daemon from before
+        // refs lines) is recorded as it declares, each ref to an earlier note.
+        if let Ok(refs) = crate::refs::parse(content) {
+            for r in refs.iter().filter(|r| r.id < *id) {
+                if cited_note.exists([r.id])? {
+                    n += put.execute(params![id, r.id, r.relation.as_str()])?;
+                }
+            }
             continue;
         }
         let replaced: Vec<i64> = replaced_by
@@ -416,5 +423,30 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(edges, vec![(b, a, "cites".to_string())], "not {c}");
+    }
+
+    #[test]
+    fn a_refs_line_nothing_recorded_is_recorded_as_it_declares() {
+        let conn = ledger();
+        let a = note(&conn, "2026-11-01", "first");
+        // Saved by a daemon from before refs lines: the line is only text.
+        conn.execute(
+            "INSERT INTO insights (project, type, content, created_at, status, origin)
+             VALUES ('p', 'decision', ?1, '2026-11-02', 'active', 'ledger')",
+            [format!(
+                "second, insight #{a} in prose\nrefs: builds on #{a} · see #999"
+            )],
+        )
+        .unwrap();
+        let b = conn.last_insert_rowid();
+        backfill_citations(&conn).unwrap();
+        let edges: Vec<(i64, i64, String)> = conn
+            .prepare("SELECT note_id, ref_id, relation FROM note_refs")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(edges, vec![(b, a, "builds on".to_string())]);
     }
 }
