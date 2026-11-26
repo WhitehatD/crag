@@ -93,6 +93,11 @@ const MIGRATIONS: &[Migration] = &[
     (41, "citation_edges", citation_edges),
     (42, "rebuild_edges", rebuild_edges),
     (43, "save_attempts", save_attempts),
+    (
+        44,
+        "checks_stay_with_their_note",
+        checks_stay_with_their_note,
+    ),
 ];
 
 /// The observation stream ([`crate::observe`]): every prompt and tool result,
@@ -166,6 +171,63 @@ fn citation_edges(conn: &Connection) -> Result<()> {
 fn rebuild_edges(conn: &Connection) -> Result<()> {
     conn.execute("DELETE FROM note_refs", [])?;
     crate::later::backfill_citations(conn)?;
+    Ok(())
+}
+
+/// Every check a superseding note inherited goes back to the note it was
+/// written for, retired with it ([`crate::source::supersede`] no longer
+/// moves them). A check older than the note it sits on came from the chain
+/// of notes that note replaced: the oldest replaced note in that chain
+/// created after the check, else the newest one, is where it is returned.
+/// Its readings stay where they are, under the check.
+fn checks_stay_with_their_note(conn: &Connection) -> Result<()> {
+    // A ledger from before notes were dated has no chain to walk.
+    if !has_column(conn, "insights", "created_at")? || !has_column(conn, "insights", "origin")? {
+        return Ok(());
+    }
+    let moved: Vec<(i64, i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.insight_id, c.created_at FROM checks c
+               JOIN insights i ON i.id = c.insight_id
+              WHERE c.retired_at IS NULL AND i.origin = 'ledger'
+                AND i.created_at IS NOT NULL AND c.created_at < i.created_at",
+        )?;
+        let r = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        r.collect::<rusqlite::Result<_>>()?
+    };
+    let now = crate::store::record::utcnow_iso();
+    for (check, holder, born) in moved {
+        // Walk back the replaced chain: holder -> what it superseded -> ...
+        let mut owner = holder;
+        let mut at = holder;
+        for _ in 0..64 {
+            let prev: Option<(i64, Option<String>)> = conn
+                .query_row(
+                    "SELECT id, created_at FROM insights WHERE superseded_by = ?1
+                      ORDER BY id DESC LIMIT 1",
+                    [at],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            let Some((prev, created)) = prev else { break };
+            owner = prev;
+            at = prev;
+            if created.as_deref().is_some_and(|c| c <= born.as_str()) {
+                break;
+            }
+        }
+        let reason = if owner == holder {
+            "carried onto a note it was not written for".to_string()
+        } else {
+            crate::source::replaced_reason(holder)
+        };
+        conn.execute(
+            "UPDATE checks SET insight_id = ?1, retired_at = ?2, updated_at = ?2,
+                               retired_reason = ?3
+              WHERE id = ?4",
+            params![owner, now, reason, check],
+        )?;
+    }
     Ok(())
 }
 

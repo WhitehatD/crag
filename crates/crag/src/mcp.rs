@@ -153,6 +153,9 @@ fn call_tool(req: &Value, daemon_url: &str, harness: Option<&str>) -> Result<Val
         .and_then(Value::as_str)
         .unwrap_or_default();
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
+    if let Some(refused) = unknown_arguments(name, &args) {
+        return Ok(tool_error(refused));
+    }
 
     let Some((route, _)) = crate::daemon::CALLS
         .iter()
@@ -188,6 +191,33 @@ fn render(tool: &str, args: &Value, body: &Value, ok: bool) -> String {
         ("save", true) => text::saved(body),
         _ => body.to_string(),
     }
+}
+
+/// Why a call is refused for an argument its tool does not take, or `None`.
+/// The daemon serves the operator and the hooks more than an agent may do
+/// (`checks`, `source_id` on save, `check_id` on recall): the bridge passes
+/// on only what the agent's schema names.
+fn unknown_arguments(tool: &str, args: &Value) -> Option<String> {
+    let defs = tool_defs();
+    let def = defs.iter().find(|d| d["name"] == tool)?;
+    let known = def["inputSchema"]["properties"].as_object()?;
+    let extra: Vec<&str> = args
+        .as_object()?
+        .iter()
+        .filter(|(k, v)| !v.is_null() && !known.contains_key(k.as_str()))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    if extra.is_empty() {
+        return None;
+    }
+    let mut names: Vec<&str> = known.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    Some(format!(
+        "{tool} takes {}; not {}. A note is its story and its refs line: crag derives \
+         its checks from the files the story names.",
+        names.join(", "),
+        extra.join(", ")
+    ))
 }
 
 fn tool_error(message: String) -> Value {

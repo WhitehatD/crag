@@ -693,22 +693,6 @@ pub fn saved(v: &Value) -> String {
             .collect();
         parts.push(format!("{} rejected: {}", rejected.len(), each.join(" ")));
     }
-    let inherited = v["inherited"].as_array().cloned().unwrap_or_default();
-    if !inherited.is_empty() {
-        let old = n(v, "superseded").unwrap_or_default();
-        let each: Vec<String> = inherited
-            .iter()
-            .map(|c| {
-                let check = n(c, "check_id").unwrap_or_default();
-                format!("{} (#{check})", quote(s(c, "claim")))
-            })
-            .collect();
-        parts.push(format!(
-            "{} from #{old} came with it, read again whenever this note is delivered: {}.",
-            crate::verdict::plural(inherited.len(), "check"),
-            each.join("; ")
-        ));
-    }
     parts.join(" ")
 }
 
