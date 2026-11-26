@@ -1021,6 +1021,11 @@ async fn save(
                         eprintln!("crag: recording note {id}'s refs failed: {e:#}");
                     }
                     refs = declared;
+                    if let Some(folder) = folder_of(&headers) {
+                        if let Err(e) = crag_core::refs::mark_shown(&conn, folder, &[id]) {
+                            eprintln!("crag: recording note {id} as shown failed: {e:#}");
+                        }
+                    }
                     // The files the refs line declares, as they are now: what
                     // a later delivery says changed since is computed from git.
                     let folder = folder_of(&headers);
@@ -1183,7 +1188,9 @@ async fn save(
     let (unreferenced, unshown) = if created {
         let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
         let found = if refs.is_empty() {
-            (shown_to(&conn, &headers, &session), Vec::new())
+            let mut shown = shown_to(&conn, &headers, &session);
+            shown.retain(|n| *n != id);
+            (shown, Vec::new())
         } else {
             let unshown = folder_of(&headers)
                 .and_then(|f| crag_core::refs::unshown(&conn, f, &refs).ok())
@@ -1548,7 +1555,20 @@ fn search(
     out.sort_by(|a, b| b.0.total_cmp(&a.0));
     out.truncate(body.limit);
     if !body.reports_shown {
-        let ids: Vec<i64> = out.iter().filter_map(|(_, h)| h["id"].as_i64()).collect();
+        // A hit and every note its later line names were put in front of
+        // the agent.
+        let ids: Vec<i64> = out
+            .iter()
+            .flat_map(|(_, h)| {
+                h["id"].as_i64().into_iter().chain(
+                    h["later"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|l| l["id"].as_i64()),
+                )
+            })
+            .collect();
         mark_shown(app, headers, &ids);
     }
     let elapsed_ms = started.elapsed().as_millis();
@@ -1858,6 +1878,8 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
             }
             if let Ok(later) = crag_core::later::later(store.conn(), source.id, 5) {
                 if !later.is_empty() {
+                    let named: Vec<i64> = later.iter().map(|l| l.id).collect();
+                    mark_shown(app, headers, &named);
                     out["later"] = serde_json::json!(later);
                 }
             }
@@ -4662,6 +4684,17 @@ mod tests {
         )
         .await;
         assert_eq!(seen["unshown"], serde_json::json!([]), "{seen}");
+        // A note saved here, and a note a later line named, count as shown.
+        let mine = seen["source_id"].as_i64().unwrap();
+        let cites_mine = from_folder(
+            &app,
+            "/save",
+            "D:/w/crag",
+            serde_json::json!({ "story": format!("z
+refs: builds on #{mine}") }),
+        )
+        .await;
+        assert_eq!(cites_mine["unshown"], serde_json::json!([]), "{cites_mine}");
     }
 
     #[tokio::test]
