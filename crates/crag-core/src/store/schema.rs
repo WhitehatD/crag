@@ -92,6 +92,7 @@ const MIGRATIONS: &[Migration] = &[
     (40, "notes_shown_in", notes_shown_in),
     (41, "citation_edges", citation_edges),
     (42, "rebuild_edges", rebuild_edges),
+    (43, "save_attempts", save_attempts),
 ];
 
 /// The observation stream ([`crate::observe`]): every prompt and tool result,
@@ -165,6 +166,26 @@ fn citation_edges(conn: &Connection) -> Result<()> {
 fn rebuild_edges(conn: &Connection) -> Result<()> {
     conn.execute("DELETE FROM note_refs", [])?;
     crate::later::backfill_citations(conn)?;
+    Ok(())
+}
+
+/// Every attempt to save a new note and how its refs line fared
+/// ([`crate::refs::log_attempt`]): what measures whether agents state the
+/// relations they were shown, refusals included, which leave no note.
+fn save_attempts(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS save_attempts (
+             id           INTEGER PRIMARY KEY AUTOINCREMENT,
+             at           TEXT    NOT NULL,
+             folder       TEXT,
+             harness      TEXT,
+             outcome      TEXT    NOT NULL,
+             note_id      INTEGER,
+             refs         INTEGER NOT NULL DEFAULT 0,
+             unshown      INTEGER NOT NULL DEFAULT 0,
+             unreferenced INTEGER NOT NULL DEFAULT 0
+         );",
+    )?;
     Ok(())
 }
 
@@ -1590,6 +1611,7 @@ mod tests {
                 "notes_shown_in",
                 "observations",
                 "observations_fts",
+                "save_attempts",
                 "session_meta",
                 "sessions_answered",
                 "source_embeddings",

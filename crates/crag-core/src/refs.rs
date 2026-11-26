@@ -217,6 +217,74 @@ pub fn unshown(conn: &Connection, folder: &str, refs: &[Ref]) -> Result<Vec<i64>
         .collect())
 }
 
+/// How one attempt to save a new note fared with its refs line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attempt {
+    /// Saved with refs naming notes.
+    Refs,
+    /// Saved with `refs: none`.
+    NoneDeclared,
+    /// Refused: the story had no refs line.
+    NoLine,
+    /// Refused: the line was malformed or repeated.
+    Malformed,
+    /// Refused: a ref named a note that does not exist, or one already
+    /// replaced, or the `supersedes` argument disagreed with the line.
+    BadRef,
+}
+
+impl Attempt {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Attempt::Refs => "refs",
+            Attempt::NoneDeclared => "none",
+            Attempt::NoLine => "refused_no_line",
+            Attempt::Malformed => "refused_malformed",
+            Attempt::BadRef => "refused_bad_ref",
+        }
+    }
+
+    /// The refusal [`parse`] gave, as an attempt.
+    pub fn of_parse_error(reason: &str) -> Attempt {
+        if reason.starts_with("the note has no refs line") {
+            Attempt::NoLine
+        } else {
+            Attempt::Malformed
+        }
+    }
+}
+
+/// One save attempt, for measuring how agents use refs lines. Counts only:
+/// the story is not kept for a refused save.
+#[derive(Debug, Clone, Default)]
+pub struct Logged<'a> {
+    pub folder: Option<&'a str>,
+    pub harness: Option<&'a str>,
+    pub note_id: Option<i64>,
+    pub refs: usize,
+    pub unshown: usize,
+    pub unreferenced: usize,
+}
+
+/// Record one save attempt.
+pub fn log_attempt(conn: &Connection, outcome: Attempt, l: &Logged) -> Result<()> {
+    conn.execute(
+        "INSERT INTO save_attempts (at, folder, harness, outcome, note_id, refs, unshown, unreferenced)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            crate::store::record::utcnow_iso(),
+            l.folder.map(crate::observe::folder_key),
+            l.harness,
+            outcome.as_str(),
+            l.note_id,
+            l.refs as i64,
+            l.unshown as i64,
+            l.unreferenced as i64,
+        ],
+    )?;
+    Ok(())
+}
+
 /// Record note `id`'s refs as edges, replacing any recorded before.
 pub fn record(conn: &Connection, id: i64, refs: &[Ref]) -> Result<()> {
     conn.execute("DELETE FROM note_refs WHERE note_id = ?1", [id])?;

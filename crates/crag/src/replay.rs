@@ -239,10 +239,14 @@ pub fn run(args: &[String]) -> Result<i32> {
     crag_core::later::backfill(&conn)?;
     let fixes = corrected_by(&notes);
     let mut found = 0usize;
+    let mut by_edge = 0usize;
     let mut surfaced = Vec::new();
     for (old, fix) in &fixes {
         let later = crag_core::later::later(&conn, *old, 3)?;
-        found += usize::from(later.iter().any(|l| l.id == *fix));
+        if let Some(l) = later.iter().find(|l| l.id == *fix) {
+            found += 1;
+            by_edge += usize::from(l.relation.is_some());
+        }
     }
     for (i, (id, created, _, _)) in notes.iter().enumerate() {
         if i % 10 == 0 && first_seen.as_deref().is_some_and(|f| created.as_str() >= f) {
@@ -259,9 +263,44 @@ pub fn run(args: &[String]) -> Result<i32> {
         pct(found, fixes.len())
     );
     println!(
+        "    by an edge (refs line or citation) {by_edge} · by shared names alone {}",
+        found - by_edge
+    );
+    println!(
         "  notes with nothing later on their subject: {:.0}%",
         pct(quiet, surfaced.len())
     );
+    println!();
+
+    // How agents use the refs line, from every save attempt since it was
+    // required: refusals leave no note, so they are counted from the log.
+    let attempts: Vec<(String, i64, i64, i64, i64)> = conn
+        .prepare(
+            "SELECT outcome, COUNT(*), SUM(refs), SUM(unshown > 0), SUM(unreferenced > 0)
+               FROM save_attempts GROUP BY outcome ORDER BY outcome",
+        )?
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let total: i64 = attempts.iter().map(|a| a.1).sum();
+    println!("REFS LINES ON SAVE (every attempt since the line was required)");
+    if total == 0 {
+        println!("  no save attempted yet");
+    }
+    for (outcome, n, refs, unshown, unreferenced) in &attempts {
+        let tail = match outcome.as_str() {
+            "refs" => format!(
+                " · {refs} refs · {unshown} naming a note not shown there (a number to check)"
+            ),
+            "none" => format!(" · {unreferenced} after being shown a note on the same names"),
+            _ => String::new(),
+        };
+        println!(
+            "  {outcome:<20} {n:>4} ({:.0}%){tail}",
+            pct(*n as usize, total as usize)
+        );
+    }
     println!();
     println!(
         "{:.0}s · copy at {}",

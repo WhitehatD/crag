@@ -495,6 +495,25 @@ fn session_of(headers: &HeaderMap) -> Session {
     }
 }
 
+/// Record one save attempt ([`crag_core::refs::log_attempt`]) with where it
+/// came from. A failure to log never costs the save.
+fn log_attempt(
+    conn: &rusqlite::Connection,
+    headers: &HeaderMap,
+    session: &Session,
+    outcome: crag_core::refs::Attempt,
+    l: crag_core::refs::Logged,
+) {
+    let l = crag_core::refs::Logged {
+        folder: folder_of(headers),
+        harness: session.harness.as_deref(),
+        ..l
+    };
+    if let Err(e) = crag_core::refs::log_attempt(conn, outcome, &l) {
+        eprintln!("crag: logging a save attempt failed: {e:#}");
+    }
+}
+
 /// The folder a call was made from, when the caller said.
 fn folder_of(headers: &HeaderMap) -> Option<&str> {
     headers.get(CWD_HEADER).and_then(|v| v.to_str().ok())
@@ -947,6 +966,13 @@ async fn save(
                 Ok(r) => r,
                 Err(reason) => {
                     let shown = shown_to(&conn, &headers, &session, None);
+                    log_attempt(
+                        &conn,
+                        &headers,
+                        &session,
+                        crag_core::refs::Attempt::of_parse_error(&reason),
+                        Default::default(),
+                    );
                     return fail(format!("{reason}.{}", shown_sentence(&shown))).into_response();
                 }
             };
@@ -963,6 +989,13 @@ async fn save(
                         id: b,
                     });
                 } else if !replacing.contains(&b) {
+                    log_attempt(
+                        &conn,
+                        &headers,
+                        &session,
+                        crag_core::refs::Attempt::BadRef,
+                        Default::default(),
+                    );
                     return fail(format!(
                         "supersedes is {b} and the refs line supersedes {}: \
                          name #{b} in the refs line",
@@ -973,7 +1006,16 @@ async fn save(
             }
             match crag_core::refs::refusal(&conn, &declared) {
                 Ok(None) => {}
-                Ok(Some(reason)) => return fail(reason).into_response(),
+                Ok(Some(reason)) => {
+                    log_attempt(
+                        &conn,
+                        &headers,
+                        &session,
+                        crag_core::refs::Attempt::BadRef,
+                        Default::default(),
+                    );
+                    return fail(reason).into_response();
+                }
                 Err(e) => return fail(e).into_response(),
             }
             superseded = declared
@@ -1197,14 +1239,32 @@ async fn save(
     // misremembered: said back, never refused, since it exists.
     let (unreferenced, unshown) = if created {
         let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-        if refs.is_empty() {
+        let found = if refs.is_empty() {
             (shown_to(&conn, &headers, &session, Some(id)), Vec::new())
         } else {
             let unshown = folder_of(&headers)
                 .and_then(|f| crag_core::refs::unshown(&conn, f, &refs).ok())
                 .unwrap_or_default();
             (Vec::new(), unshown)
-        }
+        };
+        log_attempt(
+            &conn,
+            &headers,
+            &session,
+            if refs.is_empty() {
+                crag_core::refs::Attempt::NoneDeclared
+            } else {
+                crag_core::refs::Attempt::Refs
+            },
+            crag_core::refs::Logged {
+                note_id: Some(id),
+                refs: refs.len(),
+                unshown: found.1.len(),
+                unreferenced: found.0.len(),
+                ..Default::default()
+            },
+        );
+        found
     } else {
         (Vec::new(), Vec::new())
     };
@@ -4424,6 +4484,14 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM insights", [], |r| r.get(0))
             .unwrap();
         assert_eq!(notes, 1, "a refused save stores nothing");
+        let attempts: Vec<String> = conn
+            .prepare("SELECT outcome FROM save_attempts ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(attempts, ["none", "refused_no_line", "refused_bad_ref"]);
     }
 
     #[tokio::test]
