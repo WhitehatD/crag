@@ -61,10 +61,17 @@ fn handle(req: &Value, daemon_url: &str, harness: &mut Option<String>) -> Option
         "initialize" => Ok(initialize()),
         "tools/list" => Ok(json!({ "tools": tool_defs() })),
         "tools/call" => call_tool(req, daemon_url, harness.as_deref()),
-        // ping and anything else this bridge does not special-case: an empty
-        // success rather than a protocol error, since a client checking
-        // liveness should not have to know this bridge's tool list.
-        _ => Ok(json!({})),
+        "ping" => Ok(json!({})),
+        // Anything else is not served here, and says so: a client probing
+        // for a newer protocol (Codex asks `server/discover` first) falls
+        // back to `initialize` only on "method not found". An empty success
+        // reads to it as a broken handshake, and the tools never load.
+        _ => {
+            return Some(json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": { "code": -32601, "message": format!("method not found: {method}") }
+            }))
+        }
     };
 
     Some(match result {
@@ -266,6 +273,19 @@ mod tests {
         // would itself be a protocol violation.
         let req = json!({ "jsonrpc": "2.0", "method": "tools/list" });
         assert!(handle(&req, "http://x", &mut None).is_none());
+    }
+
+    #[test]
+    fn a_method_not_served_is_method_not_found_and_ping_is_empty() {
+        // Codex asks `server/discover` before `initialize` and falls back
+        // only on -32601; an empty success failed its handshake.
+        let req = json!({ "jsonrpc": "2.0", "id": 0, "method": "server/discover" });
+        let resp = handle(&req, "http://127.0.0.1:1", &mut None).unwrap();
+        assert_eq!(resp["error"]["code"], -32601);
+        assert!(resp.get("result").is_none());
+        let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+        let resp = handle(&req, "http://127.0.0.1:1", &mut None).unwrap();
+        assert_eq!(resp["result"], json!({}));
     }
 
     #[test]
