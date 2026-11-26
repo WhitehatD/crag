@@ -87,6 +87,11 @@ pub fn files(story: &str) -> Vec<String> {
 fn declared(story: &str) -> std::result::Result<(Vec<Ref>, Vec<String>), String> {
     let lines: Vec<&str> = story.lines().filter_map(body_of).collect();
     let body = match lines.as_slice() {
+        [] if story.to_lowercase().contains(" refs:") => {
+            return Err(format!(
+                "the refs line must be a line of its own: put a newline before `refs:`; {FORM}"
+            ))
+        }
         [] => return Err(format!("the note has no refs line: end it with {FORM}")),
         [one] => *one,
         _ => return Err(format!("the note has {} refs lines; give one", lines.len())),
@@ -391,6 +396,7 @@ mod tests {
             .contains("named twice"));
         // A prose mention of refs is not the line.
         assert!(parse("the refs: line comes last").is_err());
+        assert!(parse("a fact. refs: none").unwrap_err().contains("line of its own"));
     }
 
     fn ledger() -> Connection {
