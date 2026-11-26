@@ -96,7 +96,12 @@ pub fn split(text: &str) -> Vec<Section> {
         return Vec::new();
     }
     let status_range = status_block_range(&lines);
-    let in_status = |line_no: usize| status_range.is_some_and(|(s, e)| (s..=e).contains(&line_no));
+    // A note's refs line ([`crate::refs`]) says how it relates to other
+    // notes, and is no statement of it: left out like the status block.
+    let in_status = |line_no: usize| {
+        status_range.is_some_and(|(s, e)| (s..=e).contains(&line_no))
+            || crate::refs::body_of(lines[line_no - 1]).is_some()
+    };
 
     // Boundaries are heading lines plus the implicit start of the file. A
     // `# comment` inside a fenced block is a line of code, not a heading:

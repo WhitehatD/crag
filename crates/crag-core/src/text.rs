@@ -583,6 +583,35 @@ pub fn saved(v: &Value) -> String {
     } else {
         format!("Added to #{id} in {project}.")
     }];
+    let refs: Vec<String> = v["refs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            format!(
+                "{} #{}",
+                s(r, "relation").replace('_', " "),
+                n(r, "id").unwrap_or_default()
+            )
+        })
+        .collect();
+    if !refs.is_empty() {
+        parts.push(format!("Recorded: {}.", refs.join(", ")));
+    }
+    let unreferenced: Vec<String> = v["unreferenced"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_i64)
+        .map(|i| format!("#{i}"))
+        .collect();
+    if !unreferenced.is_empty() {
+        parts.push(format!(
+            "You wrote refs: none, and this session was shown {} on the same names: \
+             if one is related, name it in your next save's refs line.",
+            unreferenced.join(", ")
+        ));
+    }
     if let Some(e) = v.get("evidence") {
         let linked = n(e, "linked").unwrap_or_default();
         let unseen: Vec<&str> = e["unseen"]
@@ -1176,6 +1205,21 @@ If what it says moved: save(source_id=48, checks=[{..., "replaces": 812}]). If t
                             "accepted": [], "rejected": [], "born_failing": [],
                             "statements_owed": 0 });
         assert_eq!(saved(&plain), "Added to #12 in crag.");
+        let linked = json!({ "source_id": 14, "project": "crag", "created": true,
+                             "refs": [ { "relation": "supersedes", "id": 4993 },
+                                       { "relation": "builds_on", "id": 5832 } ],
+                             "unreferenced": [] });
+        assert_eq!(
+            saved(&linked),
+            "Saved #14 in crag. Recorded: supersedes #4993, builds on #5832."
+        );
+        let alone = json!({ "source_id": 15, "project": "crag", "created": true,
+                            "refs": [], "unreferenced": [5747, 5748] });
+        assert_eq!(
+            saved(&alone),
+            "Saved #15 in crag. You wrote refs: none, and this session was shown #5747, \
+             #5748 on the same names: if one is related, name it in your next save's refs line."
+        );
         // An agent's save carries no checks: the reply says where its names
         // were seen, and nothing about verdicts it was never asked for.
         let note = json!({ "source_id": 13, "project": "crag", "created": true,

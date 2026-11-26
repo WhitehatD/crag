@@ -41,6 +41,9 @@ pub mod observe;
 // What was recorded after a note about the same things.
 pub mod later;
 
+// The references line every saved note carries, recorded as exact edges.
+pub mod refs;
+
 // Notes, recall by words and by meaning, and the leaked tool-call markup a
 // story is refused for.
 pub mod recall;

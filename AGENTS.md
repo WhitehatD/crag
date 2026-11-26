@@ -4,7 +4,7 @@ crag verifies the instruction files coding agents read. It reads AGENTS.md,
 CLAUDE.md, .cursorrules and .github/copilot-instructions.md, turns each claim
 into a check an agent proposes, reads every check it can, and writes the
 verdict back into the file.
-It also keeps everything sessions saw (`crates/crag-core/src/observe.rs`):
+It also keeps everything sessions saw (`crates/crag-core/src/observe/mod.rs`):
 every prompt and tool result, by folder, never edited. The agent has two
 tools, `recall` and `save`; the daemon still serves `propose`, `report` and
 `retire` for `crag check` and the operator CLI.
@@ -20,7 +20,8 @@ tools, `recall` and `save`; the daemon still serves `propose`, `report` and
 - `crates/crag-core/src/instruction/statement.rs`: reads a section into statements, the unit a `propose` verdict is owed for.
 - `crates/crag-core/src/store/schema.rs`: every table and column crag reads, and the numbered migrations above the base batch.
 - `crates/crag/src/daemon.rs`: the HTTP daemon, the only writer of the ledger.
-- `crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls; its five tools are the daemon's five calls.
+- `crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls; its two tools, `save` and `recall`, are two of the daemon's calls.
+- `crates/crag-core/src/refs.rs`: the refs line every saved note ends in (`refs: supersedes #N · builds on #N · see #N` or `refs: none`); a save without it is refused, and its refs are stored as edges in `note_refs`.
 - `crates/crag/src/check.rs`: `crag check`, the CI gate over `.crag/checks.json`.
 - `npm/`: the download shim that fetches the release binary; it holds no logic.
 

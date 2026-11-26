@@ -3273,7 +3273,8 @@ mod tests {
             &app,
             "/save",
             serde_json::json!({
-                "story": "The daemon binds loopback only, never 0.0.0.0, on port 8786.",
+                "story": "The daemon binds loopback only, never 0.0.0.0, on port 8786.\n\
+                          refs: none",
                 "project": "crag",
                 "checks": [
                     { "claim": "says 0.0.0.0", "kind": "file_contains",

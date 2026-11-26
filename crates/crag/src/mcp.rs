@@ -117,11 +117,11 @@ fn tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "save",
-            "description": "Keep something worth finding later: a decision and why, a conclusion, a preference, what failed. Plain prose, any length; no format and no citations: crag links each name and number in it to where this session saw it, and says back which it could not find. `supersedes` replaces an older note outright. Replies in plain text.",
+            "description": "Keep something worth finding later: a decision and why, a conclusion, a preference, what failed. Plain prose, ending in ONE line relating it to notes you were shown: `refs: supersedes #4993 · builds on #5832 · see #5747, #5748`, or `refs: none`. Without it the save is refused. supersedes replaces the old note; builds on keeps it. crag links each name in the story to where this session saw it. Replies in plain text.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "story": { "type": "string", "description": "What to keep, and why it matters." },
+                    "story": { "type": "string", "description": "What to keep, and why it matters, ending in its refs line." },
                     "project": { "type": "string", "description": "Defaults to the repository you are standing in." },
                     "tags": { "type": "string", "description": "Comma-separated." },
                     "supersedes": { "type": "integer", "description": "The note this one replaces. The old one is never delivered again." }

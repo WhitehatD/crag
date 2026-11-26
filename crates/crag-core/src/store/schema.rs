@@ -88,6 +88,7 @@ const MIGRATIONS: &[Migration] = &[
     (36, "notes_shown", notes_shown),
     (37, "observations_by_time", observations_by_time),
     (38, "note_names", note_names),
+    (39, "note_refs", note_refs),
 ];
 
 /// The observation stream ([`crate::observe`]): every prompt and tool result,
@@ -128,6 +129,21 @@ fn note_names(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_note_names_name ON note_names (name, note_id);",
     )?;
     crate::later::backfill(conn)?;
+    Ok(())
+}
+
+/// The edges each note's refs line declares ([`crate::refs`]): which
+/// earlier note it supersedes, builds on or points to, indexed both ways.
+fn note_refs(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS note_refs (
+             note_id  INTEGER NOT NULL,
+             ref_id   INTEGER NOT NULL,
+             relation TEXT    NOT NULL,
+             PRIMARY KEY (note_id, ref_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_note_refs_ref ON note_refs (ref_id, note_id);",
+    )?;
     Ok(())
 }
 
@@ -1531,6 +1547,7 @@ mod tests {
                 "insights",
                 "insights_fts",
                 "note_names",
+                "note_refs",
                 "notes_shown",
                 "observations",
                 "observations_fts",

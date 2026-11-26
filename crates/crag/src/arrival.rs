@@ -457,7 +457,27 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    async fn post(app: &axum::Router, path: &str, body: serde_json::Value) -> serde_json::Value {
+    /// Post `body` to `path`. A saved story with no refs line is given
+    /// `refs: none`: these tests are about everything else a save does;
+    /// the refs line's own are in `crag_core::refs` and the daemon's.
+    async fn post(
+        app: &axum::Router,
+        path: &str,
+        mut body: serde_json::Value,
+    ) -> serde_json::Value {
+        if let Some(story) = body.get("story").and_then(|s| s.as_str()) {
+            if path == "/save" && crag_core::refs::parse(story).is_err() {
+                body["story"] = format!("{story}\nrefs: none").into();
+            }
+        }
+        post_raw(app, path, body).await
+    }
+
+    async fn post_raw(
+        app: &axum::Router,
+        path: &str,
+        body: serde_json::Value,
+    ) -> serde_json::Value {
         let req = Request::builder()
             .method("POST")
             .uri(path)

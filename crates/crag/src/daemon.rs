@@ -495,6 +495,55 @@ fn session_of(headers: &HeaderMap) -> Session {
     }
 }
 
+/// The notes session `sid` was shown, most recent first, at most five. With
+/// `about`, only those sharing a specific name with that note.
+fn shown_to(conn: &rusqlite::Connection, sid: Option<&str>, about: Option<i64>) -> Vec<i64> {
+    let Some(sid) = sid else {
+        return Vec::new();
+    };
+    let rows = match about {
+        None => conn
+            .prepare(
+                "SELECT note_id FROM notes_shown WHERE session_id = ?1
+                  ORDER BY shown_at DESC, note_id DESC LIMIT 5",
+            )
+            .and_then(|mut st| {
+                st.query_map([sid], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()
+            }),
+        Some(id) => conn
+            .prepare(
+                "SELECT s.note_id FROM notes_shown s
+                  WHERE s.session_id = ?1 AND s.note_id != ?2
+                    AND EXISTS (SELECT 1 FROM note_names a JOIN note_names b ON b.name = a.name
+                                 WHERE a.note_id = s.note_id AND b.note_id = ?2)
+                  ORDER BY s.shown_at DESC, s.note_id DESC LIMIT 5",
+            )
+            .and_then(|mut st| {
+                st.query_map(rusqlite::params![sid, id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()
+            }),
+    };
+    rows.unwrap_or_default()
+}
+
+/// `#1, #2`.
+fn ids(ids: &[i64]) -> String {
+    ids.iter()
+        .map(|i| format!("#{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// ` This session was shown #1, #2.`, or nothing.
+fn shown_sentence(shown: &[i64]) -> String {
+    if shown.is_empty() {
+        String::new()
+    } else {
+        format!(" This session was shown {}.", ids(shown))
+    }
+}
+
 fn fail(e: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
     (
         StatusCode::BAD_REQUEST,
@@ -830,6 +879,8 @@ async fn save(
     let roots = DeviceRoots::load(app.roots.as_deref());
     let resolve = |p: &str| roots.resolve(&store, p);
 
+    let mut refs: Vec<crag_core::refs::Ref> = Vec::new();
+    let mut superseded: Vec<i64> = Vec::new();
     let id = match (body.source_id, body.story.as_deref()) {
         (Some(_), Some(_)) => {
             return fail(
@@ -858,22 +909,67 @@ async fn save(
         },
         (None, Some(story)) => {
             let project = project_or_standing(body.project.as_deref(), &headers, &store, &roots);
-            // A note that says in its own words which note it replaces
-            // replaces it: an agent writes "supersedes #4993" far more often
-            // than it passes `supersedes`. Only a live note is replaced.
-            let supersedes = body.supersedes.or_else(|| {
-                crag_core::later::replaces(story)
-                    .filter(|old| crag_core::source::supersedable(&conn, *old).is_ok())
-            });
+            // The agent states how the note relates to the ones it was
+            // shown, in the story's refs line; crag records exactly that and
+            // infers no relation from words. A story without one is refused,
+            // naming what this session was shown.
+            use crag_core::refs::{Ref, Relation};
+            let mut declared = match crag_core::refs::parse(story) {
+                Ok(r) => r,
+                Err(reason) => {
+                    let shown = shown_to(&conn, session.session_id.as_deref(), None);
+                    return fail(format!("{reason}.{}", shown_sentence(&shown))).into_response();
+                }
+            };
+            let replacing: Vec<i64> = declared
+                .iter()
+                .filter(|r| r.relation == Relation::Supersedes)
+                .map(|r| r.id)
+                .collect();
+            if let Some(b) = body.supersedes {
+                if replacing.is_empty() {
+                    declared.retain(|r| r.id != b);
+                    declared.push(Ref {
+                        relation: Relation::Supersedes,
+                        id: b,
+                    });
+                } else if !replacing.contains(&b) {
+                    return fail(format!(
+                        "supersedes is {b} and the refs line supersedes {}: \
+                         name #{b} in the refs line",
+                        ids(&replacing)
+                    ))
+                    .into_response();
+                }
+            }
+            match crag_core::refs::refusal(&conn, &declared) {
+                Ok(None) => {}
+                Ok(Some(reason)) => return fail(reason).into_response(),
+                Err(e) => return fail(e).into_response(),
+            }
+            superseded = declared
+                .iter()
+                .filter(|r| r.relation == Relation::Supersedes)
+                .map(|r| r.id)
+                .collect();
             match crag_core::save_note(
                 &conn,
                 story,
                 project.as_deref(),
                 &body.r#type,
                 body.tags.as_deref(),
-                supersedes,
+                superseded.first().copied(),
             ) {
                 Ok(id) => {
+                    for old in superseded.iter().skip(1) {
+                        if let Err(e) = crag_core::source::supersede(&conn, id, *old) {
+                            eprintln!("crag: note {id} replacing #{old} failed: {e:#}");
+                        }
+                    }
+                    if let Err(e) = crag_core::refs::record(&conn, id, &declared) {
+                        eprintln!("crag: recording note {id}'s refs failed: {e:#}");
+                    }
+                    refs = declared;
                     if let Err(e) = crag_core::later::index_names(&conn, id, story) {
                         eprintln!("crag: indexing note {id}'s names failed: {e:#}");
                     }
@@ -1026,7 +1122,7 @@ async fn save(
     // question about the OLD story; the new one may no longer say it, so
     // every one is named with its fact, to be kept or retired, never moved
     // across in silence.
-    let inherited: Vec<serde_json::Value> = if created && body.supersedes.is_some() {
+    let inherited: Vec<serde_json::Value> = if created && !superseded.is_empty() {
         live_before
             .iter()
             .map(|c| {
@@ -1066,12 +1162,20 @@ async fn save(
         }
         _ => Vec::new(),
     };
+    // `refs: none` from a session that was shown notes about the same
+    // things is said back: the agent may have missed a relation.
+    let unreferenced = if created && refs.is_empty() {
+        let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+        shown_to(&conn, session.session_id.as_deref(), Some(id))
+    } else {
+        Vec::new()
+    };
     let mut reply = serde_json::json!({
         "ok": true, "source_id": id, "project": note_project, "created": created,
         "accepted": accepted, "rejected": rejected,
         "born_failing": born_failing, "statements_owed": statements_owed,
-        "inherited": inherited, "superseded": body.supersedes,
-        "derived": derived,
+        "inherited": inherited, "superseded": superseded.first(),
+        "derived": derived, "refs": refs, "unreferenced": unreferenced,
     });
     if let Some(e) = evidence.filter(|e| e.looked > 0) {
         reply["evidence"] = serde_json::json!({ "linked": e.linked.len(), "unseen": e.unseen });
@@ -3953,7 +4057,7 @@ mod tests {
         let whole = post(&app, "/recall", serde_json::json!({ "source_id": note })).await;
         assert_eq!(
             whole["story"],
-            "The entry point is src/index.ts. Everything starts there."
+            "The entry point is src/index.ts. Everything starts there.\nrefs: none"
         );
         assert_eq!(whole["facts"]["changed"], 1);
         assert_eq!(whole["statements"][0]["fact"], "changed");
@@ -3971,7 +4075,19 @@ mod tests {
         assert!(stored.unwrap().contains("src/main.ts"));
     }
 
-    async fn post(app: &Router, path: &str, body: serde_json::Value) -> serde_json::Value {
+    /// Post `body` to `path`. A saved story with no refs line is given
+    /// `refs: none`: these tests are about everything else a save does;
+    /// the refs line's own are in `crag_core::refs` and the daemon's.
+    async fn post(app: &Router, path: &str, mut body: serde_json::Value) -> serde_json::Value {
+        if let Some(story) = body.get("story").and_then(|s| s.as_str()) {
+            if path == "/save" && crag_core::refs::parse(story).is_err() {
+                body["story"] = format!("{story}\nrefs: none").into();
+            }
+        }
+        post_raw(app, path, body).await
+    }
+
+    async fn post_raw(app: &Router, path: &str, body: serde_json::Value) -> serde_json::Value {
         let req = Request::builder()
             .method("POST")
             .uri(path)
@@ -4186,6 +4302,172 @@ mod tests {
         let missing = post(&app, "/save", serde_json::json!({ "source_id": 999_999 })).await;
         assert_eq!(missing["ok"], false, "{missing}");
         assert!(missing["error"].as_str().unwrap().contains("999999"));
+    }
+
+    /// Save `story` as session `sid` would, with no refs line added.
+    async fn save_as(app: &Router, sid: &str, body: serde_json::Value) -> serde_json::Value {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/save")
+            .header("content-type", "application/json")
+            .header(SESSION_HEADER, sid)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn shown(db: &Path, sid: &str, notes: &[i64]) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        for n in notes {
+            conn.execute(
+                "INSERT INTO notes_shown (session_id, note_id, shown_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![sid, n, format!("2026-11-26T10:00:0{n}")],
+            )
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_story_without_a_refs_line_is_refused_naming_what_the_session_was_shown() {
+        let Bed { app, db, .. } = bed("refs-missing");
+        let a = post(
+            &app,
+            "/save",
+            serde_json::json!({ "story": "LOAN_LEDGER.md ref 551203" }),
+        )
+        .await["source_id"]
+            .as_i64()
+            .unwrap();
+        shown(&db, "s1", &[a]);
+        let refused = save_as(
+            &app,
+            "s1",
+            serde_json::json!({ "story": "LOAN_LEDGER.md moved; supersedes #1 in prose" }),
+        )
+        .await;
+        assert_eq!(refused["ok"], false, "{refused}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains("no refs line"), "{error}");
+        assert!(
+            error.contains(&format!("This session was shown #{a}.")),
+            "{error}"
+        );
+        let made_up = save_as(
+            &app,
+            "s1",
+            serde_json::json!({ "story": "x\nrefs: see #999999" }),
+        )
+        .await;
+        assert_eq!(made_up["ok"], false, "{made_up}");
+        assert!(made_up["error"]
+            .as_str()
+            .unwrap()
+            .contains("no note #999999"));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let notes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM insights", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(notes, 1, "a refused save stores nothing");
+    }
+
+    #[tokio::test]
+    async fn a_refs_line_is_recorded_as_edges_and_supersedes_replaces() {
+        let Bed { app, db, .. } = bed("refs-edges");
+        let id = |v: serde_json::Value| v["source_id"].as_i64().unwrap();
+        let old = id(post(
+            &app,
+            "/save",
+            serde_json::json!({ "story": "the deadline is 3 Dec" }),
+        )
+        .await);
+        let base = id(post(
+            &app,
+            "/save",
+            serde_json::json!({ "story": "the loan exists" }),
+        )
+        .await);
+        let new = save_as(
+            &app,
+            "s1",
+            serde_json::json!({
+                "story": format!("the deadline is 7 Dec\nrefs: supersedes #{old} · builds on #{base}"),
+            }),
+        )
+        .await;
+        assert_eq!(new["ok"], true, "{new}");
+        assert_eq!(new["superseded"], old, "{new}");
+        assert_eq!(
+            new["refs"],
+            serde_json::json!([
+                { "relation": "supersedes", "id": old },
+                { "relation": "builds_on", "id": base },
+            ])
+        );
+        let new_id = id(new);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (by, status): (Option<i64>, String) = conn
+            .query_row(
+                "SELECT superseded_by, status FROM insights WHERE id = ?1",
+                [old],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((by, status.as_str()), (Some(new_id), "superseded"));
+        let edges: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM note_refs WHERE note_id = ?1",
+                [new_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(edges, 2);
+        // Words are not a relation: a prose "supersedes" under `refs: none`
+        // replaces nothing.
+        let prose = save_as(
+            &app,
+            "s1",
+            serde_json::json!({ "story": format!("this supersedes #{base} in words\nrefs: none") }),
+        )
+        .await;
+        assert_eq!(prose["ok"], true, "{prose}");
+        assert!(prose["superseded"].is_null(), "{prose}");
+        // An argument and the line that disagree are refused.
+        let clash = save_as(
+            &app,
+            "s1",
+            serde_json::json!({ "story": format!("y\nrefs: supersedes #{base}"), "supersedes": new_id }),
+        )
+        .await;
+        assert_eq!(clash["ok"], false, "{clash}");
+    }
+
+    #[tokio::test]
+    async fn refs_none_after_being_shown_a_note_on_the_same_names_is_said_back() {
+        let Bed { app, db, .. } = bed("refs-none");
+        let id = |v: serde_json::Value| v["source_id"].as_i64().unwrap();
+        let loan = id(post(
+            &app,
+            "/save",
+            serde_json::json!({ "story": "LOAN_LEDGER.md says ref 551203" }),
+        )
+        .await);
+        let other = id(post(
+            &app,
+            "/save",
+            serde_json::json!({ "story": "the CRM uses PORT_8080_X" }),
+        )
+        .await);
+        shown(&db, "s1", &[loan, other]);
+        let saved = save_as(
+            &app,
+            "s1",
+            serde_json::json!({ "story": "LOAN_LEDGER.md now says ref 551204\nrefs: none" }),
+        )
+        .await;
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert_eq!(saved["unreferenced"], serde_json::json!([loan]), "{saved}");
     }
 
     #[tokio::test]
@@ -6235,7 +6517,7 @@ mod tests {
                     .header("content-type", "application/json")
                     .header(CWD_HEADER, cwd)
                     .body(Body::from(
-                        serde_json::json!({ "story": "a note saved from inside the repo" })
+                        serde_json::json!({ "story": "a note saved from inside the repo\nrefs: none" })
                             .to_string(),
                     ))
                     .unwrap();
@@ -6282,7 +6564,8 @@ mod tests {
         let save = |pattern: &str| {
             let app = app.clone();
             let body = serde_json::json!({
-                "story": "The backend depends on oauth2-client and web in build.gradle.kts.",
+                "story": "The backend depends on oauth2-client and web in build.gradle.kts.\n\
+                          refs: none",
                 "project": "widget",
                 "checks": [{ "claim": "depends", "kind": "file_contains",
                              "spec": { "path": "build.gradle.kts", "pattern": pattern } }],
