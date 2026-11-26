@@ -1691,6 +1691,15 @@ fn understood(event: Event, incoming: &harness::Incoming) -> bool {
 /// specific, and when no daemon answers: a pre-tool hook never stands
 /// between the agent and its work.
 fn before_acting(incoming: &Incoming, daemon_url: &str) -> String {
+    // A call to crag's own memory acts on nothing: a note's names in a save
+    // or a recall are what it is about, not what it would change.
+    if incoming
+        .tool
+        .as_deref()
+        .is_some_and(|t| t.starts_with(CRAG_TOOL_PREFIX))
+    {
+        return String::new();
+    }
     let about = [
         incoming.command.as_deref(),
         incoming.call.as_ref().and_then(|c| c.subject.as_deref()),
@@ -2108,6 +2117,13 @@ mod tests {
             ..incoming
         };
         assert_eq!(before_acting(&quiet, &no_daemon()), "");
+        // crag's own calls ask the daemon nothing either.
+        let own = Incoming {
+            tool: Some("mcp__crag__save".into()),
+            command: Some("supersedes #5843 on port 47123".into()),
+            ..quiet
+        };
+        assert_eq!(before_acting(&own, &no_daemon()), "");
     }
 
     #[test]

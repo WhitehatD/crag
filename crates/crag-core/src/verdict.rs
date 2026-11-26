@@ -391,8 +391,23 @@ pub fn observed(kind: crate::spec::Kind, spec: &crate::spec::Spec, r: &Reading) 
             let glob = spec.glob();
             let files =
                 glob.map(|g| format!("file in {} matching {g}", path.trim_end_matches('/')));
+            let renamed = w.and_then(|w| w.renamed_to.as_ref());
             if outcome == Outcome::Missing {
-                return format!("{path} does not exist.{}", pattern_now(w));
+                return match renamed {
+                    Some(to) => format!(
+                        "{path} does not exist. {} renamed it to {}, which does not contain {pattern} either.",
+                        commit_phrase(&to.commit),
+                        to.path
+                    ),
+                    None => format!("{path} does not exist.{}", pattern_now(w)),
+                };
+            }
+            if let (Some(to), true, true) = (renamed, present, !reply.is_empty()) {
+                return format!(
+                    "{} contains {pattern}. {} renamed {path} to it.",
+                    to.path,
+                    commit_phrase(&to.commit)
+                );
             }
             if !reply.is_empty() {
                 let subject = match &files {

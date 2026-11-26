@@ -202,6 +202,30 @@ pub fn of_reading(
     find(&repo, &rel, kind, spec)
 }
 
+/// `spec` read at the path its file was renamed to (`w.renamed_to`), in the
+/// same form: repository-relative when it was relative, absolute under the
+/// repository when it was absolute. `None` when nothing was renamed or the
+/// spec reads a glob, not one file.
+pub fn moved_spec(spec: &Spec, w: &Whereabouts, root: Option<&Path>) -> Option<Spec> {
+    let to = w.renamed_to.as_ref()?;
+    if spec.glob().is_some() {
+        return None;
+    }
+    let (repo, _) = locate(spec, root)?;
+    let raw = crate::read::file::spec_path(spec)?;
+    let absolute = Path::new(raw).is_absolute() || raw.as_bytes().get(1) == Some(&b':');
+    let new = if absolute {
+        crate::paths::slash(repo.join(&to.path))
+    } else {
+        // A relative spec reads under the project root, which `locate`
+        // returned as the repository: the same form either way.
+        to.path.clone()
+    };
+    let mut v = spec.0.clone();
+    v["path"] = serde_json::Value::String(new);
+    Some(Spec(v))
+}
+
 /// The output of one git call that ran to completion.
 struct GitOut {
     code: Option<i32>,
@@ -343,6 +367,13 @@ fn moved_pattern(root: &Path, rel: &str, spec: &Spec, until: Instant) -> Option<
 
     // Uncommitted: HEAD's file has the pattern and the working tree's does not.
     let at_head = bounded_git(root, &["show", &format!("HEAD:{rel}")], until)?;
+    // The file itself moved: its new path, which the check is read at again
+    // ([`moved_spec`]) before anything says the pattern is gone.
+    if at_head.code != Some(0) {
+        if let Some(w) = moved_path(root, rel, until).filter(|w| w.renamed_to.is_some()) {
+            return Some(w);
+        }
+    }
     if at_head.code == Some(0) && at_head.stdout.lines().any(|l| rx.is_match(l)) {
         let diff = bounded_git(root, &["diff", "-U0", "--no-color", "HEAD"], until)?;
         return Some(Whereabouts {
@@ -542,6 +573,32 @@ mod tests {
         assert_eq!(r.commit.subject, "move the entry point to main.ts");
         assert_eq!(r.commit.date.len(), 10);
         assert!(w.at.is_some());
+    }
+
+    #[test]
+    fn a_pattern_in_a_renamed_file_names_the_new_path_to_read_it_at() {
+        let dir = repo("rename-pattern");
+        std::fs::create_dir_all(dir.join("src/entry")).unwrap();
+        git(&dir, &["mv", "src/index.ts", "src/entry/mod.ts"]);
+        git(&dir, &["commit", "-q", "-m", "entry becomes a module"]);
+        let s = spec(serde_json::json!({ "path": "src/index.ts", "pattern": "hook failed" }));
+        let w = find_twice(&dir, "src/index.ts", Kind::FileContains, &s).unwrap();
+        assert_eq!(w.renamed_to.as_ref().unwrap().path, "src/entry/mod.ts");
+        let moved = moved_spec(&s, &w, Some(&dir)).unwrap();
+        assert_eq!(moved.0["path"], "src/entry/mod.ts");
+        assert_eq!(moved.0["pattern"], "hook failed");
+        let abs = spec(serde_json::json!({
+            "path": crate::paths::slash(dir.join("src/index.ts")),
+            "pattern": "hook failed",
+        }));
+        let moved = moved_spec(&abs, &w, None).unwrap();
+        assert!(
+            moved.0["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("/src/entry/mod.ts"),
+            "{moved:?}"
+        );
     }
 
     #[test]

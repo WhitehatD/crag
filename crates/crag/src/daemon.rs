@@ -4100,6 +4100,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_note_about_what_a_file_says_still_holds_after_the_file_is_renamed() {
+        let Bed { app, db, .. } = bed("follow-move");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("src/observe.rs"), "pub fn specific_names() {}\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "first"]);
+        let file = crag_core::paths::slash(repo.join("src/observe.rs"));
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "src/observe.rs defines specific_names.",
+                "project": "crag",
+                "checks": [{ "claim": "src/observe.rs defines specific_names.",
+                             "kind": "file_contains",
+                             "spec": { "path": file, "pattern": "specific_names" } }]
+            }),
+        )
+        .await;
+        let check = saved["accepted"][0].as_i64().unwrap();
+        std::fs::create_dir_all(repo.join("src/observe")).unwrap();
+        git_in(&repo, &["mv", "src/observe.rs", "src/observe/mod.rs"]);
+        git_in(&repo, &["commit", "-q", "-m", "observe becomes a module"]);
+        let ask = serde_json::json!({ "query": "specific_names", "project": "crag" });
+        let hit = post(&app, "/recall", ask.clone()).await;
+        assert_eq!(hit["hits"][0]["facts"]["holds"], 1, "{hit}");
+        let one = post(&app, "/recall", serde_json::json!({ "check_id": check })).await;
+        assert_eq!(one["readings"][0]["outcome"], "found", "{one}");
+        let observed = one["observed"].as_str().unwrap();
+        assert!(
+            observed.starts_with("src/observe/mod.rs contains \"specific_names\".")
+                || observed.contains("observe/mod.rs contains \"specific_names\""),
+            "{observed}"
+        );
+        assert!(observed.contains("observe becomes a module"), "{observed}");
+        // Gone from the new path too: said as a rename, then the pattern.
+        std::fs::write(repo.join("src/observe/mod.rs"), "pub fn other() {}\n").unwrap();
+        git_in(&repo, &["commit", "-q", "-am", "drop it"]);
+        post(&app, "/recall", ask).await;
+        let gone = post(&app, "/recall", serde_json::json!({ "check_id": check })).await;
+        assert_eq!(gone["readings"][0]["outcome"], "missing", "{gone}");
+        assert!(
+            gone["observed"]
+                .as_str()
+                .unwrap()
+                .contains("does not contain \"specific_names\" either"),
+            "{gone}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_recall_hit_is_its_statements_with_what_was_seen_and_where_it_went() {
         let Bed { app, db, .. } = bed("recall-whereabouts");
         let repo = db.parent().unwrap().join("repo");

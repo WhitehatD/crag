@@ -119,7 +119,40 @@ pub fn ask(resolver: &CachedRoots<'_>, check: &Check) -> Option<CheckResult> {
     result.whereabouts = whereabouts(resolver, check.kind, &check.spec, &result, || {
         resolver.store.last_whereabouts(check.id)
     });
-    Some(result)
+    Some(followed(resolver, check.kind, &check.spec, result, &ctx))
+}
+
+/// A `file_contains` reading of a file git renamed, read again at its new
+/// path: a note that names `observe.rs` is still right about what the file
+/// says once it is `observe/mod.rs`. Found there, the reading is that one,
+/// with the rename kept in its whereabouts so it is said; else `result`.
+fn followed(
+    resolver: &CachedRoots<'_>,
+    kind: crate::spec::Kind,
+    spec: &crate::spec::Spec,
+    result: CheckResult,
+    ctx: &ExecContext<'_>,
+) -> CheckResult {
+    if kind != crate::spec::Kind::FileContains || result.outcome != crate::reply::Outcome::Missing {
+        return result;
+    }
+    let Some(w) = result.whereabouts.clone() else {
+        return result;
+    };
+    let root = spec.project().and_then(|p| resolver.root_for(p));
+    let Some(moved) = crate::read::whereabouts::moved_spec(spec, &w, root.as_deref()) else {
+        return result;
+    };
+    match read::read(kind, &moved, ctx) {
+        Some(mut r)
+            if r.outcome == crate::reply::Outcome::Found
+                && r.reply.as_deref().is_some_and(|t| !t.trim().is_empty()) =>
+        {
+            r.whereabouts = Some(w);
+            r
+        }
+        _ => result,
+    }
 }
 
 /// Where the target of a failing file reading went
@@ -171,7 +204,10 @@ pub fn birth(
         }),
         Some(mut r) => {
             r.whereabouts = whereabouts(resolver, kind, spec, &r, || None);
-            Ok(Some(r))
+            let ctx = ExecContext {
+                resolve_root: resolver,
+            };
+            Ok(Some(followed(resolver, kind, spec, r, &ctx)))
         }
         None => Ok(None),
     }
@@ -530,9 +566,18 @@ fn deliver(
             .as_ref()
             .map(|(p, h)| format!("{}|{h}", p.display()));
         let key = (store.path().to_path_buf(), d.check.id);
-        let stamped = stamp.is_some()
+        // A target git renamed is read at its new path ([`followed`]), which
+        // this stamp of the old one does not see change: always read again.
+        let moved = d
+            .latest
+            .as_ref()
+            .and_then(|l| l.whereabouts.as_ref())
+            .is_some_and(|w| w.renamed_to.is_some());
+        let stamped = !moved
+            && stamp.is_some()
             && d.latest.as_ref().and_then(|l| l.stamp.as_deref()) == stamp.as_deref();
         if d.latest.is_some()
+            && !moved
             && (stamped || (content.is_some() && unchanged(&key, content.as_ref())))
         {
             read_now = true;
