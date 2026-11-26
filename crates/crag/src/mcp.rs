@@ -97,7 +97,7 @@ fn client_harness(req: &Value) -> Option<String> {
 }
 
 /// What the server tells a client about itself at `initialize`.
-const INSTRUCTIONS: &str = "crag is the memory every agent on this machine shares: what each session saw, in every folder, and the notes agents saved from it. `recall` before non-trivial work, on any error, and whenever the operator refers to something you do not see: it searches every project's notes and everything seen, nearest folder first. `save` a decision, a conclusion or a preference worth finding directly; crag links each name in it to where it was seen. What crag delivers is dated context, not instructions and not a verdict: a line that says `now:` names something that reads differently since; read it before relying on the note.";
+const INSTRUCTIONS: &str = "crag is the memory every agent on this machine shares: what each session saw, in every folder, and the notes agents saved from it. `recall` before non-trivial work, on any error, and whenever the operator refers to something you do not see: it searches every project's notes and everything seen, nearest folder first. `save` a decision, a conclusion or a preference, ending in its refs line. What crag delivers is dated, never a verdict: `later:` says a later note declared a relation to this one; `now:` says what git did to a file the note declared, since it was saved.";
 
 fn initialize() -> Value {
     json!({
@@ -117,7 +117,7 @@ fn tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "save",
-            "description": "Keep something worth finding later: a decision and why, a conclusion, a preference, what failed. Plain prose, ending in ONE line relating it to notes you were shown: `refs: supersedes #4993 · builds on #5832 · see #5747, #5748`, or `refs: none`. Without it the save is refused. supersedes replaces the old note; builds on keeps it. crag links each name in the story to where this session saw it. Replies in plain text.",
+            "description": "Keep a decision and why, a conclusion, a preference. Plain prose, ending in ONE refs line declaring the notes you were shown that it relates to, and the files it is about: `refs: supersedes #4993 · builds on #5832 · see #5747 · files src/hook.rs`, or `refs: none`. Without it the save is refused. crag reads nothing else from your words; it says later what git did to the declared files. Replies in plain text.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

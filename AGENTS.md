@@ -21,7 +21,9 @@ tools, `recall` and `save`; the daemon still serves `propose`, `report` and
 - `crates/crag-core/src/store/schema.rs`: every table and column crag reads, and the numbered migrations above the base batch.
 - `crates/crag/src/daemon.rs`: the HTTP daemon, the only writer of the ledger.
 - `crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls; its two tools, `save` and `recall`, are two of the daemon's calls.
-- `crates/crag-core/src/refs.rs`: the refs line every saved note ends in (`refs: supersedes #N · builds on #N · see #N` or `refs: none`); a save without it is refused, and its refs are stored as edges in `note_refs`.
+- `crates/crag-core/src/refs.rs`: the refs line every saved note ends in (`refs: supersedes #N · builds on #N · see #N · files a.rs`, or `refs: none`); a save without it is refused, and its links are stored in `note_refs`.
+- `crates/crag-core/src/files.rs`: the files a refs line declares, recorded with their hash and commit at save; what git did to them since is computed at delivery, never stored.
+- crag reads nothing from a note's words: no name matching, no inferred links, no derived checks.
 - `crates/crag/src/check.rs`: `crag check`, the CI gate over `.crag/checks.json`.
 - `npm/`: the download shim that fetches the release binary; it holds no logic.
 

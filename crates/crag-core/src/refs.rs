@@ -58,8 +58,9 @@ pub struct Ref {
 
 /// The form a refs line takes, for a refusal to quote.
 pub const FORM: &str =
-    "`refs: supersedes #N · builds on #N · see #N` (any of them, ids comma-separated), \
-     or `refs: none` when no note is related";
+    "`refs: supersedes #N · builds on #N · see #N · files path/a.rs, path/b.rs` \
+     (any of them, ids and paths comma-separated), or `refs: none` when no note is \
+     related (`refs: none · files path/a.rs` still declares files)";
 
 /// What follows `refs:` when `line` is a refs line. A refs line is about the
 /// note, not a statement of it: the splitter leaves it out.
@@ -70,34 +71,64 @@ pub fn body_of(line: &str) -> Option<&str> {
         .map(|_| l[5..].trim())
 }
 
-/// The refs a story declares: `Ok(vec![])` for `refs: none`, `Err` with the
-/// reason when the line is missing, repeated or malformed.
+/// The note refs a story declares: `Ok(vec![])` for `refs: none`, `Err`
+/// with the reason when the line is missing, repeated or malformed.
 pub fn parse(story: &str) -> std::result::Result<Vec<Ref>, String> {
+    declared(story).map(|(notes, _)| notes)
+}
+
+/// The files a story's refs line declares the note is about, as written.
+/// Empty when it declares none or the line does not parse.
+pub fn files(story: &str) -> Vec<String> {
+    declared(story).map(|(_, f)| f).unwrap_or_default()
+}
+
+/// The one refs line of `story`, read: its note refs and its files.
+fn declared(story: &str) -> std::result::Result<(Vec<Ref>, Vec<String>), String> {
     let lines: Vec<&str> = story.lines().filter_map(body_of).collect();
     let body = match lines.as_slice() {
         [] => return Err(format!("the note has no refs line: end it with {FORM}")),
         [one] => *one,
         _ => return Err(format!("the note has {} refs lines; give one", lines.len())),
     };
-    if body.eq_ignore_ascii_case("none") {
-        return Ok(Vec::new());
-    }
     let mut out: Vec<Ref> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut none = false;
+    let mut in_files = false;
     let mut relation: Option<Relation> = None;
     for item in body.split(['·', ',', ';']).map(str::trim) {
         if item.is_empty() {
             continue;
         }
+        if item.eq_ignore_ascii_case("none") {
+            none = true;
+            in_files = false;
+            continue;
+        }
+        let head = item.split_whitespace().next().unwrap_or_default();
+        if head.eq_ignore_ascii_case("files") || head.eq_ignore_ascii_case("file") {
+            in_files = true;
+            let rest = item[head.len()..].trim();
+            if !rest.is_empty() {
+                files.push(rest.to_string());
+            }
+            continue;
+        }
         let Some(hash) = item.rfind('#') else {
+            if in_files {
+                files.push(item.to_string());
+                continue;
+            }
             return Err(format!(
                 "{item:?} in the refs line names no #id; use {FORM}"
             ));
         };
+        in_files = false;
         let (word, num) = (item[..hash].trim(), &item[hash + 1..]);
         if !word.is_empty() {
             relation = Some(Relation::parse(word).ok_or_else(|| {
                 format!(
-                    "{word:?} in the refs line is not a relation: use supersedes, builds on or see"
+                    "{word:?} in the refs line is not a relation: use supersedes, builds on, see or files"
                 )
             })?);
         }
@@ -121,10 +152,16 @@ pub fn parse(story: &str) -> std::result::Result<Vec<Ref>, String> {
             None => out.push(Ref { relation, id }),
         }
     }
-    if out.is_empty() {
-        return Err(format!("the refs line is empty: use {FORM}"));
+    if none && !out.is_empty() {
+        return Err("the refs line says none and names notes; give one or the other".into());
     }
-    Ok(out)
+    if !none && out.is_empty() {
+        return Err(format!(
+            "the refs line names no note: name the notes it relates to, or say none; use {FORM}"
+        ));
+    }
+    files.dedup();
+    Ok((out, files))
 }
 
 /// Why note `id`'s refs cannot be recorded: a ref to a note that does not
@@ -162,7 +199,7 @@ pub fn refusal(conn: &Connection, refs: &[Ref]) -> Result<Option<String>> {
 
 /// How far back a note counts as shown before a save: one stretch of work,
 /// the same window a note's evidence is looked for in.
-pub const SHOWN_DAYS: u64 = crate::observe::EVIDENCE_DAYS;
+pub const SHOWN_DAYS: u64 = 3;
 
 /// Record that `notes` were put in front of an agent working in `folder`.
 pub fn mark_shown(conn: &Connection, folder: &str, notes: &[i64]) -> Result<()> {
@@ -179,14 +216,8 @@ pub fn mark_shown(conn: &Connection, folder: &str, notes: &[i64]) -> Result<()> 
 }
 
 /// The notes shown to an agent working in `folder`, above it or below it,
-/// in the last [`SHOWN_DAYS`], most recent first, at most `limit`. With
-/// `about`, only those stating a specific name note `about` states.
-pub fn shown_in(
-    conn: &Connection,
-    folder: &str,
-    about: Option<i64>,
-    limit: usize,
-) -> Result<Vec<i64>> {
+/// in the last [`SHOWN_DAYS`], most recent first, at most `limit`.
+pub fn shown_in(conn: &Connection, folder: &str, limit: usize) -> Result<Vec<i64>> {
     let folder = crate::observe::folder_key(folder);
     let since = crate::store::record::utc_iso_days_ago(SHOWN_DAYS);
     let mut stmt = conn.prepare(
@@ -195,21 +226,18 @@ pub fn shown_in(
             AND (s.folder = ?1
                  OR substr(?1, 1, length(s.folder) + 1) = s.folder || '/'
                  OR substr(s.folder, 1, length(?1) + 1) = ?1 || '/')
-            AND (?3 IS NULL OR (s.note_id != ?3 AND EXISTS (
-                     SELECT 1 FROM note_names a JOIN note_names b ON b.name = a.name
-                      WHERE a.note_id = s.note_id AND b.note_id = ?3)))
           GROUP BY s.note_id
           ORDER BY MAX(s.shown_at) DESC, s.note_id DESC
-          LIMIT ?4",
+          LIMIT ?3",
     )?;
-    let rows = stmt.query_map(params![folder, since, about, limit as i64], |r| r.get(0))?;
+    let rows = stmt.query_map(params![folder, since, limit as i64], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// The refs naming a note never shown in `folder` in the last
 /// [`SHOWN_DAYS`]: perhaps a number misremembered, said back with the save.
 pub fn unshown(conn: &Connection, folder: &str, refs: &[Ref]) -> Result<Vec<i64>> {
-    let shown = shown_in(conn, folder, None, usize::MAX >> 1)?;
+    let shown = shown_in(conn, folder, usize::MAX >> 1)?;
     Ok(refs
         .iter()
         .map(|r| r.id)
@@ -321,6 +349,21 @@ mod tests {
             Ok(vec![r(Relation::BuildsOn, 12), r(Relation::See, 3),])
         );
         assert_eq!(parse("x\nrefs: none"), Ok(vec![]));
+        assert_eq!(
+            files("x\nrefs: builds on #3 · files crates/a.rs, docs/b.md"),
+            vec!["crates/a.rs".to_string(), "docs/b.md".to_string()]
+        );
+        assert_eq!(parse("x\nrefs: none · files a.rs"), Ok(vec![]));
+        assert_eq!(
+            files("x\nrefs: none · files a.rs"),
+            vec!["a.rs".to_string()]
+        );
+        assert!(parse("x\nrefs: files a.rs")
+            .unwrap_err()
+            .contains("names no note"));
+        assert!(parse("x\nrefs: none · see #3")
+            .unwrap_err()
+            .contains("one or the other"));
         assert_eq!(parse("x\nrefs: None"), Ok(vec![]));
     }
 
@@ -332,7 +375,7 @@ mod tests {
         assert!(parse("x\nrefs: none\nrefs: see #1")
             .unwrap_err()
             .contains("2 refs lines"));
-        assert!(parse("x\nrefs:").unwrap_err().contains("empty"));
+        assert!(parse("x\nrefs:").unwrap_err().contains("names no note"));
         assert!(parse("x\nrefs: #12").unwrap_err().contains("no relation"));
         assert!(parse("x\nrefs: replaces #12")
             .unwrap_err()
@@ -359,31 +402,14 @@ mod tests {
     #[test]
     fn a_note_shown_in_a_folder_or_one_above_or_below_it_counts_as_shown() {
         let conn = ledger();
-        let a = crate::save_note(
-            &conn,
-            "LOAN_LEDGER.md ref 551203",
-            None,
-            "decision",
-            None,
-            None,
-        )
-        .unwrap();
-        let b = crate::save_note(&conn, "the CRM rewrite", None, "decision", None, None).unwrap();
-        let c = crate::save_note(&conn, "far away", None, "decision", None, None).unwrap();
-        crate::later::index_names(&conn, a, "LOAN_LEDGER.md ref 551203").unwrap();
+        let note = |t: &str| crate::save_note(&conn, t, None, "decision", None, None).unwrap();
+        let (a, b, c) = (note("one"), note("two"), note("three"));
         mark_shown(&conn, "D:\\w\\crag", &[a, b]).unwrap();
         mark_shown(&conn, "D:/w/crag-ops", &[c]).unwrap();
-        let got = shown_in(&conn, "D:/w/crag/src", None, 10).unwrap();
+        let got = shown_in(&conn, "D:/w/crag/src", 10).unwrap();
         assert_eq!(got.len(), 2);
         assert!(got.contains(&a) && got.contains(&b), "{got:?}");
-        assert_eq!(shown_in(&conn, "D:/w", None, 10).unwrap().len(), 3);
-        let new =
-            crate::save_note(&conn, "LOAN_LEDGER.md moved", None, "decision", None, None).unwrap();
-        crate::later::index_names(&conn, new, "LOAN_LEDGER.md moved").unwrap();
-        assert_eq!(
-            shown_in(&conn, "D:/w/crag", Some(new), 10).unwrap(),
-            vec![a]
-        );
+        assert_eq!(shown_in(&conn, "D:/w", 10).unwrap().len(), 3);
         assert_eq!(
             unshown(
                 &conn,

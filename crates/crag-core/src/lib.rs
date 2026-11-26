@@ -38,11 +38,14 @@ pub mod store;
 // Everything a session saw, appended as it happens and never edited.
 pub mod observe;
 
-// What was recorded after a note about the same things.
+// What later notes declared about a note.
 pub mod later;
 
 // The references line every saved note carries, recorded as exact edges.
 pub mod refs;
+
+// The files a note declares, and what git says of each since its save.
+pub mod files;
 
 // Notes, recall by words and by meaning, and the leaked tool-call markup a
 // story is refused for.

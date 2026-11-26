@@ -1700,27 +1700,16 @@ fn before_acting(incoming: &Incoming, daemon_url: &str) -> String {
     {
         return String::new();
     }
-    let about = [
-        incoming.command.as_deref(),
-        incoming.call.as_ref().and_then(|c| c.subject.as_deref()),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" ");
-    // A URL or a `key=value` is one name as written and several as used:
-    // `http://127.0.0.1:8786/health` acts on the port 8786.
-    let mut names = crag_core::observe::specific_names(&about);
-    let spaced = about.replace([':', '/', '=', '?', '&', ',', '"', '\''], " ");
-    for n in crag_core::observe::specific_names(&spaced) {
-        if !names.contains(&n) {
-            names.push(n);
-        }
-    }
-    if names.is_empty() {
+    // The files the tool acts on, exactly as the harness names them.
+    let paths: Vec<String> = incoming
+        .touched
+        .iter()
+        .map(crag_core::paths::slash)
+        .collect();
+    if paths.is_empty() {
         return String::new();
     }
-    let body = serde_json::json!({ "names": names });
+    let body = serde_json::json!({ "paths": paths });
     match ask_daemon(to_daemon(&format!("{daemon_url}/before")), &body) {
         Asked::Answered(v) => v["say"].as_str().unwrap_or_default().to_string(),
         _ => String::new(),
@@ -2088,7 +2077,7 @@ mod tests {
     }
 
     #[test]
-    fn before_a_call_the_names_it_acts_on_include_what_a_url_holds() {
+    fn before_a_call_crag_is_asked_about_the_files_it_acts_on_and_nothing_else() {
         let (url, daemon) = serving(
             "200 OK",
             r#"{"ok":true,"say":"crag, before this runs: x"}"#,
@@ -2096,31 +2085,25 @@ mod tests {
         );
         let incoming = Incoming {
             cwd: Some(PathBuf::from("/repo")),
-            tool: Some("Bash".into()),
+            tool: Some("Edit".into()),
+            touched: vec![PathBuf::from("/repo/src/hook.rs")],
             command: Some("curl http://127.0.0.1:47123/health".into()),
             ..Incoming::default()
         };
         assert_eq!(before_acting(&incoming, &url), "crag, before this runs: x");
         let (_, body) = daemon.join().unwrap();
         let sent: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert!(
-            sent["names"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|n| n == "47123"),
-            "{sent}"
-        );
-        // A call that names nothing specific asks the daemon nothing.
+        assert_eq!(sent, serde_json::json!({ "paths": ["/repo/src/hook.rs"] }));
+        // A call that acts on no file asks the daemon nothing: a command's
+        // words are not read for names.
         let quiet = Incoming {
-            command: Some("ls -la".into()),
+            touched: Vec::new(),
             ..incoming
         };
         assert_eq!(before_acting(&quiet, &no_daemon()), "");
-        // crag's own calls ask the daemon nothing either.
         let own = Incoming {
             tool: Some("mcp__crag__save".into()),
-            command: Some("supersedes #5843 on port 47123".into()),
+            touched: vec![PathBuf::from("/repo/src/hook.rs")],
             ..quiet
         };
         assert_eq!(before_acting(&own, &no_daemon()), "");

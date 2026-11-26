@@ -535,44 +535,23 @@ fn mark_shown(app: &Engine, headers: &HeaderMap, notes: &[i64]) {
 }
 
 /// The notes shown to the agent saving, at most five, most recent first:
-/// where it works when the call says, else to its session. With `about`,
-/// only those sharing a specific name with that note.
-fn shown_to(
-    conn: &rusqlite::Connection,
-    headers: &HeaderMap,
-    session: &Session,
-    about: Option<i64>,
-) -> Vec<i64> {
+/// where it works when the call says, else to its session.
+fn shown_to(conn: &rusqlite::Connection, headers: &HeaderMap, session: &Session) -> Vec<i64> {
     if let Some(folder) = folder_of(headers) {
-        return crag_core::refs::shown_in(conn, folder, about, 5).unwrap_or_default();
+        return crag_core::refs::shown_in(conn, folder, 5).unwrap_or_default();
     }
     let Some(sid) = session.session_id.as_deref() else {
         return Vec::new();
     };
-    let rows = match about {
-        None => conn
-            .prepare(
-                "SELECT note_id FROM notes_shown WHERE session_id = ?1
-                  ORDER BY shown_at DESC, note_id DESC LIMIT 5",
-            )
-            .and_then(|mut st| {
-                st.query_map([sid], |r| r.get(0))?
-                    .collect::<rusqlite::Result<Vec<i64>>>()
-            }),
-        Some(id) => conn
-            .prepare(
-                "SELECT s.note_id FROM notes_shown s
-                  WHERE s.session_id = ?1 AND s.note_id != ?2
-                    AND EXISTS (SELECT 1 FROM note_names a JOIN note_names b ON b.name = a.name
-                                 WHERE a.note_id = s.note_id AND b.note_id = ?2)
-                  ORDER BY s.shown_at DESC, s.note_id DESC LIMIT 5",
-            )
-            .and_then(|mut st| {
-                st.query_map(rusqlite::params![sid, id], |r| r.get(0))?
-                    .collect::<rusqlite::Result<Vec<i64>>>()
-            }),
-    };
-    rows.unwrap_or_default()
+    conn.prepare(
+        "SELECT note_id FROM notes_shown WHERE session_id = ?1
+          ORDER BY shown_at DESC, note_id DESC LIMIT 5",
+    )
+    .and_then(|mut st| {
+        st.query_map([sid], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()
+    })
+    .unwrap_or_default()
 }
 
 /// `#1, #2`.
@@ -928,6 +907,7 @@ async fn save(
     let resolve = |p: &str| roots.resolve(&store, p);
 
     let mut refs: Vec<crag_core::refs::Ref> = Vec::new();
+    let mut files: Vec<crag_core::files::Declared> = Vec::new();
     let mut superseded: Vec<i64> = Vec::new();
     let id = match (body.source_id, body.story.as_deref()) {
         (Some(_), Some(_)) => {
@@ -965,7 +945,7 @@ async fn save(
             let mut declared = match crag_core::refs::parse(story) {
                 Ok(r) => r,
                 Err(reason) => {
-                    let shown = shown_to(&conn, &headers, &session, None);
+                    let shown = shown_to(&conn, &headers, &session);
                     log_attempt(
                         &conn,
                         &headers,
@@ -1041,8 +1021,15 @@ async fn save(
                         eprintln!("crag: recording note {id}'s refs failed: {e:#}");
                     }
                     refs = declared;
-                    if let Err(e) = crag_core::later::index_names(&conn, id, story) {
-                        eprintln!("crag: indexing note {id}'s names failed: {e:#}");
+                    // The files the refs line declares, as they are now: what
+                    // a later delivery says changed since is computed from git.
+                    let folder = folder_of(&headers);
+                    files = crag_core::refs::files(story)
+                        .iter()
+                        .map(|f| crag_core::files::snapshot(f, folder))
+                        .collect();
+                    if let Err(e) = crag_core::files::record(&conn, id, &files) {
+                        eprintln!("crag: recording note {id}'s files failed: {e:#}");
                     }
                     if let (Some(v), Some(sem)) = (vector, app.semantic.get()) {
                         match embed::store(&conn, id, sem.model(), &v) {
@@ -1189,36 +1176,14 @@ async fn save(
         .map_or(0, |src| {
             crag_core::instruction::site::statements_owed(&src.text)
         });
-    // Where each name the new note states was seen. The agent cites
-    // nothing; a name no observation shows is said back, never refused:
-    // memory that will not save teaches nobody to save.
-    let evidence = match (created, body.story.as_deref()) {
-        (true, Some(story)) => {
-            let folder = headers.get(CWD_HEADER).and_then(|v| v.to_str().ok());
-            let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-            crag_core::observe::link_evidence(&conn, id, story, folder).ok()
-        }
-        _ => None,
-    };
-    // What the note was based on, as checks the agent never wrote: each
-    // specific name it states that a file read or written before the save
-    // showed. Read again on delivery, before an action and at every commit,
-    // like any other check.
-    let derived = match (created, body.story.as_deref()) {
-        (true, Some(story)) => {
-            let folder = headers.get(CWD_HEADER).and_then(|v| v.to_str().ok());
-            derive_checks(&app, &store, &roots, &session, id, story, folder, None)
-        }
-        _ => Vec::new(),
-    };
-    // `refs: none` from a session that was shown notes about the same
-    // things is said back: the agent may have missed a relation.
+    // `refs: none` from a session that was shown notes is said back with
+    // them: the agent may have missed a relation. crag does not judge which.
     // A ref to a note never shown where the agent works may be a number
     // misremembered: said back, never refused, since it exists.
     let (unreferenced, unshown) = if created {
         let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
         let found = if refs.is_empty() {
-            (shown_to(&conn, &headers, &session, Some(id)), Vec::new())
+            (shown_to(&conn, &headers, &session), Vec::new())
         } else {
             let unshown = folder_of(&headers)
                 .and_then(|f| crag_core::refs::unshown(&conn, f, &refs).ok())
@@ -1246,117 +1211,17 @@ async fn save(
     } else {
         (Vec::new(), Vec::new())
     };
-    let mut reply = serde_json::json!({
+    let reply = serde_json::json!({
         "ok": true, "source_id": id, "project": note_project, "created": created,
         "accepted": accepted, "rejected": rejected,
         "born_failing": born_failing, "statements_owed": statements_owed,
         "superseded": superseded.first(),
-        "derived": derived, "refs": refs, "unreferenced": unreferenced, "unshown": unshown,
+        "refs": refs, "unreferenced": unreferenced, "unshown": unshown,
+        "files": files.iter().map(|f| serde_json::json!({
+            "path": f.path, "missing": f.sha256.is_none(),
+        })).collect::<Vec<_>>(),
     });
-    if let Some(e) = evidence.filter(|e| e.looked > 0) {
-        reply["evidence"] = serde_json::json!({ "linked": e.linked.len(), "unseen": e.unseen });
-    }
     Json(reply).into_response()
-}
-
-/// Give note `id` the checks its story's names earned from what was read or
-/// written before it was saved ([`crag_core::observe::derive`]), as of
-/// `as_of` (now when `None`). Each is a `file_contains` check of the name in
-/// that file, stored as a project and repo-relative path when the file is in
-/// a known repository so a commit there selects it, and born with the
-/// reading the agent saw. Returns what was derived, for the reply.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn derive_checks(
-    app: &Engine,
-    store: &Store,
-    roots: &DeviceRoots,
-    session: &Session,
-    id: i64,
-    story: &str,
-    folder: Option<&str>,
-    as_of: Option<&str>,
-) -> Vec<serde_json::Value> {
-    let found = {
-        let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-        crag_core::observe::derive(&conn, story, folder, as_of).unwrap_or_default()
-    };
-    let resolve = |p: &str| roots.resolve(store, p);
-    let mut out = Vec::new();
-    for d in found {
-        // Evidence is the file where it lasts: its repository's main
-        // checkout, never the worktree or scratch copy the agent happened to
-        // read it through. A file with no lasting home gets no check.
-        let Some(home) = crag_core::observe::anchored(&d.path) else {
-            continue;
-        };
-        let abs = home.path();
-        let spec = match crate::hook::project_at(&home.root, store, roots) {
-            Some(project) => {
-                serde_json::json!({ "path": home.rel, "pattern": d.name, "project": project })
-            }
-            None => serde_json::json!({
-                "path": crag_core::paths::slash(&abs), "pattern": d.name
-            }),
-        };
-        let file = abs
-            .file_name()
-            .map(|f| f.to_string_lossy().to_string())
-            .unwrap_or_else(|| d.path.clone());
-        let draft = CheckDraft {
-            claim: sentence_naming(story, &d.name),
-            kind: Kind::FileContains,
-            spec: Spec(spec),
-            label: Some(format!("{file} still says {}", d.name)),
-            reads: Vec::new(),
-        };
-        let seen: Option<String> = {
-            let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-            let attached = crag_core::attach(&conn, id, &draft, &resolve, None);
-            let Ok(check_id) = attached else { continue };
-            let _ = conn.execute(
-                "UPDATE checks SET authored_by = 'derived' WHERE id = ?1",
-                [check_id],
-            );
-            conn.query_row(
-                "SELECT text FROM observations WHERE id = ?1",
-                [d.observation_id],
-                |r| r.get(0),
-            )
-            .ok()
-        };
-        let Some(check) = store
-            .live_checks_for(id)
-            .unwrap_or_default()
-            .into_iter()
-            .find(|c| {
-                c.spec.str("pattern") == Some(d.name.as_str()) && c.kind == Kind::FileContains
-            })
-        else {
-            continue;
-        };
-        if let Some(text) = seen {
-            let reading = crag_core::read::file::contains_reading(&text, &check.spec, &d.path);
-            let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = crag_core::store::ask::record(&conn, &app.device, &check, &reading, session);
-        }
-        out.push(serde_json::json!({
-            "check_id": check.id, "name": d.name, "path": d.path,
-        }));
-    }
-    out
-}
-
-/// The sentence of `story` that states `name`, on one line: what a derived
-/// check's statement quotes.
-fn sentence_naming(story: &str, name: &str) -> String {
-    let flat = crag_core::verdict::one_line(story);
-    let at = flat.find(name).unwrap_or(0);
-    let start = flat[..at].rfind(". ").map(|i| i + 2).unwrap_or(0);
-    let end = flat[at..]
-        .find(". ")
-        .map(|i| at + i + 1)
-        .unwrap_or(flat.len());
-    crag_core::verdict::clip(flat[start..end].trim(), 240).to_string()
 }
 
 /// Record the birth reading of a check just admitted, and return the fact it
@@ -1650,6 +1515,14 @@ fn search(
             if !later.is_empty() {
                 hit["later"] = serde_json::json!(later);
             }
+        }
+        let since: Vec<String> = crag_core::files::of_note(store.conn(), h.id)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(crag_core::files::since)
+            .collect();
+        if !since.is_empty() {
+            hit["files_since"] = serde_json::json!(since);
         }
         if let Some(sid) = session.session_id.as_deref() {
             mark_delivered(&store, sid, &mut hit);
@@ -1975,6 +1848,19 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
         crag_core::Origin::Repo => out["path"] = serde_json::json!(source.path),
         crag_core::Origin::Ledger => {
             out["story"] = serde_json::json!(source.text);
+            let since: Vec<String> = crag_core::files::of_note(store.conn(), source.id)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(crag_core::files::since)
+                .collect();
+            if !since.is_empty() {
+                out["files_since"] = serde_json::json!(since);
+            }
+            if let Ok(later) = crag_core::later::later(store.conn(), source.id, 5) {
+                if !later.is_empty() {
+                    out["later"] = serde_json::json!(later);
+                }
+            }
             out["tags"] = serde_json::json!(tags);
             if let Some(why) = historical {
                 out["historical"] = serde_json::json!(why);
@@ -2671,65 +2557,49 @@ async fn touch(
 
 #[derive(Deserialize)]
 struct BeforeIn {
-    names: Vec<String>,
+    /// The absolute paths the tool is about to act on.
+    paths: Vec<String>,
 }
 
 /// The most notes one pre-tool answer names.
 const BEFORE_NOTES: usize = 2;
 
-/// `/before`: a tool is about to run on `names`. Every derived check whose
-/// pattern is one of them is read again now; each that no longer holds is
-/// said, with its note, before the action. Nothing is said for one that
-/// holds. Answers `{"say": "..."}`, empty when nothing differs.
-async fn before(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Json(body): Json<BeforeIn>,
-) -> impl IntoResponse {
+/// `/before`: a tool is about to act on `paths`. Each live note that
+/// declared one of those files, and whose file git says changed since the
+/// note was saved, is said before the action, with what changed. Matched by
+/// path, exactly; nothing is read from any note's words. Answers
+/// `{"say": "..."}`, empty when nothing changed.
+async fn before(State(app): State<App>, Json(body): Json<BeforeIn>) -> impl IntoResponse {
     let app2 = app.clone();
-    let session = session_of(&headers);
     let said = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
         let store = Store::open_readonly(&app2.db)?;
-        let resolver = app2.resolver_at(&store, &headers);
         let mut lines: Vec<String> = Vec::new();
-        let mut notes: Vec<i64> = Vec::new();
-        for name in body.names.iter().take(12) {
-            let mut stmt = store.conn().prepare(
-                "SELECT c.id, c.insight_id FROM checks c JOIN insights i ON i.id = c.insight_id
-                  WHERE c.retired_at IS NULL AND c.authored_by = 'derived'
-                    AND json_extract(c.spec_json, '$.pattern') = ?1
-                    AND i.status = 'active' AND i.superseded_by IS NULL
-                  ORDER BY c.insight_id DESC LIMIT 4",
-            )?;
-            let rows: Vec<(i64, i64)> = stmt
-                .query_map([name], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            for (check_id, note) in rows {
-                if notes.len() == BEFORE_NOTES || notes.contains(&note) {
-                    continue;
+        for path in body.paths.iter().take(8) {
+            let abs = std::path::Path::new(path);
+            for note in crag_core::files::notes_declaring(store.conn(), abs, BEFORE_NOTES)? {
+                if lines.len() == BEFORE_NOTES {
+                    break;
                 }
-                let delivered = crag_core::store::ask::deliver_checks_until(
-                    &store,
-                    &app2.write,
-                    &resolver,
-                    &app2.device,
-                    note,
-                    &session,
-                    Some(std::time::Instant::now() + std::time::Duration::from_millis(400)),
-                )?;
-                let Some(s) = delivered.iter().find(|s| s.check_id == check_id) else {
+                let declared = crag_core::files::of_note(store.conn(), note)?;
+                let Some(changed) = declared
+                    .iter()
+                    .filter(|f| {
+                        f.repo.as_ref().zip(f.rel.as_ref()).is_some_and(|(r, rel)| {
+                            crag_core::paths::slash(r.join(rel)).eq_ignore_ascii_case(
+                                &crag_core::paths::slash(
+                                    crag_core::observe::anchored(&crag_core::paths::slash(abs))
+                                        .map(|a| a.path())
+                                        .unwrap_or_default(),
+                                ),
+                            )
+                        })
+                    })
+                    .find_map(crag_core::files::since)
+                else {
                     continue;
                 };
-                if !matches!(
-                    s.fact,
-                    crag_core::fact::Fact::Changed | crag_core::fact::Fact::Violated
-                ) {
-                    continue;
-                }
-                notes.push(note);
                 lines.push(format!(
-                    "crag, before this runs: note #{note} relies on `{name}`, and {}",
-                    crag_core::verdict::clip(s.observed.trim(), 240)
+                    "crag, before this runs: note #{note} is about this file, and {changed}"
                 ));
             }
         }
@@ -4078,6 +3948,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_declared_file_is_said_as_what_git_did_to_it_and_warned_before_it_is_edited() {
+        let Bed { app, db, .. } = bed("declared-file");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        std::fs::write(
+            repo.join("src/hook.rs"),
+            "const WAIT: u64 = 3;
+",
+        )
+        .unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "first"]);
+        let cwd = crag_core::paths::slash(&repo);
+        let saved = from_folder(
+            &app,
+            "/save",
+            &cwd,
+            serde_json::json!({
+                "story": "The hook waits three seconds.
+            refs: none · files src/hook.rs",
+                "project": "crag",
+            }),
+        )
+        .await;
+        assert_eq!(saved["files"][0]["path"], "src/hook.rs", "{saved}");
+        let note = saved["source_id"].as_i64().unwrap();
+        let ask = serde_json::json!({ "query": "hook waits three seconds", "project": "crag" });
+        let quiet = post(&app, "/recall", ask.clone()).await;
+        assert!(quiet["hits"][0].get("files_since").is_none(), "{quiet}");
+        std::fs::write(
+            repo.join("src/hook.rs"),
+            "const WAIT: u64 = 5;
+",
+        )
+        .unwrap();
+        git_in(&repo, &["commit", "-q", "-am", "wait five seconds"]);
+        let hit = post(&app, "/recall", ask).await;
+        let since = hit["hits"][0]["files_since"][0].as_str().unwrap();
+        assert!(
+            since.starts_with("src/hook.rs changed since, in "),
+            "{since}"
+        );
+        assert!(since.contains("wait five seconds"), "{since}");
+        let before = post(
+            &app,
+            "/before",
+            serde_json::json!({ "paths": [crag_core::paths::slash(repo.join("src/hook.rs"))] }),
+        )
+        .await;
+        let say = before["say"].as_str().unwrap();
+        assert!(
+            say.contains(&format!("note #{note} is about this file")),
+            "{say}"
+        );
+        // Another file is nobody's: nothing is said.
+        let other = post(
+            &app,
+            "/before",
+            serde_json::json!({ "paths": [crag_core::paths::slash(repo.join("src/other.rs"))] }),
+        )
+        .await;
+        assert_eq!(other["say"], "", "{other}");
+    }
+
+    #[tokio::test]
     async fn a_note_about_what_a_file_says_still_holds_after_the_file_is_renamed() {
         let Bed { app, db, .. } = bed("follow-move");
         let repo = db.parent().unwrap().join("repo");
@@ -4597,7 +4533,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refs_none_after_being_shown_a_note_on_the_same_names_is_said_back() {
+    async fn refs_none_after_being_shown_notes_is_said_back_with_all_of_them() {
         let Bed { app, db, .. } = bed("refs-none");
         let id = |v: serde_json::Value| v["source_id"].as_i64().unwrap();
         let loan = id(post(
@@ -4620,7 +4556,12 @@ mod tests {
         )
         .await;
         assert_eq!(saved["ok"], true, "{saved}");
-        assert_eq!(saved["unreferenced"], serde_json::json!([loan]), "{saved}");
+        // crag does not judge which shown note is related: it says them all.
+        assert_eq!(
+            saved["unreferenced"],
+            serde_json::json!([other, loan]),
+            "{saved}"
+        );
     }
 
     /// Call `path` from folder `cwd` as the MCP bridge does: no session.

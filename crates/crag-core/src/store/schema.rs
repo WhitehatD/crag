@@ -98,6 +98,7 @@ const MIGRATIONS: &[Migration] = &[
         "checks_stay_with_their_note",
         checks_stay_with_their_note,
     ),
+    (45, "nothing_read_from_words", nothing_read_from_words),
 ];
 
 /// The observation stream ([`crate::observe`]): every prompt and tool result,
@@ -137,7 +138,8 @@ fn note_names(conn: &Connection) -> Result<()> {
          );
          CREATE INDEX IF NOT EXISTS idx_note_names_name ON note_names (name, note_id);",
     )?;
-    crate::later::backfill(conn)?;
+    // The names were once indexed here to relate notes by shared words;
+    // crag no longer reads them, and migration 45 drops the table.
     Ok(())
 }
 
@@ -160,7 +162,8 @@ fn note_refs(conn: &Connection) -> Result<()> {
 /// edge ([`crate::later::backfill_citations`]), so a later note is found by
 /// its edges alone.
 fn citation_edges(conn: &Connection) -> Result<()> {
-    crate::later::backfill_citations(conn)?;
+    // Once read `#id`s out of prose; now only what is declared (45 again).
+    crate::later::rebuild_edges(conn)?;
     Ok(())
 }
 
@@ -169,8 +172,46 @@ fn citation_edges(conn: &Connection) -> Result<()> {
 /// under an early build skipped every refs line and read ids in code spans
 /// as citations; each edge is derivable from its note, so none is lost.
 fn rebuild_edges(conn: &Connection) -> Result<()> {
-    conn.execute("DELETE FROM note_refs", [])?;
-    crate::later::backfill_citations(conn)?;
+    crate::later::rebuild_edges(conn)?;
+    Ok(())
+}
+
+/// crag infers nothing from the words of a note. Gone: the names indexed to
+/// relate notes by shared words (`note_names`), the links from a note's
+/// words to observations (`evidence`), every edge read out of prose (the
+/// edges are recorded again from refs lines and recorded replacements
+/// only), and every check derived by matching a note's words against files
+/// read lately (retired, history kept). Added: `note_files`, the files a
+/// refs line declares, each with its bytes' hash and the commit at save, so
+/// what changed since is computed from git at delivery ([`crate::files`]).
+fn nothing_read_from_words(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS note_names;
+         DROP TABLE IF EXISTS evidence;
+         CREATE TABLE IF NOT EXISTS note_files (
+             note_id  INTEGER NOT NULL,
+             path     TEXT    NOT NULL,
+             repo     TEXT,
+             rel      TEXT,
+             sha256   TEXT,
+             commit_at TEXT,
+             PRIMARY KEY (note_id, path)
+         );
+         CREATE INDEX IF NOT EXISTS idx_note_files_path ON note_files (path, note_id);",
+    )?;
+    if has_table(conn, "note_refs")? && has_column(conn, "insights", "origin")? {
+        crate::later::rebuild_edges(conn)?;
+    }
+    if has_column(conn, "checks", "authored_by")? && has_column(conn, "checks", "retired_reason")? {
+        conn.execute(
+            "UPDATE checks SET retired_at = ?1, updated_at = ?1, retired_reason = ?2
+              WHERE authored_by = 'derived' AND retired_at IS NULL",
+            params![
+                crate::store::record::utcnow_iso(),
+                "derived by matching the note's words to files read; crag no longer guesses"
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -1659,7 +1700,6 @@ mod tests {
                 "check_sites",
                 "checks",
                 "corroborations",
-                "evidence",
                 "extractions",
                 "fact_cache",
                 "fact_deliveries",
@@ -1667,7 +1707,7 @@ mod tests {
                 "harness_sightings",
                 "insights",
                 "insights_fts",
-                "note_names",
+                "note_files",
                 "note_refs",
                 "notes_shown",
                 "notes_shown_in",

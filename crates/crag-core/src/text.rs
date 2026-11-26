@@ -245,6 +245,9 @@ fn hit_block(hit: &Value) -> String {
             out.push_str(&format!("  {now}\n"));
         }
     }
+    for line in files_lines(hit) {
+        out.push_str(&format!("  {line}\n"));
+    }
     if let Some(line) = later_line(hit) {
         out.push_str(&format!("  {line}\n"));
     }
@@ -261,23 +264,26 @@ pub fn later_line(hit: &Value) -> Option<String> {
         .map(|l| {
             let id = n(l, "id").unwrap_or_default();
             let date = crate::clock::date(s(l, "saved")).to_string();
-            let why: Vec<String> = l["shared"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(quote)
-                .collect();
-            match (l["relation"].as_str(), why.is_empty()) {
-                (Some("supersedes"), _) => format!("#{id} ({date}, replaces this note)"),
-                (Some("builds on"), _) => format!("#{id} ({date}, builds on this note)"),
-                (Some(_), _) => format!("#{id} ({date}, names this note)"),
-                (None, false) => format!("#{id} ({date}, on {})", why.join(", ")),
-                (None, true) => format!("#{id} ({date})"),
+            match s(l, "relation") {
+                "supersedes" => format!("#{id} ({date}) replaces this note"),
+                "builds on" => format!("#{id} ({date}) builds on this note"),
+                _ => format!("#{id} ({date}) points to this note"),
             }
         })
         .collect();
     Some(format!("later: {}", each.join("; ")))
+}
+
+/// `now: crates/a.rs changed since, in 3 commits, the latest ...` for each
+/// file a note declared that git says changed since it was saved.
+pub fn files_lines(hit: &Value) -> Vec<String> {
+    hit["files_since"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|l| format!("now: {l}"))
+        .collect()
 }
 
 /// `now: "<statement>" <what was read>` for a statement whose source reads
@@ -356,6 +362,7 @@ pub fn whole_note(v: &Value) -> String {
     // Only what reads differently now: crag never says whether a note is
     // right, and a source that reads the same needs no line.
     let mut now: Vec<String> = statements.iter().filter_map(differs).collect();
+    now.extend(files_lines(v));
     now.extend(later_line(v));
     if !now.is_empty() {
         out.push_str(&format!(
@@ -628,34 +635,20 @@ pub fn saved(v: &Value) -> String {
             unreferenced.join(", ")
         ));
     }
-    if let Some(e) = v.get("evidence") {
-        let linked = n(e, "linked").unwrap_or_default();
-        let unseen: Vec<&str> = e["unseen"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        if linked > 0 {
-            parts.push(format!(
-                "{} linked to where {} seen.",
-                crate::verdict::plural(linked as usize, "name"),
-                if linked == 1 { "it was" } else { "they were" }
-            ));
-        }
-        if !unseen.is_empty() {
-            let shown: Vec<String> = unseen.iter().take(6).map(|u| quote(u)).collect();
-            parts.push(format!(
-                "Not seen in this folder's last {} days, so stored as your own words: {}{}.",
-                crate::observe::EVIDENCE_DAYS,
-                shown.join(", "),
-                if unseen.len() > 6 {
-                    format!(" and {} more", unseen.len() - 6)
-                } else {
-                    String::new()
-                }
-            ));
-        }
+    let files: Vec<String> = v["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| match f["missing"].as_bool() {
+            Some(true) => format!("{} (not there now)", s(f, "path")),
+            _ => s(f, "path").to_string(),
+        })
+        .collect();
+    if !files.is_empty() {
+        parts.push(format!(
+            "Files recorded as they are now: {}.",
+            files.join(", ")
+        ));
     }
     if accepted > 0 {
         parts.push(format!(
@@ -1227,15 +1220,14 @@ If what it says moved: save(source_id=48, checks=[{..., "replaces": 812}]). If t
             "Saved #15 in crag. You wrote refs: none, and this session was shown #5747, \
              #5748 on the same names: if one is related, name it in your next save's refs line."
         );
-        // An agent's save carries no checks: the reply says where its names
-        // were seen, and nothing about verdicts it was never asked for.
+        // A save that declared files says they were recorded as they are.
         let note = json!({ "source_id": 13, "project": "crag", "created": true,
                            "accepted": [], "rejected": [], "born_failing": [],
-                           "evidence": { "linked": 2, "unseen": ["2026-12-03"] } });
+                           "files": [ { "path": "src/hook.rs", "missing": false },
+                                      { "path": "docs/x.md", "missing": true } ] });
         assert_eq!(
             saved(&note),
-            "Saved #13 in crag. 2 names linked to where they were seen. Not seen in this \
-             folder's last 3 days, so stored as your own words: \"2026-12-03\"."
+            "Saved #13 in crag. Files recorded as they are now: src/hook.rs, docs/x.md (not there now)."
         );
     }
 

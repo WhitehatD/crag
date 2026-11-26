@@ -3,20 +3,14 @@
 //!
 //! 1. Every Claude Code transcript under `--transcripts` is imported into the
 //!    copy's observation stream at the times its events were seen.
-//! 2. Every note is given the checks its names earn from what was read or
-//!    written in its folder in the days before it was saved
-//!    ([`crag_core::observe::derive`]), exactly as `save` derives them now.
-//! 3. Each derived check is read again today, through the same reader every
-//!    delivery uses.
-//! 4. The outcome is set against what the ledger itself says went wrong: a
-//!    note replaced by a newer one, or named by a later note as corrected.
+//! 2. What crag says about time, `later:` lines from declared links, is set
+//!    against what the ledger recorded: each note replaced by a newer one.
+//! 3. How agents use the refs line, from every save attempt.
 //!
 //! Read-only for the live ledger: the copy is made with `VACUUM INTO`
 //! and every write goes to it.
 
 use anyhow::{bail, Result};
-use crag_core::spec::{Kind, Spec};
-use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub fn run(args: &[String]) -> Result<i32> {
@@ -78,93 +72,41 @@ pub fn run(args: &[String]) -> Result<i32> {
         started.elapsed().as_secs_f64()
     );
 
-    // 2. Derive, as of each note's save.
-    let notes: Vec<(i64, String, String, Option<i64>)> = {
+    // 2. What crag delivers about time, scored against what the ledger
+    //    recorded: each replaced note, and the note that replaced it. Is the
+    //    replacing note among the first three `later:` lines of the old one?
+    let replaced: Vec<(i64, i64)> = {
         let mut stmt = conn.prepare(
-            "SELECT id, created_at, content, superseded_by FROM insights
-              WHERE origin = 'ledger' ORDER BY id",
+            "SELECT id, superseded_by FROM insights
+              WHERE origin = 'ledger' AND superseded_by IS NOT NULL ORDER BY id",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    let wrong = went_wrong(&notes);
-    let mut per_note: BTreeMap<i64, Vec<(String, String, Outcome)>> = BTreeMap::new();
-    let mut considered = 0usize;
-    for (id, created, content, _) in &notes {
-        if first_seen.as_deref().is_none_or(|f| created.as_str() < f) {
-            continue;
+    let mut found = 0usize;
+    for (old, new) in &replaced {
+        // `later` delivers only live notes; a replacing note replaced again
+        // is followed to the one that is live.
+        let mut live = *new;
+        for _ in 0..64 {
+            match conn.query_row(
+                "SELECT superseded_by FROM insights WHERE id = ?1",
+                [live],
+                |r| r.get::<_, Option<i64>>(0),
+            ) {
+                Ok(Some(next)) => live = next,
+                _ => break,
+            }
         }
-        considered += 1;
-        // The folder the note was saved from: the newest folder the stream
-        // saw a message in before the save. Notes carry no folder of their
-        // own; the session that saved them does.
-        let folder: Option<String> = conn
-            .query_row(
-                "SELECT folder FROM observations WHERE seen = 'message' AND seen_at <= ?1
-                  ORDER BY seen_at DESC LIMIT 1",
-                [created],
-                |r| r.get(0),
-            )
-            .ok();
-        let found = crag_core::observe::derive(&conn, content, folder.as_deref(), Some(created))?;
-        for d in found {
-            // The same rule `save` applies: evidence is the file where it
-            // lasts, and a file with no lasting home is no evidence.
-            let Some(home) = crag_core::observe::anchored(&d.path) else {
-                continue;
-            };
-            let outcome = read_now(&crag_core::paths::slash(home.path()), &d.name);
-            per_note
-                .entry(*id)
-                .or_default()
-                .push((d.name, d.path, outcome));
-        }
+        let later = crag_core::later::later(&conn, *old, 3)?;
+        found += usize::from(later.iter().any(|l| l.id == *new || l.id == live));
     }
-
-    // Every derived check, for an outside look at its history.
-    let dump: Vec<serde_json::Value> = per_note
-        .iter()
-        .flat_map(|(id, l)| {
-            l.iter().map(move |(name, path, o)| {
-                serde_json::json!({ "note": id, "name": name, "path": path, "now": o.words() })
-            })
-        })
-        .collect();
-    std::fs::write(work.join("derived.json"), serde_json::to_string(&dump)?)?;
-
-    // 3 and 4. Score.
-    let mut checks = BTreeMap::<Outcome, usize>::new();
-    for list in per_note.values() {
-        for (_, _, o) in list {
-            *checks.entry(*o).or_default() += 1;
-        }
-    }
-    let flagged = |id: &i64| {
-        per_note
-            .get(id)
-            .is_some_and(|l| l.iter().any(|(_, _, o)| o.flags()))
-    };
-    let with: Vec<i64> = per_note.keys().copied().collect();
-    let bad: Vec<&i64> = with.iter().filter(|i| wrong.contains(i)).collect();
-    let good: Vec<&i64> = with.iter().filter(|i| !wrong.contains(i)).collect();
-    let bad_flagged = bad.iter().filter(|i| flagged(i)).count();
-    let good_flagged = good.iter().filter(|i| flagged(i)).count();
-    let authored: HashSet<i64> = {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT insight_id FROM checks WHERE retired_at IS NULL AND authored_by != 'derived'",
-        )?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    let considered_ids: Vec<i64> = notes
-        .iter()
-        .filter(|(_, c, _, _)| first_seen.as_deref().is_some_and(|f| c.as_str() >= f))
-        .map(|(i, _, _, _)| *i)
-        .collect();
-    let authored_n = considered_ids
-        .iter()
-        .filter(|i| authored.contains(i))
-        .count();
+    let edges: Vec<(String, i64)> = conn
+        .prepare("SELECT relation, COUNT(*) FROM note_refs GROUP BY relation ORDER BY relation")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let declared_files: i64 =
+        conn.query_row("SELECT COUNT(*) FROM note_files", [], |r| r.get(0))?;
     let pct = |a: usize, b: usize| {
         if b == 0 {
             0.0
@@ -181,94 +123,18 @@ pub fn run(args: &[String]) -> Result<i32> {
             .map(crag_core::clock::date)
             .unwrap_or("-")
     );
-    println!("  notes saved since then: {considered}");
     println!();
-    println!("COVERAGE");
-    println!(
-        "  notes with a derived check: {} ({:.0}%)",
-        with.len(),
-        pct(with.len(), considered)
-    );
-    println!(
-        "  notes with a check an agent wrote: {authored_n} ({:.0}%)",
-        pct(authored_n, considered)
-    );
+    println!("DECLARED LINKS (refs lines, and replacements the ledger recorded)");
+    for (relation, n) in &edges {
+        println!("  {relation:<12} {n}");
+    }
+    println!("  files declared: {declared_files}");
     println!();
-    println!("DERIVED CHECKS, READ AGAIN NOW");
-    for (o, n) in &checks {
-        println!("  {:<40} {n}", o.words());
-    }
-    println!();
-    println!("AGAINST WHAT WENT WRONG (replaced, or named as corrected by a later note)");
+    println!("LATER NOTES (only what was declared; nothing read from words)");
     println!(
-        "  went wrong:   {:>4} notes, flagged now {:>4} ({:.0}%)",
-        bad.len(),
-        bad_flagged,
-        pct(bad_flagged, bad.len())
-    );
-    println!(
-        "  never wrong:  {:>4} notes, flagged now {:>4} ({:.0}%)",
-        good.len(),
-        good_flagged,
-        pct(good_flagged, good.len())
-    );
-    let precision = pct(bad_flagged, bad_flagged + good_flagged);
-    let base = pct(bad.len(), with.len());
-    println!(
-        "  a flag lands on a note that went wrong {precision:.0}% of the time          (base rate {base:.0}%: {:.2}x)",
-        if base == 0.0 { 0.0 } else { precision / base }
-    );
-    for o in [Outcome::NameGone, Outcome::FileGone] {
-        let has = |i: &i64| {
-            per_note
-                .get(i)
-                .is_some_and(|l| l.iter().any(|(_, _, x)| *x == o))
-        };
-        let b = bad.iter().filter(|i| has(i)).count();
-        let g = good.iter().filter(|i| has(i)).count();
-        println!(
-            "    {:<36} went wrong {b:>4} · never wrong {g:>4} · {:.0}% precision",
-            o.words(),
-            pct(b, b + g)
-        );
-    }
-
-    // What crag says about time: what was recorded after a note on the
-    // same subject. Scored against the notes the ledger shows were followed
-    // by a correction: is the correcting note among what crag surfaces?
-    crag_core::later::backfill(&conn)?;
-    let fixes = corrected_by(&notes);
-    let mut found = 0usize;
-    let mut by_edge = 0usize;
-    let mut surfaced = Vec::new();
-    for (old, fix) in &fixes {
-        let later = crag_core::later::later(&conn, *old, 3)?;
-        if let Some(l) = later.iter().find(|l| l.id == *fix) {
-            found += 1;
-            by_edge += usize::from(l.relation.is_some());
-        }
-    }
-    for (i, (id, created, _, _)) in notes.iter().enumerate() {
-        if i % 10 == 0 && first_seen.as_deref().is_some_and(|f| created.as_str() >= f) {
-            surfaced.push(crag_core::later::later(&conn, *id, 3)?.len());
-        }
-    }
-    surfaced.sort_unstable();
-    let quiet = surfaced.iter().filter(|n| **n == 0).count();
-    println!();
-    println!("LATER NOTES ON THE SAME SUBJECT (said as \"later: #id\", never as a verdict)");
-    println!(
-        "  of {} notes followed by a correction, the correcting note is surfaced for {found} ({:.0}%)",
-        fixes.len(),
-        pct(found, fixes.len())
-    );
-    println!(
-        "    by an edge (refs line or citation) {by_edge} · by shared names alone {}",
-        found - by_edge
-    );
-    println!(
-        "  notes with nothing later on their subject: {:.0}%",
-        pct(quiet, surfaced.len())
+        "  of {} replaced notes, the replacing note is among the first three later lines for {found} ({:.0}%)",
+        replaced.len(),
+        pct(found, replaced.len())
     );
     println!();
 
@@ -308,114 +174,6 @@ pub fn run(args: &[String]) -> Result<i32> {
         copy.display()
     );
     Ok(0)
-}
-
-/// What one derived check reads today.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Outcome {
-    Holds,
-    NameGone,
-    FileGone,
-}
-
-impl Outcome {
-    fn flags(self) -> bool {
-        self != Outcome::Holds
-    }
-    fn words(self) -> &'static str {
-        match self {
-            Outcome::Holds => "the file still says it",
-            Outcome::NameGone => "the file no longer says it (now:)",
-            Outcome::FileGone => "the file is gone (now:)",
-        }
-    }
-}
-
-/// The derived check `path` contains `name`, read now through the
-/// `file_contains` reader every delivery uses.
-fn read_now(path: &str, name: &str) -> Outcome {
-    let spec = Spec(serde_json::json!({ "path": path, "pattern": name }));
-    let roots = |_: &str| None;
-    let ctx = crag_core::read::ExecContext {
-        resolve_root: &roots,
-    };
-    match crag_core::read::read(Kind::FileContains, &spec, &ctx) {
-        Some(r) if r.outcome == crag_core::Outcome::Found => {
-            if r.reply.as_deref().is_some_and(|t| !t.is_empty()) {
-                Outcome::Holds
-            } else {
-                Outcome::NameGone
-            }
-        }
-        _ => Outcome::FileGone,
-    }
-}
-
-/// Notes the ledger itself says went wrong: replaced by a newer note, or
-/// named by a later note as corrected, wrong or superseded.
-fn went_wrong(notes: &[(i64, String, String, Option<i64>)]) -> HashSet<i64> {
-    let created: std::collections::HashMap<i64, &str> =
-        notes.iter().map(|(i, c, _, _)| (*i, c.as_str())).collect();
-    let mut out: HashSet<i64> = notes
-        .iter()
-        .filter(|(_, _, _, s)| s.is_some())
-        .map(|(i, _, _, _)| *i)
-        .collect();
-    let rx = regex::Regex::new(
-        r"(?i)(?:correction|correct(?:s|ed|ing)?|supersed\w*|was wrong|is wrong|no longer)[^.\n]{0,60}#(\d{3,5})|#(\d{3,5})[^.\n]{0,40}(?:was wrong|is wrong|superseded|corrected)",
-    )
-    .expect("a valid pattern");
-    for (_, at, content, _) in notes {
-        for c in rx.captures_iter(content) {
-            let Some(id) = c
-                .get(1)
-                .or_else(|| c.get(2))
-                .and_then(|m| m.as_str().parse::<i64>().ok())
-            else {
-                continue;
-            };
-            if created.get(&id).is_some_and(|c| *c < at.as_str()) {
-                out.insert(id);
-            }
-        }
-    }
-    out
-}
-
-/// `(note, the note that corrected it)`: replaced by it, or named by it
-/// with words of correction. The first correction of each note.
-fn corrected_by(notes: &[(i64, String, String, Option<i64>)]) -> Vec<(i64, i64)> {
-    let created: std::collections::HashMap<i64, &str> =
-        notes.iter().map(|(i, c, _, _)| (*i, c.as_str())).collect();
-    let mut out: BTreeMap<i64, (String, i64)> = BTreeMap::new();
-    for (id, _, _, sup) in notes {
-        if let Some(s) = sup.filter(|s| created.contains_key(s)) {
-            out.insert(*id, (created[&s].to_string(), s));
-        }
-    }
-    let rx = regex::Regex::new(
-        r"(?i)(?:correction|correct(?:s|ed|ing)?|supersed\w*|was wrong|is wrong|no longer)[^.
-]{0,60}#(\d{3,5})|#(\d{3,5})[^.
-]{0,40}(?:was wrong|is wrong|superseded|corrected)",
-    )
-    .expect("a valid pattern");
-    for (fix, at, content, _) in notes {
-        for c in rx.captures_iter(content) {
-            let Some(old) = c
-                .get(1)
-                .or_else(|| c.get(2))
-                .and_then(|m| m.as_str().parse::<i64>().ok())
-            else {
-                continue;
-            };
-            if created.get(&old).is_some_and(|c| *c < at.as_str())
-                && out.get(&old).is_none_or(|(when, _)| at < when)
-            {
-                out.insert(old, (at.clone(), *fix));
-            }
-        }
-    }
-    out.into_iter().map(|(old, (_, fix))| (old, fix)).collect()
 }
 
 fn jsonl_under(dir: &Path) -> Vec<PathBuf> {
