@@ -268,10 +268,12 @@ pub fn later_line(hit: &Value) -> Option<String> {
                 .filter_map(Value::as_str)
                 .map(quote)
                 .collect();
-            match (l["cites"].as_bool().unwrap_or(false), why.is_empty()) {
-                (true, _) => format!("#{id} ({date}, names this note)"),
-                (false, false) => format!("#{id} ({date}, on {})", why.join(", ")),
-                (false, true) => format!("#{id} ({date})"),
+            match (l["relation"].as_str(), why.is_empty()) {
+                (Some("supersedes"), _) => format!("#{id} ({date}, replaces this note)"),
+                (Some("builds on"), _) => format!("#{id} ({date}, builds on this note)"),
+                (Some(_), _) => format!("#{id} ({date}, names this note)"),
+                (None, false) => format!("#{id} ({date}, on {})", why.join(", ")),
+                (None, true) => format!("#{id} ({date})"),
             }
         })
         .collect();

@@ -3,10 +3,12 @@
 //! A note is a dated record, true as of its date: crag never marks one
 //! wrong, expired or stale. What it can say, deterministically, is that
 //! something later was saved about the same subject. A later note is about
-//! the same subject when it names the note's `#id`, or shares at least
-//! [`SHARED`] of its RARE specific names: names that appear in at most
-//! [`RARE`] notes, so a name everything mentions (a project's own name, a
-//! common path) never ties two notes together.
+//! it, first and exactly, when its refs line names it ([`crate::refs`]), or
+//! (a note saved before refs lines) its story names its `#id`. Else, more
+//! weakly, when it shares at least [`SHARED`] of its RARE specific names:
+//! names that appear in at most [`RARE`] notes, so a name everything
+//! mentions (a project's own name, a common path) never ties two notes
+//! together.
 //!
 //! Measured on a real ledger of 4,780 notes (study/replay/subject.py): this
 //! finds the correcting note for 81% of the 338 notes later corrected, and
@@ -27,8 +29,12 @@ pub struct Later {
     pub saved: String,
     /// The rare names both notes state, at most three.
     pub shared: Vec<String>,
-    /// The later note names this one by `#id`.
-    pub cites: bool,
+    /// How the later note relates to this one, as its edge says:
+    /// `supersedes`, `builds on`, `see`, or `cites` (a note saved before
+    /// refs lines that names this one by `#id`). `None` for a later note
+    /// found by shared names alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
     /// How many rare names both notes state.
     #[serde(skip)]
     pub strength: usize,
@@ -61,6 +67,95 @@ pub fn backfill(conn: &Connection) -> Result<usize> {
         index_names(conn, *id, content)?;
     }
     Ok(rows.len())
+}
+
+/// The `#id`s `story` names as notes: each right after a word that says it
+/// is one (`note #12`, `insight #12`, `supersedes #12`, `see gotcha #12`,
+/// `same as #12`), and each listed straight after one (`insights #12, #13
+/// and #14`). Also each a correction names in the same clause, before or
+/// after its verb (`supersedes the inbound section of #2324`, `#3158's
+/// guidance is superseded`). A bare `#12` is not: on a real ledger most are
+/// pull requests, issues, tasks and runs (`PR #102`), and a wrong edge is
+/// worse than none.
+pub fn cited(story: &str) -> Vec<i64> {
+    static RX: std::sync::OnceLock<[regex::Regex; 3]> = std::sync::OnceLock::new();
+    let rx = RX.get_or_init(|| {
+        [
+            r"(?i)\b(?:(?:note|insight|principle|gotcha|decision|handoff)s?|supersedes|superseded\s+by|replaces|corrects|correction\s+(?:to|of)|see(?:\s+also)?|same\s+as|extends|builds\s+on)\s+(?:(?:note|insight|principle|gotcha|decision)s?\s+)?(#\d{1,7}\b(?:\s*(?:,|and|&|/)\s*#\d{1,7}\b)*)",
+            r"(?i)\b(?:correct(?:s|ed|ing|ion)?|supersed(?:es|ed|ing)|replac(?:es|ed|ing))\b[^.;:\n#]{0,60}(#\d{1,7}\b)",
+            r"(?i)(#\d{1,7}\b)[^.;:\n#]{0,40}\b(?:(?:is|was|are|were)\s+(?:superseded|wrong|corrected|replaced))\b",
+        ]
+        .map(|p| regex::Regex::new(p).expect("a valid pattern"))
+    });
+    let mut out = Vec::new();
+    // `#87` right after one of these is that thing's number, whatever verb
+    // stands earlier in the clause.
+    const NOT_NOTES: [&str; 8] = [
+        "pr", "prs", "issue", "issues", "task", "run", "ticket", "step",
+    ];
+    for cap in rx.iter().flat_map(|rx| rx.captures_iter(story)) {
+        let at = cap.get(1).map_or(0, |m| m.start());
+        let before = story[..at].split_whitespace().last().unwrap_or_default();
+        let before = before
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+        if NOT_NOTES.contains(&before.as_str()) {
+            continue;
+        }
+        for n in cap[1].split('#').skip(1) {
+            let digits: String = n.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(id) = digits.parse::<i64>() {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Record, as edges, what a note saved before refs lines says of earlier
+/// notes: `supersedes` for each note it replaced, `cites` for each it names
+/// as a note ([`cited`]). Only an earlier note (ids only grow) that exists,
+/// never itself. A note with a refs line declared its own. Returns how many
+/// edges were recorded.
+pub fn backfill_citations(conn: &Connection) -> Result<usize> {
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, content FROM insights
+              WHERE origin = 'ledger'
+                AND (instr(content, '#') > 0
+                     OR id IN (SELECT superseded_by FROM insights WHERE superseded_by IS NOT NULL))
+                AND id NOT IN (SELECT DISTINCT note_id FROM note_refs)",
+        )?;
+        let r = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        r.collect::<rusqlite::Result<_>>()?
+    };
+    let mut cited_note =
+        conn.prepare("SELECT 1 FROM insights WHERE id = ?1 AND origin = 'ledger'")?;
+    let mut replaced_by =
+        conn.prepare("SELECT id FROM insights WHERE superseded_by = ?1 AND origin = 'ledger'")?;
+    let mut put = conn.prepare(
+        "INSERT OR IGNORE INTO note_refs (note_id, ref_id, relation) VALUES (?1, ?2, ?3)",
+    )?;
+    let mut n = 0;
+    for (id, content) in &rows {
+        if crate::refs::parse(content).is_ok() {
+            continue;
+        }
+        let replaced: Vec<i64> = replaced_by
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for old in &replaced {
+            n += put.execute(params![id, old, "supersedes"])?;
+        }
+        for old in cited(content) {
+            if old < *id && cited_note.exists([old])? {
+                n += put.execute(params![id, old, "cites"])?;
+            }
+        }
+    }
+    Ok(n)
 }
 
 /// The live notes saved after `id` about the same subject, newest first, at
@@ -110,20 +205,20 @@ pub fn later(conn: &Connection, id: i64, limit: usize) -> Result<Vec<Later>> {
                 id: later,
                 saved: at,
                 shared,
-                cites: false,
+                relation: None,
                 strength,
             });
         }
     }
-    // A later note that names this one by id is about it, whatever it shares.
-    let tag = format!("#{id}");
+    // A later note whose edge names this one is about it, whatever it shares.
     let mut stmt = conn.prepare(
-        "SELECT id, created_at, content FROM insights
-          WHERE created_at > ?1 AND id != ?2 AND instr(content, ?3) > 0
-            AND status = 'active' AND superseded_by IS NULL
-          ORDER BY created_at DESC LIMIT 20",
+        "SELECT r.note_id, i.created_at, r.relation FROM note_refs r
+           JOIN insights i ON i.id = r.note_id
+          WHERE r.ref_id = ?1 AND r.note_id != ?1
+            AND i.status = 'active' AND i.superseded_by IS NULL
+          ORDER BY i.created_at DESC LIMIT 20",
     )?;
-    let rows = stmt.query_map(params![saved, id, tag], |r| {
+    let rows = stmt.query_map(params![id], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
@@ -131,31 +226,30 @@ pub fn later(conn: &Connection, id: i64, limit: usize) -> Result<Vec<Later>> {
         ))
     })?;
     for row in rows {
-        let (later, at, content) = row?;
-        // `#57` inside `#5747` is not a citation of 57.
-        let cited = content
-            .match_indices(&tag)
-            .any(|(i, _)| !content[i + tag.len()..].starts_with(|c: char| c.is_ascii_digit()));
-        if !cited {
-            continue;
-        }
+        let (later, at, relation) = row?;
         match out.iter_mut().find(|l| l.id == later) {
-            Some(l) => l.cites = true,
+            Some(l) => l.relation = Some(relation),
             None => out.push(Later {
                 id: later,
                 saved: at,
                 shared: Vec::new(),
-                cites: true,
+                relation: Some(relation),
                 strength: 0,
             }),
         }
     }
-    // Most clearly about this note first: one that names it, then the one
-    // sharing the most rare names, then the soonest after it. A correction
-    // comes right after what it corrects, not last.
+    // Most clearly about this note first: one whose edge names it (one that
+    // replaces it before any other), then the one sharing the most rare
+    // names, then the soonest after it. A correction comes right after what
+    // it corrects, not last.
+    let order = |l: &Later| match l.relation.as_deref() {
+        Some("supersedes") => 0,
+        Some(_) => 1,
+        None => 2,
+    };
     out.sort_by(|a, b| {
-        b.cites
-            .cmp(&a.cites)
+        order(a)
+            .cmp(&order(b))
             .then(b.strength.cmp(&a.strength))
             .then(a.saved.cmp(&b.saved))
     });
@@ -182,7 +276,37 @@ mod tests {
         .unwrap();
         let id = conn.last_insert_rowid();
         index_names(conn, id, content).unwrap();
+        if let Ok(refs) = crate::refs::parse(content) {
+            crate::refs::record(conn, id, &refs).unwrap();
+        }
+        backfill_citations(conn).unwrap();
         id
+    }
+
+    #[test]
+    fn a_refs_edge_comes_before_any_shared_name_and_a_replacement_first() {
+        let conn = ledger();
+        let old = note(
+            &conn,
+            "2026-11-01",
+            "Loan: pay via LOAN_LEDGER.md before 2026-12-03, ref 551203.",
+        );
+        let named = note(
+            &conn,
+            "2026-11-02",
+            "Per LOAN_LEDGER.md the deadline ref 551203 moved to 7 Dec.\nrefs: none",
+        );
+        let see = note(&conn, "2026-11-03", &format!("the bank\nrefs: see #{old}"));
+        let fix = note(
+            &conn,
+            "2026-11-04",
+            &format!("the deadline is 9 Dec\nrefs: supersedes #{old}"),
+        );
+        let got = later(&conn, old, 5).unwrap();
+        let ids: Vec<i64> = got.iter().map(|l| l.id).collect();
+        assert_eq!(ids, vec![fix, see, named]);
+        assert_eq!(got[0].relation.as_deref(), Some("supersedes"));
+        assert_eq!(got[2].relation, None);
     }
 
     #[test]
@@ -251,5 +375,46 @@ mod tests {
         let b = format!("#{a}9 is a different note");
         note(&conn, "2026-11-02", &b);
         assert!(later(&conn, a, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_id_is_a_note_only_after_a_word_that_says_so() {
+        assert_eq!(
+            cited("Supersedes insight #3033 (and #3034). See gotcha #1146, #1147 and #1148."),
+            vec![3033, 1146, 1147, 1148]
+        );
+        assert_eq!(
+            cited("Note #4947 opens the plan; same as #3162."),
+            vec![4947, 3162]
+        );
+        assert!(cited("PR #102 merged; PRs #66, #85; task #22; run (#329); #19 bounce").is_empty());
+        assert_eq!(
+            cited("This supersedes the inbound section of #2324. #3158's guidance is superseded."),
+            vec![2324, 3158]
+        );
+        // A correction's clause ends at its sentence: `fixed in PR #87` is
+        // not named by the `corrected` before the full stop.
+        assert!(cited("Corrected the deploy. Fixed in PR #87.").is_empty());
+        assert!(cited("Corrected the bug in PR #87, see task #22.").is_empty());
+    }
+
+    #[test]
+    fn a_citation_is_an_edge_only_to_an_earlier_note_and_only_without_a_refs_line() {
+        let conn = ledger();
+        let a = note(&conn, "2026-11-01", "first");
+        let b = note(
+            &conn,
+            "2026-11-02",
+            &format!("builds on #{a}, and note #999 is nothing; PR #{a} is a PR"),
+        );
+        let c = note(&conn, "2026-11-03", &format!("prose #{a}\nrefs: none"));
+        let edges: Vec<(i64, i64, String)> = conn
+            .prepare("SELECT note_id, ref_id, relation FROM note_refs ORDER BY note_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(edges, vec![(b, a, "cites".to_string())], "not {c}");
     }
 }

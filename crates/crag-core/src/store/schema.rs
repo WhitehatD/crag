@@ -90,6 +90,7 @@ const MIGRATIONS: &[Migration] = &[
     (38, "note_names", note_names),
     (39, "note_refs", note_refs),
     (40, "notes_shown_in", notes_shown_in),
+    (41, "citation_edges", citation_edges),
 ];
 
 /// The observation stream ([`crate::observe`]): every prompt and tool result,
@@ -145,6 +146,14 @@ fn note_refs(conn: &Connection) -> Result<()> {
          );
          CREATE INDEX IF NOT EXISTS idx_note_refs_ref ON note_refs (ref_id, note_id);",
     )?;
+    Ok(())
+}
+
+/// Every `#id` a note saved before refs lines names, recorded as a `cites`
+/// edge ([`crate::later::backfill_citations`]), so a later note is found by
+/// its edges alone.
+fn citation_edges(conn: &Connection) -> Result<()> {
+    crate::later::backfill_citations(conn)?;
     Ok(())
 }
 
