@@ -1093,7 +1093,10 @@ fn prompt(
         .collect();
     if here.identified() && !shown.is_empty() {
         let body = serde_json::json!({ "session_id": here.session_id, "notes": shown });
-        let _ = ask_daemon(to_daemon(&format!("{daemon_url}/delivered")), &body);
+        let _ = ask_daemon(
+            located(to_daemon(&format!("{daemon_url}/delivered")), here.root()),
+            &body,
+        );
     }
     Ok(block)
 }
@@ -1393,6 +1396,8 @@ fn recall_via_daemon(
         "projects": projects,
         "limit": limit,
         "wait_ms": wait.saturating_sub(HOOK_MARGIN).as_millis(),
+        // The block shows some of these, and says which through /delivered.
+        "reports_shown": true,
     });
     let req = located(
         declared(to_daemon(&format!("{daemon_url}/recall")), caller),

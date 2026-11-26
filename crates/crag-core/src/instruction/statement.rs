@@ -995,13 +995,13 @@ after the quote
         assert_eq!(first, SNAPSHOT_FIRST_FIVE);
     }
 
-    const SNAPSHOT_COUNT: usize = 42;
+    const SNAPSHOT_COUNT: usize = 44;
     const SNAPSHOT_FIRST_FIVE: [&str; 5] = [
         "crag verifies the instruction files coding agents read.",
         "It reads AGENTS.md, CLAUDE.md, .cursorrules and .github/copilot-instructions.md, \
          turns each claim into a check an agent proposes, reads every check it can, and \
          writes the verdict back into the file.",
-        "It also keeps everything sessions saw (`crates/crag-core/src/observe.rs`): \
+        "It also keeps everything sessions saw (`crates/crag-core/src/observe/mod.rs`): \
          every prompt and tool result, by folder, never edited.",
         "The agent has two tools, `recall` and `save`;",
         "the daemon still serves `propose`, `report` and `retire` for `crag check` \

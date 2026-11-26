@@ -160,6 +160,63 @@ pub fn refusal(conn: &Connection, refs: &[Ref]) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// How far back a note counts as shown before a save: one stretch of work,
+/// the same window a note's evidence is looked for in.
+pub const SHOWN_DAYS: u64 = crate::observe::EVIDENCE_DAYS;
+
+/// Record that `notes` were put in front of an agent working in `folder`.
+pub fn mark_shown(conn: &Connection, folder: &str, notes: &[i64]) -> Result<()> {
+    let folder = crate::observe::folder_key(folder);
+    let now = crate::store::record::utcnow_iso();
+    let mut stmt = conn.prepare(
+        "INSERT INTO notes_shown_in (folder, note_id, shown_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (folder, note_id) DO UPDATE SET shown_at = excluded.shown_at",
+    )?;
+    for n in notes {
+        stmt.execute(params![folder, n, now])?;
+    }
+    Ok(())
+}
+
+/// The notes shown to an agent working in `folder`, above it or below it,
+/// in the last [`SHOWN_DAYS`], most recent first, at most `limit`. With
+/// `about`, only those stating a specific name note `about` states.
+pub fn shown_in(
+    conn: &Connection,
+    folder: &str,
+    about: Option<i64>,
+    limit: usize,
+) -> Result<Vec<i64>> {
+    let folder = crate::observe::folder_key(folder);
+    let since = crate::store::record::utc_iso_days_ago(SHOWN_DAYS);
+    let mut stmt = conn.prepare(
+        "SELECT s.note_id FROM notes_shown_in s
+          WHERE s.shown_at >= ?2
+            AND (s.folder = ?1
+                 OR substr(?1, 1, length(s.folder) + 1) = s.folder || '/'
+                 OR substr(s.folder, 1, length(?1) + 1) = ?1 || '/')
+            AND (?3 IS NULL OR (s.note_id != ?3 AND EXISTS (
+                     SELECT 1 FROM note_names a JOIN note_names b ON b.name = a.name
+                      WHERE a.note_id = s.note_id AND b.note_id = ?3)))
+          GROUP BY s.note_id
+          ORDER BY MAX(s.shown_at) DESC, s.note_id DESC
+          LIMIT ?4",
+    )?;
+    let rows = stmt.query_map(params![folder, since, about, limit as i64], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The refs naming a note never shown in `folder` in the last
+/// [`SHOWN_DAYS`]: perhaps a number misremembered, said back with the save.
+pub fn unshown(conn: &Connection, folder: &str, refs: &[Ref]) -> Result<Vec<i64>> {
+    let shown = shown_in(conn, folder, None, usize::MAX >> 1)?;
+    Ok(refs
+        .iter()
+        .map(|r| r.id)
+        .filter(|id| !shown.contains(id))
+        .collect())
+}
+
 /// Record note `id`'s refs as edges, replacing any recorded before.
 pub fn record(conn: &Connection, id: i64, refs: &[Ref]) -> Result<()> {
     conn.execute("DELETE FROM note_refs WHERE note_id = ?1", [id])?;
@@ -229,6 +286,45 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::store::schema::ensure(&conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn a_note_shown_in_a_folder_or_one_above_or_below_it_counts_as_shown() {
+        let conn = ledger();
+        let a = crate::save_note(
+            &conn,
+            "LOAN_LEDGER.md ref 551203",
+            None,
+            "decision",
+            None,
+            None,
+        )
+        .unwrap();
+        let b = crate::save_note(&conn, "the CRM rewrite", None, "decision", None, None).unwrap();
+        let c = crate::save_note(&conn, "far away", None, "decision", None, None).unwrap();
+        crate::later::index_names(&conn, a, "LOAN_LEDGER.md ref 551203").unwrap();
+        mark_shown(&conn, "D:\\w\\crag", &[a, b]).unwrap();
+        mark_shown(&conn, "D:/w/crag-ops", &[c]).unwrap();
+        let got = shown_in(&conn, "D:/w/crag/src", None, 10).unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(got.contains(&a) && got.contains(&b), "{got:?}");
+        assert_eq!(shown_in(&conn, "D:/w", None, 10).unwrap().len(), 3);
+        let new =
+            crate::save_note(&conn, "LOAN_LEDGER.md moved", None, "decision", None, None).unwrap();
+        crate::later::index_names(&conn, new, "LOAN_LEDGER.md moved").unwrap();
+        assert_eq!(
+            shown_in(&conn, "D:/w/crag", Some(new), 10).unwrap(),
+            vec![a]
+        );
+        assert_eq!(
+            unshown(
+                &conn,
+                "D:/w/crag",
+                &[r(Relation::See, a), r(Relation::See, c)]
+            )
+            .unwrap(),
+            vec![c]
+        );
     }
 
     #[test]

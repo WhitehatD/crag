@@ -495,10 +495,39 @@ fn session_of(headers: &HeaderMap) -> Session {
     }
 }
 
-/// The notes session `sid` was shown, most recent first, at most five. With
-/// `about`, only those sharing a specific name with that note.
-fn shown_to(conn: &rusqlite::Connection, sid: Option<&str>, about: Option<i64>) -> Vec<i64> {
-    let Some(sid) = sid else {
+/// The folder a call was made from, when the caller said.
+fn folder_of(headers: &HeaderMap) -> Option<&str> {
+    headers.get(CWD_HEADER).and_then(|v| v.to_str().ok())
+}
+
+/// Record `notes` as put in front of the agent calling from where `headers`
+/// say. A call that names no folder records nothing.
+fn mark_shown(app: &Engine, headers: &HeaderMap, notes: &[i64]) {
+    let Some(folder) = folder_of(headers) else {
+        return;
+    };
+    if notes.is_empty() {
+        return;
+    }
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = crag_core::refs::mark_shown(&conn, folder, notes) {
+        eprintln!("crag: recording notes shown in {folder} failed: {e:#}");
+    }
+}
+
+/// The notes shown to the agent saving, at most five, most recent first:
+/// where it works when the call says, else to its session. With `about`,
+/// only those sharing a specific name with that note.
+fn shown_to(
+    conn: &rusqlite::Connection,
+    headers: &HeaderMap,
+    session: &Session,
+    about: Option<i64>,
+) -> Vec<i64> {
+    if let Some(folder) = folder_of(headers) {
+        return crag_core::refs::shown_in(conn, folder, about, 5).unwrap_or_default();
+    }
+    let Some(sid) = session.session_id.as_deref() else {
         return Vec::new();
     };
     let rows = match about {
@@ -917,7 +946,7 @@ async fn save(
             let mut declared = match crag_core::refs::parse(story) {
                 Ok(r) => r,
                 Err(reason) => {
-                    let shown = shown_to(&conn, session.session_id.as_deref(), None);
+                    let shown = shown_to(&conn, &headers, &session, None);
                     return fail(format!("{reason}.{}", shown_sentence(&shown))).into_response();
                 }
             };
@@ -1164,18 +1193,27 @@ async fn save(
     };
     // `refs: none` from a session that was shown notes about the same
     // things is said back: the agent may have missed a relation.
-    let unreferenced = if created && refs.is_empty() {
+    // A ref to a note never shown where the agent works may be a number
+    // misremembered: said back, never refused, since it exists.
+    let (unreferenced, unshown) = if created {
         let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-        shown_to(&conn, session.session_id.as_deref(), Some(id))
+        if refs.is_empty() {
+            (shown_to(&conn, &headers, &session, Some(id)), Vec::new())
+        } else {
+            let unshown = folder_of(&headers)
+                .and_then(|f| crag_core::refs::unshown(&conn, f, &refs).ok())
+                .unwrap_or_default();
+            (Vec::new(), unshown)
+        }
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let mut reply = serde_json::json!({
         "ok": true, "source_id": id, "project": note_project, "created": created,
         "accepted": accepted, "rejected": rejected,
         "born_failing": born_failing, "statements_owed": statements_owed,
         "inherited": inherited, "superseded": superseded.first(),
-        "derived": derived, "refs": refs, "unreferenced": unreferenced,
+        "derived": derived, "refs": refs, "unreferenced": unreferenced, "unshown": unshown,
     });
     if let Some(e) = evidence.filter(|e| e.looked > 0) {
         reply["evidence"] = serde_json::json!({ "linked": e.linked.len(), "unseen": e.unseen });
@@ -1377,6 +1415,10 @@ struct RecallIn {
     /// last reading, dated. Absent, or more than [`RECALL_WAIT`], that.
     #[serde(default)]
     wait_ms: Option<u64>,
+    /// The caller shows only some hits and says which through `/delivered`
+    /// (the prompt hook), so this recall records none as shown.
+    #[serde(default)]
+    reports_shown: bool,
 }
 
 fn default_limit() -> usize {
@@ -1594,6 +1636,10 @@ fn search(
     // ranked at half again; then cut to what was asked for.
     out.sort_by(|a, b| b.0.total_cmp(&a.0));
     out.truncate(body.limit);
+    if !body.reports_shown {
+        let ids: Vec<i64> = out.iter().filter_map(|(_, h)| h["id"].as_i64()).collect();
+        mark_shown(app, headers, &ids);
+    }
     let elapsed_ms = started.elapsed().as_millis();
     eprintln!(
         "{} embed_ms={embed_ms} rank_ms={rank_ms} read_ms={}",
@@ -1836,6 +1882,9 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
         Err(e) => return fail(e).into_response(),
     };
     let session = session_of(headers);
+    if source.origin == crag_core::Origin::Ledger {
+        mark_shown(app, headers, &[source_id]);
+    }
     let resolver = app.resolver_at(&store, headers);
     let until = std::time::Instant::now() + REREAD_BUDGET;
     let standings = crag_core::store::ask::deliver_checks_until(
@@ -2488,7 +2537,12 @@ struct DeliveredIn {
 
 /// `/delivered`: record what a prompt block put in front of a session, so
 /// the same statement with the same fact is not shown to it again.
-async fn delivered(State(app): State<App>, Json(body): Json<DeliveredIn>) -> impl IntoResponse {
+async fn delivered(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<DeliveredIn>,
+) -> impl IntoResponse {
+    mark_shown(&app, &headers, &body.notes);
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
     let now = crag_core::store::record::utcnow_iso();
     let wrote = (|| -> rusqlite::Result<()> {
@@ -4468,6 +4522,106 @@ mod tests {
         .await;
         assert_eq!(saved["ok"], true, "{saved}");
         assert_eq!(saved["unreferenced"], serde_json::json!([loan]), "{saved}");
+    }
+
+    /// Call `path` from folder `cwd` as the MCP bridge does: no session.
+    async fn from_folder(
+        app: &Router,
+        path: &str,
+        cwd: &str,
+        body: serde_json::Value,
+    ) -> serde_json::Value {
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .header(CWD_HEADER, cwd)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn what_a_recall_showed_in_a_folder_is_what_a_save_from_it_is_checked_against() {
+        let Bed { app, .. } = bed("refs-folder");
+        let id = |v: serde_json::Value| v["source_id"].as_i64().unwrap();
+        let loan = id(post(
+            &app,
+            "/save",
+            serde_json::json!({ "story": "LOAN_LEDGER.md says ref 551203" }),
+        )
+        .await);
+        let other = id(post(
+            &app,
+            "/save",
+            serde_json::json!({ "story": "the CRM uses PORT_8080_X" }),
+        )
+        .await);
+        let found = from_folder(
+            &app,
+            "/recall",
+            "D:/w/crag",
+            serde_json::json!({ "query": "LOAN_LEDGER.md" }),
+        )
+        .await;
+        assert!(
+            found["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["id"] == loan),
+            "{found}"
+        );
+        // Below the folder the recall was made from counts too.
+        let missing = from_folder(
+            &app,
+            "/save",
+            "D:/w/crag/src",
+            serde_json::json!({ "story": "LOAN_LEDGER.md moved" }),
+        )
+        .await;
+        assert_eq!(missing["ok"], false, "{missing}");
+        assert!(
+            missing["error"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("#{loan}")),
+            "{missing}"
+        );
+        let none = from_folder(
+            &app,
+            "/save",
+            "D:/w/crag/src",
+            serde_json::json!({ "story": "LOAN_LEDGER.md now says ref 551204\nrefs: none" }),
+        )
+        .await;
+        assert_eq!(none["unreferenced"], serde_json::json!([loan]), "{none}");
+        let guessed = from_folder(
+            &app,
+            "/save",
+            "D:/w/crag",
+            serde_json::json!({ "story": format!("x\nrefs: see #{loan}, #{other}") }),
+        )
+        .await;
+        assert_eq!(guessed["unshown"], serde_json::json!([other]), "{guessed}");
+        // Opening a note whole shows it.
+        from_folder(
+            &app,
+            "/recall",
+            "D:/w/crag",
+            serde_json::json!({ "source_id": other }),
+        )
+        .await;
+        let seen = from_folder(
+            &app,
+            "/save",
+            "D:/w/crag",
+            serde_json::json!({ "story": format!("y\nrefs: see #{other}") }),
+        )
+        .await;
+        assert_eq!(seen["unshown"], serde_json::json!([]), "{seen}");
     }
 
     #[tokio::test]

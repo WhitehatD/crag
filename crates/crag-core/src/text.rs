@@ -605,6 +605,20 @@ pub fn saved(v: &Value) -> String {
         .filter_map(Value::as_i64)
         .map(|i| format!("#{i}"))
         .collect();
+    let unshown: Vec<String> = v["unshown"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_i64)
+        .map(|i| format!("#{i}"))
+        .collect();
+    if !unshown.is_empty() {
+        parts.push(format!(
+            "{} not shown to you here in the last {} days: check the number before relying on it.",
+            unshown.join(", "),
+            crate::refs::SHOWN_DAYS
+        ));
+    }
     if !unreferenced.is_empty() {
         parts.push(format!(
             "You wrote refs: none, and this session was shown {} on the same names: \
@@ -1212,6 +1226,13 @@ If what it says moved: save(source_id=48, checks=[{..., "replaces": 812}]). If t
         assert_eq!(
             saved(&linked),
             "Saved #14 in crag. Recorded: supersedes #4993, builds on #5832."
+        );
+        let guessed = json!({ "source_id": 16, "project": "crag", "created": true,
+                              "refs": [ { "relation": "see", "id": 57 } ], "unshown": [57] });
+        assert_eq!(
+            saved(&guessed),
+            "Saved #16 in crag. Recorded: see #57. #57 not shown to you here in the last 3 \
+             days: check the number before relying on it."
         );
         let alone = json!({ "source_id": 15, "project": "crag", "created": true,
                             "refs": [], "unreferenced": [5747, 5748] });

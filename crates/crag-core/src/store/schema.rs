@@ -89,6 +89,7 @@ const MIGRATIONS: &[Migration] = &[
     (37, "observations_by_time", observations_by_time),
     (38, "note_names", note_names),
     (39, "note_refs", note_refs),
+    (40, "notes_shown_in", notes_shown_in),
 ];
 
 /// The observation stream ([`crate::observe`]): every prompt and tool result,
@@ -143,6 +144,23 @@ fn note_refs(conn: &Connection) -> Result<()> {
              PRIMARY KEY (note_id, ref_id)
          );
          CREATE INDEX IF NOT EXISTS idx_note_refs_ref ON note_refs (ref_id, note_id);",
+    )?;
+    Ok(())
+}
+
+/// Which notes were put in front of an agent from each folder, and when:
+/// by the prompt block, a recall or a note opened whole. A saved note's refs
+/// are checked against it ([`crate::refs::shown_in`]). Keyed by folder, not
+/// session: the MCP bridge a save arrives through names no session.
+fn notes_shown_in(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS notes_shown_in (
+             folder   TEXT    NOT NULL,
+             note_id  INTEGER NOT NULL,
+             shown_at TEXT    NOT NULL,
+             PRIMARY KEY (folder, note_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_notes_shown_in_at ON notes_shown_in (folder, shown_at);",
     )?;
     Ok(())
 }
@@ -1549,6 +1567,7 @@ mod tests {
                 "note_names",
                 "note_refs",
                 "notes_shown",
+                "notes_shown_in",
                 "observations",
                 "observations_fts",
                 "session_meta",
