@@ -99,6 +99,7 @@ const MIGRATIONS: &[Migration] = &[
         checks_stay_with_their_note,
     ),
     (45, "nothing_read_from_words", nothing_read_from_words),
+    (46, "notes_carry_no_checks", notes_carry_no_checks),
 ];
 
 /// The observation stream ([`crate::observe`]): every prompt and tool result,
@@ -173,6 +174,27 @@ fn citation_edges(conn: &Connection) -> Result<()> {
 /// as citations; each edge is derivable from its note, so none is lost.
 fn rebuild_edges(conn: &Connection) -> Result<()> {
     crate::later::rebuild_edges(conn)?;
+    Ok(())
+}
+
+/// A note carries no checks: what crag says of it comes from its declared
+/// links and files ([`crate::files`]). Every live check on a note, each a
+/// pattern an agent once chose to grep for, is retired, its readings kept as
+/// history. Checks on instruction files stay: those are read line by line
+/// and gate CI.
+fn notes_carry_no_checks(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "checks", "retired_reason")? || !has_column(conn, "insights", "origin")? {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE checks SET retired_at = ?1, updated_at = ?1, retired_reason = ?2
+          WHERE retired_at IS NULL
+            AND insight_id IN (SELECT id FROM insights WHERE origin = 'ledger')",
+        params![
+            crate::store::record::utcnow_iso(),
+            "a note carries no checks: its declared files say what changed"
+        ],
+    )?;
     Ok(())
 }
 
