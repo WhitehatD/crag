@@ -437,6 +437,22 @@ mod tests {
     }
 
     #[test]
+    fn an_argument_the_schema_does_not_name_is_refused_before_the_daemon() {
+        let refused = unknown_arguments(
+            "save",
+            &json!({ "story": "x
+refs: none", "checks": [{}], "source_id": 3 }),
+        )
+        .unwrap();
+        assert!(refused.contains("not checks, source_id"), "{refused}");
+        assert_eq!(
+            unknown_arguments("save", &json!({ "story": "x", "tags": null })),
+            None
+        );
+        assert!(unknown_arguments("recall", &json!({ "check_id": 9 })).is_some());
+    }
+
+    #[test]
     fn the_tools_every_session_pays_for_fit_their_budget() {
         // Every session carries the tool list. The rules for answering a
         // section are fetched with the listing, when they are needed.
