@@ -14,6 +14,8 @@
 //!
 //! Unlike the tool log, nothing here is ever pruned.
 
+pub mod import;
+
 use crate::read::redact::scan_content_secrets;
 use crate::store::record::utcnow_iso;
 use anyhow::Result;
@@ -119,6 +121,21 @@ pub fn scrub_lines(text: &str, cap: usize) -> String {
 /// Append one observation and index it for search, in one transaction.
 /// Returns its id, or `None` for an observation with nothing to keep.
 pub fn record(conn: &Connection, o: &Observation) -> Result<Option<i64>> {
+    record_at(conn, o, &utcnow_iso())
+}
+
+/// [`record`], stamped `seen_at` instead of now: how a transcript written
+/// before crag was attached is brought into the stream at the time it was
+/// seen.
+pub fn record_at(conn: &Connection, o: &Observation, seen_at: &str) -> Result<Option<i64>> {
+    let tx = conn.unchecked_transaction()?;
+    let id = insert(&tx, o, seen_at)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// The two inserts of one observation, inside the caller's transaction.
+pub(crate) fn insert(conn: &Connection, o: &Observation, seen_at: &str) -> Result<Option<i64>> {
     if o.is_empty() || o.folder.trim().is_empty() {
         return Ok(None);
     }
@@ -128,13 +145,12 @@ pub fn record(conn: &Connection, o: &Observation) -> Result<Option<i64>> {
         .as_deref()
         .map(|s| scrub_lines(s, SUBJECT_CAP))
         .filter(|s| !s.is_empty());
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
+    conn.execute(
         "INSERT INTO observations
              (seen_at, folder, project, harness, session_id, seen, tool, subject, text)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
-            utcnow_iso(),
+            seen_at,
             folder_key(&o.folder),
             o.project,
             o.harness,
@@ -145,12 +161,11 @@ pub fn record(conn: &Connection, o: &Observation) -> Result<Option<i64>> {
             text,
         ],
     )?;
-    let id = tx.last_insert_rowid();
-    tx.execute(
+    let id = conn.last_insert_rowid();
+    conn.execute(
         "INSERT INTO observations_fts (rowid, subject, text) VALUES (?1, ?2, ?3)",
         params![id, subject.unwrap_or_default(), text],
     )?;
-    tx.commit()?;
     Ok(Some(id))
 }
 
@@ -457,20 +472,32 @@ pub fn link_evidence(
     story: &str,
     folder: Option<&str>,
 ) -> Result<Evidence> {
-    let since = crate::store::record::utc_iso_days_ago(EVIDENCE_DAYS);
-    let mut names: Vec<String> = Vec::new();
+    link_evidence_at(conn, note, story, folder, None)
+}
+
+/// [`link_evidence`] as of `as_of` (a note saved then), looking at what was
+/// seen in the [`EVIDENCE_DAYS`] before it; now when `None`.
+pub fn link_evidence_at(
+    conn: &Connection,
+    note: i64,
+    story: &str,
+    folder: Option<&str>,
+    as_of: Option<&str>,
+) -> Result<Evidence> {
+    let (since, until) = window(as_of);
+    // A date is not something a file can be re-read for, but a date the
+    // agent wrote and never saw is exactly the slip worth saying back.
+    let mut names = specific_names(story);
     for a in crate::ground::anchors(story) {
-        let v = a.value.trim().to_string();
-        // A one- or two-character name (a bare `5`, `v2`) is in everything.
-        if v.chars().count() >= 3 && !names.iter().any(|n| n.eq_ignore_ascii_case(&v)) {
-            names.push(v);
+        if a.kind == crate::ground::AnchorKind::Date && !names.contains(&a.value) {
+            names.push(a.value);
         }
     }
     let folder = folder.map(folder_key);
     let below = folder.as_deref().map(|f| format!("{}/%", escape_like(f)));
     let mut stmt = conn.prepare(
         "SELECT id FROM observations
-          WHERE seen_at >= ?1
+          WHERE seen_at >= ?1 AND seen_at <= ?5
             AND (?2 IS NULL OR folder = ?2 OR folder LIKE ?3 ESCAPE '\\')
             AND (instr(lower(text), lower(?4)) > 0
                  OR instr(lower(COALESCE(subject, '')), lower(?4)) > 0)
@@ -479,8 +506,9 @@ pub fn link_evidence(
     let mut out = Evidence {
         looked: conn.query_row(
             "SELECT COUNT(*) FROM observations
-              WHERE seen_at >= ?1 AND (?2 IS NULL OR folder = ?2 OR folder LIKE ?3 ESCAPE '\\')",
-            params![since, folder, below],
+              WHERE seen_at >= ?1 AND seen_at <= ?4
+                AND (?2 IS NULL OR folder = ?2 OR folder LIKE ?3 ESCAPE '\\')",
+            params![since, folder, below, until],
             |r| r.get(0),
         )?,
         ..Evidence::default()
@@ -490,7 +518,7 @@ pub fn link_evidence(
     }
     for name in names {
         let hit: Option<i64> = stmt
-            .query_row(params![since, folder, below, name], |r| r.get(0))
+            .query_row(params![since, folder, below, name, until], |r| r.get(0))
             .optional()?;
         match hit {
             Some(id) => out.linked.push((name, id)),
@@ -508,9 +536,243 @@ pub fn link_evidence(
     Ok(out)
 }
 
+/// `[since, until]` for evidence: the [`EVIDENCE_DAYS`] up to `as_of`, or
+/// up to now. Spelled as `seen_at` is, so they compare as text.
+fn window(as_of: Option<&str>) -> (String, String) {
+    match as_of {
+        Some(t) => {
+            let at = crate::clock::unix_seconds(t).unwrap_or(0);
+            (iso_of(at - EVIDENCE_DAYS as i64 * 86_400), t.to_string())
+        }
+        None => (
+            crate::store::record::utc_iso_days_ago(EVIDENCE_DAYS),
+            "9999".to_string(),
+        ),
+    }
+}
+
+/// A unix time as `YYYY-MM-DDTHH:MM:SS`, UTC.
+fn iso_of(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+/// The names in `story` specific enough to be evidence of something: a
+/// path, a URL or host, a port, a key or env name, an identifier written
+/// like code, a version, a commit, a number of three digits or more, or a
+/// quoted literal carrying a digit or a symbol. Plain words, capitalised
+/// words and dates are not: they are in everything.
+pub fn specific_names(story: &str) -> Vec<String> {
+    use crate::ground::AnchorKind as K;
+    let mut out: Vec<String> = Vec::new();
+    for a in crate::ground::anchors(story) {
+        let v = a.value.trim().to_string();
+        let n = v.chars().count();
+        if !(4..=120).contains(&n) {
+            continue;
+        }
+        let code_like = v.contains('_')
+            || v.contains("::")
+            || v.contains('/')
+            || v.contains('.')
+            || v.chars()
+                .zip(v.chars().skip(1))
+                .any(|(a, b)| a.is_lowercase() && b.is_uppercase());
+        let digit = v.chars().any(|c| c.is_ascii_digit());
+        let keep = match a.kind {
+            K::Path | K::Url | K::Host | K::Port | K::Key | K::Env | K::Version | K::Commit => true,
+            K::Identifier | K::Command => code_like,
+            K::Number => v.chars().filter(char::is_ascii_digit).count() >= 3,
+            K::Literal => digit || code_like,
+            K::Date => false,
+        };
+        if keep && !out.iter().any(|x| x.eq_ignore_ascii_case(&v)) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// The tools whose subject is a file and whose result holds what that file
+/// says: a read shows it, an edit or a write put it there.
+pub const FILE_READS: [&str; 10] = [
+    "Read",
+    "read_file",
+    "read",
+    "view",
+    "ReadFile",
+    "Edit",
+    "MultiEdit",
+    "Write",
+    "write_file",
+    "replace",
+];
+
+/// Whether a file can be evidence: one meant to last. A scratch file, a
+/// temporary directory, a worktree, a harness's own transcripts and caches
+/// are gone in days by design, and a note resting on one would read as
+/// changed for no reason but cleanup.
+pub fn durable(path: &str) -> bool {
+    const PASSING: [&str; 11] = [
+        "/temp/",
+        "/tmp/",
+        "/scratchpad/",
+        "/appdata/local/temp/",
+        "/.claude/projects/",
+        "/.claude/worktrees/",
+        "/worktrees/",
+        "/node_modules/",
+        "/target/",
+        "/.git/",
+        "/__pycache__/",
+    ];
+    let p = format!("/{}", folder_key(path).to_lowercase());
+    !PASSING.iter().any(|s| p.contains(s))
+}
+
+/// A check crag derives for a note: `path` held `name` when the agent read
+/// it before the note was saved, so `path` still containing `name` is what
+/// the note was based on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Derived {
+    pub name: String,
+    pub path: String,
+    pub observation_id: i64,
+}
+
+/// The checks `story` can be given from what was read before it was saved:
+/// for each specific name, the newest file read in `folder` within the
+/// evidence window whose content held it. The agent writes nothing; a name
+/// no file read showed gets no check.
+pub fn derive(
+    conn: &Connection,
+    story: &str,
+    folder: Option<&str>,
+    as_of: Option<&str>,
+) -> Result<Vec<Derived>> {
+    let (since, until) = window(as_of);
+    let folder = folder.map(folder_key);
+    let below = folder.as_deref().map(|f| format!("{}/%", escape_like(f)));
+    let tools = FILE_READS
+        .iter()
+        .map(|t| format!("'{t}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, subject FROM observations
+          WHERE seen_at >= ?1 AND seen_at <= ?5
+            AND (?2 IS NULL OR folder = ?2 OR folder LIKE ?3 ESCAPE '\\')
+            AND tool IN ({tools}) AND subject IS NOT NULL
+            AND instr(text, ?4) > 0
+          ORDER BY id DESC LIMIT 1"
+    ))?;
+    let mut out: Vec<Derived> = Vec::new();
+    for name in specific_names(story) {
+        let hit: Option<(i64, String)> = stmt
+            .query_row(params![since, folder, below, name, until], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((id, path)) = hit else { continue };
+        if !durable(&path) {
+            continue;
+        }
+        // A name that is part of the file's own path is not something the
+        // file says: a read's result carries its path beside its text.
+        if folder_key(&path).contains(&folder_key(&name)) {
+            continue;
+        }
+        out.push(Derived {
+            name,
+            path,
+            observation_id: id,
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_specific_name_is_one_code_could_find_again() {
+        let got = specific_names(
+            "The daemon listens on port 8786 in crates/crag/src/daemon.rs via DAEMON_URL; \
+             Marion said Tuesday. MCP is used. Released 2026-11-25. `observe::left_off` is new.",
+        );
+        for want in [
+            "8786",
+            "crates/crag/src/daemon.rs",
+            "DAEMON_URL",
+            "observe::left_off",
+        ] {
+            assert!(got.iter().any(|g| g == want), "{want}: {got:?}");
+        }
+        for not in ["Marion", "Tuesday", "MCP", "2026-11-25"] {
+            assert!(!got.iter().any(|g| g == not), "{not}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn a_check_is_derived_from_the_file_read_that_showed_the_name() {
+        let conn = ledger();
+        let mut read = tool("D:/w/crag", "pub const PORT: u16 = 8786;");
+        read.subject = Some("D:/w/crag/src/daemon.rs".into());
+        let id = record(&conn, &read).unwrap().unwrap();
+        // A command's output is not a file: no check from it.
+        let mut ran = tool("D:/w/crag", "listening on 9999");
+        ran.tool = Some("Bash".into());
+        record(&conn, &ran).unwrap();
+        let got = derive(
+            &conn,
+            "The daemon binds 8786, the logs say 9999.",
+            Some("D:/w/crag"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![Derived {
+                name: "8786".into(),
+                path: "D:/w/crag/src/daemon.rs".into(),
+                observation_id: id
+            }]
+        );
+    }
+
+    #[test]
+    fn evidence_as_of_a_save_sees_only_what_was_read_shortly_before_it() {
+        let conn = ledger();
+        let mut read = tool("D:/w/crag", "PORT = 8786");
+        read.subject = Some("D:/w/crag/a.rs".into());
+        record_at(&conn, &read, "2026-10-01T10:00:00+00:00").unwrap();
+        let at = |t: &str| {
+            derive(&conn, "port 8786", Some("D:/w/crag"), Some(t))
+                .unwrap()
+                .len()
+        };
+        assert_eq!(at("2026-09-30T10:00:00+00:00"), 0, "before it was read");
+        assert_eq!(at("2026-10-02T10:00:00+00:00"), 1);
+        assert_eq!(at("2026-10-20T10:00:00+00:00"), 0, "past the window");
+        assert_eq!(iso_of(0), "1970-01-01T00:00:00");
+    }
     use crate::store::schema;
 
     fn ledger() -> Connection {

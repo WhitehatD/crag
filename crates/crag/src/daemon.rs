@@ -166,6 +166,7 @@ impl Engine {
                         "/first-prompt"
                             | "/touch"
                             | "/observe"
+                            | "/before"
                             | "/sighting"
                             | "/shown"
                             | "/delivered"
@@ -315,6 +316,7 @@ fn router(engine: App) -> Router {
         .route("/first-prompt", post(first_prompt))
         .route("/touch", post(touch))
         .route("/observe", post(observe))
+        .route("/before", post(before))
         .route("/sighting", post(sighting))
         .route("/shown", post(shown))
         .route("/delivered", post(delivered));
@@ -1043,16 +1045,126 @@ async fn save(
         }
         _ => None,
     };
+    // What the note was based on, as checks the agent never wrote: each
+    // specific name it states that a file read or written before the save
+    // showed. Read again on delivery, before an action and at every commit,
+    // like any other check.
+    let derived = match (created, body.story.as_deref()) {
+        (true, Some(story)) => {
+            let folder = headers.get(CWD_HEADER).and_then(|v| v.to_str().ok());
+            derive_checks(&app, &store, &roots, &session, id, story, folder, None)
+        }
+        _ => Vec::new(),
+    };
     let mut reply = serde_json::json!({
         "ok": true, "source_id": id, "project": note_project, "created": created,
         "accepted": accepted, "rejected": rejected,
         "born_failing": born_failing, "statements_owed": statements_owed,
         "inherited": inherited, "superseded": body.supersedes,
+        "derived": derived,
     });
     if let Some(e) = evidence.filter(|e| e.looked > 0) {
         reply["evidence"] = serde_json::json!({ "linked": e.linked.len(), "unseen": e.unseen });
     }
     Json(reply).into_response()
+}
+
+/// Give note `id` the checks its story's names earned from what was read or
+/// written before it was saved ([`crag_core::observe::derive`]), as of
+/// `as_of` (now when `None`). Each is a `file_contains` check of the name in
+/// that file, stored as a project and repo-relative path when the file is in
+/// a known repository so a commit there selects it, and born with the
+/// reading the agent saw. Returns what was derived, for the reply.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn derive_checks(
+    app: &Engine,
+    store: &Store,
+    roots: &DeviceRoots,
+    session: &Session,
+    id: i64,
+    story: &str,
+    folder: Option<&str>,
+    as_of: Option<&str>,
+) -> Vec<serde_json::Value> {
+    let found = {
+        let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+        crag_core::observe::derive(&conn, story, folder, as_of).unwrap_or_default()
+    };
+    let resolve = |p: &str| roots.resolve(store, p);
+    let mut out = Vec::new();
+    for d in found {
+        let abs = std::path::PathBuf::from(&d.path);
+        let in_repo = abs.parent().and_then(|dir| {
+            let root = crag_core::identity::git_toplevel(dir)?;
+            let project = crate::hook::project_at(&root, store, roots)?;
+            let rel = crag_core::identity::relative_in_repo(&abs, Some(&root))?;
+            Some((project, rel))
+        });
+        let spec = match &in_repo {
+            Some((project, rel)) => {
+                serde_json::json!({ "path": rel, "pattern": d.name, "project": project })
+            }
+            None => serde_json::json!({ "path": d.path, "pattern": d.name }),
+        };
+        let file = abs
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_else(|| d.path.clone());
+        let draft = CheckDraft {
+            claim: sentence_naming(story, &d.name),
+            kind: Kind::FileContains,
+            spec: Spec(spec),
+            label: Some(format!("{file} still says {}", d.name)),
+            reads: Vec::new(),
+        };
+        let seen: Option<String> = {
+            let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+            let attached = crag_core::attach(&conn, id, &draft, &resolve, None);
+            let Ok(check_id) = attached else { continue };
+            let _ = conn.execute(
+                "UPDATE checks SET authored_by = 'derived' WHERE id = ?1",
+                [check_id],
+            );
+            conn.query_row(
+                "SELECT text FROM observations WHERE id = ?1",
+                [d.observation_id],
+                |r| r.get(0),
+            )
+            .ok()
+        };
+        let Some(check) = store
+            .live_checks_for(id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| {
+                c.spec.str("pattern") == Some(d.name.as_str()) && c.kind == Kind::FileContains
+            })
+        else {
+            continue;
+        };
+        if let Some(text) = seen {
+            let reading = crag_core::read::file::contains_reading(&text, &check.spec, &d.path);
+            let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = crag_core::store::ask::record(&conn, &app.device, &check, &reading, session);
+        }
+        out.push(serde_json::json!({
+            "check_id": check.id, "name": d.name, "path": d.path,
+        }));
+    }
+    out
+}
+
+/// The sentence of `story` that states `name`, on one line: what a derived
+/// check's statement quotes.
+fn sentence_naming(story: &str, name: &str) -> String {
+    let flat = crag_core::verdict::one_line(story);
+    let at = flat.find(name).unwrap_or(0);
+    let start = flat[..at].rfind(". ").map(|i| i + 2).unwrap_or(0);
+    let end = flat[at..]
+        .find(". ")
+        .map(|i| at + i + 1)
+        .unwrap_or(flat.len());
+    crag_core::verdict::clip(flat[start..end].trim(), 240).to_string()
 }
 
 /// Record the birth reading of a check just admitted, and return the fact it
@@ -2338,6 +2450,80 @@ async fn touch(
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
     match crag_core::read::tool_log::record_touch(&conn, &body) {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => fail(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct BeforeIn {
+    names: Vec<String>,
+}
+
+/// The most notes one pre-tool answer names.
+const BEFORE_NOTES: usize = 2;
+
+/// `/before`: a tool is about to run on `names`. Every derived check whose
+/// pattern is one of them is read again now; each that no longer holds is
+/// said, with its note, before the action. Nothing is said for one that
+/// holds. Answers `{"say": "..."}`, empty when nothing differs.
+async fn before(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<BeforeIn>,
+) -> impl IntoResponse {
+    let app2 = app.clone();
+    let session = session_of(&headers);
+    let said = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let store = Store::open_readonly(&app2.db)?;
+        let resolver = app2.resolver_at(&store, &headers);
+        let mut lines: Vec<String> = Vec::new();
+        let mut notes: Vec<i64> = Vec::new();
+        for name in body.names.iter().take(12) {
+            let mut stmt = store.conn().prepare(
+                "SELECT c.id, c.insight_id FROM checks c JOIN insights i ON i.id = c.insight_id
+                  WHERE c.retired_at IS NULL AND c.authored_by = 'derived'
+                    AND json_extract(c.spec_json, '$.pattern') = ?1
+                    AND i.status = 'active' AND i.superseded_by IS NULL
+                  ORDER BY c.insight_id DESC LIMIT 4",
+            )?;
+            let rows: Vec<(i64, i64)> = stmt
+                .query_map([name], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (check_id, note) in rows {
+                if notes.len() == BEFORE_NOTES || notes.contains(&note) {
+                    continue;
+                }
+                let delivered = crag_core::store::ask::deliver_checks_until(
+                    &store,
+                    &app2.write,
+                    &resolver,
+                    &app2.device,
+                    note,
+                    &session,
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(400)),
+                )?;
+                let Some(s) = delivered.iter().find(|s| s.check_id == check_id) else {
+                    continue;
+                };
+                if !matches!(
+                    s.fact,
+                    crag_core::fact::Fact::Changed | crag_core::fact::Fact::Violated
+                ) {
+                    continue;
+                }
+                notes.push(note);
+                lines.push(format!(
+                    "crag, before this runs: note #{note} relies on `{name}`, and {}",
+                    crag_core::verdict::clip(s.observed.trim(), 240)
+                ));
+            }
+        }
+        Ok(lines.join("\n"))
+    })
+    .await;
+    match said {
+        Ok(Ok(say)) => Json(serde_json::json!({ "ok": true, "say": say })).into_response(),
+        Ok(Err(e)) => fail(e).into_response(),
         Err(e) => fail(e).into_response(),
     }
 }

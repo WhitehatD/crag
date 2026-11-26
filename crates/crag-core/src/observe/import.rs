@@ -1,0 +1,193 @@
+//! Bring a Claude Code transcript into the observation stream, at the times
+//! its events were seen: what a session saw before crag was attached, so a
+//! machine's history is evidence from the first day, not only from install.
+//!
+//! A transcript is JSONL. A user line whose content is a string is the
+//! operator's prompt; an assistant `tool_use` block paired with the next
+//! user `tool_result` block of the same id is one tool call and what it
+//! returned. Sidechains (subagents) are kept: what a subagent read is
+//! evidence too.
+
+use super::{insert, Observation, Seen};
+use anyhow::Result;
+use rusqlite::Connection;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::io::BufRead;
+
+/// How many observations one transcript produced, and how many lines could
+/// not be read as JSON.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Imported {
+    pub observations: usize,
+    pub unreadable: usize,
+}
+
+/// Read `path` and append what it saw, each event at its own timestamp. A
+/// transcript already imported is imported again only if the caller asks:
+/// the stream has no notion of a duplicate, so [`imported_before`] is how a
+/// caller keeps it idempotent.
+pub fn transcript(conn: &Connection, path: &std::path::Path) -> Result<Imported> {
+    let file = std::fs::File::open(path)?;
+    let mut out = Imported::default();
+    let mut calls: HashMap<String, (String, Option<String>, Value)> = HashMap::new();
+    let tx = conn.unchecked_transaction()?;
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(line) = line else { continue };
+        let Ok(o) = serde_json::from_str::<Value>(&line) else {
+            out.unreadable += 1;
+            continue;
+        };
+        let (Some(at), Some(cwd)) = (o["timestamp"].as_str(), o["cwd"].as_str()) else {
+            continue;
+        };
+        let session = o["sessionId"].as_str().map(str::to_string);
+        let content = &o["message"]["content"];
+        match (o["type"].as_str(), content) {
+            (Some("user"), Value::String(prompt)) if !prompt.trim_start().starts_with('<') => {
+                let obs = Observation {
+                    folder: cwd.into(),
+                    project: None,
+                    harness: Some("claude-code".into()),
+                    session_id: session,
+                    seen: Seen::Message,
+                    tool: None,
+                    subject: None,
+                    text: prompt.clone(),
+                };
+                out.observations += usize::from(insert(&tx, &obs, at)?.is_some());
+            }
+            (Some("assistant"), Value::Array(blocks)) => {
+                for b in blocks.iter().filter(|b| b["type"] == "tool_use") {
+                    let (Some(id), Some(name)) = (b["id"].as_str(), b["name"].as_str()) else {
+                        continue;
+                    };
+                    calls.insert(
+                        id.to_string(),
+                        (name.to_string(), session.clone(), b["input"].clone()),
+                    );
+                }
+            }
+            (Some("user"), Value::Array(blocks)) => {
+                for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
+                    let Some((tool, session, input)) =
+                        b["tool_use_id"].as_str().and_then(|id| calls.remove(id))
+                    else {
+                        continue;
+                    };
+                    if tool.starts_with("mcp__crag__") {
+                        continue;
+                    }
+                    let subject = ["file_path", "command", "path", "pattern", "url", "query"]
+                        .iter()
+                        .find_map(|k| input[*k].as_str())
+                        .map(str::to_string);
+                    let text = match tool.as_str() {
+                        // What an edit or a write put in the file is what it says.
+                        "Edit" | "MultiEdit" => {
+                            input["new_string"].as_str().unwrap_or("").to_string()
+                        }
+                        "Write" => input["content"].as_str().unwrap_or("").to_string(),
+                        _ => result_text(&b["content"]),
+                    };
+                    let text = if tool == "Read" {
+                        strip_line_numbers(&text)
+                    } else {
+                        text
+                    };
+                    let obs = Observation {
+                        folder: cwd.into(),
+                        project: None,
+                        harness: Some("claude-code".into()),
+                        session_id: session,
+                        seen: Seen::Tool,
+                        tool: Some(tool),
+                        subject,
+                        text,
+                    };
+                    out.observations += usize::from(insert(&tx, &obs, at)?.is_some());
+                }
+            }
+            _ => {}
+        }
+    }
+    tx.commit()?;
+    Ok(out)
+}
+
+/// Whether the stream already holds anything from `session`.
+pub fn imported_before(conn: &Connection, session: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM observations WHERE session_id = ?1)",
+        [session],
+        |r| r.get(0),
+    )?)
+}
+
+fn result_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|x| x["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// A `Read` result as the file says it: Claude Code prefixes each line with
+/// its number and a tab (or an arrow).
+fn strip_line_numbers(text: &str) -> String {
+    text.lines()
+        .map(|l| {
+            let t = l.trim_start();
+            let digits = t.chars().take_while(char::is_ascii_digit).count();
+            if digits > 0 {
+                let rest = &t[digits..];
+                rest.strip_prefix('\t')
+                    .or_else(|| rest.strip_prefix('→'))
+                    .unwrap_or(l)
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_transcript_becomes_prompts_and_tool_results_at_their_own_times() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let dir = std::env::temp_dir().join(format!("crag-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let lines = [
+            serde_json::json!({"type":"user","timestamp":"2026-10-01T10:00:00Z","cwd":"D:/w/crag","sessionId":"s",
+                "message":{"content":"what port does it use"}}),
+            serde_json::json!({"type":"assistant","timestamp":"2026-10-01T10:00:01Z","cwd":"D:/w/crag","sessionId":"s",
+                "message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"D:/w/crag/a.rs"}}]}}),
+            serde_json::json!({"type":"user","timestamp":"2026-10-01T10:00:02Z","cwd":"D:/w/crag","sessionId":"s",
+                "message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"     1\tconst PORT: u16 = 8786;"}]}}),
+        ];
+        std::fs::write(&path, lines.map(|l| l.to_string()).join("\n")).unwrap();
+        let got = transcript(&conn, &path).unwrap();
+        assert_eq!(got.observations, 2);
+        assert!(imported_before(&conn, "s").unwrap());
+        let (at, text): (String, String) = conn
+            .query_row(
+                "SELECT seen_at, text FROM observations WHERE tool = 'Read'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(at, "2026-10-01T10:00:02Z");
+        assert_eq!(text, "const PORT: u16 = 8786;");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

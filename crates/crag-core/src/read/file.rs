@@ -279,6 +279,14 @@ pub fn answer(
     }
 }
 
+/// The `file_contains` reading of `text` as `path` held it when an agent
+/// read it: the birth reading of a check crag derived from that read, so
+/// the check starts from what was seen, not from what the file says by the
+/// time the note is saved.
+pub fn contains_reading(text: &str, spec: &Spec, path: &str) -> CheckResult {
+    contains_in(text, spec, receipt(Kind::FileContains, spec, path))
+}
+
 /// The `file_contains` answer for a file's text, whichever source it came
 /// from.
 fn contains_in(text: &str, spec: &Spec, receipt: String) -> CheckResult {

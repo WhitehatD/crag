@@ -86,6 +86,7 @@ const MIGRATIONS: &[Migration] = &[
     (34, "observations", observations),
     (35, "evidence", evidence),
     (36, "notes_shown", notes_shown),
+    (37, "observations_by_time", observations_by_time),
 ];
 
 /// The observation stream ([`crate::observe`]): every prompt and tool result,
@@ -110,6 +111,16 @@ fn observations(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_observations_session ON observations (session_id, id);
          CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts
              USING fts5(subject, text, content='observations', content_rowid='id');",
+    )?;
+    Ok(())
+}
+
+/// Evidence is looked for in a window of days before a save: an index on
+/// when each observation was seen keeps that a range, not a scan of
+/// everything ever seen.
+fn observations_by_time(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_observations_seen_at ON observations (seen_at, tool);",
     )?;
     Ok(())
 }

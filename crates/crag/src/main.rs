@@ -12,6 +12,7 @@ mod daemon;
 mod harness;
 mod hook;
 mod mcp;
+mod replay;
 mod service;
 mod status;
 
@@ -47,6 +48,10 @@ USAGE:
                                             action, and whether a session heard it
     crag backfill  <answers.jsonl> [--out]  Submit propose answers written by an agent
                                             without crag's tools, one section per line
+    crag replay    --db <ledger> --work <dir> [--transcripts <dir>]
+                                            Run the whole model over a COPY of a
+                                            ledger and its history, and say how
+                                            it does. The ledger is never written
     crag scan      [--root <dir>] [--json]  Check what this repository's instruction
                                             files name (paths, scripts, make targets)
                                             with no agent; report what changed
@@ -180,6 +185,7 @@ fn main() -> Result<()> {
         }
         Some("backfill") => std::process::exit(backfill::run(&args[1..])?),
         Some("bench") => std::process::exit(bench(&args[1..])?),
+        Some("replay") => std::process::exit(replay::run(&args[1..])?),
         Some("pending") => {
             let db = flag(&args[1..], "--db")
                 .map(PathBuf::from)

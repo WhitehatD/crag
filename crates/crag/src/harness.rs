@@ -109,7 +109,7 @@ pub struct Dialect {
     /// What this harness calls each of crag's two moments, in [`Event::ALL`]
     /// order. `None` where a harness has no equivalent: an absence crag
     /// records rather than papers over.
-    pub event_keys: [Option<&'static str>; 2],
+    pub event_keys: [Option<&'static str>; 3],
     /// How stdout is read at a prompt and after a tool.
     pub reply_at_prompt: Reply,
     pub reply_after_tool: Reply,
@@ -129,7 +129,7 @@ pub struct Dialect {
     /// hook's own request to the daemon waits two thirds of it
     /// ([`Event::wait_for`]), so a slow daemon is a failure line the agent
     /// reads, never a hook the harness killed mid-sentence.
-    pub timeouts: [u64; 2],
+    pub timeouts: [u64; 3],
     /// Whether the entry's `timeout` is written in milliseconds rather than
     /// seconds. Gemini CLI reads milliseconds; a `5` there kills the hook
     /// after five of them.
@@ -239,12 +239,16 @@ impl Harness {
                 mcp_key: &["mcpServers", "crag"],
                 mcp_type: None,
                 shape: Shape::Matcher,
-                event_keys: [Some("UserPromptSubmit"), Some("PostToolUse")],
+                event_keys: [
+                    Some("UserPromptSubmit"),
+                    Some("PostToolUse"),
+                    Some("PreToolUse"),
+                ],
                 reply_at_prompt: Reply::Text,
                 reply_after_tool: Reply::HookSpecificOutput,
                 prompt_context: true,
                 tool_context: true,
-                timeouts: [8, 5],
+                timeouts: [8, 5, 3],
                 timeout_ms: false,
                 named_in_command: false,
                 failure_key: Some("PostToolUseFailure"),
@@ -287,14 +291,18 @@ impl Harness {
                 // docs (learn.chatgpt.com/docs/hooks, read 2026-10-01).
                 // Codex's per-turn `Stop` is a different moment and is not
                 // mapped.
-                event_keys: [Some("UserPromptSubmit"), Some("PostToolUse")],
+                event_keys: [
+                    Some("UserPromptSubmit"),
+                    Some("PostToolUse"),
+                    Some("PreToolUse"),
+                ],
                 reply_at_prompt: Reply::Text,
                 // Codex ignores plain stdout after a tool; the envelope's
                 // `additionalContext` is added as developer context.
                 reply_after_tool: Reply::HookSpecificOutput,
                 prompt_context: true,
                 tool_context: true,
-                timeouts: [8, 5],
+                timeouts: [8, 5, 3],
                 timeout_ms: false,
                 named_in_command: false,
                 failure_key: None,
@@ -339,6 +347,7 @@ impl Harness {
                     // afterFileEdit reports the edited path directly, which is
                     // exactly and only what the working set needs.
                     Some("afterFileEdit"),
+                    None,
                 ],
                 reply_at_prompt: Reply::ContinueObject,
                 reply_after_tool: Reply::ContinueObject,
@@ -348,7 +357,7 @@ impl Harness {
                 prompt_context: false,
                 // afterFileEdit has no output that reaches the model.
                 tool_context: false,
-                timeouts: [8, 5],
+                timeouts: [8, 5, 3],
                 timeout_ms: false,
                 named_in_command: false,
                 failure_key: None,
@@ -386,14 +395,14 @@ impl Harness {
                 mcp_key: &["mcp_servers", "crag"],
                 mcp_type: None,
                 shape: Shape::Matcher,
-                event_keys: [Some("UserPromptSubmit"), Some("PostToolUse")],
+                event_keys: [Some("UserPromptSubmit"), Some("PostToolUse"), None],
                 reply_at_prompt: Reply::HookSpecificOutput,
                 reply_after_tool: Reply::HookSpecificOutput,
                 // A prompt hook's reply is read for `decision` and `reason`
                 // alone: `additionalContext` there is discarded.
                 prompt_context: false,
                 tool_context: true,
-                timeouts: [8, 5],
+                timeouts: [8, 5, 3],
                 timeout_ms: false,
                 named_in_command: false,
                 // camelCase, with a snake_case copy of most fields for
@@ -429,7 +438,7 @@ impl Harness {
                 mcp_key: &["mcpServers", "crag"],
                 mcp_type: Some("local"),
                 shape: Shape::Flat,
-                event_keys: [Some("userPromptSubmitted"), Some("postToolUse")],
+                event_keys: [Some("userPromptSubmitted"), Some("postToolUse"), None],
                 reply_at_prompt: Reply::AdditionalContext,
                 reply_after_tool: Reply::AdditionalContext,
                 // "Command and HTTP config-file userPromptSubmitted hooks
@@ -437,7 +446,7 @@ impl Harness {
                 prompt_context: false,
                 tool_context: true,
                 // `timeout` is documented as an alias of `timeoutSec`.
-                timeouts: [8, 5],
+                timeouts: [8, 5, 3],
                 timeout_ms: false,
                 // The prompt payload is `sessionId`, `timestamp`, `cwd` and
                 // `prompt`: nothing Grok does not send too.
@@ -474,14 +483,14 @@ impl Harness {
                 mcp_key: &["mcpServers", "crag"],
                 mcp_type: None,
                 shape: Shape::Matcher,
-                event_keys: [Some("BeforeAgent"), Some("AfterTool")],
+                event_keys: [Some("BeforeAgent"), Some("AfterTool"), None],
                 // stdout must be one JSON object or nothing: plain text is
                 // shown to the user as a system message.
                 reply_at_prompt: Reply::HookSpecificOutput,
                 reply_after_tool: Reply::HookSpecificOutput,
                 prompt_context: true,
                 tool_context: true,
-                timeouts: [8, 5],
+                timeouts: [8, 5, 3],
                 timeout_ms: true,
                 // Claude Code's field names, every one of them.
                 named_in_command: true,
@@ -547,17 +556,21 @@ pub enum Event {
     Prompt,
     /// Record what the agent just touched.
     PostTool,
+    /// Before a tool runs: re-read what the memories the call names were
+    /// based on, and say before the action what reads differently.
+    PreTool,
 }
 
 impl Event {
     /// In declaration order, which is also the order `Dialect::event_keys` is
     /// indexed by. The two must not drift, and a test pins them together.
-    pub const ALL: [Event; 2] = [Event::Prompt, Event::PostTool];
+    pub const ALL: [Event; 3] = [Event::Prompt, Event::PostTool, Event::PreTool];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Event::Prompt => "prompt",
             Event::PostTool => "post-tool",
+            Event::PreTool => "pre-tool",
         }
     }
 
@@ -596,7 +609,7 @@ impl Event {
     pub fn keys_for(self, harness: Harness) -> Vec<&'static str> {
         let failure = match self {
             Event::PostTool => harness.dialect().failure_key,
-            Event::Prompt => None,
+            Event::Prompt | Event::PreTool => None,
         };
         self.key_for(harness).into_iter().chain(failure).collect()
     }
@@ -878,7 +891,7 @@ pub fn render_context(harness: Harness, event: Event, context: &str) -> String {
     let d = harness.dialect();
     let reply = match event {
         Event::Prompt => d.reply_at_prompt,
-        Event::PostTool => d.reply_after_tool,
+        Event::PostTool | Event::PreTool => d.reply_after_tool,
     };
     match reply {
         // Plain text on stdout, appended as context. The JSON envelope is only
@@ -950,7 +963,7 @@ fn entry_under(harness: Harness, exe: &str, event: Event, key: &str) -> Option<(
         // support at all, and an omitted matcher as the match-everything
         // shape for every event. Writing `"matcher": "*"` onto the three
         // tool-less moments left them installed and never dispatched.
-        Shape::Matcher if event == Event::PostTool => (
+        Shape::Matcher if event != Event::Prompt => (
             key.to_string(),
             json!({ "matcher": "*", "hooks": [
                 { "type": "command", "command": command, "timeout": timeout }
@@ -1570,14 +1583,18 @@ mod tests {
 
             let installed = install(h, &home, "/bin/crag").unwrap();
             assert_eq!(installed.replaced, 2, "{}", h.name());
-            assert_eq!(installed.events, Event::ALL.to_vec(), "{}", h.name());
+            let declared: Vec<Event> = Event::ALL
+                .into_iter()
+                .filter(|e| e.key_for(h).is_some())
+                .collect();
+            assert_eq!(installed.events, declared, "{}", h.name());
             let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
             let kept = v["hooks"][start].as_array().unwrap();
             assert_eq!(kept.len(), 1, "{}: {v}", h.name());
             assert!(!is_crag_entry(&kept[0]), "{}: {v}", h.name());
             assert!(v["hooks"].get(end).is_none(), "{}: {v}", h.name());
-            for e in Event::ALL {
-                assert!(v["hooks"][e.key_for(h).unwrap()].is_array(), "{}", h.name());
+            for key in Event::ALL.into_iter().filter_map(|e| e.key_for(h)) {
+                assert!(v["hooks"][key].is_array(), "{}", h.name());
             }
             let _ = std::fs::remove_dir_all(&home);
         }
@@ -1603,8 +1620,18 @@ mod tests {
                 // to fill later. Every harness crag knows today has both; a
                 // `None` appearing anywhere is a surprise this test catches
                 // rather than silently accepts.
+                // Before a tool runs is declared only where the harness
+                // documents a pre-tool hook whose reply reaches the model.
+                let deliberate = e == Event::PreTool
+                    && matches!(
+                        h,
+                        Harness::Cursor
+                            | Harness::Copilot
+                            | Harness::GeminiCli
+                            | Harness::GrokBuild
+                    );
                 assert!(
-                    e.key_for(h).is_some(),
+                    e.key_for(h).is_some() || deliberate,
                     "{} has no key for {}: if this is deliberate, name it here",
                     h.name(),
                     e.as_str()
@@ -1621,7 +1648,7 @@ mod tests {
             assert_eq!(e.slot(), i);
             assert_eq!(Event::parse(e.as_str()), Some(e));
         }
-        assert_eq!(Event::parse("pre-tool"), None);
+        assert_eq!(Event::parse("session-start"), None);
     }
 
     #[test]
@@ -1775,7 +1802,7 @@ mod tests {
                 let out = render_context(h, e, "hello");
                 let reply = match e {
                     Event::Prompt => d.reply_at_prompt,
-                    Event::PostTool => d.reply_after_tool,
+                    Event::PostTool | Event::PreTool => d.reply_after_tool,
                 };
                 match reply {
                     Reply::Text => assert_eq!(out, "hello", "{} {}", d.name, e.as_str()),
@@ -1862,7 +1889,7 @@ mod tests {
                 group["hooks"][0]["command"].is_string(),
                 "{key}: no command"
             );
-            if event == Event::PostTool {
+            if event != Event::Prompt {
                 assert_eq!(
                     group["matcher"], "*",
                     "{key} matches a tool and must say which"
@@ -2113,7 +2140,7 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(h.config_path(&home)).unwrap())
                     .unwrap();
             for e in Event::ALL {
-                let key = e.key_for(h).unwrap();
+                let Some(key) = e.key_for(h) else { continue };
                 let entry = &v["hooks"][key][0];
                 let hook = match h.dialect().shape {
                     Shape::Matcher => &entry["hooks"][0],
@@ -2135,6 +2162,7 @@ mod tests {
                     * match e {
                         Event::Prompt => 8,
                         Event::PostTool => 5,
+                        Event::PreTool => 3,
                     };
                 assert_eq!(hook["timeout"], want, "{} {key}", h.name());
                 assert!(e.wait_for(h).as_secs() < want, "{} {key}", h.name());
@@ -2663,7 +2691,8 @@ inherit = "core"
         let failure = &v["hooks"]["PostToolUseFailure"][0];
         assert_eq!(failure["matcher"], "*", "{v}");
         assert_eq!(failure["hooks"][0]["command"], "/bin/crag hook post-tool");
-        assert_eq!(uninstall(Harness::ClaudeCode, &home).unwrap(), 3);
+        // prompt, post-tool, its failure event, and pre-tool.
+        assert_eq!(uninstall(Harness::ClaudeCode, &home).unwrap(), 4);
 
         // The documented payload: the call, and an `error` beside it.
         let failed = json!({

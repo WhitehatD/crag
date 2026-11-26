@@ -621,6 +621,7 @@ fn try_run(
             let _ = touch;
             String::new()
         }
+        Event::PreTool => before_acting(&incoming, daemon_url),
     };
 
     Ok(harness::render_context(harness, event, &context))
@@ -1542,6 +1543,9 @@ fn observation_of(
     use crag_core::observe::{Observation, Seen};
     let cwd = incoming.cwd.as_deref()?;
     let (seen, tool, subject, text) = match event {
+        // Before a tool runs nothing has been seen yet: its result is
+        // recorded after it.
+        Event::PreTool => return None,
         Event::Prompt => (Seen::Message, None, None, incoming.prompt.clone()?),
         Event::PostTool => {
             let tool = incoming.tool.clone()?;
@@ -1633,7 +1637,41 @@ fn understood(event: Event, incoming: &harness::Incoming) -> bool {
         // The one event that exists to report a call must name the tool it
         // reports. What the call carried besides is not part of the bar: a
         // Grep has no path and no command, and was read in full.
-        Event::PostTool => incoming.cwd.is_some() && incoming.tool.is_some(),
+        Event::PostTool | Event::PreTool => incoming.cwd.is_some() && incoming.tool.is_some(),
+    }
+}
+
+/// Before a tool runs: what the call is about to act on, as specific names
+/// (a port in a command, a key, a path), sent to the daemon's `/before`,
+/// which re-reads every derived check on those names and answers only what
+/// no longer holds. Quiet when nothing differs, when the call names nothing
+/// specific, and when no daemon answers: a pre-tool hook never stands
+/// between the agent and its work.
+fn before_acting(incoming: &Incoming, daemon_url: &str) -> String {
+    let about = [
+        incoming.command.as_deref(),
+        incoming.call.as_ref().and_then(|c| c.subject.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ");
+    // A URL or a `key=value` is one name as written and several as used:
+    // `http://127.0.0.1:8786/health` acts on the port 8786.
+    let mut names = crag_core::observe::specific_names(&about);
+    let spaced = about.replace([':', '/', '=', '?', '&', ',', '"', '\''], " ");
+    for n in crag_core::observe::specific_names(&spaced) {
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    if names.is_empty() {
+        return String::new();
+    }
+    let body = serde_json::json!({ "names": names });
+    match ask_daemon(to_daemon(&format!("{daemon_url}/before")), &body) {
+        Asked::Answered(v) => v["say"].as_str().unwrap_or_default().to_string(),
+        _ => String::new(),
     }
 }
 
@@ -1995,6 +2033,38 @@ mod tests {
             p.ends_with("Last done: Edit src/observe.rs; Bash cargo test"),
             "{p}"
         );
+    }
+
+    #[test]
+    fn before_a_call_the_names_it_acts_on_include_what_a_url_holds() {
+        let (url, daemon) = serving(
+            "200 OK",
+            r#"{"ok":true,"say":"crag, before this runs: x"}"#,
+            true,
+        );
+        let incoming = Incoming {
+            cwd: Some(PathBuf::from("/repo")),
+            tool: Some("Bash".into()),
+            command: Some("curl http://127.0.0.1:47123/health".into()),
+            ..Incoming::default()
+        };
+        assert_eq!(before_acting(&incoming, &url), "crag, before this runs: x");
+        let (_, body) = daemon.join().unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            sent["names"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n == "47123"),
+            "{sent}"
+        );
+        // A call that names nothing specific asks the daemon nothing.
+        let quiet = Incoming {
+            command: Some("ls -la".into()),
+            ..incoming
+        };
+        assert_eq!(before_acting(&quiet, &no_daemon()), "");
     }
 
     #[test]
