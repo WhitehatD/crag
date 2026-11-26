@@ -602,7 +602,12 @@ pub fn specific_names(story: &str) -> Vec<String> {
             K::Literal => digit || code_like,
             K::Date => false,
         };
-        if keep && !out.iter().any(|x| x.eq_ignore_ascii_case(&v)) {
+        // A year is a date, whatever shape it was read as: two notes that
+        // both say 2022 are not about the same thing.
+        let year = v.len() == 4
+            && (v.starts_with("19") || v.starts_with("20"))
+            && v.chars().all(|c| c.is_ascii_digit());
+        if keep && !year && !out.iter().any(|x| x.eq_ignore_ascii_case(&v)) {
             out.push(v);
         }
     }
@@ -644,6 +649,54 @@ pub fn durable(path: &str) -> bool {
     ];
     let p = format!("/{}", folder_key(path).to_lowercase());
     !PASSING.iter().any(|s| p.contains(s))
+}
+
+/// Where a file read through any checkout of a repository lasts: the
+/// repository's main checkout and the path inside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Anchored {
+    /// The main checkout, also when the file was read in a worktree, so
+    /// deleting a worktree after its branch is merged moves nothing.
+    pub root: std::path::PathBuf,
+    /// Repository-relative, forward slashes.
+    pub rel: String,
+}
+
+impl Anchored {
+    pub fn path(&self) -> std::path::PathBuf {
+        self.root.join(&self.rel)
+    }
+}
+
+/// The lasting identity of `path`, or `None` when it has none: not inside a
+/// git repository, or a file the repository never committed and ignores
+/// (scratch output, build artefacts). A note resting on such a file would
+/// read as changed for no reason but cleanup, so it is given no check.
+pub fn anchored(path: &str) -> Option<Anchored> {
+    use crate::read::git::stdout;
+    let file = std::path::Path::new(path);
+    let dir = file.parent().filter(|d| d.is_dir())?;
+    let top = std::path::PathBuf::from(stdout(&["rev-parse", "--show-toplevel"], dir)?.trim());
+    let rel = crate::identity::relative_in_repo(file, Some(&top))?;
+    let committed = stdout(&["log", "-1", "--format=%H", "--", &rel], &top)
+        .is_some_and(|h| !h.trim().is_empty());
+    let ignored = stdout(&["check-ignore", "-q", "--", &rel], &top).is_some();
+    if !committed && (ignored || !file.is_file()) {
+        return None;
+    }
+    // A worktree's common git dir is the main checkout's `.git`.
+    let common = stdout(
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        &top,
+    )
+    .map(|c| std::path::PathBuf::from(c.trim()));
+    let root = match common {
+        Some(c) if c.file_name().is_some_and(|n| n == ".git") => {
+            c.parent().map(std::path::Path::to_path_buf).unwrap_or(top)
+        }
+        _ => top,
+    };
+    Some(Anchored { root, rel })
 }
 
 /// A check crag derives for a note: `path` held `name` when the agent read
@@ -728,6 +781,51 @@ mod tests {
         for not in ["Marion", "Tuesday", "MCP", "2026-11-25"] {
             assert!(!got.iter().any(|g| g == not), "{not}: {got:?}");
         }
+    }
+
+    #[test]
+    fn a_file_read_through_a_worktree_lasts_in_the_main_checkout() {
+        let git = |args: &[&str], dir: &std::path::Path| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
+                "{args:?}"
+            );
+        };
+        let base = std::env::temp_dir().join(format!("crag-anchor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let main = base.join("main");
+        std::fs::create_dir_all(main.join("src")).unwrap();
+        git(&["init", "-q"], &main);
+        git(&["config", "user.email", "t@t"], &main);
+        git(&["config", "user.name", "t"], &main);
+        std::fs::write(main.join("src/a.rs"), "PORT = 8786").unwrap();
+        std::fs::write(
+            main.join(".gitignore"),
+            "scratch/
+",
+        )
+        .unwrap();
+        git(&["add", "."], &main);
+        git(&["commit", "-qm", "a"], &main);
+        let wt = base.join("wt");
+        git(&["worktree", "add", "-q", wt.to_str().unwrap()], &main);
+        let got = anchored(wt.join("src/a.rs").to_str().unwrap()).unwrap();
+        assert_eq!(got.rel, "src/a.rs");
+        assert!(crate::paths::slash(&got.root).ends_with("/main"), "{got:?}");
+        // An ignored scratch file has no lasting home.
+        std::fs::create_dir_all(main.join("scratch")).unwrap();
+        std::fs::write(main.join("scratch/x.py"), "PORT = 8786").unwrap();
+        assert!(anchored(main.join("scratch/x.py").to_str().unwrap()).is_none());
+        // Nor does a file outside any repository.
+        std::fs::write(base.join("loose.txt"), "x").unwrap();
+        assert!(anchored(base.join("loose.txt").to_str().unwrap()).is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

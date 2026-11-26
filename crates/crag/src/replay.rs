@@ -108,7 +108,12 @@ pub fn run(args: &[String]) -> Result<i32> {
             .ok();
         let found = crag_core::observe::derive(&conn, content, folder.as_deref(), Some(created))?;
         for d in found {
-            let outcome = read_now(&d.path, &d.name);
+            // The same rule `save` applies: evidence is the file where it
+            // lasts, and a file with no lasting home is no evidence.
+            let Some(home) = crag_core::observe::anchored(&d.path) else {
+                continue;
+            };
+            let outcome = read_now(&crag_core::paths::slash(home.path()), &d.name);
             per_note
                 .entry(*id)
                 .or_default()

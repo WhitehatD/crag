@@ -858,13 +858,20 @@ async fn save(
         },
         (None, Some(story)) => {
             let project = project_or_standing(body.project.as_deref(), &headers, &store, &roots);
+            // A note that says in its own words which note it replaces
+            // replaces it: an agent writes "supersedes #4993" far more often
+            // than it passes `supersedes`. Only a live note is replaced.
+            let supersedes = body.supersedes.or_else(|| {
+                crag_core::later::replaces(story)
+                    .filter(|old| crag_core::source::supersedable(&conn, *old).is_ok())
+            });
             match crag_core::save_note(
                 &conn,
                 story,
                 project.as_deref(),
                 &body.r#type,
                 body.tags.as_deref(),
-                body.supersedes,
+                supersedes,
             ) {
                 Ok(id) => {
                     if let Err(e) = crag_core::later::index_names(&conn, id, story) {
@@ -1096,18 +1103,20 @@ pub(crate) fn derive_checks(
     let resolve = |p: &str| roots.resolve(store, p);
     let mut out = Vec::new();
     for d in found {
-        let abs = std::path::PathBuf::from(&d.path);
-        let in_repo = abs.parent().and_then(|dir| {
-            let root = crag_core::identity::git_toplevel(dir)?;
-            let project = crate::hook::project_at(&root, store, roots)?;
-            let rel = crag_core::identity::relative_in_repo(&abs, Some(&root))?;
-            Some((project, rel))
-        });
-        let spec = match &in_repo {
-            Some((project, rel)) => {
-                serde_json::json!({ "path": rel, "pattern": d.name, "project": project })
+        // Evidence is the file where it lasts: its repository's main
+        // checkout, never the worktree or scratch copy the agent happened to
+        // read it through. A file with no lasting home gets no check.
+        let Some(home) = crag_core::observe::anchored(&d.path) else {
+            continue;
+        };
+        let abs = home.path();
+        let spec = match crate::hook::project_at(&home.root, store, roots) {
+            Some(project) => {
+                serde_json::json!({ "path": home.rel, "pattern": d.name, "project": project })
             }
-            None => serde_json::json!({ "path": d.path, "pattern": d.name }),
+            None => serde_json::json!({
+                "path": crag_core::paths::slash(&abs), "pattern": d.name
+            }),
         };
         let file = abs
             .file_name()

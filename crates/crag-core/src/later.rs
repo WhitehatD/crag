@@ -34,6 +34,20 @@ pub struct Later {
     pub strength: usize,
 }
 
+/// The note `story` says it replaces, in so many words: `supersedes #4993`,
+/// `replaces #12`, `corrects #77`, `correction to #5747`. A note that only
+/// mentions another (`see #5747`) replaces nothing. The first one named.
+pub fn replaces(story: &str) -> Option<i64> {
+    static RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let rx = RX.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:supersedes|replaces|corrects|correction (?:of|to))\s+(?:note\s+)?#(\d{1,7})\b",
+        )
+        .expect("a valid pattern")
+    });
+    rx.captures(story)?.get(1)?.as_str().parse().ok()
+}
+
 /// Record the specific names `content` states for note `id`, lower-cased,
 /// replacing any recorded before.
 pub fn index_names(conn: &Connection, id: i64, content: &str) -> Result<()> {
@@ -212,6 +226,33 @@ mod tests {
         );
         // Nothing earlier, and nothing about itself.
         assert!(later(&conn, cites, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_note_replaces_another_only_when_it_says_so() {
+        assert_eq!(
+            replaces("FINAL numbers. Supersedes #4993, which was provisional."),
+            Some(4993)
+        );
+        assert_eq!(
+            replaces("Correction to #5747: the deadline is 7 Dec."),
+            Some(5747)
+        );
+        assert_eq!(replaces("This replaces note #12."), Some(12));
+        assert_eq!(replaces("See #5747 for the loan."), None);
+        assert_eq!(replaces("supersedes nothing here"), None);
+    }
+
+    #[test]
+    fn a_year_ties_nothing_together() {
+        let conn = ledger();
+        let a = note(
+            &conn,
+            "2026-11-01",
+            "Sammy Ofer, born 1920, ran ships in 2021 and 2022.",
+        );
+        note(&conn, "2026-11-02", "The CRM rewrite of 2021 and 2022.");
+        assert!(later(&conn, a, 5).unwrap().is_empty());
     }
 
     #[test]
