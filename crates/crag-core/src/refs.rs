@@ -396,7 +396,9 @@ mod tests {
             .contains("named twice"));
         // A prose mention of refs is not the line.
         assert!(parse("the refs: line comes last").is_err());
-        assert!(parse("a fact. refs: none").unwrap_err().contains("line of its own"));
+        assert!(parse("a fact. refs: none")
+            .unwrap_err()
+            .contains("line of its own"));
     }
 
     fn ledger() -> Connection {
