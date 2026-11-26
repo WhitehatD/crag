@@ -1523,6 +1523,13 @@ fn search(
                 hit["later"] = serde_json::json!(later);
             }
         }
+        // What this note named in its refs line, in those notes' own words:
+        // a replaced note is not searched, so its old value travels here.
+        if let Ok(earlier) = crag_core::later::earlier(store.conn(), h.id, 3, EARLIER_CHARS) {
+            if !earlier.is_empty() {
+                hit["earlier"] = serde_json::json!(earlier);
+            }
+        }
         let since: Vec<String> = crag_core::files::of_note(store.conn(), h.id)
             .unwrap_or_default()
             .iter()
@@ -1727,6 +1734,10 @@ fn historical_of(h: &crag_core::Hit) -> Option<&'static str> {
     crag_core::recall::retired_tool_named(&h.content).map(|_| "names tools that no longer exist")
 }
 
+/// How much of an earlier note a later one carries: enough for the value
+/// it replaced, never the whole note, which `recall(source_id=N)` returns.
+const EARLIER_CHARS: usize = 240;
+
 /// One recall hit: how many of its statements have each fact, its
 /// statements, and the first of its story, never the whole of it, which
 /// `recall(source_id=N)` returns. The second value is its rank: the hit's
@@ -1881,6 +1892,15 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
                     let named: Vec<i64> = later.iter().map(|l| l.id).collect();
                     mark_shown(app, headers, &named);
                     out["later"] = serde_json::json!(later);
+                }
+            }
+            if let Ok(earlier) =
+                crag_core::later::earlier(store.conn(), source.id, 5, EARLIER_CHARS)
+            {
+                if !earlier.is_empty() {
+                    let named: Vec<i64> = earlier.iter().map(|e| e.id).collect();
+                    mark_shown(app, headers, &named);
+                    out["earlier"] = serde_json::json!(earlier);
                 }
             }
             out["tags"] = serde_json::json!(tags);

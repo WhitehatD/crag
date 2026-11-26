@@ -1248,9 +1248,26 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
                 said += 1;
             }
         }
+        // What it replaced or stands on, in those notes' own words: the
+        // old value is never dropped, it is said under the new one.
+        for e in &h.earlier {
+            let how = match e.relation.as_str() {
+                "supersedes" => "replaced",
+                "builds on" => "built on",
+                _ => "pointed to",
+            };
+            out.push_str(&format!(
+                "  earlier, {how}: #{} ({}) {}
+",
+                e.id,
+                crag_core::clock::date(&e.saved),
+                crag_core::verdict::quote(&clip(&e.story, NOTE_CHARS))
+            ));
+        }
         let earlier: Vec<String> = hits
             .iter()
             .filter(|o| o.later.iter().any(|l| l.id == h.id))
+            .filter(|o| !h.earlier.iter().any(|e| e.id == o.id))
             .map(|o| format!("#{}", o.id))
             .collect();
         let newer_elsewhere: Vec<String> = h
@@ -1331,6 +1348,21 @@ struct Hit {
     /// Notes saved after this one about the same things, newest first.
     #[serde(default)]
     later: Vec<LaterNote>,
+    /// The notes this one's refs line named, in their own words.
+    #[serde(default)]
+    earlier: Vec<EarlierNote>,
+}
+
+/// A note a delivered one named in its refs line, as recall hands it over.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct EarlierNote {
+    id: i64,
+    #[serde(default)]
+    saved: String,
+    #[serde(default)]
+    relation: String,
+    #[serde(default)]
+    story: String,
 }
 
 /// A later note about the same things, as recall hands it over.
@@ -3514,6 +3546,30 @@ Whole notes: recall(source_id=48), recall(source_id=5289)
             ),
             "{out}"
         );
+    }
+
+    #[test]
+    fn the_old_value_is_said_under_the_note_that_replaced_it() {
+        let mut old = hit(10, "2026-11-01", vec![]);
+        old.later = vec![LaterNote {
+            id: 20,
+            saved: "2026-11-05".into(),
+        }];
+        let mut newer = hit(20, "2026-11-05", vec![]);
+        newer.earlier = vec![EarlierNote {
+            id: 10,
+            saved: "2026-11-01T09:00:00Z".into(),
+            relation: "supersedes".into(),
+            story: "one tablespoon per 6 oz of water".into(),
+        }];
+        let out = memory_block(&[old, newer], "x", "2026-11-06 10:00", &[]);
+        assert!(
+            out.contains(
+                "  earlier, replaced: #10 (2026-11-01) \"one tablespoon per 6 oz of water\"\n"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("earlier on this: #10"), "said once: {out}");
     }
 
     #[test]

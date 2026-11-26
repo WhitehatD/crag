@@ -87,6 +87,48 @@ pub fn later(conn: &Connection, id: i64, limit: usize) -> Result<Vec<Later>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// A note this one's refs line named, with how it opens, verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Earlier {
+    pub id: i64,
+    pub saved: String,
+    /// How this note relates to it: `supersedes`, `builds on` or `see`.
+    pub relation: String,
+    /// The earlier note's story without its refs line, cut at `chars`.
+    pub story: String,
+}
+
+/// The notes `id` declared a relation to, the ones it replaces first, then
+/// the newest; at most `limit`, each opening with up to `chars` of its own
+/// words. A replaced note is never delivered alone, so the note that
+/// replaced it carries what it said: the old value stays in front of the
+/// agent with its date, under the new one.
+pub fn earlier(conn: &Connection, id: i64, limit: usize, chars: usize) -> Result<Vec<Earlier>> {
+    let mut stmt = conn.prepare(
+        "SELECT r.ref_id, i.created_at, r.relation, i.content FROM note_refs r
+           JOIN insights i ON i.id = r.ref_id
+          WHERE r.note_id = ?1 AND r.ref_id != ?1
+          ORDER BY (r.relation = 'supersedes') DESC, i.created_at DESC
+          LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![id, limit as i64], |r| {
+        let content: String = r.get(3)?;
+        let body: String = content
+            .lines()
+            .filter(|l| crate::refs::body_of(l).is_none())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        Ok(Earlier {
+            id: r.get(0)?,
+            saved: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            relation: r.get(2)?,
+            story: crate::verdict::clip(&body, chars),
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +196,44 @@ mod tests {
         .unwrap();
         assert_eq!(rebuild_edges(&conn).unwrap(), 1);
         assert_eq!(later(&conn, old, 5).unwrap()[0].id, new);
+    }
+
+    #[test]
+    fn a_replacing_note_carries_the_words_of_the_one_it_replaced() {
+        let conn = ledger();
+        let old = note(
+            &conn,
+            "2026-11-01",
+            "one tablespoon per 6 oz of water
+refs: none",
+        );
+        let ctx = note(
+            &conn,
+            "2026-11-02",
+            "the French press is a Bodum
+refs: none",
+        );
+        let new = note(
+            &conn,
+            "2026-11-05",
+            &format!(
+                "one tablespoon per 8 oz now
+refs: supersedes #{old} · see #{ctx}"
+            ),
+        );
+        conn.execute(
+            "UPDATE insights SET superseded_by = ?1, status = 'superseded' WHERE id = ?2",
+            params![new, old],
+        )
+        .unwrap();
+        rebuild_edges(&conn).unwrap();
+        let got = earlier(&conn, new, 5, 200).unwrap();
+        assert_eq!(got.len(), 2);
+        // The replaced one first, though replaced, with its own words.
+        assert_eq!(got[0].id, old);
+        assert_eq!(got[0].relation, "supersedes");
+        assert_eq!(got[0].story, "one tablespoon per 6 oz of water");
+        assert_eq!(got[1].id, ctx);
+        assert!(earlier(&conn, old, 5, 200).unwrap().is_empty());
     }
 }

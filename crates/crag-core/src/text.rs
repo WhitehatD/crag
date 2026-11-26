@@ -251,7 +251,31 @@ fn hit_block(hit: &Value) -> String {
     if let Some(line) = later_line(hit) {
         out.push_str(&format!("  {line}\n"));
     }
+    for line in earlier_lines(hit) {
+        out.push_str(&format!("  {line}\n"));
+    }
     out
+}
+
+/// `earlier: #5801 (2026-11-25), which this note replaces: "..."` for each
+/// note the note's refs line named, in that note's own words. A replaced
+/// note is never delivered alone; this is where what it said still is.
+pub fn earlier_lines(hit: &Value) -> Vec<String> {
+    hit["earlier"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            let id = n(e, "id").unwrap_or_default();
+            let date = crate::clock::date(s(e, "saved")).to_string();
+            let how = match s(e, "relation") {
+                "supersedes" => "which this note replaces",
+                "builds on" => "which this note builds on",
+                _ => "which this note points to",
+            };
+            format!("earlier: #{id} ({date}), {how}: {}", quote(s(e, "story")))
+        })
+        .collect()
 }
 
 /// `later: #5801 (2026-11-25, on "loan_ledger.md", "551203")`: what was
@@ -368,6 +392,13 @@ pub fn whole_note(v: &Value) -> String {
         out.push_str(&format!(
             "\nSince it was written:\n  {}\n",
             now.join("\n  ")
+        ));
+    }
+    let earlier = earlier_lines(v);
+    if !earlier.is_empty() {
+        out.push_str(&format!(
+            "\nBefore it, named in its refs line:\n  {}\n",
+            earlier.join("\n  ")
         ));
     }
     out.trim_end().to_string()
