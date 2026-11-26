@@ -121,7 +121,7 @@
         "covers": "full"
       },
       {
-        "line": 24,
+        "line": 25,
         "statement": "`crates/crag/src/check.rs`: `crag check`, the CI gate over `.crag/checks.json`.",
         "claim": ".crag/checks.json exists",
         "kind": "path",
@@ -133,7 +133,7 @@
         "gap": "`crag check`"
       },
       {
-        "line": 24,
+        "line": 25,
         "statement": "`crates/crag/src/check.rs`: `crag check`, the CI gate over `.crag/checks.json`.",
         "claim": "check.rs exists",
         "kind": "path",
@@ -145,7 +145,7 @@
         "gap": "`crag check`"
       },
       {
-        "line": 29,
+        "line": 30,
         "statement": "Toolchain: Rust 1.90 or newer (`rust-version` in `Cargo.toml`).",
         "claim": "Cargo.toml sets rust-version 1.90",
         "kind": "file_contains",
@@ -158,7 +158,7 @@
         "gap": "`rust-version`"
       },
       {
-        "line": 35,
+        "line": 36,
         "statement": "CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS.",
         "claim": "test.yml runs on macOS",
         "kind": "file_contains",
@@ -170,7 +170,7 @@
         "covers": "full"
       },
       {
-        "line": 40,
+        "line": 41,
         "statement": "Daemon tests drive the router with `Router::oneshot`;",
         "claim": "daemon tests drive the router with oneshot",
         "kind": "file_contains",
@@ -182,7 +182,7 @@
         "covers": "full"
       },
       {
-        "line": 42,
+        "line": 43,
         "statement": "A new ledger column or table is declared in `crates/crag-core/src/store/schema.rs`, and a change to an existing one is a numbered migration there.",
         "claim": "schema.rs exists",
         "kind": "path",

@@ -48,14 +48,9 @@ tools, `recall` and `save`; the daemon still serves `propose`, `report` and
 - Never write an absolute local path into an instruction file or a doc; paths are repository-relative.
 
 <!-- crag:status -->
-crag · 15 rules · 14 hold · 1 changed · 0 violated · 0 to answer · 0 unknown · 3 uncheckable · 7 partly covered · checked 2026-11-26T02:45 · HEAD b80aa72
-1 section edited since their checks were written: propose "# AGENTS.md"
+crag · 15 rules · 14 hold · 1 changed · 0 violated · 0 to answer · 0 unknown · 7 partly covered · checked 2026-11-26T14:39 · HEAD 1bbfcef
+2 sections edited since their checks were written: propose "# AGENTS.md", "## Layout"
 
 CHANGED: what these lines name is no longer as they say. Check each line.
   line 1    the MCP bridge names the retire tool · partly covered: `save`; `recall`; `propose`; `save`; `recall`; `propose`; `report` · statement changed, propose # AGENTS.md again
-
-UNCHECKABLE: stated, but nothing crag can read answers it.
-  line 18   the working tree and a git commit are its two sources.: how the reader is built
-  line 23   its five tools are the daemon's five calls.: a design property of the bridge
-  line 25   it holds no logic.: absence of logic is a judgement
 <!-- crag:end -->
