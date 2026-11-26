@@ -91,6 +91,7 @@ const MIGRATIONS: &[Migration] = &[
     (39, "note_refs", note_refs),
     (40, "notes_shown_in", notes_shown_in),
     (41, "citation_edges", citation_edges),
+    (42, "rebuild_edges", rebuild_edges),
 ];
 
 /// The observation stream ([`crate::observe`]): every prompt and tool result,
@@ -153,6 +154,16 @@ fn note_refs(conn: &Connection) -> Result<()> {
 /// edge ([`crate::later::backfill_citations`]), so a later note is found by
 /// its edges alone.
 fn citation_edges(conn: &Connection) -> Result<()> {
+    crate::later::backfill_citations(conn)?;
+    Ok(())
+}
+
+/// Every edge recorded again from what each note says: its refs line, or
+/// for a note saved before refs lines its citations. A ledger that ran 41
+/// under an early build skipped every refs line and read ids in code spans
+/// as citations; each edge is derivable from its note, so none is lost.
+fn rebuild_edges(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM note_refs", [])?;
     crate::later::backfill_citations(conn)?;
     Ok(())
 }

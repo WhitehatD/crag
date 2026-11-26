@@ -76,8 +76,28 @@ pub fn backfill(conn: &Connection) -> Result<usize> {
 /// after its verb (`supersedes the inbound section of #2324`, `#3158's
 /// guidance is superseded`). A bare `#12` is not: on a real ledger most are
 /// pull requests, issues, tasks and runs (`PR #102`), and a wrong edge is
-/// worse than none.
+/// worse than none. Nor is one inside a code span: `` `refs: see #12` `` is
+/// an example of a refs line, not a reference.
 pub fn cited(story: &str) -> Vec<i64> {
+    // Each code span blanked to spaces of its length, so offsets hold.
+    let mut open = false;
+    let blanked: String = story
+        .chars()
+        .map(|c| {
+            if c == '`' {
+                open = !open;
+                ' '
+            } else if open && c != '\n' {
+                ' '
+            } else {
+                if c == '\n' {
+                    open = false;
+                }
+                c
+            }
+        })
+        .collect();
+    let story = blanked.as_str();
     static RX: std::sync::OnceLock<[regex::Regex; 3]> = std::sync::OnceLock::new();
     let rx = RX.get_or_init(|| {
         [
@@ -403,6 +423,10 @@ mod tests {
         // not named by the `corrected` before the full stop.
         assert!(cited("Corrected the deploy. Fixed in PR #87.").is_empty());
         assert!(cited("Corrected the bug in PR #87, see task #22.").is_empty());
+        assert_eq!(
+            cited("for example `refs: supersedes #4993 · see #5747`; supersedes #5841."),
+            vec![5841]
+        );
     }
 
     #[test]
