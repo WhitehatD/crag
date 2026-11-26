@@ -94,16 +94,88 @@ pub struct Earlier {
     pub saved: String,
     /// How this note relates to it: `supersedes`, `builds on` or `see`.
     pub relation: String,
-    /// The earlier note's story without its refs line, cut at `chars`.
+    /// The part of the earlier note's story, without its refs line, that
+    /// carries the most of the query's words, at most `chars` long.
     pub story: String,
 }
 
+/// The at most `n` characters of `text`, on one line, that carry the most
+/// of `query`'s words, each counted once and weighted by how rare it is in
+/// `text`, so a word the whole note repeats moves nothing. With no query, or
+/// none of its words in `text`, the opening. `...` marks each side cut.
+pub fn window(text: &str, query: Option<&str>, n: usize) -> String {
+    let flat = crate::verdict::one_line(text);
+    if flat.chars().count() <= n {
+        return flat;
+    }
+    let words: Vec<&str> = flat.split(' ').collect();
+    let key = |w: &str| -> String {
+        w.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let keys: Vec<String> = words.iter().map(|w| key(w)).collect();
+    let terms: Vec<String> = query
+        .unwrap_or_default()
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|t| !t.is_empty())
+        .collect();
+    let weight = |t: &str| -> f64 {
+        let k = keys.iter().filter(|k| k.as_str() == t).count();
+        if k == 0 || !terms.iter().any(|q| q == t) {
+            0.0
+        } else {
+            1.0 / k as f64
+        }
+    };
+    // Each start word; the window runs as far as `n` allows.
+    let mut best = (0.0, 0, words.len());
+    for start in 0..words.len() {
+        let (mut len, mut end) = (0, start);
+        while end < words.len() && len + words[end].chars().count() + 1 <= n.saturating_sub(6) {
+            len += words[end].chars().count() + 1;
+            end += 1;
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        let mut score = 0.0;
+        for k in &keys[start..end] {
+            if !seen.contains(&k.as_str()) {
+                seen.push(k);
+                score += weight(k);
+            }
+        }
+        if score > best.0 {
+            best = (score, start, end);
+        }
+    }
+    if best.0 == 0.0 {
+        return crate::verdict::clip(&flat, n);
+    }
+    let (_, start, end) = best;
+    let mut out = words[start..end].join(" ");
+    if start > 0 {
+        out = format!("...{out}");
+    }
+    if end < words.len() {
+        out.push_str("...");
+    }
+    out
+}
+
 /// The notes `id` declared a relation to, the ones it replaces first, then
-/// the newest; at most `limit`, each opening with up to `chars` of its own
-/// words. A replaced note is never delivered alone, so the note that
+/// the newest; at most `limit`, each with the up to `chars` of its own
+/// words that carry the most of `query` ([`window`]). A replaced note is never delivered alone, so the note that
 /// replaced it carries what it said: the old value stays in front of the
 /// agent with its date, under the new one.
-pub fn earlier(conn: &Connection, id: i64, limit: usize, chars: usize) -> Result<Vec<Earlier>> {
+pub fn earlier(
+    conn: &Connection,
+    id: i64,
+    limit: usize,
+    chars: usize,
+    query: Option<&str>,
+) -> Result<Vec<Earlier>> {
     let mut stmt = conn.prepare(
         "SELECT r.ref_id, i.created_at, r.relation, i.content FROM note_refs r
            JOIN insights i ON i.id = r.ref_id
@@ -118,12 +190,11 @@ pub fn earlier(conn: &Connection, id: i64, limit: usize, chars: usize) -> Result
             .filter(|l| crate::refs::body_of(l).is_none())
             .collect::<Vec<_>>()
             .join(" ");
-        let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
         Ok(Earlier {
             id: r.get(0)?,
             saved: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
             relation: r.get(2)?,
-            story: crate::verdict::clip(&body, chars),
+            story: window(&body, query, chars),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -227,13 +298,30 @@ refs: supersedes #{old} · see #{ctx}"
         )
         .unwrap();
         rebuild_edges(&conn).unwrap();
-        let got = earlier(&conn, new, 5, 200).unwrap();
+        let got = earlier(&conn, new, 5, 200, None).unwrap();
         assert_eq!(got.len(), 2);
         // The replaced one first, though replaced, with its own words.
         assert_eq!(got[0].id, old);
         assert_eq!(got[0].relation, "supersedes");
         assert_eq!(got[0].story, "one tablespoon per 6 oz of water");
         assert_eq!(got[1].id, ctx);
-        assert!(earlier(&conn, old, 5, 200).unwrap().is_empty());
+        assert!(earlier(&conn, old, 5, 200, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_window_is_where_the_query_is_not_the_opening() {
+        let text = format!(
+            "{} the French press ratio was one tablespoon per 6 oz of water. {}",
+            "Weekend notes on hiking, the car, the garden and the plans. ".repeat(4),
+            "Then more about the trip and the weather and the hotel. ".repeat(4)
+        );
+        let got = window(&text, Some("French press water ratio"), 80);
+        assert!(got.contains("6 oz of water"), "{got}");
+        assert!(got.starts_with("...") && got.ends_with("..."), "{got}");
+        assert!(got.chars().count() <= 80, "{got}");
+        // No query: the opening, as before.
+        assert!(window(&text, None, 80).starts_with("Weekend notes"));
+        // A word the note repeats everywhere does not pull the window.
+        assert!(window(&text, Some("the"), 80).starts_with("Weekend notes"));
     }
 }

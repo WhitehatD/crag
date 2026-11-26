@@ -1525,7 +1525,9 @@ fn search(
         }
         // What this note named in its refs line, in those notes' own words:
         // a replaced note is not searched, so its old value travels here.
-        if let Ok(earlier) = crag_core::later::earlier(store.conn(), h.id, 3, EARLIER_CHARS) {
+        if let Ok(earlier) =
+            crag_core::later::earlier(store.conn(), h.id, 3, EARLIER_CHARS, Some(query))
+        {
             if !earlier.is_empty() {
                 hit["earlier"] = serde_json::json!(earlier);
             }
@@ -1734,8 +1736,9 @@ fn historical_of(h: &crag_core::Hit) -> Option<&'static str> {
     crag_core::recall::retired_tool_named(&h.content).map(|_| "names tools that no longer exist")
 }
 
-/// How much of an earlier note a later one carries: enough for the value
-/// it replaced, never the whole note, which `recall(source_id=N)` returns.
+/// How much of an earlier note a later one carries: the window of it the
+/// query is most in, never the whole note, which `recall(source_id=N)`
+/// returns.
 const EARLIER_CHARS: usize = 240;
 
 /// One recall hit: how many of its statements have each fact, its
@@ -1895,7 +1898,7 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
                 }
             }
             if let Ok(earlier) =
-                crag_core::later::earlier(store.conn(), source.id, 5, EARLIER_CHARS)
+                crag_core::later::earlier(store.conn(), source.id, 5, EARLIER_CHARS, None)
             {
                 if !earlier.is_empty() {
                     let named: Vec<i64> = earlier.iter().map(|e| e.id).collect();
