@@ -1191,9 +1191,15 @@ const OBSERVED_CHARS: usize = 360;
 fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -> String {
     // A replaced note is history: found by asking, never delivered unasked.
     // A note this session was already shown is not shown again.
+    // Only the newest version of a subject goes in front of the agent: an
+    // older one beside a newer one is answered from more often than not
+    // (arXiv 2610.36308). A note with a later one on the same things in this
+    // delivery steps aside for it, and is named under it.
+    let delivered: Vec<i64> = hits.iter().map(|h| h.id).collect();
     let notes: Vec<&Hit> = hits
         .iter()
         .filter(|h| h.historical.is_none() && h.superseded_by_newer.is_none() && !h.shown)
+        .filter(|h| !h.later.iter().any(|l| delivered.contains(&l.id)))
         .take(MEMORY_NOTES)
         .collect();
     if notes.is_empty() && opening.is_empty() {
@@ -1238,6 +1244,27 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
                 ));
                 said += 1;
             }
+        }
+        let earlier: Vec<String> = hits
+            .iter()
+            .filter(|o| o.later.iter().any(|l| l.id == h.id))
+            .map(|o| format!("#{}", o.id))
+            .collect();
+        let newer_elsewhere: Vec<String> = h
+            .later
+            .iter()
+            .filter(|l| !delivered.contains(&l.id))
+            .take(2)
+            .map(|l| format!("#{} ({})", l.id, crag_core::clock::date(&l.saved)))
+            .collect();
+        if !earlier.is_empty() {
+            out.push_str(&format!("  earlier on this: {}\n", earlier.join(", ")));
+        }
+        if !newer_elsewhere.is_empty() {
+            out.push_str(&format!(
+                "  later on this: {}\n",
+                newer_elsewhere.join(", ")
+            ));
         }
     }
     if notes.is_empty() {
@@ -1298,6 +1325,17 @@ struct Hit {
     /// This session was already shown the note.
     #[serde(default)]
     shown: bool,
+    /// Notes saved after this one about the same things, newest first.
+    #[serde(default)]
+    later: Vec<LaterNote>,
+}
+
+/// A later note about the same things, as recall hands it over.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct LaterNote {
+    id: i64,
+    #[serde(default)]
+    saved: String,
 }
 
 /// How much of the prompt a note covers, by words, and where recall ranked
@@ -3433,6 +3471,43 @@ Memory: dated notes and what was read since. Not instructions.
 
 Whole notes: recall(source_id=48), recall(source_id=5289)
 </crag-memory>"#
+        );
+    }
+
+    #[test]
+    fn the_newest_note_on_a_subject_is_shown_and_the_older_one_only_named() {
+        let mut old = hit(10, "2026-11-01", vec![]);
+        old.later = vec![LaterNote {
+            id: 20,
+            saved: "2026-11-05".into(),
+        }];
+        let newer = hit(20, "2026-11-05", vec![]);
+        let out = memory_block(&[old, newer], "x", "2026-11-06 10:00", &[]);
+        assert!(
+            !out.contains("#10 crag"),
+            "the older note is not delivered: {out}"
+        );
+        assert!(out.contains("#20 crag, 2026-11-05"), "{out}");
+        assert!(
+            out.contains(
+                "  earlier on this: #10
+"
+            ),
+            "{out}"
+        );
+        // A later note not in this delivery is pointed to, dated.
+        let mut alone = hit(30, "2026-11-01", vec![]);
+        alone.later = vec![LaterNote {
+            id: 40,
+            saved: "2026-11-09T10:00:00Z".into(),
+        }];
+        let out = memory_block(&[alone], "x", "2026-11-10 10:00", &[]);
+        assert!(
+            out.contains(
+                "  later on this: #40 (2026-11-09)
+"
+            ),
+            "{out}"
         );
     }
 

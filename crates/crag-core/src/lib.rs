@@ -38,6 +38,9 @@ pub mod store;
 // Everything a session saw, appended as it happens and never edited.
 pub mod observe;
 
+// What was recorded after a note about the same things.
+pub mod later;
+
 // Notes, recall by words and by meaning, and the leaked tool-call markup a
 // story is refused for.
 pub mod recall;

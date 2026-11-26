@@ -867,6 +867,9 @@ async fn save(
                 body.supersedes,
             ) {
                 Ok(id) => {
+                    if let Err(e) = crag_core::later::index_names(&conn, id, story) {
+                        eprintln!("crag: indexing note {id}'s names failed: {e:#}");
+                    }
                     if let (Some(v), Some(sem)) = (vector, app.semantic.get()) {
                         match embed::store(&conn, id, sem.model(), &v) {
                             Ok(()) => sem.put(id, v),
@@ -1448,6 +1451,13 @@ fn search(
                 .as_deref()
                 .is_none_or(|p| p.is_empty() || near.iter().any(|n| n == p));
         let rank = if here { rank * NEAR } else { rank };
+        // What was saved after this note about the same things: said with
+        // the note, never as a verdict on it.
+        if let Ok(later) = crag_core::later::later(store.conn(), h.id, 3) {
+            if !later.is_empty() {
+                hit["later"] = serde_json::json!(later);
+            }
+        }
         if let Some(sid) = session.session_id.as_deref() {
             mark_delivered(&store, sid, &mut hit);
             let shown: bool = store

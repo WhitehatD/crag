@@ -227,6 +227,36 @@ pub fn run(args: &[String]) -> Result<i32> {
             pct(b, b + g)
         );
     }
+
+    // What crag says about time: what was recorded after a note on the
+    // same subject. Scored against the notes the ledger shows were followed
+    // by a correction: is the correcting note among what crag surfaces?
+    crag_core::later::backfill(&conn)?;
+    let fixes = corrected_by(&notes);
+    let mut found = 0usize;
+    let mut surfaced = Vec::new();
+    for (old, fix) in &fixes {
+        let later = crag_core::later::later(&conn, *old, 3)?;
+        found += usize::from(later.iter().any(|l| l.id == *fix));
+    }
+    for (i, (id, created, _, _)) in notes.iter().enumerate() {
+        if i % 10 == 0 && first_seen.as_deref().is_some_and(|f| created.as_str() >= f) {
+            surfaced.push(crag_core::later::later(&conn, *id, 3)?.len());
+        }
+    }
+    surfaced.sort_unstable();
+    let quiet = surfaced.iter().filter(|n| **n == 0).count();
+    println!();
+    println!("LATER NOTES ON THE SAME SUBJECT (said as \"later: #id\", never as a verdict)");
+    println!(
+        "  of {} notes followed by a correction, the correcting note is surfaced for {found} ({:.0}%)",
+        fixes.len(),
+        pct(found, fixes.len())
+    );
+    println!(
+        "  notes with nothing later on their subject: {:.0}%",
+        pct(quiet, surfaced.len())
+    );
     println!();
     println!(
         "{:.0}s · copy at {}",
@@ -306,6 +336,42 @@ fn went_wrong(notes: &[(i64, String, String, Option<i64>)]) -> HashSet<i64> {
         }
     }
     out
+}
+
+/// `(note, the note that corrected it)`: replaced by it, or named by it
+/// with words of correction. The first correction of each note.
+fn corrected_by(notes: &[(i64, String, String, Option<i64>)]) -> Vec<(i64, i64)> {
+    let created: std::collections::HashMap<i64, &str> =
+        notes.iter().map(|(i, c, _, _)| (*i, c.as_str())).collect();
+    let mut out: BTreeMap<i64, (String, i64)> = BTreeMap::new();
+    for (id, _, _, sup) in notes {
+        if let Some(s) = sup.filter(|s| created.contains_key(s)) {
+            out.insert(*id, (created[&s].to_string(), s));
+        }
+    }
+    let rx = regex::Regex::new(
+        r"(?i)(?:correction|correct(?:s|ed|ing)?|supersed\w*|was wrong|is wrong|no longer)[^.
+]{0,60}#(\d{3,5})|#(\d{3,5})[^.
+]{0,40}(?:was wrong|is wrong|superseded|corrected)",
+    )
+    .expect("a valid pattern");
+    for (fix, at, content, _) in notes {
+        for c in rx.captures_iter(content) {
+            let Some(old) = c
+                .get(1)
+                .or_else(|| c.get(2))
+                .and_then(|m| m.as_str().parse::<i64>().ok())
+            else {
+                continue;
+            };
+            if created.get(&old).is_some_and(|c| *c < at.as_str())
+                && out.get(&old).is_none_or(|(when, _)| at < when)
+            {
+                out.insert(old, (at.clone(), *fix));
+            }
+        }
+    }
+    out.into_iter().map(|(old, (_, fix))| (old, fix)).collect()
 }
 
 fn jsonl_under(dir: &Path) -> Vec<PathBuf> {

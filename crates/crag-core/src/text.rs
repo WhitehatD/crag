@@ -242,13 +242,40 @@ fn hit_block(hit: &Value) -> String {
     }
     for st in hit["statements"].as_array().into_iter().flatten() {
         if let Some(now) = differs(st) {
-            out.push_str(&format!(
-                "  {now}
-"
-            ));
+            out.push_str(&format!("  {now}\n"));
         }
     }
+    if let Some(line) = later_line(hit) {
+        out.push_str(&format!("  {line}\n"));
+    }
     out
+}
+
+/// `later: #5801 (2026-11-25, on "loan_ledger.md", "551203")`: what was
+/// saved after a note about the same things, or nothing. Said as a dated
+/// fact, never as a verdict on the note: the note stays true as of its date.
+pub fn later_line(hit: &Value) -> Option<String> {
+    let later = hit["later"].as_array().filter(|l| !l.is_empty())?;
+    let each: Vec<String> = later
+        .iter()
+        .map(|l| {
+            let id = n(l, "id").unwrap_or_default();
+            let date = crate::clock::date(s(l, "saved")).to_string();
+            let why: Vec<String> = l["shared"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(quote)
+                .collect();
+            match (l["cites"].as_bool().unwrap_or(false), why.is_empty()) {
+                (true, _) => format!("#{id} ({date}, names this note)"),
+                (false, false) => format!("#{id} ({date}, on {})", why.join(", ")),
+                (false, true) => format!("#{id} ({date})"),
+            }
+        })
+        .collect();
+    Some(format!("later: {}", each.join("; ")))
 }
 
 /// `now: "<statement>" <what was read>` for a statement whose source reads
@@ -326,10 +353,11 @@ pub fn whole_note(v: &Value) -> String {
     let mut out = format!("{header}\n\n{fence}\n{}\n{fence}\n", story.trim_end());
     // Only what reads differently now: crag never says whether a note is
     // right, and a source that reads the same needs no line.
-    let now: Vec<String> = statements.iter().filter_map(differs).collect();
+    let mut now: Vec<String> = statements.iter().filter_map(differs).collect();
+    now.extend(later_line(v));
     if !now.is_empty() {
         out.push_str(&format!(
-            "\nRead again now, differs:\n  {}\n",
+            "\nSince it was written:\n  {}\n",
             now.join("\n  ")
         ));
     }
@@ -1043,7 +1071,7 @@ mod tests {
             whole_note(&v),
             "#48 crag, decision, saved 2026-06-02, updated 2026-09-30\n\n\
              ````\nConfig lives in settings.toml.\n\n```\ncat settings.toml\n```\n````\n\n\
-             Read again now, differs:\n  now: \"The port is 8786.\" settings.toml says port = 9000."
+             Since it was written:\n  now: \"The port is 8786.\" settings.toml says port = 9000."
         );
     }
     #[test]

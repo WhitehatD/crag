@@ -87,6 +87,7 @@ const MIGRATIONS: &[Migration] = &[
     (35, "evidence", evidence),
     (36, "notes_shown", notes_shown),
     (37, "observations_by_time", observations_by_time),
+    (38, "note_names", note_names),
 ];
 
 /// The observation stream ([`crate::observe`]): every prompt and tool result,
@@ -112,6 +113,21 @@ fn observations(conn: &Connection) -> Result<()> {
          CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts
              USING fts5(subject, text, content='observations', content_rowid='id');",
     )?;
+    Ok(())
+}
+
+/// The specific names each note states ([`crate::later`]), indexed both ways,
+/// and every existing note's names recorded.
+fn note_names(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS note_names (
+             note_id INTEGER NOT NULL,
+             name    TEXT    NOT NULL,
+             PRIMARY KEY (note_id, name)
+         );
+         CREATE INDEX IF NOT EXISTS idx_note_names_name ON note_names (name, note_id);",
+    )?;
+    crate::later::backfill(conn)?;
     Ok(())
 }
 
@@ -1514,6 +1530,7 @@ mod tests {
                 "harness_sightings",
                 "insights",
                 "insights_fts",
+                "note_names",
                 "notes_shown",
                 "observations",
                 "observations_fts",
