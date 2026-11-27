@@ -63,6 +63,50 @@ pub fn snapshot(path: &str, folder: Option<&str>) -> Declared {
     }
 }
 
+/// A file `save` was given in its `files` field, the way git names it: the
+/// path from the root of the repository the agent stands in, or absolute.
+/// `Err` with the reason when it is no file of a git repository, now or in
+/// its history: a path git cannot follow is a declaration nothing can ever
+/// be said of, so it is refused rather than kept dead.
+pub fn declare(path: &str, folder: Option<&str>) -> std::result::Result<Declared, String> {
+    let given = path.trim().replace('\\', "/");
+    if given.is_empty() || given.ends_with('/') {
+        return Err(format!(
+            "{path:?} in files is not a file: name files, not folders"
+        ));
+    }
+    let p = Path::new(&given);
+    let abs = if p.is_absolute() || given.as_bytes().get(1) == Some(&b':') {
+        p.to_path_buf()
+    } else {
+        let Some(here) = folder else {
+            return Err(format!(
+                "{given:?} in files is relative and the call says no folder: give it absolute"
+            ));
+        };
+        let top = crate::read::git::stdout(&["rev-parse", "--show-toplevel"], Path::new(here))
+            .map(|s| PathBuf::from(s.trim()))
+            .ok_or_else(|| {
+                format!(
+                    "{given:?} in files: {here} is in no git repository; give the path absolute"
+                )
+            })?;
+        top.join(&given)
+    };
+    if abs.is_dir() {
+        return Err(format!(
+            "{given:?} in files is a folder: name the files in it"
+        ));
+    }
+    let d = snapshot(&crate::paths::slash(&abs), None);
+    if d.repo.is_none() {
+        return Err(format!(
+            "{given:?} in files is no file of a git repository, now or in its history: give the path from the repository root, as `git status` shows it"
+        ));
+    }
+    Ok(Declared { path: given, ..d })
+}
+
 /// Record note `id`'s declared files as they are now.
 pub fn record(conn: &Connection, id: i64, files: &[Declared]) -> Result<()> {
     let mut stmt = conn.prepare(

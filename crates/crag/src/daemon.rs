@@ -869,7 +869,23 @@ struct SaveIn {
     tags: Option<String>,
     #[serde(default)]
     supersedes: Option<i64>,
+    /// The note's relations as a field, `[{note, rel}]` ([`crag_core::refs::structured`]):
+    /// given, the story is never read for a refs line, and `files` is required.
+    #[serde(default)]
+    refs: Option<serde_json::Value>,
+    /// The files the note is about, the way git names them ([`crag_core::files::declare`]).
+    #[serde(default)]
+    files: Option<Vec<String>>,
 }
+
+/// How close by meaning an existing note must be to a new one for the save
+/// to ask the agent to declare a relation to it: below what nearly every
+/// declared replacement measured on the live ledger (0.82 at the tenth
+/// percentile), above what most unrelated notes of one project reach.
+const CLOSE: f32 = 0.84;
+
+/// At most this many close notes are named in one refusal.
+const CLOSE_NAMED: usize = 5;
 
 fn default_type() -> String {
     "decision".into()
@@ -942,7 +958,29 @@ async fn save(
             // infers no relation from words. A story without one is refused,
             // naming what this session was shown.
             use crag_core::refs::{Ref, Relation};
-            let mut declared = match crag_core::refs::parse(story) {
+            let structured = body.refs.is_some();
+            let given = body.refs.as_ref().map(|v| {
+                if crag_core::refs::has_line(story) {
+                    Err(
+                        "the story has a refs line and refs are given as the field: \
+                         give relations only in refs; the story is never read for them"
+                            .to_string(),
+                    )
+                } else if body.files.is_none() {
+                    Err(
+                        "files is missing: list the files the note is about, from the \
+                         repository root as `git status` shows them, or [] for none"
+                            .to_string(),
+                    )
+                } else {
+                    crag_core::refs::structured(v)
+                }
+            });
+            let parsed = match given {
+                Some(r) => r,
+                None => crag_core::refs::parse(story),
+            };
+            let mut declared = match parsed {
                 Ok(r) => r,
                 Err(reason) => {
                     let shown = shown_to(&conn, &headers, &session);
@@ -982,6 +1020,56 @@ async fn save(
                         ids(&replacing)
                     ))
                     .into_response();
+                }
+            }
+            // Every file is resolved now, the way git names it, or the save
+            // is refused: a path nothing can be said of is never kept.
+            let mut given_files: Option<Vec<crag_core::files::Declared>> = None;
+            if let Some(paths) = &body.files {
+                let mut out: Vec<crag_core::files::Declared> = Vec::new();
+                for p in paths {
+                    match crag_core::files::declare(p, folder_of(&headers)) {
+                        Ok(d) if out.iter().any(|o| o.repo == d.repo && o.rel == d.rel) => {}
+                        Ok(d) => out.push(d),
+                        Err(reason) => {
+                            log_attempt(
+                                &conn,
+                                &headers,
+                                &session,
+                                crag_core::refs::Attempt::BadFile,
+                                Default::default(),
+                            );
+                            return fail(reason).into_response();
+                        }
+                    }
+                }
+                given_files = Some(out);
+            }
+            // Every note in the whole ledger close to this one by meaning
+            // must have a declared relation: crag asks, the agent declares,
+            // nothing is inferred. A refused save stores nothing.
+            if structured {
+                if let (Some(v), Some(sem)) = (vector.as_ref(), app.semantic.get()) {
+                    let close = close_unnamed(&conn, sem, v, &declared);
+                    if !close.is_empty() {
+                        log_attempt(
+                            &conn,
+                            &headers,
+                            &session,
+                            crag_core::refs::Attempt::Undeclared,
+                            Default::default(),
+                        );
+                        let one = close.len() == 1;
+                        return fail(format!(
+                            "{} close to this one {} not in refs. Read {} and declare each in \
+                             refs as replaces, builds_on, see or unrelated, then save again:\n  {}",
+                            crag_core::verdict::plural(close.len(), "note"),
+                            if one { "is" } else { "are" },
+                            if one { "it" } else { "them" },
+                            close.join("\n  ")
+                        ))
+                        .into_response();
+                    }
                 }
             }
             match crag_core::refs::refusal(&conn, &declared) {
@@ -1029,10 +1117,13 @@ async fn save(
                     // The files the refs line declares, as they are now: what
                     // a later delivery says changed since is computed from git.
                     let folder = folder_of(&headers);
-                    files = crag_core::refs::files(story)
-                        .iter()
-                        .map(|f| crag_core::files::snapshot(f, folder))
-                        .collect();
+                    files = match given_files {
+                        Some(f) => f,
+                        None => crag_core::refs::files(story)
+                            .iter()
+                            .map(|f| crag_core::files::snapshot(f, folder))
+                            .collect(),
+                    };
                     if let Err(e) = crag_core::files::record(&conn, id, &files) {
                         eprintln!("crag: recording note {id}'s files failed: {e:#}");
                     }
@@ -1229,6 +1320,43 @@ async fn save(
         })).collect::<Vec<_>>(),
     });
     Json(reply).into_response()
+}
+
+/// The live ledger notes close by meaning to a new note's vector `v` that
+/// its refs do not name, each as `#id (date) "how it opens"`.
+fn close_unnamed(
+    conn: &rusqlite::Connection,
+    sem: &embed::Semantic,
+    v: &[f32],
+    named: &[crag_core::refs::Ref],
+) -> Vec<String> {
+    sem.near(v, 50, CLOSE)
+        .into_iter()
+        .filter(|(id, _)| !named.iter().any(|r| r.id == *id))
+        .filter_map(|(id, _)| {
+            conn.query_row(
+                "SELECT created_at, content FROM insights
+                  WHERE id = ?1 AND origin = 'ledger' AND status = 'active'
+                    AND superseded_by IS NULL",
+                [id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+            .map(|(saved, content)| {
+                let body: String = content
+                    .lines()
+                    .filter(|l| crag_core::refs::body_of(l).is_none())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!(
+                    "#{id} ({}) {}",
+                    crag_core::clock::date(saved.as_deref().unwrap_or_default()),
+                    crag_core::verdict::quote(&crag_core::later::window(&body, None, 200))
+                )
+            })
+        })
+        .take(CLOSE_NAMED)
+        .collect()
 }
 
 /// Record the birth reading of a check just admitted, and return the fact it
@@ -7628,6 +7756,103 @@ crag · 0 rules
         let db = dir.join("engine.db");
         let app = build_with(db.clone(), None, Semantic::new(Box::new(embed::Hashed))).unwrap();
         (app, db)
+    }
+
+    /// `/save` from `folder`.
+    async fn save_in(app: &Router, folder: &Path, body: serde_json::Value) -> serde_json::Value {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/save")
+            .header("content-type", "application/json")
+            .header(CWD_HEADER, folder.to_string_lossy().as_ref())
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_structured_save_declares_every_close_note_and_files_git_can_follow() {
+        let (app, db) = semantic_bed("structured-save");
+        let repo = db.parent().unwrap().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/a.rs"), "fn a() {}\n").unwrap();
+        git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "a"]);
+        let save = |body| save_in(&app, &repo, body);
+
+        // The schema is refused when broken: no files, a refs line in the
+        // story, a relation that is not one of the four.
+        let story = "the coffee ratio is one tablespoon per six ounces of water";
+        let r = save(serde_json::json!({ "story": story, "refs": [] })).await;
+        assert!(
+            r["error"].as_str().unwrap().contains("files is missing"),
+            "{r}"
+        );
+        let r = save(
+            serde_json::json!({ "story": format!("{story}\nrefs: none"), "refs": [], "files": [] }),
+        )
+        .await;
+        assert!(r["error"].as_str().unwrap().contains("refs line"), "{r}");
+        let r = save(serde_json::json!({ "story": story, "refs": [{"note": 1, "rel": "supersedes"}], "files": [] })).await;
+        assert!(
+            r["error"].as_str().unwrap().contains("not a relation"),
+            "{r}"
+        );
+        // A file git cannot follow is refused; one it can is recorded.
+        let r =
+            save(serde_json::json!({ "story": story, "refs": [], "files": ["src/nope.rs"] })).await;
+        assert!(
+            r["error"]
+                .as_str()
+                .unwrap()
+                .contains("no file of a git repository"),
+            "{r}"
+        );
+        let old =
+            save(serde_json::json!({ "story": story, "refs": [], "files": ["src/a.rs"] })).await;
+        assert_eq!(old["ok"], true, "{old}");
+        let old = old["source_id"].as_i64().unwrap();
+
+        // A close note not declared refuses the save, naming it.
+        let newer = "the coffee ratio is now one tablespoon per eight ounces of water";
+        let r = save(serde_json::json!({ "story": newer, "refs": [], "files": [] })).await;
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(
+            r["error"].as_str().unwrap().contains(&format!("#{old} (")),
+            "{r}"
+        );
+        // Declared, it is saved, and the old value is quoted under it.
+        let r = save(serde_json::json!({ "story": newer, "refs": [{"note": old, "rel": "replaces"}], "files": [] })).await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["superseded"], old, "{r}");
+        // unrelated is recorded and never delivered as a relation.
+        let third = "the coffee ratio for cold brew is one tablespoon per eight ounces of water";
+        let new = r["source_id"].as_i64().unwrap();
+        let r = save(serde_json::json!({ "story": third, "refs": [{"note": new, "rel": "unrelated"}], "files": [] })).await;
+        assert_eq!(r["ok"], true, "{r}");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let declared: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM note_refs WHERE declared_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(declared, 2);
+        assert!(crag_core::later::later(&conn, new, 5).unwrap().is_empty());
+        // A rebuild derives text edges again and keeps declared ones.
+        crag_core::later::rebuild_edges(&conn).unwrap();
+        let after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM note_refs WHERE declared_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(after, 2);
     }
 
     #[tokio::test]

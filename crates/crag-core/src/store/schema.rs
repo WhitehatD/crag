@@ -100,7 +100,17 @@ const MIGRATIONS: &[Migration] = &[
     ),
     (45, "nothing_read_from_words", nothing_read_from_words),
     (46, "notes_carry_no_checks", notes_carry_no_checks),
+    (47, "edges_are_records", edges_are_records),
 ];
+
+/// An edge declared at save carries when it was declared, so it is told
+/// apart from one derived from a note's text and is never derived away.
+fn edges_are_records(conn: &Connection) -> Result<()> {
+    if has_table(conn, "note_refs")? && !has_column(conn, "note_refs", "declared_at")? {
+        conn.execute_batch("ALTER TABLE note_refs ADD COLUMN declared_at TEXT;")?;
+    }
+    Ok(())
+}
 
 /// The observation stream ([`crate::observe`]): every prompt and tool result,
 /// keyed by the folder it was seen from and never pruned, with a full-text
@@ -152,6 +162,7 @@ fn note_refs(conn: &Connection) -> Result<()> {
              note_id  INTEGER NOT NULL,
              ref_id   INTEGER NOT NULL,
              relation TEXT    NOT NULL,
+             declared_at TEXT,
              PRIMARY KEY (note_id, ref_id)
          );
          CREATE INDEX IF NOT EXISTS idx_note_refs_ref ON note_refs (ref_id, note_id);",

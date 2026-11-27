@@ -680,7 +680,7 @@ pub fn saved(v: &Value) -> String {
     if !unreferenced.is_empty() {
         parts.push(format!(
             "You wrote refs: none, and this session was shown {} on the same names: \
-             if one is related, name it in your next save's refs line.",
+             if one is related, name it in your next save's refs.",
             unreferenced.join(", ")
         ));
     }
@@ -1267,7 +1267,7 @@ If what it says moved: save(source_id=48, checks=[{..., "replaces": 812}]). If t
         assert_eq!(
             saved(&alone),
             "Saved #15 in crag. You wrote refs: none, and this session was shown #5747, \
-             #5748 on the same names: if one is related, name it in your next save's refs line."
+             #5748 on the same names: if one is related, name it in your next save's refs."
         );
         // A save that declared files says they were recorded as they are.
         let note = json!({ "source_id": 13, "project": "crag", "created": true,

@@ -28,16 +28,36 @@ pub enum Relation {
     BuildsOn,
     /// The earlier note is about the same thing.
     See,
+    /// The agent read the earlier note, which crag found close to this one,
+    /// and declares it unrelated: recorded so the pair is never asked about
+    /// again, and never delivered as a relation.
+    Unrelated,
 }
 
 impl Relation {
-    pub const ALL: [Relation; 3] = [Relation::Supersedes, Relation::BuildsOn, Relation::See];
+    pub const ALL: [Relation; 4] = [
+        Relation::Supersedes,
+        Relation::BuildsOn,
+        Relation::See,
+        Relation::Unrelated,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Relation::Supersedes => "supersedes",
             Relation::BuildsOn => "builds on",
             Relation::See => "see",
+            Relation::Unrelated => "unrelated",
+        }
+    }
+
+    /// The word `save`'s structured `refs` field takes for it.
+    pub fn field(self) -> &'static str {
+        match self {
+            Relation::Supersedes => "replaces",
+            Relation::BuildsOn => "builds_on",
+            Relation::See => "see",
+            Relation::Unrelated => "unrelated",
         }
     }
 
@@ -54,6 +74,47 @@ impl Relation {
 pub struct Ref {
     pub relation: Relation,
     pub id: i64,
+}
+
+/// The form `save`'s `refs` field takes, for a refusal to quote.
+pub const FIELD_FORM: &str = "`refs: [{\"note\": 5872, \"rel\": \"replaces\"}]` with rel one of replaces, builds_on, see or unrelated, or `refs: []` when no note is related";
+
+/// The refs `save` was given as a field: a list of `{note, rel}`. `Err`
+/// with the reason when it is not that list, a rel is not one of the four,
+/// or a note is named twice with two relations.
+pub fn structured(v: &serde_json::Value) -> std::result::Result<Vec<Ref>, String> {
+    let items = v
+        .as_array()
+        .ok_or_else(|| format!("refs must be a list: {FIELD_FORM}"))?;
+    let mut out: Vec<Ref> = Vec::new();
+    for item in items {
+        let id = item["note"]
+            .as_i64()
+            .ok_or_else(|| format!("{item} in refs has no note number: {FIELD_FORM}"))?;
+        let rel = item["rel"].as_str().unwrap_or_default();
+        let relation = Relation::ALL
+            .into_iter()
+            .find(|r| r.field() == rel)
+            .ok_or_else(|| format!("{rel:?} for #{id} in refs is not a relation: {FIELD_FORM}"))?;
+        match out.iter().find(|r| r.id == id) {
+            Some(r) if r.relation != relation => {
+                return Err(format!(
+                    "#{id} is in refs twice, as {} and {}; give it one relation",
+                    r.relation.field(),
+                    relation.field()
+                ))
+            }
+            Some(_) => {}
+            None => out.push(Ref { relation, id }),
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `story` carries a refs line of its own: refused when refs are
+/// given as the field, so a relation is never read from prose.
+pub fn has_line(story: &str) -> bool {
+    story.lines().any(|l| body_of(l).is_some())
 }
 
 /// The form a refs line takes, for a refusal to quote.
@@ -264,6 +325,10 @@ pub enum Attempt {
     /// Refused: a ref named a note that does not exist, or one already
     /// replaced, or the `supersedes` argument disagreed with the line.
     BadRef,
+    /// Refused: a declared file is no file of a git repository.
+    BadFile,
+    /// Refused: a note close to this one has no declared relation.
+    Undeclared,
 }
 
 impl Attempt {
@@ -274,6 +339,8 @@ impl Attempt {
             Attempt::NoLine => "refused_no_line",
             Attempt::Malformed => "refused_malformed",
             Attempt::BadRef => "refused_bad_ref",
+            Attempt::BadFile => "refused_bad_file",
+            Attempt::Undeclared => "refused_undeclared",
         }
     }
 
@@ -322,7 +389,8 @@ pub fn log_attempt(conn: &Connection, outcome: Attempt, l: &Logged) -> Result<()
 pub fn record(conn: &Connection, id: i64, refs: &[Ref]) -> Result<()> {
     conn.execute("DELETE FROM note_refs WHERE note_id = ?1", [id])?;
     let mut stmt = conn.prepare(
-        "INSERT OR IGNORE INTO note_refs (note_id, ref_id, relation) VALUES (?1, ?2, ?3)",
+        "INSERT OR IGNORE INTO note_refs (note_id, ref_id, relation, declared_at)
+         VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
     )?;
     for r in refs {
         stmt.execute(params![id, r.id, r.relation.as_str()])?;

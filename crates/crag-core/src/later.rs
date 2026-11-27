@@ -25,7 +25,9 @@ pub struct Later {
 /// the ledger recorded (`superseded_by`) as `supersedes`. Returns how many
 /// edges were recorded. Replaces every edge recorded before.
 pub fn rebuild_edges(conn: &Connection) -> Result<usize> {
-    conn.execute("DELETE FROM note_refs", [])?;
+    // An edge declared at save is a record of its own, not read from any
+    // note's words: only what was derived from text is derived again.
+    conn.execute("DELETE FROM note_refs WHERE declared_at IS NULL", [])?;
     let mut put = conn.prepare(
         "INSERT OR IGNORE INTO note_refs (note_id, ref_id, relation) VALUES (?1, ?2, ?3)",
     )?;
@@ -72,7 +74,7 @@ pub fn later(conn: &Connection, id: i64, limit: usize) -> Result<Vec<Later>> {
     let mut stmt = conn.prepare(
         "SELECT r.note_id, i.created_at, r.relation FROM note_refs r
            JOIN insights i ON i.id = r.note_id
-          WHERE r.ref_id = ?1 AND r.note_id != ?1
+          WHERE r.ref_id = ?1 AND r.note_id != ?1 AND r.relation != 'unrelated'
             AND i.status = 'active' AND i.superseded_by IS NULL
           ORDER BY (r.relation = 'supersedes') DESC, i.created_at ASC
           LIMIT ?2",
@@ -179,7 +181,7 @@ pub fn earlier(
     let mut stmt = conn.prepare(
         "SELECT r.ref_id, i.created_at, r.relation, i.content FROM note_refs r
            JOIN insights i ON i.id = r.ref_id
-          WHERE r.note_id = ?1 AND r.ref_id != ?1
+          WHERE r.note_id = ?1 AND r.ref_id != ?1 AND r.relation != 'unrelated'
           ORDER BY (r.relation = 'supersedes') DESC, i.created_at DESC
           LIMIT ?2",
     )?;

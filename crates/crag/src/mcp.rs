@@ -104,7 +104,7 @@ fn client_harness(req: &Value) -> Option<String> {
 }
 
 /// What the server tells a client about itself at `initialize`.
-const INSTRUCTIONS: &str = "crag is the memory every agent on this machine shares: what each session saw, in every folder, and the notes agents saved from it. `recall` before non-trivial work, on any error, and whenever the operator refers to something you do not see: it searches every project's notes and everything seen, nearest folder first. `save` a decision, a conclusion or a preference, ending in its refs line. What crag delivers is dated, never a verdict. Under a note: `replaces #N, which said:` quotes the old value it replaced; `replaced by #N` means a newer note replaced it; `git since saved:` says what git did to a file it declared; `reads differently since saved:` says a statement in it no longer matches its source.";
+const INSTRUCTIONS: &str = "crag is the memory every agent on this machine shares: what each session saw, in every folder, and the notes agents saved from it. `recall` before non-trivial work, on any error, and whenever the operator refers to something you do not see: it searches every project's notes and everything seen, nearest folder first. `save` a decision, a conclusion or a preference, with `refs` (its relation to every note it is about: replaces, builds_on, see or unrelated) and `files` (the files it is about, from the repository root); a save is refused until every note close to it has a declared relation. What crag delivers is dated, never a verdict. Under a note: `replaces #N, which said:` quotes the old value it replaced; `replaced by #N` means a newer note replaced it; `git since saved:` says what git did to a file it declared; `reads differently since saved:` says a statement in it no longer matches its source.";
 
 fn initialize() -> Value {
     json!({
@@ -124,16 +124,31 @@ fn tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "save",
-            "description": "Keep a decision and why, a conclusion, a preference. Plain prose, ending in ONE refs line declaring the notes you were shown that it relates to, and the files it is about: `refs: supersedes #4993 · builds on #5832 · see #5747 · files src/hook.rs`, or `refs: none`. Without it the save is refused. crag reads nothing else from your words; it says later what git did to the declared files. Replies in plain text.",
+            "description": "Keep a decision and why, a conclusion, a preference, in plain prose. `refs`: how it relates to notes you were shown (replaces: the old value stays quoted under it; builds_on; see; unrelated), [] if none. `files`: what it is about, from the repo root as `git status` shows them, [] if none. Both required. A save is refused until every close note in the ledger has a declared relation; the refusal names them.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "story": { "type": "string", "description": "What to keep, and why it matters, ending in its refs line." },
-                    "project": { "type": "string", "description": "Defaults to the repository you are standing in." },
-                    "tags": { "type": "string", "description": "Comma-separated." },
-                    "supersedes": { "type": "integer", "description": "The note this one replaces. The old one is never delivered again." }
+                    "story": { "type": "string", "description": "What to keep, and why it matters. No refs line: relations go in refs." },
+                    "refs": {
+                        "type": "array",
+                        "description": "How this note relates to each note it is about, e.g. [{\"note\": 5872, \"rel\": \"replaces\"}]; [] when none.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "note": { "type": "integer" },
+                                "rel": { "type": "string", "enum": ["replaces", "builds_on", "see", "unrelated"] }
+                            },
+                            "required": ["note", "rel"]
+                        }
+                    },
+                    "files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Files the note is about, from the repository root as `git status` shows them (or absolute); [] when none."
+                    },
+                    "project": { "type": "string", "description": "Defaults to the repository you are standing in." }
                 },
-                "required": ["story"]
+                "required": ["story", "refs", "files"]
             }
         }),
         json!({
@@ -161,6 +176,9 @@ fn call_tool(req: &Value, daemon_url: &str, harness: Option<&str>) -> Result<Val
         .unwrap_or_default();
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
     if let Some(refused) = unknown_arguments(name, &args) {
+        return Ok(tool_error(refused));
+    }
+    if let Some(refused) = missing_arguments(name, &args) {
         return Ok(tool_error(refused));
     }
 
@@ -220,10 +238,30 @@ fn unknown_arguments(tool: &str, args: &Value) -> Option<String> {
     let mut names: Vec<&str> = known.keys().map(String::as_str).collect();
     names.sort_unstable();
     Some(format!(
-        "{tool} takes {}; not {}. A note is its story and its refs line: crag derives \
-         its checks from the files the story names.",
+        "{tool} takes {}; not {}. A note is its story, its refs and its files.",
         names.join(", "),
         extra.join(", ")
+    ))
+}
+
+/// The required arguments a call left out, said back with the form: the
+/// schema is enforced by refusal, always.
+fn missing_arguments(tool: &str, args: &Value) -> Option<String> {
+    let defs = tool_defs();
+    let def = defs.iter().find(|d| d["name"] == tool)?;
+    let missing: Vec<&str> = def["inputSchema"]["required"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|k| args.get(*k).is_none_or(Value::is_null))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{tool} needs {}: refs is [{{\"note\": N, \"rel\": \"replaces|builds_on|see|unrelated\"}}] \
+         or [], files is [\"path/from/repo/root.rs\"] or [].",
+        missing.join(", ")
     ))
 }
 
@@ -403,7 +441,7 @@ mod tests {
         }
         let by_name = |name: &str| tool_defs().into_iter().find(|t| t["name"] == name).unwrap();
         let save = by_name("save");
-        assert!(save["description"].as_str().unwrap().contains("supersedes"));
+        assert!(save["description"].as_str().unwrap().contains("replaces"));
         assert!(
             save["inputSchema"]["properties"].get("checks").is_none(),
             "no checks to author"
