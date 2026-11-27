@@ -878,17 +878,6 @@ struct SaveIn {
     files: Option<Vec<String>>,
 }
 
-/// How close by meaning an existing note must be to a new one for the save
-/// to ask the agent to declare a relation to it: below what nearly every
-/// declared replacement measured on the live ledger (0.82 at the tenth
-/// percentile; a reworded rule measured 0.80), above what most unrelated
-/// notes of one project reach (0.73 at the ninetieth).
-const CLOSE: f32 = 0.78;
-
-/// Only the new note's nearest this many, declared ones included, must be
-/// declared: one refusal at most, however crowded its neighbourhood.
-const CLOSE_NAMED: usize = 3;
-
 fn default_type() -> String {
     "decision".into()
 }
@@ -927,7 +916,6 @@ async fn save(
     let mut refs: Vec<crag_core::refs::Ref> = Vec::new();
     let mut files: Vec<crag_core::files::Declared> = Vec::new();
     let mut superseded: Vec<i64> = Vec::new();
-    let mut open: Vec<i64> = Vec::new();
     let id = match (body.source_id, body.story.as_deref()) {
         (Some(_), Some(_)) => {
             return fail(
@@ -961,7 +949,6 @@ async fn save(
             // infers no relation from words. A story without one is refused,
             // naming what this session was shown.
             use crag_core::refs::{Ref, Relation};
-            let structured = body.refs.is_some();
             let given = body.refs.as_ref().map(|v| {
                 if crag_core::refs::has_line(story) {
                     Err(
@@ -1051,13 +1038,6 @@ async fn save(
             // Every note in the whole ledger close to this one by meaning
             // must have a declared relation: crag asks, the agent declares,
             // nothing is inferred. A refused save stores nothing.
-            // Close notes never block a save (capture is sacred): those the
-            // refs do not name are recorded as open pairs, said back now and
-            // shown together at read time until a relation is declared.
-            let near: Vec<(i64, f32)> = match (structured, vector.as_ref(), app.semantic.get()) {
-                (true, Some(v), Some(sem)) => close_unnamed(&conn, sem, v, &declared),
-                _ => Vec::new(),
-            };
             match crag_core::refs::refusal(&conn, &declared) {
                 Ok(None) => {}
                 Ok(Some(reason)) => {
@@ -1094,10 +1074,6 @@ async fn save(
                     if let Err(e) = crag_core::refs::record(&conn, id, &declared) {
                         eprintln!("crag: recording note {id}'s refs failed: {e:#}");
                     }
-                    if let Err(e) = crag_core::later::record_near(&conn, id, &near) {
-                        eprintln!("crag: recording note {id}'s close notes failed: {e:#}");
-                    }
-                    open = near.iter().map(|(n, _)| *n).collect();
                     refs = declared;
                     if let Some(folder) = folder_of(&headers) {
                         if let Err(e) = crag_core::refs::mark_shown(&conn, folder, &[id]) {
@@ -1304,38 +1280,12 @@ async fn save(
         "accepted": accepted, "rejected": rejected,
         "born_failing": born_failing, "statements_owed": statements_owed,
         "superseded": superseded.first(),
-        "refs": refs, "unreferenced": unreferenced, "unshown": unshown, "open": open,
+        "refs": refs, "unreferenced": unreferenced, "unshown": unshown,
         "files": files.iter().map(|f| serde_json::json!({
             "path": f.path, "missing": f.sha256.is_none(),
         })).collect::<Vec<_>>(),
     });
     Json(reply).into_response()
-}
-
-/// The live ledger notes among the nearest [`CLOSE_NAMED`] by meaning to a
-/// new note's vector `v` that its refs do not name, with their similarity.
-fn close_unnamed(
-    conn: &rusqlite::Connection,
-    sem: &embed::Semantic,
-    v: &[f32],
-    named: &[crag_core::refs::Ref],
-) -> Vec<(i64, f32)> {
-    let live = |id: i64| {
-        conn.query_row(
-            "SELECT 1 FROM insights
-              WHERE id = ?1 AND origin = 'ledger' AND status = 'active'
-                AND superseded_by IS NULL",
-            [id],
-            |_| Ok(()),
-        )
-        .is_ok()
-    };
-    sem.near(v, 50, CLOSE)
-        .into_iter()
-        .filter(|(id, _)| live(*id))
-        .take(CLOSE_NAMED)
-        .filter(|(id, _)| !named.iter().any(|r| r.id == *id))
-        .collect()
 }
 
 /// Record the birth reading of a check just admitted, and return the fact it
@@ -1637,14 +1587,6 @@ fn search(
         {
             if !earlier.is_empty() {
                 hit["earlier"] = serde_json::json!(earlier);
-            }
-        }
-        // Close at save, no relation declared: shown together, undecided.
-        if let Ok(close) =
-            crag_core::later::close(store.conn(), h.id, 2, EARLIER_CHARS, Some(query))
-        {
-            if !close.is_empty() {
-                hit["close"] = serde_json::json!(close);
             }
         }
         let since: Vec<String> = crag_core::files::of_note(store.conn(), h.id)
@@ -7803,18 +7745,7 @@ crag · 0 rules
         assert_eq!(old["ok"], true, "{old}");
         let old = old["source_id"].as_i64().unwrap();
 
-        // A close note not declared never blocks the save: it is an open
-        // pair, shown with the note until a relation is declared.
         let newer = "the coffee ratio is now one tablespoon per eight ounces of water";
-        let r = save(serde_json::json!({ "story": newer, "refs": [], "files": [] })).await;
-        assert_eq!(r["ok"], true, "{r}");
-        assert_eq!(r["open"], serde_json::json!([old]), "{r}");
-        let pending = r["source_id"].as_i64().unwrap();
-        {
-            let conn = rusqlite::Connection::open(&db).unwrap();
-            let close = crag_core::later::close(&conn, pending, 5, 200, None).unwrap();
-            assert_eq!(close.iter().map(|c| c.id).collect::<Vec<_>>(), [old]);
-        }
         // Declared, it is saved, and the old value is quoted under it.
         let r = save(serde_json::json!({ "story": "the coffee ratio is now eight ounces per tablespoon of water", "refs": [{"note": old, "rel": "replaces"}], "files": [] })).await;
         assert_eq!(r["ok"], true, "{r}");

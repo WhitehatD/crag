@@ -262,8 +262,6 @@ fn hit_block(hit: &Value) -> String {
 pub fn names(relation: &str) -> &'static str {
     match relation {
         "supersedes" => "replaces",
-        "close_later" => "close, saved later, no relation declared:",
-        "close_earlier" => "close, saved earlier, no relation declared:",
         "builds on" => "builds on",
         _ => "points to",
     }

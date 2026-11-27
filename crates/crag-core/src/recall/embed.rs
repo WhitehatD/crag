@@ -204,14 +204,6 @@ impl Semantic {
         checked(self.embedder.embed_query(query)?)
     }
 
-    /// The sources whose vector is at least `min` by cosine to `v`, best
-    /// first, at most `n`.
-    pub fn near(&self, v: &[f32], n: usize, min: f32) -> Vec<(i64, f32)> {
-        let mut out = self.nearest(v, n);
-        out.retain(|(_, s)| *s >= min);
-        out
-    }
-
     /// Every source with a vector, by cosine to `query`, best first, at most `n`.
     fn nearest(&self, query: &[f32], n: usize) -> Vec<(i64, f32)> {
         let map = self.vectors.read().unwrap();

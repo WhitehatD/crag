@@ -327,8 +327,6 @@ pub enum Attempt {
     BadRef,
     /// Refused: a declared file is no file of a git repository.
     BadFile,
-    /// Refused: a note close to this one has no declared relation.
-    Undeclared,
 }
 
 impl Attempt {
@@ -340,7 +338,6 @@ impl Attempt {
             Attempt::Malformed => "refused_malformed",
             Attempt::BadRef => "refused_bad_ref",
             Attempt::BadFile => "refused_bad_file",
-            Attempt::Undeclared => "refused_undeclared",
         }
     }
 

@@ -104,7 +104,7 @@ fn client_harness(req: &Value) -> Option<String> {
 }
 
 /// What the server tells a client about itself at `initialize`.
-const INSTRUCTIONS: &str = "crag is the memory every agent on this machine shares: what each session saw, in every folder, and the notes agents saved from it. `recall` before non-trivial work, on any error, and whenever the operator refers to something you do not see: it searches every project's notes and everything seen, nearest folder first. `save` a decision, a conclusion or a preference, with `refs` (its relation to every note it is about: replaces, builds_on, see or unrelated) and `files` (the files it is about, from the repository root); a save is refused until every note close to it has a declared relation. What crag delivers is dated, never a verdict. Under a note: `replaces #N, which said:` quotes the old value it replaced; `replaced by #N` means a newer note replaced it; `git since saved:` says what git did to a file it declared; `reads differently since saved:` says a statement in it no longer matches its source.";
+const INSTRUCTIONS: &str = "crag is the memory every agent on this machine shares: what each session saw, in every folder, and the notes agents saved from it. `recall` before non-trivial work, on any error, and whenever the operator refers to something you do not see: it searches every project's notes and everything seen, nearest folder first. `save` a decision, a conclusion or a preference, with `refs` (its relation to every note it is about: replaces, builds_on, see or unrelated) and `files` (the files it is about, from the repository root). What crag delivers is dated, never a verdict. Under a note: `replaces #N, which said:` quotes the old value it replaced; `replaced by #N` means a newer note replaced it; `git since saved:` says what git did to a file it declared; `reads differently since saved:` says a statement in it no longer matches its source.";
 
 fn initialize() -> Value {
     json!({
@@ -124,7 +124,7 @@ fn tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "save",
-            "description": "Keep a decision and why, a conclusion, a preference, in plain prose. `refs`: how it relates to notes you were shown (replaces: the old value stays quoted under it; builds_on; see; unrelated), [] if none. `files`: what it is about, from the repo root as `git status` shows them, [] if none. Both required. A save is refused until every close note in the ledger has a declared relation; the refusal names them.",
+            "description": "Keep a decision and why, a conclusion, a preference, in plain prose. `refs`: how it relates to notes you were shown (replaces: the old value stays quoted under it; builds_on; see; unrelated), [] if none. `files`: what it is about, from the repo root as `git status` shows them, [] if none. Both required. A save is refused for a missing or malformed field, never for what the note says.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
