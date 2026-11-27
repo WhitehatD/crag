@@ -124,11 +124,12 @@ fn tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "save",
-            "description": "Keep a decision and why, a conclusion, a preference, in plain prose. `refs`: how it relates to notes you were shown (replaces: the old value stays quoted under it; builds_on; see; unrelated), [] if none. `files`: what it is about, from the repo root as `git status` shows them, [] if none. Both required. A save is refused for a missing or malformed field, never for what the note says.",
+            "description": "Keep a decision and why, a conclusion, a preference, in plain prose. `refs`: how it relates to notes you were shown (replaces: the old value stays quoted under it; builds_on; see; unrelated), [] if none. `files`: what it is about, from the repo root as `git status` shows them, [] if none. With `note` and `refs` alone, declare how two notes you read relate.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "story": { "type": "string", "description": "What to keep, and why it matters. No refs line: relations go in refs." },
+                    "note": { "type": "integer", "description": "An existing note to declare refs on instead of writing a new one: no story, no files." },
                     "refs": {
                         "type": "array",
                         "description": "How this note relates to each note it is about, e.g. [{\"note\": 5872, \"rel\": \"replaces\"}]; [] when none.",
@@ -148,7 +149,7 @@ fn tool_defs() -> Vec<Value> {
                     },
                     "project": { "type": "string", "description": "Defaults to the repository you are standing in." }
                 },
-                "required": ["story", "refs", "files"]
+                "required": ["refs"]
             }
         }),
         json!({

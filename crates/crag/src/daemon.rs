@@ -876,10 +876,58 @@ struct SaveIn {
     /// The files the note is about, the way git names them ([`crag_core::files::declare`]).
     #[serde(default)]
     files: Option<Vec<String>>,
+    /// An existing note to declare `refs` on, instead of writing a new one.
+    #[serde(default)]
+    note: Option<i64>,
 }
 
 fn default_type() -> String {
     "decision".into()
+}
+
+/// `save(note, refs)`: declare relations on a note that already exists. The
+/// note's story is never touched; each ref is an edge dated now, and a
+/// `replaces` replaces the named note exactly as at save.
+fn declare_on_note(app: &App, id: i64, body: &SaveIn) -> (StatusCode, Json<serde_json::Value>) {
+    use crag_core::refs::Relation;
+    if body.story.is_some() || body.source_id.is_some() || body.files.is_some() {
+        return fail("note takes refs only: it declares relations on a note that exists");
+    }
+    let Some(v) = body.refs.as_ref() else {
+        return fail(
+            "note needs refs: [{\"note\": N, \"rel\": \"replaces|builds_on|see|unrelated\"}]",
+        );
+    };
+    let refs = match crag_core::refs::structured(v) {
+        Ok(r) if !r.is_empty() => r,
+        Ok(_) => return fail("refs is empty: name the notes it relates to"),
+        Err(reason) => return fail(reason),
+    };
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(crag_core::source::head(&conn, id), Ok(Some(s)) if s.origin == crag_core::Origin::Ledger)
+    {
+        return fail(format!("there is no note #{id}"));
+    }
+    if let Some(r) = refs.iter().find(|r| r.id == id) {
+        return fail(format!("#{} cannot relate to itself", r.id));
+    }
+    match crag_core::refs::refusal(&conn, &refs) {
+        Ok(None) => {}
+        Ok(Some(reason)) => return fail(reason),
+        Err(e) => return fail(e),
+    }
+    for r in refs.iter().filter(|r| r.relation == Relation::Supersedes) {
+        if let Err(e) = crag_core::source::supersede(&conn, id, r.id) {
+            return fail(e);
+        }
+    }
+    if let Err(e) = crag_core::refs::declare_on(&conn, id, &refs) {
+        return fail(e);
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "source_id": id, "created": false, "refs": refs })),
+    )
 }
 
 /// Write a note, or add checks to one that exists.
@@ -894,6 +942,9 @@ async fn save(
     Json(body): Json<SaveIn>,
 ) -> impl IntoResponse {
     on_arrival(&app, &headers);
+    if let Some(id) = body.note {
+        return declare_on_note(&app, id, &body).into_response();
+    }
     // A new note's vector is computed before the write lock is taken, so a
     // slow model never holds up another writer; it is stored under the lock
     // right after the note, and is simply absent if there is no model.
@@ -7775,6 +7826,49 @@ crag · 0 rules
             )
             .unwrap();
         assert_eq!(after, 2);
+    }
+
+    #[tokio::test]
+    async fn refs_declared_on_a_note_that_exists_replace_the_old_one_and_keep_its_words() {
+        let (app, db) = semantic_bed("declare-on");
+        let repo = db.parent().unwrap().to_path_buf();
+        git_in(&repo, &["init", "-q"]);
+        let save = |body| save_in(&app, &repo, body);
+        let id = |r: &serde_json::Value| r["source_id"].as_i64().unwrap();
+        let old = id(&save(
+            serde_json::json!({ "story": "the deadline is 3 Dec", "refs": [], "files": [] }),
+        )
+        .await);
+        let new = id(&save(
+            serde_json::json!({ "story": "the deadline is 7 Dec", "refs": [], "files": [] }),
+        )
+        .await);
+        // Story and files are refused alongside a note; a note must exist.
+        let r = save(serde_json::json!({ "note": new, "story": "x", "refs": [] })).await;
+        assert_eq!(r["ok"], false, "{r}");
+        let r =
+            save(serde_json::json!({ "note": 9999, "refs": [{"note": old, "rel": "replaces"}] }))
+                .await;
+        assert!(
+            r["error"].as_str().unwrap().contains("no note #9999"),
+            "{r}"
+        );
+        let r =
+            save(serde_json::json!({ "note": new, "refs": [{"note": old, "rel": "replaces"}] }))
+                .await;
+        assert_eq!(r["ok"], true, "{r}");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (by, status): (Option<i64>, String) = conn
+            .query_row(
+                "SELECT superseded_by, status FROM insights WHERE id = ?1",
+                [old],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((by, status.as_str()), (Some(new), "superseded"));
+        let said = crag_core::later::earlier(&conn, new, 5, 200, None).unwrap();
+        assert_eq!(said.len(), 1);
+        assert!(said[0].story.contains("3 Dec"), "{said:?}");
     }
 
     #[tokio::test]

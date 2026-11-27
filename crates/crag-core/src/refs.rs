@@ -382,6 +382,20 @@ pub fn log_attempt(conn: &Connection, outcome: Attempt, l: &Logged) -> Result<()
     Ok(())
 }
 
+/// Add `refs` to note `id` that already exists, keeping the edges it has: an
+/// agent that reads two notes and sees how they relate says so after the
+/// fact. A relation declared again for the same pair is replaced.
+pub fn declare_on(conn: &Connection, id: i64, refs: &[Ref]) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "INSERT OR REPLACE INTO note_refs (note_id, ref_id, relation, declared_at)
+         VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+    )?;
+    for r in refs {
+        stmt.execute(params![id, r.id, r.relation.as_str()])?;
+    }
+    Ok(())
+}
+
 /// Record note `id`'s refs as edges, replacing any recorded before.
 pub fn record(conn: &Connection, id: i64, refs: &[Ref]) -> Result<()> {
     conn.execute("DELETE FROM note_refs WHERE note_id = ?1", [id])?;
