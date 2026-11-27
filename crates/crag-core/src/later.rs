@@ -179,10 +179,19 @@ pub fn earlier(
     query: Option<&str>,
 ) -> Result<Vec<Earlier>> {
     let mut stmt = conn.prepare(
-        "SELECT r.ref_id, i.created_at, r.relation, i.content FROM note_refs r
-           JOIN insights i ON i.id = r.ref_id
-          WHERE r.note_id = ?1 AND r.ref_id != ?1 AND r.relation != 'unrelated'
-          ORDER BY (r.relation = 'supersedes') DESC, i.created_at DESC
+        "WITH RECURSIVE chain(ref_id, relation, depth) AS (
+             SELECT ref_id, relation, 0 FROM note_refs
+              WHERE note_id = ?1 AND ref_id != ?1 AND relation != 'unrelated'
+             UNION
+             SELECT r.ref_id, 'supersedes', c.depth + 1 FROM note_refs r
+               JOIN chain c ON r.note_id = c.ref_id
+              WHERE c.relation = 'supersedes' AND r.relation = 'supersedes'
+                AND r.ref_id != ?1 AND c.depth < 8
+         )
+         SELECT c.ref_id, i.created_at, c.relation, i.content FROM chain c
+           JOIN insights i ON i.id = c.ref_id
+          GROUP BY c.ref_id
+          ORDER BY c.depth ASC, (c.relation = 'supersedes') DESC, i.created_at DESC
           LIMIT ?2",
     )?;
     let rows = stmt.query_map(params![id, limit as i64], |r| {
@@ -269,6 +278,40 @@ mod tests {
         .unwrap();
         assert_eq!(rebuild_edges(&conn).unwrap(), 1);
         assert_eq!(later(&conn, old, 5).unwrap()[0].id, new);
+    }
+
+    #[test]
+    fn a_chain_of_replacements_is_carried_to_its_oldest_value() {
+        let conn = ledger();
+        let a = note(
+            &conn,
+            "2026-11-01",
+            "ratio 6 oz
+refs: none",
+        );
+        let b = note(
+            &conn,
+            "2026-11-02",
+            &format!(
+                "ratio 8 oz
+refs: supersedes #{a}"
+            ),
+        );
+        let c = note(
+            &conn,
+            "2026-11-03",
+            &format!(
+                "ratio 10 oz
+refs: supersedes #{b}"
+            ),
+        );
+        rebuild_edges(&conn).unwrap();
+        let ids: Vec<i64> = earlier(&conn, c, 5, 200, None)
+            .unwrap()
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(ids, [b, a]);
     }
 
     #[test]
