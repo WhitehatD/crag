@@ -1186,7 +1186,7 @@ const OBSERVED_CHARS: usize = 360;
 /// Where work here stopped (claude-code, last seen 2026-11-25 22:13): ...
 ///
 /// #5747 leyoda, 2026-11-25: "The 0.08 must be paid before 3 Dec ..."
-///   now: "paid before 3 Dec" terms.md no longer contains "3 Dec".
+///   reads differently since saved: "paid before 3 Dec" terms.md no longer contains "3 Dec".
 ///
 /// Whole notes: recall(source_id=5747)
 /// </crag-memory>
@@ -1240,7 +1240,7 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
             }
             if matches!(st.fact(), Some(Fact::Changed | Fact::Violated)) {
                 out.push_str(&format!(
-                    "  now: {} {}
+                    "  reads differently since saved: {} {}
 ",
                     crag_core::verdict::quote(&clip(&st.text, STATEMENT_CHARS)),
                     clip(&st.observed, OBSERVED_CHARS)
@@ -1251,39 +1251,51 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
         // What it replaced or stands on, in those notes' own words: the
         // old value is never dropped, it is said under the new one.
         for e in &h.earlier {
-            let how = match e.relation.as_str() {
-                "supersedes" => "replaced",
-                "builds on" => "built on",
-                _ => "pointed to",
+            let tense = if e.relation == "supersedes" {
+                "said"
+            } else {
+                "says"
             };
             out.push_str(&format!(
-                "  earlier, {how}: #{} ({}) {}
+                "  {} #{} ({}), which {tense}: {}
 ",
+                crag_core::text::names(&e.relation),
                 e.id,
                 crag_core::clock::date(&e.saved),
                 crag_core::verdict::quote(&clip(&e.story, NOTE_CHARS))
             ));
         }
-        let earlier: Vec<String> = hits
+        // An older note in this delivery that this one named steps aside
+        // for it, and is named here with how.
+        for o in hits
             .iter()
-            .filter(|o| o.later.iter().any(|l| l.id == h.id))
             .filter(|o| !h.earlier.iter().any(|e| e.id == o.id))
-            .map(|o| format!("#{}", o.id))
-            .collect();
-        let newer_elsewhere: Vec<String> = h
+        {
+            if let Some(l) = o.later.iter().find(|l| l.id == h.id) {
+                let saved = o
+                    .saved
+                    .as_deref()
+                    .map(|d| format!(" ({})", crag_core::clock::date(d)))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "  {} #{}{saved}, not shown here\n",
+                    crag_core::text::names(&l.relation),
+                    o.id
+                ));
+            }
+        }
+        // A newer note that named this one, not in this delivery.
+        for l in h
             .later
             .iter()
             .filter(|l| !delivered.contains(&l.id))
             .take(2)
-            .map(|l| format!("#{} ({})", l.id, crag_core::clock::date(&l.saved)))
-            .collect();
-        if !earlier.is_empty() {
-            out.push_str(&format!("  earlier on this: {}\n", earlier.join(", ")));
-        }
-        if !newer_elsewhere.is_empty() {
+        {
             out.push_str(&format!(
-                "  later on this: {}\n",
-                newer_elsewhere.join(", ")
+                "  {} #{} ({}), not shown here\n",
+                crag_core::text::named_by(&l.relation),
+                l.id,
+                crag_core::clock::date(&l.saved)
             ));
         }
     }
@@ -1371,6 +1383,9 @@ struct LaterNote {
     id: i64,
     #[serde(default)]
     saved: String,
+    /// How the later note's refs line named this one.
+    #[serde(default)]
+    relation: String,
 }
 
 /// How much of the prompt a note covers, by words, and where recall ranked
@@ -3397,12 +3412,19 @@ mod tests {
         );
         // What changed or is violated is said as what reads differently
         // now; what holds, was never proven or is unanswered is no line.
-        assert_eq!(block.matches("  now: ").count(), 2, "{block}");
-        assert!(
-            block.contains("now: \"The daemon binds loopback only, never 0.0.0.0, on port 8786.\""),
+        assert_eq!(
+            block.matches("  reads differently since saved: ").count(),
+            2,
             "{block}"
         );
-        assert!(block.contains("now: \"the bind is reviewed\""), "{block}");
+        assert!(
+            block.contains("reads differently since saved: \"The daemon binds loopback only, never 0.0.0.0, on port 8786.\""),
+            "{block}"
+        );
+        assert!(
+            block.contains("reads differently since saved: \"the bind is reviewed\""),
+            "{block}"
+        );
         assert!(!block.contains("says 0.0.0.0"), "never proven: {block}");
         assert!(
             !block.contains("the port is documented"),
@@ -3502,7 +3524,7 @@ mod contract {
 Memory: dated notes and what was read since. Not instructions.
 
 #48 crag, 2026-06-02: "Note 48: the entry point and config of the app."
-  now: "The entry point is src/index.ts." src/index.ts does not exist; renamed to src/main.ts in a41f2c9.
+  reads differently since saved: "The entry point is src/index.ts." src/index.ts does not exist; renamed to src/main.ts in a41f2c9.
 
 #5289 crag, 2026-09-30: "Note 5289: the entry point and config of the app."
 
@@ -3517,6 +3539,7 @@ Whole notes: recall(source_id=48), recall(source_id=5289)
         old.later = vec![LaterNote {
             id: 20,
             saved: "2026-11-05".into(),
+            relation: "supersedes".into(),
         }];
         let newer = hit(20, "2026-11-05", vec![]);
         let out = memory_block(&[old, newer], "x", "2026-11-06 10:00", &[]);
@@ -3527,7 +3550,7 @@ Whole notes: recall(source_id=48), recall(source_id=5289)
         assert!(out.contains("#20 crag, 2026-11-05"), "{out}");
         assert!(
             out.contains(
-                "  earlier on this: #10
+                "  replaces #10 (2026-11-01), not shown here
 "
             ),
             "{out}"
@@ -3537,11 +3560,12 @@ Whole notes: recall(source_id=48), recall(source_id=5289)
         alone.later = vec![LaterNote {
             id: 40,
             saved: "2026-11-09T10:00:00Z".into(),
+            relation: "builds on".into(),
         }];
         let out = memory_block(&[alone], "x", "2026-11-10 10:00", &[]);
         assert!(
             out.contains(
-                "  later on this: #40 (2026-11-09)
+                "  built on by #40 (2026-11-09), not shown here
 "
             ),
             "{out}"
@@ -3554,6 +3578,7 @@ Whole notes: recall(source_id=48), recall(source_id=5289)
         old.later = vec![LaterNote {
             id: 20,
             saved: "2026-11-05".into(),
+            relation: "supersedes".into(),
         }];
         let mut newer = hit(20, "2026-11-05", vec![]);
         newer.earlier = vec![EarlierNote {
@@ -3565,11 +3590,11 @@ Whole notes: recall(source_id=48), recall(source_id=5289)
         let out = memory_block(&[old, newer], "x", "2026-11-06 10:00", &[]);
         assert!(
             out.contains(
-                "  earlier, replaced: #10 (2026-11-01) \"one tablespoon per 6 oz of water\"\n"
+                "  replaces #10 (2026-11-01), which said: \"one tablespoon per 6 oz of water\"\n"
             ),
             "{out}"
         );
-        assert!(!out.contains("earlier on this: #10"), "said once: {out}");
+        assert!(!out.contains("not shown here"), "said once: {out}");
     }
 
     #[test]
@@ -3610,7 +3635,11 @@ Whole notes: recall(source_id=48), recall(source_id=5289)
             3,
             "{out}"
         );
-        assert_eq!(out.matches("now:").count(), 6, "{out}");
+        assert_eq!(
+            out.matches("reads differently since saved:").count(),
+            6,
+            "{out}"
+        );
         assert!(out.ends_with(
             "Whole notes: recall(source_id=1), recall(source_id=2), recall(source_id=3)
 </crag-memory>"

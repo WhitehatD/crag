@@ -215,7 +215,7 @@ fn recall_notes(v: &Value) -> String {
 /// ```text
 /// #5747 leyoda, 2026-11-25
 ///   "The 0.08 must be paid before 3 Dec ..." (612 chars: recall(source_id=5747))
-///   now: "pay before 3 Dec" terms.md no longer contains "3 Dec".
+///   reads differently since saved: "pay before 3 Dec" terms.md no longer contains "3 Dec".
 /// ```
 fn hit_block(hit: &Value) -> String {
     let id = n(hit, "id").unwrap_or_default();
@@ -240,6 +240,9 @@ fn hit_block(hit: &Value) -> String {
             quote(&opening(story))
         ));
     }
+    for line in later_lines(hit) {
+        out.push_str(&format!("  {line}\n"));
+    }
     for st in hit["statements"].as_array().into_iter().flatten() {
         if let Some(now) = differs(st) {
             out.push_str(&format!("  {now}\n"));
@@ -248,18 +251,35 @@ fn hit_block(hit: &Value) -> String {
     for line in files_lines(hit) {
         out.push_str(&format!("  {line}\n"));
     }
-    if let Some(line) = later_line(hit) {
-        out.push_str(&format!("  {line}\n"));
-    }
     for line in earlier_lines(hit) {
         out.push_str(&format!("  {line}\n"));
     }
     out
 }
 
-/// `earlier: #5801 (2026-11-25), which this note replaces: "..."` for each
-/// note the note's refs line named, in that note's own words. A replaced
-/// note is never delivered alone; this is where what it said still is.
+/// What a note's refs line says of a note it names, from its own side:
+/// `replaces`, `builds on` or `points to`.
+pub fn names(relation: &str) -> &'static str {
+    match relation {
+        "supersedes" => "replaces",
+        "builds on" => "builds on",
+        _ => "points to",
+    }
+}
+
+/// The same relation from the named note's side: `replaced by`,
+/// `built on by` or `pointed to by`.
+pub fn named_by(relation: &str) -> &'static str {
+    match relation {
+        "supersedes" => "replaced by",
+        "builds on" => "built on by",
+        _ => "pointed to by",
+    }
+}
+
+/// `replaces #5801 (2026-11-25), which said: "..."` for each note the
+/// note's refs line named, in that note's own words. A replaced note is
+/// never delivered alone; this is where what it said still is.
 pub fn earlier_lines(hit: &Value) -> Vec<String> {
     hit["earlier"]
         .as_array()
@@ -268,56 +288,57 @@ pub fn earlier_lines(hit: &Value) -> Vec<String> {
         .map(|e| {
             let id = n(e, "id").unwrap_or_default();
             let date = crate::clock::date(s(e, "saved")).to_string();
-            let how = match s(e, "relation") {
-                "supersedes" => "which this note replaces",
-                "builds on" => "which this note builds on",
-                _ => "which this note points to",
+            let relation = s(e, "relation");
+            let tense = if relation == "supersedes" {
+                "said"
+            } else {
+                "says"
             };
-            format!("earlier: #{id} ({date}), {how}: {}", quote(s(e, "story")))
+            format!(
+                "{} #{id} ({date}), which {tense}: {}",
+                names(relation),
+                quote(s(e, "story"))
+            )
         })
         .collect()
 }
 
-/// `later: #5801 (2026-11-25, on "loan_ledger.md", "551203")`: what was
-/// saved after a note about the same things, or nothing. Said as a dated
-/// fact, never as a verdict on the note: the note stays true as of its date.
-pub fn later_line(hit: &Value) -> Option<String> {
-    let later = hit["later"].as_array().filter(|l| !l.is_empty())?;
-    let each: Vec<String> = later
-        .iter()
+/// `replaced by #5801 (2026-11-25)` for each note saved after this one
+/// whose refs line named it. Said as a dated fact, never as a verdict on
+/// the note: the note stays true as of its date.
+pub fn later_lines(hit: &Value) -> Vec<String> {
+    hit["later"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .map(|l| {
             let id = n(l, "id").unwrap_or_default();
             let date = crate::clock::date(s(l, "saved")).to_string();
-            match s(l, "relation") {
-                "supersedes" => format!("#{id} ({date}) replaces this note"),
-                "builds on" => format!("#{id} ({date}) builds on this note"),
-                _ => format!("#{id} ({date}) points to this note"),
-            }
+            format!("{} #{id} ({date})", named_by(s(l, "relation")))
         })
-        .collect();
-    Some(format!("later: {}", each.join("; ")))
+        .collect()
 }
 
-/// `now: crates/a.rs changed since, in 3 commits, the latest ...` for each
-/// file a note declared that git says changed since it was saved.
+/// `git since saved: crates/a.rs changed in 3 commits, the latest ...` for
+/// each file a note declared that git says changed since it was saved.
 pub fn files_lines(hit: &Value) -> Vec<String> {
     hit["files_since"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(|l| format!("now: {l}"))
+        .map(|l| format!("git since saved: {l}"))
         .collect()
 }
 
-/// `now: "<statement>" <what was read>` for a statement whose source reads
-/// differently than when it was written; nothing for one that reads the same
-/// or cannot be read again.
+/// `reads differently since saved: "<statement>" <what was read>` for a
+/// statement whose source reads differently than when it was written;
+/// nothing for one that reads the same or cannot be read again.
 pub fn differs(statement: &Value) -> Option<String> {
     use crate::fact::Fact;
     match Fact::parse(s(statement, "fact"))? {
         Fact::Changed | Fact::Violated => Some(format!(
-            "now: {} {}",
+            "reads differently since saved: {} {}",
             quote(&crate::verdict::clip(s(statement, "text"), 160)),
             s(statement, "observed").trim()
         )),
@@ -385,19 +406,16 @@ pub fn whole_note(v: &Value) -> String {
     let mut out = format!("{header}\n\n{fence}\n{}\n{fence}\n", story.trim_end());
     // Only what reads differently now: crag never says whether a note is
     // right, and a source that reads the same needs no line.
-    let mut now: Vec<String> = statements.iter().filter_map(differs).collect();
+    let mut now: Vec<String> = later_lines(v);
+    now.extend(statements.iter().filter_map(differs));
     now.extend(files_lines(v));
-    now.extend(later_line(v));
     if !now.is_empty() {
-        out.push_str(&format!(
-            "\nSince it was written:\n  {}\n",
-            now.join("\n  ")
-        ));
+        out.push_str(&format!("\nSince it was saved:\n  {}\n", now.join("\n  ")));
     }
     let earlier = earlier_lines(v);
     if !earlier.is_empty() {
         out.push_str(&format!(
-            "\nBefore it, named in its refs line:\n  {}\n",
+            "\nWhat its refs line names:\n  {}\n",
             earlier.join("\n  ")
         ));
     }
@@ -1057,7 +1075,7 @@ mod tests {
         assert!(out.contains("#48 crag, 2026-06-02\n"), "{out}");
         assert!(
             out.contains(
-                r#"  now: "The entry point is src/index.ts." src/index.ts does not exist."#
+                r#"  reads differently since saved: "The entry point is src/index.ts." src/index.ts does not exist."#
             ),
             "{out}"
         );
@@ -1124,7 +1142,7 @@ mod tests {
             whole_note(&v),
             "#48 crag, decision, saved 2026-06-02, updated 2026-09-30\n\n\
              ````\nConfig lives in settings.toml.\n\n```\ncat settings.toml\n```\n````\n\n\
-             Since it was written:\n  now: \"The port is 8786.\" settings.toml says port = 9000."
+             Since it was saved:\n  reads differently since saved: \"The port is 8786.\" settings.toml says port = 9000."
         );
     }
     #[test]

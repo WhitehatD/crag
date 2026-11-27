@@ -104,7 +104,7 @@ fn client_harness(req: &Value) -> Option<String> {
 }
 
 /// What the server tells a client about itself at `initialize`.
-const INSTRUCTIONS: &str = "crag is the memory every agent on this machine shares: what each session saw, in every folder, and the notes agents saved from it. `recall` before non-trivial work, on any error, and whenever the operator refers to something you do not see: it searches every project's notes and everything seen, nearest folder first. `save` a decision, a conclusion or a preference, ending in its refs line. What crag delivers is dated, never a verdict: `later:` says a later note declared a relation to this one; `now:` says what git did to a file the note declared, since it was saved.";
+const INSTRUCTIONS: &str = "crag is the memory every agent on this machine shares: what each session saw, in every folder, and the notes agents saved from it. `recall` before non-trivial work, on any error, and whenever the operator refers to something you do not see: it searches every project's notes and everything seen, nearest folder first. `save` a decision, a conclusion or a preference, ending in its refs line. What crag delivers is dated, never a verdict. Under a note: `replaces #N, which said:` quotes the old value it replaced; `replaced by #N` means a newer note replaced it; `git since saved:` says what git did to a file it declared; `reads differently since saved:` says a statement in it no longer matches its source.";
 
 fn initialize() -> Value {
     json!({
@@ -138,7 +138,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "recall",
-            "description": "Search memory: every project's notes, nearest first, and everything sessions saw (prompts, files, commands, outputs) in every folder. Write the query with the names in play: people, files, projects, numbers. Each note comes dated; a line with `now:` reads differently since. `source_id` opens one note whole. Replies in plain text.",
+            "description": "Search memory: every project's notes, nearest first, and everything sessions saw (prompts, files, commands, outputs) in every folder. Write the query with the names in play: people, files, projects, numbers. Each note comes dated, with lines under it saying what replaced it, what it replaced and what changed since it was saved. `source_id` opens one note whole. Replies in plain text.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
