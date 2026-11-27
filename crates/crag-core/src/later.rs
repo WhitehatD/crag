@@ -89,6 +89,55 @@ pub fn later(conn: &Connection, id: i64, limit: usize) -> Result<Vec<Later>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Record that note `id` was found close by meaning to each of `near` at save.
+pub fn record_near(conn: &Connection, id: i64, near: &[(i64, f32)]) -> Result<()> {
+    let mut put = conn.prepare(
+        "INSERT OR IGNORE INTO note_near (note_id, near_id, similarity) VALUES (?1, ?2, ?3)",
+    )?;
+    for (n, s) in near {
+        put.execute(params![id, n, *s as f64])?;
+    }
+    Ok(())
+}
+
+/// The notes found close to `id` at save, either way, with no relation
+/// declared between the two: a dated retrieval fact, the relation left to
+/// the reader. Relation `close`; story windowed on `query`; newest first.
+pub fn close(
+    conn: &Connection,
+    id: i64,
+    limit: usize,
+    chars: usize,
+    query: Option<&str>,
+) -> Result<Vec<Earlier>> {
+    let mut stmt = conn.prepare(
+        "SELECT i.id, i.created_at, i.content FROM (
+             SELECT near_id AS other FROM note_near WHERE note_id = ?1
+             UNION SELECT note_id FROM note_near WHERE near_id = ?1
+         ) n JOIN insights i ON i.id = n.other
+          WHERE NOT EXISTS (SELECT 1 FROM note_refs r
+                             WHERE (r.note_id = ?1 AND r.ref_id = n.other)
+                                OR (r.note_id = n.other AND r.ref_id = ?1))
+          ORDER BY i.created_at DESC
+          LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![id, limit as i64], |r| {
+        let content: String = r.get(2)?;
+        let body: String = content
+            .lines()
+            .filter(|l| crate::refs::body_of(l).is_none())
+            .collect::<Vec<_>>()
+            .join(" ");
+        Ok(Earlier {
+            id: r.get(0)?,
+            saved: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            relation: "close".into(),
+            story: window(&body, query, chars),
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// A note this one's refs line named, with how it opens, verbatim.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Earlier {

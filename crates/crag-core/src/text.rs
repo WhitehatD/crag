@@ -262,6 +262,7 @@ fn hit_block(hit: &Value) -> String {
 pub fn names(relation: &str) -> &'static str {
     match relation {
         "supersedes" => "replaces",
+        "close" => "close, no relation declared:",
         "builds on" => "builds on",
         _ => "points to",
     }
@@ -285,6 +286,7 @@ pub fn earlier_lines(hit: &Value) -> Vec<String> {
         .as_array()
         .into_iter()
         .flatten()
+        .chain(hit["close"].as_array().into_iter().flatten())
         .map(|e| {
             let id = n(e, "id").unwrap_or_default();
             let date = crate::clock::date(s(e, "saved")).to_string();

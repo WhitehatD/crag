@@ -101,7 +101,23 @@ const MIGRATIONS: &[Migration] = &[
     (45, "nothing_read_from_words", nothing_read_from_words),
     (46, "notes_carry_no_checks", notes_carry_no_checks),
     (47, "edges_are_records", edges_are_records),
+    (48, "open_pairs", open_pairs),
 ];
+
+/// Notes found close by meaning at save with no relation declared: shown
+/// together at read time until an agent declares one ([`crate::later::close`]).
+fn open_pairs(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS note_near (
+             note_id INTEGER NOT NULL,
+             near_id INTEGER NOT NULL,
+             similarity REAL NOT NULL,
+             PRIMARY KEY (note_id, near_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_note_near_near ON note_near (near_id, note_id);",
+    )?;
+    Ok(())
+}
 
 /// An edge declared at save carries when it was declared, so it is told
 /// apart from one derived from a note's text and is never derived away.

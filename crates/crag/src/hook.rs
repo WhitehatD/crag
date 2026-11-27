@@ -1250,7 +1250,7 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
         }
         // What it replaced or stands on, in those notes' own words: the
         // old value is never dropped, it is said under the new one.
-        for e in &h.earlier {
+        for e in h.earlier.iter().chain(&h.close) {
             let tense = if e.relation == "supersedes" {
                 "said"
             } else {
@@ -1363,6 +1363,9 @@ struct Hit {
     /// The notes this one's refs line named, in their own words.
     #[serde(default)]
     earlier: Vec<EarlierNote>,
+    /// Notes close to this one at save with no relation declared.
+    #[serde(default)]
+    close: Vec<EarlierNote>,
 }
 
 /// A note a delivered one named in its refs line, as recall hands it over.
