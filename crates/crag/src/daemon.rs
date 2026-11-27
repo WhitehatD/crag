@@ -881,11 +881,13 @@ struct SaveIn {
 /// How close by meaning an existing note must be to a new one for the save
 /// to ask the agent to declare a relation to it: below what nearly every
 /// declared replacement measured on the live ledger (0.82 at the tenth
-/// percentile), above what most unrelated notes of one project reach.
-const CLOSE: f32 = 0.84;
+/// percentile; a reworded rule measured 0.80), above what most unrelated
+/// notes of one project reach (0.73 at the ninetieth).
+const CLOSE: f32 = 0.78;
 
-/// At most this many close notes are named in one refusal.
-const CLOSE_NAMED: usize = 5;
+/// Only the new note's nearest this many, declared ones included, must be
+/// declared: one refusal at most, however crowded its neighbourhood.
+const CLOSE_NAMED: usize = 3;
 
 fn default_type() -> String {
     "decision".into()
@@ -1330,32 +1332,33 @@ fn close_unnamed(
     v: &[f32],
     named: &[crag_core::refs::Ref],
 ) -> Vec<String> {
+    let live = |id: i64| {
+        conn.query_row(
+            "SELECT created_at, content FROM insights
+              WHERE id = ?1 AND origin = 'ledger' AND status = 'active'
+                AND superseded_by IS NULL",
+            [id],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+        )
+        .ok()
+    };
     sem.near(v, 50, CLOSE)
         .into_iter()
-        .filter(|(id, _)| !named.iter().any(|r| r.id == *id))
-        .filter_map(|(id, _)| {
-            conn.query_row(
-                "SELECT created_at, content FROM insights
-                  WHERE id = ?1 AND origin = 'ledger' AND status = 'active'
-                    AND superseded_by IS NULL",
-                [id],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
-            )
-            .ok()
-            .map(|(saved, content)| {
-                let body: String = content
-                    .lines()
-                    .filter(|l| crag_core::refs::body_of(l).is_none())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                format!(
-                    "#{id} ({}) {}",
-                    crag_core::clock::date(saved.as_deref().unwrap_or_default()),
-                    crag_core::verdict::quote(&crag_core::later::window(&body, None, 200))
-                )
-            })
-        })
+        .filter_map(|(id, _)| live(id).map(|row| (id, row)))
         .take(CLOSE_NAMED)
+        .filter(|(id, _)| !named.iter().any(|r| r.id == *id))
+        .map(|(id, (saved, content))| {
+            let body: String = content
+                .lines()
+                .filter(|l| crag_core::refs::body_of(l).is_none())
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "#{id} ({}) {}",
+                crag_core::clock::date(saved.as_deref().unwrap_or_default()),
+                crag_core::verdict::quote(&crag_core::later::window(&body, None, 200))
+            )
+        })
         .collect()
 }
 
