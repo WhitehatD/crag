@@ -110,6 +110,11 @@ pub fn close(
     chars: usize,
     query: Option<&str>,
 ) -> Result<Vec<Earlier>> {
+    let at: String = conn
+        .query_row("SELECT created_at FROM insights WHERE id = ?1", [id], |r| {
+            r.get::<_, Option<String>>(0)
+        })?
+        .unwrap_or_default();
     let mut stmt = conn.prepare(
         "SELECT i.id, i.created_at, i.content FROM (
              SELECT near_id AS other FROM note_near WHERE note_id = ?1
@@ -131,7 +136,13 @@ pub fn close(
         Ok(Earlier {
             id: r.get(0)?,
             saved: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-            relation: "close".into(),
+            // Which side of the note it was saved on: the reader weighs a
+            // later value against an earlier one by this, never by crag.
+            relation: if r.get::<_, Option<String>>(1)?.unwrap_or_default() > at {
+                "close_later".into()
+            } else {
+                "close_earlier".into()
+            },
             story: window(&body, query, chars),
         })
     })?;
