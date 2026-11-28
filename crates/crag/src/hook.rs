@@ -621,6 +621,9 @@ fn try_run(
             String::new()
         }
         Event::PreTool => before_acting(&incoming, daemon_url),
+        // The reply is recorded above. A turn's end reads JSON on stdout in
+        // Codex, plain text invalid there, so an empty object says nothing.
+        Event::Reply => return Ok("{}".to_string()),
     };
 
     Ok(harness::render_context(harness, event, &context))
@@ -973,6 +976,12 @@ fn prompt(
     // opened. The working set is that evidence, and it is a fact the harness
     // reported rather than a guess about what might matter.
     let names = recall_projects(&conn, here)?;
+    // A prompt answers the agent's last reply ("yes do it", "why"), so it is
+    // searched with that reply: measured on 235 replayed real prompts, the
+    // note the agent then opened was in the top 8 for 32% against 22% for
+    // the prompt alone (study/replay).
+    let asked = with_last_reply(&conn, here, query);
+    let query = asked.as_str();
 
     // THROUGH THE DAEMON, always: the daemon is the only writer and
     // refresh-on-delivery is a write. It reads each delivered note's local
@@ -995,7 +1004,7 @@ fn prompt(
     // prompt is never filled with notes from somewhere it is not working.
     let mut hits: Vec<Hit> = Vec::new();
     let mut elsewhere = 0;
-    for hit in batch.into_iter().filter(worth_delivering) {
+    for hit in batch {
         if hits.iter().any(|h| h.id == hit.id) {
             continue;
         }
@@ -1242,20 +1251,32 @@ Whole notes: {}
     out
 }
 
-/// The least coverage an unasked-for note needs to be put in front of the
-/// agent: roughly a third of the prompt's terms.
-const PROMPT_MIN_COVERAGE: f64 = 0.34;
+/// The most characters of the agent's last reply a prompt is searched with:
+/// its end, where the question it asked or the result it gave is.
+const REPLY_CHARS: usize = 800;
 
-/// Whether a recalled note clears the floor for unattended delivery.
-///
-/// Every user turn triggers a recall the user never asked for, so a weak hit
-/// here is noise in front of the model rather than an answer. The floor
-/// belongs to this delivery alone: an explicit recall returns everything it
-/// ranked. A note must cover at least [`PROMPT_MIN_COVERAGE`] of the prompt's
-/// terms and, when the prompt has two or more terms, share at least two.
-fn worth_delivering(hit: &Hit) -> bool {
-    let r = &hit.relevance;
-    r.score >= PROMPT_MIN_COVERAGE && (r.terms < 2 || r.matched >= 2)
+/// `prompt`, then the end of the last reply this session's agent gave, when
+/// one was recorded.
+fn with_last_reply(conn: &rusqlite::Connection, here: &Standing, prompt: &str) -> String {
+    if !here.identified() {
+        return prompt.to_string();
+    }
+    let reply: Option<String> = conn
+        .query_row(
+            "SELECT text FROM observations WHERE session_id = ?1 AND seen = 'reply'
+              ORDER BY id DESC LIMIT 1",
+            [&here.session_id],
+            |r| r.get(0),
+        )
+        .ok();
+    match reply.filter(|r| !r.trim().is_empty()) {
+        Some(r) => {
+            let n = r.chars().count();
+            let tail: String = r.chars().skip(n.saturating_sub(REPLY_CHARS)).collect();
+            format!("{prompt}\n{tail}")
+        }
+        None => prompt.to_string(),
+    }
 }
 
 /// One note as the daemon's recall delivers it.
@@ -1331,16 +1352,9 @@ struct LaterNote {
     relation: String,
 }
 
-/// How much of the prompt a note covers, by words, and where recall ranked
-/// it.
+/// Where recall ranked a note.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 struct Relevance {
-    #[serde(default)]
-    score: f64,
-    #[serde(default)]
-    matched: usize,
-    #[serde(default)]
-    terms: usize,
     /// Recall's order across projects: its score with its demotions.
     #[serde(default)]
     rank: f64,
@@ -1561,6 +1575,7 @@ fn observation_of(
         // recorded after it.
         Event::PreTool => return None,
         Event::Prompt => (Seen::Message, None, None, incoming.prompt.clone()?),
+        Event::Reply => (Seen::Reply, None, None, incoming.reply.clone()?),
         Event::PostTool => {
             let tool = incoming.tool.clone()?;
             if tool.starts_with(CRAG_TOOL_PREFIX) {
@@ -1647,7 +1662,7 @@ fn understood(event: Event, incoming: &harness::Incoming) -> bool {
     match event {
         // Everything begins with knowing where we are — a payload without it
         // cannot be resolved to a repository, so nothing downstream can run.
-        Event::Prompt => incoming.cwd.is_some(),
+        Event::Prompt | Event::Reply => incoming.cwd.is_some(),
         // The one event that exists to report a call must name the tool it
         // reports. What the call carried besides is not part of the bar: a
         // Grep has no path and no command, and was read in full.
@@ -1853,67 +1868,32 @@ mod tests {
         }
     }
 
-    fn delivered(matched: usize, terms: usize) -> Hit {
-        Hit {
-            id: 1,
-            relevance: Relevance {
-                score: matched as f64 / terms as f64,
-                matched,
-                terms,
-                rank: 1.0,
-            },
-            ..Hit::default()
-        }
-    }
-
     #[test]
-    fn a_prompt_sharing_one_word_with_a_note_does_not_deliver_it() {
-        assert!(!worth_delivering(&delivered(1, 2)), "half, but one word");
-        assert!(!worth_delivering(&delivered(1, 12)));
-    }
-
-    #[test]
-    fn a_prompt_covered_by_under_a_third_does_not_deliver_it() {
-        assert!(!worth_delivering(&delivered(2, 7)));
-        assert!(!worth_delivering(&delivered(3, 10)));
-    }
-
-    #[test]
-    fn a_prompt_covered_by_a_third_and_two_words_delivers_it() {
-        assert!(worth_delivering(&delivered(2, 2)));
-        assert!(worth_delivering(&delivered(2, 5)));
-        assert!(worth_delivering(&delivered(3, 3)));
-    }
-
-    #[test]
-    fn a_one_word_prompt_delivers_the_note_that_has_the_word() {
-        assert!(worth_delivering(&delivered(1, 1)));
-    }
-
-    #[test]
-    fn the_floor_is_applied_to_hits_from_the_local_ledger() {
-        let dir = std::env::temp_dir().join(format!("crag-hook-floor-{}", std::process::id()));
+    fn a_prompt_is_searched_with_the_reply_it_answers() {
+        let dir = std::env::temp_dir().join(format!("crag-hook-reply-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let conn = rusqlite::Connection::open(dir.join("engine.db")).unwrap();
         crag_core::store::schema::ensure(&conn).unwrap();
-        crag_core::save_note(
-            &conn,
-            "The daemon binds loopback port 8786.",
-            None,
-            "decision",
-            None,
-            None,
-        )
-        .unwrap();
-        let score = |q: &str| {
-            let h = crag_core::recall(&conn, q, &crag_core::Scope::All, 3)
-                .unwrap()
-                .remove(0);
-            worth_delivering(&delivered(h.matched, h.terms))
+        let here = standing_for("p");
+        assert_eq!(with_last_reply(&conn, &here, "yes do it"), "yes do it");
+        let said = |text: &str| {
+            conn.execute(
+                "INSERT INTO observations (seen_at, folder, session_id, seen, text)
+                 VALUES ('2026-11-28T00:00:00Z', '/r', ?1, 'reply', ?2)",
+                rusqlite::params![here.session_id, text],
+            )
+            .unwrap();
         };
-        assert!(!score("lets refactor the daemon onboarding copy"));
-        assert!(score("which port does the daemon bind"));
+        said("first answer");
+        said("Shall I rotate the deploy key?");
+        assert_eq!(
+            with_last_reply(&conn, &here, "yes do it"),
+            "yes do it
+Shall I rotate the deploy key?"
+        );
+        let other = Standing { session_id: "other".into(), ..standing_for("p") };
+        assert_eq!(with_last_reply(&conn, &other, "yes"), "yes");
     }
 
     /// A loopback URL nothing listens on: bound, then released, so a connect

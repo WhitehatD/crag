@@ -37,6 +37,8 @@ pub enum Seen {
     Message,
     /// A tool returned it.
     Tool,
+    /// The agent answered it, at the end of its turn.
+    Reply,
 }
 
 impl Seen {
@@ -44,6 +46,7 @@ impl Seen {
         match self {
             Seen::Message => "message",
             Seen::Tool => "tool",
+            Seen::Reply => "reply",
         }
     }
 }

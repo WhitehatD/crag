@@ -109,7 +109,7 @@ pub struct Dialect {
     /// What this harness calls each of crag's two moments, in [`Event::ALL`]
     /// order. `None` where a harness has no equivalent: an absence crag
     /// records rather than papers over.
-    pub event_keys: [Option<&'static str>; 3],
+    pub event_keys: [Option<&'static str>; 4],
     /// How stdout is read at a prompt and after a tool.
     pub reply_at_prompt: Reply,
     pub reply_after_tool: Reply,
@@ -129,7 +129,7 @@ pub struct Dialect {
     /// hook's own request to the daemon waits two thirds of it
     /// ([`Event::wait_for`]), so a slow daemon is a failure line the agent
     /// reads, never a hook the harness killed mid-sentence.
-    pub timeouts: [u64; 3],
+    pub timeouts: [u64; 4],
     /// Whether the entry's `timeout` is written in milliseconds rather than
     /// seconds. Gemini CLI reads milliseconds; a `5` there kills the hook
     /// after five of them.
@@ -160,6 +160,8 @@ pub struct Dialect {
     /// first string element.
     pub touched_at: &'static [&'static str],
     pub prompt_at: &'static [&'static str],
+    /// Where the agent's last answer rides when its turn ends.
+    pub reply_at: &'static [&'static str],
     pub tool_at: &'static [&'static str],
     /// Where an MCP tool call's own `project` argument rides, if this
     /// harness's payload carries one. An MCP call touches no file — `crag
@@ -243,12 +245,13 @@ impl Harness {
                     Some("UserPromptSubmit"),
                     Some("PostToolUse"),
                     Some("PreToolUse"),
+                    Some("Stop"),
                 ],
                 reply_at_prompt: Reply::Text,
                 reply_after_tool: Reply::HookSpecificOutput,
                 prompt_context: true,
                 tool_context: true,
-                timeouts: [8, 5, 3],
+                timeouts: [8, 5, 3, 3],
                 timeout_ms: false,
                 named_in_command: false,
                 failure_key: Some("PostToolUseFailure"),
@@ -257,6 +260,7 @@ impl Harness {
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path"],
                 prompt_at: &["prompt"],
+                reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 // An MCP tool call's arguments ride in `tool_input` exactly
                 // like a file-editing tool's do — `mcp__crag__recall` etc.
@@ -289,12 +293,13 @@ impl Harness {
                 shape: Shape::Matcher,
                 // Both names are Claude Code's, checked against OpenAI's hook
                 // docs (learn.chatgpt.com/docs/hooks, read 2026-10-01).
-                // Codex's per-turn `Stop` is a different moment and is not
-                // mapped.
+                // Its per-turn `Stop` carries `last_assistant_message`
+                // (learn.chatgpt.com/docs/hooks, read 2026-11-28).
                 event_keys: [
                     Some("UserPromptSubmit"),
                     Some("PostToolUse"),
                     Some("PreToolUse"),
+                    Some("Stop"),
                 ],
                 reply_at_prompt: Reply::Text,
                 // Codex ignores plain stdout after a tool; the envelope's
@@ -302,7 +307,7 @@ impl Harness {
                 reply_after_tool: Reply::HookSpecificOutput,
                 prompt_context: true,
                 tool_context: true,
-                timeouts: [8, 5, 3],
+                timeouts: [8, 5, 3, 3],
                 timeout_ms: false,
                 named_in_command: false,
                 failure_key: None,
@@ -316,6 +321,7 @@ impl Harness {
                 // that names its file in a field.
                 touched_at: &["tool_input.file_path"],
                 prompt_at: &["prompt"],
+                reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 // An MCP call's arguments ride in `tool_input` like every
                 // other tool's, so a `project` argument is one level deep.
@@ -348,6 +354,7 @@ impl Harness {
                     // exactly and only what the working set needs.
                     Some("afterFileEdit"),
                     None,
+                    None,
                 ],
                 reply_at_prompt: Reply::ContinueObject,
                 reply_after_tool: Reply::ContinueObject,
@@ -357,7 +364,7 @@ impl Harness {
                 prompt_context: false,
                 // afterFileEdit has no output that reaches the model.
                 tool_context: false,
-                timeouts: [8, 5, 3],
+                timeouts: [8, 5, 3, 3],
                 timeout_ms: false,
                 named_in_command: false,
                 failure_key: None,
@@ -368,6 +375,7 @@ impl Harness {
                 cwd_at: &["cwd", "workspace_roots"],
                 touched_at: &["file_path"],
                 prompt_at: &["prompt"],
+                reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 project_at: &[],
                 // afterFileEdit reports edits alone — never shell calls or
@@ -395,14 +403,14 @@ impl Harness {
                 mcp_key: &["mcp_servers", "crag"],
                 mcp_type: None,
                 shape: Shape::Matcher,
-                event_keys: [Some("UserPromptSubmit"), Some("PostToolUse"), None],
+                event_keys: [Some("UserPromptSubmit"), Some("PostToolUse"), None, None],
                 reply_at_prompt: Reply::HookSpecificOutput,
                 reply_after_tool: Reply::HookSpecificOutput,
                 // A prompt hook's reply is read for `decision` and `reason`
                 // alone: `additionalContext` there is discarded.
                 prompt_context: false,
                 tool_context: true,
-                timeouts: [8, 5, 3],
+                timeouts: [8, 5, 3, 3],
                 timeout_ms: false,
                 named_in_command: false,
                 // camelCase, with a snake_case copy of most fields for
@@ -414,6 +422,7 @@ impl Harness {
                 // `search_replace` and `write` both name `file_path`.
                 touched_at: &["toolInput.file_path"],
                 prompt_at: &["prompt"],
+                reply_at: &["last_assistant_message"],
                 tool_at: &["toolName", "tool_name"],
                 // An MCP call goes through a dispatcher whose arguments sit
                 // one level below `toolInput`, deeper than `at` reads.
@@ -438,7 +447,7 @@ impl Harness {
                 mcp_key: &["mcpServers", "crag"],
                 mcp_type: Some("local"),
                 shape: Shape::Flat,
-                event_keys: [Some("userPromptSubmitted"), Some("postToolUse"), None],
+                event_keys: [Some("userPromptSubmitted"), Some("postToolUse"), None, None],
                 reply_at_prompt: Reply::AdditionalContext,
                 reply_after_tool: Reply::AdditionalContext,
                 // "Command and HTTP config-file userPromptSubmitted hooks
@@ -446,7 +455,7 @@ impl Harness {
                 prompt_context: false,
                 tool_context: true,
                 // `timeout` is documented as an alias of `timeoutSec`.
-                timeouts: [8, 5, 3],
+                timeouts: [8, 5, 3, 3],
                 timeout_ms: false,
                 // The prompt payload is `sessionId`, `timestamp`, `cwd` and
                 // `prompt`: nothing Grok does not send too.
@@ -460,6 +469,7 @@ impl Harness {
                 // reads either.
                 touched_at: &["toolArgs.path"],
                 prompt_at: &["prompt"],
+                reply_at: &["last_assistant_message"],
                 tool_at: &["toolName"],
                 project_at: &["toolArgs.project"],
                 // An `apply_patch` call's `toolArgs` is the patch text itself.
@@ -483,14 +493,14 @@ impl Harness {
                 mcp_key: &["mcpServers", "crag"],
                 mcp_type: None,
                 shape: Shape::Matcher,
-                event_keys: [Some("BeforeAgent"), Some("AfterTool"), None],
+                event_keys: [Some("BeforeAgent"), Some("AfterTool"), None, None],
                 // stdout must be one JSON object or nothing: plain text is
                 // shown to the user as a system message.
                 reply_at_prompt: Reply::HookSpecificOutput,
                 reply_after_tool: Reply::HookSpecificOutput,
                 prompt_context: true,
                 tool_context: true,
-                timeouts: [8, 5, 3],
+                timeouts: [8, 5, 3, 3],
                 timeout_ms: true,
                 // Claude Code's field names, every one of them.
                 named_in_command: true,
@@ -501,6 +511,7 @@ impl Harness {
                 // `write_file`, `replace` and `read_file` all name `file_path`.
                 touched_at: &["tool_input.file_path"],
                 prompt_at: &["prompt"],
+                reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name"],
                 project_at: &["tool_input.project"],
                 command_at: &["tool_input.command"],
@@ -559,18 +570,22 @@ pub enum Event {
     /// Before a tool runs: re-read what the memories the call names were
     /// based on, and say before the action what reads differently.
     PreTool,
+    /// The agent finished its turn: what it answered is recorded, so the
+    /// next prompt is searched with the reply it answers.
+    Reply,
 }
 
 impl Event {
     /// In declaration order, which is also the order `Dialect::event_keys` is
     /// indexed by. The two must not drift, and a test pins them together.
-    pub const ALL: [Event; 3] = [Event::Prompt, Event::PostTool, Event::PreTool];
+    pub const ALL: [Event; 4] = [Event::Prompt, Event::PostTool, Event::PreTool, Event::Reply];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Event::Prompt => "prompt",
             Event::PostTool => "post-tool",
             Event::PreTool => "pre-tool",
+            Event::Reply => "reply",
         }
     }
 
@@ -609,7 +624,7 @@ impl Event {
     pub fn keys_for(self, harness: Harness) -> Vec<&'static str> {
         let failure = match self {
             Event::PostTool => harness.dialect().failure_key,
-            Event::Prompt | Event::PreTool => None,
+            Event::Prompt | Event::PreTool | Event::Reply => None,
         };
         self.key_for(harness).into_iter().chain(failure).collect()
     }
@@ -623,6 +638,8 @@ pub struct Incoming {
     /// and it is what the project is resolved from.
     pub cwd: Option<PathBuf>,
     pub prompt: Option<String>,
+    /// What the agent answered, when its turn ended.
+    pub reply: Option<String>,
     /// Absolute paths the agent just touched.
     pub touched: Vec<PathBuf>,
     pub tool: Option<String>,
@@ -778,6 +795,7 @@ pub fn normalize(harness: Harness, v: &Value) -> Incoming {
         session_id: first(v, d.session_id_at),
         cwd,
         prompt: first(v, d.prompt_at),
+        reply: first(v, d.reply_at),
         touched,
         tool,
         project: first(v, d.project_at),
@@ -891,7 +909,7 @@ pub fn render_context(harness: Harness, event: Event, context: &str) -> String {
     let d = harness.dialect();
     let reply = match event {
         Event::Prompt => d.reply_at_prompt,
-        Event::PostTool | Event::PreTool => d.reply_after_tool,
+        Event::PostTool | Event::PreTool | Event::Reply => d.reply_after_tool,
     };
     match reply {
         // Plain text on stdout, appended as context. The JSON envelope is only
@@ -1622,7 +1640,9 @@ mod tests {
                 // rather than silently accepts.
                 // Before a tool runs is declared only where the harness
                 // documents a pre-tool hook whose reply reaches the model.
-                let deliberate = e == Event::PreTool
+                // A turn's end is declared where its payload carries the
+                // agent's last answer: Claude Code's and Codex's `Stop`.
+                let deliberate = matches!(e, Event::PreTool | Event::Reply)
                     && matches!(
                         h,
                         Harness::Cursor
@@ -1802,7 +1822,7 @@ mod tests {
                 let out = render_context(h, e, "hello");
                 let reply = match e {
                     Event::Prompt => d.reply_at_prompt,
-                    Event::PostTool | Event::PreTool => d.reply_after_tool,
+                    Event::PostTool | Event::PreTool | Event::Reply => d.reply_after_tool,
                 };
                 match reply {
                     Reply::Text => assert_eq!(out, "hello", "{} {}", d.name, e.as_str()),
@@ -2162,7 +2182,7 @@ mod tests {
                     * match e {
                         Event::Prompt => 8,
                         Event::PostTool => 5,
-                        Event::PreTool => 3,
+                        Event::PreTool | Event::Reply => 3,
                     };
                 assert_eq!(hook["timeout"], want, "{} {key}", h.name());
                 assert!(e.wait_for(h).as_secs() < want, "{} {key}", h.name());
@@ -2254,7 +2274,7 @@ mod tests {
     #[test]
     fn a_moment_the_dialect_no_longer_declares_is_cleaned_up_on_reinstall() {
         // The shape this guards: a crag entry sitting under a key the
-        // Dialect does not declare — here Codex's per-turn `Stop`, which
+        // Dialect does not declare — here Codex's `SessionEnd`, which
         // crag has never mapped a moment to. install() only ever touched
         // keys it was about to write to, so a Dialect narrowing its own
         // event_keys left such an entry installed forever with nothing to
@@ -2266,7 +2286,7 @@ mod tests {
             &cfg,
             json!({
                 "hooks": {
-                    "Stop": [
+                    "SessionEnd": [
                         { "hooks": [{ "type": "command", "command": "/bin/crag hook session-end" }] }
                     ]
                 }
@@ -2283,7 +2303,7 @@ mod tests {
 
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert!(
-            v["hooks"].get("Stop").is_none(),
+            v["hooks"].get("SessionEnd").is_none(),
             "a key with nothing left under it is dropped, not left as an empty array"
         );
         assert!(
@@ -2691,8 +2711,8 @@ inherit = "core"
         let failure = &v["hooks"]["PostToolUseFailure"][0];
         assert_eq!(failure["matcher"], "*", "{v}");
         assert_eq!(failure["hooks"][0]["command"], "/bin/crag hook post-tool");
-        // prompt, post-tool, its failure event, and pre-tool.
-        assert_eq!(uninstall(Harness::ClaudeCode, &home).unwrap(), 4);
+        // prompt, post-tool, its failure event, pre-tool and the turn's end.
+        assert_eq!(uninstall(Harness::ClaudeCode, &home).unwrap(), 5);
 
         // The documented payload: the call, and an `error` beside it.
         let failed = json!({
