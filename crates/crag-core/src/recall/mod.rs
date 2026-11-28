@@ -7,6 +7,7 @@
 
 pub mod embed;
 pub mod markup;
+pub mod sentences;
 
 use crate::store::stamp::utcnow_iso;
 use anyhow::{bail, Result};

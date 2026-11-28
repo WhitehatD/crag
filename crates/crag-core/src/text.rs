@@ -133,6 +133,9 @@ fn hit_block(hit: &Value) -> String {
         "#{id} {project}{saved}{replaced}
 "
     );
+    if let Some(h) = hit["headline"].as_str().filter(|h| !h.trim().is_empty()) {
+        out.push_str(&format!("  headline: {}\n", crate::words::one_line(h)));
+    }
     let story = s(hit, "story");
     if !story.trim().is_empty() {
         let chars = n(hit, "chars").unwrap_or(story.chars().count() as i64);
@@ -269,7 +272,15 @@ pub fn whole_note(v: &Value) -> String {
     }
     let story = s(v, "story");
     let fence = fence(story);
-    let mut out = format!("{header}\n\n{fence}\n{}\n{fence}\n", story.trim_end());
+    let headline = v["headline"]
+        .as_str()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| format!("headline: {}\n\n", crate::words::one_line(h)))
+        .unwrap_or_default();
+    let mut out = format!(
+        "{header}\n\n{headline}{fence}\n{}\n{fence}\n",
+        story.trim_end()
+    );
     // Only what reads differently now: crag never says whether a note is
     // right, and a source that reads the same needs no line.
     let mut now: Vec<String> = later_lines(v);

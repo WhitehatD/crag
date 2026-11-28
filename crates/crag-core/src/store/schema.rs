@@ -99,7 +99,27 @@ const MIGRATIONS: &[Migration] = &[
     (46, "notes_carry_no_checks", notes_carry_no_checks),
     (47, "edges_are_records", edges_are_records),
     (48, "open_pairs", open_pairs),
+    (49, "headline_and_sentences", headline_and_sentences),
 ];
+
+/// A note's headline, written by the agent that saved it, and its sentences
+/// with a vector each ([`crate::recall::sentences`]).
+fn headline_and_sentences(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "insights", "headline")? {
+        conn.execute_batch("ALTER TABLE insights ADD COLUMN headline TEXT;")?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS note_sentences (
+             note_id INTEGER NOT NULL,
+             idx     INTEGER NOT NULL,
+             start   INTEGER NOT NULL,
+             end     INTEGER NOT NULL,
+             vector  BLOB    NOT NULL,
+             PRIMARY KEY (note_id, idx)
+         );",
+    )?;
+    Ok(())
+}
 
 /// Notes found close by meaning at save with no relation declared: shown
 /// together at read time until an agent declares one ([`crate::later::close`]).
@@ -1317,6 +1337,7 @@ mod tests {
                 "line_reasons",
                 "note_files",
                 "note_refs",
+                "note_sentences",
                 "notes_shown",
                 "notes_shown_in",
                 "observations",

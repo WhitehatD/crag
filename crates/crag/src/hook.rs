@@ -1148,13 +1148,18 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
             .map(|d| format!(", {d}"))
             .unwrap_or_default();
         let project = h.project.as_deref().unwrap_or("no project");
-        out.push_str(&format!(
-            "
-#{} {project}{saved}: {}
-",
-            h.id,
-            crag_core::words::quote(&crag_core::words::one_line(&h.story))
-        ));
+        out.push_str(&format!("\n#{} {project}{saved}", h.id));
+        match h.headline.as_deref().filter(|l| !l.trim().is_empty()) {
+            Some(line) => out.push_str(&format!(
+                ": {}\n  {}\n",
+                crag_core::words::one_line(line),
+                crag_core::words::quote(&crag_core::words::one_line(&h.story))
+            )),
+            None => out.push_str(&format!(
+                ": {}\n",
+                crag_core::words::quote(&crag_core::words::one_line(&h.story))
+            )),
+        }
         // What it replaced or stands on, in those notes' own words: the
         // old value is never dropped, it is said under the new one.
         for e in &h.earlier {
@@ -1248,6 +1253,9 @@ struct Hit {
     /// The date the note was written.
     #[serde(default)]
     saved: Option<String>,
+    /// The one line the saving agent wrote for what the note says.
+    #[serde(default)]
+    headline: Option<String>,
     /// Why the note is historical, when it is.
     #[serde(default)]
     historical: Option<String>,

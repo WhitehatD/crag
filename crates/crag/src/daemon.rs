@@ -487,6 +487,67 @@ async fn semantic_start(app: App, models: PathBuf) {
             started.elapsed().as_secs()
         );
     }
+    sentence_backfill(app, sem).await;
+}
+
+/// Index the sentences of every note saved before sentences were recorded,
+/// a batch at a time, newest first, without holding the writer while the
+/// model runs.
+async fn sentence_backfill(app: App, sem: Arc<Semantic>) {
+    let started = std::time::Instant::now();
+    let mut done = 0usize;
+    loop {
+        let (app2, sem2) = (app.clone(), sem.clone());
+        let step = tokio::task::spawn_blocking(move || -> Result<usize> {
+            let batch = {
+                let store = Store::open_readonly(&app2.db)?;
+                crag_core::recall::sentences::pending(store.conn(), 16)?
+            };
+            if batch.is_empty() {
+                return Ok(0);
+            }
+            let mut rows = Vec::with_capacity(batch.len());
+            for (id, content, headline) in &batch {
+                let flat = crag_core::recall::sentences::flat_body(content);
+                let spans = crag_core::recall::sentences::split(&flat);
+                let vectors = if spans.is_empty() {
+                    Vec::new()
+                } else {
+                    sem2.embed(&crag_core::recall::sentences::texts(
+                        &flat,
+                        headline.as_deref(),
+                        &spans,
+                    ))?
+                };
+                rows.push((*id, spans, vectors));
+            }
+            let conn = app2.write.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, spans, vectors) in &rows {
+                crag_core::recall::sentences::store(&conn, *id, spans, vectors)?;
+            }
+            Ok(batch.len())
+        })
+        .await;
+        match step {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => done += n,
+            Ok(Err(e)) => {
+                eprintln!("crag: sentence backfill stopped after {done}: {e:#}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("crag: sentence backfill stopped after {done}: {e}");
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    if done > 0 {
+        eprintln!(
+            "crag: indexed the sentences of {done} notes in {} s",
+            started.elapsed().as_secs()
+        );
+    }
 }
 
 /// The vector for `text`, computed off the async workers — or `None` when no
@@ -505,6 +566,28 @@ async fn vector_for(app: &App, text: String, query: bool) -> Option<Vec<f32>> {
     .ok()?
     .map_err(|e| eprintln!("crag: embedding failed: {e:#}"))
     .ok()
+}
+
+/// The sentences of `story` and a vector for each, computed off the async
+/// workers, or `None` when no model is loaded.
+async fn sentences_for(
+    app: &App,
+    story: &str,
+    headline: Option<&str>,
+) -> Option<(Vec<(usize, usize)>, Vec<Vec<f32>>)> {
+    let sem = app.semantic.get()?.clone();
+    let flat = crag_core::recall::sentences::flat_body(story);
+    let spans = crag_core::recall::sentences::split(&flat);
+    if spans.is_empty() {
+        return None;
+    }
+    let texts = crag_core::recall::sentences::texts(&flat, headline, &spans);
+    let vectors = tokio::task::spawn_blocking(move || sem.embed(&texts))
+        .await
+        .ok()?
+        .map_err(|e| eprintln!("crag: embedding sentences failed: {e:#}"))
+        .ok()?;
+    Some((spans, vectors))
 }
 
 async fn health(State(app): State<App>) -> impl IntoResponse {
@@ -534,6 +617,11 @@ struct SaveIn {
     /// The story of a new note. Required when `source_id` is absent.
     #[serde(default)]
     story: Option<String>,
+    /// What the note says, in one line the saving agent writes: what was
+    /// decided, approved or found. Delivered first, and every sentence of the
+    /// note is read in its light. Required with `refs`.
+    #[serde(default)]
+    headline: Option<String>,
     /// An existing note to add `checks` to, instead of writing a new one.
     #[serde(default)]
     source_id: Option<i64>,
@@ -555,6 +643,30 @@ struct SaveIn {
     /// An existing note to declare `refs` on, instead of writing a new one.
     #[serde(default)]
     note: Option<i64>,
+}
+
+/// Longest headline a note carries, in characters.
+const HEADLINE_CHARS: usize = 200;
+
+/// Why a headline is refused, or `None`: it is there, one line, not longer
+/// than [`HEADLINE_CHARS`].
+fn headline_refusal(headline: Option<&str>) -> Option<String> {
+    let h = headline.map(str::trim).unwrap_or_default();
+    if h.is_empty() {
+        return Some(
+            "headline is missing: say in one line what this note decides, approves or finds".into(),
+        );
+    }
+    if h.contains('\n') {
+        return Some("headline is one line: no line breaks".into());
+    }
+    if h.chars().count() > HEADLINE_CHARS {
+        return Some(format!(
+            "headline is {} characters; keep it to {HEADLINE_CHARS}: the full account is the story",
+            h.chars().count()
+        ));
+    }
+    None
 }
 
 fn default_type() -> String {
@@ -624,10 +736,24 @@ async fn save(
     // A new note's vector is computed before the write lock is taken, so a
     // slow model never holds up another writer; it is stored under the lock
     // right after the note, and is simply absent if there is no model.
+    let headline = body
+        .headline
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty());
     let vector = match (body.source_id, body.story.as_deref()) {
         (None, Some(story)) => {
-            vector_for(&app, embed::text_of(story, body.tags.as_deref()), false).await
+            let text = embed::text_of(story, body.tags.as_deref());
+            let text = match headline {
+                Some(h) => format!("{h}\n{text}"),
+                None => text,
+            };
+            vector_for(&app, text, false).await
         }
+        _ => None,
+    };
+    let sentence_vectors = match (body.source_id, body.story.as_deref()) {
+        (None, Some(story)) => sentences_for(&app, story, headline).await,
         _ => None,
     };
     let session = session_of(&headers);
@@ -688,6 +814,8 @@ async fn save(
                          repository root as `git status` shows them, or [] for none"
                             .to_string(),
                     )
+                } else if let Some(why) = headline_refusal(body.headline.as_deref()) {
+                    Err(why)
                 } else {
                     crag_core::refs::structured(v)
                 }
@@ -818,6 +946,21 @@ async fn save(
                     };
                     if let Err(e) = crag_core::files::record(&conn, id, &files) {
                         eprintln!("crag: recording note {id}'s files failed: {e:#}");
+                    }
+                    if let Some(h) = headline {
+                        if let Err(e) = conn.execute(
+                            "UPDATE insights SET headline = ?1 WHERE id = ?2",
+                            rusqlite::params![h, id],
+                        ) {
+                            eprintln!("crag: recording note {id}'s headline failed: {e:#}");
+                        }
+                    }
+                    if let Some((spans, vectors)) = sentence_vectors {
+                        if let Err(e) =
+                            crag_core::recall::sentences::store(&conn, id, &spans, &vectors)
+                        {
+                            eprintln!("crag: storing note {id}'s sentences failed: {e:#}");
+                        }
                     }
                     if let (Some(v), Some(sem)) = (vector, app.semantic.get()) {
                         match embed::store(&conn, id, sem.model(), &v) {
@@ -1055,7 +1198,7 @@ fn search(
 
     let mut out: Vec<(f64, serde_json::Value)> = Vec::with_capacity(hits.len());
     for h in hits {
-        let (mut hit, rank) = hit_json(h, query);
+        let (mut hit, rank) = hit_json(h, query, store.conn(), query_vector.as_deref());
         let here = near.is_empty()
             || h.project
                 .as_deref()
@@ -1205,7 +1348,12 @@ const RELATIONS_PER_HIT: usize = 2;
 /// `recall(source_id=N)` returns. The second value is its rank: the hit's
 /// score, halved for being dated or superseded, and again when none of its
 /// statements holds.
-fn hit_json(h: &crag_core::Hit, query: &str) -> (serde_json::Value, f64) {
+fn hit_json(
+    h: &crag_core::Hit,
+    query: &str,
+    conn: &rusqlite::Connection,
+    query_vector: Option<&[f32]>,
+) -> (serde_json::Value, f64) {
     let historical = historical_of(h);
     // A note is ranked by how well it answers the query, and lower when it
     // was replaced by a newer one.
@@ -1213,14 +1361,23 @@ fn hit_json(h: &crag_core::Hit, query: &str) -> (serde_json::Value, f64) {
         h.fused.unwrap_or(h.score) * crag_core::recall::demotion(false, h.superseded_by_newer);
     // The fragment of the note that carries the query's words, not how it
     // opens: a long note's decision is rarely in its first sentence.
-    let body: String = h
-        .content
-        .lines()
-        .filter(|l| crag_core::refs::body_of(l).is_none())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let story = crag_core::later::window(&body, Some(query), STORY_CHARS);
+    let body = crag_core::recall::sentences::flat_body(&h.content);
+    // The sentence nearest the query by meaning when the note's sentences are
+    // recorded; otherwise the window the query's rare words pick. Either way
+    // it only chooses what to show.
+    let story =
+        match query_vector.and_then(|qv| crag_core::recall::sentences::nearest(conn, h.id, qv)) {
+            Some((s, e)) => crag_core::recall::sentences::window_at(&body, s, e, STORY_CHARS),
+            None => crag_core::later::window(&body, Some(query), STORY_CHARS),
+        };
+    let headline: Option<String> = conn
+        .query_row("SELECT headline FROM insights WHERE id = ?1", [h.id], |r| {
+            r.get(0)
+        })
+        .ok()
+        .flatten();
     let mut hit = serde_json::json!({
+        "headline": headline,
         "id": h.id,
         "project": h.project,
         "type": h.note_type,
@@ -1299,6 +1456,15 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
         crag_core::Origin::Repo => out["path"] = serde_json::json!(source.path),
         crag_core::Origin::Ledger => {
             out["story"] = serde_json::json!(source.text);
+            out["headline"] = serde_json::json!(store
+                .conn()
+                .query_row(
+                    "SELECT headline FROM insights WHERE id = ?1",
+                    [source.id],
+                    |r| r.get::<_, Option<String>>(0)
+                )
+                .ok()
+                .flatten());
             let since: Vec<String> = crag_core::files::of_note(store.conn(), source.id)
                 .unwrap_or_default()
                 .iter()
@@ -2555,24 +2721,24 @@ refs: builds on #{mine}") }),
         // The schema is refused when broken: no files, a refs line in the
         // story, a relation that is not one of the four.
         let story = "the coffee ratio is one tablespoon per six ounces of water";
-        let r = save(serde_json::json!({ "story": story, "refs": [] })).await;
+        let r = save(serde_json::json!({ "story": story, "headline": "h", "refs": [] })).await;
         assert!(
             r["error"].as_str().unwrap().contains("files is missing"),
             "{r}"
         );
         let r = save(
-            serde_json::json!({ "story": format!("{story}\nrefs: none"), "refs": [], "files": [] }),
+            serde_json::json!({ "story": format!("{story}\nrefs: none"), "headline": "h", "refs": [], "files": [] }),
         )
         .await;
         assert!(r["error"].as_str().unwrap().contains("refs line"), "{r}");
-        let r = save(serde_json::json!({ "story": story, "refs": [{"note": 1, "rel": "supersedes"}], "files": [] })).await;
+        let r = save(serde_json::json!({ "story": story, "headline": "h", "refs": [{"note": 1, "rel": "supersedes"}], "files": [] })).await;
         assert!(
             r["error"].as_str().unwrap().contains("not a relation"),
             "{r}"
         );
         // A file git cannot follow is refused; one it can is recorded.
         let r =
-            save(serde_json::json!({ "story": story, "refs": [], "files": ["src/nope.rs"] })).await;
+            save(serde_json::json!({ "story": story, "headline": "h", "refs": [], "files": ["src/nope.rs"] })).await;
         assert!(
             r["error"]
                 .as_str()
@@ -2581,19 +2747,19 @@ refs: builds on #{mine}") }),
             "{r}"
         );
         let old =
-            save(serde_json::json!({ "story": story, "refs": [], "files": ["src/a.rs"] })).await;
+            save(serde_json::json!({ "story": story, "headline": "h", "refs": [], "files": ["src/a.rs"] })).await;
         assert_eq!(old["ok"], true, "{old}");
         let old = old["source_id"].as_i64().unwrap();
 
         let newer = "the coffee ratio is now one tablespoon per eight ounces of water";
         // Declared, it is saved, and the old value is quoted under it.
-        let r = save(serde_json::json!({ "story": "the coffee ratio is now eight ounces per tablespoon of water", "refs": [{"note": old, "rel": "replaces"}], "files": [] })).await;
+        let r = save(serde_json::json!({ "story": "the coffee ratio is now eight ounces per tablespoon of water", "headline": "h", "refs": [{"note": old, "rel": "replaces"}], "files": [] })).await;
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(r["superseded"], old, "{r}");
         // unrelated is recorded and never delivered as a relation.
         let third = "the coffee ratio for cold brew is one tablespoon per eight ounces of water";
         let new = r["source_id"].as_i64().unwrap();
-        let r = save(serde_json::json!({ "story": third, "refs": [{"note": new, "rel": "unrelated"}], "files": [] })).await;
+        let r = save(serde_json::json!({ "story": third, "headline": "h", "refs": [{"note": new, "rel": "unrelated"}], "files": [] })).await;
         assert_eq!(r["ok"], true, "{r}");
         let conn = rusqlite::Connection::open(&db).unwrap();
         let declared: i64 = conn
@@ -2625,25 +2791,26 @@ refs: builds on #{mine}") }),
         let save = |body| save_in(&app, &repo, body);
         let id = |r: &serde_json::Value| r["source_id"].as_i64().unwrap();
         let old = id(&save(
-            serde_json::json!({ "story": "the deadline is 3 Dec", "refs": [], "files": [] }),
+            serde_json::json!({ "story": "the deadline is 3 Dec", "headline": "h", "refs": [], "files": [] }),
         )
         .await);
         let new = id(&save(
-            serde_json::json!({ "story": "the deadline is 7 Dec", "refs": [], "files": [] }),
+            serde_json::json!({ "story": "the deadline is 7 Dec", "headline": "h", "refs": [], "files": [] }),
         )
         .await);
         // Story and files are refused alongside a note; a note must exist.
-        let r = save(serde_json::json!({ "note": new, "story": "x", "refs": [] })).await;
+        let r = save(serde_json::json!({ "note": new, "story": "x", "headline": "h", "refs": [] }))
+            .await;
         assert_eq!(r["ok"], false, "{r}");
         let r =
-            save(serde_json::json!({ "note": 9999, "refs": [{"note": old, "rel": "replaces"}] }))
+            save(serde_json::json!({ "note": 9999, "headline": "h", "refs": [{"note": old, "rel": "replaces"}] }))
                 .await;
         assert!(
             r["error"].as_str().unwrap().contains("no note #9999"),
             "{r}"
         );
         let r =
-            save(serde_json::json!({ "note": new, "refs": [{"note": old, "rel": "replaces"}] }))
+            save(serde_json::json!({ "note": new, "headline": "h", "refs": [{"note": old, "rel": "replaces"}] }))
                 .await;
         assert_eq!(r["ok"], true, "{r}");
         let conn = rusqlite::Connection::open(&db).unwrap();
@@ -2672,7 +2839,7 @@ refs: builds on #{mine}") }),
         let saved = post_raw(
             &app,
             "/save",
-            serde_json::json!({ "story": story, "refs": [], "files": [] }),
+            serde_json::json!({ "story": story, "headline": "h", "refs": [], "files": [] }),
         )
         .await;
         assert_eq!(saved["ok"], true, "{saved}");
@@ -2686,6 +2853,53 @@ refs: builds on #{mine}") }),
         assert!(shown.contains("approved the wide hallway blend"), "{shown}");
         assert!(shown.starts_with("..."), "{shown}");
         assert!(shown.chars().count() <= 330, "{}", shown.chars().count());
+    }
+
+    #[tokio::test]
+    async fn a_save_without_a_headline_is_refused_and_one_with_it_is_delivered_first() {
+        let Bed { app, .. } = bed("headline");
+        let story = "The render batch ran on the rented instance. Then the operator approved the wide hallway blend and rejected the stock blend.";
+        let r = post_raw(
+            &app,
+            "/save",
+            serde_json::json!({ "story": story, "refs": [], "files": [] }),
+        )
+        .await;
+        assert!(
+            r["error"].as_str().unwrap().contains("headline is missing"),
+            "{r}"
+        );
+        let long = "x".repeat(201);
+        let r = post_raw(
+            &app,
+            "/save",
+            serde_json::json!({ "story": story, "headline": long, "refs": [], "files": [] }),
+        )
+        .await;
+        assert!(
+            r["error"].as_str().unwrap().contains("201 characters"),
+            "{r}"
+        );
+        let r = post_raw(&app, "/save", serde_json::json!({
+            "story": story, "headline": "Operator approved the wide hallway blend, rejected the stock blend",
+            "refs": [], "files": []
+        })).await;
+        assert_eq!(r["ok"], true, "{r}");
+        let hit = post_raw(
+            &app,
+            "/recall",
+            serde_json::json!({ "query": "hallway blend" }),
+        )
+        .await;
+        assert_eq!(
+            hit["hits"][0]["headline"],
+            "Operator approved the wide hallway blend, rejected the stock blend"
+        );
+        let text = crag_core::text::recall_hits(&hit);
+        assert!(
+            text.contains("headline: Operator approved the wide hallway blend"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

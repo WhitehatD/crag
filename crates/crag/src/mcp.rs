@@ -124,11 +124,12 @@ fn tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "save",
-            "description": "Keep a decision and why, a conclusion, a preference, in plain prose. `refs`: how it relates to notes you were shown (replaces: the old value stays quoted under it; builds_on; see; unrelated), [] if none. `files`: what it is about, from the repo root as `git status` shows them, [] if none. With `note` and `refs` alone, declare how two notes you read relate.",
+            "description": "Keep a decision and why, a conclusion, a preference, in plain prose. `headline`: one line saying what it decides, approves or finds, shown first. `refs`: how it relates to notes you were shown (replaces, builds_on, see, unrelated), [] if none. `files`: what it is about, from the repo root, [] if none. All required. With `note` and `refs` alone, declare how two notes relate.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "story": { "type": "string", "description": "What to keep, and why it matters. No refs line: relations go in refs." },
+                    "headline": { "type": "string", "description": "One line, at most 200 characters: what this note decides, approves or finds. Shown first, before any fragment of the story." },
                     "note": { "type": "integer", "description": "An existing note to declare refs on instead of writing a new one: no story, no files." },
                     "refs": {
                         "type": "array",
