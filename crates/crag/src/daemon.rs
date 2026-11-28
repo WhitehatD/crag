@@ -1089,6 +1089,11 @@ struct RecallIn {
     /// What to search for. Required when `check_id` is absent.
     #[serde(default)]
     query: Option<String>,
+    /// Return the ranked notes as they are, without answering an older note
+    /// of a subject by its newest: what plain search would return, for a
+    /// comparison.
+    #[serde(default)]
+    as_ranked: bool,
     /// One note whole, instead of searching.
     #[serde(default)]
     source_id: Option<i64>,
@@ -1310,6 +1315,10 @@ fn search(
     let mut resolved: Vec<(f64, serde_json::Value)> = Vec::with_capacity(out.len());
     out.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (rank, hit) in out {
+        if body.as_ranked {
+            resolved.push((rank, hit));
+            continue;
+        }
         let key = hit["subject"].as_str().map(str::to_string);
         let current = hit["current_on_subject"]["id"].as_i64();
         let hit = match (current, &key) {
