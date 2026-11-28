@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crag_core::fact::{Fact, Summary};
 use crag_core::store::Store;
 use gpui_kit::{rgba, Hsla};
 
@@ -42,7 +41,8 @@ struct Palette {
     accent: Hsla,
     /// amber, violet, red, cyan, green, blue, pink
     hues: [Hsla; 7],
-    facts: [Hsla; 5],
+    /// replaced, git saw a change
+    signals: [Hsla; 2],
 }
 
 fn c(hex: u32) -> Hsla {
@@ -72,13 +72,7 @@ impl Palette {
                 c(0x60a5faff),
                 c(0xf472b6ff),
             ],
-            facts: [
-                c(0xf87171ff),
-                c(0xfbbf24ff),
-                c(0x22d3eeff),
-                c(0x4ade80ff),
-                c(0x71717aff),
-            ],
+            signals: [c(0xa78bfaff), c(0xfbbf24ff)],
         }
     }
 
@@ -104,18 +98,8 @@ impl Palette {
                 c(0x2563ebff),
                 c(0xdb2777ff),
             ],
-            facts: [
-                c(0xdc2626ff),
-                c(0xd97706ff),
-                c(0x0891b2ff),
-                c(0x16a34aff),
-                c(0x8e8e96ff),
-            ],
+            signals: [c(0x7c3aedff), c(0xd97706ff)],
         }
-    }
-
-    fn fact(&self, f: Fact) -> Hsla {
-        self.facts[f as usize]
     }
 
     /// A project's colour, the same every time it is drawn.
@@ -272,7 +256,9 @@ struct Note {
     title: String,
     body: String,
     at: i64,
-    summary: Summary,
+    /// A newer note replaced it, or git saw a declared file change.
+    replaced: bool,
+    files_changed: bool,
 }
 
 #[derive(Clone)]
@@ -299,15 +285,9 @@ struct Ledger {
 struct Detail {
     id: i64,
     story: String,
-    reads: Vec<Read>,
-}
-
-#[derive(Clone)]
-struct Read {
-    fact: Fact,
-    statement: Option<String>,
-    observed: String,
-    read_at: Option<String>,
+    /// `replaces #N (date), which said: "..."` and the like, from the note's
+    /// own refs, and `replaced by #N (date)` from notes that named it.
+    lines: Vec<String>,
 }
 
 fn ledger_path() -> PathBuf {
@@ -328,15 +308,6 @@ fn ledger_path() -> PathBuf {
                 .map(|s| PathBuf::from(s.trim()))
         });
     configured.unwrap_or_else(|| crag.join("engine.db"))
-}
-
-/// The device's id as the daemon recorded it, read and never minted: the
-/// app writes nothing.
-fn device(db: &Path) -> String {
-    db.parent()
-        .and_then(|d| std::fs::read_to_string(d.join("device_id")).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
 }
 
 fn flat(text: &str) -> String {
@@ -423,17 +394,34 @@ fn headline(story: &str) -> (String, String) {
 
 fn load(db: &Path) -> anyhow::Result<Ledger> {
     let store = Store::open_readonly(db)?;
-    let device = device(db);
-    let facts = crag_core::store::acted::facts_now(&store, &device, None)?;
-
-    let mut per_source: HashMap<i64, Vec<Fact>> = HashMap::new();
-    for (source, _, fact, _) in facts.values() {
-        per_source.entry(*source).or_default().push(*fact);
-    }
+    let replaced: std::collections::HashSet<i64> = store
+        .conn()
+        .prepare("SELECT ref_id FROM note_refs WHERE relation = 'supersedes'")?
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .filter_map(Result::ok)
+        .collect();
+    let changed: std::collections::HashSet<i64> = {
+        let mut set = std::collections::HashSet::new();
+        let mut stmt = store.conn().prepare("SELECT DISTINCT note_id FROM note_files")?;
+        let ids: Vec<i64> = stmt
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .filter_map(Result::ok)
+            .collect();
+        for id in ids {
+            let any = crag_core::files::of_note(store.conn(), id)
+                .unwrap_or_default()
+                .iter()
+                .any(|f| crag_core::files::since(f).is_some());
+            if any {
+                set.insert(id);
+            }
+        }
+        set
+    };
 
     let mut stmt = store.conn().prepare(
         "SELECT id, origin, project, type, path, content, created_at FROM insights
-          WHERE COALESCE(status, 'active') = 'active' AND superseded_by IS NULL
+          WHERE COALESCE(status, 'active') = 'active'
           ORDER BY id DESC",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -471,7 +459,8 @@ fn load(db: &Path) -> anyhow::Result<Ledger> {
             body: body.chars().take(420).collect(),
             path,
             at: unix_of(created.as_deref().unwrap_or("")),
-            summary: Summary::of(per_source.remove(&id).unwrap_or_default()),
+            replaced: replaced.contains(&id),
+            files_changed: changed.contains(&id),
         });
     }
 
@@ -506,7 +495,6 @@ fn load(db: &Path) -> anyhow::Result<Ledger> {
 
 fn detail(db: &Path, id: i64) -> anyhow::Result<Detail> {
     let store = Store::open_readonly(db)?;
-    let device = device(db);
     let story = crag_core::source::head(store.conn(), id)?
         .map(|s| s.text)
         .unwrap_or_default();
@@ -518,30 +506,18 @@ fn detail(db: &Path, id: i64) -> anyhow::Result<Detail> {
         Some(at) if !title.is_empty() && !lead.is_empty() => story[at..].to_string(),
         _ => story,
     };
-    let mut reads: Vec<Read> = store
-        .delivery(id, &device)?
-        .into_iter()
-        .map(|d| Read {
-            fact: d.fact(),
-            statement: Some(flat(d.check.statement_text())).filter(|s| !s.is_empty()),
-            observed: crag_core::store::observed_of(&d.check, d.latest.as_ref(), None),
-            read_at: d
-                .latest
-                .as_ref()
-                .map(|l| l.ran_at.chars().take(10).collect()),
-        })
-        .collect();
-    // A statement several checks sit on is quoted once, above the first.
-    let mut seen = std::collections::HashSet::new();
-    for r in &mut reads {
-        if r.statement
-            .as_ref()
-            .is_some_and(|s| !seen.insert(s.clone()))
-        {
-            r.statement = None;
-        }
-    }
-    Ok(Detail { id, story, reads })
+    let hit = serde_json::json!({
+        "later": crag_core::later::later(store.conn(), id, 8)?,
+        "earlier": crag_core::later::earlier(store.conn(), id, 8, 400, None)?,
+        "files_since": crag_core::files::of_note(store.conn(), id)?
+            .iter()
+            .filter_map(crag_core::files::since)
+            .collect::<Vec<_>>(),
+    });
+    let mut lines = crag_core::text::later_lines(&hit);
+    lines.extend(crag_core::text::files_lines(&hit));
+    lines.extend(crag_core::text::earlier_lines(&hit));
+    Ok(Detail { id, story, lines })
 }
 
 fn ask(db: &Path, query: &str) -> anyhow::Result<Vec<i64>> {

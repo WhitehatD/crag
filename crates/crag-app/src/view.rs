@@ -89,7 +89,7 @@ struct CragApp {
 }
 
 fn wants_look(n: &Note) -> bool {
-    n.summary.count(Fact::Violated) + n.summary.count(Fact::Changed) > 0
+    n.files_changed
 }
 
 impl CragApp {
@@ -618,13 +618,22 @@ impl CragApp {
                                     })
                                     .child(title),
                             )
+                            .when(n.replaced, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(META_PX))
+                                        .text_color(p.signals[0])
+                                        .child("replaced"),
+                                )
+                            })
                             .when(wants_look(n), |d| {
                                 d.child(
                                     div()
                                         .flex_none()
                                         .size(px(6.))
                                         .rounded_full()
-                                        .bg(p.fact(Fact::Changed)),
+                                        .bg(p.signals[1]),
                                 )
                             })
                             .child(
@@ -793,74 +802,38 @@ impl CragApp {
                     .text_color(p.faint)
                     .child(format!("#{}", n.id)),
             );
-        let checks = div()
+        let history = div()
             .mt_8()
             .pt_4()
             .border_t_1()
             .border_color(p.hairline)
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_3()
             .child(
                 div()
-                    .flex()
-                    .gap_2()
                     .text_size(px(META_PX))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.muted)
-                            .child("Checks"),
-                    )
-                    .child(div().text_color(p.faint).child(if d.reads.is_empty() {
-                        "None. Remembered as written, never read against anything.".to_string()
-                    } else {
-                        thousands(d.reads.len())
-                    })),
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.muted)
+                    .child("History"),
             )
-            .children(d.reads.iter().map(|r| {
-                let flagged = r.fact.asks_for_action();
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .when_some(r.statement.clone(), |d, s| {
-                        d.child(
-                            div()
-                                .text_size(px(META_PX))
-                                .line_height(px(17.))
-                                .text_color(p.faint)
-                                .line_clamp(2)
-                                .child(format!("\u{201c}{s}\u{201d}")),
-                        )
-                    })
-                    .child(
+            .children(if d.lines.is_empty() {
+                vec![div()
+                    .text_size(px(BODY_PX))
+                    .text_color(p.faint)
+                    .child("No relation declared and no file named.")]
+            } else {
+                d.lines
+                    .iter()
+                    .map(|l| {
                         div()
                             .text_size(px(BODY_PX))
                             .line_height(px(19.))
                             .text_color(p.text.opacity(0.9))
-                            .child(r.observed.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .text_size(px(LABEL_PX))
-                            .text_color(p.faint)
-                            .when(flagged, |d| {
-                                d.child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.fact(r.fact))
-                                        .child(r.fact.as_str()),
-                                )
-                            })
-                            .child(match &r.read_at {
-                                Some(at) => format!("read {at}"),
-                                None => "never read".into(),
-                            }),
-                    )
-            }));
+                            .child(l.clone())
+                    })
+                    .collect()
+            });
         shell.child(
             div()
                 .id(("reader", d.id as usize))
@@ -898,7 +871,7 @@ impl CragApp {
                                     .text_color(p.text.opacity(0.88)),
                             )
                         })
-                        .child(checks),
+                        .child(history),
                 ),
         )
     }
