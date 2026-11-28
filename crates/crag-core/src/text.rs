@@ -148,7 +148,7 @@ fn hit_block(hit: &Value) -> String {
     for line in later_lines(hit) {
         out.push_str(&format!("  {line}\n"));
     }
-    if let Some(line) = newer_line(hit) {
+    for line in subject_lines(hit) {
         out.push_str(&format!("  {line}\n"));
     }
     for line in files_lines(hit) {
@@ -223,17 +223,40 @@ pub fn later_lines(hit: &Value) -> Vec<String> {
         .collect()
 }
 
-/// `same subject, newer: #75 (2026-11-03) "headline"`: the newest note the
-/// saving agent named with this note's subject, saved after it.
-pub fn newer_line(hit: &Value) -> Option<String> {
-    let n = hit.get("newer_same_subject").filter(|v| v.is_object())?;
-    let id = n["id"].as_i64()?;
-    let date = crate::clock::date(n["saved"].as_str().unwrap_or_default()).to_string();
-    let headline = n["headline"]
-        .as_str()
-        .map(|h| format!(" {}", quote(h)))
-        .unwrap_or_default();
-    Some(format!("same subject, newer: #{id} ({date}){headline}"))
+/// What a hit's subject says around it: the key, the note that is current
+/// on it when the hit is not, and what the earlier notes said.
+pub fn subject_lines(hit: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(key) = hit["subject"].as_str() else {
+        return out;
+    };
+    if let Some(stood) = hit["stood_in_for"].as_i64() {
+        out.push(format!(
+            "subject {key}: current, shown for #{stood}, which it follows"
+        ));
+    } else {
+        out.push(format!("subject {key}"));
+    }
+    if let Some(c) = hit.get("current_on_subject").filter(|v| v.is_object()) {
+        out.push(format!(
+            "current on this subject: #{} ({}){}",
+            c["id"].as_i64().unwrap_or_default(),
+            crate::clock::date(c["saved"].as_str().unwrap_or_default()),
+            c["headline"]
+                .as_str()
+                .map(|h| format!(" {}", quote(h)))
+                .unwrap_or_default()
+        ));
+    }
+    for e in hit["earlier_on_subject"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "earlier on this subject: #{} ({}), which said: {}",
+            e["id"].as_i64().unwrap_or_default(),
+            crate::clock::date(e["saved"].as_str().unwrap_or_default()),
+            quote(e["said"].as_str().unwrap_or_default())
+        ));
+    }
+    out
 }
 
 /// `git since saved: crates/a.rs changed in 3 commits, the latest ...` for

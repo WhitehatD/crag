@@ -818,36 +818,40 @@ async fn save(
             // infers no relation from words. A story without one is refused,
             // naming what this session was shown.
             use crag_core::refs::{Ref, Relation};
-            let given = body.refs.as_ref().map(|v| {
-                if crag_core::refs::has_line(story) {
-                    Err(
-                        "the story has a refs line and refs are given as the field: \
+            // A note is its story, its headline and its subject, about
+            // itself; relations to other notes and files are optional, and
+            // what is current on a subject is resolved at delivery by its key
+            // and its time, never by asking the saving agent to reason about
+            // other notes.
+            let empty = serde_json::json!([]);
+            let structured =
+                body.refs.is_some() || body.headline.is_some() || body.subject.is_some();
+            let given = structured
+                .then(|| body.refs.as_ref().unwrap_or(&empty))
+                .map(|v| {
+                    if crag_core::refs::has_line(story) {
+                        Err(
+                            "the story has a refs line and refs are given as the field: \
                          give relations only in refs; the story is never read for them"
-                            .to_string(),
-                    )
-                } else if body.files.is_none() {
-                    Err(
-                        "files is missing: list the files the note is about, from the \
-                         repository root as `git status` shows them, or [] for none"
-                            .to_string(),
-                    )
-                } else if let Some(why) = headline_refusal(body.headline.as_deref()) {
-                    Err(why)
-                } else if let Err(why) = body
-                    .subject
-                    .as_deref()
-                    .ok_or_else(|| {
-                        "subject is missing: name what the note is about as a short key, \
+                                .to_string(),
+                        )
+                    } else if let Some(why) = headline_refusal(body.headline.as_deref()) {
+                        Err(why)
+                    } else if let Err(why) = body
+                        .subject
+                        .as_deref()
+                        .ok_or_else(|| {
+                            "subject is missing: name what the note is about as a short key, \
                          e.g. user.wearable_device or deploy.restart-procedure"
-                            .to_string()
-                    })
-                    .and_then(crag_core::subject::normalise)
-                {
-                    Err(why)
-                } else {
-                    crag_core::refs::structured(v)
-                }
-            });
+                                .to_string()
+                        })
+                        .and_then(crag_core::subject::normalise)
+                    {
+                        Err(why)
+                    } else {
+                        crag_core::refs::structured(v)
+                    }
+                });
             let parsed = match given {
                 Some(r) => r,
                 None => crag_core::refs::parse(story),
@@ -897,7 +901,13 @@ async fn save(
             // Every file is resolved now, the way git names it, or the save
             // is refused: a path nothing can be said of is never kept.
             let mut given_files: Option<Vec<crag_core::files::Declared>> = None;
-            if let Some(paths) = &body.files {
+            let no_files: Vec<String> = Vec::new();
+            let paths = match (&body.files, structured) {
+                (Some(f), _) => Some(f),
+                (None, true) => Some(&no_files),
+                (None, false) => None,
+            };
+            if let Some(paths) = paths {
                 let mut out: Vec<crag_core::files::Declared> = Vec::new();
                 for p in paths {
                     match crag_core::files::declare(p, folder_of(&headers)) {
@@ -920,55 +930,10 @@ async fn save(
             // Every note in the whole ledger close to this one by meaning
             // must have a declared relation: crag asks, the agent declares,
             // nothing is inferred. A refused save stores nothing.
-            // Every live note of the same subject must have a declared
-            // relation: found by the key the agent wrote, exactly, never by
-            // the words of either note.
             let subject = body
                 .subject
                 .as_deref()
                 .and_then(|s| crag_core::subject::normalise(s).ok());
-            if let Some(key) = subject.as_deref() {
-                let same = crag_core::subject::live(&conn, project.as_deref(), key, None)
-                    .unwrap_or_default();
-                let undeclared: Vec<String> = same
-                    .iter()
-                    .filter(|s| !declared.iter().any(|r| r.id == s.id))
-                    .map(|s| {
-                        let story = crag_core::source::head(&conn, s.id)
-                            .ok()
-                            .flatten()
-                            .map(|h| crag_core::recall::sentences::flat_body(&h.text))
-                            .unwrap_or_default();
-                        format!(
-                            "#{} ({}) {}{}",
-                            s.id,
-                            crag_core::clock::date(&s.saved),
-                            s.headline
-                                .as_deref()
-                                .map(|h| format!("{h}: "))
-                                .unwrap_or_default(),
-                            crag_core::words::quote(&crag_core::words::clip(&story, 400))
-                        )
-                    })
-                    .collect();
-                if !undeclared.is_empty() {
-                    log_attempt(
-                        &conn,
-                        &headers,
-                        &session,
-                        crag_core::refs::Attempt::BadRef,
-                        Default::default(),
-                    );
-                    return fail(format!(
-                        "subject {key} already has {}. Declare each in refs: replaces when this \
-                         note changes what it says, builds_on when it still stands, see or \
-                         unrelated; then save again:\n  {}",
-                        crag_core::words::plural(undeclared.len(), "live note"),
-                        undeclared.join("\n  ")
-                    ))
-                    .into_response();
-                }
-            }
             match crag_core::refs::refusal(&conn, &declared) {
                 Ok(None) => {}
                 Ok(Some(reason)) => {
@@ -1338,7 +1303,44 @@ fn search(
     }
     // Best first by what this delivery read, with a note nothing verifies
     // ranked at half again; then cut to what was asked for.
+    // The newest note of a subject speaks for it: an older one is said under
+    // it, never beside it. A hit whose subject has a newer note is replaced
+    // in the reply by that note when it is not a hit already.
+    let mut seen_subjects: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut resolved: Vec<(f64, serde_json::Value)> = Vec::with_capacity(out.len());
     out.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (rank, hit) in out {
+        let key = hit["subject"].as_str().map(str::to_string);
+        let current = hit["current_on_subject"]["id"].as_i64();
+        let hit = match (current, &key) {
+            (Some(cur), Some(_)) => {
+                match Store::open_readonly(&app.db).ok().and_then(|s| {
+                    crag_core::recall::by_id(s.conn(), query, cur)
+                        .ok()
+                        .flatten()
+                        .map(|h| {
+                            let mut j = hit_json(&h, query, s.conn(), query_vector.as_deref()).0;
+                            j["stood_in_for"] = hit["id"].clone();
+                            j
+                        })
+                }) {
+                    Some(j) => j,
+                    None => hit,
+                }
+            }
+            _ => hit,
+        };
+        if let Some(k) = &key {
+            if !seen_subjects.insert(k.clone()) {
+                continue;
+            }
+        }
+        if resolved.iter().any(|(_, h)| h["id"] == hit["id"]) {
+            continue;
+        }
+        resolved.push((rank, hit));
+    }
+    let mut out = resolved;
     out.truncate(body.limit);
     if !body.reports_shown {
         // A hit and every note its later line names were put in front of
@@ -1466,9 +1468,11 @@ fn hit_json(
         })
         .ok()
         .flatten();
-    let newer = crag_core::subject::newer(conn, h.id).ok().flatten();
+    let slot = crag_core::subject::slot(conn, h.id, 3).ok().flatten();
     let mut hit = serde_json::json!({
-        "newer_same_subject": newer,
+        "subject": slot.as_ref().map(|s| s.subject.clone()),
+        "current_on_subject": slot.as_ref().and_then(|s| s.current.clone()),
+        "earlier_on_subject": slot.as_ref().map(|s| s.earlier.clone()).unwrap_or_default(),
         "headline": headline,
         "id": h.id,
         "project": h.project,
@@ -2810,17 +2814,9 @@ refs: builds on #{mine}") }),
         git_in(&repo, &["commit", "-q", "-m", "a"]);
         let save = |body| save_in(&app, &repo, body);
 
-        // The schema is refused when broken: no files, a refs line in the
-        // story, a relation that is not one of the four.
+        // The schema is refused when broken: a refs line in the story, a
+        // relation that is not one of the four.
         let story = "the coffee ratio is one tablespoon per six ounces of water";
-        let r = save(
-            serde_json::json!({ "story": story, "headline": "h", "subject": "t.s1", "refs": [] }),
-        )
-        .await;
-        assert!(
-            r["error"].as_str().unwrap().contains("files is missing"),
-            "{r}"
-        );
         let r = save(
             serde_json::json!({ "story": format!("{story}\nrefs: none"), "headline": "h", "subject": "t.s2", "refs": [], "files": [] }),
         )
@@ -2998,70 +2994,56 @@ refs: builds on #{mine}") }),
     }
 
     #[tokio::test]
-    async fn a_note_of_a_subject_that_has_live_notes_is_refused_until_each_has_a_relation() {
+    async fn the_newest_note_of_a_subject_is_delivered_with_the_older_said_under_it() {
         let Bed { app, .. } = bed("subject");
         let save = |body: serde_json::Value| post_raw(&app, "/save", body);
-        let r = save(serde_json::json!({ "story": "x", "headline": "h", "refs": [], "files": [] }))
-            .await;
+        let r = save(serde_json::json!({ "story": "x", "headline": "h" })).await;
         assert!(
             r["error"].as_str().unwrap().contains("subject is missing"),
             "{r}"
         );
+        // The agent writes about its own note only: no refs, no files.
         let old = save(serde_json::json!({
-            "story": "The user wears a smartwatch every day.", "headline": "wears a smartwatch",
-            "subject": "User.Wearable_Device", "refs": [], "files": []
+            "story": "The user wears a smartwatch every day to track sleep.",
+            "headline": "wears a smartwatch", "subject": "User.Wearable_Device"
         }))
         .await;
+        assert_eq!(old["ok"], true, "{old}");
         let old = old["source_id"].as_i64().unwrap();
-        // A conversation that shares no word with it still finds it, by key.
-        let r = save(serde_json::json!({
-            "story": "Apprenticing as a carpenter; the ring sits on the shelf.", "headline": "ring tracker now",
-            "subject": "user.wearable_device", "refs": [], "files": []
-        }))
-        .await;
-        assert_eq!(r["ok"], false, "{r}");
-        let error = r["error"].as_str().unwrap();
-        assert!(
-            error.contains(&format!("#{old} (")) && error.contains("smartwatch"),
-            "{error}"
-        );
         let new = save(serde_json::json!({
-            "story": "Apprenticing as a carpenter; the ring sits on the shelf.", "headline": "ring tracker now",
-            "subject": "user.wearable_device", "refs": [{"note": old, "rel": "replaces"}], "files": []
+            "story": "Apprenticing as a carpenter, the ring tracker sits on the shelf.",
+            "headline": "wears a ring tracker now", "subject": "user.wearable_device"
         }))
         .await;
         assert_eq!(new["ok"], true, "{new}");
-        // An undeclared newer note of the subject is still named under the old one.
-        let a = save(serde_json::json!({
-            "story": "Deploys restart with the launcher script.", "headline": "restart: launcher",
-            "subject": "deploy.restart", "refs": [], "files": []
-        }))
-        .await["source_id"]
-            .as_i64()
-            .unwrap();
-        let b = save(serde_json::json!({
-            "story": "Deploys restart with crag init now.", "headline": "restart: crag init",
-            "subject": "deploy.restart", "refs": [{"note": a, "rel": "see"}], "files": []
-        }))
-        .await["source_id"]
-            .as_i64()
-            .unwrap();
+        let new = new["source_id"].as_i64().unwrap();
+        // A query that only finds the old note is answered with the new one,
+        // the old one said under it.
         let hit = post_raw(
             &app,
             "/recall",
-            serde_json::json!({ "query": "launcher script restart" }),
+            serde_json::json!({ "query": "smartwatch sleep" }),
         )
         .await;
-        let first = hit["hits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|h| h["id"] == a)
-            .unwrap();
-        assert_eq!(first["newer_same_subject"]["id"], b, "{first}");
+        let first = &hit["hits"][0];
+        assert_eq!(first["id"], new, "{hit}");
+        assert_eq!(first["stood_in_for"], old, "{first}");
+        assert_eq!(first["earlier_on_subject"][0]["id"], old, "{first}");
+        assert!(
+            !hit["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["id"] == old),
+            "the old note is not shown beside the new one: {hit}"
+        );
         let text = crag_core::text::recall_hits(&hit);
         assert!(
-            text.contains(&format!("same subject, newer: #{b} (")),
+            text.contains("subject user.wearable_device: current, shown for"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("earlier on this subject: #{old} (")),
             "{text}"
         );
     }

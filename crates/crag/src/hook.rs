@@ -1162,15 +1162,18 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
         }
         // What it replaced or stands on, in those notes' own words: the
         // old value is never dropped, it is said under the new one.
-        if let Some(n) = &h.newer_same_subject {
+        // Its subject: the key, and what the earlier notes on it said. The
+        // note shown is the newest on its subject; an older one it follows
+        // is said under it, never beside it.
+        if let Some(key) = h.subject.as_deref() {
+            out.push_str(&format!("  subject {key}\n"));
+        }
+        for e in &h.earlier_on_subject {
             out.push_str(&format!(
-                "  same subject, newer: #{} ({}){}\n",
-                n.id,
-                crag_core::clock::date(&n.saved),
-                n.headline
-                    .as_deref()
-                    .map(|l| format!(" {}", crag_core::words::quote(l)))
-                    .unwrap_or_default()
+                "  earlier on this subject: #{} ({}), which said: {}\n",
+                e.id,
+                crag_core::clock::date(&e.saved),
+                crag_core::words::quote(&e.said)
             ));
         }
         for e in &h.earlier {
@@ -1267,9 +1270,12 @@ struct Hit {
     /// The one line the saving agent wrote for what the note says.
     #[serde(default)]
     headline: Option<String>,
-    /// The newest note of this note's subject saved after it, when there is one.
+    /// The key the saving agent named the note by.
     #[serde(default)]
-    newer_same_subject: Option<NewerSame>,
+    subject: Option<String>,
+    /// What the earlier notes of its subject said, newest first.
+    #[serde(default)]
+    earlier_on_subject: Vec<SubjectEarlier>,
     /// Why the note is historical, when it is.
     #[serde(default)]
     historical: Option<String>,
@@ -1292,14 +1298,14 @@ struct Hit {
     earlier: Vec<EarlierNote>,
 }
 
-/// The newest note of a delivered note's subject, saved after it.
+/// An earlier note of a delivered note's subject, as recall hands it over.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
-struct NewerSame {
+struct SubjectEarlier {
     id: i64,
     #[serde(default)]
     saved: String,
     #[serde(default)]
-    headline: Option<String>,
+    said: String,
 }
 
 /// A note a delivered one named in its refs line, as recall hands it over.

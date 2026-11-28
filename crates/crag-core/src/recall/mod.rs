@@ -561,6 +561,37 @@ pub(crate) fn hit_of(
     }
 }
 
+/// Note `id` as a [`Hit`] for `query`, when it is a live ledger note.
+pub fn by_id(conn: &Connection, query: &str, id: i64) -> Result<Option<Hit>> {
+    let row = conn.query_row(
+        "SELECT project, type, content, tags, created_at FROM insights
+          WHERE id = ?1 AND origin = 'ledger' AND status = 'active' AND superseded_by IS NULL",
+        [id],
+        |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        },
+    );
+    match row {
+        Ok((project, note_type, content, tags, created_at)) => Ok(Some(hit_of(
+            query,
+            id,
+            project,
+            note_type.unwrap_or_default(),
+            content,
+            tags,
+            created_at,
+        ))),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Which notes a recall may return.
 ///
 /// A recall is scoped to the projects the caller stands in, all of them at

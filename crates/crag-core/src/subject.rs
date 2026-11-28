@@ -91,6 +91,62 @@ pub fn newer(conn: &Connection, id: i64) -> Result<Option<Same>> {
         .find(|s| s.saved > at))
 }
 
+/// A note's place on its subject: the key, the newest live note when it is
+/// not this one, and the earlier ones with their words (at most `n`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Slot {
+    pub subject: String,
+    pub current: Option<Same>,
+    pub earlier: Vec<Earlier>,
+}
+
+/// An earlier note of a subject, with what it said.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Earlier {
+    pub id: i64,
+    pub saved: String,
+    pub said: String,
+}
+
+/// `id`'s slot, or `None` for a note with no subject. The newest note of a
+/// subject is current: a rule on the key the agent wrote and the time it
+/// was saved, never on the words.
+pub fn slot(conn: &Connection, id: i64, n: usize) -> Result<Option<Slot>> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT subject, project, created_at FROM insights WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    let Some((Some(subject), project, at)) = row else {
+        return Ok(None);
+    };
+    let at = at.unwrap_or_default();
+    let all = live(conn, project.as_deref(), &subject, Some(id))?;
+    let current = all.iter().find(|s| s.saved > at).cloned();
+    let earlier = all
+        .iter()
+        .filter(|s| s.saved <= at)
+        .take(n)
+        .map(|s| Earlier {
+            id: s.id,
+            saved: s.saved.clone(),
+            said: conn
+                .query_row("SELECT content FROM insights WHERE id = ?1", [s.id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map(|c| crate::words::clip(&crate::recall::sentences::flat_body(&c), 240))
+                .unwrap_or_default(),
+        })
+        .collect();
+    Ok(Some(Slot {
+        subject,
+        current,
+        earlier,
+    }))
+}
+
 /// The subjects used in `project`, most used first, at most `n`: what a
 /// saving agent reuses instead of inventing a second name for one thing.
 pub fn used(conn: &Connection, project: Option<&str>, n: usize) -> Result<Vec<String>> {

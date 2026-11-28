@@ -124,7 +124,7 @@ fn tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "save",
-            "description": "Keep a decision, conclusion or preference in plain prose. Required: `headline`; `subject`; `refs` (replaces, builds_on, see, unrelated; [] if none); `files` (repo-root paths; [] if none). Refused until every live note of the same subject has a relation in refs. `note` + `refs` alone declares how two notes relate.",
+            "description": "Keep a decision, conclusion or preference in plain prose, about this note only. Required: `headline`, `subject`. The newest note on a subject is its current value; earlier ones are delivered under it. Optional: `files` (repo-root paths), `refs` (replaces, builds_on, see). `note` + `refs` alone declares how two notes relate.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
