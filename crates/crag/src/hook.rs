@@ -1153,7 +1153,7 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
 #{} {project}{saved}: {}
 ",
             h.id,
-            crag_core::words::quote(&clip(&crag_core::words::one_line(&h.story), NOTE_CHARS))
+            crag_core::words::quote(&crag_core::words::one_line(&h.story))
         ));
         // What it replaced or stands on, in those notes' own words: the
         // old value is never dropped, it is said under the new one.
@@ -1256,7 +1256,7 @@ struct Hit {
     superseded_by_newer: Option<i64>,
     #[serde(default)]
     relevance: Relevance,
-    /// How the note opens, as the daemon sends it.
+    /// The fragment of the note around the query's words, as the daemon sends it.
     #[serde(default)]
     story: String,
     /// This session was already shown the note.

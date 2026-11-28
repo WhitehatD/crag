@@ -36,24 +36,6 @@ fn matching(count: usize) -> String {
     }
 }
 
-/// The characters of a story the line that opens it quotes.
-const OPENING_CHARS: usize = 60;
-
-/// The first [`OPENING_CHARS`] of `story` on one line, cut at a word, with
-/// ` ...` when there is more.
-fn opening(story: &str) -> String {
-    let flat = crate::words::one_line(story);
-    if flat.chars().count() <= OPENING_CHARS {
-        return flat;
-    }
-    let cut: String = flat.chars().take(OPENING_CHARS).collect();
-    let cut = match cut.rfind(' ') {
-        Some(i) if i > 0 => cut[..i].to_string(),
-        _ => cut,
-    };
-    format!("{} ...", cut.trim_end())
-}
-
 /// `recall(query)`: the notes that match, what each stands as, its
 /// statements, and how the note opens.
 ///
@@ -157,7 +139,7 @@ fn hit_block(hit: &Value) -> String {
         out.push_str(&format!(
             "  {} ({chars} chars: recall(source_id={id}))
 ",
-            quote(&opening(story))
+            quote(&crate::words::one_line(story))
         ));
     }
     for line in later_lines(hit) {

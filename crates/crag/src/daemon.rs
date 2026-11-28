@@ -1055,7 +1055,7 @@ fn search(
 
     let mut out: Vec<(f64, serde_json::Value)> = Vec::with_capacity(hits.len());
     for h in hits {
-        let (mut hit, rank) = hit_json(h);
+        let (mut hit, rank) = hit_json(h, query);
         let here = near.is_empty()
             || h.project
                 .as_deref()
@@ -1205,13 +1205,21 @@ const RELATIONS_PER_HIT: usize = 2;
 /// `recall(source_id=N)` returns. The second value is its rank: the hit's
 /// score, halved for being dated or superseded, and again when none of its
 /// statements holds.
-fn hit_json(h: &crag_core::Hit) -> (serde_json::Value, f64) {
+fn hit_json(h: &crag_core::Hit, query: &str) -> (serde_json::Value, f64) {
     let historical = historical_of(h);
     // A note is ranked by how well it answers the query, and lower when it
     // was replaced by a newer one.
     let rank =
         h.fused.unwrap_or(h.score) * crag_core::recall::demotion(false, h.superseded_by_newer);
-    let story = crate::hook::excerpt(&h.content, STORY_CHARS);
+    // The fragment of the note that carries the query's words, not how it
+    // opens: a long note's decision is rarely in its first sentence.
+    let body: String = h
+        .content
+        .lines()
+        .filter(|l| crag_core::refs::body_of(l).is_none())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let story = crag_core::later::window(&body, Some(query), STORY_CHARS);
     let mut hit = serde_json::json!({
         "id": h.id,
         "project": h.project,
@@ -1234,8 +1242,9 @@ fn hit_json(h: &crag_core::Hit) -> (serde_json::Value, f64) {
     (hit, rank)
 }
 
-/// How much of a note's story a recall hit carries.
-const STORY_CHARS: usize = 300;
+/// How much of a note's story a recall hit carries: the fragment around
+/// the query's words.
+const STORY_CHARS: usize = 320;
 
 /// `recall(source_id=N)`: one note whole (its story, what it stands as,
 /// every statement as a hit carries it, the coverage of its lines) or, for
@@ -2649,6 +2658,34 @@ refs: builds on #{mine}") }),
         let said = crag_core::later::earlier(&conn, new, 5, 200, None).unwrap();
         assert_eq!(said.len(), 1);
         assert!(said[0].story.contains("3 Dec"), "{said:?}");
+    }
+
+    #[tokio::test]
+    async fn a_hit_delivers_the_fragment_that_carries_the_query_not_how_the_note_opens() {
+        let Bed { app, .. } = bed("hit-fragment");
+        let opening =
+            "The render batch ran on the rented instance with the usual graph and prompts. "
+                .repeat(6);
+        let story = format!(
+            "{opening}Then the operator approved the wide hallway blend and rejected the stock blend. {opening}"
+        );
+        let saved = post_raw(
+            &app,
+            "/save",
+            serde_json::json!({ "story": story, "refs": [], "files": [] }),
+        )
+        .await;
+        assert_eq!(saved["ok"], true, "{saved}");
+        let r = post_raw(
+            &app,
+            "/recall",
+            serde_json::json!({ "query": "operator approved hallway blend rejected stock" }),
+        )
+        .await;
+        let shown = r["hits"][0]["story"].as_str().unwrap();
+        assert!(shown.contains("approved the wide hallway blend"), "{shown}");
+        assert!(shown.starts_with("..."), "{shown}");
+        assert!(shown.chars().count() <= 330, "{}", shown.chars().count());
     }
 
     #[tokio::test]
