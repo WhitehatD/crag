@@ -579,9 +579,6 @@ mod tests {
         check
     }
 
-
-
-
     #[tokio::test]
     async fn a_call_that_says_where_it_stands_sets_off_the_reconcile_beside_it() {
         let dir = scratch("trigger");

@@ -6,13 +6,10 @@
 //! still holds into the instruction file the agent reads while standing there.
 
 mod arrival;
-mod backfill;
-mod check;
 mod daemon;
 mod harness;
 mod hook;
 mod mcp;
-mod replay;
 mod service;
 mod status;
 
@@ -20,7 +17,7 @@ use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "\
-crag: the memory layer for AI agents, checked before every use
+crag: the memory layer for AI agents
 
 USAGE:
     crag init      [--db <path>] [--no-service]
@@ -37,83 +34,17 @@ USAGE:
     crag mcp       [--url <daemon-url>]     stdio MCP bridge to the daemon
     crag hook <prompt|post-tool> [--db <path>] [--roots <file>] [--url <daemon-url>]
                                             What a harness runs at each moment
-    crag check     [--root <dir>] [--json]  Answer .crag/checks.json against
-                                            this checkout, for CI. Exits 1 when
-                                            a trusted repo check is stale or
-                                            violated
-    crag status    [--db <path>]            The ledger, the daemon, how much of
-                                            the memory is checked, and how the
+    crag status    [--db <path>]            The ledger, the daemon, and how the
                                             hooks are doing. Read-only
-    crag pending   [--project <slug>]       Every remembered statement that asks for
-                                            action, and whether a session heard it
-    crag backfill  <answers.jsonl> [--out]  Submit propose answers written by an agent
-                                            without crag's tools, one section per line
-    crag replay    --db <ledger> --work <dir> [--transcripts <dir>]
-                                            Run the whole model over a COPY of a
-                                            ledger and its history, and say how
-                                            it does. The ledger is never written
-    crag scan      [--root <dir>] [--json]  Check what this repository's instruction
-                                            files name (paths, scripts, make targets)
-                                            with no agent; report what changed
-    crag bench     <repo>... [--rev <rev>] [--json]
-                                            Replay each repository's history: how
-                                            often its instruction files named a
-                                            path that was gone, and whether crag
-                                            saw it at the commit it broke
     crag --version                          The version of this binary
 
-Everything else goes through the agent: save, recall, propose, report and
-retire are the daemon's five calls, reached through `crag mcp`.
+Everything else goes through the agent: save and recall are the daemon's two
+calls, reached through `crag mcp`.
 ";
-
-/// `crag bench <repo>...`: replay each repository's history
-/// ([`crag_core::bench`]). Exits 2 when no repository could be replayed.
-fn bench(args: &[String]) -> Result<i32> {
-    let rev = flag(args, "--rev").unwrap_or_else(|| "HEAD".to_string());
-    let json = args.iter().any(|a| a == "--json");
-    let mut repos = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--rev" => {
-                it.next();
-            }
-            "--json" => {}
-            _ => repos.push(PathBuf::from(a)),
-        }
-    }
-    if repos.is_empty() {
-        bail!("crag bench: name at least one repository");
-    }
-    let mut replays = Vec::new();
-    for repo in &repos {
-        match crag_core::bench::replay(repo, &rev) {
-            Ok(r) => replays.push(r),
-            Err(e) => eprintln!("crag bench: {e:#}"),
-        }
-    }
-    if replays.is_empty() {
-        return Ok(2);
-    }
-    let totals = crag_core::bench::totals(&replays);
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "totals": totals,
-                "repos": replays,
-            }))?
-        );
-    } else {
-        print!("{}", crag_core::bench::render(&replays, &totals));
-    }
-    Ok(0)
-}
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("check") => std::process::exit(check::run(&args[1..])?),
         Some("init") => init(&args[1..]),
         Some("uninstall") => uninstall_all(),
         Some("connect") => connect(&args[1..]),
@@ -154,26 +85,6 @@ fn main() -> Result<()> {
                 Some(models_dir()),
             )
         }
-        Some("scan") => {
-            let root = match flag(&args[1..], "--root") {
-                Some(r) => PathBuf::from(r),
-                None => {
-                    let cwd = std::env::current_dir()?;
-                    crag_core::identity::git_toplevel(&cwd).unwrap_or(cwd)
-                }
-            };
-            let started = std::time::Instant::now();
-            let scan = crag_core::onboard::scan(&root);
-            if args[1..].iter().any(|a| a == "--json") {
-                println!("{}", serde_json::to_string_pretty(&scan)?);
-            } else {
-                print!(
-                    "{}",
-                    crag_core::onboard::render(&scan, started.elapsed().as_millis())
-                );
-            }
-            Ok(())
-        }
         Some("status") => {
             let db = flag(&args[1..], "--db")
                 .map(PathBuf::from)
@@ -181,18 +92,6 @@ fn main() -> Result<()> {
             std::process::exit(status::run(
                 &db,
                 &flag(&args[1..], "--url").unwrap_or_else(|| hook::DAEMON_URL.to_string()),
-            )?)
-        }
-        Some("backfill") => std::process::exit(backfill::run(&args[1..])?),
-        Some("bench") => std::process::exit(bench(&args[1..])?),
-        Some("replay") => std::process::exit(replay::run(&args[1..])?),
-        Some("pending") => {
-            let db = flag(&args[1..], "--db")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_db);
-            std::process::exit(status::pending(
-                &db,
-                flag(&args[1..], "--project").as_deref(),
             )?)
         }
         Some("-V") | Some("--version") | Some("version") => {

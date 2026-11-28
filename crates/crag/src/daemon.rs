@@ -199,10 +199,7 @@ const CHECKOUT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 /// Another engine answering on this port and lacking these names is a
 /// different engine, and a client can say so instead of discovering it one
 /// 404 at a time.
-pub const CALLS: [(&str, &str); 2] = [
-    ("/save", "save"),
-    ("/recall", "recall"),
-];
+pub const CALLS: [(&str, &str); 2] = [("/save", "save"), ("/recall", "recall")];
 
 /// Open the ledger and mount every route onto it — what [`serve`] does,
 /// without binding a port and without an embedding model.
@@ -2299,7 +2296,6 @@ enum Proposing {
     Note { id: i64 },
 }
 
-
 fn roots_file(db: &std::path::Path) -> Option<PathBuf> {
     let f = db.parent()?.join(".project-roots.toml");
     f.exists().then_some(f)
@@ -2344,7 +2340,6 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "git {args:?}");
     }
-
 
     #[tokio::test]
     async fn a_declared_file_is_said_as_what_git_did_to_it_and_warned_before_it_is_edited() {
@@ -2937,7 +2932,6 @@ refs: builds on #{mine}") }),
     fn agents_md_fixture() -> &'static str {
         "# One\nthe file AGENTS.md contains \"# One\", one.txt exists, and NOTES.md says \"# Nowhere\"\n\n## Two\nmore"
     }
-
 
     /// A section of three statements, the second wrapped over two lines.
     const THREE_STATEMENTS: &str =
@@ -3581,5 +3575,4 @@ with the hooks and the daemon",
         assert_eq!(ids(&r).len(), 4, "{r}");
         assert_eq!(r["projects"], serde_json::json!([]), "{r}");
     }
-
 }

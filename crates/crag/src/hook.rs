@@ -3305,7 +3305,6 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
     }
-
 }
 
 /// What every agent sees, pinned whole. Any change here is a deliberate

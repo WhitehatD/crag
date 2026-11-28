@@ -229,41 +229,6 @@ fn loop_line(t: &crag_core::store::acted::Tally) -> String {
     out
 }
 
-/// `crag pending`: every check whose fact asks for action, open ones first,
-/// then the ones no session has heard. `--project` narrows it.
-pub fn pending(db: &Path, project: Option<&str>) -> Result<i32> {
-    let store = crag_core::store::Store::open_readonly(db)?;
-    let t = crag_core::store::acted::tally(&store, &crag_core::device_id(db))?;
-    let keep =
-        |p: &crag_core::store::acted::Pending| project.is_none() || p.project.as_deref() == project;
-    let mut n = 0;
-    for (title, list) in [
-        ("delivered, nothing followed yet", &t.open),
-        ("never shown to a session", &t.unseen),
-    ] {
-        let rows: Vec<_> = list.iter().filter(|p| keep(p)).collect();
-        if rows.is_empty() {
-            continue;
-        }
-        println!("{title} ({})", rows.len());
-        for p in rows {
-            n += 1;
-            println!(
-                "  {:<9} #{:<5} note #{:<5} {:<14} {}",
-                p.fact.heading(),
-                p.check_id,
-                p.source_id,
-                p.project.as_deref().unwrap_or("-"),
-                crag_core::verdict::clip(&crag_core::verdict::one_line(&p.claim), 90)
-            );
-        }
-    }
-    if n == 0 {
-        println!("nothing asks for action");
-    }
-    Ok(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
