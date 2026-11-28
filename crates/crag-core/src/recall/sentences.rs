@@ -114,13 +114,23 @@ pub fn index(
     store(conn, id, &spans, &vectors)
 }
 
-/// The span of note `id` whose sentence is nearest `query`, when its
-/// sentences are recorded.
-pub fn nearest(conn: &Connection, id: i64, query: &[f32]) -> Option<(usize, usize)> {
+/// The span of note `id` whose sentence best answers the query, when its
+/// sentences are recorded: each sentence is ranked twice, by meaning (cosine
+/// to `query_vector`) and by the query's words it carries (each weighted by
+/// how rare it is in the note, [`words_score`]), and the two ranks are fused.
+/// Meaning alone misses the names a query is made of; words alone miss a
+/// sentence that says the same thing differently.
+pub fn nearest(
+    conn: &Connection,
+    id: i64,
+    flat: &str,
+    query: &str,
+    query_vector: &[f32],
+) -> Option<(usize, usize)> {
     let mut stmt = conn
         .prepare("SELECT start, end, vector FROM note_sentences WHERE note_id = ?1")
         .ok()?;
-    let rows = stmt
+    let rows: Vec<(usize, usize, Vec<f32>)> = stmt
         .query_map([id], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -128,19 +138,73 @@ pub fn nearest(conn: &Connection, id: i64, query: &[f32]) -> Option<(usize, usiz
                 r.get::<_, Vec<u8>>(2)?,
             ))
         })
-        .ok()?;
-    let mut best: Option<(f32, usize, usize)> = None;
-    for row in rows.flatten() {
-        let v = decode(&row.2);
-        if v.len() != query.len() {
-            continue;
-        }
-        let score: f32 = v.iter().zip(query).map(|(a, b)| a * b).sum();
-        if best.is_none_or(|(b, _, _)| score > b) {
-            best = Some((score, row.0 as usize, row.1 as usize));
-        }
+        .ok()?
+        .flatten()
+        .map(|(s, e, v)| (s as usize, e as usize, decode(&v)))
+        .filter(|(s, e, v)| v.len() == query_vector.len() && s < e && *e <= flat.len())
+        .collect();
+    if rows.is_empty() {
+        return None;
     }
-    best.map(|(_, s, e)| (s, e))
+    let cosine: Vec<f32> = rows
+        .iter()
+        .map(|(_, _, v)| v.iter().zip(query_vector).map(|(a, b)| a * b).sum())
+        .collect();
+    let words: Vec<f64> = rows
+        .iter()
+        .map(|(s, e, _)| words_score(flat, &flat[*s..*e], query))
+        .collect();
+    let rank = |scores: &[f64]| -> Vec<usize> {
+        let mut order: Vec<usize> = (0..scores.len()).collect();
+        order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+        let mut r = vec![0; scores.len()];
+        for (pos, i) in order.into_iter().enumerate() {
+            r[i] = pos;
+        }
+        r
+    };
+    let by_meaning = rank(&cosine.iter().map(|c| f64::from(*c)).collect::<Vec<_>>());
+    let by_words = rank(&words);
+    let any_word = words.iter().any(|w| *w > 0.0);
+    let fused = |i: usize| -> f64 {
+        let m = 1.0 / (FUSE_K + by_meaning[i] as f64 + 1.0);
+        if any_word {
+            m + 1.0 / (FUSE_K + by_words[i] as f64 + 1.0)
+        } else {
+            m
+        }
+    };
+    let best = (0..rows.len()).max_by(|a, b| fused(*a).total_cmp(&fused(*b)))?;
+    Some((rows[best].0, rows[best].1))
+}
+
+/// Reciprocal-rank fusion's damping: small, since a note has few sentences.
+const FUSE_K: f64 = 2.0;
+
+/// The query's words in `sentence`, each counted once and weighted by one
+/// over how often it appears in the whole note `flat`, so a word the note
+/// repeats everywhere moves nothing.
+pub fn words_score(flat: &str, sentence: &str, query: &str) -> f64 {
+    let key = |w: &str| -> String {
+        w.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let mut terms: Vec<String> = query
+        .split_whitespace()
+        .map(key)
+        .filter(|t| !t.is_empty())
+        .collect();
+    terms.sort();
+    terms.dedup();
+    let note: Vec<String> = flat.split_whitespace().map(key).collect();
+    let here: Vec<String> = sentence.split_whitespace().map(key).collect();
+    terms
+        .iter()
+        .filter(|t| here.contains(t))
+        .map(|t| 1.0 / note.iter().filter(|k| *k == t).count().max(1) as f64)
+        .sum()
 }
 
 /// Whether note `id` has its sentences recorded.

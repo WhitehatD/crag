@@ -1378,11 +1378,12 @@ fn hit_json(
     // The sentence nearest the query by meaning when the note's sentences are
     // recorded; otherwise the window the query's rare words pick. Either way
     // it only chooses what to show.
-    let story =
-        match query_vector.and_then(|qv| crag_core::recall::sentences::nearest(conn, h.id, qv)) {
-            Some((s, e)) => crag_core::recall::sentences::window_at(&body, s, e, STORY_CHARS),
-            None => crag_core::later::window(&body, Some(query), STORY_CHARS),
-        };
+    let story = match query_vector
+        .and_then(|qv| crag_core::recall::sentences::nearest(conn, h.id, &body, query, qv))
+    {
+        Some((s, e)) => crag_core::recall::sentences::window_at(&body, s, e, STORY_CHARS),
+        None => crag_core::later::window(&body, Some(query), STORY_CHARS),
+    };
     let headline: Option<String> = conn
         .query_row("SELECT headline FROM insights WHERE id = ?1", [h.id], |r| {
             r.get(0)
