@@ -178,6 +178,20 @@ pub fn nearest(
     Some((rows[best].0, rows[best].1))
 }
 
+/// The cosine of note `id`'s sentence nearest `query_vector`, when its
+/// sentences are recorded.
+pub fn best_cosine(conn: &Connection, id: i64, query_vector: &[f32]) -> Option<f32> {
+    let mut stmt = conn
+        .prepare_cached("SELECT vector FROM note_sentences WHERE note_id = ?1")
+        .ok()?;
+    let rows = stmt.query_map([id], |r| r.get::<_, Vec<u8>>(0)).ok()?;
+    rows.flatten()
+        .map(|b| decode(&b))
+        .filter(|v| v.len() == query_vector.len())
+        .map(|v| v.iter().zip(query_vector).map(|(a, b)| a * b).sum::<f32>())
+        .max_by(f32::total_cmp)
+}
+
 /// Reciprocal-rank fusion's damping: small, since a note has few sentences.
 const FUSE_K: f64 = 2.0;
 

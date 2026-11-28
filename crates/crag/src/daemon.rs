@@ -1190,10 +1190,10 @@ fn search(
     // The pool is wider than the reply: ranking chose it by the readings it
     // had, and a note re-read on the way out can rise or fall. It is ranked
     // again by what this delivery read, then cut to `limit`.
-    let pool = body
-        .limit
-        .saturating_add(body.limit / 2 + 1)
-        .min(RERANK_POOL_CAP);
+    // The pool is ranked again with the caller's projects at [`NEAR`] times,
+    // so it is wide whatever the limit: a note of the project the caller
+    // stands in, sixth across every project, is first once boosted.
+    let pool = body.limit.max(RERANK_POOL_CAP);
     // Every folder is searched: what one project needs was often learnt in
     // another (30% of real prompts needed a note from another project). The
     // projects the caller stands in only rank, [`NEAR`] times, below.

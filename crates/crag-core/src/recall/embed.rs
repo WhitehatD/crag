@@ -377,8 +377,16 @@ pub fn recall(
 
     // Words: the full-text candidates the model does not rule out.
     let mut words = recall::ranked(conn, query, scope, LIST * 4, LIST * 4)?;
+    // A long note's one vector averages everything it says; the sentence
+    // nearest the query is what it says about the query. A note is judged
+    // by whichever of the two is closer.
     for h in &mut words {
-        h.similarity = sem.similarity(qv, h.id);
+        let whole = sem.similarity(qv, h.id);
+        let best = super::sentences::best_cosine(conn, h.id, qv);
+        h.similarity = match (whole, best) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
     }
     let candidates = words.len();
     words.retain(|h| h.similarity.is_none_or(|s| s >= floor));
