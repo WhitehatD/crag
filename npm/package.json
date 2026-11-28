@@ -1,7 +1,7 @@
 {
   "name": "@whitehatd/crag",
   "version": "1.0.0-alpha.1",
-  "description": "crag, the memory layer for AI agents: one long-term memory every agent shares, checked against the real world before every use. This package has no logic of its own: postinstall downloads the native binary from GitHub Releases and `crag` execs it.",
+  "description": "crag, the memory layer for AI agents: one long-term memory every agent shares, where every note keeps its history and says what replaced it. This package has no logic of its own: postinstall downloads the native binary from GitHub Releases and `crag` execs it.",
   "bin": {
     "crag": "bin/crag.js"
   },

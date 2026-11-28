@@ -1,30 +1,29 @@
 # AGENTS.md
 
-crag verifies the instruction files coding agents read. It reads AGENTS.md,
-CLAUDE.md, .cursorrules and .github/copilot-instructions.md, turns each claim
-into a check an agent proposes, reads every check it can, and writes the
-verdict back into the file.
-It also keeps everything sessions saw (`crates/crag-core/src/observe/mod.rs`):
-every prompt and tool result, by folder, never edited. The agent has two
-tools, `recall` and `save`; the daemon still serves `propose`, `report` and
-`retire` for `crag check` and the operator CLI.
+crag is the memory every agent on a machine shares. Notes are dated and
+never overwritten; relations between notes are only what an agent declares;
+files a note names are compared with git at delivery. crag infers nothing from
+a note's words. It also keeps everything sessions saw
+(`crates/crag-core/src/observe/mod.rs`): every prompt and tool result, by
+folder, never edited. The agent has two tools, `recall` and `save`, and they
+are the daemon's only calls.
 
 ## Layout
 
 - One Cargo workspace, two crates, one binary named `crag`.
-- `crates/crag-core/`: the library (the ledger, the readers, the verdicts).
+- `crates/crag-core/`: the library (the ledger, recall, refs, files, observations).
 - `crates/crag/`: the binary (daemon, harness hooks, MCP bridge, CLI).
 - `crates/crag-core/src/source.rs`: a source and its origin; `head()` is the one query that reads a source by id.
-- `crates/crag-core/src/read/file.rs`: the only reader for `path`, `file_contains` and `config_key`; the working tree and a git commit are its two sources.
-- `crates/crag-core/src/verdict.rs`: `verdict()`, the one table of facts.
-- `crates/crag-core/src/instruction/statement.rs`: reads a section into statements, the unit a `propose` verdict is owed for.
 - `crates/crag-core/src/store/schema.rs`: every table and column crag reads, and the numbered migrations above the base batch.
+- `crates/crag-core/src/refs.rs`: the relations of a saved note (`replaces`, `builds_on`, `see`, `unrelated`) as structured `refs`; stored in `note_refs` with the date they were declared.
+- `crates/crag-core/src/files.rs`: the files a note declares, resolved to a repository and a path in it at save and recorded with their hash and commit; what git did to them since is computed at delivery, never stored.
+- `crates/crag-core/src/later.rs`: what was declared about a note (`replaced by`, `built on by`) and the notes it names, quoted, down a whole chain of replacements.
+- `crates/crag-core/src/recall/`: notes, search by words and by meaning.
+- `crates/crag-core/src/text.rs`: the plain text an agent reads back from a tool call.
 - `crates/crag/src/daemon.rs`: the HTTP daemon, the only writer of the ledger.
-- `crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls; its two tools, `save` and `recall`, are two of the daemon's calls.
-- `crates/crag-core/src/refs.rs`: the refs line every saved note ends in (`refs: supersedes #N · builds on #N · see #N · files a.rs`, or `refs: none`); a save without it is refused, and its links are stored in `note_refs`.
-- `crates/crag-core/src/files.rs`: the files a refs line declares, recorded with their hash and commit at save; what git did to them since is computed at delivery, never stored.
-- crag reads nothing from a note's words: no name matching, no inferred links, no derived checks.
-- `crates/crag/src/check.rs`: `crag check`, the CI gate over `.crag/checks.json`.
+- `crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls; its two tools, `save` and `recall`, are the daemon's two calls.
+- `crates/crag/src/hook.rs`: the prompt and post-tool hooks that deliver notes and record what a session saw.
+- crag reads nothing from a note's words: no name matching, no similarity cutoff, no inferred links, no checks.
 - `npm/`: the download shim that fetches the release binary; it holds no logic.
 
 ## Build and test
@@ -48,11 +47,3 @@ tools, `recall` and `save`; the daemon still serves `propose`, `report` and
 - Commits written with an agent carry a `Co-Authored-By:` trailer.
 - No secrets in the tree; `.gitleaks.toml` configures the scan.
 - Never write an absolute local path into an instruction file or a doc; paths are repository-relative.
-
-<!-- crag:status -->
-crag · 15 rules · 14 hold · 1 changed · 0 violated · 0 to answer · 0 unknown · 7 partly covered · checked 2026-11-26T14:39 · HEAD 1bbfcef
-2 sections edited since their checks were written: propose "# AGENTS.md", "## Layout"
-
-CHANGED: what these lines name is no longer as they say. Check each line.
-  line 1    the MCP bridge names the retire tool · partly covered: `save`; `recall`; `propose`; `save`; `recall`; `propose`; `report` · statement changed, propose # AGENTS.md again
-<!-- crag:end -->

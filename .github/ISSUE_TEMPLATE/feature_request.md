@@ -34,7 +34,7 @@ Example output:
 
 ## Scope
 
-- [ ] This fits the five calls (`save`, `recall`, `propose`, `report`, `retire`)
+- [ ] This fits the two calls (`save`, `recall`)
 - [ ] This needs a new kind of check
 - [ ] This needs a new harness
 - [ ] This is a breaking change

@@ -5,6 +5,28 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- `save` takes `refs` (`replaces`, `builds_on`, `see`, `unrelated`) and `files`
+  as fields, never read from the story. A save is refused for a missing or
+  malformed field and for a file git cannot follow, never for what the note
+  says. `save(note, refs)` declares relations on a note that already exists.
+- A replacement carries its whole chain of older values, and an older value
+  is quoted, windowed on the query, under the note that replaced it. Lines
+  under a note use plain verbs: `replaces #N, which said: "..."`,
+  `replaced by #N`, `git since saved:`.
+- The daemon serves two calls, `save` and `recall`.
+
+### Removed
+
+- Live checks. A note carries no checks and crag asks nothing of a note's
+  words: `propose`, `report`, `retire`, `crag check`, `scan`, `pending`,
+  `backfill`, `replay` and `bench`, and the readers, verdicts and status
+  blocks behind them. The old tables stay in the ledger as history.
+- Any similarity judgement between notes: crag infers no relation from words.
+
 ## [1.0.0-alpha.1] - Unreleased
 
 The first release of crag as one Rust binary. A prerelease: the loop runs

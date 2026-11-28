@@ -6,7 +6,7 @@ your platform from [GitHub Releases](https://github.com/WhitehatD/crag/releases)
 and verifies its checksum. `bin/crag.js` execs that binary, passing your
 arguments straight through.
 
-There is no governance/compile/audit logic in this package — that all lives
+There is no memory logic in this package — that all lives
 in the Rust binary at `crates/crag` in the main repo. If you are reading this
 file's source rather than running the package, you are in the wrong place;
 see the [repo root README](../README.md).
