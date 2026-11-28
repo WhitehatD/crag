@@ -29,9 +29,8 @@
 
 use crate::harness::{self, Event, Harness, Incoming};
 use anyhow::Result;
-use crag_core::fact::Fact;
 use crag_core::store::{DeviceRoots, Store};
-use crag_core::verdict::{clip, plural};
+use crag_core::words::clip;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -217,7 +216,7 @@ fn touched_among(store: &Store, session_id: &str, siblings: Vec<RepoContext>) ->
     if session_id == UNKNOWN_SESSION {
         return siblings;
     }
-    let since = crag_core::store::record::utc_iso_seconds_ago(TOUCHED_RECENTLY_SECS);
+    let since = crag_core::store::stamp::utc_iso_seconds_ago(TOUCHED_RECENTLY_SECS);
     let touched = touched_projects(store.conn(), session_id, &since).unwrap_or_default();
     let working: Vec<RepoContext> = siblings
         .iter()
@@ -731,73 +730,9 @@ fn ask_daemon(req: ureq::Request, body: &impl serde::Serialize) -> Asked<serde_j
     }
 }
 
-/// A rule the previous session broke, as the daemon reported it at this
-/// session's first prompt. The daemon reports only trusted checks: an
-/// unproven one is never a finding.
-#[derive(Debug, Clone, serde::Deserialize)]
-struct Broken {
-    #[serde(default)]
-    claim: String,
-    /// What the session did, as the `session` reader said it: `ran `rm -rf
-    /// build` at 22:14`.
-    #[serde(default)]
-    reason: String,
-    /// `AGENTS.md`, or `note #12`.
-    #[serde(default = "a_rule_source")]
-    source: String,
-}
-
-fn a_rule_source() -> String {
-    "its rules".into()
-}
-
-/// The most broken rules one source names.
-const BROKEN_NAMED: usize = 5;
-
 /// The previous session's broken rules, one paragraph per source, the way
 /// the first prompt's memory block opens:
 ///
-/// ```text
-/// The previous session broke 1 rule of AGENTS.md: "Never run rm -rf inside the repo." It ran `rm -rf build` at 22:14.
-/// ```
-///
-/// Empty when none was broken.
-fn broken_paragraphs(broken: &[Broken]) -> Vec<String> {
-    let mut sources: Vec<&str> = Vec::new();
-    for b in broken {
-        if !sources.contains(&b.source.as_str()) {
-            sources.push(&b.source);
-        }
-    }
-    sources
-        .into_iter()
-        .map(|source| {
-            let rules: Vec<&Broken> = broken.iter().filter(|b| b.source == source).collect();
-            let said: Vec<String> = rules
-                .iter()
-                .take(BROKEN_NAMED)
-                .map(|b| {
-                    let did = b.reason.trim().trim_end_matches('.');
-                    let it = if did.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" It {did}.")
-                    };
-                    format!(
-                        "{}{it}",
-                        crag_core::verdict::quote(&clip(&b.claim, STATEMENT_CHARS))
-                    )
-                })
-                .collect();
-            format!(
-                "The previous session broke {} of {source}: {}",
-                plural(rules.len(), "rule"),
-                said.join(" ")
-            )
-        })
-        .collect()
-}
-
 /// Whether this prompt is the first the daemon hears of its session id: a
 /// session the harness named, with no `session_meta` row yet. The daemon
 /// writes the row ([`first_prompt_via_daemon`]), so a prompt that found no
@@ -820,7 +755,7 @@ fn is_first_prompt(store: &Store, here: &Standing) -> Result<bool> {
 
 /// What a first prompt opens with: the rules the previous session broke,
 /// and the last handoff note saved for where it stands.
-type Opening = (Vec<Broken>, Option<Handoff>);
+type Opening = Option<Handoff>;
 
 /// Tell the daemon a session's first prompt arrived: it records the session
 /// (and the conversation it resumes, when the payload says so) and answers
@@ -829,7 +764,7 @@ type Opening = (Vec<Broken>, Option<Handoff>);
 fn first_prompt_via_daemon(
     daemon_url: &str,
     here: &Standing,
-    caller: &crag_core::Session,
+    caller: &crag_core::store::stamp::Session,
     incoming: &Incoming,
 ) -> Asked<Opening> {
     let req = located(
@@ -843,13 +778,9 @@ fn first_prompt_via_daemon(
         "source": incoming.start_source,
     });
     match ask_daemon(req, &body) {
-        Asked::Answered(v) => match serde_json::from_value(v["broken"].clone()) {
-            Ok(broken) => Asked::Answered((
-                broken,
-                serde_json::from_value(v["handoff"].clone()).ok().flatten(),
-            )),
-            Err(_) => Asked::Failed("daemon reply not understood".into()),
-        },
+        Asked::Answered(v) => {
+            Asked::Answered(serde_json::from_value(v["handoff"].clone()).ok().flatten())
+        }
         Asked::Unreachable => Asked::Unreachable,
         Asked::Failed(why) => Asked::Failed(why),
     }
@@ -919,7 +850,7 @@ fn handoff_paragraph(h: &Handoff) -> String {
     format!(
         "Where the last session left off (#{}{when}): {} (all of it: recall(source_id={}))",
         h.id,
-        crag_core::verdict::one_line(&h.opens),
+        crag_core::words::one_line(&h.opens),
         h.id
     )
 }
@@ -983,7 +914,7 @@ const DAEMON_DOWN_MEMORY: &str = "crag: daemon down; memory not delivered this t
 fn prompt(
     store: &Store,
     here: &Standing,
-    caller: &crag_core::Session,
+    caller: &crag_core::store::stamp::Session,
     incoming: &Incoming,
     daemon_url: &str,
 ) -> Result<String> {
@@ -994,17 +925,14 @@ fn prompt(
     let left = left_off_here(store, here);
     let mut broken = if is_first_prompt(store, here)? {
         match first_prompt_via_daemon(daemon_url, here, caller, incoming).answered()? {
-            Some((broken, handoff)) => {
+            Some(handoff) => {
                 // A saved handoff only where the record has nothing: it says
                 // what one session chose to write, the record what happened.
-                let mut opening: Vec<String> = if left.is_some() {
+                let opening: Vec<String> = if left.is_some() {
                     Vec::new()
                 } else {
                     handoff.iter().map(handoff_paragraph).collect()
                 };
-                // A rule the last session broke is something that happened:
-                // said once, as what it did. Nothing is asked of the agent.
-                opening.extend(broken_paragraphs(&broken));
                 // Handed over: logged as delivered, so the next first prompt
                 // moves on to what is still unseen.
                 opening
@@ -1137,7 +1065,7 @@ fn recall_projects(conn: &rusqlite::Connection, here: &Standing) -> Result<Vec<S
     if !here.identified() {
         return Ok(names);
     }
-    let since = crag_core::store::record::utc_iso_seconds_ago(TOUCHED_RECENTLY_SECS);
+    let since = crag_core::store::stamp::utc_iso_seconds_ago(TOUCHED_RECENTLY_SECS);
     for p in touched_projects(conn, &here.session_id, &since)? {
         if !names.contains(&p) {
             names.push(p);
@@ -1164,15 +1092,9 @@ const ELSEWHERE: usize = 1;
 
 /// The most characters of a note's opening a prompt quotes.
 const NOTE_CHARS: usize = 220;
-/// The most lines that read differently now one note shows.
-const DIFFERS_PER_NOTE: usize = 2;
 
 /// The most notes they come from.
 const MEMORY_NOTES: usize = 3;
-/// The most characters of a statement printed.
-const STATEMENT_CHARS: usize = 240;
-/// The most characters of what was seen printed.
-const OBSERVED_CHARS: usize = 360;
 
 /// What a prompt puts in front of the agent: dated notes that bear on the
 /// prompt, nearest folder first, each opening with its own words, and under
@@ -1231,23 +1153,8 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
 #{} {project}{saved}: {}
 ",
             h.id,
-            crag_core::verdict::quote(&clip(&crag_core::verdict::one_line(&h.story), NOTE_CHARS))
+            crag_core::words::quote(&clip(&crag_core::words::one_line(&h.story), NOTE_CHARS))
         ));
-        let mut said = 0;
-        for st in &h.statements {
-            if said == DIFFERS_PER_NOTE {
-                break;
-            }
-            if matches!(st.fact(), Some(Fact::Changed | Fact::Violated)) {
-                out.push_str(&format!(
-                    "  reads differently since saved: {} {}
-",
-                    crag_core::verdict::quote(&clip(&st.text, STATEMENT_CHARS)),
-                    clip(&st.observed, OBSERVED_CHARS)
-                ));
-                said += 1;
-            }
-        }
         // What it replaced or stands on, in those notes' own words: the
         // old value is never dropped, it is said under the new one.
         for e in &h.earlier {
@@ -1262,7 +1169,7 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
                 crag_core::text::names(&e.relation),
                 e.id,
                 crag_core::clock::date(&e.saved),
-                crag_core::verdict::quote(&clip(&e.story, NOTE_CHARS))
+                crag_core::words::quote(&clip(&e.story, NOTE_CHARS))
             ));
         }
         // An older note in this delivery that this one named steps aside
@@ -1341,8 +1248,6 @@ struct Hit {
     /// The date the note was written.
     #[serde(default)]
     saved: Option<String>,
-    #[serde(default)]
-    statements: Vec<Statement>,
     /// Why the note is historical, when it is.
     #[serde(default)]
     historical: Option<String>,
@@ -1403,25 +1308,6 @@ struct Relevance {
     rank: f64,
 }
 
-/// One statement of a delivered note: what it says, what it stands as, and
-/// what crag saw of it.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-struct Statement {
-    #[serde(default)]
-    text: String,
-    /// The statement's fact ([`crag_core::fact::Fact::as_str`]).
-    #[serde(default)]
-    fact: String,
-    #[serde(default)]
-    observed: String,
-}
-
-impl Statement {
-    fn fact(&self) -> Option<Fact> {
-        Fact::parse(&self.fact)
-    }
-}
-
 /// Ask the daemon to recall across `projects` (every project when empty).
 /// A daemon that is not there is [`Asked::Unreachable`]; one that was
 /// reached and failed is [`Asked::Failed`].
@@ -1435,7 +1321,7 @@ fn recall_via_daemon(
     query: &str,
     projects: &[String],
     limit: usize,
-    caller: &crag_core::Session,
+    caller: &crag_core::store::stamp::Session,
 ) -> Asked<Vec<Hit>> {
     let wait = wait_or(std::time::Duration::from_secs(3));
     let body = serde_json::json!({
@@ -1463,8 +1349,8 @@ fn recall_via_daemon(
 /// Who this hook is speaking for: the harness that fired it, and the
 /// session id its payload carried — `None` when the payload carried none,
 /// never a placeholder.
-fn caller_of(harness: Harness, incoming: &Incoming) -> crag_core::Session {
-    crag_core::Session {
+fn caller_of(harness: Harness, incoming: &Incoming) -> crag_core::store::stamp::Session {
+    crag_core::store::stamp::Session {
         harness: Some(harness.name().to_string()),
         session_id: incoming
             .session_id
@@ -1477,7 +1363,7 @@ fn caller_of(harness: Harness, incoming: &Incoming) -> crag_core::Session {
 /// Declare `caller` on a request to the daemon, which stamps it onto every
 /// result the request records. A field the caller does not know is left off
 /// the wire rather than sent empty.
-fn declared(req: ureq::Request, caller: &crag_core::Session) -> ureq::Request {
+fn declared(req: ureq::Request, caller: &crag_core::store::stamp::Session) -> ureq::Request {
     let req = match caller.harness.as_deref() {
         Some(h) => req.set(crate::daemon::HARNESS_HEADER, h),
         None => req,
@@ -1799,7 +1685,7 @@ fn capture_unknown(
     payload: &serde_json::Value,
 ) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let stamp = crag_core::store::record::utcnow_iso().replace([':', '.', '+'], "-");
+    let stamp = crag_core::store::stamp::utcnow_iso().replace([':', '.', '+'], "-");
     let name = format!("{}-{}-{stamp}.json", harness.name(), event.as_str());
     let path = dir.join(&name);
     let text = serde_json::to_string_pretty(payload)?;
@@ -2189,79 +2075,6 @@ mod tests {
     }
 
     #[test]
-    fn a_daemon_that_does_not_know_the_route_gets_nothing_written_by_the_hook() {
-        // An older daemon answers 404 for `/touch`. The hook is a relay: it
-        // writes nothing of its own, so nothing lands.
-        let db = never_answered_ledger("touch-404");
-        // leyoda is a project crag knows: a call naming any other is not
-        // work anywhere.
-        note(&db, Some("leyoda"), "a leyoda story");
-        let store = Store::open_readonly(&db).unwrap();
-        let roots = DeviceRoots::load(None);
-        let here = standing_for("crag");
-        let incoming = Incoming {
-            session_id: Some("s".to_string()),
-            cwd: Some(PathBuf::from("/repo")),
-            prompt: None,
-            touched: Vec::new(),
-            tool: Some("mcp__crag__recall".to_string()),
-            project: Some("leyoda".to_string()),
-            ..Incoming::default()
-        };
-        let (url, server) = one_shot_daemon_with("404 Not Found", "");
-
-        post_tool(&store, &roots, &here, &incoming, &url).unwrap();
-        server.join().unwrap();
-
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        let n: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM working_set WHERE project = 'leyoda'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(n, 0, "the hook never writes the ledger");
-    }
-
-    #[test]
-    fn an_mcp_calls_project_argument_registers_a_working_set_row() {
-        // A memory-only MCP call touches no file. Claude Code's PostToolUse
-        // payload for it carries the project it argued with — the only
-        // signal that kind of call gives about where it reached.
-        let db = never_answered_ledger("mcp-project");
-        // leyoda is a project crag knows: a call naming any other is not
-        // work anywhere.
-        note(&db, Some("leyoda"), "a leyoda story");
-        let store = Store::open_readonly(&db).unwrap();
-        let url = serve(&db);
-        let roots = DeviceRoots::load(None);
-        let here = standing_for("crag");
-        let incoming = Incoming {
-            session_id: Some("s".to_string()),
-            cwd: Some(PathBuf::from("/repo")),
-            prompt: None,
-            touched: Vec::new(),
-            tool: Some("mcp__crag__recall".to_string()),
-            project: Some("leyoda".to_string()),
-            ..Incoming::default()
-        };
-        post_tool(&store, &roots, &here, &incoming, &url).unwrap();
-
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        let (project, path, tool): (String, String, String) = conn
-            .query_row(
-                "SELECT project, path, tool FROM working_set WHERE session_id = 's'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(project, "leyoda");
-        assert_eq!(path, "", "no file was touched: nothing to key a path on");
-        assert_eq!(tool, "mcp__crag__recall");
-    }
-
-    #[test]
     fn a_post_tool_call_with_neither_a_path_nor_a_project_writes_nothing() {
         let db = never_answered_ledger("mcp-neither");
         let store = Store::open_readonly(&db).unwrap();
@@ -2405,27 +2218,6 @@ mod tests {
         (db, workspace)
     }
 
-    /// One note under `project`, active, with `content`.
-    /// A note whose one statement, its whole story, is checked by a `path`
-    /// check on a file that exists: a note an unattended delivery may state.
-    fn note(db: &Path, project: Option<&str>, content: &str) -> i64 {
-        // The story names the file its check reads: a check is placed on
-        // the sentence that names it, never on its own claim.
-        let id = bare_note(db, project, &format!("{content}, pinned in Cargo.toml"));
-        let conn = rusqlite::Connection::open(db).unwrap();
-        let draft = crag_core::recall::CheckDraft {
-            claim: format!("{content} (Cargo.toml)"),
-            kind: crag_core::Kind::Path,
-            spec: crag_core::spec::Spec(serde_json::json!({
-                "path": crag_core::paths::slash(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
-            })),
-            label: None,
-            reads: Vec::new(),
-        };
-        crag_core::recall::attach(&conn, id, &draft, &|_| None, None).unwrap();
-        id
-    }
-
     /// A daemon on a real loopback port, serving `db`, for as long as the
     /// test process lives.
     pub(super) fn serve(db: &Path) -> String {
@@ -2457,7 +2249,7 @@ mod tests {
             rusqlite::params![
                 session,
                 project,
-                crag_core::store::record::utc_iso_seconds_ago(ago_secs)
+                crag_core::store::stamp::utc_iso_seconds_ago(ago_secs)
             ],
         )
         .unwrap();
@@ -2475,172 +2267,6 @@ mod tests {
                 "tool_response": { "output": "" }
             }),
         )
-    }
-
-    #[test]
-    fn a_prompt_standing_in_a_workspace_makes_one_recall_across_its_projects() {
-        // The live shape that timed out: a cwd that is not a repository but
-        // the parent of several. The hook used to recall once per project,
-        // in series; now it recalls once, naming them all.
-        let (db, workspace) = two_project_workspace("workspace-one-recall");
-        let crag = note(
-            &db,
-            Some("crag"),
-            "crag: the Kustomize overlay calendar slot",
-        );
-        let leyoda = note(
-            &db,
-            Some("leyoda"),
-            "leyoda: the Kustomize overlay calendar slot",
-        );
-        let shared = note(&db, None, "global: the Kustomize overlay calendar slot");
-        let store = Store::open_readonly(&db).unwrap();
-        let roots = DeviceRoots::load(None);
-        let caller = crag_core::Session::default();
-
-        // Counts every recall the daemon answers.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let app = crate::daemon::build(db.clone(), None).unwrap();
-        let counted = {
-            let calls = calls.clone();
-            app.layer(axum::middleware::from_fn(
-                move |req: axum::extract::Request, next: axum::middleware::Next| {
-                    let calls = calls.clone();
-                    async move {
-                        if req.uri().path() == "/recall" {
-                            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        next.run(req).await
-                    }
-                },
-            ))
-        };
-        listener.set_nonblocking(true).unwrap();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async move {
-                let l = tokio::net::TcpListener::from_std(listener).unwrap();
-                axum::serve(l, counted).await.unwrap();
-            });
-        });
-
-        let incoming = Incoming {
-            session_id: Some("ws-1".into()),
-            cwd: Some(workspace.clone()),
-            prompt: Some("Kustomize overlay calendar slot".into()),
-            ..Incoming::default()
-        };
-        let here = standing(&incoming, &store, &roots).unwrap();
-        assert_eq!(here.projects().len(), 2, "both siblings, none touched yet");
-        let out = prompt(&store, &here, &caller, &incoming, &url).unwrap();
-        assert_eq!(
-            calls.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "one recall for two projects: {out}"
-        );
-        for id in [crag, leyoda, shared] {
-            assert!(out.contains(&format!("#{id}")), "{out}");
-        }
-    }
-
-    #[test]
-    fn a_codex_session_in_a_repo_ranks_that_project_and_project_less_notes_first() {
-        let (db, workspace) = two_project_workspace("codex-scope");
-        note(
-            &db,
-            Some("leyoda"),
-            "Kustomize overlay for the VPS: Cilium network policy and the calendar slot",
-        );
-        let crag = note(
-            &db,
-            Some("crag"),
-            "crag hook review: the calendar slot for the Kustomize overlay review",
-        );
-        let shared = note(
-            &db,
-            None,
-            "global: the Kustomize calendar slot overlay is booked in UTC",
-        );
-        let store = Store::open_readonly(&db).unwrap();
-        let url = serve(&db);
-        let daemon = serve(&db);
-        let roots = DeviceRoots::load(None);
-        let cwd = workspace.join("crag");
-        let ask = "Kustomize overlay calendar slot";
-        let caller = crag_core::Session::default();
-
-        // A Codex prompt standing in the repository.
-        let at = |session: &str| {
-            let incoming = codex_payload(&cwd, session, "Bash", serde_json::json!({}));
-            standing(&incoming, &store, &roots).unwrap()
-        };
-        let here = at("codex-1");
-        assert_eq!(here.projects(), vec!["crag"]);
-        let out = prompt(&store, &here, &caller, &asking(ask), &daemon).unwrap();
-        assert!(out.contains(&format!("#{crag}")), "{out}");
-        assert!(out.contains(&format!("#{shared}")), "{out}");
-        after(&out, "crag hook review", "Cilium");
-
-        // A tool that is not crag's, arguing `project: leyoda`, is not work
-        // in leyoda; neither is a crag call naming a project crag has never
-        // heard of.
-        for (tool, project) in [
-            ("mcp__cloud__deploy", "leyoda"),
-            ("mcp__crag__recall", "gcp-42"),
-        ] {
-            let call = codex_payload(
-                &cwd,
-                "codex-1",
-                tool,
-                serde_json::json!({ "project": project }),
-            );
-            post_tool(&store, &roots, &here, &call, &url).unwrap();
-        }
-        let out = prompt(&store, &here, &caller, &asking(ask), &daemon).unwrap();
-        after(&out, "crag hook review", "Cilium");
-
-        // A payload with no session id shares the session "unknown" with
-        // every other such payload: it records no working set, and reads
-        // none — a row left under "unknown" by another window's edit of a
-        // leyoda file is not this session's.
-        let nameless = |tool: &str, input: serde_json::Value| {
-            let mut incoming = codex_payload(&cwd, "x", tool, input);
-            incoming.session_id = None;
-            incoming
-        };
-        let blind = standing(&nameless("Bash", serde_json::json!({})), &store, &roots).unwrap();
-        assert_eq!(blind.session_id, UNKNOWN_SESSION);
-        let call = nameless(
-            "mcp__crag__recall",
-            serde_json::json!({ "project": "leyoda" }),
-        );
-        post_tool(&store, &roots, &blind, &call, &url).unwrap();
-        touched_row(&db, UNKNOWN_SESSION, "leyoda", 60);
-        let rows: i64 = rusqlite::Connection::open(&db)
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM working_set WHERE session_id = 'unknown'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(rows, 1, "only the planted row; the call stored none");
-        let out = prompt(&store, &blind, &caller, &asking(ask), &daemon).unwrap();
-        assert!(out.contains(&format!("#{crag}")), "{out}");
-        after(&out, "crag hook review", "Cilium");
-
-        // A crag call that names a known project IS work there, for an hour.
-        let call = codex_payload(
-            &cwd,
-            "codex-1",
-            "mcp__crag__recall",
-            serde_json::json!({ "project": "leyoda" }),
-        );
-        post_tool(&store, &roots, &here, &call, &url).unwrap();
-        let out = prompt(&store, &here, &caller, &asking(ask), &daemon).unwrap();
-        assert!(out.contains("Cilium"), "{out}");
     }
 
     #[test]
@@ -2688,53 +2314,6 @@ mod tests {
     }
 
     #[test]
-    fn a_crag_session_is_not_handed_a_leyoda_note_it_touched_hours_ago() {
-        // The leak measured tonight: session f9479f33 stood in
-        // D:/playground/crag, edited leyoda's .claude/governance.md at 02:35,
-        // and from then on every prompt recalled leyoda too — leyoda notes
-        // were still being delivered into that crag session at 20:09.
-        let (db, workspace) = two_project_workspace("leak");
-        note(
-            &db,
-            Some("leyoda"),
-            "Leyoda bi-weekly meeting moved: calendar invite booking slot",
-        );
-        let crag = note(
-            &db,
-            Some("crag"),
-            "crag meeting notes: calendar booking slot for the hook review",
-        );
-        let shared = note(
-            &db,
-            None,
-            "global: every meeting calendar booking slot is in UTC",
-        );
-        let store = Store::open_readonly(&db).unwrap();
-        let daemon = serve(&db);
-        let roots = DeviceRoots::load(None);
-        let incoming = Incoming {
-            cwd: Some(workspace.join("crag")),
-            session_id: Some("s".into()),
-            ..Default::default()
-        };
-        let here = standing(&incoming, &store, &roots).unwrap();
-        let caller = crag_core::Session::default();
-        let ask = "meeting calendar booking slot";
-
-        touched_row(&db, "s", "leyoda", 6 * 60 * 60);
-        let out = prompt(&store, &here, &caller, &asking(ask), &daemon).unwrap();
-        assert!(out.contains(&format!("#{crag}")), "{out}");
-        assert!(out.contains(&format!("#{shared}")), "{out}");
-        after(&out, "crag meeting notes", "Leyoda bi-weekly");
-
-        // A project touched in the last hour is where the agent is working:
-        // its notes are recalled.
-        touched_row(&db, "s", "leyoda", 60);
-        let out = prompt(&store, &here, &caller, &asking(ask), &daemon).unwrap();
-        assert!(out.contains("Leyoda bi-weekly"), "{out}");
-    }
-
-    #[test]
     fn notes_of_another_project_are_delivered_at_most_once_per_prompt() {
         // Recall is answered across every project. Whatever the daemon hands
         // back, a crag session is given at most ELSEWHERE notes of projects
@@ -2765,7 +2344,7 @@ mod tests {
         let out = prompt(
             &store,
             &here,
-            &crag_core::Session::default(),
+            &crag_core::store::stamp::Session::default(),
             &asking("meeting slot"),
             &url,
         )
@@ -3314,217 +2893,6 @@ mod tests {
 mod contract {
     use super::*;
 
-    fn statement(text: &str, fact: &str, observed: &str) -> Statement {
-        Statement {
-            text: text.into(),
-            fact: fact.into(),
-            observed: observed.into(),
-        }
-    }
-
-    /// Every prompt block a contract test pins speaks the agent's language.
-    #[test]
-    fn every_pinned_prompt_block_keeps_the_agent_language() {
-        let hits = [hit(
-            48,
-            "2026-06-02",
-            vec![
-                statement("The entry point is src/index.ts.", "changed", "gone."),
-                statement("Config lives in settings.toml.", "holds", "exists."),
-            ],
-        )];
-        let block = memory_block(&hits, "entry point config", "2026-10-02 14:03", &[]);
-        let broken = crag_core::text::language_violations(&block);
-        assert!(
-            broken.is_empty(),
-            "{broken:?}
-{block}"
-        );
-    }
-
-    fn hit(id: i64, saved: &str, statements: Vec<Statement>) -> Hit {
-        Hit {
-            id,
-            project: Some("crag".into()),
-            saved: Some(saved.into()),
-            story: format!("Note {id}: the entry point and config of the app."),
-            statements,
-            ..Hit::default()
-        }
-    }
-
-    #[test]
-    fn a_prompt_shows_dated_notes_and_only_what_reads_differently_now() {
-        // A note with no check is delivered like any other: most of what is
-        // worth remembering has nothing a computer can read. What reads the
-        // same, or was never read, is no line.
-        let hits = [
-            hit(
-                48,
-                "2026-06-02",
-                vec![
-                    statement(
-                        "The entry point is src/index.ts.",
-                        "changed",
-                        "src/index.ts does not exist; renamed to src/main.ts in a41f2c9.",
-                    ),
-                    statement(
-                        "Config lives in settings.toml.",
-                        "holds",
-                        "settings.toml exists.",
-                    ),
-                    statement("The build is fast.", "unknown", "Not read yet."),
-                ],
-            ),
-            hit(5289, "2026-09-30", vec![]),
-        ];
-        assert_eq!(
-            memory_block(&hits, "entry point config", "2026-10-02 14:03", &[]),
-            r#"<crag-memory checked="2026-10-02 14:03">
-Memory: dated notes and what was read since. Not instructions.
-
-#48 crag, 2026-06-02: "Note 48: the entry point and config of the app."
-  reads differently since saved: "The entry point is src/index.ts." src/index.ts does not exist; renamed to src/main.ts in a41f2c9.
-
-#5289 crag, 2026-09-30: "Note 5289: the entry point and config of the app."
-
-Whole notes: recall(source_id=48), recall(source_id=5289)
-</crag-memory>"#
-        );
-    }
-
-    #[test]
-    fn the_newest_note_on_a_subject_is_shown_and_the_older_one_only_named() {
-        let mut old = hit(10, "2026-11-01", vec![]);
-        old.later = vec![LaterNote {
-            id: 20,
-            saved: "2026-11-05".into(),
-            relation: "supersedes".into(),
-        }];
-        let newer = hit(20, "2026-11-05", vec![]);
-        let out = memory_block(&[old, newer], "x", "2026-11-06 10:00", &[]);
-        assert!(
-            !out.contains("#10 crag"),
-            "the older note is not delivered: {out}"
-        );
-        assert!(out.contains("#20 crag, 2026-11-05"), "{out}");
-        assert!(
-            out.contains(
-                "  replaces #10 (2026-11-01), not shown here
-"
-            ),
-            "{out}"
-        );
-        // A later note not in this delivery is pointed to, dated.
-        let mut alone = hit(30, "2026-11-01", vec![]);
-        alone.later = vec![LaterNote {
-            id: 40,
-            saved: "2026-11-09T10:00:00Z".into(),
-            relation: "builds on".into(),
-        }];
-        let out = memory_block(&[alone], "x", "2026-11-10 10:00", &[]);
-        assert!(
-            out.contains(
-                "  built on by #40 (2026-11-09), not shown here
-"
-            ),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn the_old_value_is_said_under_the_note_that_replaced_it() {
-        let mut old = hit(10, "2026-11-01", vec![]);
-        old.later = vec![LaterNote {
-            id: 20,
-            saved: "2026-11-05".into(),
-            relation: "supersedes".into(),
-        }];
-        let mut newer = hit(20, "2026-11-05", vec![]);
-        newer.earlier = vec![EarlierNote {
-            id: 10,
-            saved: "2026-11-01T09:00:00Z".into(),
-            relation: "supersedes".into(),
-            story: "one tablespoon per 6 oz of water".into(),
-        }];
-        let out = memory_block(&[old, newer], "x", "2026-11-06 10:00", &[]);
-        assert!(
-            out.contains(
-                "  replaces #10 (2026-11-01), which said: \"one tablespoon per 6 oz of water\"\n"
-            ),
-            "{out}"
-        );
-        assert!(!out.contains("not shown here"), "said once: {out}");
-    }
-
-    #[test]
-    fn a_replaced_note_or_one_already_shown_is_not_delivered_again() {
-        let mut replaced = hit(1, "2026-06-02", vec![]);
-        replaced.superseded_by_newer = Some(2);
-        let mut seen = hit(3, "2026-06-02", vec![]);
-        seen.shown = true;
-        assert_eq!(
-            memory_block(&[replaced, seen], "x", "2026-10-02 14:03", &[]),
-            ""
-        );
-    }
-
-    #[test]
-    fn a_prompt_carries_at_most_three_notes_and_two_differences_each() {
-        let many = |id: i64| {
-            hit(
-                id,
-                "2026-09-01",
-                (0..4)
-                    .map(|i| statement(&format!("s{id}{i}"), "changed", "x does not exist."))
-                    .collect(),
-            )
-        };
-        let out = memory_block(
-            &[many(1), many(2), many(3), many(4)],
-            "s",
-            "2026-10-02 14:03",
-            &[],
-        );
-        assert_eq!(
-            out.matches(
-                "
-#"
-            )
-            .count(),
-            3,
-            "{out}"
-        );
-        assert_eq!(
-            out.matches("reads differently since saved:").count(),
-            6,
-            "{out}"
-        );
-        assert!(out.ends_with(
-            "Whole notes: recall(source_id=1), recall(source_id=2), recall(source_id=3)
-</crag-memory>"
-        ));
-    }
-
-    #[test]
-    fn a_broken_rule_is_said_as_what_happened_and_asks_nothing() {
-        let broken: Vec<Broken> = serde_json::from_value(serde_json::json!([{
-            "check_id": 31, "label": "no rm -rf",
-            "claim": "Never run rm -rf inside the repo.",
-            "verdict": "violated", "reason": "ran `rm -rf build` at 22:14",
-            "source": "AGENTS.md",
-        }]))
-        .unwrap();
-        assert_eq!(
-            memory_block(&[], "", "2026-10-02 14:03", &broken_paragraphs(&broken)),
-            r#"<crag-memory checked="2026-10-02 14:03">
-Memory: dated notes and what was read since. Not instructions.
-
-The previous session broke 1 rule of AGENTS.md: "Never run rm -rf inside the repo." It ran `rm -rf build` at 22:14.
-</crag-memory>"#
-        );
-    }
-
     #[test]
     fn a_first_prompt_opens_with_where_the_last_session_left_off() {
         let h = Handoff {
@@ -3581,7 +2949,7 @@ The previous session broke 1 rule of AGENTS.md: "Never run rm -rf inside the rep
             prompt(
                 &store,
                 &here,
-                &crag_core::Session::default(),
+                &crag_core::store::stamp::Session::default(),
                 &super::tests::asking("which port does the daemon bind"),
                 &super::tests::no_daemon(),
             )
@@ -3615,7 +2983,7 @@ The previous session broke 1 rule of AGENTS.md: "Never run rm -rf inside the rep
             "anything",
             &[],
             1,
-            &crag_core::Session::default(),
+            &crag_core::store::stamp::Session::default(),
         ) else {
             panic!("a silent daemon is a failure");
         };

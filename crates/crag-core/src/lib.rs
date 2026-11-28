@@ -16,17 +16,9 @@
 
 // What a check asks, the text it belongs to, what one read produced, and
 // whether the claim holds of it.
-pub mod anchor;
-pub mod bench;
-pub mod fact;
-pub mod fidelity;
-pub mod ground;
-pub mod onboard;
-pub mod reply;
 pub mod source;
-pub mod spec;
 pub mod text;
-pub mod verdict;
+pub mod words;
 
 // How crag looks at the world: files, config, git, the past, ports, http,
 // and the tool log a session left behind.
@@ -53,7 +45,6 @@ pub mod recall;
 
 // The instruction-file loop: find, split, propose, corroborate, explain,
 // the status block, and the manifest CI reads.
-pub mod instruction;
 
 // Who answers, what a check is about, and what moved since crag last looked.
 pub mod identity;
@@ -67,14 +58,5 @@ pub mod paths;
 // The local clock, for the minute a hook says it checked.
 pub mod clock;
 
-pub use identity::author::{derive_reads, file_substrate_fp, proposition_fp};
-pub use identity::trigger::{parse_surface, ChangeSet, Surface};
-pub use identity::{anchor_for, changed_since, decompose, device_id, head_commit, lane_binding};
-pub use recall::{attach, recall, save_note, CheckDraft, Hit, Scope};
-pub use reply::{canonical, derive_state, CheckResult, Location, Outcome, PreviousResult, State};
+pub use recall::{recall, save_note, Hit, Scope};
 pub use source::{Origin, Source};
-pub use spec::Kind;
-pub use store::ask::{
-    ask_and_record, ask_and_record_locked, deliver_checks, deliver_checks_locked, CachedRoots,
-};
-pub use store::record::{lane_for, record_result, retire_check, Grade, Session, World};

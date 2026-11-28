@@ -242,7 +242,7 @@ pub fn store(conn: &Connection, source_id: i64, model: &str, vector: &[f32]) -> 
             model,
             vector.len() as i64,
             encode(vector),
-            crate::store::record::utcnow_iso()
+            crate::store::stamp::utcnow_iso()
         ],
     )?;
     Ok(())

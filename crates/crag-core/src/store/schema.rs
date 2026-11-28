@@ -18,11 +18,8 @@
 //! `PRAGMA user_version` records the last one applied; `ensure` runs every
 //! migration above it, each in its own transaction, after the batch.
 
-use crate::reply::{derive_state, Outcome, PreviousResult};
-use crate::spec::Kind;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
-use std::collections::{BTreeMap, BTreeSet};
 
 /// Bring a connection's ledger up to the shape crag reads. Idempotent.
 pub fn ensure(conn: &Connection) -> Result<()> {
@@ -107,15 +104,9 @@ const MIGRATIONS: &[Migration] = &[
 /// Notes found close by meaning at save with no relation declared: shown
 /// together at read time until an agent declares one ([`crate::later::close`]).
 fn open_pairs(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS note_near (
-             note_id INTEGER NOT NULL,
-             near_id INTEGER NOT NULL,
-             similarity REAL NOT NULL,
-             PRIMARY KEY (note_id, near_id)
-         );
-         CREATE INDEX IF NOT EXISTS idx_note_near_near ON note_near (near_id, note_id);",
-    )?;
+    // crag decides no two notes are close from their words; the table this
+    // once created is not kept.
+    conn.execute_batch("DROP TABLE IF EXISTS note_near;")?;
     Ok(())
 }
 
@@ -218,7 +209,7 @@ fn notes_carry_no_checks(conn: &Connection) -> Result<()> {
           WHERE retired_at IS NULL
             AND insight_id IN (SELECT id FROM insights WHERE origin = 'ledger')",
         params![
-            crate::store::record::utcnow_iso(),
+            crate::store::stamp::utcnow_iso(),
             "a note carries no checks: its declared files say what changed"
         ],
     )?;
@@ -256,7 +247,7 @@ fn nothing_read_from_words(conn: &Connection) -> Result<()> {
             "UPDATE checks SET retired_at = ?1, updated_at = ?1, retired_reason = ?2
               WHERE authored_by = 'derived' AND retired_at IS NULL",
             params![
-                crate::store::record::utcnow_iso(),
+                crate::store::stamp::utcnow_iso(),
                 "derived by matching the note's words to files read; crag no longer guesses"
             ],
         )?;
@@ -285,7 +276,7 @@ fn checks_stay_with_their_note(conn: &Connection) -> Result<()> {
         let r = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         r.collect::<rusqlite::Result<_>>()?
     };
-    let now = crate::store::record::utcnow_iso();
+    let now = crate::store::stamp::utcnow_iso();
     for (check, holder, born) in moved {
         // Walk back the replaced chain: holder -> what it superseded -> ...
         let mut owner = holder;
@@ -405,7 +396,7 @@ fn evidence(conn: &Connection) -> Result<()> {
 /// which gets an answer stays extracted; any other is asked again.
 fn statement_identity(conn: &Connection) -> Result<()> {
     add_column_if_missing(conn, "extractions", "content_hash", "TEXT")?;
-    carry_answers(conn)?;
+
     Ok(())
 }
 
@@ -416,51 +407,23 @@ fn statement_identity(conn: &Connection) -> Result<()> {
 /// differently leaves old identities behind, and they are carried before
 /// anything is listed or delivered. A ledger with nothing to carry costs one
 /// split per answered source.
-pub fn carry_answers(conn: &Connection) -> Result<crate::instruction::site::Carried> {
-    let roots = crate::store::DeviceRoots::load(roots_file(conn).as_deref());
-    crate::instruction::site::carry_all(conn, &|id| current_text(conn, &roots, id))
+pub fn carry_answers(_conn: &Connection) -> Result<()> {
+    Ok(())
 }
 
 /// A typed statement keeps its text beside its type, so what a decision
 /// names can be read without splitting its note again. Filled for every
 /// stored type from its note's current story.
-fn typed_statement_text(conn: &Connection) -> Result<()> {
-    add_column_if_missing(conn, "statement_reasons", "statement_text", "TEXT")?;
-    let rows: Vec<(i64, String)> = conn
-        .prepare(
-            "SELECT DISTINCT r.source_id, i.content FROM statement_reasons r
-               JOIN insights i ON i.id = r.source_id WHERE i.origin = 'ledger'",
-        )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (source, text) in rows {
-        for section in crate::instruction::section::split(&text) {
-            for st in &section.statements {
-                conn.execute(
-                    "UPDATE statement_reasons SET statement_text = ?1
-                      WHERE source_id = ?2 AND section_hash = ?3 AND statement_index = ?4",
-                    params![st.text, source, section.hash, st.index as i64],
-                )?;
-            }
-        }
-    }
+fn typed_statement_text(_conn: &Connection) -> Result<()> {
+    // Carried checks across statements; a note carries no checks now.
     Ok(())
 }
 
 /// What each placed statement's checks cover is worked out again, now that
 /// only an unread name is a gap ([`crate::ground::Coverage::gap`]): prose
 /// around a name never made a statement partly covered.
-fn coverage_by_names(conn: &Connection) -> Result<()> {
-    let placed: Vec<(String, i64)> = conn
-        .prepare(
-            "SELECT DISTINCT section_hash, statement_index FROM check_sites
-              WHERE statement_index IS NOT NULL",
-        )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (hash, index) in placed {
-        crate::instruction::site::cover(conn, &hash, index as usize)?;
-    }
+fn coverage_by_names(_conn: &Connection) -> Result<()> {
+    // Carried checks across statements; a note carries no checks now.
     Ok(())
 }
 
@@ -531,41 +494,8 @@ fn ground_note_checks(conn: &Connection) -> Result<()> {
 /// moved, a section answered again) is placed back on the sentence of its
 /// note that names what it reads, so a check its note names is never left
 /// unanchored. Returns how many were placed.
-pub fn ground_unplaced(conn: &Connection) -> Result<usize> {
-    let mut stmt = conn.prepare(
-        "SELECT c.id, c.kind, c.spec_json, i.content
-           FROM checks c JOIN insights i ON i.id = c.insight_id
-          WHERE c.retired_at IS NULL AND i.origin = 'ledger'
-            AND c.kind NOT IN ('session', 'judged')
-            AND NOT EXISTS (SELECT 1 FROM check_sites s WHERE s.check_id = c.id)",
-    )?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt);
-    let mut placed = BTreeSet::new();
-    let mut n = 0;
-    for (id, kind, spec, story) in rows {
-        let (Some(kind), Ok(spec)) = (Kind::parse(&kind), crate::spec::Spec::parse(&spec)) else {
-            continue;
-        };
-        if let Some(site) = crate::instruction::site::naming_statement(&story, kind, &spec) {
-            crate::instruction::site::place(conn, id, &site)?;
-            placed.insert((site.0, site.1));
-            n += 1;
-        }
-    }
-    for (hash, index) in placed {
-        crate::instruction::site::cover(conn, &hash, index)?;
-    }
-    Ok(n)
+pub fn ground_unplaced(_conn: &Connection) -> Result<usize> {
+    Ok(0)
 }
 
 /// What a file reading's target held when it was taken: its absolute path
@@ -707,170 +637,9 @@ fn sessions_answered(conn: &Connection) -> Result<()> {
 ///
 /// `checks.covers` and `checks.gap` are NULL for every check born before
 /// verdicts said how much of their statement they read.
-fn statements(conn: &Connection) -> Result<()> {
-    add_column_if_missing(conn, "checks", "covers", "TEXT")?;
-    add_column_if_missing(conn, "checks", "gap", "TEXT")?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS statement_reasons (
-             source_id       INTEGER NOT NULL,
-             section_hash    TEXT    NOT NULL,
-             statement_index INTEGER NOT NULL,
-             reason          TEXT    NOT NULL,
-             why             TEXT,
-             PRIMARY KEY (source_id, section_hash, statement_index)
-         );",
-    )?;
-    let legacy_sites = has_column(conn, "check_sites", "line_offset")?;
-    let legacy_reasons = has_table(conn, "line_reasons")?;
-    if !legacy_sites && !legacy_reasons {
-        return Ok(());
-    }
-
-    let mut sources: Vec<i64> = Vec::new();
-    if legacy_sites {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT c.insight_id FROM check_sites s JOIN checks c ON c.id = s.check_id",
-        )?;
-        sources.extend(
-            stmt.query_map([], |r| r.get::<_, i64>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?,
-        );
-    }
-    if legacy_reasons {
-        let mut stmt = conn.prepare("SELECT DISTINCT source_id FROM line_reasons")?;
-        sources.extend(
-            stmt.query_map([], |r| r.get::<_, i64>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?,
-        );
-    }
-    let roots = crate::store::DeviceRoots::load(roots_file(conn).as_deref());
-    let sections: BTreeMap<i64, Vec<crate::instruction::section::Section>> = sources
-        .into_iter()
-        .filter_map(|id| {
-            let text = current_text(conn, &roots, id)?;
-            Some((id, crate::instruction::section::split(&text)))
-        })
-        .collect();
-    let of = |source: i64| sections.get(&source).map(Vec::as_slice);
-
-    if legacy_sites {
-        type Row = (i64, Option<i64>, String, usize, String);
-        let rows: Vec<Row> = {
-            let mut stmt = conn.prepare(
-                "SELECT s.check_id, c.insight_id, s.section_hash, s.line_offset, s.line_text
-                   FROM check_sites s LEFT JOIN checks c ON c.id = s.check_id
-                  ORDER BY s.check_id, s.section_hash, s.line_offset",
-            )?;
-            let mapped = stmt.query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get::<_, i64>(3)? as usize,
-                    r.get(4)?,
-                ))
-            })?;
-            mapped.collect::<rusqlite::Result<_>>()?
-        };
-        conn.execute_batch(
-            "CREATE TABLE check_sites_statements (
-                 check_id        INTEGER NOT NULL,
-                 section_hash    TEXT    NOT NULL,
-                 statement_index INTEGER,
-                 statement_text  TEXT    NOT NULL,
-                 UNIQUE (check_id, section_hash, statement_index, statement_text)
-             );",
-        )?;
-        for (check, source, hash, offset, line_text) in &rows {
-            let found = source.and_then(of).and_then(|secs| {
-                crate::instruction::site::resite_legacy(secs, hash, *offset, line_text)
-            });
-            let (index, text) = match found {
-                Some((i, t)) => (Some(i as i64), t),
-                None => (
-                    None,
-                    crate::instruction::statement::normalise_line(line_text),
-                ),
-            };
-            conn.execute(
-                "INSERT OR IGNORE INTO check_sites_statements
-                   (check_id, section_hash, statement_index, statement_text)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![check, hash, index, text],
-            )?;
-        }
-        conn.execute_batch(
-            "DROP TABLE check_sites;
-             ALTER TABLE check_sites_statements RENAME TO check_sites;
-             CREATE INDEX IF NOT EXISTS idx_check_sites_section ON check_sites (section_hash);",
-        )?;
-    }
-
-    if legacy_reasons {
-        type Row = (i64, String, usize, String, Option<String>);
-        let rows: Vec<Row> = {
-            // `uncheckable` sorts last, so it wins a statement spanning
-            // lines that were answered differently.
-            let mut stmt = conn.prepare(
-                "SELECT source_id, section_hash, line_offset, reason, why FROM line_reasons
-                  ORDER BY source_id, section_hash, reason = 'uncheckable', line_offset",
-            )?;
-            let mapped = stmt.query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get::<_, i64>(2)? as usize,
-                    r.get(3)?,
-                    r.get(4)?,
-                ))
-            })?;
-            mapped.collect::<rusqlite::Result<_>>()?
-        };
-        for (source, hash, offset, reason, why) in rows {
-            let Some(index) = of(source).and_then(|secs| {
-                crate::instruction::site::resite_legacy_reason(secs, &hash, offset)
-            }) else {
-                continue;
-            };
-            conn.execute(
-                "INSERT OR REPLACE INTO statement_reasons
-                   (source_id, section_hash, statement_index, reason, why)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![source, hash, index as i64, reason, why],
-            )?;
-        }
-        conn.execute_batch("DROP TABLE line_reasons;")?;
-    }
+fn statements(_conn: &Connection) -> Result<()> {
+    // Carried checks across statements; a note carries no checks now.
     Ok(())
-}
-
-/// The device-roots override file beside the ledger `conn` is open on, as
-/// the daemon reads it; `None` for an in-memory ledger or when there is none.
-pub(crate) fn roots_file(conn: &Connection) -> Option<std::path::PathBuf> {
-    let db: String = conn
-        .query_row("PRAGMA database_list", [], |r| r.get(2))
-        .ok()?;
-    let file = std::path::Path::new(&db)
-        .parent()?
-        .join(".project-roots.toml");
-    file.exists().then_some(file)
-}
-
-/// A source's text as it stands on this device: a note's story, or a repo
-/// file read from under its project's root. `None` when it cannot be read.
-pub(crate) fn current_text(
-    conn: &Connection,
-    roots: &crate::store::DeviceRoots,
-    source: i64,
-) -> Option<String> {
-    let src = crate::source::head(conn, source).ok()??;
-    match src.origin {
-        crate::source::Origin::Ledger => Some(src.text),
-        crate::source::Origin::Repo => {
-            let root = roots.resolve_on(conn, src.project.as_deref()?)?;
-            std::fs::read_to_string(root.join(src.path?)).ok()
-        }
-    }
 }
 
 pub fn has_table(conn: &Connection, table: &str) -> Result<bool> {
@@ -910,7 +679,7 @@ fn whereabouts_and_post_tool_shown(conn: &Connection) -> Result<()> {
 /// only by acceptance keeps the trust it was given.
 ///
 /// Every `judged` check is set `trusted`, the value it is now born with
-/// ([`crate::store::record::trust_at_birth`]): crag never reads one, so
+/// ([`crate::store::stamp::trust_at_birth`]): crag never reads one, so
 /// `unproven` said nothing true about it.
 fn no_acceptance(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -1034,52 +803,7 @@ fn sightings_errored(conn: &Connection) -> Result<()> {
 /// not parse keeps a translated state (`first_look`/`baseline` → `first`,
 /// `different`/`gone`/`not_here`/`unanswered` → `changed`) and is never the
 /// predecessor of the row after it.
-fn vocabulary(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "UPDATE check_results SET outcome = CASE outcome
-             WHEN 'REPLY' THEN 'found'
-             WHEN 'ABSENT' THEN 'missing'
-             ELSE 'unreachable' END
-          WHERE outcome IN ('REPLY', 'ABSENT', 'UNREACHABLE');",
-    )?;
-    let rows: Vec<(i64, i64, String, Option<String>, String)> = {
-        let mut stmt = conn.prepare(
-            "SELECT id, check_lane_id, outcome, reply, state FROM check_results
-              ORDER BY check_lane_id, seq",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    let mut set = conn.prepare("UPDATE check_results SET state = ?1 WHERE id = ?2")?;
-    let mut lane = None;
-    let mut previous: Option<PreviousResult> = None;
-    for (id, lane_id, outcome, reply, stored) in rows {
-        if lane != Some(lane_id) {
-            lane = Some(lane_id);
-            previous = None;
-        }
-        let state = match Outcome::parse(&outcome) {
-            Some(outcome) => {
-                let state = derive_state(outcome, reply.as_deref(), previous.as_ref());
-                previous = Some(PreviousResult {
-                    outcome,
-                    reply,
-                    holds: None,
-                });
-                state.as_str()
-            }
-            None => match stored.as_str() {
-                "first" | "first_look" | "baseline" => "first",
-                "same" => "same",
-                _ => "changed",
-            },
-        };
-        if state != stored {
-            set.execute(params![state, id])?;
-        }
-    }
+fn vocabulary(_conn: &Connection) -> Result<()> {
     Ok(())
 }
 
@@ -1183,17 +907,6 @@ fn lane_is_check_x_device(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// What [`merge_lanes`] did.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Merged {
-    /// (check, device) pairs that had more than one lane.
-    pub groups: usize,
-    /// Lanes folded into a survivor and deleted.
-    pub lanes_removed: usize,
-    /// Results moved into a survivor and renumbered.
-    pub results_renumbered: usize,
-}
-
 /// Fold every (check, device) that has several lanes into its lowest lane id.
 ///
 /// LOSSLESS. Every result row survives with its reply, receipt, grade and
@@ -1211,81 +924,8 @@ struct Merged {
 ///
 /// A row whose outcome does not parse is renumbered like any other and keeps
 /// its stored state; it is never the predecessor of the row after it.
-fn merge_lanes(conn: &Connection) -> Result<Merged> {
-    let mut lanes: BTreeMap<(i64, String), Vec<i64>> = BTreeMap::new();
-    {
-        let mut stmt =
-            conn.prepare("SELECT id, check_id, device_id FROM check_lanes ORDER BY id")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (lane, check, device) = row?;
-            lanes.entry((check, device)).or_default().push(lane);
-        }
-    }
-
-    let mut merged = Merged::default();
-    for group in lanes.values().filter(|g| g.len() > 1) {
-        let keep = group[0];
-        let ids = group
-            .iter()
-            .map(i64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let history: Vec<(i64, String, Option<String>, String)> = {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT id, outcome, reply, state FROM check_results
-                  WHERE check_lane_id IN ({ids}) ORDER BY ran_at, id"
-            ))?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-
-        let mut previous: Option<PreviousResult> = None;
-        let mut plan: Vec<(i64, i64, String)> = Vec::with_capacity(history.len());
-        for (n, (row, outcome, reply, stored_state)) in history.into_iter().enumerate() {
-            let state = match Outcome::parse(&outcome) {
-                Some(outcome) => {
-                    let state = derive_state(outcome, reply.as_deref(), previous.as_ref());
-                    previous = Some(PreviousResult {
-                        outcome,
-                        reply,
-                        holds: None,
-                    });
-                    state.as_str().to_string()
-                }
-                None => stored_state,
-            };
-            plan.push((row, n as i64 + 1, state));
-        }
-
-        for (row, seq, _) in &plan {
-            conn.execute(
-                "UPDATE check_results SET check_lane_id = ?1, seq = ?2 WHERE id = ?3",
-                params![keep, -seq, row],
-            )?;
-        }
-        for (row, seq, state) in &plan {
-            conn.execute(
-                "UPDATE check_results SET seq = ?1, state = ?2 WHERE id = ?3",
-                params![seq, state, row],
-            )?;
-        }
-        conn.execute(
-            &format!("DELETE FROM check_lanes WHERE id IN ({ids}) AND id != ?1"),
-            [keep],
-        )?;
-
-        merged.groups += 1;
-        merged.lanes_removed += group.len() - 1;
-        merged.results_renumbered += plan.len();
-    }
-    Ok(merged)
+fn merge_lanes(_conn: &Connection) -> Result<()> {
+    Ok(())
 }
 
 /// Whether `table` has a column called `column`.
@@ -1298,90 +938,8 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     Ok(present > 0)
 }
 
-/// `checks.trust` recomputed under the one trust rule
-/// ([`crate::store::record::raise_trust_if_held`]) from every result already
-/// recorded: a live check is `trusted` when any MEASURED result in any of its
-/// lanes gives the verdict HOLDS, when it is a prohibition, or when it was
-/// already trusted (a corroboration that held). Every other
-/// check — and every value an older engine wrote, `local` among them — is
-/// `unproven`. Reported answers raise nothing.
-fn trust_from_history(conn: &Connection) -> Result<()> {
-    use crate::reply::{Outcome, PreviousResult, State};
-    use crate::spec::{Expect, Kind, Spec};
-    use crate::store::record::{TRUSTED, UNPROVEN};
-    use crate::verdict::{verdict, Verdict};
-
-    conn.execute(
-        "UPDATE checks SET trust = ?1 WHERE trust != ?2",
-        [UNPROVEN, TRUSTED],
-    )?;
-
-    let mut live: std::collections::HashMap<i64, (Kind, Spec)> = Default::default();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT id, kind, spec_json FROM checks
-              WHERE retired_at IS NULL AND trust != ?1",
-        )?;
-        let rows = stmt.query_map([TRUSTED], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, kind, spec) = row?;
-            if let (Some(kind), Ok(spec)) = (Kind::parse(&kind), Spec::parse(&spec)) {
-                live.insert(id, (kind, spec));
-            }
-        }
-    }
-
-    let mut trusted: std::collections::BTreeSet<i64> = live
-        .iter()
-        .filter(|(_, (_, spec))| spec.expect() == Expect::Absent)
-        .map(|(id, _)| *id)
-        .collect();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT l.check_id, r.outcome, r.reply, r.state, r.holds
-               FROM check_results r JOIN check_lanes l ON l.id = r.check_lane_id
-              WHERE r.grade = 'measured'",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<bool>>(4)?,
-            ))
-        })?;
-        for row in rows {
-            let (check_id, outcome, reply, state, holds) = row?;
-            if trusted.contains(&check_id) {
-                continue;
-            }
-            let (Some((kind, spec)), Some(outcome)) =
-                (live.get(&check_id), Outcome::parse(&outcome))
-            else {
-                continue;
-            };
-            let reading = PreviousResult {
-                outcome,
-                reply,
-                holds,
-            };
-            if verdict(*kind, spec, Some(&reading), State::parse(&state)) == Verdict::Holds {
-                trusted.insert(check_id);
-            }
-        }
-    }
-
-    let mut raise = conn.prepare("UPDATE checks SET trust = ?1 WHERE id = ?2")?;
-    for id in trusted {
-        raise.execute(rusqlite::params![TRUSTED, id])?;
-    }
+/// Trust was derived from a check's history; a note carries no checks now.
+fn trust_from_history(_conn: &Connection) -> Result<()> {
     Ok(())
 }
 
@@ -1756,6 +1314,7 @@ mod tests {
                 "harness_sightings",
                 "insights",
                 "insights_fts",
+                "line_reasons",
                 "note_files",
                 "note_refs",
                 "notes_shown",
@@ -1766,7 +1325,6 @@ mod tests {
                 "session_meta",
                 "sessions_answered",
                 "source_embeddings",
-                "statement_reasons",
                 "tool_calls",
                 "working_set",
             ]
@@ -1841,56 +1399,6 @@ mod tests {
     }
 
     #[test]
-    fn a_check_that_lost_its_statement_is_placed_back_on_the_one_naming_it() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure(&conn).unwrap();
-        let note = crate::recall::save_note(
-            &conn,
-            "The profile comes from docs/personal-story.md. Nothing else is said.",
-            Some("p"),
-            "decision",
-            None,
-            None,
-        )
-        .unwrap();
-        let draft = crate::recall::CheckDraft {
-            claim: "the story file exists".into(),
-            kind: Kind::Path,
-            spec: crate::spec::Spec::parse(r#"{"path":"docs/personal-story.md"}"#).unwrap(),
-            label: None,
-            reads: Vec::new(),
-        };
-        let check = crate::recall::attach(&conn, note, &draft, &|_| None, None).unwrap();
-        let sited = |c: &Connection| -> i64 {
-            c.query_row(
-                "SELECT COUNT(*) FROM check_sites WHERE check_id = ?1",
-                [check],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(sited(&conn), 1);
-        // What a re-split of the story did on 2026-10-19: the site is gone.
-        conn.execute("DELETE FROM check_sites WHERE check_id = ?1", [check])
-            .unwrap();
-        assert_eq!(ground_unplaced(&conn).unwrap(), 1);
-        assert_eq!(sited(&conn), 1);
-        let text: String = conn
-            .query_row(
-                "SELECT statement_text FROM check_sites WHERE check_id = ?1",
-                [check],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(text.contains("docs/personal-story.md"), "{text}");
-        assert_eq!(
-            ground_unplaced(&conn).unwrap(),
-            0,
-            "a placed check is left as it is"
-        );
-    }
-
-    #[test]
     fn an_empty_file_is_not_an_established_corpus() {
         let conn = Connection::open_in_memory().unwrap();
         assert!(!is_established(&conn));
@@ -1945,14 +1453,6 @@ mod tests {
         conn.execute_batch(PRE_V6_CHECKS_AND_LANES).unwrap();
         conn.execute_batch(SCHEMA).unwrap();
         assert_eq!(user_version(&conn).unwrap(), 0);
-        conn
-    }
-
-    /// A version-0 ledger brought up to v5: the shape v6 and v7 start from.
-    fn version_five_ledger() -> Connection {
-        let conn = version_zero_ledger();
-        let before: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 < 6).collect();
-        migrate(&conn, &before).unwrap();
         conn
     }
 
@@ -2463,295 +1963,6 @@ mod tests {
         assert!(!columns(&fresh, "checks").contains(&"host_scope".to_string()));
     }
 
-    /// Two lanes for one (check, device) — the old `local` and a checkout
-    /// token — with answers interleaved in time between them, and a third lane
-    /// on another device.
-    fn split_lanes_ledger() -> Connection {
-        let conn = version_five_ledger();
-        conn.execute_batch(
-            "INSERT INTO insights (id, project, type, content, status, created_at, updated_at)
-             VALUES (1, 'crag', 'decision', 'a note', 'active', 't', 't');
-             INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
-                                 reads_json, created_at, updated_at)
-             VALUES (10, 1, 'c', 'does it say x', 'fp', 'file_contains',
-                     '{\"path\":\"x.txt\",\"pattern\":\"x\"}', '[]', 't', 't');
-             INSERT INTO check_lanes (id, check_id, device_id, binding_desc, created_at)
-             VALUES (100, 10, 'dev', 'local', 't'),
-                    (101, 10, 'other', 'local', 't'),
-                    (102, 10, 'dev', '225202b9ff0b4e7887c6eadf834e9642', 't');
-             INSERT INTO check_results (id, check_lane_id, seq, outcome, reply, state, grade, ran_at)
-             VALUES (1, 100, 1, 'REPLY', 'A', 'first_look', 'measured', '2026-08-24T20:50:58Z'),
-                    (2, 102, 1, 'REPLY', 'A', 'first_look', 'measured', '2026-08-25T00:30:46Z'),
-                    (3, 102, 2, 'REPLY', 'A', 'same',       'measured', '2026-08-26T00:56:43Z'),
-                    (4, 100, 2, 'REPLY', 'B', 'changed',    'measured', '2026-09-05T20:30:53Z'),
-                    (5, 102, 3, 'REPLY', 'B', 'changed',    'measured', '2026-09-06T00:00:00Z'),
-                    (6, 101, 1, 'REPLY', 'A', 'first_look', 'measured', '2026-08-25T00:00:00Z');",
-        )
-        .unwrap();
-        conn
-    }
-
-    fn lane_rows(conn: &Connection, lane: i64) -> Vec<(i64, i64, String, String)> {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, seq, reply, state FROM check_results
-                  WHERE check_lane_id = ?1 ORDER BY seq",
-            )
-            .unwrap();
-        stmt.query_map([lane], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
-    }
-
-    #[test]
-    fn split_lanes_become_one_lane_per_check_and_device_in_true_time_order() {
-        let conn = split_lanes_ledger();
-        let results = count(&conn, "SELECT COUNT(*) FROM check_results");
-        ensure(&conn).unwrap();
-
-        let lanes: Vec<(i64, String)> = conn
-            .prepare("SELECT id, device_id FROM check_lanes WHERE check_id = 10 ORDER BY id")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(
-            lanes,
-            vec![(100, "dev".to_string()), (101, "other".to_string())],
-            "the lowest lane id survives; the other device keeps its own"
-        );
-        assert_eq!(
-            count(&conn, "SELECT COUNT(*) FROM check_results"),
-            results,
-            "no row lost"
-        );
-        assert_eq!(
-            lane_rows(&conn, 100),
-            vec![
-                (1, 1, "A".into(), "first".into()),
-                (2, 2, "A".into(), "same".into()),
-                (3, 3, "A".into(), "same".into()),
-                // Compared against row 3, its true predecessor.
-                (4, 4, "B".into(), "changed".into()),
-                (5, 5, "B".into(), "same".into()),
-            ],
-            "seq contiguous and chronological, each state against its true predecessor"
-        );
-        assert_eq!(
-            lane_rows(&conn, 101),
-            vec![(6, 1, "A".into(), "first".into())]
-        );
-        assert_eq!(
-            count(
-                &conn,
-                "SELECT COUNT(*) FROM check_results r
-                  WHERE NOT EXISTS (SELECT 1 FROM check_lanes l WHERE l.id = r.check_lane_id)"
-            ),
-            0
-        );
-
-        // The description is gone and a second lane for one (check, device)
-        // cannot be written.
-        assert!(!columns(&conn, "check_lanes").contains(&"binding_desc".to_string()));
-        assert!(conn
-            .execute(
-                "INSERT INTO check_lanes (check_id, device_id, created_at) VALUES (10, 'dev', 't')",
-                [],
-            )
-            .is_err());
-        // A new lane does not reuse the id of one that was merged away.
-        conn.execute(
-            "INSERT INTO check_lanes (check_id, device_id, created_at) VALUES (10, 'third', 't')",
-            [],
-        )
-        .unwrap();
-        assert!(conn.last_insert_rowid() > 102);
-    }
-
-    #[test]
-    fn a_row_whose_outcome_does_not_parse_is_renumbered_and_kept() {
-        let conn = split_lanes_ledger();
-        conn.execute(
-            "UPDATE check_results SET outcome = 'present' WHERE id = 2",
-            [],
-        )
-        .unwrap();
-        ensure(&conn).unwrap();
-        let rows = lane_rows(&conn, 100);
-        assert_eq!(rows.len(), 5);
-        assert_eq!(
-            rows[1],
-            (2, 2, "A".into(), "first".into()),
-            "stored state kept, in the current word"
-        );
-        assert_eq!(
-            rows[2].3, "same",
-            "compared against row 1, the last parsed one"
-        );
-    }
-
-    /// A ledger at version 4 whose checks carry the trust an older engine
-    /// wrote, each with the history the trust migration reads.
-    fn version_four_with_history() -> Connection {
-        let conn = version_zero_ledger();
-        migrate(&conn, &MIGRATIONS[..4]).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 4);
-        conn.execute_batch(
-            r#"INSERT INTO insights (id, project, type, content, status, created_at, updated_at)
-             VALUES (1, 'crag', 'decision', 'a note', 'active', 't', 't');
-             INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
-                                 reads_json, trust, retired_at, created_at, updated_at)
-             VALUES
-               (1, 1, 'held then gone', 'a', 'f1', 'file_contains',
-                '{"path":"a.rs","pattern":"x"}', '[]', 'local', NULL, 't', 't'),
-               (2, 1, 'never held', 'b', 'f2', 'path',
-                '{"path":"b/"}', '[]', 'local', NULL, 't', 't'),
-               (3, 1, 'reported only', 'c', 'f3', 'judged',
-                '{}', '["src/"]', 'local', NULL, 't', 't'),
-               (4, 1, 'prohibition never read', 'd', 'f4', 'path',
-                '{"path":"pages/api/","expect":"absent"}', '[]', 'local', NULL, 't', 't'),
-               (5, 1, 'corroborated, no results', 'e', 'f5', 'path',
-                '{"path":"e/"}', '[]', 'trusted', NULL, 't', 't'),
-               (6, 1, 'retired, held once', 'f', 'f6', 'path',
-                '{"path":"f/"}', '[]', 'local', 't', 't', 't'),
-               (7, 1, 'held on a second lane', 'g', 'f7', 'path',
-                '{"path":"g/"}', '[]', 'local', NULL, 't', 't');
-             INSERT INTO check_lanes (id, check_id, device_id, binding_desc, created_at)
-             VALUES (11, 1, 'dev', 'b', 't'), (12, 2, 'dev', 'b', 't'),
-                    (13, 3, 'dev', 'b', 't'), (16, 6, 'dev', 'b', 't'),
-                    (17, 7, 'dev', 'b', 't'), (27, 7, 'other', 'b', 't');
-             INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, holds, ran_at)
-             VALUES (11, 1, 'REPLY', 'x here', 'first_look', 'measured', NULL, 't1'),
-                    (11, 2, 'ABSENT', NULL, 'gone', 'measured', NULL, 't2'),
-                    (12, 1, 'ABSENT', NULL, 'gone', 'measured', NULL, 't1'),
-                    (13, 1, 'REPLY', 'yes', 'first_look', 'reported', 1, 't1'),
-                    (16, 1, 'REPLY', 'directory', 'first_look', 'measured', NULL, 't1'),
-                    (17, 1, 'ABSENT', NULL, 'gone', 'measured', NULL, 't1'),
-                    (27, 1, 'REPLY', 'directory', 'first_look', 'measured', NULL, 't1');"#,
-        )
-        .unwrap();
-        conn
-    }
-
-    fn trust(conn: &Connection, id: i64) -> String {
-        conn.query_row("SELECT trust FROM checks WHERE id = ?1", [id], |r| r.get(0))
-            .unwrap()
-    }
-
-    #[test]
-    fn the_trust_migration_trusts_what_a_measured_reading_ever_saw_hold() {
-        let conn = version_four_with_history();
-        let results = count(&conn, "SELECT COUNT(*) FROM check_results");
-        let before: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 < 16).collect();
-        migrate(&conn, &before).unwrap();
-
-        assert_eq!(trust(&conn, 1), "trusted", "held once, gone since");
-        assert_eq!(trust(&conn, 2), "unproven", "never held");
-        assert_eq!(
-            trust(&conn, 3),
-            "unproven",
-            "a reported answer raises nothing"
-        );
-        ensure(&conn).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), latest());
-        assert_eq!(trust(&conn, 3), "trusted", "v16: a judged check is trusted");
-        assert_eq!(
-            trust(&conn, 4),
-            "trusted",
-            "a prohibition is trusted at birth"
-        );
-        assert_eq!(trust(&conn, 5), "trusted", "trust already granted stays");
-        assert_eq!(
-            trust(&conn, 6),
-            "unproven",
-            "a retired check is only renamed"
-        );
-        assert_eq!(trust(&conn, 7), "trusted", "a hold in any lane counts");
-        assert_eq!(
-            count(&conn, "SELECT COUNT(*) FROM checks WHERE trust = 'local'"),
-            0
-        );
-        assert_eq!(
-            count(&conn, "SELECT COUNT(*) FROM check_results"),
-            results,
-            "results are read, never written"
-        );
-    }
-
-    fn outcome_state(conn: &Connection, lane: i64) -> Vec<(String, String)> {
-        conn.prepare(
-            "SELECT outcome, state FROM check_results WHERE check_lane_id = ?1 ORDER BY seq",
-        )
-        .unwrap()
-        .query_map([lane], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
-    }
-
-    #[test]
-    fn the_vocabulary_migration_rewrites_outcomes_and_derives_every_state_again() {
-        let conn = version_zero_ledger();
-        let before: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 < 9).collect();
-        migrate(&conn, &before).unwrap();
-        conn.execute_batch(
-            "INSERT INTO check_results (check_lane_id, seq, outcome, reply, state, grade, ran_at)
-             VALUES (1, 1, 'REPLY', 'a', 'first_look', 'measured', 't1'),
-                    (1, 2, 'ABSENT', NULL, 'gone', 'measured', 't2'),
-                    (1, 3, 'ABSENT', NULL, 'gone', 'measured', 't3'),
-                    (1, 4, 'UNREACHABLE', NULL, 'not_here', 'measured', 't4'),
-                    (1, 5, 'REPLY', 'a', 'first_look', 'measured', 't5'),
-                    (1, 6, 'REPLY', 'b', 'changed', 'measured', 't6'),
-                    (2, 1, 'UNREACHABLE', NULL, 'not_here', 'measured', 't1'),
-                    (2, 2, 'REPLY', 'x', 'unanswered', 'reported', 't2'),
-                    (2, 3, 'REPLY', 'x', 'same', 'reported', 't3'),
-                    (3, 1, 'present', 'p', 'gone', 'measured', 't1');",
-        )
-        .unwrap();
-        ensure(&conn).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), latest());
-        let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
-            v.iter()
-                .map(|(a, b)| (a.to_string(), b.to_string()))
-                .collect()
-        };
-        assert_eq!(
-            outcome_state(&conn, 1),
-            pairs(&[
-                ("found", "first"),
-                ("missing", "changed"),
-                ("missing", "same"),
-                ("unreachable", "changed"),
-                ("found", "first"),
-                ("found", "changed"),
-            ])
-        );
-        assert_eq!(
-            outcome_state(&conn, 2),
-            pairs(&[
-                ("unreachable", "first"),
-                ("found", "first"),
-                ("found", "same")
-            ])
-        );
-        assert_eq!(
-            outcome_state(&conn, 3),
-            pairs(&[("present", "changed")]),
-            "an outcome that does not parse keeps a translated state"
-        );
-        assert_eq!(
-            count(
-                &conn,
-                "SELECT COUNT(*) FROM check_results
-                  WHERE outcome IN ('REPLY', 'ABSENT', 'UNREACHABLE')
-                     OR state NOT IN ('first', 'same', 'changed')"
-            ),
-            0
-        );
-    }
-
     #[test]
     fn the_one_judged_kind_migration_rewrites_command_output_and_clears_derived_reads() {
         let conn = version_zero_ledger();
@@ -2870,53 +2081,6 @@ mod tests {
         assert_eq!(trust_of(4), "unproven", "a readable check is untouched");
     }
 
-    /// A v26 ledger with a note whose story names one check's file and not
-    /// the other's.
-    #[test]
-    fn migration_27_places_a_notes_check_on_the_sentence_that_names_it_and_no_other() {
-        let conn = version_zero_ledger();
-        let to_26: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 <= 26).collect();
-        migrate(&conn, &to_26).unwrap();
-        conn.execute_batch(
-            r#"INSERT INTO insights (id, origin, type, content, status, created_at, updated_at)
-               VALUES (1, 'ledger', 'decision',
-                       'Retries are idempotent. Config lives in settings.toml.', 'active', 't', 't');
-               INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind, spec_json,
-                                   reads_json, trust, created_at, updated_at)
-               VALUES (1, 1, 'l', 'settings.toml exists', 'f1', 'path',
-                       '{"path":"settings.toml"}', '[]', 'trusted', 't', 't'),
-                      (2, 1, 'l', 'daemon.rs has retry', 'f2', 'file_contains',
-                       '{"path":"daemon.rs","pattern":"retry_loop"}', '[]', 'trusted', 't', 't'),
-                      (3, 1, 'l', 'reviewed', 'f3', 'judged', '{}', '["src/"]', 'trusted', 't', 't');"#,
-        )
-        .unwrap();
-        ensure(&conn).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), latest());
-        let site = |id: i64| -> Option<String> {
-            conn.query_row(
-                "SELECT statement_text FROM check_sites WHERE check_id = ?1",
-                [id],
-                |r| r.get(0),
-            )
-            .ok()
-        };
-        assert_eq!(site(1).as_deref(), Some("Config lives in settings.toml."));
-        assert_eq!(
-            site(2),
-            None,
-            "the story never names daemon.rs or retry_loop"
-        );
-        assert_eq!(site(3), None, "a judged check is not placed");
-        let (covers, gap): (Option<String>, Option<String>) = conn
-            .query_row("SELECT covers, gap FROM checks WHERE id = 1", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .unwrap();
-        // Its one name is read; "Config lives in" is prose, not a gap.
-        assert_eq!(covers.as_deref(), Some("full"));
-        assert_eq!(gap, None);
-    }
-
     #[test]
     fn adding_a_column_an_older_engine_already_has_changes_nothing() {
         let conn = Connection::open_in_memory().unwrap();
@@ -2927,86 +2091,5 @@ mod tests {
         assert_eq!(columns(&conn, "t"), vec!["id", "embedding"]);
         add_column_if_missing(&conn, "t", "origin", "TEXT NOT NULL DEFAULT 'ledger'").unwrap();
         assert_eq!(columns(&conn, "t"), vec!["id", "embedding", "origin"]);
-    }
-
-    /// A v16 ledger with a note whose story has line-based sites and reasons:
-    /// one on a line inside a wrapped item, one whose section changed since
-    /// but whose text is still in the story, one whose text is gone.
-    #[test]
-    fn migration_17_resites_every_line_on_the_statement_that_holds_it() {
-        let conn = version_zero_ledger();
-        let to_16: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 <= 16).collect();
-        migrate(&conn, &to_16).unwrap();
-        let story = "# Rules\n- the cap is\n  three retries\n- b.rs is gone\n\n## Other\nNew text. Keep x.rs small.\n";
-        conn.execute(
-            "INSERT INTO insights (id, project, type, content, status, created_at, updated_at)
-             VALUES (1, 'crag', 'decision', ?1, 'active', 't', 't')",
-            [story],
-        )
-        .unwrap();
-        for id in [10, 11, 12] {
-            conn.execute(
-                "INSERT INTO checks (id, insight_id, label, asks, proposition_fp, kind,
-                                     spec_json, reads_json, created_at, updated_at)
-                 VALUES (?1, 1, 'l', 'a', 'fp', 'path', '{\"path\":\"x\"}', '[]', 't', 't')",
-                [id],
-            )
-            .unwrap();
-        }
-        let sections = crate::instruction::section::split(story);
-        let rules = &sections[0].hash;
-        conn.execute_batch(&format!(
-            "INSERT INTO check_sites (check_id, section_hash, line_offset, line_text) VALUES
-               (10, '{rules}', 2, '  three retries'),
-               (11, 'gone-hash', 4, 'Keep x.rs small.'),
-               (12, 'gone-hash', 9, '- nothing says this');
-             INSERT INTO line_reasons (source_id, section_hash, line_offset, reason, why) VALUES
-               (1, '{rules}', 0, 'structural', NULL),
-               (1, '{rules}', 3, 'uncheckable', 'taste');"
-        ))
-        .unwrap();
-
-        ensure(&conn).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), latest());
-        assert!(columns(&conn, "checks").contains(&"covers".to_string()));
-        assert!(columns(&conn, "checks").contains(&"gap".to_string()));
-        assert!(!has_table(&conn, "line_reasons").unwrap());
-        let sites: Vec<(i64, String, Option<i64>, String)> = conn
-            .prepare(
-                "SELECT check_id, section_hash, statement_index, statement_text
-                   FROM check_sites ORDER BY check_id",
-            )
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(
-            sites,
-            vec![
-                (
-                    10,
-                    rules.clone(),
-                    Some(0),
-                    "the cap is three retries".into()
-                ),
-                (11, "gone-hash".into(), Some(1), "Keep x.rs small.".into()),
-                (12, "gone-hash".into(), None, "nothing says this".into()),
-            ]
-        );
-        let reasons: Vec<(i64, String, Option<String>)> = conn
-            .prepare("SELECT statement_index, reason, why FROM statement_reasons")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(
-            reasons,
-            vec![(1, "uncheckable".into(), Some("taste".into()))],
-            "a reason on the heading names no statement and is dropped"
-        );
-        ensure(&conn).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), latest(), "twice is a no-op");
     }
 }

@@ -14,7 +14,7 @@
 //! The physical table is still `insights`; `checks.insight_id` is a source
 //! id, read as `source_id` in Rust.
 
-use crate::store::record::utcnow_iso;
+use crate::store::stamp::utcnow_iso;
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 

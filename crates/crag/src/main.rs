@@ -305,8 +305,6 @@ fn init(argv: &[String]) -> Result<()> {
     // Setting up is per machine, not per repository: a project is identified
     // when a session stands in it. Run inside a repository, init also takes a
     // first look at its instruction files.
-    let cwd = std::env::current_dir()?;
-
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -432,16 +430,6 @@ fn init(argv: &[String]) -> Result<()> {
         }
     }
 
-    if let Some(root) = crag_core::identity::git_toplevel(&cwd) {
-        let started = std::time::Instant::now();
-        let scan = crag_core::onboard::scan(&root);
-        println!();
-        print!(
-            "{}",
-            crag_core::onboard::render(&scan, started.elapsed().as_millis())
-        );
-    }
-
     if attached == 0 {
         println!(
             "\nNo harness found under {}. crag is installed but nothing calls it yet.",
@@ -483,7 +471,7 @@ fn uninstall_all() -> Result<()> {
                 println!(
                     "  {:<12} removed {}",
                     h.name(),
-                    crag_core::verdict::plural(n, "hook")
+                    crag_core::words::plural(n, "hook")
                 );
             }
             Err(e) => println!("  {:<12} SKIPPED: {e}", h.name()),

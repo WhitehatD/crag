@@ -843,7 +843,7 @@ pub fn totals(replays: &[Replay]) -> Totals {
 
 /// The replays as a person reads them.
 pub fn render(replays: &[Replay], t: &Totals) -> String {
-    use crate::verdict::plural;
+    use crate::words::plural;
     let mut out = format!(
         "crag bench: {}, {}, {} of instruction files, {} they made\n\n",
         plural(t.repos, "repository"),
@@ -909,11 +909,11 @@ pub fn render(replays: &[Replay], t: &Totals) -> String {
 /// `3 days`, `5 hours`, `40 minutes`.
 fn days(d: f64) -> String {
     if d >= 1.0 {
-        crate::verdict::plural(d.round() as usize, "day")
+        crate::words::plural(d.round() as usize, "day")
     } else if d * 24.0 >= 1.0 {
-        crate::verdict::plural((d * 24.0).round() as usize, "hour")
+        crate::words::plural((d * 24.0).round() as usize, "hour")
     } else {
-        crate::verdict::plural((d * 1440.0).round().max(1.0) as usize, "minute")
+        crate::words::plural((d * 1440.0).round().max(1.0) as usize, "minute")
     }
 }
 

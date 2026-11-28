@@ -243,7 +243,7 @@ fn phrase(line: &str) -> String {
         p.next().unwrap_or_default(),
         p.next().unwrap_or_default(),
     );
-    format!("{h} ({d}, {})", crate::verdict::quote(s))
+    format!("{h} ({d}, {})", crate::words::quote(s))
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 //! introduced the line's text and reads the check at that commit. The finding is kept in
 //! `corroborations` — held then, did not hold then, no evidence — and a check
 //! that held then is trusted by the same rule as any measured reading that
-//! holds ([`crate::store::record::raise_trust_if_held`]).
+//! holds ([`crate::store::stamp::raise_trust_if_held`]).
 //!
 //! Two searches, kept apart. The commit comes from the INSTRUCTION file's own
 //! history (when did this rule's line appear in `AGENTS.md`), and the check
@@ -170,11 +170,11 @@ fn target(spec: &Spec) -> &str {
 
 /// Store what Corroborate found for `check_id`. A finding that held is a
 /// measured reading that holds, so it goes through the one trust rule
-/// ([`crate::store::record::raise_trust_if_held`]). A later corroboration
+/// ([`crate::store::stamp::raise_trust_if_held`]). A later corroboration
 /// replaces the earlier row; trust once granted is never lowered by a re-run
 /// that finds less evidence.
 pub fn record(conn: &Connection, check_id: i64, c: &Corroboration) -> anyhow::Result<()> {
-    let at = crate::store::record::utcnow_iso();
+    let at = crate::store::stamp::utcnow_iso();
     conn.execute(
         "INSERT INTO corroborations (check_id, outcome, commit_sha, found, at)
          VALUES (?1, ?2, ?3, ?4, ?5)
@@ -185,11 +185,11 @@ pub fn record(conn: &Connection, check_id: i64, c: &Corroboration) -> anyhow::Re
     )?;
     match c {
         Corroboration::HeldThen { .. } => {
-            crate::store::record::raise_trust_if_held(
+            crate::store::stamp::raise_trust_if_held(
                 conn,
                 check_id,
                 Verdict::Holds,
-                crate::store::record::Grade::Measured,
+                crate::store::stamp::Grade::Measured,
             )?;
         }
         Corroboration::DidNotHoldThen { .. } | Corroboration::NoEvidence { .. } => {}

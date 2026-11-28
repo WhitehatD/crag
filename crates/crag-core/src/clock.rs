@@ -1,6 +1,6 @@
 //! The local clock, for the few places crag tells a person what time it is.
 //!
-//! The ledger stores UTC ([`crate::store::record::utcnow_iso`]); a reader
+//! The ledger stores UTC ([`crate::store::stamp::utcnow_iso`]); a reader
 //! reads its own wall clock. A hook says when it checked, and a session rule
 //! says when a call was made, in local time to the minute. Where this
 //! device's offset cannot be found (some platforms refuse it inside a

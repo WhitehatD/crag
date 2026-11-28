@@ -106,7 +106,7 @@ pub struct Earlier {
 /// `text`, so a word the whole note repeats moves nothing. With no query, or
 /// none of its words in `text`, the opening. `...` marks each side cut.
 pub fn window(text: &str, query: Option<&str>, n: usize) -> String {
-    let flat = crate::verdict::one_line(text);
+    let flat = crate::words::one_line(text);
     if flat.chars().count() <= n {
         return flat;
     }
@@ -153,7 +153,7 @@ pub fn window(text: &str, query: Option<&str>, n: usize) -> String {
         }
     }
     if best.0 == 0.0 {
-        return crate::verdict::clip(&flat, n);
+        return crate::words::clip(&flat, n);
     }
     let (_, start, end) = best;
     let mut out = words[start..end].join(" ");

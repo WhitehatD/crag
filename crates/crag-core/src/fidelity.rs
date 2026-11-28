@@ -63,7 +63,7 @@ impl Finding {
             Finding::Unnamed => "its statement does not name what it reads".into(),
             Finding::CommentOnly(line) => format!(
                 "it matches only a comment ({}), which says what the code is meant to do, not what it does",
-                crate::verdict::one_line(line)
+                crate::words::one_line(line)
             ),
             Finding::AbsentUnsaid => {
                 "it forbids what its statement names, and the statement negates nothing".into()

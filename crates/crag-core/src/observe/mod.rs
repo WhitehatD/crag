@@ -17,7 +17,7 @@
 pub mod import;
 
 use crate::read::redact::scan_content_secrets;
-use crate::store::record::utcnow_iso;
+use crate::store::stamp::utcnow_iso;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 

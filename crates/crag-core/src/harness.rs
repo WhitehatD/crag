@@ -140,7 +140,7 @@ pub fn record_error(
 /// The row exists by now ([`record`] or [`record_error`] ran first); a run
 /// whose row does not is tallied as seen once so the time is not lost.
 pub fn record_elapsed(conn: &Connection, harness: &str, event: &str, ms: i64) -> Result<()> {
-    let now = crate::store::record::utcnow_iso();
+    let now = crate::store::stamp::utcnow_iso();
     conn.execute(
         "INSERT INTO harness_sightings
              (harness, event, seen, understood, first_seen_at, last_seen_at,

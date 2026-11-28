@@ -249,14 +249,14 @@ fn commit_phrase(c: &CommitRef) -> String {
         format!(
             "Commit {} ({})",
             c.commit,
-            crate::verdict::quote(&c.subject)
+            crate::words::quote(&c.subject)
         )
     } else {
         format!(
             "Commit {} ({}, {})",
             c.commit,
             c.date,
-            crate::verdict::quote(&c.subject)
+            crate::words::quote(&c.subject)
         )
     }
 }
@@ -369,7 +369,7 @@ pub fn render(scan: &Scan, elapsed_ms: u128) -> String {
     let files: Vec<String> = scan
         .files
         .iter()
-        .map(|(f, n)| format!("{f} ({})", crate::verdict::plural(*n, "statement")))
+        .map(|(f, n)| format!("{f} ({})", crate::words::plural(*n, "statement")))
         .collect();
     if files.is_empty() {
         return "No instruction file here (AGENTS.md, CLAUDE.md, .cursorrules, \
@@ -385,7 +385,7 @@ pub fn render(scan: &Scan, elapsed_ms: u128) -> String {
     let changed = scan.count(Fact::Changed);
     out.push_str(&format!(
         "Checked {} they name in {:.1} s: {} hold, {changed} changed\n",
-        crate::verdict::plural(total, "reference"),
+        crate::words::plural(total, "reference"),
         elapsed_ms as f64 / 1000.0,
         scan.count(Fact::Holds),
     ));
@@ -395,7 +395,7 @@ pub fn render(scan: &Scan, elapsed_ms: u128) -> String {
             f.fact.heading(),
             f.file,
             f.line,
-            crate::verdict::quote(&crate::verdict::clip(&f.statement, 90)),
+            crate::words::quote(&crate::words::clip(&f.statement, 90)),
             f.observed
         ));
     }

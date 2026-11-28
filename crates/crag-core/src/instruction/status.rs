@@ -31,7 +31,7 @@ impl Trust {
     /// including a value an older engine wrote (`local`), which never meant
     /// crag had seen the check read its line.
     pub fn parse(stored: &str) -> Self {
-        if stored == crate::store::record::TRUSTED {
+        if stored == crate::store::stamp::TRUSTED {
             Trust::Trusted
         } else {
             Trust::Unproven
@@ -261,7 +261,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
     };
     let mut out = format!(
         "crag · {} · {holds} hold{by_agent} · {} {} · {} {} · {} {} · {unknown} {}",
-        crate::verdict::plural(rules, "rule"),
+        crate::words::plural(rules, "rule"),
         lines_in(&gone),
         Fact::Changed.counted(),
         lines_in(&found),
@@ -388,7 +388,7 @@ pub fn render_block(entries: &[Entry], coverage: &Coverage, checked: &str, head:
 fn not_here_line(elsewhere: usize) -> String {
     format!(
         "\n{} this machine cannot read.\n",
-        crate::verdict::plural(elsewhere, "rule")
+        crate::words::plural(elsewhere, "rule")
     )
 }
 
@@ -402,7 +402,7 @@ fn edited_line(coverage: &Coverage) -> Option<String> {
     let headings: Vec<String> = coverage.edited.iter().map(|h| format!("\"{h}\"")).collect();
     let mut line = format!(
         "{} edited since their checks were written: propose {}",
-        crate::verdict::plural(coverage.edited.len(), "section"),
+        crate::words::plural(coverage.edited.len(), "section"),
         headings.join(", ")
     );
     if coverage.never_proposed > 0 {
@@ -663,7 +663,7 @@ pub fn current_lines(
 /// whole file's block are never computed two different ways.
 ///
 /// Trust is the stored `trust` column ([`Trust::parse`]): `trusted` once a
-/// reading crag took held ([`crate::store::record::raise_trust_if_held`]).
+/// reading crag took held ([`crate::store::stamp::raise_trust_if_held`]).
 /// `root`, when given, is the repository a stale check's cause is attributed
 /// in; without it a stale check is reported without a cause.
 pub fn entry_for(
@@ -1492,7 +1492,7 @@ the daemon binds loopback only
     }
 
     fn today() -> String {
-        crate::store::record::utcnow_iso()[..10].to_string()
+        crate::store::stamp::utcnow_iso()[..10].to_string()
     }
 
     #[test]

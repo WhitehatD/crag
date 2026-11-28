@@ -30,9 +30,8 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use crag_core::recall::embed::{self, Semantic};
-use crag_core::spec::Spec;
+use crag_core::store::stamp::Session;
 use crag_core::store::{DeviceRoots, Store};
-use crag_core::{CheckDraft, Grade, Kind, Session, World};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -54,144 +53,17 @@ pub struct Engine {
     /// ([`crate::arrival`]): on in the daemon that serves, off in a router a
     /// test builds, so a test sees only what it asked for.
     pub(crate) maintains: bool,
-    /// When each working directory last set off that work, so a burst of
-    /// tool calls from one checkout looks at its HEAD once.
-    pub(crate) arrivals: Mutex<std::collections::HashMap<String, std::time::Instant>>,
-    /// When the daemon last looked for sessions gone quiet.
-    pub(crate) quiet_looked: Mutex<Option<std::time::Instant>>,
-    /// The checkout chain each caller directory stands in, projects to
-    /// roots, with when it was resolved ([`Engine::checkout_of`]).
-    checkouts: Mutex<std::collections::HashMap<String, Checkout>>,
     started: std::time::Instant,
     /// The embedding model and every stored vector, once loaded. Empty until
     /// then, and for good when no model can be had: recall is full-text only
     /// and says so.
     semantic: OnceLock<Arc<Semantic>>,
-    /// The loopback port this daemon listens on, once it is bound. An `http`
-    /// check addressed to `127.0.0.1:<this port>` is answered in-process
-    /// ([`Engine::resolver`]) — never over a socket to itself.
+    /// The loopback port this daemon listens on, once it is bound.
     port: OnceLock<u16>,
 }
 
 pub(crate) type App = Arc<Engine>;
 
-impl Engine {
-    /// The resolver every read this daemon takes goes through: the device's
-    /// roots, and — once the port is known — this daemon's own address
-    /// answered from its own state.
-    ///
-    /// The daemon asks checks inside its request handlers (a note's delivery,
-    /// a check's birth read, the remote sweep). A check on its own address
-    /// read over a socket would wait for the process that is waiting on it
-    /// and time out reading its own `/health` while saving. So an `http`
-    /// check on loopback at this daemon's port gets what a `GET` would: for
-    /// `/health`, status 200 and the body `/health` returns; for another
-    /// route of the daemon, 405 (they take `POST`); for any other path, 404.
-    /// The receipt says `in-process`. Every other loopback port keeps its
-    /// socket read.
-    pub(crate) fn resolver<'a>(&'a self, store: &'a Store) -> crag_core::CachedRoots<'a> {
-        self.resolver_with(store, DeviceRoots::load(self.roots.as_deref()))
-    }
-
-    /// [`Engine::resolver`], with every project of the checkout chain the
-    /// caller declared (`x-crag-cwd`) pinned to that checkout: a read asked
-    /// for an agent answers about the tree that agent is editing. A caller
-    /// that declared nowhere gets the device's roots.
-    pub(crate) fn resolver_at<'a>(
-        &'a self,
-        store: &'a Store,
-        headers: &HeaderMap,
-    ) -> crag_core::CachedRoots<'a> {
-        let mut roots = DeviceRoots::load(self.roots.as_deref());
-        if let Some(cwd) = headers
-            .get(CWD_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .filter(|c| !c.trim().is_empty())
-        {
-            for (project, root) in self.checkout_of(store, cwd) {
-                roots = roots.pin(&project, root);
-            }
-        }
-        self.resolver_with(store, roots)
-    }
-
-    /// The projects and roots of the repository chain at `cwd`, innermost
-    /// first; cached per directory for [`CHECKOUT_TTL`], since resolving it
-    /// spawns git.
-    fn checkout_of(&self, store: &Store, cwd: &str) -> Vec<(String, PathBuf)> {
-        let now = std::time::Instant::now();
-        if let Some((at, chain)) = self
-            .checkouts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(cwd)
-        {
-            if now.duration_since(*at) < CHECKOUT_TTL {
-                return chain.clone();
-            }
-        }
-        let incoming = crate::harness::Incoming {
-            cwd: Some(PathBuf::from(cwd)),
-            ..Default::default()
-        };
-        let roots = DeviceRoots::load(self.roots.as_deref());
-        let chain: Vec<(String, PathBuf)> = crate::hook::standing(&incoming, store, &roots)
-            .map(|s| {
-                s.chain
-                    .into_iter()
-                    .filter_map(|c| c.project.map(|p| (p, c.root)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut cache = self.checkouts.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.len() >= 256 {
-            cache.retain(|_, (at, _)| now.duration_since(*at) < CHECKOUT_TTL);
-        }
-        cache.insert(cwd.to_string(), (now, chain.clone()));
-        chain
-    }
-
-    fn resolver_with<'a>(
-        &'a self,
-        store: &'a Store,
-        roots: DeviceRoots,
-    ) -> crag_core::CachedRoots<'a> {
-        let resolver = crag_core::CachedRoots::new(store, roots);
-        match self.port.get() {
-            Some(port) => resolver.answering_itself(*port, move |path| match path {
-                "/health" => (200, health_body(self).to_string()),
-                p if CALLS.iter().any(|(route, _)| *route == p)
-                    || matches!(
-                        p,
-                        "/first-prompt"
-                            | "/touch"
-                            | "/observe"
-                            | "/before"
-                            | "/sighting"
-                            | "/shown"
-                            | "/delivered"
-                    ) =>
-                {
-                    (405, String::new())
-                }
-                _ => (404, String::new()),
-            }),
-            None => resolver,
-        }
-    }
-}
-
-/// When one caller directory's checkout chain was resolved, and its
-/// projects with their roots, innermost first.
-type Checkout = (std::time::Instant, Vec<(String, PathBuf)>);
-
-/// How long a caller directory's checkout chain is reused before it is
-/// resolved again.
-const CHECKOUT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// The five calls: the route, and the name a caller knows it by.
-///
-/// `save` and `recall` serve a `ledger` source; `propose` serves a `repo`
 /// one; `report` and `retire` serve a check of either. One list, read by
 /// BOTH the router and `/health`. That is what makes the health reply a real
 /// capability handshake rather than a claim: a caller that finds a name here
@@ -242,37 +114,14 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
     // schema up here means `crag daemon` alone is a complete install, and that
     // a ledger restored from a backup taken before a table existed still boots.
     crag_core::store::schema::ensure(&conn)?;
-    // Answers stored under a split this build no longer makes are moved onto
-    // the statements it makes, before any call is served.
-    let (carried, grounded) = {
-        let tx = conn.unchecked_transaction()?;
-        let c = crag_core::store::schema::carry_answers(&tx)?;
-        let g = crag_core::store::schema::ground_unplaced(&tx)?;
-        tx.commit()?;
-        (c, g)
-    };
-    if grounded > 0 {
-        eprintln!("crag: placed {grounded} checks back on the statement that names what they read");
-    }
-    if carried.sections > 0 {
-        eprintln!(
-            "crag: carried answers of {} sections onto their statements ({} still owed)",
-            carried.sections,
-            carried.sections - carried.complete
-        );
-    }
-
     let roots = roots.or_else(|| roots_file(&db));
-    let device = crag_core::device_id(&db);
+    let device = crag_core::identity::device_id(&db);
     let engine = Arc::new(Engine {
         db,
         roots,
         device,
         write: Mutex::new(conn),
         maintains: false,
-        arrivals: Mutex::new(Default::default()),
-        quiet_looked: Mutex::new(None),
-        checkouts: Mutex::new(Default::default()),
         started: std::time::Instant::now(),
         semantic: OnceLock::new(),
         port: OnceLock::new(),
@@ -309,12 +158,9 @@ fn router(engine: App) -> Router {
         .route("/observe", post(observe))
         .route("/before", post(before))
         .route("/sighting", post(sighting))
-        .route("/shown", post(shown))
         .route("/delivered", post(delivered));
-    // A test asks a reconcile pass directly; nothing outside the daemon
-    // does: the daemon runs it itself when a checkout's HEAD moved.
     #[cfg(test)]
-    let router = router.route("/reconcile", post(reconcile)).route(
+    let router = router.route(
         "/test/panic",
         post(|| async {
             panic!("a deliberate test panic in a handler");
@@ -399,8 +245,6 @@ pub fn serve(
     let app = router(engine.clone());
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
-        tokio::spawn(remote_sweeps(engine.clone()));
-        tokio::spawn(warm_standings(engine.clone()));
         if let Some(models) = models {
             tokio::spawn(semantic_start(engine, models));
         }
@@ -569,46 +413,6 @@ fn fail(e: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
-/// Work out every live check's standing once, in the background, at start:
-/// what a stretch of failures began across is a walk through git, the same
-/// answer on every delivery, and the first prompt after a restart should not
-/// be the one that pays for it. Reads only; records nothing.
-async fn warm_standings(app: App) {
-    let started = std::time::Instant::now();
-    let warmed = tokio::task::spawn_blocking(move || -> Result<usize> {
-        let store = Store::open_readonly(&app.db)?;
-        let resolver = app.resolver(&store);
-        let mut n = 0usize;
-        for check in store.live_checks()? {
-            if crag_core::store::ask::standing_now(
-                &store,
-                &resolver,
-                &app.device,
-                check.source_id,
-                check.id,
-            )?
-            .is_some()
-            {
-                n += 1;
-            }
-        }
-        // Every fact worked out once and kept: what asks for action is then
-        // found from the cache, working out only checks that moved since.
-        let w = app.write.lock().unwrap_or_else(|e| e.into_inner());
-        crag_core::store::acted::facts_now(&store, &app.device, Some(&w))?;
-        Ok(n)
-    })
-    .await;
-    match warmed {
-        Ok(Ok(n)) => eprintln!(
-            "crag: {n} standings worked out in {} ms",
-            started.elapsed().as_millis()
-        ),
-        Ok(Err(e)) => eprintln!("crag: working out standings at start failed: {e:#}"),
-        Err(e) => eprintln!("crag: working out standings at start failed: {e}"),
-    }
-}
-
 /// Load the model, then embed every source that has no vector from it.
 ///
 /// Opening the model may fetch it, so it runs on a blocking thread. When it
@@ -683,91 +487,6 @@ async fn semantic_start(app: App, models: PathBuf) {
             started.elapsed().as_secs()
         );
     }
-}
-
-/// How long after boot the first remote sweep runs.
-const REMOTE_FIRST_SWEEP: std::time::Duration = std::time::Duration::from_secs(60);
-/// How long between remote sweeps after the first.
-const REMOTE_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
-/// How long a sweep waits for one remote check before it moves on.
-const REMOTE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// The live checks a remote sweep asks: every one whose read crosses to
-/// another host ([`crag_core::spec::is_remote_read`]) — `http` and `port`
-/// checks whose host is not this device's loopback.
-fn remote_checks(store: &Store) -> Result<Vec<crag_core::store::Check>> {
-    Ok(store
-        .live_checks()?
-        .into_iter()
-        .filter(|c| crag_core::spec::is_remote_read(c.kind, &c.spec))
-        .collect())
-}
-
-/// Ask every remote check on a cadence: [`REMOTE_FIRST_SWEEP`] after boot,
-/// then every [`REMOTE_SWEEP_EVERY`].
-///
-/// Delivery never asks a remote check (it runs on every user turn, and a
-/// network read there costs another host's latency and rate limit), so this
-/// is the one place remote checks are asked.
-async fn remote_sweeps(app: App) {
-    tokio::time::sleep(REMOTE_FIRST_SWEEP).await;
-    loop {
-        sweep_remote(&app).await;
-        tokio::time::sleep(REMOTE_SWEEP_EVERY).await;
-    }
-}
-
-/// One sweep: the remote checks one at a time, each through
-/// `ask_and_record_locked` on a blocking thread, so the network read holds
-/// no lock and only the record takes the write mutex. The sweep waits at most
-/// [`REMOTE_READ_WAIT`] for each; a read still running then finishes on its
-/// own thread and records when it does. Prints one line with the counts.
-async fn sweep_remote(app: &App) {
-    let started = std::time::Instant::now();
-    let listed = {
-        let app = app.clone();
-        tokio::task::spawn_blocking(move || remote_checks(&Store::open_readonly(&app.db)?)).await
-    };
-    let checks = match listed {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => {
-            eprintln!("crag: remote sweep could not list checks: {e:#}");
-            return;
-        }
-        Err(e) => {
-            eprintln!("crag: remote sweep could not list checks: {e}");
-            return;
-        }
-    };
-    let (mut recorded, mut late, mut failed) = (0usize, 0usize, 0usize);
-    for check in &checks {
-        let (app2, check) = (app.clone(), check.clone());
-        let asked = tokio::task::spawn_blocking(move || -> Result<bool> {
-            let store = Store::open_readonly(&app2.db)?;
-            let resolver = app2.resolver(&store);
-            let answered = crag_core::ask_and_record_locked(
-                &app2.write,
-                &resolver,
-                &app2.device,
-                &check,
-                &Session::default(),
-            )?;
-            Ok(answered.is_some())
-        });
-        match tokio::time::timeout(REMOTE_READ_WAIT, asked).await {
-            Ok(Ok(Ok(true))) => recorded += 1,
-            Ok(Ok(Ok(false))) => {}
-            Ok(Ok(Err(_)) | Err(_)) => failed += 1,
-            Err(_) => late += 1,
-        }
-    }
-    eprintln!(
-        "crag: remote sweep: {}: {recorded} recorded, {late} still reading after {} s, \
-         {failed} failed, in {} s",
-        crag_core::verdict::plural(checks.len(), "remote check"),
-        REMOTE_READ_WAIT.as_secs(),
-        started.elapsed().as_secs()
-    );
 }
 
 /// The vector for `text`, computed off the async workers — or `None` when no
@@ -919,7 +638,6 @@ async fn save(
         Err(e) => return fail(e).into_response(),
     };
     let roots = DeviceRoots::load(app.roots.as_deref());
-    let resolve = |p: &str| roots.resolve(&store, p);
 
     let mut refs: Vec<crag_core::refs::Ref> = Vec::new();
     let mut files: Vec<crag_core::files::Declared> = Vec::new();
@@ -1114,7 +832,7 @@ async fn save(
         }
     };
 
-    let (note_project, story) = crag_core::source::head(&conn, id)
+    let (note_project, _story) = crag_core::source::head(&conn, id)
         .ok()
         .flatten()
         .map(|s| (s.project, s.text))
@@ -1174,9 +892,6 @@ struct RecallIn {
     /// What to search for. Required when `check_id` is absent.
     #[serde(default)]
     query: Option<String>,
-    /// One check to explain in full, instead of searching.
-    #[serde(default)]
-    check_id: Option<i64>,
     /// One note whole, instead of searching.
     #[serde(default)]
     source_id: Option<i64>,
@@ -1248,7 +963,6 @@ async fn recall(
         .wait_ms
         .map(std::time::Duration::from_millis)
         .map_or(RECALL_WAIT, |w| w.min(RECALL_WAIT));
-    let until = started + wait.saturating_sub(REPLY_MARGIN);
     let query = query.to_string();
     // A query the model cannot embed in its share of the wait is ranked by
     // words alone.
@@ -1269,7 +983,6 @@ async fn recall(
             query_vector,
             started,
             embed_ms,
-            until,
         )
     })
     .await
@@ -1290,7 +1003,6 @@ fn search(
     query_vector: Option<Vec<f32>>,
     started: std::time::Instant,
     embed_ms: u128,
-    until: std::time::Instant,
 ) -> axum::response::Response {
     let session = session_of(headers);
     let store = match Store::open_readonly(&app.db) {
@@ -1374,7 +1086,6 @@ fn search(
             hit["files_since"] = serde_json::json!(since);
         }
         if let Some(sid) = session.session_id.as_deref() {
-            mark_delivered(&store, sid, &mut hit);
             let shown: bool = store
                 .conn()
                 .query_row(
@@ -1438,7 +1149,7 @@ fn search(
                 })
             })
             .collect();
-    let mut reply = serde_json::json!({
+    let reply = serde_json::json!({
         "ok": true,
         "query": query,
         "project": project,
@@ -1458,44 +1169,12 @@ fn search(
 /// the time, against 45% for searching the caller's projects alone.
 const NEAR: f64 = 2.0;
 
-/// Set `"delivered": true` on each statement of `hit` this session was
-/// already shown with the fact it has now.
-fn mark_delivered(store: &Store, session_id: &str, hit: &mut serde_json::Value) {
-    let Some(statements) = hit["statements"].as_array_mut() else {
-        return;
-    };
-    for s in statements {
-        let (Some(id), Some(fact)) = (s["check_id"].as_i64(), s["fact"].as_str()) else {
-            continue;
-        };
-        let was = crag_core::store::acted::last_shown(
-            store.conn(),
-            session_id,
-            id,
-            crag_core::store::acted::Surface::Prompt,
-        )
-        .ok()
-        .flatten();
-        if was.as_deref() == Some(fact) {
-            s["delivered"] = serde_json::json!(true);
-        }
-    }
-}
-
 /// The most candidates one recall re-reads and re-ranks.
 const RERANK_POOL_CAP: usize = 24;
 
 /// The longest a recall takes to reply, embedding, ranking and re-reading
 /// together; a caller may ask for less.
 const RECALL_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// What a recall keeps back from its wait for writing the reply and
-/// sending it.
-const REPLY_MARGIN: std::time::Duration = std::time::Duration::from_millis(150);
-
-/// The most time a call for one note or one check spends reading its checks
-/// again.
-const REREAD_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Why a note is historical, whatever its checks say: it names a tool that
 /// no longer exists, or a newer handoff of its project replaced it.
@@ -1629,13 +1308,6 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
             if let Some(why) = historical {
                 out["historical"] = serde_json::json!(why);
             }
-            if let Ok(Some(c)) = crag_core::instruction::site::statement_coverage(
-                store.conn(),
-                source.id,
-                &source.text,
-            ) {
-                out["coverage"] = serde_json::json!(c);
-            }
         }
     }
     Json(out).into_response()
@@ -1690,163 +1362,6 @@ fn recall_log_line(
     )
 }
 
-/// One checkout a reconcile pass asks: the checks git selected in it, and
-/// the HEAD that becomes its watermark once every one of them is recorded.
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct ReconcileRepo {
-    /// This checkout's token ([`crag_core::lane_binding`]): the watermark
-    /// this pass writes is the one the next arrival from it compares.
-    pub(crate) lane: String,
-    pub(crate) repo_path: String,
-    /// HEAD as it was observed. Recorded as the new watermark only after
-    /// every check below has been asked, so a crash mid-reconcile leaves the
-    /// watermark exactly where it was: the next arrival simply asks again
-    /// rather than silently skipping whatever came in between.
-    pub(crate) head: String,
-    pub(crate) check_ids: Vec<i64>,
-}
-
-#[cfg(test)]
-#[derive(Deserialize)]
-struct ReconcileIn {
-    #[serde(default)]
-    repos: Vec<ReconcileRepo>,
-}
-
-/// `/reconcile`, which only a test calls: one reconcile pass over the
-/// checkouts and checks it names, replying with the readings that moved.
-#[cfg(test)]
-async fn reconcile(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Json(body): Json<ReconcileIn>,
-) -> impl IntoResponse {
-    match reconcile_repos(&app, &body.repos, &session_of(&headers)) {
-        Ok(news) => Json(serde_json::json!({ "ok": true, "news": news })).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
-}
-
-/// Ask what git triggered, and only then say the watermark has moved.
-///
-/// Not one of the five calls: an agent never reaches this. The daemon runs it
-/// itself ([`crate::arrival`]) when a call arrives from a checkout whose
-/// HEAD differs from its watermark. The "single consistent snapshot of what
-/// just moved" this reconciles against is `checks = store.live_checks()`
-/// below, read once before the loop: that is what fixes the question set,
-/// not how long the write mutex is held. The mutex itself is taken per
-/// check (`ask_and_record_locked`) and once more per repo for the
-/// watermark: nothing here needs the READ half of asking a check to happen
-/// under the lock, and the git trigger can wake many repos' worth of checks
-/// at once.
-///
-/// Returns the readings that moved (`changed`), each as `{check_id, label,
-/// claim, verdict, outcome, state, found}`, and rewrites the status block of
-/// every instruction file whose answer moved.
-pub(crate) fn reconcile_repos(
-    app: &Engine,
-    repos: &[ReconcileRepo],
-    session: &Session,
-) -> Result<Vec<serde_json::Value>> {
-    let store = Store::open_readonly(&app.db)?;
-    let resolver = app.resolver(&store);
-    let checks = store.live_checks()?;
-    let roots = DeviceRoots::load(app.roots.as_deref());
-
-    let mut news = Vec::new();
-    // Every source with at least one answer that moved this pass, so its
-    // status block gets rewritten once reconcile is done: the fast loop's
-    // half of the promise that a verdict lands in the file, not
-    // just in the ledger. A check that came back `same` gives no reason to
-    // write, and writing anyway would put a changed "checked at" timestamp
-    // in the file on every pass that found nothing, a diff nobody made.
-    let mut sources_to_refresh: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
-    for repo in repos {
-        // Advanced LAST, and only if every check asked for this repo actually
-        // got recorded. `ask_and_record` returns `Err` only on a DATABASE
-        // failure while writing the answer, never on the check's own reader
-        // finding nothing, which is a normal `missing` or `stale` reading
-        // inside `Ok(Some(_))`. A DB failure means this check was NOT
-        // recorded, so advancing the watermark past it would retire the
-        // question that triggered this reconcile without it ever having been
-        // asked.
-        let mut repo_ok = true;
-        for id in &repo.check_ids {
-            let Some(check) = checks.iter().find(|c| c.id == *id) else {
-                continue;
-            };
-            match crag_core::ask_and_record_locked(
-                &app.write,
-                &resolver,
-                &app.device,
-                check,
-                session,
-            ) {
-                Ok(Some(recorded)) => {
-                    // Only a reading that moved is news: `same` is the
-                    // promise being kept, and `first` has nothing to compare.
-                    if recorded.state == crag_core::State::Changed {
-                        news.push(serde_json::json!({
-                            "check_id": check.id, "label": check.label,
-                            "claim": check.asks,
-                            "fact": crag_core::fact::Fact::of(
-                                !check.kind.is_readable(),
-                                check.anchored(),
-                                recorded.trusted,
-                                recorded.verdict,
-                                false,
-                            )
-                            .as_str(),
-                            "outcome": recorded.outcome.as_str(),
-                            "state": recorded.state.as_str(),
-                            "found": recorded.found,
-                        }));
-                    }
-                    // The file is refreshed on a wider set than `news`: the
-                    // epoch rule records a returning address as `first`, not
-                    // `changed`, so a target that was `missing` (and rendered
-                    // STALE) coming back is not news but still has to clear
-                    // STALE from the file. Otherwise the block can assert rot
-                    // and never retract it, waiting on a `/propose` that
-                    // nothing here would ever trigger.
-                    if recorded.state != crag_core::State::Same {
-                        sources_to_refresh.insert(check.source_id);
-                    }
-                }
-                // Not a readable kind at all: cannot happen for anything the
-                // git trigger selects, but not this pass's business to assert
-                // that; skip rather than fail the whole repo over it.
-                Ok(None) => {}
-                Err(_) => repo_ok = false,
-            }
-        }
-        if repo_ok {
-            let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-            Store::set_watermark(
-                &conn,
-                &repo.lane,
-                std::path::Path::new(&repo.repo_path),
-                &repo.head,
-            )?;
-        }
-    }
-    for source_id in sources_to_refresh {
-        write_status_block(&store, &app.write, &roots, &app.device, source_id);
-    }
-    Ok(news)
-}
-
-/// What a person calls the source a check belongs to: an instruction file's
-/// path, or `note #<id>`.
-pub(crate) fn source_label(store: &Store, source_id: i64) -> String {
-    match crag_core::source::head(store.conn(), source_id) {
-        Ok(Some(s)) if s.origin == crag_core::Origin::Repo => {
-            s.path.unwrap_or_else(|| format!("file #{source_id}"))
-        }
-        _ => format!("note #{source_id}"),
-    }
-}
-
 /// `/first-prompt`: the first prompt of a session id arrived. The daemon
 /// records the session, links the conversation it resumes when the payload
 /// says so, and answers the previous session's `session` checks, replying
@@ -1856,10 +1371,9 @@ async fn first_prompt(
     headers: HeaderMap,
     Json(body): Json<crate::arrival::FirstPrompt>,
 ) -> impl IntoResponse {
-    on_arrival(&app, &headers);
     let caller = session_of(&headers);
     match crate::arrival::first_prompt(&app, &caller, &body) {
-        Ok(broken) => {
+        Ok(()) => {
             // Where the last session left off: the newest session record of
             // the projects the prompt stands in, opened, never whole.
             let handoff = Store::open_readonly(&app.db)
@@ -1870,7 +1384,7 @@ async fn first_prompt(
                 // session left off: it is found by asking, never handed over.
                 .filter(|(_, _, created, _)| {
                     crag_core::clock::unix_seconds(created).is_some_and(|t| {
-                        crag_core::clock::unix_seconds(&crag_core::store::record::utcnow_iso())
+                        crag_core::clock::unix_seconds(&crag_core::store::stamp::utcnow_iso())
                             .is_some_and(|now| now - t <= HANDOFF_MAX_AGE_DAYS * 86_400)
                     })
                 })
@@ -1882,80 +1396,11 @@ async fn first_prompt(
                         "opens": crate::hook::excerpt(&content, HANDOFF_CHARS),
                     })
                 });
-            // What asks for action in these projects and no session has
-            // been shown yet, worst first: a first prompt is where it is
-            // handed over, so no fact waits for a prompt that happens to
-            // recall its note.
-            let pending = Store::open_readonly(&app.db)
-                .ok()
-                .and_then(|s| {
-                    let w = app.write.lock().unwrap_or_else(|e| e.into_inner());
-                    crag_core::store::acted::tally_cached(&s, &app.device, &w).ok()
-                })
-                .map(|t| {
-                    let mine: Vec<_> = t
-                        .unseen
-                        .into_iter()
-                        .filter(|p| {
-                            p.project
-                                .as_deref()
-                                .is_some_and(|p| body.projects.iter().any(|b| b == p))
-                        })
-                        .collect();
-                    serde_json::json!({
-                        "total": mine.len(),
-                        "shown": mine.iter().take(PENDING_AT_FIRST_PROMPT).map(|p| serde_json::json!({
-                            "check_id": p.check_id,
-                            "source_id": p.source_id,
-                            "fact": p.fact.as_str(),
-                            "claim": p.claim,
-                        })).collect::<Vec<_>>(),
-                    })
-                });
-            let unread = Store::open_readonly(&app.db)
-                .ok()
-                .map(|s| unread_instructions(s.conn(), &body))
-                .unwrap_or_default();
-            Json(serde_json::json!({
-                "ok": true, "broken": broken, "handoff": handoff, "pending": pending,
-                "unread": unread,
-            }))
-            .into_response()
+            Json(serde_json::json!({ "ok": true, "handoff": handoff })).into_response()
         }
         Err(e) => fail(e).into_response(),
     }
 }
-
-/// The instruction files of the repository a first prompt stands in that
-/// still have statements no `propose` has answered, each with how many: what
-/// the session is asked to check, so a file's lines are verified from the
-/// first session on, not only once an agent thinks of it.
-fn unread_instructions(
-    conn: &rusqlite::Connection,
-    body: &crate::arrival::FirstPrompt,
-) -> Vec<serde_json::Value> {
-    let (Some(project), Some(cwd)) = (body.projects.first(), body.cwd.as_deref()) else {
-        return Vec::new();
-    };
-    crag_core::instruction::scan(std::path::Path::new(cwd))
-        .iter()
-        .filter_map(|file| {
-            let unread = crag_core::instruction::unread_sections(conn, project, file);
-            let statements: usize = file
-                .sections
-                .iter()
-                .filter(|s| unread.contains(&s.hash))
-                .map(|s| s.statements.len())
-                .sum();
-            (statements > 0).then(|| {
-                serde_json::json!({ "project": project, "path": file.path, "statements": statements })
-            })
-        })
-        .collect()
-}
-
-/// The most never-shown facts asking for action one first prompt hands over.
-const PENDING_AT_FIRST_PROMPT: usize = 3;
 
 /// The oldest handoff a first prompt still hands over, in days.
 const HANDOFF_MAX_AGE_DAYS: i64 = 14;
@@ -1967,17 +1412,40 @@ const HANDOFF_CHARS: usize = 600;
 /// waits for runs beside it, on a blocking thread: the checkout the call
 /// came from is reconciled when its HEAD moved, and sessions gone quiet
 /// have their `session` checks answered ([`crate::arrival::arrived`]).
-fn on_arrival(app: &App, headers: &HeaderMap) {
-    if !app.maintains {
-        return;
+fn on_arrival(_app: &App, _headers: &HeaderMap) {}
+
+#[derive(Deserialize)]
+struct DeliveredIn {
+    session_id: String,
+    /// The notes the prompt block showed.
+    #[serde(default)]
+    notes: Vec<i64>,
+}
+
+/// `/delivered`: record what a prompt block put in front of a session, so
+/// the same note is not shown to it again.
+async fn delivered(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<DeliveredIn>,
+) -> impl IntoResponse {
+    mark_shown(&app, &headers, &body.notes);
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+    let now = crag_core::store::stamp::utcnow_iso();
+    let wrote = (|| -> rusqlite::Result<()> {
+        let tx = conn.unchecked_transaction()?;
+        for note in &body.notes {
+            tx.execute(
+                "INSERT OR IGNORE INTO notes_shown (session_id, note_id, shown_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![body.session_id, note, now],
+            )?;
+        }
+        tx.commit()
+    })();
+    match wrote {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => fail(e).into_response(),
     }
-    let cwd = headers
-        .get(CWD_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .filter(|c| !c.trim().is_empty())
-        .map(PathBuf::from);
-    let app = app.clone();
-    tokio::task::spawn_blocking(move || crate::arrival::arrived(&app, cwd.as_deref()));
 }
 
 /// `/touch`: record what one tool call left behind — the call in the
@@ -2012,7 +1480,7 @@ async fn sighting(State(app): State<App>, Json(body): Json<SightingIn>) -> impl 
         Some("not_understood") => Some(Reading::NotUnderstood),
         _ => None,
     };
-    let now = crag_core::store::record::utcnow_iso();
+    let now = crag_core::store::stamp::utcnow_iso();
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
     let recorded = (|| -> anyhow::Result<()> {
         if let Some(r) = reading {
@@ -2042,100 +1510,6 @@ async fn sighting(State(app): State<App>, Json(body): Json<SightingIn>) -> impl 
     })();
     match recorded {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct DeliveredIn {
-    session_id: String,
-    /// `(check_id, fact)` for each statement the prompt block showed.
-    #[serde(default)]
-    statements: Vec<(i64, String)>,
-    /// The notes the prompt block showed.
-    #[serde(default)]
-    notes: Vec<i64>,
-}
-
-/// `/delivered`: record what a prompt block put in front of a session, so
-/// the same statement with the same fact is not shown to it again.
-async fn delivered(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Json(body): Json<DeliveredIn>,
-) -> impl IntoResponse {
-    mark_shown(&app, &headers, &body.notes);
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    let now = crag_core::store::record::utcnow_iso();
-    let wrote = (|| -> rusqlite::Result<()> {
-        let tx = conn.unchecked_transaction()?;
-        for (check_id, fact) in &body.statements {
-            if let Some(f) = crag_core::fact::Fact::parse(fact) {
-                crag_core::store::acted::record(
-                    &tx,
-                    &body.session_id,
-                    *check_id,
-                    f,
-                    crag_core::store::acted::Surface::Prompt,
-                    &now,
-                )
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-            }
-        }
-        for note in &body.notes {
-            tx.execute(
-                "INSERT OR IGNORE INTO notes_shown (session_id, note_id, shown_at) VALUES (?1, ?2, ?3)",
-                rusqlite::params![body.session_id, note, now],
-            )?;
-        }
-        tx.commit()
-    })();
-    match wrote {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct ShownIn {
-    session_id: String,
-    check_id: i64,
-    /// The fact the line named, for the delivery log; an older hook omits it.
-    #[serde(default)]
-    fact: Option<String>,
-}
-
-/// `/shown`: mark that a post-tool line of a session named a check, and say
-/// whether this was the first time.
-async fn shown(State(app): State<App>, Json(body): Json<ShownIn>) -> impl IntoResponse {
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    let now = crag_core::store::record::utcnow_iso();
-    // The line is printed only the first time a session's post-tool hook
-    // names the check; that first naming is the delivery logged.
-    let first = (|| -> anyhow::Result<bool> {
-        let surface = crag_core::store::acted::Surface::PostTool;
-        if crag_core::store::acted::last_shown(&conn, &body.session_id, body.check_id, surface)?
-            .is_some()
-        {
-            return Ok(false);
-        }
-        let fact = body
-            .fact
-            .as_deref()
-            .and_then(crag_core::fact::Fact::parse)
-            .unwrap_or(crag_core::fact::Fact::Unknown);
-        crag_core::store::acted::record(
-            &conn,
-            &body.session_id,
-            body.check_id,
-            fact,
-            surface,
-            &now,
-        )?;
-        Ok(true)
-    })();
-    match first {
-        Ok(first) => Json(serde_json::json!({ "ok": true, "first": first })).into_response(),
         Err(e) => fail(e).into_response(),
     }
 }
@@ -2222,78 +1596,6 @@ async fn observe(
         Ok(id) => Json(serde_json::json!({ "ok": true, "id": id })).into_response(),
         Err(e) => fail(e).into_response(),
     }
-}
-
-/// write the status block for one `repo` source between its own
-/// markers, and nowhere else.
-///
-/// Shared between `/propose`, which calls this every time it admits, and
-/// `/reconcile`, which calls it only for a source whose fast-loop answer
-/// actually moved this call — see the comment at that call site for why
-/// "every reconcile" would be wrong. A `ledger` source has no file and is
-/// skipped.
-///
-/// What the ledger says about the source is read under the write mutex, so
-/// no answer lands between two of those reads; the mutex is released before
-/// the root is resolved, the file is read, a stale check's cause is
-/// attributed in git, and the block is written. The file is replaced whole,
-/// never left half-written.
-pub(crate) fn write_status_block(
-    store: &Store,
-    write: &Mutex<rusqlite::Connection>,
-    roots: &DeviceRoots,
-    device: &str,
-    source_id: i64,
-) -> bool {
-    let gathered = {
-        let _writer = write.lock().unwrap_or_else(|e| e.into_inner());
-        (|| -> Option<_> {
-            let src = crag_core::source::head(store.conn(), source_id).ok()??;
-            let path = match src.origin {
-                crag_core::Origin::Repo => src.path?,
-                crag_core::Origin::Ledger => return None,
-            };
-            let project = src.project?;
-            let snapshot =
-                crag_core::instruction::status::snapshot(store, source_id, device).ok()?;
-            Some((project, path, snapshot))
-        })()
-    };
-    let Some((project, path, snapshot)) = gathered else {
-        return false;
-    };
-    (|| -> Option<()> {
-        // Resolving the root touches the filesystem, so it waits for the
-        // mutex to be released too.
-        let root = roots.resolve(store, &project)?;
-        let full = root.join(&path);
-        let read = std::fs::read_to_string(&full).ok()?;
-        // The slow part — attributing stale checks to a commit — runs
-        // against the file as read.
-        let entries = snapshot.entries(&crag_core::instruction::status::FileView {
-            root: &root,
-            text: &read,
-        });
-        let checked = crag_core::store::record::utcnow_iso();
-        let head = crag_core::identity::head_short(&root).unwrap_or_default();
-        // The block goes into the file as it is NOW: a person may have edited
-        // it while the entries were computed, and nothing outside the markers
-        // is crag's to write.
-        let current = std::fs::read_to_string(&full).ok()?;
-        let next = snapshot.place(&current, &entries, &checked[..16], &head);
-        if next != current {
-            crag_core::instruction::status::write_atomic(&full, &next).ok()?;
-        }
-        crag_core::instruction::manifest::write(&root, &snapshot, &path, &next).ok()
-    })()
-    .is_some()
-}
-
-/// What one `propose` call answers: an instruction file in a repository, or
-/// a note's story in the ledger.
-enum Proposing {
-    Repo { root: PathBuf, path: String },
-    Note { id: i64 },
 }
 
 fn roots_file(db: &std::path::Path) -> Option<PathBuf> {
@@ -2860,30 +2162,6 @@ refs: builds on #{mine}") }),
         );
     }
 
-    #[tokio::test]
-    async fn a_check_id_that_does_not_exist_is_skipped_not_fatal() {
-        let Bed { app, .. } = bed("missing-check");
-        let resp = post(
-            &app,
-            "/reconcile",
-            serde_json::json!({ "repos": [{
-                "lane": "lane-x", "repo_path": "/x", "head": "commit-1",
-                "check_ids": [999999],
-            }]}),
-        )
-        .await;
-        assert!(resp["ok"].as_bool().unwrap(), "{resp}");
-        assert!(resp["news"].as_array().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn an_empty_reconcile_is_a_valid_no_op() {
-        let Bed { app, .. } = bed("empty");
-        let resp = post(&app, "/reconcile", serde_json::json!({ "repos": [] })).await;
-        assert!(resp["ok"].as_bool().unwrap());
-        assert!(resp["news"].as_array().unwrap().is_empty());
-    }
-
     /// A project's root, the way a real device learns one: a session was once
     /// seen standing in it. `DeviceRoots::resolve` reads exactly this table.
     fn register_project(db: &Path, project: &str, root: &Path) {
@@ -2995,8 +2273,8 @@ refs: builds on #{mine}") }),
             .sum();
         println!(
             "note #{note}: {}, {} owed to the agent",
-            crag_core::verdict::plural(sections.len(), "section"),
-            crag_core::verdict::plural(owed, "statement")
+            crag_core::words::plural(sections.len(), "section"),
+            crag_core::words::plural(owed, "statement")
         );
 
         let mut last = serde_json::Value::Null;

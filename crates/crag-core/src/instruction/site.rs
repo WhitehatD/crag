@@ -400,7 +400,7 @@ pub fn restate(
         params![
             source_id,
             section.hash,
-            crate::store::record::utcnow_iso(),
+            crate::store::stamp::utcnow_iso(),
             section.heading.as_deref().unwrap_or_default(),
             section.content_hash
         ],
@@ -1654,7 +1654,7 @@ Retries are idempotent.
         assert!(answered(&conn, note, &sections)
             .unwrap()
             .contains(&sections[0].hash));
-        crate::store::record::retire_check(&conn, check).unwrap();
+        crate::store::stamp::retire_check(&conn, check).unwrap();
         assert!(
             answered(&conn, note, &sections).unwrap().is_empty(),
             "the statement the retired check answered is owed again"

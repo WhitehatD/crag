@@ -270,7 +270,7 @@ pub const SHOWN_DAYS: u64 = 3;
 /// Record that `notes` were put in front of an agent working in `folder`.
 pub fn mark_shown(conn: &Connection, folder: &str, notes: &[i64]) -> Result<()> {
     let folder = crate::observe::folder_key(folder);
-    let now = crate::store::record::utcnow_iso();
+    let now = crate::store::stamp::utcnow_iso();
     let mut stmt = conn.prepare(
         "INSERT INTO notes_shown_in (folder, note_id, shown_at) VALUES (?1, ?2, ?3)
          ON CONFLICT (folder, note_id) DO UPDATE SET shown_at = excluded.shown_at",
@@ -285,7 +285,7 @@ pub fn mark_shown(conn: &Connection, folder: &str, notes: &[i64]) -> Result<()> 
 /// in the last [`SHOWN_DAYS`], most recent first, at most `limit`.
 pub fn shown_in(conn: &Connection, folder: &str, limit: usize) -> Result<Vec<i64>> {
     let folder = crate::observe::folder_key(folder);
-    let since = crate::store::record::utc_iso_days_ago(SHOWN_DAYS);
+    let since = crate::store::stamp::utc_iso_days_ago(SHOWN_DAYS);
     let mut stmt = conn.prepare(
         "SELECT s.note_id FROM notes_shown_in s
           WHERE s.shown_at >= ?2
@@ -369,7 +369,7 @@ pub fn log_attempt(conn: &Connection, outcome: Attempt, l: &Logged) -> Result<()
         "INSERT INTO save_attempts (at, folder, harness, outcome, note_id, refs, unshown, unreferenced)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
-            crate::store::record::utcnow_iso(),
+            crate::store::stamp::utcnow_iso(),
             l.folder.map(crate::observe::folder_key),
             l.harness,
             outcome.as_str(),

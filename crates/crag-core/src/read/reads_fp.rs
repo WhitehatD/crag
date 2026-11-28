@@ -207,8 +207,8 @@ pub fn due(
     (days as u64 > every).then(|| {
         format!(
             "answered {} ago, asked again every {}",
-            crate::verdict::plural(days as usize, "day"),
-            crate::verdict::plural(every as usize, "day")
+            crate::words::plural(days as usize, "day"),
+            crate::words::plural(every as usize, "day")
         )
     })
 }
@@ -348,7 +348,7 @@ mod tests {
         let check = judged(&["src/errors/"], None);
         let answered_fp = fingerprint(Some(&root), &check.reads());
         let now = now_unix();
-        let at = crate::store::record::utcnow_iso();
+        let at = crate::store::stamp::utcnow_iso();
         assert_eq!(
             due(&check, &at, answered_fp.as_deref(), Some(&root), now),
             None,
