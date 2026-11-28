@@ -76,7 +76,8 @@ pub fn later(conn: &Connection, id: i64, limit: usize) -> Result<Vec<Later>> {
            JOIN insights i ON i.id = r.note_id
           WHERE r.ref_id = ?1 AND r.note_id != ?1 AND r.relation != 'unrelated'
             AND i.status = 'active' AND i.superseded_by IS NULL
-          ORDER BY (r.relation = 'supersedes') DESC, i.created_at ASC
+          ORDER BY CASE r.relation WHEN 'supersedes' THEN 0 WHEN 'builds on' THEN 1 ELSE 2 END,
+                   i.created_at ASC
           LIMIT ?2",
     )?;
     let rows = stmt.query_map(params![id, limit as i64], |r| {
@@ -191,7 +192,9 @@ pub fn earlier(
          SELECT c.ref_id, i.created_at, c.relation, i.content FROM chain c
            JOIN insights i ON i.id = c.ref_id
           GROUP BY c.ref_id
-          ORDER BY c.depth ASC, (c.relation = 'supersedes') DESC, i.created_at DESC
+          ORDER BY c.depth ASC,
+                   CASE c.relation WHEN 'supersedes' THEN 0 WHEN 'builds on' THEN 1 ELSE 2 END,
+                   i.created_at DESC
           LIMIT ?2",
     )?;
     let rows = stmt.query_map(params![id, limit as i64], |r| {
@@ -278,6 +281,46 @@ mod tests {
         .unwrap();
         assert_eq!(rebuild_edges(&conn).unwrap(), 1);
         assert_eq!(later(&conn, old, 5).unwrap()[0].id, new);
+    }
+
+    #[test]
+    fn a_relation_that_says_something_about_a_fact_comes_before_one_that_only_shares_a_subject() {
+        let conn = ledger();
+        let base = note(
+            &conn,
+            "2026-11-01",
+            "ratio 6 oz
+refs: none",
+        );
+        let seen = note(
+            &conn,
+            "2026-11-02",
+            &format!(
+                "same subject
+refs: see #{base}"
+            ),
+        );
+        let built = note(
+            &conn,
+            "2026-11-03",
+            &format!(
+                "adds to it
+refs: builds on #{base}"
+            ),
+        );
+        rebuild_edges(&conn).unwrap();
+        let ids: Vec<i64> = later(&conn, base, 2)
+            .unwrap()
+            .iter()
+            .map(|l| l.id)
+            .collect();
+        assert_eq!(ids, [built, seen]);
+        let only: Vec<i64> = later(&conn, base, 1)
+            .unwrap()
+            .iter()
+            .map(|l| l.id)
+            .collect();
+        assert_eq!(only, [built]);
     }
 
     #[test]

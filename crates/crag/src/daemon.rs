@@ -1063,16 +1063,20 @@ fn search(
         let rank = if here { rank * NEAR } else { rank };
         // What was saved after this note about the same things: said with
         // the note, never as a verdict on it.
-        if let Ok(later) = crag_core::later::later(store.conn(), h.id, 3) {
+        if let Ok(later) = crag_core::later::later(store.conn(), h.id, RELATIONS_PER_HIT) {
             if !later.is_empty() {
                 hit["later"] = serde_json::json!(later);
             }
         }
         // What this note named in its refs line, in those notes' own words:
         // a replaced note is not searched, so its old value travels here.
-        if let Ok(earlier) =
-            crag_core::later::earlier(store.conn(), h.id, 3, EARLIER_CHARS, Some(query))
-        {
+        if let Ok(earlier) = crag_core::later::earlier(
+            store.conn(),
+            h.id,
+            RELATIONS_PER_HIT,
+            EARLIER_CHARS,
+            Some(query),
+        ) {
             if !earlier.is_empty() {
                 hit["earlier"] = serde_json::json!(earlier);
             }
@@ -1189,6 +1193,12 @@ fn historical_of(h: &crag_core::Hit) -> Option<&'static str> {
 /// query is most in, never the whole note, which `recall(source_id=N)`
 /// returns.
 const EARLIER_CHARS: usize = 240;
+
+/// The most notes a recall hit names under it in each direction. A relation
+/// that says something about a fact (`replaces`, `builds on`) is named before
+/// one that only says the subject is shared (`see`), so a hit's own words are
+/// not buried under its neighbours.
+const RELATIONS_PER_HIT: usize = 2;
 
 /// One recall hit: how many of its statements have each fact, its
 /// statements, and the first of its story, never the whole of it, which
