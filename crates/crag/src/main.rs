@@ -35,6 +35,8 @@ USAGE:
     crag mcp       [--url <daemon-url>]     stdio MCP bridge to the daemon
     crag hook <prompt|post-tool> [--db <path>] [--roots <file>] [--url <daemon-url>]
                                             What a harness runs at each moment
+    crag index     [--db <path>]            Index the sentences of every note that
+                                            has none, at idle priority
     crag status    [--db <path>]            The ledger, the daemon, and how the
                                             hooks are doing. Read-only
     crag --version                          The version of this binary
@@ -85,6 +87,12 @@ fn main() -> Result<()> {
                 args.port.unwrap_or(8786),
                 Some(models_dir()),
             )
+        }
+        Some("index") => {
+            let db = flag(&args[1..], "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_db);
+            index(&db)
         }
         Some("status") => {
             let db = flag(&args[1..], "--db")
@@ -183,6 +191,56 @@ fn models_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| crag_home().join("models"))
 }
+
+/// `crag index`: record the sentences of every note that has none yet, at
+/// idle priority, so it takes only what no other program on the machine
+/// wants. Writes only `note_sentences`, rows derived from each note's own
+/// words; the daemon backfills the same rows slowly, and either may run.
+fn index(db: &std::path::Path) -> Result<()> {
+    idle_priority();
+    let sem = crag_core::recall::embed::Semantic::open(&models_dir())?;
+    let conn = rusqlite::Connection::open(db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    let total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM insights i
+          WHERE i.origin = 'ledger' AND i.status = 'active' AND i.superseded_by IS NULL
+            AND NOT EXISTS (SELECT 1 FROM note_sentences s WHERE s.note_id = i.id)",
+        [],
+        |r| r.get(0),
+    )?;
+    println!("{total} notes to index at idle priority");
+    let started = std::time::Instant::now();
+    let mut done = 0usize;
+    loop {
+        let batch = crag_core::recall::sentences::pending(&conn, 32)?;
+        if batch.is_empty() {
+            break;
+        }
+        for (id, content, headline) in &batch {
+            crag_core::recall::sentences::index(&conn, &sem, *id, content, headline.as_deref())?;
+        }
+        done += batch.len();
+        println!("  {done} indexed, {} s", started.elapsed().as_secs());
+    }
+    println!("done: {done} notes in {} s", started.elapsed().as_secs());
+    Ok(())
+}
+
+/// Run this process at the lowest priority Windows schedules.
+#[cfg(windows)]
+fn idle_priority() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetPriorityClass(process: *mut std::ffi::c_void, class: u32) -> i32;
+    }
+    const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+    // SAFETY: the pseudo-handle of this process, which is always valid.
+    unsafe { SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS) };
+}
+
+#[cfg(not(windows))]
+fn idle_priority() {}
 
 /// Where the ledger lives when nobody says otherwise.
 ///
