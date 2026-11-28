@@ -36,6 +36,9 @@ pub mod later;
 // The references line every saved note carries, recorded as exact edges.
 pub mod refs;
 
+// The key a note's saving agent names what it is about by.
+pub mod subject;
+
 // The files a note declares, and what git says of each since its save.
 pub mod files;
 

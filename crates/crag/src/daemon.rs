@@ -635,6 +635,10 @@ struct SaveIn {
     /// note is read in its light. Required with `refs`.
     #[serde(default)]
     headline: Option<String>,
+    /// What the note is about, as a short key the saving agent names
+    /// ([`crag_core::subject`]). Required with `refs`.
+    #[serde(default)]
+    subject: Option<String>,
     /// An existing note to add `checks` to, instead of writing a new one.
     #[serde(default)]
     source_id: Option<i64>,
@@ -829,6 +833,17 @@ async fn save(
                     )
                 } else if let Some(why) = headline_refusal(body.headline.as_deref()) {
                     Err(why)
+                } else if let Err(why) = body
+                    .subject
+                    .as_deref()
+                    .ok_or_else(|| {
+                        "subject is missing: name what the note is about as a short key, \
+                         e.g. user.wearable_device or deploy.restart-procedure"
+                            .to_string()
+                    })
+                    .and_then(crag_core::subject::normalise)
+                {
+                    Err(why)
                 } else {
                     crag_core::refs::structured(v)
                 }
@@ -905,6 +920,55 @@ async fn save(
             // Every note in the whole ledger close to this one by meaning
             // must have a declared relation: crag asks, the agent declares,
             // nothing is inferred. A refused save stores nothing.
+            // Every live note of the same subject must have a declared
+            // relation: found by the key the agent wrote, exactly, never by
+            // the words of either note.
+            let subject = body
+                .subject
+                .as_deref()
+                .and_then(|s| crag_core::subject::normalise(s).ok());
+            if let Some(key) = subject.as_deref() {
+                let same = crag_core::subject::live(&conn, project.as_deref(), key, None)
+                    .unwrap_or_default();
+                let undeclared: Vec<String> = same
+                    .iter()
+                    .filter(|s| !declared.iter().any(|r| r.id == s.id))
+                    .map(|s| {
+                        let story = crag_core::source::head(&conn, s.id)
+                            .ok()
+                            .flatten()
+                            .map(|h| crag_core::recall::sentences::flat_body(&h.text))
+                            .unwrap_or_default();
+                        format!(
+                            "#{} ({}) {}{}",
+                            s.id,
+                            crag_core::clock::date(&s.saved),
+                            s.headline
+                                .as_deref()
+                                .map(|h| format!("{h}: "))
+                                .unwrap_or_default(),
+                            crag_core::words::quote(&crag_core::words::clip(&story, 400))
+                        )
+                    })
+                    .collect();
+                if !undeclared.is_empty() {
+                    log_attempt(
+                        &conn,
+                        &headers,
+                        &session,
+                        crag_core::refs::Attempt::BadRef,
+                        Default::default(),
+                    );
+                    return fail(format!(
+                        "subject {key} already has {}. Declare each in refs: replaces when this \
+                         note changes what it says, builds_on when it still stands, see or \
+                         unrelated; then save again:\n  {}",
+                        crag_core::words::plural(undeclared.len(), "live note"),
+                        undeclared.join("\n  ")
+                    ))
+                    .into_response();
+                }
+            }
             match crag_core::refs::refusal(&conn, &declared) {
                 Ok(None) => {}
                 Ok(Some(reason)) => {
@@ -966,6 +1030,14 @@ async fn save(
                             rusqlite::params![h, id],
                         ) {
                             eprintln!("crag: recording note {id}'s headline failed: {e:#}");
+                        }
+                    }
+                    if let Some(key) = subject.as_deref() {
+                        if let Err(e) = conn.execute(
+                            "UPDATE insights SET subject = ?1 WHERE id = ?2",
+                            rusqlite::params![key, id],
+                        ) {
+                            eprintln!("crag: recording note {id}'s subject failed: {e:#}");
                         }
                     }
                     if let Some((spans, vectors)) = sentence_vectors {
@@ -1036,6 +1108,10 @@ async fn save(
         "ok": true, "source_id": id, "project": note_project, "created": created,
         "superseded": superseded.first(),
         "refs": refs, "unreferenced": unreferenced, "unshown": unshown,
+        "subjects": Store::open_readonly(&app.db)
+            .ok()
+            .and_then(|s| crag_core::subject::used(s.conn(), note_project.as_deref(), 12).ok())
+            .unwrap_or_default(),
         "files": files.iter().map(|f| serde_json::json!({
             "path": f.path, "missing": f.sha256.is_none(),
         })).collect::<Vec<_>>(),
@@ -1390,7 +1466,9 @@ fn hit_json(
         })
         .ok()
         .flatten();
+    let newer = crag_core::subject::newer(conn, h.id).ok().flatten();
     let mut hit = serde_json::json!({
+        "newer_same_subject": newer,
         "headline": headline,
         "id": h.id,
         "project": h.project,
@@ -2735,24 +2813,27 @@ refs: builds on #{mine}") }),
         // The schema is refused when broken: no files, a refs line in the
         // story, a relation that is not one of the four.
         let story = "the coffee ratio is one tablespoon per six ounces of water";
-        let r = save(serde_json::json!({ "story": story, "headline": "h", "refs": [] })).await;
+        let r = save(
+            serde_json::json!({ "story": story, "headline": "h", "subject": "t.s1", "refs": [] }),
+        )
+        .await;
         assert!(
             r["error"].as_str().unwrap().contains("files is missing"),
             "{r}"
         );
         let r = save(
-            serde_json::json!({ "story": format!("{story}\nrefs: none"), "headline": "h", "refs": [], "files": [] }),
+            serde_json::json!({ "story": format!("{story}\nrefs: none"), "headline": "h", "subject": "t.s2", "refs": [], "files": [] }),
         )
         .await;
         assert!(r["error"].as_str().unwrap().contains("refs line"), "{r}");
-        let r = save(serde_json::json!({ "story": story, "headline": "h", "refs": [{"note": 1, "rel": "supersedes"}], "files": [] })).await;
+        let r = save(serde_json::json!({ "story": story, "headline": "h", "subject": "t.s3", "refs": [{"note": 1, "rel": "supersedes"}], "files": [] })).await;
         assert!(
             r["error"].as_str().unwrap().contains("not a relation"),
             "{r}"
         );
         // A file git cannot follow is refused; one it can is recorded.
         let r =
-            save(serde_json::json!({ "story": story, "headline": "h", "refs": [], "files": ["src/nope.rs"] })).await;
+            save(serde_json::json!({ "story": story, "headline": "h", "subject": "t.s4", "refs": [], "files": ["src/nope.rs"] })).await;
         assert!(
             r["error"]
                 .as_str()
@@ -2761,19 +2842,19 @@ refs: builds on #{mine}") }),
             "{r}"
         );
         let old =
-            save(serde_json::json!({ "story": story, "headline": "h", "refs": [], "files": ["src/a.rs"] })).await;
+            save(serde_json::json!({ "story": story, "headline": "h", "subject": "t.s5", "refs": [], "files": ["src/a.rs"] })).await;
         assert_eq!(old["ok"], true, "{old}");
         let old = old["source_id"].as_i64().unwrap();
 
         let newer = "the coffee ratio is now one tablespoon per eight ounces of water";
         // Declared, it is saved, and the old value is quoted under it.
-        let r = save(serde_json::json!({ "story": "the coffee ratio is now eight ounces per tablespoon of water", "headline": "h", "refs": [{"note": old, "rel": "replaces"}], "files": [] })).await;
+        let r = save(serde_json::json!({ "story": "the coffee ratio is now eight ounces per tablespoon of water", "headline": "h", "subject": "t.s6", "refs": [{"note": old, "rel": "replaces"}], "files": [] })).await;
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(r["superseded"], old, "{r}");
         // unrelated is recorded and never delivered as a relation.
         let third = "the coffee ratio for cold brew is one tablespoon per eight ounces of water";
         let new = r["source_id"].as_i64().unwrap();
-        let r = save(serde_json::json!({ "story": third, "headline": "h", "refs": [{"note": new, "rel": "unrelated"}], "files": [] })).await;
+        let r = save(serde_json::json!({ "story": third, "headline": "h", "subject": "t.s7", "refs": [{"note": new, "rel": "unrelated"}], "files": [] })).await;
         assert_eq!(r["ok"], true, "{r}");
         let conn = rusqlite::Connection::open(&db).unwrap();
         let declared: i64 = conn
@@ -2805,26 +2886,26 @@ refs: builds on #{mine}") }),
         let save = |body| save_in(&app, &repo, body);
         let id = |r: &serde_json::Value| r["source_id"].as_i64().unwrap();
         let old = id(&save(
-            serde_json::json!({ "story": "the deadline is 3 Dec", "headline": "h", "refs": [], "files": [] }),
+            serde_json::json!({ "story": "the deadline is 3 Dec", "headline": "h", "subject": "t.s8", "refs": [], "files": [] }),
         )
         .await);
         let new = id(&save(
-            serde_json::json!({ "story": "the deadline is 7 Dec", "headline": "h", "refs": [], "files": [] }),
+            serde_json::json!({ "story": "the deadline is 7 Dec", "headline": "h", "subject": "t.s9", "refs": [], "files": [] }),
         )
         .await);
         // Story and files are refused alongside a note; a note must exist.
-        let r = save(serde_json::json!({ "note": new, "story": "x", "headline": "h", "refs": [] }))
+        let r = save(serde_json::json!({ "note": new, "story": "x", "headline": "h", "subject": "t.s10", "refs": [] }))
             .await;
         assert_eq!(r["ok"], false, "{r}");
         let r =
-            save(serde_json::json!({ "note": 9999, "headline": "h", "refs": [{"note": old, "rel": "replaces"}] }))
+            save(serde_json::json!({ "note": 9999, "headline": "h", "subject": "t.s11", "refs": [{"note": old, "rel": "replaces"}] }))
                 .await;
         assert!(
             r["error"].as_str().unwrap().contains("no note #9999"),
             "{r}"
         );
         let r =
-            save(serde_json::json!({ "note": new, "headline": "h", "refs": [{"note": old, "rel": "replaces"}] }))
+            save(serde_json::json!({ "note": new, "headline": "h", "subject": "t.s12", "refs": [{"note": old, "rel": "replaces"}] }))
                 .await;
         assert_eq!(r["ok"], true, "{r}");
         let conn = rusqlite::Connection::open(&db).unwrap();
@@ -2853,7 +2934,7 @@ refs: builds on #{mine}") }),
         let saved = post_raw(
             &app,
             "/save",
-            serde_json::json!({ "story": story, "headline": "h", "refs": [], "files": [] }),
+            serde_json::json!({ "story": story, "headline": "h", "subject": "t.s13", "refs": [], "files": [] }),
         )
         .await;
         assert_eq!(saved["ok"], true, "{saved}");
@@ -2887,7 +2968,7 @@ refs: builds on #{mine}") }),
         let r = post_raw(
             &app,
             "/save",
-            serde_json::json!({ "story": story, "headline": long, "refs": [], "files": [] }),
+            serde_json::json!({ "story": story, "headline": long, "subject": "render.hallway-blend", "refs": [], "files": [] }),
         )
         .await;
         assert!(
@@ -2896,7 +2977,7 @@ refs: builds on #{mine}") }),
         );
         let r = post_raw(&app, "/save", serde_json::json!({
             "story": story, "headline": "Operator approved the wide hallway blend, rejected the stock blend",
-            "refs": [], "files": []
+            "subject": "render.hallway-blend", "refs": [], "files": []
         })).await;
         assert_eq!(r["ok"], true, "{r}");
         let hit = post_raw(
@@ -2912,6 +2993,75 @@ refs: builds on #{mine}") }),
         let text = crag_core::text::recall_hits(&hit);
         assert!(
             text.contains("headline: Operator approved the wide hallway blend"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_note_of_a_subject_that_has_live_notes_is_refused_until_each_has_a_relation() {
+        let Bed { app, .. } = bed("subject");
+        let save = |body: serde_json::Value| post_raw(&app, "/save", body);
+        let r = save(serde_json::json!({ "story": "x", "headline": "h", "refs": [], "files": [] }))
+            .await;
+        assert!(
+            r["error"].as_str().unwrap().contains("subject is missing"),
+            "{r}"
+        );
+        let old = save(serde_json::json!({
+            "story": "The user wears a smartwatch every day.", "headline": "wears a smartwatch",
+            "subject": "User.Wearable_Device", "refs": [], "files": []
+        }))
+        .await;
+        let old = old["source_id"].as_i64().unwrap();
+        // A conversation that shares no word with it still finds it, by key.
+        let r = save(serde_json::json!({
+            "story": "Apprenticing as a carpenter; the ring sits on the shelf.", "headline": "ring tracker now",
+            "subject": "user.wearable_device", "refs": [], "files": []
+        }))
+        .await;
+        assert_eq!(r["ok"], false, "{r}");
+        let error = r["error"].as_str().unwrap();
+        assert!(
+            error.contains(&format!("#{old} (")) && error.contains("smartwatch"),
+            "{error}"
+        );
+        let new = save(serde_json::json!({
+            "story": "Apprenticing as a carpenter; the ring sits on the shelf.", "headline": "ring tracker now",
+            "subject": "user.wearable_device", "refs": [{"note": old, "rel": "replaces"}], "files": []
+        }))
+        .await;
+        assert_eq!(new["ok"], true, "{new}");
+        // An undeclared newer note of the subject is still named under the old one.
+        let a = save(serde_json::json!({
+            "story": "Deploys restart with the launcher script.", "headline": "restart: launcher",
+            "subject": "deploy.restart", "refs": [], "files": []
+        }))
+        .await["source_id"]
+            .as_i64()
+            .unwrap();
+        let b = save(serde_json::json!({
+            "story": "Deploys restart with crag init now.", "headline": "restart: crag init",
+            "subject": "deploy.restart", "refs": [{"note": a, "rel": "see"}], "files": []
+        }))
+        .await["source_id"]
+            .as_i64()
+            .unwrap();
+        let hit = post_raw(
+            &app,
+            "/recall",
+            serde_json::json!({ "query": "launcher script restart" }),
+        )
+        .await;
+        let first = hit["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["id"] == a)
+            .unwrap();
+        assert_eq!(first["newer_same_subject"]["id"], b, "{first}");
+        let text = crag_core::text::recall_hits(&hit);
+        assert!(
+            text.contains(&format!("same subject, newer: #{b} (")),
             "{text}"
         );
     }

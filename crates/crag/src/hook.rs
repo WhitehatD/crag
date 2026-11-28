@@ -1162,6 +1162,17 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
         }
         // What it replaced or stands on, in those notes' own words: the
         // old value is never dropped, it is said under the new one.
+        if let Some(n) = &h.newer_same_subject {
+            out.push_str(&format!(
+                "  same subject, newer: #{} ({}){}\n",
+                n.id,
+                crag_core::clock::date(&n.saved),
+                n.headline
+                    .as_deref()
+                    .map(|l| format!(" {}", crag_core::words::quote(l)))
+                    .unwrap_or_default()
+            ));
+        }
         for e in &h.earlier {
             let tense = if e.relation == "supersedes" {
                 "said"
@@ -1256,6 +1267,9 @@ struct Hit {
     /// The one line the saving agent wrote for what the note says.
     #[serde(default)]
     headline: Option<String>,
+    /// The newest note of this note's subject saved after it, when there is one.
+    #[serde(default)]
+    newer_same_subject: Option<NewerSame>,
     /// Why the note is historical, when it is.
     #[serde(default)]
     historical: Option<String>,
@@ -1276,6 +1290,16 @@ struct Hit {
     /// The notes this one's refs line named, in their own words.
     #[serde(default)]
     earlier: Vec<EarlierNote>,
+}
+
+/// The newest note of a delivered note's subject, saved after it.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct NewerSame {
+    id: i64,
+    #[serde(default)]
+    saved: String,
+    #[serde(default)]
+    headline: Option<String>,
 }
 
 /// A note a delivered one named in its refs line, as recall hands it over.

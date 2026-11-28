@@ -1,0 +1,163 @@
+//! A note's subject: a short key the saving agent writes for what the note is
+//! about (`user.wearable_device`, `deploy.restart-procedure`). It is the
+//! agent's declaration, never derived from the note's words. Notes with the
+//! same key in the same project are about the same thing, so the earlier ones
+//! are found exactly, not searched for: at save each must have a declared
+//! relation, and at delivery the newest is named beside an older one.
+
+use anyhow::Result;
+use rusqlite::{params, Connection};
+
+/// Longest subject key, in characters.
+pub const MAX_CHARS: usize = 80;
+
+/// The key as stored: trimmed and lower-cased, so `User.Wearable_Device` and
+/// `user.wearable_device` are one key. `Err` with the reason when it is empty,
+/// too long, or has a character other than letters, digits, `.`, `_`, `-`
+/// and `/`.
+pub fn normalise(raw: &str) -> std::result::Result<String, String> {
+    let s = raw.trim().to_lowercase();
+    if s.is_empty() {
+        return Err(
+            "subject is empty: name what the note is about, e.g. user.wearable_device".into(),
+        );
+    }
+    if s.chars().count() > MAX_CHARS {
+        return Err(format!(
+            "subject is {} characters; keep it to {MAX_CHARS}",
+            s.chars().count()
+        ));
+    }
+    if let Some(c) = s
+        .chars()
+        .find(|c| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/')))
+    {
+        return Err(format!(
+            "subject has {c:?}: use letters, digits and . _ - / only, e.g. user.wearable_device"
+        ));
+    }
+    Ok(s)
+}
+
+/// One live note of a subject.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Same {
+    pub id: i64,
+    pub saved: String,
+    pub headline: Option<String>,
+}
+
+/// The live notes of `subject` in `project` other than `except`, newest
+/// first.
+pub fn live(
+    conn: &Connection,
+    project: Option<&str>,
+    subject: &str,
+    except: Option<i64>,
+) -> Result<Vec<Same>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, created_at, headline FROM insights
+          WHERE subject = ?1 AND COALESCE(project, '') = COALESCE(?2, '')
+            AND origin = 'ledger' AND status = 'active' AND superseded_by IS NULL
+            AND id != COALESCE(?3, -1)
+          ORDER BY created_at DESC, id DESC",
+    )?;
+    let rows = stmt.query_map(params![subject, project, except], |r| {
+        Ok(Same {
+            id: r.get(0)?,
+            saved: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            headline: r.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The note saved after `id` with the same subject and project, the newest,
+/// when there is one: what a reader of `id` sees beside it, so an update
+/// nobody declared still cannot hide behind an older value.
+pub fn newer(conn: &Connection, id: i64) -> Result<Option<Same>> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT subject, project, created_at FROM insights WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    let Some((Some(subject), project, Some(at))) = row else {
+        return Ok(None);
+    };
+    Ok(live(conn, project.as_deref(), &subject, Some(id))?
+        .into_iter()
+        .find(|s| s.saved > at))
+}
+
+/// The subjects used in `project`, most used first, at most `n`: what a
+/// saving agent reuses instead of inventing a second name for one thing.
+pub fn used(conn: &Connection, project: Option<&str>, n: usize) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT subject FROM insights
+          WHERE subject IS NOT NULL AND COALESCE(project, '') = COALESCE(?1, '')
+            AND status = 'active' AND superseded_by IS NULL
+          GROUP BY subject ORDER BY COUNT(*) DESC, MAX(created_at) DESC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![project, n as i64], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_subject_is_one_key_whatever_its_case_and_refuses_prose() {
+        assert_eq!(
+            normalise(" User.Wearable_Device ").unwrap(),
+            "user.wearable_device"
+        );
+        assert!(normalise("").is_err());
+        assert!(normalise("what the user wears")
+            .unwrap_err()
+            .contains("' '"));
+        assert!(normalise(&"a".repeat(81)).is_err());
+    }
+
+    #[test]
+    fn the_newest_live_note_of_a_subject_is_found_exactly() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let put = |story: &str, subject: &str, at: &str| -> i64 {
+            let id =
+                crate::recall::save_note(&conn, story, Some("p"), "decision", None, None).unwrap();
+            conn.execute(
+                "UPDATE insights SET subject = ?1, created_at = ?2 WHERE id = ?3",
+                params![subject, at, id],
+            )
+            .unwrap();
+            id
+        };
+        let old = put(
+            "wears a smartwatch daily",
+            "user.wearable_device",
+            "2026-01-01T00:00:00Z",
+        );
+        let other = put("owns a cat", "user.pets", "2026-02-01T00:00:00Z");
+        let new = put(
+            "switched to a ring tracker",
+            "user.wearable_device",
+            "2026-03-01T00:00:00Z",
+        );
+        let same: Vec<i64> = live(&conn, Some("p"), "user.wearable_device", None)
+            .unwrap()
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(same, [new, old]);
+        assert_eq!(newer(&conn, old).unwrap().unwrap().id, new);
+        assert!(newer(&conn, new).unwrap().is_none());
+        assert!(newer(&conn, other).unwrap().is_none());
+        assert_eq!(
+            used(&conn, Some("p"), 5).unwrap()[0],
+            "user.wearable_device"
+        );
+    }
+}

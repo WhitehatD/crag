@@ -148,6 +148,9 @@ fn hit_block(hit: &Value) -> String {
     for line in later_lines(hit) {
         out.push_str(&format!("  {line}\n"));
     }
+    if let Some(line) = newer_line(hit) {
+        out.push_str(&format!("  {line}\n"));
+    }
     for line in files_lines(hit) {
         out.push_str(&format!("  {line}\n"));
     }
@@ -218,6 +221,19 @@ pub fn later_lines(hit: &Value) -> Vec<String> {
             format!("{} #{id} ({date})", named_by(s(l, "relation")))
         })
         .collect()
+}
+
+/// `same subject, newer: #75 (2026-11-03) "headline"`: the newest note the
+/// saving agent named with this note's subject, saved after it.
+pub fn newer_line(hit: &Value) -> Option<String> {
+    let n = hit.get("newer_same_subject").filter(|v| v.is_object())?;
+    let id = n["id"].as_i64()?;
+    let date = crate::clock::date(n["saved"].as_str().unwrap_or_default()).to_string();
+    let headline = n["headline"]
+        .as_str()
+        .map(|h| format!(" {}", quote(h)))
+        .unwrap_or_default();
+    Some(format!("same subject, newer: #{id} ({date}){headline}"))
 }
 
 /// `git since saved: crates/a.rs changed in 3 commits, the latest ...` for
@@ -356,6 +372,12 @@ pub fn saved(v: &Value) -> String {
             unreferenced.join(", ")
         ));
     }
+    let subjects: Vec<&str> = v["subjects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     let files: Vec<String> = v["files"]
         .as_array()
         .into_iter()
@@ -369,6 +391,12 @@ pub fn saved(v: &Value) -> String {
         parts.push(format!(
             "Files recorded as they are now: {}.",
             files.join(", ")
+        ));
+    }
+    if !subjects.is_empty() {
+        parts.push(format!(
+            "Subjects in this project: {}.",
+            subjects.join(", ")
         ));
     }
     parts.join(" ")

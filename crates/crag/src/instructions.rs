@@ -18,8 +18,9 @@ pub const BLOCK: &str = "\
 crag is the memory every agent on this machine shares: one daemon, one ledger, two MCP tools. Use them on your own.
 
 - `recall(query?, source_id?, project?, limit?)` searches every project's notes and everything sessions saw (prompts, files, commands, outputs), nearest folder first. Write the query with the names in play. `source_id` opens one note whole. Call it before non-trivial work, on any error, and whenever the operator refers to something you cannot see.
-- `save(story, headline, refs, files, project?)` keeps a decision, conclusion, preference or failure, in plain prose. All of `headline`, `refs` and `files` are required fields, never written in the story:
+- `save(story, headline, subject, refs, files, project?)` keeps a decision, conclusion, preference or failure, in plain prose. All of `headline`, `subject`, `refs` and `files` are required fields, never written in the story:
   - `headline`: one line, at most 200 characters, saying what the note decides, approves or finds (the operator's verdict, the result, the choice). It is shown first wherever the note is delivered.
+  - `subject`: a short stable key for what the note is about (`deploy.restart-procedure`, `ellie.lora-strength`, `user.wearable_device`). Reuse the key an earlier note on the same thing used; the save response lists the keys in use. A save is refused until every live note of the same subject has a relation in `refs`, and the refusal shows them.
   - `refs`: `[{\"note\": 4993, \"rel\": \"replaces\"}]`, `rel` one of `replaces` (the old note is not delivered alone again; its words stay quoted under this one), `builds_on` (it still stands), `see` (same subject), `unrelated`; `[]` when none. Declare `replaces` whenever this note changes a value, a decision or a verdict an earlier note states.
   - `files`: the files the note is about, from the repository root as `git status` shows them; `[]` when none.
 - `save(note: N, refs: [...])` with no story declares relations on a note that already exists: when you read two notes and see one replaced or built on the other, say so.

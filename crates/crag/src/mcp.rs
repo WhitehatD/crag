@@ -124,12 +124,13 @@ fn tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "save",
-            "description": "Keep a decision and why, a conclusion, a preference, in plain prose. `headline`: one line saying what it decides, approves or finds, shown first. `refs`: how it relates to notes you were shown (replaces, builds_on, see, unrelated), [] if none. `files`: what it is about, from the repo root, [] if none. All required. With `note` and `refs` alone, declare how two notes relate.",
+            "description": "Keep a decision, conclusion or preference in plain prose. Required: `headline`; `subject`; `refs` (replaces, builds_on, see, unrelated; [] if none); `files` (repo-root paths; [] if none). Refused until every live note of the same subject has a relation in refs. `note` + `refs` alone declares how two notes relate.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "story": { "type": "string", "description": "What to keep, and why it matters. No refs line: relations go in refs." },
-                    "headline": { "type": "string", "description": "One line, at most 200 characters: what this note decides, approves or finds. Shown first, before any fragment of the story." },
+                    "headline": { "type": "string", "description": "One line (<=200 chars): what it decides, approves or finds; shown first." },
+                    "subject": { "type": "string", "description": "Short stable key for what it is about, e.g. deploy.restart-procedure; reuse the existing key." },
                     "note": { "type": "integer", "description": "An existing note to declare refs on instead of writing a new one: no story, no files." },
                     "refs": {
                         "type": "array",

@@ -100,7 +100,20 @@ const MIGRATIONS: &[Migration] = &[
     (47, "edges_are_records", edges_are_records),
     (48, "open_pairs", open_pairs),
     (49, "headline_and_sentences", headline_and_sentences),
+    (50, "note_subject", note_subject),
 ];
+
+/// The subject a saving agent names a note by ([`crate::subject`]), indexed
+/// for the exact lookup a save and a delivery make.
+fn note_subject(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "insights", "subject")? {
+        conn.execute_batch("ALTER TABLE insights ADD COLUMN subject TEXT;")?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_insights_subject ON insights (project, subject);",
+    )?;
+    Ok(())
+}
 
 /// A note's headline, written by the agent that saved it, and its sentences
 /// with a vector each ([`crate::recall::sentences`]).
