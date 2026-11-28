@@ -1383,6 +1383,7 @@ fn recall_via_daemon(
         "wait_ms": wait.saturating_sub(HOOK_MARGIN).as_millis(),
         // The block shows some of these, and says which through /delivered.
         "reports_shown": true,
+        "notes_only": true,
     });
     let req = located(
         declared(to_daemon(&format!("{daemon_url}/recall")), caller),

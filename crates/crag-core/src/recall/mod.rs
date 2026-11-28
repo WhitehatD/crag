@@ -479,14 +479,12 @@ const STOPWORDS: &[&str] = &[
 /// first spelling kept.
 pub fn query_terms(query: &str) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for t in query
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
         .filter(|t| t.len() > 1 && t.chars().any(char::is_alphanumeric))
     {
-        if !all
-            .iter()
-            .any(|seen| seen.to_lowercase() == t.to_lowercase())
-        {
+        if seen.insert(t.to_lowercase()) {
             all.push(t.to_string());
         }
     }
@@ -679,13 +677,18 @@ impl Scope {
 /// consecutively within one field, as an FTS5 phrase is.
 fn coverage(needles: &[Vec<String>], content: &str, tags: Option<&str>) -> usize {
     let fields = [tokens(content), tokens(tags.unwrap_or(""))];
+    // A one-word needle, nearly every one, is looked up; a longer one is
+    // found as a run.
+    let words: std::collections::HashSet<&str> =
+        fields.iter().flatten().map(String::as_str).collect();
     needles
         .iter()
-        .filter(|needle| {
-            !needle.is_empty()
-                && fields
-                    .iter()
-                    .any(|hay| hay.windows(needle.len()).any(|w| w == needle.as_slice()))
+        .filter(|needle| match needle.as_slice() {
+            [] => false,
+            [one] => words.contains(one.as_str()),
+            _ => fields
+                .iter()
+                .any(|hay| hay.windows(needle.len()).any(|w| w == needle.as_slice())),
         })
         .count()
 }

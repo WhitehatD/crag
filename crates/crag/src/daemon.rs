@@ -1089,6 +1089,9 @@ struct RecallIn {
     /// comparison.
     #[serde(default)]
     as_ranked: bool,
+    /// Notes only, without what was seen: the prompt hook delivers notes.
+    #[serde(default)]
+    notes_only: bool,
     /// One note whole, instead of searching.
     #[serde(default)]
     source_id: Option<i64>,
@@ -1375,7 +1378,9 @@ fn search(
         .get(CWD_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let seen: Vec<serde_json::Value> =
+    let seen: Vec<serde_json::Value> = if body.notes_only {
+        Vec::new()
+    } else {
         crag_core::observe::search(store.conn(), query, near.as_deref(), body.limit)
             .unwrap_or_default()
             .into_iter()
@@ -1390,7 +1395,8 @@ fn search(
                     "snippet": f.snippet,
                 })
             })
-            .collect();
+            .collect()
+    };
     let reply = serde_json::json!({
         "ok": true,
         "query": query,

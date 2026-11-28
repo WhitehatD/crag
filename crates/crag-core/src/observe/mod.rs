@@ -367,9 +367,10 @@ pub fn search(
     near: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Found>> {
-    let terms: Vec<String> = query
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.')
-        .map(|w| w.trim_matches(|c| c == '.' || c == '-'))
+    // Each word once, as recall's own terms: a query carrying a whole reply
+    // repeats its words, and every repeat is another pass over the index.
+    let terms: Vec<String> = crate::recall::query_terms(query)
+        .into_iter()
         .filter(|w| w.chars().count() >= 3)
         .map(|w| format!("\"{}\"", w.replace('"', "")))
         .collect();
