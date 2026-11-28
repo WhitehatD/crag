@@ -994,10 +994,26 @@ fn prompt(
     // them together and reads the delivered checks within one budget. A
     // session standing in no known project and touching none recalls
     // unscoped, and keeps only its project-less notes (`in_scope`).
-    let Some(batch) =
-        recall_via_daemon(daemon_url, here.root(), query, &names, RECALLED, caller).answered()?
-    else {
+    //
+    // Beside it, at the same time, a recall for the session's own record:
+    // the files its agent touched last and the searches it ran. The two
+    // rankings are fused. Measured on 235 replayed real prompts (study/replay):
+    // the note the agent then opened was in the top 3 for 24.7%, against
+    // 20.4% for the prompt and its reply alone.
+    let record = session_record(&conn, here);
+    let (asked, beside) = std::thread::scope(|s| {
+        let beside = record.as_deref().map(|r| {
+            s.spawn(|| recall_via_daemon(daemon_url, here.root(), r, &names, RECALLED, caller))
+        });
+        let asked = recall_via_daemon(daemon_url, here.root(), query, &names, RECALLED, caller);
+        (asked, beside.and_then(|b| b.join().ok()))
+    });
+    let Some(batch) = asked.answered()? else {
         return Ok(DAEMON_DOWN_MEMORY.to_string());
+    };
+    let batch = match beside {
+        Some(Asked::Answered(b)) => fused(batch, b),
+        _ => batch,
     };
     // The daemon searched every project and ranked these first. Another
     // project's note is delivered too, at most [`ELSEWHERE`] of them, so a
@@ -1249,6 +1265,93 @@ Whole notes: {}
         wholes.join(", ")
     ));
     out
+}
+
+/// How far down a ranking a note still counts in [`fused`]: reciprocal rank
+/// with this constant, the one sentence choice uses.
+const FUSE_K: f64 = 2.0;
+
+/// Two rankings as one, by reciprocal rank: a note high in either rises, a
+/// note in both rises most. Each hit's rank is its fused score, so the
+/// block's own ordering keeps it.
+fn fused(first: Vec<Hit>, second: Vec<Hit>) -> Vec<Hit> {
+    let mut out: Vec<Hit> = Vec::new();
+    for list in [first, second] {
+        for (i, mut hit) in list.into_iter().enumerate() {
+            let score = 1.0 / (FUSE_K + i as f64 + 1.0);
+            match out.iter_mut().find(|h| h.id == hit.id) {
+                Some(h) => h.relevance.rank += score,
+                None => {
+                    hit.relevance.rank = score;
+                    out.push(hit);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.relevance.rank.total_cmp(&a.relevance.rank));
+    out
+}
+
+/// How many of the files a session touched last, and of the searches it
+/// ran last, its record carries.
+const RECORD_FILES: usize = 5;
+const RECORD_QUERIES: usize = 2;
+
+/// What this session's agent was working on, from its own record: the last
+/// [`RECORD_FILES`] files it touched, each by its folder and name, and its
+/// last [`RECORD_QUERIES`] recall queries, verbatim. `None` when the session
+/// is unnamed or recorded nothing yet.
+fn session_record(conn: &rusqlite::Connection, here: &Standing) -> Option<String> {
+    if !here.identified() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT path FROM working_set WHERE session_id = ?1 ORDER BY id DESC LIMIT 60",
+    ) {
+        let paths = stmt
+            .query_map([&here.session_id], |r| r.get::<_, String>(0))
+            .map(|rows| rows.flatten().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut files: Vec<String> = Vec::new();
+        for p in paths {
+            let p = p.replace('\\', "/");
+            let tail: Vec<&str> = p.rsplit('/').take(2).collect();
+            let named = tail.into_iter().rev().collect::<Vec<_>>().join(" ");
+            let named = named.rsplit_once('.').map_or(named.clone(), |(n, _)| n.to_string());
+            if !files.contains(&named) {
+                files.push(named);
+            }
+            if files.len() == RECORD_FILES {
+                break;
+            }
+        }
+        parts.extend(files);
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT subject FROM tool_calls WHERE session_id = ?1 AND tool LIKE '%crag%recall'
+          ORDER BY id DESC LIMIT 10",
+    ) {
+        let calls = stmt
+            .query_map([&here.session_id], |r| r.get::<_, Option<String>>(0))
+            .map(|rows| rows.flatten().flatten().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut queries: Vec<String> = Vec::new();
+        for c in calls {
+            let q = serde_json::from_str::<serde_json::Value>(&c)
+                .ok()
+                .and_then(|v| v["query"].as_str().map(str::to_string));
+            if let Some(q) = q.filter(|q| !queries.contains(q)) {
+                queries.push(q);
+            }
+            if queries.len() == RECORD_QUERIES {
+                break;
+            }
+        }
+        parts.extend(queries);
+    }
+    let record = parts.join(" ");
+    (!record.trim().is_empty()).then_some(record)
 }
 
 /// The most characters of the agent's last reply a prompt is searched with:
@@ -1867,6 +1970,45 @@ mod tests {
             }],
             session_id: "s".to_string(),
         }
+    }
+
+    #[test]
+    fn two_rankings_fuse_so_a_note_in_both_rises() {
+        let hit = |id| Hit { id, ..Hit::default() };
+        let got: Vec<i64> = fused(vec![hit(1), hit(2), hit(3)], vec![hit(3), hit(4)])
+            .iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(got, vec![3, 1, 2, 4]);
+    }
+
+    #[test]
+    fn a_session_record_is_its_last_files_and_searches() {
+        let dir = std::env::temp_dir().join(format!("crag-hook-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = rusqlite::Connection::open(dir.join("engine.db")).unwrap();
+        crag_core::store::schema::ensure(&conn).unwrap();
+        let here = standing_for("p");
+        assert_eq!(session_record(&conn, &here), None);
+        for path in ["D:/r/src/old.rs", "D:/r/src/hook.rs", "D:/r/src/hook.rs"] {
+            conn.execute(
+                "INSERT INTO working_set (session_id, path, tool, touched_at)
+                 VALUES (?1, ?2, 'Edit', '2026-11-28T00:00:00Z')",
+                rusqlite::params![here.session_id, path],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO tool_calls (session_id, seq, tool, subject, at)
+             VALUES (?1, 1, 'mcp__crag__recall', '{\"query\":\"deploy key\"}', '2026-11-28T00:00:00Z')",
+            [&here.session_id],
+        )
+        .unwrap();
+        assert_eq!(
+            session_record(&conn, &here).as_deref(),
+            Some("src hook src old deploy key")
+        );
     }
 
     #[test]
