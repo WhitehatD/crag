@@ -9,6 +9,7 @@ mod arrival;
 mod daemon;
 mod harness;
 mod hook;
+mod instructions;
 mod mcp;
 mod service;
 mod status;
@@ -362,7 +363,7 @@ fn init(argv: &[String]) -> Result<()> {
     // silently dead writes — the registration looks attached, the bridge
     // starts, and every save 404s. So ask first, and say so when the answer
     // is no. Reads capability, never a version or an engine name: a future
-    // engine that answers the five calls is a fine thing to register against.
+    // engine that answers save and recall is a fine thing to register against.
     let mut speaks = daemon_speaks_the_five_calls(DAEMON_URL);
     // Nothing answers: register the daemon to start at every login and start
     // it now, then wait for it to answer before anything is registered
@@ -384,7 +385,7 @@ fn init(argv: &[String]) -> Result<()> {
         }
     }
     match &speaks {
-        Ok(()) => println!("daemon      {DAEMON_URL} answers the five calls"),
+        Ok(()) => println!("daemon      {DAEMON_URL} answers save and recall"),
         Err(why) => println!("daemon      {why}"),
     }
 
@@ -411,6 +412,24 @@ fn init(argv: &[String]) -> Result<()> {
                 );
             }
             Err(e) => println!("  {:<12} SKIPPED: {e}", h.name()),
+        }
+        match instructions::install(h, &home) {
+            Ok(Some((path, true))) => {
+                println!(
+                    "  {:<12} instructions written in {}",
+                    h.name(),
+                    path.display()
+                )
+            }
+            Ok(Some((path, false))) => {
+                println!(
+                    "  {:<12} instructions current in {}",
+                    h.name(),
+                    path.display()
+                )
+            }
+            Ok(None) => {}
+            Err(e) => println!("  {:<12} instructions SKIPPED: {e}", h.name()),
         }
         // A harness with no established registration shape has nothing to
         // skip, so an unreachable daemon is not news about IT. Reporting one
@@ -475,6 +494,11 @@ fn uninstall_all() -> Result<()> {
                 );
             }
             Err(e) => println!("  {:<12} SKIPPED: {e}", h.name()),
+        }
+        match instructions::uninstall(h, &home) {
+            Ok(true) => println!("  {:<12} removed its instructions block", h.name()),
+            Ok(false) => {}
+            Err(e) => println!("  {:<12} instructions SKIPPED: {e}", h.name()),
         }
         match harness::unregister_mcp(h, &home) {
             Ok(true) => {
