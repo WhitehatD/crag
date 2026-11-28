@@ -837,16 +837,11 @@ async fn save(
                         )
                     } else if let Some(why) = headline_refusal(body.headline.as_deref()) {
                         Err(why)
-                    } else if let Err(why) = body
-                        .subject
-                        .as_deref()
-                        .ok_or_else(|| {
-                            "subject is missing: name what the note is about as a short key, \
-                         e.g. user.wearable_device or deploy.restart-procedure"
-                                .to_string()
-                        })
-                        .and_then(crag_core::subject::normalise)
+                    } else if let Some(Err(why)) =
+                        body.subject.as_deref().map(crag_core::subject::normalise)
                     {
+                        // A subject given is checked; a caller whose tool
+                        // list predates the field saves without one.
                         Err(why)
                     } else {
                         crag_core::refs::structured(v)
@@ -3006,11 +3001,11 @@ refs: builds on #{mine}") }),
     async fn the_newest_note_of_a_subject_is_delivered_with_the_older_said_under_it() {
         let Bed { app, .. } = bed("subject");
         let save = |body: serde_json::Value| post_raw(&app, "/save", body);
-        let r = save(serde_json::json!({ "story": "x", "headline": "h" })).await;
-        assert!(
-            r["error"].as_str().unwrap().contains("subject is missing"),
-            "{r}"
-        );
+        let r = save(
+            serde_json::json!({ "story": "x", "headline": "h", "subject": "no spaces allowed" }),
+        )
+        .await;
+        assert!(r["error"].as_str().unwrap().contains("subject has"), "{r}");
         // The agent writes about its own note only: no refs, no files.
         let old = save(serde_json::json!({
             "story": "The user wears a smartwatch every day to track sleep.",
