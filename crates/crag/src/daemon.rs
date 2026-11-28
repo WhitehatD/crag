@@ -453,6 +453,7 @@ async fn semantic_start(app: App, models: PathBuf) {
     let mut done = 0usize;
     loop {
         let (app2, sem2) = (app.clone(), sem.clone());
+        let step_started = std::time::Instant::now();
         let step = tokio::task::spawn_blocking(move || -> Result<usize> {
             let batch = {
                 let store = Store::open_readonly(&app2.db)?;
@@ -469,7 +470,10 @@ async fn semantic_start(app: App, models: PathBuf) {
         .await;
         match step {
             Ok(Ok(0)) => break,
-            Ok(Ok(n)) => done += n,
+            Ok(Ok(n)) => {
+                done += n;
+                tokio::time::sleep(step_started.elapsed() * BACKFILL_IDLE_RATIO).await;
+            }
             Ok(Err(e)) => {
                 eprintln!("crag: embedding backfill stopped after {done}: {e:#}");
                 return;
@@ -479,7 +483,6 @@ async fn semantic_start(app: App, models: PathBuf) {
                 return;
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
     if done > 0 {
         eprintln!(
@@ -490,6 +493,10 @@ async fn semantic_start(app: App, models: PathBuf) {
     sentence_backfill(app, sem).await;
 }
 
+/// How many times as long as a backfill batch took the daemon idles before
+/// the next one.
+const BACKFILL_IDLE_RATIO: u32 = 19;
+
 /// Index the sentences of every note saved before sentences were recorded,
 /// a batch at a time, newest first, without holding the writer while the
 /// model runs.
@@ -498,10 +505,11 @@ async fn sentence_backfill(app: App, sem: Arc<Semantic>) {
     let mut done = 0usize;
     loop {
         let (app2, sem2) = (app.clone(), sem.clone());
+        let step_started = std::time::Instant::now();
         let step = tokio::task::spawn_blocking(move || -> Result<usize> {
             let batch = {
                 let store = Store::open_readonly(&app2.db)?;
-                crag_core::recall::sentences::pending(store.conn(), 16)?
+                crag_core::recall::sentences::pending(store.conn(), 2)?
             };
             if batch.is_empty() {
                 return Ok(0);
@@ -530,7 +538,13 @@ async fn sentence_backfill(app: App, sem: Arc<Semantic>) {
         .await;
         match step {
             Ok(Ok(0)) => break,
-            Ok(Ok(n)) => done += n,
+            Ok(Ok(n)) => {
+                done += n;
+                // The model uses every core while it runs: idle nineteen
+                // times as long as each batch took, so the backfill takes at
+                // most a twentieth of the machine.
+                tokio::time::sleep(step_started.elapsed() * BACKFILL_IDLE_RATIO).await;
+            }
             Ok(Err(e)) => {
                 eprintln!("crag: sentence backfill stopped after {done}: {e:#}");
                 return;
@@ -540,7 +554,6 @@ async fn sentence_backfill(app: App, sem: Arc<Semantic>) {
                 return;
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     if done > 0 {
         eprintln!(
