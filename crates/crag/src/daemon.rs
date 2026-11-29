@@ -698,11 +698,52 @@ fn default_type() -> String {
 fn declare_on_note(app: &App, id: i64, body: &SaveIn) -> (StatusCode, Json<serde_json::Value>) {
     use crag_core::refs::Relation;
     if body.story.is_some() || body.source_id.is_some() || body.files.is_some() {
-        return fail("note takes refs only: it declares relations on a note that exists");
+        return fail("note takes refs, headline and subject only: it declares them on a note that exists");
+    }
+    // A headline and subject declared on an existing note: what its saving
+    // agent would have named, written by an agent that read it.
+    if body.headline.is_some() || body.subject.is_some() {
+        if body.headline.is_some() {
+            if let Some(reason) = headline_refusal(body.headline.as_deref()) {
+                return fail(reason);
+            }
+        }
+        let subject = match body.subject.as_deref().map(crag_core::subject::normalise) {
+            Some(Ok(s)) => Some(s),
+            Some(Err(reason)) => return fail(reason),
+            None => None,
+        };
+        {
+            let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(crag_core::source::head(&conn, id), Ok(Some(s)) if s.origin == crag_core::Origin::Ledger)
+            {
+                return fail(format!("there is no note #{id}"));
+            }
+            let set = conn.execute(
+                "UPDATE insights SET headline = COALESCE(?1, headline), subject = COALESCE(?2, subject)
+                  WHERE id = ?3",
+                rusqlite::params![body.headline.as_deref().map(str::trim), subject, id],
+            );
+            if let Err(e) = set {
+                return fail(e);
+            }
+            // Its sentences are embedded with the headline: the background
+            // indexer embeds them again.
+            if body.headline.is_some() {
+                let _ = conn.execute("DELETE FROM note_sentences WHERE note_id = ?1", [id]);
+            }
+        }
+        if body.refs.is_none() {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "source_id": id, "created": false,
+                    "headline": body.headline, "subject": subject })),
+            );
+        }
     }
     let Some(v) = body.refs.as_ref() else {
         return fail(
-            "note needs refs: [{\"note\": N, \"rel\": \"replaces|builds_on|see|unrelated\"}]",
+            "note needs refs, headline or subject: [{\"note\": N, \"rel\": \"replaces|builds_on|see|unrelated\"}]",
         );
     };
     let refs = match crag_core::refs::structured(v) {
@@ -3097,6 +3138,37 @@ refs: builds on #{mine}") }),
         assert!(after("s", "src/other.rs").await["hit"].is_null());
         // The session that saved it already knows it.
         assert!(after("w", "bench/replay.py").await["hit"].is_null());
+    }
+
+    #[tokio::test]
+    async fn an_old_note_is_given_a_headline_and_subject_and_answers_by_them() {
+        let Bed { app, .. } = bed("declare-subject");
+        let save = |body: serde_json::Value| post_raw(&app, "/save", body);
+        // A note saved before headlines and subjects existed.
+        let old = {
+            let r = save(serde_json::json!({ "story": "The API listens on port 9131 behind the proxy.
+refs: none" }))
+                .await;
+            r["source_id"].as_i64().unwrap_or_else(|| panic!("{r}"))
+        };
+        let r = save(serde_json::json!({
+            "note": old, "headline": "API port is 9131", "subject": "Deploy.Port"
+        }))
+        .await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["subject"], "deploy.port", "{r}");
+        let bad = save(serde_json::json!({ "note": old, "subject": "has spaces" })).await;
+        assert!(bad["error"].is_string(), "{bad}");
+        let new = save(serde_json::json!({
+            "story": "The API moved to port 9240 with the new proxy.",
+            "headline": "API port is 9240", "subject": "deploy.port"
+        }))
+        .await["source_id"]
+        .as_i64()
+        .unwrap();
+        let hit = post_raw(&app, "/recall", serde_json::json!({ "query": "port 9131 proxy" })).await;
+        assert_eq!(hit["hits"][0]["id"], new, "{hit}");
+        assert_eq!(hit["hits"][0]["stood_in_for"], old, "{hit}");
     }
 
     #[tokio::test]
