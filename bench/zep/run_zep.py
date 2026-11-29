@@ -21,13 +21,17 @@ from graphiti_core.nodes import EpisodeType
 
 
 class Bge(EmbedderClient):
+    # Embedding runs in worker threads: run inline it blocked Graphiti's event
+    # loop, and every parallel episode waited on each embedding in turn.
     def __init__(self):
-        self.m = TextEmbedding("BAAI/bge-small-en-v1.5", threads=2)
+        self.m = TextEmbedding("BAAI/bge-small-en-v1.5", threads=1)
+    def _embed(self, texts):
+        return [list(map(float, v)) for v in self.m.embed(texts)]
     async def create(self, input_data):
         text = input_data if isinstance(input_data, str) else " ".join(map(str, input_data))
-        return list(map(float, next(iter(self.m.embed([text])))))
+        return (await asyncio.to_thread(self._embed, [text]))[0]
     async def create_batch(self, input_data_list):
-        return [list(map(float, v)) for v in self.m.embed(list(input_data_list))]
+        return await asyncio.to_thread(self._embed, list(input_data_list))
 
 
 class NoRerank(CrossEncoderClient):

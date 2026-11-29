@@ -36,10 +36,19 @@ same notes, same model.
 |---|---|---|
 | crag prompt hook | 23.2% | none |
 | Mem0 2.2.1 (Haiku 5.5) | 18.5% | one per note saved |
+| ai-memory 3.6.5 | 17.6% | none |
 | vector search, bge-small | 15.9% | none |
 | BM25 | 12.0% | none |
+| Zep / Graphiti 0.32 (Haiku 5.5) | 8.2% | six per note saved |
 
-crag found 32 prompts Mem0 missed, Mem0 21 crag missed (sign test p = 0.17).
+Prompt by prompt (crag only / other only): Zep 44 / 9 (sign test p < 0.001),
+ai-memory 26 / 13 (p = 0.05), Mem0 32 / 21 (p = 0.17).
+
+Setup notes: Mem0 and Graphiti embed with the same bge-small as crag. Graphiti
+runs without its cross-encoder reranker (its default needs OpenAI), in its own
+hybrid BM25 + vector order; 20 of 4,543 notes failed its extraction. A Mem0
+memory or Graphiti fact credits every note it came from. ai-memory is loaded
+by its own `reindex` and searched with its ranked `memory_query`.
 
 | STALE, 59 scenarios, Haiku 5.5 | score |
 |---|---|

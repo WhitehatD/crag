@@ -51,8 +51,14 @@ needed among the 3 delivered?
 |---|---|---|
 | **crag** | **23.2%** | **0** |
 | Mem0 2.2.1 | 18.5% | 1 |
+| ai-memory 3.6.5 | 17.6% | 0 |
 | vector search (bge-small) | 15.9% | 0 |
 | BM25 | 12.0% | 0 |
+| Zep (Graphiti 0.32) | 8.2% | 6 |
+
+Prompt by prompt, crag found the needed note where the other did not: 44 to 9
+against Zep (sign test p < 0.001), 26 to 13 against ai-memory (p = 0.05),
+32 to 21 against Mem0 (p = 0.17).
 
 On [STALE](https://github.com/icedreamc/STALE), a public benchmark of facts
 that change, crag scored 61% against 55% for plain search over the same
