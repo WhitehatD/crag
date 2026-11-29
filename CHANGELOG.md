@@ -7,12 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A note's `subject`: a short key its agent names. The newest live note on a
+  subject is its current value; a search that finds an older one is answered
+  by the newest, with the older said under it (`earlier on this subject`).
+  The agent never has to find or cite the note it supersedes.
+- A note's `headline`, one line written by the saving agent, shown first.
+  Each note's sentences are embedded with it, and a hit is delivered by the
+  sentence nearest the query.
+- The prompt hook searches with the prompt, the end of the agent's last
+  reply (recorded at each turn's end from Claude Code's and Codex's `Stop`)
+  and, fused, the session's last touched files and recall queries.
+- Mid-turn delivery: when a session saves a note, the files it edited are
+  recorded with it (`note_edits`). A tool call that touches one of those
+  files gets that note, once, by an indexed path lookup.
+- `crag init` keeps a marked block in each harness's instruction file.
+- `crag index` embeds every note at once, at idle priority.
+- `bench/`: the replay of real prompts against Mem0, Graphiti, vector search
+  and BM25, and the STALE runner.
+
 ### Changed
 
-- `save` takes `refs` (`replaces`, `builds_on`, `see`, `unrelated`) and `files`
-  as fields, never read from the story. A save is refused for a missing or
-  malformed field and for a file git cannot follow, never for what the note
-  says. `save(note, refs)` declares relations on a note that already exists.
+- `save` takes `headline` and `subject`, and optional `refs` (`replaces`,
+  `builds_on`, `see`, `unrelated`) and `files`, as fields, never read from
+  the story. A save is refused for a missing or malformed field and for a
+  file git cannot follow, never for what the note says. `save(note, refs)` declares relations on a note that already exists.
 - A replacement carries its whole chain of older values, and an older value
   is quoted, windowed on the query, under the note that replaced it. Lines
   under a note use plain verbs: `replaces #N, which said: "..."`,
@@ -26,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `backfill`, `replay` and `bench`, and the readers, verdicts and status
   blocks behind them. The old tables stay in the ledger as history.
 - Any similarity judgement between notes: crag infers no relation from words.
+- The prompt hook's word-coverage floor: it delivers recall's top three as
+  ranked.
 
 ## [1.0.0-alpha.1] - Unreleased
 

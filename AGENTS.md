@@ -1,9 +1,10 @@
 # AGENTS.md
 
 crag is the memory every agent on a machine shares. Notes are dated and
-never overwritten; relations between notes are only what an agent declares;
-files a note names are compared with git at delivery. crag infers nothing from
-a note's words. It also keeps everything sessions saw
+never overwritten. Each names a subject, and the newest note on a subject is
+its current value; older ones are delivered under it. Relations between notes
+are only what an agent declares; files a note names are compared with git at
+delivery. crag infers nothing from a note's words. It also keeps everything sessions saw
 (`crates/crag-core/src/observe/mod.rs`): every prompt and tool result, by
 folder, never edited. The agent has two tools, `recall` and `save`, and they
 are the daemon's only calls.
@@ -17,12 +18,16 @@ are the daemon's only calls.
 - `crates/crag-core/src/store/schema.rs`: every table and column crag reads, and the numbered migrations above the base batch.
 - `crates/crag-core/src/refs.rs`: the relations of a saved note (`replaces`, `builds_on`, `see`, `unrelated`) as structured `refs`; stored in `note_refs` with the date they were declared.
 - `crates/crag-core/src/files.rs`: the files a note declares, resolved to a repository and a path in it at save and recorded with their hash and commit; what git did to them since is computed at delivery, never stored.
+- `crates/crag-core/src/subject.rs`: a note's subject, the key its agent names; the newest live note on a (project, subject) is current, and what it follows is said under it.
+- `crates/crag-core/src/recall/sentences.rs`: each note's sentences, embedded with its headline; a hit is delivered by the sentence nearest the query.
 - `crates/crag-core/src/later.rs`: what was declared about a note (`replaced by`, `built on by`) and the notes it names, quoted, down a whole chain of replacements.
 - `crates/crag-core/src/recall/`: notes, search by words and by meaning.
 - `crates/crag-core/src/text.rs`: the plain text an agent reads back from a tool call.
 - `crates/crag/src/daemon.rs`: the HTTP daemon, the only writer of the ledger.
 - `crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls; its two tools, `save` and `recall`, are the daemon's two calls.
-- `crates/crag/src/hook.rs`: the prompt and post-tool hooks that deliver notes and record what a session saw.
+- `crates/crag/src/hook.rs`: the harness hooks. At a prompt it recalls with the prompt, the agent's last reply and the session's record, and delivers up to three notes; after a tool call it delivers the note another session saved after editing the file touched (`note_edits`); at a turn's end it records the agent's reply.
+- `crates/crag/src/instructions.rs`: the block `crag init` keeps in each harness's instruction file, between its markers.
+- `bench/`: the replay against Mem0, Graphiti, vector search and BM25 on a real ledger, and the STALE runner. Every published number comes from here.
 - crag reads nothing from a note's words: no name matching, no similarity cutoff, no inferred links, no checks.
 - `npm/`: the download shim that fetches the release binary; it holds no logic.
 

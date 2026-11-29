@@ -104,7 +104,7 @@ fn client_harness(req: &Value) -> Option<String> {
 }
 
 /// What the server tells a client about itself at `initialize`.
-const INSTRUCTIONS: &str = "crag is the memory every agent on this machine shares: what each session saw, in every folder, and the notes agents saved from it. `recall` before non-trivial work, on any error, and whenever the operator refers to something you do not see: it searches every project's notes and everything seen, nearest folder first. `save` a decision, a conclusion or a preference, with `refs` (its relation to every note it is about: replaces, builds_on, see or unrelated) and `files` (the files it is about, from the repository root). What crag delivers is dated, never a verdict. Under a note: `replaces #N, which said:` quotes the old value it replaced; `replaced by #N` means a newer note replaced it; `git since saved:` says what git did to a file it declared.";
+const INSTRUCTIONS: &str = "crag is the memory every agent on this machine shares: what each session saw, in every folder, and the notes agents saved from it. `recall` before non-trivial work, on any error, and whenever the operator refers to something you do not see: it searches every project's notes and everything seen, nearest folder first. `save` a decision, a conclusion or a preference with a `headline` (one line: what it decides) and a `subject` (a short stable key; reuse the one shown for the same thing). The newest note on a subject is its current value, and older ones are delivered under it as `earlier on this subject`. What crag delivers is dated, never a verdict: `replaces #N` and `replaced by #N` are what an agent declared, `git since saved:` is what git did to a file.";
 
 fn initialize() -> Value {
     json!({
