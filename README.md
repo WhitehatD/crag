@@ -19,27 +19,14 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/chart-dark.svg">
-    <img src="./assets/chart-light.svg" width="640" alt="The note your agent needs, found among the 20 notes each memory returns: crag 41.3%, ai-memory 33.0%, vector search 24.3%, Zep 22.6%">
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/stats-dark.svg">
+    <img src="./assets/stats-light.svg" width="680" alt="2 in 5 prompts already had the note the agent needed. 0 LLM calls to remember; Zep made 27,000. 180 times faster to load than Zep. 6 agents share one memory.">
   </picture>
 </p>
 
-<br>
-
-crag is one memory for Claude Code, Codex, Copilot, Cursor and Gemini CLI. It
-puts what your agent needs in front of it before it asks, and it beats every
-memory system we measured it against, without an LLM inside.
-
-- **It beats the field.** On 233 real agent prompts, the note the agent went on
-  to need was among crag's 20 for 41% of them, against 33% for the best rival.
-  Counting only the top 3, crag still leads: 23% to Mem0's 18.5% and Zep's 8%.
-- **The newest value wins.** Change a decision and every agent sees the new
-  one, with the old one kept underneath. Nothing goes stale silently.
-- **It costs nothing to remember.** No LLM extracts or decides. crag loaded
-  4,543 notes in 2 minutes; Zep took 6 hours and 27,000 LLM calls.
-- **One memory, every agent.** What you settled in Claude Code on Monday,
-  Codex knows on Tuesday. Code, research, a job search, a landlord dispute:
-  whatever you work on with an agent.
+crag is one memory for Claude Code, Codex, Gemini CLI, Copilot, Cursor and
+Grok. It puts what your agent needs in front of it before it asks, and it
+finds more than any memory we measured, without an LLM inside.
 
 ## Install
 
@@ -52,24 +39,61 @@ npm install -g @whitehatd/crag                                                  
 crag finds the agents on your machine, connects to each, and runs in the
 background. Then just work.
 
-## How it works
+## Finds more
 
-**Agents name what a note is about.** `deploy.port`, `auth.session-ttl`,
-`housing.deposit`. The newest note on a subject is its current value, so a
-search that lands on an old one gets the new one, old value quoted under it.
-No model decides what is true.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/chart-dark.svg">
+    <img src="./assets/chart-light.svg" width="640" alt="The note your agent needs, found among the 20 notes each memory returns: crag 41.3%, ai-memory 33.0%, vector search 24.3%, Zep 22.6%">
+  </picture>
+</p>
 
-**It searches with what you are doing.** "Yes, do it" says nothing on its own.
-crag searches with your prompt, the agent's last reply and the files the
-session touched, so "it" resolves.
+We replayed 233 real prompts from months of agent work, each against the
+memory as it stood just before it, and asked every system the same thing: was
+the note the agent went on to need among what you returned? crag had it for
+41% of prompts, the best rival for 33%. Counting only the top 3, crag still
+leads: 23% to Mem0's 18.5% and Zep's 8%.
 
-**It delivers instead of waiting to be asked.** crag runs inside each agent's
-own hooks: notes arrive with your prompt, and when the agent opens a file, the
-note another session left about it arrives too. Three in full, the next ones
-as one line each, so more reaches the agent for little more text.
+## Costs a fraction
 
-**It stays yours.** One binary, one SQLite file, on your machine. No account,
-no cloud, no telemetry.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/cost-dark.svg">
+    <img src="./assets/cost-light.svg" width="640" alt="Results against time to load the same 4,543 notes: crag 41.3% in 2 minutes with no LLM calls; ai-memory 33.0% in 29 seconds with no LLM calls; Zep 22.6% in 6 hours with about 27,000 LLM calls">
+  </picture>
+</p>
+
+The systems that put an LLM in charge of memory pay for it on every note and
+still find less. Zep spent 6 hours and about 27,000 model calls building a
+knowledge graph from the same 4,543 notes; crag loaded them in 2 minutes and
+spends nothing to remember.
+
+## Why it works
+
+The leading memories ask a second model to decide what your notes mean: which
+facts to extract, which to merge, which one is now true. That model guesses,
+costs money on every write, and quietly rewrites what you said.
+
+crag asks the agent you already run. When it saves a note, the agent names
+what the note is about (`deploy.port`, `housing.deposit`), and the newest note
+on a subject is its current value, with the old one kept underneath. crag
+itself decides nothing from your words, so it cannot get them wrong, and
+nothing is ever deleted.
+
+Then it delivers instead of waiting to be asked. crag runs inside each agent's
+own hooks: with every prompt it searches with what you are doing (your words,
+the agent's last reply, the files in play) and hands over three notes in full,
+the next ones as a line each. When the agent opens a file, the note another
+session left about it arrives too.
+
+What you settled in Claude Code on Monday, Codex knows on Tuesday. Code,
+research, a job search, a landlord dispute: whatever you work on with an
+agent.
+
+## Yours
+
+One binary, one SQLite file, on your machine. No account, no cloud, no
+telemetry. The only download is the small embedding model, once.
 
 ## Works with
 

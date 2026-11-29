@@ -21,6 +21,10 @@ assets/*
 !assets/logo-mark-dark.svg
 !assets/chart-light.svg
 !assets/chart-dark.svg
+!assets/cost-light.svg
+!assets/cost-dark.svg
+!assets/stats-light.svg
+!assets/stats-dark.svg
 !assets/logo-avatar.svg
 
 # Design notes, research and the study corpus live outside this repository.

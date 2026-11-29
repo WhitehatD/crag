@@ -2,13 +2,17 @@
 before each real prompt (oldest first) Mem0 holds exactly the notes saved before it. Mem0
 extracts and updates its own memories with Haiku 5.5 and embeds with the same bge-small as
 crag. A Mem0 memory credits every note that added or updated it (generous to Mem0).
-Score: is a gold note behind any of Mem0's top 3 for the same query crag searches with.
-Usage: python run_mem0.py   (ANTHROPIC_API_KEY in env)"""
+Score: is a gold note behind any of Mem0's top 3, and its top DEPTH (default 20), for the same
+query crag searches with, read at each prompt from the store as it stood then: Mem0 rewrites and
+deletes memories as notes arrive, so its final store cannot be re-searched for this.
+Usage: python run_mem0.py   (ANTHROPIC_API_KEY in env; MEM0_DIR for a fresh store)"""
 import concurrent.futures as cf, inspect, json, os, sqlite3, sys, threading, time
 os.environ["MEM0_TELEMETRY"] = "False"
 sys.stdout.reconfigure(encoding="utf-8")
 R = os.environ.get("CRAG_REPLAY_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "replay", "out"))
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.environ.get("MEM0_DIR", os.path.dirname(os.path.abspath(__file__)))
+os.makedirs(HERE, exist_ok=True)
+DEPTH = int(os.environ.get("DEPTH", "20"))
 from mem0 import Memory
 
 m = Memory.from_config({
@@ -76,11 +80,11 @@ def last(o, role, chars=800):
     return t[-1][-chars:] if t else ""
 
 def search(q):
-    r = m.search(q[:2000], filters={"agent_id": AGENT}, limit=3)
+    r = m.search(q[:2000], filters={"agent_id": AGENT}, limit=DEPTH)
     return r.get("results", r) if isinstance(r, dict) else r
 
 i = 0
-hit = n = 0
+hit = deep = n = 0
 rows = []
 pool = cf.ThreadPoolExecutor(16)
 for o in sorted(data, key=lambda o: o["ts"]):
@@ -95,12 +99,15 @@ for o in sorted(data, key=lambda o: o["ts"]):
     asst = last(o, "assistant")
     q = (o["prompt"] + "\n" + asst) if asst.strip() else o["prompt"]
     got = search(q)
-    behind = set()
-    for r in got:
-        behind |= credit.get(r["id"], set())
-        if isinstance(r.get("metadata"), dict) and "note" in r["metadata"]: behind.add(r["metadata"]["note"])
-    n += 1; hit += bool(gold & behind)
-    rows.append(dict(ts=o["ts"], gold=sorted(gold), mem0=[r.get("memory") for r in got], behind=sorted(behind)))
-    print(f"prompt {n}: mem0 top3 {hit}/{n} = {hit/n:.1%}", flush=True)
+    def behind(rs):
+        b = set()
+        for r in rs:
+            b |= credit.get(r["id"], set())
+            if isinstance(r.get("metadata"), dict) and "note" in r["metadata"]: b.add(r["metadata"]["note"])
+        return b
+    n += 1; hit += bool(gold & behind(got[:3])); deep += bool(gold & behind(got))
+    rows.append(dict(ts=o["ts"], gold=sorted(gold), mem0=[r.get("memory") for r in got],
+                     behind=[sorted(behind([r])) for r in got]))
+    print(f"prompt {n}: mem0 top3 {hit}/{n} = {hit/n:.1%}, top{DEPTH} {deep}/{n} = {deep/n:.1%}", flush=True)
 json.dump(rows, open(os.path.join(HERE, "mem0_rows.json"), "w", encoding="utf-8"), ensure_ascii=False)
-print(f"\nMEM0 prompts {n} top3 {hit/n:.1%}")
+print(f"\nMEM0 prompts {n} top3 {hit/n:.1%} top{DEPTH} {deep/n:.1%}")
