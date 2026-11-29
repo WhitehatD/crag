@@ -60,6 +60,11 @@ pub struct Engine {
     semantic: OnceLock<Arc<Semantic>>,
     /// The loopback port this daemon listens on, once it is bound.
     port: OnceLock<u16>,
+    /// Per session, the note found for its last tool call, waiting to be
+    /// handed over with its next one ([`after`]); and the sessions whose
+    /// search is still running.
+    after: Mutex<std::collections::HashMap<String, serde_json::Value>>,
+    searching: Mutex<std::collections::HashSet<String>>,
 }
 
 pub(crate) type App = Arc<Engine>;
@@ -125,6 +130,8 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
         started: std::time::Instant::now(),
         semantic: OnceLock::new(),
         port: OnceLock::new(),
+        after: Mutex::new(std::collections::HashMap::new()),
+        searching: Mutex::new(std::collections::HashSet::new()),
     });
     Ok(engine)
 }
@@ -157,6 +164,7 @@ fn router(engine: App) -> Router {
         .route("/touch", post(touch))
         .route("/observe", post(observe))
         .route("/before", post(before))
+        .route("/after", post(after))
         .route("/sighting", post(sighting))
         .route("/delivered", post(delivered));
     #[cfg(test)]
@@ -1878,6 +1886,79 @@ async fn before(State(app): State<App>, Json(body): Json<BeforeIn>) -> impl Into
     }
 }
 
+#[derive(Deserialize)]
+struct AfterIn {
+    session_id: String,
+    /// What the call touched and named, as words to search with.
+    text: String,
+    #[serde(default)]
+    projects: Vec<String>,
+}
+
+/// `/after`: a tool call finished. Answers at once with the note found for
+/// this session's previous call, if one is waiting, and searches for this
+/// call in the background, so a tool call never waits on a search. One
+/// search per session at a time: a call made while one runs is not searched.
+async fn after(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<AfterIn>,
+) -> impl IntoResponse {
+    let waiting = app
+        .after
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&body.session_id);
+    let free = app
+        .searching
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(body.session_id.clone());
+    if free {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let ask = serde_json::json!({
+                "query": body.text, "projects": body.projects, "limit": 8,
+                "reports_shown": true, "notes_only": true,
+            });
+            let found = match serde_json::from_value::<RecallIn>(ask) {
+                Ok(ask) => {
+                    let reply = recall(State(app.clone()), headers, Json(ask))
+                        .await
+                        .into_response();
+                    axum::body::to_bytes(reply.into_body(), 4 << 20)
+                        .await
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                }
+                Err(_) => None,
+            };
+            let first = found.and_then(|r| {
+                r["hits"].as_array().and_then(|hits| {
+                    hits.iter()
+                        .find(|h| {
+                            h["shown"] != true
+                                && h["historical"].is_null()
+                                && h["superseded_by_newer"].is_null()
+                        })
+                        .cloned()
+                })
+            });
+            if let Some(hit) = first {
+                app.after
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(body.session_id.clone(), hit);
+            }
+            app.searching
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&body.session_id);
+        });
+    }
+    Json(serde_json::json!({ "ok": true, "hit": waiting })).into_response()
+}
+
 /// Append one observation to the stream ([`crag_core::observe`]), under the
 /// daemon's writer like every other write.
 async fn observe(
@@ -3003,6 +3084,31 @@ refs: builds on #{mine}") }),
             text.contains("headline: Operator approved the wide hallway blend"),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_gets_the_note_its_previous_call_found_and_never_waits() {
+        let Bed { app, .. } = bed("after");
+        let saved = post_raw(&app, "/save", serde_json::json!({
+            "story": "The replay harness lives in study/replay and is run with run.py.",
+            "headline": "replay harness location", "subject": "crag.replay-harness"
+        }))
+        .await;
+        let id = saved["source_id"].as_i64().unwrap();
+        let call = |text: &str| {
+            post_raw(&app, "/after", serde_json::json!({ "session_id": "s", "text": text }))
+        };
+        // The first call is answered at once, with nothing found yet.
+        let first = call("study replay run").await;
+        assert!(first["hit"].is_null(), "{first}");
+        // The search runs while the agent works.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let second = call("cargo build").await;
+        assert_eq!(second["hit"]["id"], id, "{second}");
+        // Handed over once.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let third = call("ls").await;
+        assert_ne!(third["hit"]["id"], id, "{third}");
     }
 
     #[tokio::test]

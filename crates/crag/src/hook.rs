@@ -615,10 +615,14 @@ fn try_run(
         Event::Prompt => prompt(&store, &here, &caller, &incoming, daemon_url)?,
         Event::PostTool => {
             let touch = post_tool(&store, &roots, &here, &incoming, daemon_url)?;
-            // The call is recorded; nothing is asked of the agent after it.
-            // What a note reads is read again when the note is delivered.
             let _ = touch;
-            String::new()
+            // What the agent just did can name what it needs: a note is
+            // delivered in the turn, one at a time, a few per turn.
+            if harness.dialect().tool_context {
+                during_turn(&store, &here, &caller, &incoming, daemon_url)
+            } else {
+                String::new()
+            }
         }
         Event::PreTool => before_acting(&incoming, daemon_url),
         // The reply is recorded above. A turn's end reads JSON on stdout in
@@ -1052,6 +1056,146 @@ fn prompt(
         );
     }
     Ok(block)
+}
+
+/// The most notes delivered after tool calls within one turn, beside the
+/// prompt's own.
+const TURN_NOTES: usize = 3;
+
+/// The fewest characters a tool call's text needs to be searched with: a
+/// bare `ls` or `date` names nothing.
+const CALL_MIN_CHARS: usize = 12;
+
+/// What one tool call is about, as words to search with: the files it touched
+/// (each by its folder and name), its command or arguments. Paths are cut to
+/// their last two parts, so a note naming `hook.rs` is found from
+/// `D:/playground/crag/crates/crag/src/hook.rs`.
+fn call_text(incoming: &Incoming) -> String {
+    let mut parts: Vec<String> = incoming
+        .touched
+        .iter()
+        .map(|p| tail_words(&crag_core::paths::slash(p)))
+        .collect();
+    let said = incoming
+        .command
+        .clone()
+        .or_else(|| incoming.call.as_ref().and_then(|c| c.subject.clone()))
+        .unwrap_or_default();
+    parts.extend(said.split_whitespace().map(|w| {
+        if w.contains('/') || w.contains('\\') {
+            tail_words(&w.replace('\\', "/"))
+        } else {
+            w.to_string()
+        }
+    }));
+    let text = parts.join(" ");
+    text.chars().take(400).collect()
+}
+
+/// A path's folder and file name, without its extension, as words.
+fn tail_words(path: &str) -> String {
+    let path = path.trim_matches(|c| c == '"' || c == '\'');
+    let tail: Vec<&str> = path.rsplit('/').filter(|s| !s.is_empty()).take(2).collect();
+    let named = tail.into_iter().rev().collect::<Vec<_>>().join(" ");
+    named
+        .rsplit_once('.')
+        .map_or(named.clone(), |(n, _)| n.to_string())
+}
+
+/// The longest a tool call waits for `/after`: it reads a map, it never
+/// searches.
+const AFTER_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Whether `session` was already shown note `id`.
+fn already_shown(conn: &rusqlite::Connection, session: &str, id: i64) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM notes_shown WHERE session_id = ?1 AND note_id = ?2",
+        rusqlite::params![session, id],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+/// How many notes this session was shown since its last prompt.
+fn shown_this_turn(conn: &rusqlite::Connection, session: &str) -> usize {
+    conn.query_row(
+        "SELECT COUNT(*) FROM notes_shown WHERE session_id = ?1 AND shown_at > COALESCE(
+             (SELECT MAX(seen_at) FROM observations WHERE session_id = ?1 AND seen = 'message'), '')",
+        [session],
+        |r| r.get::<_, i64>(0),
+    )
+    .map_or(0, |n| n as usize)
+}
+
+/// After a tool call: the one note the call is nearest to that this session
+/// has not been shown, while the turn has delivered fewer than
+/// [`MEMORY_NOTES`] + [`TURN_NOTES`]. Nothing for crag's own calls, for a
+/// call that names nothing, or with no daemon.
+fn during_turn(
+    store: &Store,
+    here: &Standing,
+    caller: &crag_core::store::stamp::Session,
+    incoming: &Incoming,
+    daemon_url: &str,
+) -> String {
+    if !here.identified()
+        || incoming
+            .tool
+            .as_deref()
+            .is_none_or(|t| t.starts_with(CRAG_TOOL_PREFIX))
+    {
+        return String::new();
+    }
+    let text = call_text(incoming);
+    if text.trim().chars().count() < CALL_MIN_CHARS {
+        return String::new();
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        store.path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return String::new();
+    };
+    if shown_this_turn(&conn, &here.session_id) >= MEMORY_NOTES + TURN_NOTES {
+        return String::new();
+    }
+    let Ok(names) = recall_projects(&conn, here) else {
+        return String::new();
+    };
+    // The daemon answers at once with what it found for the previous call
+    // and searches for this one while the agent works.
+    let body = serde_json::json!({
+        "session_id": here.session_id, "text": text, "projects": names,
+    });
+    let req = located(
+        declared(to_daemon(&format!("{daemon_url}/after")), caller),
+        here.root(),
+    );
+    set_wait(AFTER_WAIT);
+    let Asked::Answered(reply) = ask_daemon(req, &body) else {
+        return String::new();
+    };
+    let Some(hit) = serde_json::from_value::<Hit>(reply["hit"].clone())
+        .ok()
+        .filter(|h| in_scope(h.project.as_deref(), &names))
+        .filter(|h| !already_shown(&conn, &here.session_id, h.id))
+    else {
+        return String::new();
+    };
+    let block = memory_block(
+        std::slice::from_ref(&hit),
+        &text,
+        &crag_core::clock::now_minute(),
+        &[],
+    );
+    if !block.is_empty() {
+        let body = serde_json::json!({ "session_id": here.session_id, "notes": [hit.id] });
+        let _ = ask_daemon(
+            located(to_daemon(&format!("{daemon_url}/delivered")), here.root()),
+            &body,
+        );
+    }
+    block
 }
 
 /// The tags a harness wraps its own notices in when it hands them to the
@@ -1970,6 +2114,44 @@ mod tests {
             }],
             session_id: "s".to_string(),
         }
+    }
+
+    #[test]
+    fn a_tool_call_is_searched_by_the_files_and_words_it_names() {
+        let call = Incoming {
+            tool: Some("Bash".into()),
+            touched: vec![std::path::PathBuf::from("D:/playground/crag/crates/crag/src/hook.rs")],
+            command: Some("cargo test -p crag D:\\w\\study\\replay.py".into()),
+            ..Incoming::default()
+        };
+        assert_eq!(call_text(&call), "src hook cargo test -p crag study replay");
+    }
+
+    #[test]
+    fn a_turn_counts_the_notes_shown_since_its_prompt() {
+        let dir = std::env::temp_dir().join(format!("crag-hook-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = rusqlite::Connection::open(dir.join("engine.db")).unwrap();
+        crag_core::store::schema::ensure(&conn).unwrap();
+        let shown = |note: i64, at: &str| {
+            conn.execute(
+                "INSERT INTO notes_shown (session_id, note_id, shown_at) VALUES ('s', ?1, ?2)",
+                rusqlite::params![note, at],
+            )
+            .unwrap();
+        };
+        shown(1, "2026-11-29T01:00:00Z");
+        conn.execute(
+            "INSERT INTO observations (seen_at, folder, session_id, seen, text)
+             VALUES ('2026-11-29T02:00:00Z', '/r', 's', 'message', 'next prompt')",
+            [],
+        )
+        .unwrap();
+        shown(2, "2026-11-29T02:00:05Z");
+        shown(3, "2026-11-29T02:01:00Z");
+        assert_eq!(shown_this_turn(&conn, "s"), 2);
+        assert_eq!(shown_this_turn(&conn, "other"), 0);
     }
 
     #[test]
