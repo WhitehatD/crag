@@ -1164,9 +1164,11 @@ async fn recall(
         .map(std::time::Duration::from_millis)
         .map_or(RECALL_WAIT, |w| w.min(RECALL_WAIT));
     let query = query.to_string();
-    // A query the model cannot embed in its share of the wait is ranked by
-    // words alone.
-    let query_vector = tokio::time::timeout(wait / 4, vector_for(&app, query.clone(), true))
+    // A query the model cannot embed in half the wait is ranked by words
+    // alone. A quarter was too little for a prompt searched with its reply
+    // (~1,000 characters) on a busy machine: 108 of 241 replayed recalls and
+    // 10 of 62 live ones fell back to words.
+    let query_vector = tokio::time::timeout(wait / 2, vector_for(&app, query.clone(), true))
         .await
         .ok()
         .flatten();

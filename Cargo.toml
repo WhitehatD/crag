@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/crag-core", "crates/crag"]
+members = ["crates/crag-core", "crates/crag", "crates/crag-app"]
+# The app is built on its own (`cargo build -p crag-app`): GPUI's dependency
+# tree stays out of the `crag` binary every hook starts, and out of a plain
+# `cargo build` / `cargo test` of the engine.
+default-members = ["crates/crag-core", "crates/crag"]
 
 # One product, one binary, one version. The number is crag's, and every crate
 # in the workspace inherits it — there is no independently versioned plane.
@@ -62,3 +66,11 @@ strip = true
 # serving (`daemon::catch_panic`). Under `abort` both catches are inert and
 # the panic ends the process.
 panic = "unwind"
+
+# The app optimised without the release profile's fat LTO, so a look can be
+# judged at real speed in a minute rather than a full release build.
+[profile.preview]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false
