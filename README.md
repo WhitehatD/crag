@@ -7,7 +7,7 @@
 
 <h1 align="center">crag</h1>
 
-<h3 align="center">One memory for every coding agent you use.<br>The newest value always wins, and the old one is never lost.</h3>
+<h3 align="center">Memory for coding agents that arrives before they ask.<br>The newest value always wins, and the old one is never lost.</h3>
 
 <p align="center">
   <a href="https://github.com/WhitehatD/crag/actions/workflows/test.yml"><img src="https://github.com/WhitehatD/crag/actions/workflows/test.yml/badge.svg" alt="Test"></a>
@@ -25,8 +25,10 @@ Tuesday, without being asked.
   `api.auth-scheme`). When a value changes, the agent saves a new note on the
   same subject; any search that finds the old one gets the new one, with the
   old quoted under it, dated.
-- **It delivers before you ask.** A prompt brings the notes it needs. A file
-  the agent opens brings the note another session saved after editing it.
+- **It delivers before you ask.** In Claude Code, Codex and Gemini CLI a
+  prompt brings the notes it needs, and a file the agent opens brings the
+  note another session saved after editing it. Cursor, Copilot and Grok
+  Build use the same memory through `recall`.
 - **No model inside the memory.** crag never asks an LLM what a note means or
   which one is current. Saving is instant and free.
 - **One binary, one SQLite file, on your machine.** No account, no cloud, no
@@ -61,7 +63,7 @@ on your own ledger.
 
 | | Mem0, Zep, Letta | crag |
 |---|---|---|
-| Shared by Claude Code, Codex, Copilot, Cursor at once | no | **yes** |
+| Delivered into the session without the agent asking | no | **yes, at the prompt and when a file is opened** |
 | Which value is current | a model decides on every write | **the newest note on its subject** |
 | Old values | overwritten or invalidated | **kept, dated, shown under the new one** |
 | Cost per note saved | one or more LLM calls | **none** |
