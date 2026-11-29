@@ -151,7 +151,7 @@ fn tool_defs() -> Vec<Value> {
                     },
                     "project": { "type": "string", "description": "Defaults to the repository you are standing in." }
                 },
-                "required": ["refs"]
+                "required": []
             }
         }),
         json!({
@@ -260,11 +260,7 @@ fn missing_arguments(tool: &str, args: &Value) -> Option<String> {
     if missing.is_empty() {
         return None;
     }
-    Some(format!(
-        "{tool} needs {}: refs is [{{\"note\": N, \"rel\": \"replaces|builds_on|see|unrelated\"}}] \
-         or [], files is [\"path/from/repo/root.rs\"] or [].",
-        missing.join(", ")
-    ))
+    Some(format!("{tool} needs {}.", missing.join(", ")))
 }
 
 fn tool_error(message: String) -> Value {

@@ -194,7 +194,12 @@ pub fn record_edits(conn: &Connection, id: i64, session: &str) -> Result<usize> 
 
 /// The newest live note whose session edited `path` of `project`, saved by
 /// another session than `session` and never shown to it.
-pub fn note_edited(conn: &Connection, project: &str, path: &str, session: &str) -> Result<Option<i64>> {
+pub fn note_edited(
+    conn: &Connection,
+    project: &str,
+    path: &str,
+    session: &str,
+) -> Result<Option<i64>> {
     let mut stmt = conn.prepare_cached(
         "SELECT e.note_id FROM note_edits e JOIN insights i ON i.id = e.note_id
           WHERE e.project = ?1 AND e.path = ?2 AND e.session_id != ?3

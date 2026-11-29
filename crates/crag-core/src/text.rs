@@ -367,13 +367,6 @@ pub fn saved(v: &Value) -> String {
     if !refs.is_empty() {
         parts.push(format!("Recorded: {}.", refs.join(", ")));
     }
-    let unreferenced: Vec<String> = v["unreferenced"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_i64)
-        .map(|i| format!("#{i}"))
-        .collect();
     let unshown: Vec<String> = v["unshown"]
         .as_array()
         .into_iter()
@@ -386,13 +379,6 @@ pub fn saved(v: &Value) -> String {
             "{} not shown to you here in the last {} days: check the number before relying on it.",
             unshown.join(", "),
             crate::refs::SHOWN_DAYS
-        ));
-    }
-    if !unreferenced.is_empty() {
-        parts.push(format!(
-            "You wrote refs: none, and this session was shown {} on the same names: \
-             if one is related, name it in your next save's refs.",
-            unreferenced.join(", ")
         ));
     }
     let subjects: Vec<&str> = v["subjects"]

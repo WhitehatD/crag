@@ -402,7 +402,9 @@ fn load(db: &Path) -> anyhow::Result<Ledger> {
         .collect();
     let changed: std::collections::HashSet<i64> = {
         let mut set = std::collections::HashSet::new();
-        let mut stmt = store.conn().prepare("SELECT DISTINCT note_id FROM note_files")?;
+        let mut stmt = store
+            .conn()
+            .prepare("SELECT DISTINCT note_id FROM note_files")?;
         let ids: Vec<i64> = stmt
             .query_map([], |r| r.get::<_, i64>(0))?
             .filter_map(Result::ok)

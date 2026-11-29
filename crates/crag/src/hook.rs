@@ -1083,7 +1083,10 @@ fn shown_this_turn(conn: &rusqlite::Connection, session: &str) -> usize {
 
 /// The note a crag `save` call saved, from its reply (`Saved #N in ...`).
 fn saved_note(incoming: &Incoming) -> Option<i64> {
-    incoming.tool.as_deref().filter(|t| t.ends_with("crag__save"))?;
+    incoming
+        .tool
+        .as_deref()
+        .filter(|t| t.ends_with("crag__save"))?;
     let reply = incoming.response.as_deref()?;
     let at = reply.find("Saved #")? + "Saved #".len();
     reply[at..]
@@ -1105,7 +1108,11 @@ fn during_turn(
     touch: &crag_core::read::tool_log::Touch,
     daemon_url: &str,
 ) -> String {
-    let touched: Vec<_> = touch.touched.iter().filter(|t| !t.path.is_empty()).collect();
+    let touched: Vec<_> = touch
+        .touched
+        .iter()
+        .filter(|t| !t.path.is_empty())
+        .collect();
     if !here.identified() || touched.is_empty() {
         return String::new();
     }
@@ -1285,15 +1292,20 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
         if let Some(key) = h.subject.as_deref() {
             out.push_str(&format!("  subject {key}\n"));
         }
-        for e in &h.earlier_on_subject {
+        // The value it followed, one line: the rest is one recall away.
+        if let Some(e) = h.earlier_on_subject.first() {
+            let more = match h.earlier_on_subject.len() - 1 {
+                0 => String::new(),
+                n => format!(" and {n} older"),
+            };
             out.push_str(&format!(
-                "  earlier on this subject: #{} ({}), which said: {}\n",
+                "  earlier on this subject: #{} ({}){more}, which said: {}\n",
                 e.id,
                 crag_core::clock::date(&e.saved),
-                crag_core::words::quote(&e.said)
+                crag_core::words::quote(&clip(&e.said, NOTE_CHARS))
             ));
         }
-        for e in &h.earlier {
+        for e in h.earlier.iter().take(1) {
             let tense = if e.relation == "supersedes" {
                 "said"
             } else {
@@ -1398,9 +1410,9 @@ fn session_record(conn: &rusqlite::Connection, here: &Standing) -> Option<String
         return None;
     }
     let mut parts: Vec<String> = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT path FROM working_set WHERE session_id = ?1 ORDER BY id DESC LIMIT 60",
-    ) {
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT path FROM working_set WHERE session_id = ?1 ORDER BY id DESC LIMIT 60")
+    {
         let paths = stmt
             .query_map([&here.session_id], |r| r.get::<_, String>(0))
             .map(|rows| rows.flatten().collect::<Vec<_>>())
@@ -1410,7 +1422,9 @@ fn session_record(conn: &rusqlite::Connection, here: &Standing) -> Option<String
             let p = p.replace('\\', "/");
             let tail: Vec<&str> = p.rsplit('/').take(2).collect();
             let named = tail.into_iter().rev().collect::<Vec<_>>().join(" ");
-            let named = named.rsplit_once('.').map_or(named.clone(), |(n, _)| n.to_string());
+            let named = named
+                .rsplit_once('.')
+                .map_or(named.clone(), |(n, _)| n.to_string());
             if !files.contains(&named) {
                 files.push(named);
             }
@@ -2071,9 +2085,24 @@ mod tests {
             response: Some(reply.into()),
             ..Incoming::default()
         };
-        assert_eq!(saved_note(&call("mcp__crag__save", "Saved #5973 in crag. Recorded: none.")), Some(5973));
-        assert_eq!(saved_note(&call("mcp__crag__recall", "Saved #5973 in crag.")), None);
-        assert_eq!(saved_note(&call("mcp__crag__save", "save refused: headline is missing")), None);
+        assert_eq!(
+            saved_note(&call(
+                "mcp__crag__save",
+                "Saved #5973 in crag. Recorded: none."
+            )),
+            Some(5973)
+        );
+        assert_eq!(
+            saved_note(&call("mcp__crag__recall", "Saved #5973 in crag.")),
+            None
+        );
+        assert_eq!(
+            saved_note(&call(
+                "mcp__crag__save",
+                "save refused: headline is missing"
+            )),
+            None
+        );
     }
 
     #[test]
@@ -2105,7 +2134,10 @@ mod tests {
 
     #[test]
     fn two_rankings_fuse_so_a_note_in_both_rises() {
-        let hit = |id| Hit { id, ..Hit::default() };
+        let hit = |id| Hit {
+            id,
+            ..Hit::default()
+        };
         let got: Vec<i64> = fused(vec![hit(1), hit(2), hit(3)], vec![hit(3), hit(4)])
             .iter()
             .map(|h| h.id)
@@ -2166,7 +2198,10 @@ mod tests {
             "yes do it
 Shall I rotate the deploy key?"
         );
-        let other = Standing { session_id: "other".into(), ..standing_for("p") };
+        let other = Standing {
+            session_id: "other".into(),
+            ..standing_for("p")
+        };
         assert_eq!(with_last_reply(&conn, &other, "yes"), "yes");
     }
 

@@ -698,7 +698,9 @@ fn default_type() -> String {
 fn declare_on_note(app: &App, id: i64, body: &SaveIn) -> (StatusCode, Json<serde_json::Value>) {
     use crag_core::refs::Relation;
     if body.story.is_some() || body.source_id.is_some() || body.files.is_some() {
-        return fail("note takes refs, headline and subject only: it declares them on a note that exists");
+        return fail(
+            "note takes refs, headline and subject only: it declares them on a note that exists",
+        );
     }
     // A headline and subject declared on an existing note: what its saving
     // agent would have named, written by an agent that read it.
@@ -736,8 +738,10 @@ fn declare_on_note(app: &App, id: i64, body: &SaveIn) -> (StatusCode, Json<serde
         if body.refs.is_none() {
             return (
                 StatusCode::OK,
-                Json(serde_json::json!({ "ok": true, "source_id": id, "created": false,
-                    "headline": body.headline, "subject": subject })),
+                Json(
+                    serde_json::json!({ "ok": true, "source_id": id, "created": false,
+                    "headline": body.headline, "subject": subject }),
+                ),
             );
         }
     }
@@ -1358,6 +1362,10 @@ fn search(
     let mut resolved: Vec<(f64, serde_json::Value)> = Vec::with_capacity(out.len());
     out.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (rank, hit) in out {
+        // Only what the reply carries is resolved.
+        if resolved.len() == body.limit {
+            break;
+        }
         if body.as_ranked {
             resolved.push((rank, hit));
             continue;
@@ -1366,16 +1374,14 @@ fn search(
         let current = hit["current_on_subject"]["id"].as_i64();
         let hit = match (current, &key) {
             (Some(cur), Some(_)) => {
-                match Store::open_readonly(&app.db).ok().and_then(|s| {
-                    crag_core::recall::by_id(s.conn(), query, cur)
-                        .ok()
-                        .flatten()
-                        .map(|h| {
-                            let mut j = hit_json(&h, query, s.conn(), query_vector.as_deref()).0;
-                            j["stood_in_for"] = hit["id"].clone();
-                            j
-                        })
-                }) {
+                match crag_core::recall::by_id(store.conn(), query, cur)
+                    .ok()
+                    .flatten()
+                    .map(|h| {
+                        let mut j = hit_json(&h, query, store.conn(), query_vector.as_deref()).0;
+                        j["stood_in_for"] = hit["id"].clone();
+                        j
+                    }) {
                     Some(j) => j,
                     None => hit,
                 }
@@ -1934,10 +1940,7 @@ struct AfterIn {
 /// session saved after editing one of them, never shown to this session; the
 /// newest note of its subject when it has a newer one. Matched by project and
 /// path, exactly; no search, nothing read from any note's words.
-async fn after(
-    State(app): State<App>,
-    Json(body): Json<AfterIn>,
-) -> impl IntoResponse {
+async fn after(State(app): State<App>, Json(body): Json<AfterIn>) -> impl IntoResponse {
     let app2 = app.clone();
     let hit = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<serde_json::Value>> {
         let store = Store::open_readonly(&app2.db)?;
@@ -3111,10 +3114,14 @@ refs: builds on #{mine}") }),
     #[tokio::test]
     async fn a_file_another_session_edited_before_saving_delivers_that_note() {
         let Bed { app, db, .. } = bed("after");
-        let saved = post_raw(&app, "/save", serde_json::json!({
-            "story": "The replay harness is run against a copy of the ledger.",
-            "headline": "replay runs on a copy", "subject": "crag.replay-harness"
-        }))
+        let saved = post_raw(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "The replay harness is run against a copy of the ledger.",
+                "headline": "replay runs on a copy", "subject": "crag.replay-harness"
+            }),
+        )
         .await;
         let id = saved["source_id"].as_i64().unwrap();
         {
@@ -3126,13 +3133,22 @@ refs: builds on #{mine}") }),
             )
             .unwrap();
         }
-        let r = post_raw(&app, "/edited", serde_json::json!({ "session_id": "w", "note": id })).await;
+        let r = post_raw(
+            &app,
+            "/edited",
+            serde_json::json!({ "session_id": "w", "note": id }),
+        )
+        .await;
         assert_eq!(r["files"], 1, "{r}");
         let after = |session: &str, path: &str| {
-            post_raw(&app, "/after", serde_json::json!({
-                "session_id": session,
-                "touched": [{ "project": "crag", "path": path, "tool": "Read" }]
-            }))
+            post_raw(
+                &app,
+                "/after",
+                serde_json::json!({
+                    "session_id": session,
+                    "touched": [{ "project": "crag", "path": path, "tool": "Read" }]
+                }),
+            )
         };
         assert_eq!(after("s", "bench/replay.py").await["hit"]["id"], id);
         assert!(after("s", "src/other.rs").await["hit"].is_null());
@@ -3146,9 +3162,11 @@ refs: builds on #{mine}") }),
         let save = |body: serde_json::Value| post_raw(&app, "/save", body);
         // A note saved before headlines and subjects existed.
         let old = {
-            let r = save(serde_json::json!({ "story": "The API listens on port 9131 behind the proxy.
-refs: none" }))
-                .await;
+            let r = save(
+                serde_json::json!({ "story": "The API listens on port 9131 behind the proxy.
+refs: none" }),
+            )
+            .await;
             r["source_id"].as_i64().unwrap_or_else(|| panic!("{r}"))
         };
         let r = save(serde_json::json!({
@@ -3164,9 +3182,14 @@ refs: none" }))
             "headline": "API port is 9240", "subject": "deploy.port"
         }))
         .await["source_id"]
-        .as_i64()
-        .unwrap();
-        let hit = post_raw(&app, "/recall", serde_json::json!({ "query": "port 9131 proxy" })).await;
+            .as_i64()
+            .unwrap();
+        let hit = post_raw(
+            &app,
+            "/recall",
+            serde_json::json!({ "query": "port 9131 proxy" }),
+        )
+        .await;
         assert_eq!(hit["hits"][0]["id"], new, "{hit}");
         assert_eq!(hit["hits"][0]["stood_in_for"], old, "{hit}");
     }

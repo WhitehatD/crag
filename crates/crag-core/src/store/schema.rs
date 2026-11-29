@@ -122,7 +122,11 @@ fn note_edits(conn: &Connection) -> Result<()> {
     ))?;
     // A ledger that has no tool log, or notes without a save time, has
     // nothing to bring over.
-    for (table, column) in [("insights", "created_at"), ("tool_calls", "at"), ("working_set", "touched_at")] {
+    for (table, column) in [
+        ("insights", "created_at"),
+        ("tool_calls", "at"),
+        ("working_set", "touched_at"),
+    ] {
         if !has_column(conn, table, column)? {
             return Ok(());
         }
@@ -135,13 +139,15 @@ fn note_edits(conn: &Connection) -> Result<()> {
             "SELECT id, julianday(created_at) FROM insights
               WHERE origin = 'ledger' AND created_at IS NOT NULL ORDER BY 2",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<f64>>(1)?.unwrap_or(0.0))))?
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get::<_, Option<f64>>(1)?.unwrap_or(0.0)))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     let saves: Vec<(String, f64)> = conn
-        .prepare(
-            "SELECT session_id, julianday(at) FROM tool_calls WHERE tool LIKE '%crag%save'",
-        )?
-        .query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<f64>>(1)?.unwrap_or(0.0))))?
+        .prepare("SELECT session_id, julianday(at) FROM tool_calls WHERE tool LIKE '%crag%save'")?
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get::<_, Option<f64>>(1)?.unwrap_or(0.0)))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     {
         let mut put = conn.prepare(&format!(
