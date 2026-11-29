@@ -216,9 +216,28 @@ fn index(db: &std::path::Path) -> Result<()> {
         if batch.is_empty() {
             break;
         }
-        for (id, content, headline) in &batch {
-            crag_core::recall::sentences::index(&conn, &sem, *id, content, headline.as_deref())?;
+        // One model call for the whole batch: per note, the model ran a few
+        // sentences at a time and sat mostly idle.
+        let mut spans = Vec::with_capacity(batch.len());
+        let mut texts: Vec<String> = Vec::new();
+        for (_, content, headline) in &batch {
+            let flat = crag_core::recall::sentences::flat_body(content);
+            let s = crag_core::recall::sentences::split(&flat);
+            texts.extend(crag_core::recall::sentences::texts(
+                &flat,
+                headline.as_deref(),
+                &s,
+            ));
+            spans.push(s);
         }
+        let vectors = sem.embed(&texts)?;
+        let mut at = 0;
+        let tx = conn.unchecked_transaction()?;
+        for ((id, _, _), s) in batch.iter().zip(&spans) {
+            crag_core::recall::sentences::store(&tx, *id, s, &vectors[at..at + s.len()])?;
+            at += s.len();
+        }
+        tx.commit()?;
         done += batch.len();
         println!("  {done} indexed, {} s", started.elapsed().as_secs());
     }
