@@ -6,7 +6,7 @@
 <text x="580.0" y="86.0" font-size="15" font-weight="700" fill="#0b0b0b">41.3%</text>
 <text x="112" y="136.0" font-size="15" text-anchor="end" font-weight="500" fill="#6b6a66">ai-memory</text>
 <rect x="128" y="114" width="353.2" height="34" rx="5" fill="#d9d8d2"/>
-<text x="491.2" y="136.0" font-size="15" font-weight="500" fill="#6b6a66">33%</text>
+<text x="491.2" y="136.0" font-size="15" font-weight="500" fill="#6b6a66">33.0%</text>
 <text x="112" y="186.0" font-size="15" text-anchor="end" font-weight="500" fill="#6b6a66">Vector search</text>
 <rect x="128" y="164" width="260.1" height="34" rx="5" fill="#d9d8d2"/>
 <text x="398.1" y="186.0" font-size="15" font-weight="500" fill="#6b6a66">24.3%</text>

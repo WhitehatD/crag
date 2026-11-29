@@ -31,7 +31,7 @@ for theme, c in THEMES.items():
                  f'font-weight="{wt}" fill="{ink}">{name}</text>')
         s.append(f'<rect x="{LEFT}" y="{y}" width="{w:.1f}" height="{BAR}" rx="5" fill="{fill}"/>')
         s.append(f'<text x="{LEFT + w + 10:.1f}" y="{y + BAR / 2 + 5}" font-size="15" '
-                 X)
+                 f'font-weight="{wt}" fill="{ink}">{v:.1f}%</text>')
     s.append("</svg>")
     open(os.path.join(OUT, f"chart-{theme}.svg"), "w", encoding="utf-8").write("\n".join(s))
 print("written")
