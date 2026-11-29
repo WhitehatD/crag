@@ -1358,6 +1358,19 @@ fn search(
                     .map(|h| {
                         let mut j = hit_json(&h, query, store.conn(), query_vector.as_deref()).0;
                         j["stood_in_for"] = hit["id"].clone();
+                        // Shown to this session or not, as the note it is.
+                        if session.session_id.as_deref().is_some_and(|sid| {
+                            store
+                                .conn()
+                                .query_row(
+                                    "SELECT 1 FROM notes_shown WHERE session_id = ?1 AND note_id = ?2",
+                                    rusqlite::params![sid, h.id],
+                                    |_| Ok(()),
+                                )
+                                .is_ok()
+                        }) {
+                            j["shown"] = serde_json::json!(true);
+                        }
                         j
                     }) {
                     Some(j) => j,
