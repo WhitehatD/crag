@@ -83,16 +83,6 @@ pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
     Ok(router(engine(db, roots)?))
 }
 
-/// [`build`] for a daemon that says it listens on loopback `port` — no
-/// socket is bound; the port is what a check on its own address is matched
-/// against.
-#[cfg(test)]
-pub fn build_on(db: PathBuf, roots: Option<PathBuf>, port: u16) -> Result<Router> {
-    let engine = engine(db, roots)?;
-    let _ = engine.port.set(port);
-    Ok(router(engine))
-}
-
 /// [`build`], with `semantic` already loaded — recall fuses meaning from the
 /// first request.
 #[cfg(test)]
@@ -127,18 +117,6 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
         port: OnceLock::new(),
     });
     Ok(engine)
-}
-
-/// [`build`], and the engine behind the router, for a test that runs the
-/// daemon's own work ([`crate::arrival`]) directly. With `maintains`, a
-/// call's arrival sets that work off too, as it does in the served daemon.
-#[cfg(test)]
-pub fn build_engine(db: PathBuf, roots: Option<PathBuf>, maintains: bool) -> Result<(Router, App)> {
-    let mut engine = engine(db, roots)?;
-    Arc::get_mut(&mut engine)
-        .expect("a fresh engine has one owner")
-        .maintains = maintains;
-    Ok((router(engine.clone()), engine))
 }
 
 fn router(engine: App) -> Router {
@@ -2016,7 +1994,6 @@ mod tests {
     /// through the router rather than calling handlers directly.
     struct Bed {
         app: Router,
-        file: PathBuf,
         db: PathBuf,
     }
 
@@ -2025,10 +2002,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("engine.db");
-        let file = dir.join("subject.txt");
-        std::fs::write(&file, "the daemon binds loopback only\n").unwrap();
         let app = build(db.clone(), None).unwrap();
-        Bed { app, file, db }
+        Bed { app, db }
     }
 
     /// `git <args>` in `dir`, which must succeed.
@@ -2130,32 +2105,6 @@ mod tests {
         let resp = app.clone().oneshot(req).await.unwrap();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
-    }
-
-    /// Save a note with one `file_contains` check reading `file`, returning
-    /// the check id.
-    async fn seeded_check(app: &Router, file: &Path, claim: &str) -> i64 {
-        let saved = post(
-            app,
-            "/save",
-            serde_json::json!({
-                "story": "a story worth a question: the subject says loopback",
-                "project": "crag",
-                "checks": [{
-                    "claim": format!("{claim}: it says loopback"),
-                    "kind": "file_contains",
-                    "spec": {
-                        "path": file.to_string_lossy().replace('\\', "/"),
-                        "pattern": "loopback",
-                    },
-                }],
-            }),
-        )
-        .await;
-        assert!(saved["ok"].as_bool().unwrap(), "{saved}");
-        let accepted = saved["accepted"].as_array().unwrap();
-        assert_eq!(accepted.len(), 1, "{saved}");
-        accepted[0].as_i64().unwrap()
     }
 
     #[tokio::test]
@@ -2577,71 +2526,6 @@ refs: builds on #{mine}") }),
         .unwrap();
     }
 
-    /// A repo with one instruction file, registered as `widget`, plus the
-    /// section hash for its first heading — everything a `/propose` test
-    /// needs, gathered the way a real caller would: by actually calling
-    /// `/propose` with no section first.
-    struct ProposeBed {
-        app: Router,
-        db: PathBuf,
-        section_hash: String,
-    }
-
-    async fn propose_bed(tag: &str, agents_md: &str) -> ProposeBed {
-        let Bed { app, db, .. } = bed(tag);
-        let repo = db.parent().unwrap().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(repo.join("AGENTS.md"), agents_md).unwrap();
-        register_project(&db, "widget", &repo);
-
-        let scanned = post(&app, "/propose", serde_json::json!({ "project": "widget" })).await;
-        let section_hash = scanned["files"][0]["sections"][0]["hash"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        ProposeBed {
-            app,
-            db,
-            section_hash,
-        }
-    }
-
-    fn agents_md_fixture() -> &'static str {
-        "# One\nthe file AGENTS.md contains \"# One\", one.txt exists, and NOTES.md says \"# Nowhere\"\n\n## Two\nmore"
-    }
-
-    /// A section of three statements, the second wrapped over two lines.
-    const THREE_STATEMENTS: &str =
-        "# One\nFirst one is here.\nSecond one wraps onto\na line. Third one is short.\n";
-
-    fn line_reasons(db: &Path) -> Vec<(i64, String, Option<String>)> {
-        let conn = rusqlite::Connection::open(db).unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT statement_index, reason, why FROM statement_reasons
-                  ORDER BY statement_index",
-            )
-            .unwrap();
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-    }
-
-    /// A note of ten lines and four statements: three stating checks, one a
-    /// claim nothing crag reads can answer. Headings, blanks and rules are
-    /// not statements and are owed nothing.
-    const RETRY_NOTE: &str = "# Retry\n\
-        \n\
-        Retry logic lives in SUBJECT.\n\
-        The subject still says loopback.\n\
-        \n\
-        ## Details\n\
-        - the old file SUBJECT.gone is gone\n\
-        ---\n\
-        Retries are idempotent.\n\
-        * * *";
-
     /// The whole path on real content: note `CRAG_COVERAGE_NOTE` (default
     /// 5108, a long handoff) of the ledger copy at `CRAG_COVERAGE_DB` is
     /// listed, every statement is answered `uncheckable` ("dry run"), and the
@@ -2717,112 +2601,6 @@ refs: builds on #{mine}") }),
                 |r| r.get(0),
             )
             .unwrap()
-    }
-
-    fn git(dir: &Path, args: &[&str]) {
-        let ok = std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .expect("git runs")
-            .status
-            .success();
-        assert!(ok, "git {args:?} failed in {dir:?}");
-    }
-
-    /// The trust a check `propose` admits on line 2 of the fixture with
-    /// `pattern`, in a directory with no git history to corroborate against.
-    async fn trust_of_a_check_admitted_with_no_history(tag: &str, pattern: &str) -> String {
-        let file = if pattern == "# One" {
-            "AGENTS.md"
-        } else {
-            "NOTES.md"
-        };
-        let ProposeBed {
-            app,
-            db,
-            section_hash,
-        } = propose_bed(tag, agents_md_fixture()).await;
-        let resp = post(
-            &app,
-            "/propose",
-            serde_json::json!({
-                "project": "widget", "path": "AGENTS.md", "section": section_hash,
-                "verdicts": [
-                    { "statement": 0, "covers": "full", "checks": [{
-                        "claim": format!("{file} contains {pattern}"),
-                        "kind": "file_contains",
-                        "spec": { "path": file, "pattern": pattern }
-                    }]},
-                ]
-            }),
-        )
-        .await;
-        let check_id = resp["admitted"][0]["check_id"].as_i64().unwrap();
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.query_row("SELECT trust FROM checks WHERE id = ?1", [check_id], |r| {
-            r.get(0)
-        })
-        .unwrap()
-    }
-
-    async fn propose_all(
-        app: &Router,
-        project: &str,
-        file_index: usize,
-        mut checks_for: impl FnMut(usize) -> Vec<serde_json::Value>,
-    ) -> Vec<serde_json::Value> {
-        let scanned = post(app, "/propose", serde_json::json!({ "project": project })).await;
-        let file = &scanned["files"][file_index];
-        let path = file["path"].as_str().unwrap().to_string();
-        let mut out = Vec::new();
-        for section in file["sections"].as_array().unwrap() {
-            let verdicts: Vec<_> = section["statements"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|st| {
-                    let i = st["index"].as_u64().unwrap();
-                    let l = st["lines"][0].as_u64().unwrap() as usize;
-                    let checks = checks_for(l);
-                    if checks.is_empty() {
-                        serde_json::json!({ "statement": i, "reason": "structural" })
-                    } else {
-                        serde_json::json!({
-                            "statement": i, "covers": covers_of(&checks), "checks": checks
-                        })
-                    }
-                })
-                .collect();
-            out.push(
-                post(
-                    app,
-                    "/propose",
-                    serde_json::json!({
-                        "project": project, "path": path,
-                        "section": section["hash"], "verdicts": verdicts,
-                    }),
-                )
-                .await,
-            );
-        }
-        out
-    }
-
-    /// `existence` for checks that are all `path`, `full` otherwise: what a
-    /// test verdict says about checks it wrote for exactly what they read.
-    fn covers_of(checks: &[serde_json::Value]) -> &'static str {
-        if checks.iter().all(|c| c["kind"] == "path") {
-            "existence"
-        } else {
-            "full"
-        }
-    }
-
-    fn path_check(path: &str) -> serde_json::Value {
-        serde_json::json!({
-            "claim": format!("{path} exists"), "kind": "path", "spec": { "path": path }
-        })
     }
 
     #[tokio::test]
@@ -2960,7 +2738,6 @@ refs: builds on #{mine}") }),
         assert_eq!(old["ok"], true, "{old}");
         let old = old["source_id"].as_i64().unwrap();
 
-        let newer = "the coffee ratio is now one tablespoon per eight ounces of water";
         // Declared, it is saved, and the old value is quoted under it.
         let r = save(serde_json::json!({ "story": "the coffee ratio is now eight ounces per tablespoon of water", "headline": "h", "subject": "t.s6", "refs": [{"note": old, "rel": "replaces"}], "files": [] })).await;
         assert_eq!(r["ok"], true, "{r}");

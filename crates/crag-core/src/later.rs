@@ -137,7 +137,7 @@ pub fn window(text: &str, query: Option<&str>, n: usize) -> String {
     let mut best = (0.0, 0, words.len());
     for start in 0..words.len() {
         let (mut len, mut end) = (0, start);
-        while end < words.len() && len + words[end].chars().count() + 1 <= n.saturating_sub(6) {
+        while end < words.len() && len + words[end].chars().count() < n.saturating_sub(6) {
             len += words[end].chars().count() + 1;
             end += 1;
         }

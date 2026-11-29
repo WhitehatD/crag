@@ -109,7 +109,7 @@ const MIGRATIONS: &[Migration] = &[
 /// same for every note saved before this table existed, from the save calls
 /// and edits the log already holds.
 fn note_edits(conn: &Connection) -> Result<()> {
-    conn.execute_batch(&format!(
+    conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS note_edits (
              note_id    INTEGER NOT NULL,
              session_id TEXT    NOT NULL,
@@ -118,8 +118,8 @@ fn note_edits(conn: &Connection) -> Result<()> {
              PRIMARY KEY (note_id, project, path)
          );
          CREATE INDEX IF NOT EXISTS idx_note_edits_file ON note_edits (project, path);
-         CREATE INDEX IF NOT EXISTS idx_working_set_session ON working_set (session_id);"
-    ))?;
+         CREATE INDEX IF NOT EXISTS idx_working_set_session ON working_set (session_id);",
+    )?;
     // A ledger that has no tool log, or notes without a save time, has
     // nothing to bring over.
     for (table, column) in [

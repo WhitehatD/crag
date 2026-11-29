@@ -2215,16 +2215,6 @@ Shall I rotate the deploy key?"
         }
     }
 
-    /// `later`, when it is delivered at all, comes after `first`.
-    fn after(out: &str, first: &str, later: &str) {
-        let f = out
-            .find(first)
-            .unwrap_or_else(|| panic!("{first:?} missing: {out}"));
-        if let Some(l) = out.find(later) {
-            assert!(l > f, "{later:?} outranked {first:?}: {out}");
-        }
-    }
-
     pub(super) fn no_daemon() -> String {
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         format!("http://{}", free.local_addr().unwrap())
@@ -2560,11 +2550,6 @@ Shall I rotate the deploy key?"
             });
         });
         url
-    }
-
-    fn bare_note(db: &Path, project: Option<&str>, content: &str) -> i64 {
-        let conn = rusqlite::Connection::open(db).unwrap();
-        crag_core::recall::save_note(&conn, content, project, "decision", None, None).unwrap()
     }
 
     /// One working_set row for `session`, touched `ago_secs` seconds ago.
@@ -3191,25 +3176,6 @@ Shall I rotate the deploy key?"
             .query_row("SELECT COUNT(*) FROM tool_calls", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0, "the daemon may have written it; the hook does not");
-    }
-
-    /// POST `body` to `path` on the daemon's own router, in process.
-    async fn daemon_post(
-        app: &axum::Router,
-        path: &str,
-        body: serde_json::Value,
-    ) -> serde_json::Value {
-        use http_body_util::BodyExt;
-        use tower::ServiceExt;
-        let req = axum::http::Request::builder()
-            .method("POST")
-            .uri(path)
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(body.to_string()))
-            .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
     }
 }
 

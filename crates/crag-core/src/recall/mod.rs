@@ -897,17 +897,6 @@ mod tests {
         assert_eq!(hits[0].id, broad);
     }
 
-    fn stored_spec(conn: &Connection, check_id: i64) -> serde_json::Value {
-        let raw: String = conn
-            .query_row(
-                "SELECT spec_json FROM checks WHERE id = ?1",
-                params![check_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        serde_json::from_str(&raw).unwrap()
-    }
-
     #[test]
     fn a_story_ending_in_tool_call_markup_is_refused_and_names_what_leaked() {
         let conn = Connection::open_in_memory().unwrap();
@@ -1028,39 +1017,6 @@ mod tests {
             "reference",
             "SESSIONS PAGE tokens are sessionized"
         ));
-    }
-
-    /// Every statement a connection runs, by its SQL text.
-    fn traced(conn: &Connection) -> &'static std::sync::Mutex<Vec<String>> {
-        use rusqlite::ffi;
-        use std::os::raw::{c_int, c_uint, c_void};
-        unsafe extern "C" fn seen(
-            _: c_uint,
-            ctx: *mut c_void,
-            _: *mut c_void,
-            sql: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `ctx` is the leaked mutex installed below; `sql` is
-            // SQLite's NUL-terminated statement text.
-            let log = &*(ctx as *const std::sync::Mutex<Vec<String>>);
-            let text = std::ffi::CStr::from_ptr(sql as *const std::os::raw::c_char);
-            log.lock()
-                .unwrap()
-                .push(text.to_string_lossy().into_owned());
-            0
-        }
-        let log: &'static std::sync::Mutex<Vec<String>> =
-            Box::leak(Box::new(std::sync::Mutex::new(Vec::new())));
-        // SAFETY: the handle is this live connection's; the context is 'static.
-        unsafe {
-            ffi::sqlite3_trace_v2(
-                conn.handle(),
-                ffi::SQLITE_TRACE_STMT as c_uint,
-                Some(seen),
-                log as *const _ as *mut c_void,
-            );
-        }
-        log
     }
 
     /// Measures the handoff query on a COPY of a real ledger: `CRAG_RANK_DB`
