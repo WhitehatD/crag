@@ -235,7 +235,7 @@ fn thousands(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -482,7 +482,7 @@ fn load(db: &Path) -> anyhow::Result<Ledger> {
     projects.sort_by(|a, b| b.notes.cmp(&a.notes).then(a.name.cmp(&b.name)));
     let mut kinds: Vec<(String, usize)> =
         kinds.into_iter().map(|(k, n)| (k.to_string(), n)).collect();
-    kinds.sort_by(|a, b| b.1.cmp(&a.1));
+    kinds.sort_by_key(|k| std::cmp::Reverse(k.1));
 
     let by_id = notes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
     Ok(Ledger {

@@ -4,7 +4,7 @@ description = "The memory layer for AI agents: one long-term memory every agent 
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file = "../../LICENSE"
 authors.workspace = true
 repository.workspace = true
 

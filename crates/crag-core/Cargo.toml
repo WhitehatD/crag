@@ -4,7 +4,7 @@ description = "The ledger of questions asked about the world, the readers that a
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file = "../../LICENSE"
 authors.workspace = true
 repository.workspace = true
 # There is one crag, not two releases: this crate is an internal library

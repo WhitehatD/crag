@@ -1,4 +1,9 @@
 crag
 Copyright 2026 Alexandru Cioc (WhitehatD)
 
-Licensed under the Apache License, Version 2.0 (see LICENSE).
+Licensed under the Functional Source License, Version 1.1, ALv2 Future License
+(FSL-1.1-ALv2; see LICENSE). Each version becomes available under the Apache
+License, Version 2.0 on the second anniversary of its release.
+
+Versions released before 1.0.0 (v0.6.8 and earlier) were released under the
+Apache License, Version 2.0, and remain so.

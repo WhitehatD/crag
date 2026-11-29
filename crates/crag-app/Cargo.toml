@@ -6,7 +6,7 @@ edition.workspace = true
 # GPUI snapshots track recent stable Rust (gpui-pre 0.3.9 uses
 # `slice::as_array`); the engine stays on the workspace toolchain.
 rust-version = "1.99"
-license.workspace = true
+license-file = "../../LICENSE"
 authors.workspace = true
 repository.workspace = true
 

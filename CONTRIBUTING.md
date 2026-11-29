@@ -92,5 +92,10 @@ alexc.forbusiness@gmail.com instead.
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under
-the Apache License, Version 2.0.
+crag is licensed under the Functional Source License, Version 1.1, ALv2
+Future License (FSL-1.1-ALv2): anyone may use, change and redistribute it for
+any purpose except offering it, or something substantially like it, as a
+competing commercial product or service; each version becomes Apache 2.0 two
+years after its release. By contributing, you agree that your contributions
+are licensed under the same terms, and that the maintainer may relicense them
+with the rest of the project.

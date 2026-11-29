@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/WhitehatD/crag/actions/workflows/test.yml"><img src="https://github.com/WhitehatD/crag/actions/workflows/test.yml/badge.svg" alt="Test"></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue.svg" alt="Apache 2.0"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-FSL--1.1--ALv2-blue.svg" alt="FSL-1.1-ALv2"></a>
   <img src="https://img.shields.io/badge/LLM_calls_in_the_memory-0-22D3EE.svg" alt="No LLM calls">
   <img src="https://img.shields.io/badge/runs-100%25_on_your_machine-22D3EE.svg" alt="Runs locally">
 </p>
@@ -145,4 +145,4 @@ bge-small. The gate every change passes is in
 
 ---
 
-<p align="center">Apache-2.0 · <a href="https://github.com/WhitehatD">Alexandru Cioc</a> · <a href="https://crag.sh">crag.sh</a></p>
+<p align="center"><a href="./LICENSE">FSL-1.1-ALv2</a> (free to use, not to resell; Apache 2.0 after two years) · <a href="https://github.com/WhitehatD">Alexandru Cioc</a> · <a href="https://crag.sh">crag.sh</a></p>
