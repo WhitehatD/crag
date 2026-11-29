@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 318" width="640" height="318" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Needed note delivered: crag 23.2%, Mem0 18.5%, ai-memory 17.6%, vector search 15.9%, Zep 8.2%">
+<text x="0" y="22" font-size="17" font-weight="600" fill="#0b0b0b">Right note in front of the agent, before it asks</text>
+<text x="0" y="44" font-size="13" fill="#6b6a66">233 real agent prompts</text>
+<text x="112" y="86.0" font-size="15" text-anchor="end" font-weight="700" fill="#0b0b0b">crag</text>
+<rect x="128" y="64" width="442.0" height="34" rx="5" fill="#0891B2"/>
+<text x="580.0" y="86.0" font-size="15" font-weight="700" fill="#0b0b0b">23.2%</text>
+<text x="112" y="136.0" font-size="15" text-anchor="end" font-weight="500" fill="#6b6a66">Mem0</text>
+<rect x="128" y="114" width="352.5" height="34" rx="5" fill="#d9d8d2"/>
+<text x="490.5" y="136.0" font-size="15" font-weight="500" fill="#6b6a66">18.5%</text>
+<text x="112" y="186.0" font-size="15" text-anchor="end" font-weight="500" fill="#6b6a66">ai-memory</text>
+<rect x="128" y="164" width="335.3" height="34" rx="5" fill="#d9d8d2"/>
+<text x="473.3" y="186.0" font-size="15" font-weight="500" fill="#6b6a66">17.6%</text>
+<text x="112" y="236.0" font-size="15" text-anchor="end" font-weight="500" fill="#6b6a66">Vector search</text>
+<rect x="128" y="214" width="302.9" height="34" rx="5" fill="#d9d8d2"/>
+<text x="440.9" y="236.0" font-size="15" font-weight="500" fill="#6b6a66">15.9%</text>
+<text x="112" y="286.0" font-size="15" text-anchor="end" font-weight="500" fill="#6b6a66">Zep</text>
+<rect x="128" y="264" width="156.2" height="34" rx="5" fill="#d9d8d2"/>
+<text x="294.2" y="286.0" font-size="15" font-weight="500" fill="#6b6a66">8.2%</text>
+</svg>
