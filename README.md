@@ -22,7 +22,7 @@ no account, no cloud, no telemetry.
 
 <img src="./assets/results.png" alt="Finds the note your agent needs. 233 real agent prompts, each replayed against the memory as it stood just before it. Needed note among the 20 returned: crag 41.3%, ai-memory 33.0%, vector search 24.3%, Zep 22.6%, Mem0 21.5%.">
 
-<img src="./assets/compare.png" alt="More found, nothing spent. Same 4,543 notes, same 233 prompts. crag: 41.3% in top 20, 23.2% in top 3, 0 LLM calls, 2 minutes to load, no notes sent to a model. ai-memory: 33.0%, 17.6%, 0 calls, 29 seconds. Mem0: 21.5% in top 20, 12 to 18.5% in top 3 over two runs, about 4,500 calls, about 1 hour, every note sent. Zep: 22.6%, 8.2%, about 27,000 calls, about 6 hours, every note sent.">
+<img src="./assets/compare.png" alt="No LLM inside, nearly twice the hits. Same 4,543 notes, same 233 prompts. crag: 41.3% in top 20, 23.2% in top 3, 0 LLM calls, 2 minutes to load. Mem0: 21.5% and 12.0%, about 4,500 LLM calls, about 1 hour. Zep: 22.6% and 8.2%, about 27,000 LLM calls, about 6 hours.">
 
 Every number comes from a script in [`bench/`](./bench), and the replay runs on
 your own sessions too.

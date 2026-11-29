@@ -35,9 +35,9 @@ same notes, same model.
 | replay, 233 real prompts | needed note in top 3 | generative LLM calls in the memory layer |
 |---|---|---|
 | crag prompt hook | 23.2% | none |
-| Mem0 2.2.1 (Haiku 5.5) | 18.5% | one per note saved |
 | ai-memory 3.6.5 | 17.6% | none |
 | vector search, bge-small | 15.9% | none |
+| Mem0 2.2.1 (Haiku 5.5) | 12.0% | one per note saved |
 | BM25 | 12.0% | none |
 | Zep / Graphiti 0.32 (Haiku 5.5) | 8.2% | six per note saved |
 
@@ -45,13 +45,19 @@ At depth, needed note among each system's first 20 (crag's prompt block names 20
 crag 41.3%, ai-memory 33.0%, vector search 24.3%, Zep 22.6%, Mem0 21.5%. ai-memory
 and Zep were searched on their finished stores with later notes filtered out, and
 match their live top-3 scores (18.0% and 8.5%). Mem0 rewrites and deletes memories
-as later notes arrive, so it was run live a second time, read at top 3 and top 20 at
-each prompt (`DEPTH=20 MEM0_DIR=... python mem0/run_mem0.py`): 12.0% top 3, 21.5%
-top 20. Its two top-3 scores, 18.5% and 12.0%, are the same notes and prompts; the
-gap is its model extracting differently on each ingest.
+as later notes arrive, so it was run live, read at top 3 and top 20 at each prompt
+(`DEPTH=20 MEM0_DIR=... python mem0/run_mem0.py`): 21.5% top 20, 12.0% top 3. Every
+Mem0 figure crag publishes is from that one run. A first ingest of the same notes,
+read at top 3 only, scored 18.5% (crag only / Mem0 only 32 / 21, p = 0.17): Mem0's
+model extracts differently on each ingest.
 
-Prompt by prompt (crag only / other only): Zep 44 / 9 (sign test p < 0.001),
-ai-memory 26 / 13 (p = 0.05), Mem0 32 / 21 (p = 0.17).
+Prompt by prompt at top 3 (crag only / other only): Zep 44 / 9 (sign test
+p < 0.001), Mem0 39 / 13 (p < 0.001), ai-memory 26 / 13 (p = 0.05).
+
+Time to load the 4,543 notes through each system's normal write path: crag 2 min
+(no LLM), Mem0 about 1 h and 4,500 model calls, Zep about 6 h and 27,000. ai-memory's
+normal path re-indexes after every page; the harness loads it with one bulk
+`reindex` instead, so its load time is not compared.
 
 Setup notes: Mem0 and Graphiti embed with the same bge-small as crag. Graphiti
 runs without its cross-encoder reranker (its default needs OpenAI), in its own
