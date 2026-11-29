@@ -1047,10 +1047,20 @@ fn prompt(
     let block = memory_block(&hits, query, &checked, &broken);
     // What the block put in front of the session, so the next prompt does
     // not say it again unless its fact changed.
+    // A note named in the last line by number only was not shown: it can
+    // still be delivered in full later.
+    let read: String = block
+        .lines()
+        .filter(|l| !l.starts_with("More: "))
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
     let shown: Vec<i64> = hits
         .iter()
         .map(|h| h.id)
-        .filter(|id| block.contains(&format!("#{id} ")))
+        .filter(|id| read.contains(&format!("#{id} ")))
         .collect();
     if here.identified() && !shown.is_empty() {
         let body = serde_json::json!({ "session_id": here.session_id, "notes": shown });
@@ -1174,7 +1184,7 @@ fn from_the_harness(prompt: &str) -> bool {
 /// How many notes one prompt asks the daemon for, across every project in
 /// scope. More than the block shows, so the floor and the scope have
 /// something to cut.
-const RECALLED: usize = 8;
+const RECALLED: usize = 24;
 
 /// How long a touched project stays in a session's recall. The working set
 /// is evidence of where the agent is working NOW; a project edited hours ago
@@ -1211,14 +1221,21 @@ fn in_scope(project: Option<&str>, names: &[String]) -> bool {
 }
 
 /// The most notes of a project the agent is not standing in that one prompt
-/// delivers.
-const ELSEWHERE: usize = 1;
+/// delivers, across its three tiers: 30% of real prompts needed a note from
+/// another project.
+const ELSEWHERE: usize = 6;
 
 /// The most characters of a note's opening a prompt quotes.
 const NOTE_CHARS: usize = 220;
 
 /// The most notes they come from.
 const MEMORY_NOTES: usize = 3;
+
+/// The most further notes the block names by their headline alone.
+const BRIEF_NOTES: usize = 5;
+
+/// The most further notes after those, named by number and subject only.
+const NAMED_NOTES: usize = 12;
 
 /// What a prompt puts in front of the agent: dated notes that bear on the
 /// prompt, nearest folder first, each opening with its own words, and under
@@ -1249,7 +1266,19 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
         .iter()
         .filter(|h| h.historical.is_none() && h.superseded_by_newer.is_none() && !h.shown)
         .filter(|h| !h.later.iter().any(|l| delivered.contains(&l.id)))
-        .take(MEMORY_NOTES)
+        .take(MEMORY_NOTES + BRIEF_NOTES + NAMED_NOTES)
+        .collect();
+    // The first few in full; the rest as their headline alone, one line
+    // each, so more of what was found is in front of the agent for little
+    // more text: the top 8 held the note the agent then needed for 30% of
+    // 233 replayed prompts, against 20% for the top 3 (bench/replay).
+    // And the rest by number and subject only: the agent opens what looks
+    // like its business.
+    let (notes, rest) = notes.split_at(notes.len().min(MEMORY_NOTES));
+    let (brief, named) = rest.split_at(rest.len().min(BRIEF_NOTES));
+    let brief: Vec<&&Hit> = brief
+        .iter()
+        .filter(|h| h.headline.as_deref().is_some_and(|l| !l.trim().is_empty()))
         .collect();
     if notes.is_empty() && opening.is_empty() {
         return String::new();
@@ -1265,7 +1294,7 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
 "
         ));
     }
-    for h in &notes {
+    for h in notes {
         let saved = h
             .saved
             .as_deref()
@@ -1354,12 +1383,43 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
             ));
         }
     }
+    if !brief.is_empty() {
+        out.push_str("\nAlso found:\n");
+        for h in &brief {
+            let saved = h
+                .saved
+                .as_deref()
+                .map(|d| format!(", {d}"))
+                .unwrap_or_default();
+            let project = h.project.as_deref().unwrap_or("no project");
+            out.push_str(&format!(
+                "#{} {project}{saved}: {}\n",
+                h.id,
+                crag_core::words::one_line(h.headline.as_deref().unwrap_or_default())
+            ));
+        }
+    }
+    if !named.is_empty() {
+        let refs: Vec<String> = named
+            .iter()
+            .map(|h| match h.subject.as_deref() {
+                Some(s) => format!("#{} {s}", h.id),
+                None => format!("#{}", h.id),
+            })
+            .collect();
+        out.push_str(&format!(
+            "More: {}
+",
+            refs.join(", ")
+        ));
+    }
     if notes.is_empty() {
         out.push_str("</crag-memory>");
         return out;
     }
     let wholes: Vec<String> = notes
         .iter()
+        .chain(brief.iter().copied())
         .map(|h| format!("recall(source_id={})", h.id))
         .collect();
     out.push_str(&format!(
@@ -2626,7 +2686,7 @@ Shall I rotate the deploy key?"
     }
 
     #[test]
-    fn notes_of_another_project_are_delivered_at_most_once_per_prompt() {
+    fn notes_of_another_project_are_delivered_at_most_elsewhere_per_prompt() {
         // Recall is answered across every project. Whatever the daemon hands
         // back, a crag session is given at most ELSEWHERE notes of projects
         // it is not working in, beside crag's and the project-less ones.
@@ -2647,11 +2707,19 @@ Shall I rotate the deploy key?"
             )
             .unwrap();
         let (url, daemon) = one_shot_daemon(
-            r#"{"ok":true,"hits":[
-                {"id":1,"project":"leyoda","story":"Leyoda meeting slot","relevance":{"score":1.0,"matched":2,"terms":2,"rank":1.0}},
-                {"id":3,"project":"infra","story":"infra meeting slot","relevance":{"score":1.0,"matched":2,"terms":2,"rank":0.9}},
-                {"id":2,"project":null,"story":"shared meeting slot","relevance":{"score":1.0,"matched":2,"terms":2,"rank":1.0}}
-            ]}"#,
+            format!(
+                r#"{{"ok":true,"hits":[{},
+                {{"id":2,"project":null,"story":"shared meeting slot","relevance":{{"rank":1.0}}}}]}}"#,
+                (0..=ELSEWHERE)
+                    .map(|i| format!(
+                        r#"{{"id":{},"project":"p{i}","story":"elsewhere {i} meeting slot","relevance":{{"rank":{}}}}}"#,
+                        10 + i,
+                        0.99 - i as f64 / 100.0
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+            .leak(),
         );
         let out = prompt(
             &store,
@@ -2663,12 +2731,12 @@ Shall I rotate the deploy key?"
         .unwrap();
         daemon.join().unwrap();
         assert!(
-            out.contains("Leyoda meeting"),
+            out.contains("elsewhere 0 meeting"),
             "the best of elsewhere comes: {out}"
         );
         assert!(
-            !out.contains("infra meeting"),
-            "and only one of them: {out}"
+            !out.contains(&format!("#{} ", 10 + ELSEWHERE)),
+            "and only ELSEWHERE of them: {out}"
         );
         assert!(out.contains("shared meeting slot"), "{out}");
         assert!(in_scope(None, &[]));
