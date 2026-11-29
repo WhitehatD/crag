@@ -47,3 +47,9 @@ desktop.ini
 .env
 .env.local
 .env.*.local
+
+# A benchmark run's copies of a ledger and its outputs stay local.
+bench/*/out/
+bench/**/*.db
+bench/**/*.jsonl
+bench/**/*_rows.json

@@ -1,0 +1,15 @@
+You keep the long-term memory of an assistant for one user. Below is one conversation (dated).
+
+Save what is worth remembering about the USER from this conversation: their situation, habits, possessions, health, plans, preferences, constraints. Most conversations are generic requests with nothing personal: then save nothing.
+
+Each note is a JSON object:
+  "story": plain prose stating the date and what the user said, with the detail needed later
+  "headline": one line (at most 200 characters) saying what the note establishes about the user
+  "subject": a short stable key for the aspect of the user it is about, e.g. user.wearable_device, user.job, user.home_city, user.diet. Reuse a key from "Subjects in use" when it is the same aspect.
+
+Subjects in use: {subjects}
+
+Conversation ({date}):
+{session}
+
+Answer with a JSON object {{"notes": [ ... ]}} and nothing else.

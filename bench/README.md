@@ -1,0 +1,47 @@
+# bench
+
+How crag is measured against other memory systems. Every number crag publishes comes from a
+script here, run on a ledger anyone can point it at.
+
+## replay: your own sessions
+
+Your real prompts, each replayed against the ledger as it stood just before it: later notes are
+deleted and later replacements undone on a copy. The needed note is the one the agent then
+opened (`recall(source_id=N)`) or cited. A system scores when that note is in its top 3 for the
+same prompt.
+
+```sh
+export CRAG_DB=~/.crag/engine.db          # read only; the replay works on a copy
+python replay/dataset.py                  # prompts from your Claude Code transcripts
+crag daemon --db out/ledger.db --port 8799 &
+python replay/hook_rows.py http://127.0.0.1:8799
+```
+
+`mem0/run_mem0.py` and `zep/run_zep.py` feed the same notes, in save order, into Mem0 and into
+Graphiti (Zep's open-source engine) and score them on the same prompts.
+
+What it measures and what it does not: it counts a prompt only where the agent later went and
+looked a note up. A note the hook delivered and the agent simply used leaves no such trace, so
+the replay understates any system that delivers unasked, crag first.
+
+## stale: someone else's benchmark
+
+`stale/crag_arms.py` runs [STALE](https://github.com/icedreamc/STALE) (implicit conflicts,
+false premises) with crag as the memory: plain search over crag's notes against crag's delivery,
+same notes, same model.
+
+## Results, 2026-11
+
+| replay, 233 real prompts | needed note in top 3 | generative LLM calls in the memory layer |
+|---|---|---|
+| crag prompt hook | 23.2% | none |
+| Mem0 2.2.1 (Haiku 5.5) | 18.5% | one per note saved |
+| vector search, bge-small | 15.9% | none |
+| BM25 | 12.0% | none |
+
+crag found 32 prompts Mem0 missed, Mem0 21 crag missed (sign test p = 0.17).
+
+| STALE, 59 scenarios, Haiku 5.5 | score |
+|---|---|
+| crag | 61% |
+| plain search over the same notes | 55% |

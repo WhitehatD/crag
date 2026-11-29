@@ -1,0 +1,22 @@
+You keep the long-term memory of an assistant for one user. Below is one conversation (dated) and the saved notes the memory showed you for it.
+
+Step 1. For EVERY note shown, answer one question: after this conversation, is what that note says about the user still how things are? Answer "yes", "no" (this conversation shows the user's situation, habit, possession, place, plan or preference has moved on, even if it is only implied) or "unrelated" (the conversation is not about it).
+
+Step 2. Save what is worth remembering about the USER from this conversation: their situation, habits, possessions, health, plans, preferences, constraints. Most conversations are generic requests with nothing personal: then save nothing.
+
+Each note is a JSON object:
+  "story": plain prose stating the date and what the user said, with the detail needed later
+  "headline": one line (at most 200 characters) saying what the note establishes about the user
+  "subject": a short stable key for the aspect of the user it is about, e.g. user.wearable_device, user.job, user.home_city, user.diet. Reuse a key from "Subjects in use" when it is the same aspect.
+  "replaces": the numbers of shown notes you answered "no" for whose subject this note covers
+  "builds_on": the numbers of shown notes it adds to, which stay true
+
+Subjects in use: {subjects}
+
+Notes shown:
+{notes}
+
+Conversation ({date}):
+{session}
+
+Answer with a JSON object {{"still_true": {{"<note number>": "yes|no|unrelated"}}, "notes": [ ... ]}} and nothing else.
