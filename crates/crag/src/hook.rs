@@ -1653,6 +1653,8 @@ fn recall_via_daemon(
         // The block shows some of these, and says which through /delivered.
         "reports_shown": true,
         "notes_only": true,
+        // Only the notes the block shows whole are read in full.
+        "full": MEMORY_NOTES,
     });
     let req = located(
         declared(to_daemon(&format!("{daemon_url}/recall")), caller),

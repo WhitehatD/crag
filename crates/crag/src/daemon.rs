@@ -1114,6 +1114,11 @@ struct RecallIn {
     /// comparison.
     #[serde(default)]
     as_ranked: bool,
+    /// How many of the hits are shown whole, with their fragment and what is
+    /// said under them; the rest carry their headline and subject only.
+    /// Absent, every hit.
+    #[serde(default)]
+    full: Option<usize>,
     /// Notes only, without what was seen: the prompt hook delivers notes.
     #[serde(default)]
     notes_only: bool,
@@ -1282,40 +1287,12 @@ fn search(
 
     let mut out: Vec<(f64, serde_json::Value)> = Vec::with_capacity(hits.len());
     for h in hits {
-        let (mut hit, rank) = hit_json(h, query, store.conn(), query_vector.as_deref());
+        let (mut hit, rank) = hit_json(h, query, store.conn(), query_vector.as_deref(), false);
         let here = near.is_empty()
             || h.project
                 .as_deref()
                 .is_none_or(|p| p.is_empty() || near.iter().any(|n| n == p));
         let rank = if here { rank * NEAR } else { rank };
-        // What was saved after this note about the same things: said with
-        // the note, never as a verdict on it.
-        if let Ok(later) = crag_core::later::later(store.conn(), h.id, RELATIONS_PER_HIT) {
-            if !later.is_empty() {
-                hit["later"] = serde_json::json!(later);
-            }
-        }
-        // What this note named in its refs line, in those notes' own words:
-        // a replaced note is not searched, so its old value travels here.
-        if let Ok(earlier) = crag_core::later::earlier(
-            store.conn(),
-            h.id,
-            RELATIONS_PER_HIT,
-            EARLIER_CHARS,
-            Some(query),
-        ) {
-            if !earlier.is_empty() {
-                hit["earlier"] = serde_json::json!(earlier);
-            }
-        }
-        let since: Vec<String> = crag_core::files::of_note(store.conn(), h.id)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(crag_core::files::since)
-            .collect();
-        if !since.is_empty() {
-            hit["files_since"] = serde_json::json!(since);
-        }
         if let Some(sid) = session.session_id.as_deref() {
             let shown: bool = store
                 .conn()
@@ -1356,7 +1333,8 @@ fn search(
                     .ok()
                     .flatten()
                     .map(|h| {
-                        let mut j = hit_json(&h, query, store.conn(), query_vector.as_deref()).0;
+                        let mut j =
+                            hit_json(&h, query, store.conn(), query_vector.as_deref(), false).0;
                         j["stood_in_for"] = hit["id"].clone();
                         // Shown to this session or not, as the note it is.
                         if session.session_id.as_deref().is_some_and(|sid| {
@@ -1391,6 +1369,10 @@ fn search(
     }
     let mut out = resolved;
     out.truncate(body.limit);
+    let full = body.full.unwrap_or(body.limit);
+    for (_, hit) in out.iter_mut().take(full) {
+        detail_hit(hit, store.conn(), query, query_vector.as_deref());
+    }
     if !body.reports_shown {
         // A hit and every note its later line names were put in front of
         // the agent.
@@ -1496,6 +1478,7 @@ fn hit_json(
     query: &str,
     conn: &rusqlite::Connection,
     query_vector: Option<&[f32]>,
+    detail: bool,
 ) -> (serde_json::Value, f64) {
     let historical = historical_of(h);
     // A note is ranked by how well it answers the query, and lower when it
@@ -1504,15 +1487,10 @@ fn hit_json(
         h.fused.unwrap_or(h.score) * crag_core::recall::demotion(false, h.superseded_by_newer);
     // The fragment of the note that carries the query's words, not how it
     // opens: a long note's decision is rarely in its first sentence.
-    let body = crag_core::recall::sentences::flat_body(&h.content);
-    // The sentence nearest the query by meaning when the note's sentences are
-    // recorded; otherwise the window the query's rare words pick. Either way
-    // it only chooses what to show.
-    let story = match query_vector
-        .and_then(|qv| crag_core::recall::sentences::nearest(conn, h.id, &body, query, qv))
-    {
-        Some((s, e)) => crag_core::recall::sentences::sentences_around(&body, s, e, STORY_CHARS),
-        None => crag_core::later::window(&body, Some(query), STORY_CHARS),
+    let story = if detail {
+        story_of(conn, h.id, &h.content, query, query_vector)
+    } else {
+        String::new()
     };
     let headline: Option<String> = conn
         .query_row("SELECT headline FROM insights WHERE id = ?1", [h.id], |r| {
@@ -1545,6 +1523,69 @@ fn hit_json(
         hit["superseded_by_newer"] = serde_json::json!(current);
     }
     (hit, rank)
+}
+
+/// The fragment of note `id` that answers `query`: the sentence nearest it
+/// by meaning when the note's sentences are recorded, with the whole
+/// sentences around it; otherwise the window the query's rare words pick.
+/// Either way it only chooses what to show.
+fn story_of(
+    conn: &rusqlite::Connection,
+    id: i64,
+    content: &str,
+    query: &str,
+    query_vector: Option<&[f32]>,
+) -> String {
+    let body = crag_core::recall::sentences::flat_body(content);
+    match query_vector
+        .and_then(|qv| crag_core::recall::sentences::nearest(conn, id, &body, query, qv))
+    {
+        Some((s, e)) => crag_core::recall::sentences::sentences_around(&body, s, e, STORY_CHARS),
+        None => crag_core::later::window(&body, Some(query), STORY_CHARS),
+    }
+}
+
+/// Fill in what a hit shows in full: its fragment, what was declared about
+/// it since, what it named, and what git did to its declared files. Only for
+/// the hits a reply shows whole; the rest go by headline and subject.
+fn detail_hit(
+    hit: &mut serde_json::Value,
+    conn: &rusqlite::Connection,
+    query: &str,
+    query_vector: Option<&[f32]>,
+) {
+    let Some(id) = hit["id"].as_i64() else {
+        return;
+    };
+    if let Ok(content) = conn.query_row("SELECT content FROM insights WHERE id = ?1", [id], |r| {
+        r.get::<_, String>(0)
+    }) {
+        hit["story"] = serde_json::json!(story_of(conn, id, &content, query, query_vector));
+    }
+    // What was saved after this note about the same things: said with the
+    // note, never as a verdict on it.
+    if let Ok(later) = crag_core::later::later(conn, id, RELATIONS_PER_HIT) {
+        if !later.is_empty() {
+            hit["later"] = serde_json::json!(later);
+        }
+    }
+    // What this note named in its refs line, in those notes' own words: a
+    // replaced note is not searched, so its old value travels here.
+    if let Ok(earlier) =
+        crag_core::later::earlier(conn, id, RELATIONS_PER_HIT, EARLIER_CHARS, Some(query))
+    {
+        if !earlier.is_empty() {
+            hit["earlier"] = serde_json::json!(earlier);
+        }
+    }
+    let since: Vec<String> = crag_core::files::of_note(conn, id)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(crag_core::files::since)
+        .collect();
+    if !since.is_empty() {
+        hit["files_since"] = serde_json::json!(since);
+    }
 }
 
 /// How much of a note's story a recall hit carries: the fragment around
@@ -1946,7 +1987,9 @@ async fn after(State(app): State<App>, Json(body): Json<AfterIn>) -> impl IntoRe
             };
             let id = crag_core::subject::newer(store.conn(), id)?.map_or(id, |n| n.id);
             if let Some(h) = crag_core::recall::by_id(store.conn(), &t.path, id)? {
-                return Ok(Some(hit_json(&h, &t.path, store.conn(), None).0));
+                let mut hit = hit_json(&h, &t.path, store.conn(), None, false).0;
+                detail_hit(&mut hit, store.conn(), &t.path, None);
+                return Ok(Some(hit));
             }
         }
         Ok(None)

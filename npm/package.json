@@ -1,7 +1,7 @@
 {
   "name": "@whitehatd/crag",
   "version": "1.0.0-alpha.1",
-  "description": "crag, the memory layer for AI agents: one long-term memory every agent shares, where every note keeps its history and says what replaced it. This package has no logic of its own: postinstall downloads the native binary from GitHub Releases and `crag` execs it.",
+  "description": "crag, memory for coding agents that arrives before they ask: one memory Claude Code, Codex, Copilot and Cursor share, where the newest value wins and the old one is kept. This package has no logic of its own: postinstall downloads the native binary from GitHub Releases and `crag` execs it.",
   "bin": {
     "crag": "bin/crag.js"
   },
@@ -29,10 +29,10 @@
   "keywords": [
     "ai-agents",
     "agent-memory",
-    "memory-verification",
+    "coding-agents",
     "mcp",
     "claude-code",
-    "governance"
+    "codex"
   ],
   "author": "Alexandru Cioc (WhitehatD)",
   "license": "SEE LICENSE IN LICENSE",
