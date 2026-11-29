@@ -289,9 +289,56 @@ pub fn window_at(flat: &str, start: usize, end: usize, n: usize) -> String {
     out
 }
 
+/// The sentence at `start..end` of `flat` and the whole sentences around it,
+/// the next first, while they fit in `n` characters: a fragment that starts
+/// and ends where its sentences do. A sentence longer than `n` alone is
+/// windowed ([`window_at`]).
+pub fn sentences_around(flat: &str, start: usize, end: usize, n: usize) -> String {
+    if flat.chars().count() <= n {
+        return flat.to_string();
+    }
+    let spans = split(flat);
+    let Some(at) = spans.iter().position(|&(s, e)| s <= start && end <= e) else {
+        return window_at(flat, start, end, n);
+    };
+    let len = |i: usize, j: usize| flat[spans[i].0..spans[j].1].chars().count();
+    if len(at, at) > n {
+        return window_at(flat, start, end, n);
+    }
+    let (mut i, mut j) = (at, at);
+    loop {
+        if j + 1 < spans.len() && len(i, j + 1) <= n {
+            j += 1;
+        } else if i > 0 && len(i - 1, j) <= n {
+            i -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut out = String::new();
+    if i > 0 {
+        out.push_str("...");
+    }
+    out.push_str(flat[spans[i].0..spans[j].1].trim());
+    if spans[j].1 < flat.len() {
+        out.push_str("...");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fragment_is_whole_sentences_around_the_one_found() {
+        let flat = "The deploy script moved to the ops repo last spring. The API listens on port 9240 since the proxy move. Restarts go through the scheduled task, never by hand. Logs rotate weekly on Sundays at midnight.";
+        let at = flat.find("The API").unwrap();
+        let end = flat.find("move.").unwrap() + 5;
+        let got = sentences_around(flat, at, end, 110);
+        assert_eq!(got, "...The API listens on port 9240 since the proxy move. Restarts go through the scheduled task, never by hand....");
+        assert_eq!(sentences_around("short", 0, 5, 100), "short");
+    }
 
     #[test]
     fn a_note_splits_into_sentences_and_a_short_one_joins_the_next() {

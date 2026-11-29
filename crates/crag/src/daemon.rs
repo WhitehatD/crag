@@ -1520,7 +1520,7 @@ fn hit_json(
     let story = match query_vector
         .and_then(|qv| crag_core::recall::sentences::nearest(conn, h.id, &body, query, qv))
     {
-        Some((s, e)) => crag_core::recall::sentences::window_at(&body, s, e, STORY_CHARS),
+        Some((s, e)) => crag_core::recall::sentences::sentences_around(&body, s, e, STORY_CHARS),
         None => crag_core::later::window(&body, Some(query), STORY_CHARS),
     };
     let headline: Option<String> = conn
