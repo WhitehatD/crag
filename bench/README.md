@@ -41,6 +41,13 @@ same notes, same model.
 | BM25 | 12.0% | none |
 | Zep / Graphiti 0.32 (Haiku 5.5) | 8.2% | six per note saved |
 
+At depth, needed note among each system's first 20 (crag's prompt block names 20):
+crag 41.3%, ai-memory 33.0%, vector search 24.3%, Zep 22.6%. ai-memory and Zep
+were searched on their finished stores with later notes filtered out, and match
+their live top-3 scores (18.0% and 8.5%). Mem0 is left out at depth: it rewrites
+and deletes memories as later notes arrive, so its finished store is not the
+store it had at each prompt (11.1% top 3 that way, against 18.5% live).
+
 Prompt by prompt (crag only / other only): Zep 44 / 9 (sign test p < 0.001),
 ai-memory 26 / 13 (p = 0.05), Mem0 32 / 21 (p = 0.17).
 

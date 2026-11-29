@@ -12,6 +12,7 @@ EXE, DATA = sys.argv[1], os.path.abspath(sys.argv[2])
 REPLAY = os.environ.get("CRAG_REPLAY_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "replay", "out"))
 HERE = os.path.dirname(os.path.abspath(__file__))
 env = {**os.environ, "AI_MEMORY_DATA_DIR": DATA}
+DEPTH = int(os.environ.get("DEPTH", "20"))
 
 db = sqlite3.connect(f"file:{REPLAY}/ledger0.db?mode=ro", uri=True)
 notes = db.execute("""SELECT id, coalesce(created_at,'9999'), coalesce(headline,''), content FROM insights
@@ -95,10 +96,10 @@ try:
                 nid = int(p[6:-3])
                 if saved.get(nid, "9999") < o["ts"]:
                     top.append(nid)
-            if len(top) == 3:
+            if len(top) == DEPTH:
                 break
         n += 1
-        hit += bool(gold & set(top))
+        hit += bool(gold & set(top[:3]))
         rows.append(dict(ts=o["ts"], gold=sorted(gold), behind=top))
 finally:
     server.kill()

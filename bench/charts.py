@@ -8,7 +8,7 @@ THEMES = {
     "light": dict(ink="#0b0b0b", soft="#6b6a66", crag="#0891B2", other="#d9d8d2"),
     "dark": dict(ink="#f0efec", soft="#9a9993", crag="#22D3EE", other="#3a3a37"),
 }
-ROWS = [("crag", 23.2), ("Mem0", 18.5), ("ai-memory", 17.6), ("Vector search", 15.9), ("Zep", 8.2)]
+ROWS = [("crag", 41.3), ("ai-memory", 33.0), ("Vector search", 24.3), ("Zep", 22.6)]
 
 W, LEFT, TOP, BAR, GAP = 640, 128, 64, 34, 16
 H = TOP + len(ROWS) * (BAR + GAP) + 4
@@ -17,11 +17,11 @@ PEAK = ROWS[0][1]
 
 for theme, c in THEMES.items():
     s = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" '
-         f'font-family="{FONT}" role="img" aria-label="Needed note delivered: crag 23.2%, Mem0 18.5%, '
-         f'ai-memory 17.6%, vector search 15.9%, Zep 8.2%">',
+         f'font-family="{FONT}" role="img" aria-label="Needed note among the 20 each memory returns: '
+         f'crag 41.3%, ai-memory 33.0%, vector search 24.3%, Zep 22.6%">',
          f'<text x="0" y="22" font-size="17" font-weight="600" fill="{c["ink"]}">'
-         f'Right note in front of the agent, before it asks</text>',
-         f'<text x="0" y="44" font-size="13" fill="{c["soft"]}">233 real agent prompts</text>']
+         f'The note your agent needs, found before it asks</text>',
+         f'<text x="0" y="44" font-size="13" fill="{c["soft"]}">Among the 20 notes each memory returns · 233 real agent prompts</text>']
     for i, (name, v) in enumerate(ROWS):
         y = TOP + i * (BAR + GAP)
         w = SPAN * v / PEAK
@@ -31,7 +31,7 @@ for theme, c in THEMES.items():
                  f'font-weight="{wt}" fill="{ink}">{name}</text>')
         s.append(f'<rect x="{LEFT}" y="{y}" width="{w:.1f}" height="{BAR}" rx="5" fill="{fill}"/>')
         s.append(f'<text x="{LEFT + w + 10:.1f}" y="{y + BAR / 2 + 5}" font-size="15" '
-                 f'font-weight="{wt}" fill="{ink}">{v:g}%</text>')
+                 X)
     s.append("</svg>")
     open(os.path.join(OUT, f"chart-{theme}.svg"), "w", encoding="utf-8").write("\n".join(s))
 print("written")

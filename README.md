@@ -20,7 +20,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./assets/chart-dark.svg">
-    <img src="./assets/chart-light.svg" width="640" alt="Right note in front of the agent, before it asks: crag 23.2%, Mem0 18.5%, ai-memory 17.6%, vector search 15.9%, Zep 8.2%">
+    <img src="./assets/chart-light.svg" width="640" alt="The note your agent needs, found among the 20 notes each memory returns: crag 41.3%, ai-memory 33.0%, vector search 24.3%, Zep 22.6%">
   </picture>
 </p>
 
@@ -30,8 +30,9 @@ crag is one memory for Claude Code, Codex, Copilot, Cursor and Gemini CLI. It
 puts what your agent needs in front of it before it asks, and it beats every
 memory system we measured it against, without an LLM inside.
 
-- **It beats the field.** On 233 real agent prompts, crag delivered the needed
-  note more often than Mem0, ai-memory, vector search and Zep.
+- **It beats the field.** On 233 real agent prompts, the note the agent went on
+  to need was among crag's 20 for 41% of them, against 33% for the best rival.
+  Counting only the top 3, crag still leads: 23% to Mem0's 18.5% and Zep's 8%.
 - **The newest value wins.** Change a decision and every agent sees the new
   one, with the old one kept underneath. Nothing goes stale silently.
 - **It costs nothing to remember.** No LLM extracts or decides. crag loaded
