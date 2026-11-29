@@ -35,7 +35,6 @@ Example output:
 ## Scope
 
 - [ ] This fits the two calls (`save`, `recall`)
-- [ ] This needs a new kind of check
 - [ ] This needs a new harness
 - [ ] This is a breaking change
 - [ ] I'd be willing to submit a PR for this

@@ -1369,9 +1369,22 @@ fn search(
     }
     let mut out = resolved;
     out.truncate(body.limit);
+    // The first `full` hits a caller can still show: one this session was
+    // shown, or that a newer note replaced, is passed over and not counted.
     let full = body.full.unwrap_or(body.limit);
-    for (_, hit) in out.iter_mut().take(full) {
+    let mut detailed = 0;
+    for (_, hit) in out.iter_mut() {
+        if detailed == full {
+            break;
+        }
+        if hit["shown"] == true
+            || !hit["historical"].is_null()
+            || !hit["superseded_by_newer"].is_null()
+        {
+            continue;
+        }
         detail_hit(hit, store.conn(), query, query_vector.as_deref());
+        detailed += 1;
     }
     if !body.reports_shown {
         // A hit and every note its later line names were put in front of

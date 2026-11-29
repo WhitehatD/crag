@@ -1223,7 +1223,7 @@ fn in_scope(project: Option<&str>, names: &[String]) -> bool {
 /// The most notes of a project the agent is not standing in that one prompt
 /// delivers, across its three tiers: 30% of real prompts needed a note from
 /// another project.
-const ELSEWHERE: usize = 6;
+const ELSEWHERE: usize = 3;
 
 /// The most characters of a note's opening a prompt quotes.
 const NOTE_CHARS: usize = 220;
@@ -1302,16 +1302,17 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
             .unwrap_or_default();
         let project = h.project.as_deref().unwrap_or("no project");
         out.push_str(&format!("\n#{} {project}{saved}", h.id));
+        let story = crag_core::words::one_line(&h.story);
         match h.headline.as_deref().filter(|l| !l.trim().is_empty()) {
+            Some(line) if story.trim().is_empty() => {
+                out.push_str(&format!(": {}\n", crag_core::words::one_line(line)))
+            }
             Some(line) => out.push_str(&format!(
                 ": {}\n  {}\n",
                 crag_core::words::one_line(line),
-                crag_core::words::quote(&crag_core::words::one_line(&h.story))
+                crag_core::words::quote(&story)
             )),
-            None => out.push_str(&format!(
-                ": {}\n",
-                crag_core::words::quote(&crag_core::words::one_line(&h.story))
-            )),
+            None => out.push_str(&format!(": {}\n", crag_core::words::quote(&story))),
         }
         // What it replaced or stands on, in those notes' own words: the
         // old value is never dropped, it is said under the new one.
@@ -1653,8 +1654,9 @@ fn recall_via_daemon(
         // The block shows some of these, and says which through /delivered.
         "reports_shown": true,
         "notes_only": true,
-        // Only the notes the block shows whole are read in full.
-        "full": MEMORY_NOTES,
+        // The notes the block can show whole are read in full: its first
+        // few, with room for the ones the project scope passes over.
+        "full": MEMORY_NOTES + BRIEF_NOTES,
     });
     let req = located(
         declared(to_daemon(&format!("{daemon_url}/recall")), caller),
