@@ -1,113 +1,37 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-mark-dark.svg">
-    <img src="./assets/logo-mark.svg" width="120" alt="the crag crab">
-  </picture>
-</p>
-
-<h1 align="center">crag</h1>
-
-<h3 align="center">Your AI agents forget. crag doesn't.</h3>
+<a href="https://crag.sh"><img src="./assets/banner.png" alt="crag. Your AI agents forget. crag doesn't. One memory for Claude Code, Codex, Gemini CLI, Copilot, Cursor and Grok. 2 in 5 real prompts arrive with the note the agent goes on to need. 0 LLM calls to remember; Zep made 27,000. 180 times faster to load than Zep. 6 agents share one memory."></a>
 
 <p align="center">
-  <a href="https://github.com/WhitehatD/crag/actions/workflows/test.yml"><img src="https://github.com/WhitehatD/crag/actions/workflows/test.yml/badge.svg" alt="Test"></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-FSL--1.1--ALv2-blue.svg" alt="FSL-1.1-ALv2"></a>
-  <img src="https://img.shields.io/badge/LLM_calls_in_the_memory-0-22D3EE.svg" alt="No LLM calls">
+  <a href="#install"><b>Install</b></a> ·
+  <a href="./bench"><b>Benchmarks</b></a> ·
+  <a href="#how-it-works"><b>How it works</b></a> ·
+  <a href="https://crag.sh"><b>crag.sh</b></a>
 </p>
-
-<br>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/stats-dark.svg">
-    <img src="./assets/stats-light.svg" width="680" alt="2 in 5 prompts already had the note the agent needed. 0 LLM calls to remember; Zep made 27,000. 180 times faster to load than Zep. 6 agents share one memory.">
-  </picture>
-</p>
-
-crag is one memory for Claude Code, Codex, Gemini CLI, Copilot, Cursor and
-Grok. It puts what your agent needs in front of it before it asks, and it
-finds more than any memory we measured, without an LLM inside.
 
 ## Install
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/WhitehatD/crag/master/install.sh | sh   # macOS, Linux
 irm https://raw.githubusercontent.com/WhitehatD/crag/master/install.ps1 | iex        # Windows
-npm install -g @whitehatd/crag                                                       # anywhere with Node
 ```
 
-crag finds the agents on your machine, connects to each, and runs in the
-background. Then just work.
+crag finds the agents on your machine, connects to each and runs in the
+background. Then just work. One binary, one SQLite file, on your machine:
+no account, no cloud, no telemetry.
 
-## Finds more
+## Benchmarks
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/chart-dark.svg">
-    <img src="./assets/chart-light.svg" width="640" alt="The note your agent needs, found among the 20 notes each memory returns: crag 41.3%, ai-memory 33.0%, vector search 24.3%, Zep 22.6%">
-  </picture>
-</p>
+<img src="./assets/results.png" alt="Finds the note your agent needs. 233 real agent prompts, each replayed against the memory as it stood just before it. Needed note among the 20 returned: crag 41.3%, ai-memory 33.0%, vector search 24.3%, Zep 22.6%, Mem0 21.5%.">
 
-We replayed 233 real prompts from months of agent work, each against the
-memory as it stood just before it, and asked every system the same thing: was
-the note the agent went on to need among what you returned? crag had it for
-41% of prompts, the best rival for 33%. Counting only the top 3, crag still
-leads: 23% to Mem0's 18.5% and Zep's 8%.
+<img src="./assets/compare.png" alt="More found, nothing spent. Same 4,543 notes, same 233 prompts. crag: 41.3% in top 20, 23.2% in top 3, 0 LLM calls, 2 minutes to load, no notes sent to a model. ai-memory: 33.0%, 17.6%, 0 calls, 29 seconds. Mem0: 21.5% in top 20, 12 to 18.5% in top 3 over two runs, about 4,500 calls, about 1 hour, every note sent. Zep: 22.6%, 8.2%, about 27,000 calls, about 6 hours, every note sent.">
 
-## Costs a fraction
+Every number comes from a script in [`bench/`](./bench), and the replay runs on
+your own sessions too.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/cost-dark.svg">
-    <img src="./assets/cost-light.svg" width="640" alt="Results against time to load the same 4,543 notes: crag 41.3% in 2 minutes with no LLM calls; ai-memory 33.0% in 29 seconds with no LLM calls; Zep 22.6% in 6 hours with about 27,000 LLM calls">
-  </picture>
-</p>
+## How it works
 
-The systems that put an LLM in charge of memory pay for it on every note and
-still find less. Zep spent 6 hours and about 27,000 model calls building a
-knowledge graph from the same 4,543 notes; crag loaded them in 2 minutes and
-spends nothing to remember.
+<img src="./assets/how.png" alt="No second model deciding what you meant. 1: the agent names what a note is about. 2: the newest note on a subject is its current value, the old one stays underneath. 3: with your next prompt, in any agent, crag hands over what you are working on before it asks.">
 
-## Why it works
-
-The leading memories ask a second model to decide what your notes mean: which
-facts to extract, which to merge, which one is now true. That model guesses,
-costs money on every write, and quietly rewrites what you said.
-
-crag asks the agent you already run. When it saves a note, the agent names
-what the note is about (`deploy.port`, `housing.deposit`), and the newest note
-on a subject is its current value, with the old one kept underneath. crag
-itself decides nothing from your words, so it cannot get them wrong, and
-nothing is ever deleted.
-
-Then it delivers instead of waiting to be asked. crag runs inside each agent's
-own hooks: with every prompt it searches with what you are doing (your words,
-the agent's last reply, the files in play) and hands over three notes in full,
-the next ones as a line each. When the agent opens a file, the note another
-session left about it arrives too.
-
-What you settled in Claude Code on Monday, Codex knows on Tuesday. Code,
-research, a job search, a landlord dispute: whatever you work on with an
-agent.
-
-## Yours
-
-One binary, one SQLite file, on your machine. No account, no cloud, no
-telemetry. The only download is the small embedding model, once.
-
-## Works with
-
-| | notes at your prompt | notes when a file is opened | `save` and `recall` |
-|---|:---:|:---:|:---:|
-| Claude Code | ✓ | ✓ | ✓ |
-| Codex | ✓ | ✓ | ✓ |
-| Gemini CLI | ✓ | ✓ | ✓ |
-| GitHub Copilot | | ✓ | ✓ |
-| Grok Build | | ✓ | ✓ |
-| Cursor | | | ✓ |
-
-Every number above comes from a script in [`bench/`](./bench), and the
-replay runs on your own sessions too.
+<img src="./assets/works.png" alt="One memory, every agent. Claude Code, Codex and Gemini CLI get notes with every prompt, when a file is opened, and save and recall. GitHub Copilot and Grok Build get notes when a file is opened, and save and recall. Cursor gets save and recall.">
 
 <details>
 <summary><b>For developers</b></summary>

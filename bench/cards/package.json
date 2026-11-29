@@ -1,0 +1,6 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "Renders the README cards",
+  "devDependencies": { "puppeteer-core": "^24.0.0" }
+}

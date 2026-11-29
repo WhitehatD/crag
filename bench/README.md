@@ -42,11 +42,13 @@ same notes, same model.
 | Zep / Graphiti 0.32 (Haiku 5.5) | 8.2% | six per note saved |
 
 At depth, needed note among each system's first 20 (crag's prompt block names 20):
-crag 41.3%, ai-memory 33.0%, vector search 24.3%, Zep 22.6%. ai-memory and Zep
-were searched on their finished stores with later notes filtered out, and match
-their live top-3 scores (18.0% and 8.5%). Mem0 is left out at depth: it rewrites
-and deletes memories as later notes arrive, so its finished store is not the
-store it had at each prompt (11.1% top 3 that way, against 18.5% live).
+crag 41.3%, ai-memory 33.0%, vector search 24.3%, Zep 22.6%, Mem0 21.5%. ai-memory
+and Zep were searched on their finished stores with later notes filtered out, and
+match their live top-3 scores (18.0% and 8.5%). Mem0 rewrites and deletes memories
+as later notes arrive, so it was run live a second time, read at top 3 and top 20 at
+each prompt (`DEPTH=20 MEM0_DIR=... python mem0/run_mem0.py`): 12.0% top 3, 21.5%
+top 20. Its two top-3 scores, 18.5% and 12.0%, are the same notes and prompts; the
+gap is its model extracting differently on each ingest.
 
 Prompt by prompt (crag only / other only): Zep 44 / 9 (sign test p < 0.001),
 ai-memory 26 / 13 (p = 0.05), Mem0 32 / 21 (p = 0.17).

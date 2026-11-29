@@ -19,13 +19,12 @@ assets/*
 !assets/logo-dark.svg
 !assets/logo-mark.svg
 !assets/logo-mark-dark.svg
-!assets/chart-light.svg
-!assets/chart-dark.svg
-!assets/cost-light.svg
-!assets/cost-dark.svg
-!assets/stats-light.svg
-!assets/stats-dark.svg
 !assets/logo-avatar.svg
+!assets/banner.png
+!assets/results.png
+!assets/compare.png
+!assets/how.png
+!assets/works.png
 
 # Design notes, research and the study corpus live outside this repository.
 docs/
@@ -57,6 +56,7 @@ desktop.ini
 
 # A benchmark run's copies of a ledger and its outputs stay local.
 bench/*/out/
+bench/cards/node_modules/
 bench/**/*.db
 bench/**/*.jsonl
 bench/**/*_rows.json
