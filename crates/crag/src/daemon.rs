@@ -60,11 +60,6 @@ pub struct Engine {
     semantic: OnceLock<Arc<Semantic>>,
     /// The loopback port this daemon listens on, once it is bound.
     port: OnceLock<u16>,
-    /// Per session, the note found for its last tool call, waiting to be
-    /// handed over with its next one ([`after`]); and the sessions whose
-    /// search is still running.
-    after: Mutex<std::collections::HashMap<String, serde_json::Value>>,
-    searching: Mutex<std::collections::HashSet<String>>,
 }
 
 pub(crate) type App = Arc<Engine>;
@@ -130,8 +125,6 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
         started: std::time::Instant::now(),
         semantic: OnceLock::new(),
         port: OnceLock::new(),
-        after: Mutex::new(std::collections::HashMap::new()),
-        searching: Mutex::new(std::collections::HashSet::new()),
     });
     Ok(engine)
 }
@@ -165,6 +158,7 @@ fn router(engine: App) -> Router {
         .route("/observe", post(observe))
         .route("/before", post(before))
         .route("/after", post(after))
+        .route("/edited", post(edited))
         .route("/sighting", post(sighting))
         .route("/delivered", post(delivered));
     #[cfg(test)]
@@ -1889,74 +1883,61 @@ async fn before(State(app): State<App>, Json(body): Json<BeforeIn>) -> impl Into
 #[derive(Deserialize)]
 struct AfterIn {
     session_id: String,
-    /// What the call touched and named, as words to search with.
-    text: String,
+    /// What the call touched, as the tool log records it: project and path
+    /// from the repository root.
     #[serde(default)]
-    projects: Vec<String>,
+    touched: Vec<crag_core::read::tool_log::Touched>,
 }
 
-/// `/after`: a tool call finished. Answers at once with the note found for
-/// this session's previous call, if one is waiting, and searches for this
-/// call in the background, so a tool call never waits on a search. One
-/// search per session at a time: a call made while one runs is not searched.
+/// `/after`: a tool call touched files. Answers with the newest note another
+/// session saved after editing one of them, never shown to this session; the
+/// newest note of its subject when it has a newer one. Matched by project and
+/// path, exactly; no search, nothing read from any note's words.
 async fn after(
     State(app): State<App>,
-    headers: HeaderMap,
     Json(body): Json<AfterIn>,
 ) -> impl IntoResponse {
-    let waiting = app
-        .after
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&body.session_id);
-    let free = app
-        .searching
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(body.session_id.clone());
-    if free {
-        let app = app.clone();
-        tokio::spawn(async move {
-            let ask = serde_json::json!({
-                "query": body.text, "projects": body.projects, "limit": 8,
-                "reports_shown": true, "notes_only": true,
-            });
-            let found = match serde_json::from_value::<RecallIn>(ask) {
-                Ok(ask) => {
-                    let reply = recall(State(app.clone()), headers, Json(ask))
-                        .await
-                        .into_response();
-                    axum::body::to_bytes(reply.into_body(), 4 << 20)
-                        .await
-                        .ok()
-                        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                }
-                Err(_) => None,
+    let app2 = app.clone();
+    let hit = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<serde_json::Value>> {
+        let store = Store::open_readonly(&app2.db)?;
+        for t in &body.touched {
+            let Some(project) = t.project.as_deref() else {
+                continue;
             };
-            let first = found.and_then(|r| {
-                r["hits"].as_array().and_then(|hits| {
-                    hits.iter()
-                        .find(|h| {
-                            h["shown"] != true
-                                && h["historical"].is_null()
-                                && h["superseded_by_newer"].is_null()
-                        })
-                        .cloned()
-                })
-            });
-            if let Some(hit) = first {
-                app.after
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(body.session_id.clone(), hit);
+            let Some(id) =
+                crag_core::files::note_edited(store.conn(), project, &t.path, &body.session_id)?
+            else {
+                continue;
+            };
+            let id = crag_core::subject::newer(store.conn(), id)?.map_or(id, |n| n.id);
+            if let Some(h) = crag_core::recall::by_id(store.conn(), &t.path, id)? {
+                return Ok(Some(hit_json(&h, &t.path, store.conn(), None).0));
             }
-            app.searching
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&body.session_id);
-        });
+        }
+        Ok(None)
+    })
+    .await;
+    match hit {
+        Ok(Ok(hit)) => Json(serde_json::json!({ "ok": true, "hit": hit })).into_response(),
+        Ok(Err(e)) => fail(e).into_response(),
+        Err(e) => fail(e).into_response(),
     }
-    Json(serde_json::json!({ "ok": true, "hit": waiting })).into_response()
+}
+
+#[derive(Deserialize)]
+struct EditedIn {
+    session_id: String,
+    note: i64,
+}
+
+/// `/edited`: `session` saved `note`. The files it edited before the save
+/// are recorded as what the note is about ([`crag_core::files::record_edits`]).
+async fn edited(State(app): State<App>, Json(body): Json<EditedIn>) -> impl IntoResponse {
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+    match crag_core::files::record_edits(&conn, body.note, &body.session_id) {
+        Ok(n) => Json(serde_json::json!({ "ok": true, "files": n })).into_response(),
+        Err(e) => fail(e).into_response(),
+    }
 }
 
 /// Append one observation to the stream ([`crag_core::observe`]), under the
@@ -3087,28 +3068,35 @@ refs: builds on #{mine}") }),
     }
 
     #[tokio::test]
-    async fn a_tool_call_gets_the_note_its_previous_call_found_and_never_waits() {
-        let Bed { app, .. } = bed("after");
+    async fn a_file_another_session_edited_before_saving_delivers_that_note() {
+        let Bed { app, db, .. } = bed("after");
         let saved = post_raw(&app, "/save", serde_json::json!({
-            "story": "The replay harness lives in study/replay and is run with run.py.",
-            "headline": "replay harness location", "subject": "crag.replay-harness"
+            "story": "The replay harness is run against a copy of the ledger.",
+            "headline": "replay runs on a copy", "subject": "crag.replay-harness"
         }))
         .await;
         let id = saved["source_id"].as_i64().unwrap();
-        let call = |text: &str| {
-            post_raw(&app, "/after", serde_json::json!({ "session_id": "s", "text": text }))
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "INSERT INTO working_set (session_id, project, path, tool, touched_at)
+                 VALUES ('w', 'crag', 'bench/replay.py', 'Edit', ?1)",
+                [crag_core::store::stamp::utc_iso_seconds_ago(60)],
+            )
+            .unwrap();
+        }
+        let r = post_raw(&app, "/edited", serde_json::json!({ "session_id": "w", "note": id })).await;
+        assert_eq!(r["files"], 1, "{r}");
+        let after = |session: &str, path: &str| {
+            post_raw(&app, "/after", serde_json::json!({
+                "session_id": session,
+                "touched": [{ "project": "crag", "path": path, "tool": "Read" }]
+            }))
         };
-        // The first call is answered at once, with nothing found yet.
-        let first = call("study replay run").await;
-        assert!(first["hit"].is_null(), "{first}");
-        // The search runs while the agent works.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let second = call("cargo build").await;
-        assert_eq!(second["hit"]["id"], id, "{second}");
-        // Handed over once.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let third = call("ls").await;
-        assert_ne!(third["hit"]["id"], id, "{third}");
+        assert_eq!(after("s", "bench/replay.py").await["hit"]["id"], id);
+        assert!(after("s", "src/other.rs").await["hit"].is_null());
+        // The session that saved it already knows it.
+        assert!(after("w", "bench/replay.py").await["hit"].is_null());
     }
 
     #[tokio::test]

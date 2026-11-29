@@ -101,7 +101,70 @@ const MIGRATIONS: &[Migration] = &[
     (48, "open_pairs", open_pairs),
     (49, "headline_and_sentences", headline_and_sentences),
     (50, "note_subject", note_subject),
+    (51, "note_edits", note_edits),
 ];
+
+/// The files a note's session edited before it saved the note
+/// ([`crate::files::record_edits`]), as the tool log recorded them; and the
+/// same for every note saved before this table existed, from the save calls
+/// and edits the log already holds.
+fn note_edits(conn: &Connection) -> Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS note_edits (
+             note_id    INTEGER NOT NULL,
+             session_id TEXT    NOT NULL,
+             project    TEXT    NOT NULL,
+             path       TEXT    NOT NULL,
+             PRIMARY KEY (note_id, project, path)
+         );
+         CREATE INDEX IF NOT EXISTS idx_note_edits_file ON note_edits (project, path);
+         CREATE INDEX IF NOT EXISTS idx_working_set_session ON working_set (session_id);"
+    ))?;
+    // A ledger that has no tool log, or notes without a save time, has
+    // nothing to bring over.
+    for (table, column) in [("insights", "created_at"), ("tool_calls", "at"), ("working_set", "touched_at")] {
+        if !has_column(conn, table, column)? {
+            return Ok(());
+        }
+    }
+    // Each old save call is matched to the newest note made within
+    // SAVE_CALL_GAP_DAYS before it, then the session's edits in the window
+    // before that note: two passes in Rust, each over one table.
+    let notes: Vec<(i64, f64)> = conn
+        .prepare(
+            "SELECT id, julianday(created_at) FROM insights
+              WHERE origin = 'ledger' AND created_at IS NOT NULL ORDER BY 2",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<f64>>(1)?.unwrap_or(0.0))))?
+        .collect::<rusqlite::Result<_>>()?;
+    let saves: Vec<(String, f64)> = conn
+        .prepare(
+            "SELECT session_id, julianday(at) FROM tool_calls WHERE tool LIKE '%crag%save'",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<f64>>(1)?.unwrap_or(0.0))))?
+        .collect::<rusqlite::Result<_>>()?;
+    {
+        let mut put = conn.prepare(&format!(
+            "INSERT OR IGNORE INTO note_edits (note_id, session_id, project, path)
+             SELECT ?1, session_id, project, path FROM working_set
+              WHERE session_id = ?2 AND tool IN ({tools})
+                AND project IS NOT NULL AND path != ''
+                AND julianday(touched_at) BETWEEN ?3 - {window} AND ?3",
+            tools = crate::files::EDIT_TOOLS_SQL,
+            window = crate::files::EDITS_WINDOW_DAYS,
+        ))?;
+        for (session, at) in &saves {
+            let k = notes.partition_point(|(_, made)| *made <= *at);
+            let Some((id, made)) = k.checked_sub(1).map(|k| notes[k]) else {
+                continue;
+            };
+            if at - made <= crate::files::SAVE_CALL_GAP_DAYS {
+                put.execute(rusqlite::params![id, session, made])?;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// The subject a saving agent names a note by ([`crate::subject`]), indexed
 /// for the exact lookup a save and a delivery make.
@@ -1348,6 +1411,7 @@ mod tests {
                 "insights",
                 "insights_fts",
                 "line_reasons",
+                "note_edits",
                 "note_files",
                 "note_refs",
                 "note_sentences",

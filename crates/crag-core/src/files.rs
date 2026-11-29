@@ -163,6 +163,52 @@ pub fn notes_declaring(conn: &Connection, abs: &Path, limit: usize) -> Result<Ve
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The tools that change a file, as the tool log names them.
+pub const EDIT_TOOLS_SQL: &str =
+    "'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'apply_patch', 'edit', 'create', 'write_file', 'replace'";
+
+/// How far back a session's edits count as what its note is about: a quarter
+/// of a day before the save.
+pub const EDITS_WINDOW_DAYS: f64 = 0.25;
+
+/// The most a save's tool-log line trails the note it saved, in days (ten
+/// seconds): how an old save call is matched to its note.
+pub const SAVE_CALL_GAP_DAYS: f64 = 10.0 / 86_400.0;
+
+/// Record the files `session` edited in the [`EDITS_WINDOW_DAYS`] before it
+/// saved note `id`, as its tool log has them. Nothing is read from the note.
+pub fn record_edits(conn: &Connection, id: i64, session: &str) -> Result<usize> {
+    Ok(conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO note_edits (note_id, session_id, project, path)
+             SELECT i.id, w.session_id, w.project, w.path
+               FROM insights i JOIN working_set w ON w.session_id = ?2
+              WHERE i.id = ?1 AND w.tool IN ({EDIT_TOOLS_SQL})
+                AND w.project IS NOT NULL AND w.path != ''
+                AND julianday(w.touched_at) BETWEEN julianday(i.created_at) - {EDITS_WINDOW_DAYS}
+                                                AND julianday(i.created_at) + {SAVE_CALL_GAP_DAYS}"
+        ),
+        params![id, session],
+    )?)
+}
+
+/// The newest live note whose session edited `path` of `project`, saved by
+/// another session than `session` and never shown to it.
+pub fn note_edited(conn: &Connection, project: &str, path: &str, session: &str) -> Result<Option<i64>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT e.note_id FROM note_edits e JOIN insights i ON i.id = e.note_id
+          WHERE e.project = ?1 AND e.path = ?2 AND e.session_id != ?3
+            AND i.origin = 'ledger' AND i.status = 'active' AND i.superseded_by IS NULL
+            AND NOT EXISTS (SELECT 1 FROM notes_shown s WHERE s.session_id = ?3 AND s.note_id = e.note_id)
+          ORDER BY i.created_at DESC, i.id DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query(params![project, path, session])?;
+    Ok(match rows.next()? {
+        Some(r) => Some(r.get(0)?),
+        None => None,
+    })
+}
+
 /// What happened to a declared file since its note was saved, as one dated
 /// sentence, or `None` when it is byte for byte what it was.
 pub fn since(f: &Declared) -> Option<String> {
