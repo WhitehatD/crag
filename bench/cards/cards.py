@@ -50,7 +50,7 @@ def foot(left):
 def banner():
     stats = [("2 in 5", "real prompts arrive with the note", "the agent goes on to need"),
              ("0", "LLM calls to remember.", "Zep made 27,000."),
-             ("180×", "faster to load than Zep:", "2 minutes against 6 hours"),
+             ("1", "file on your machine.", "No account, no cloud."),
              ("6", "agents share one memory,", "Claude Code to Cursor")]
     cols = "".join(
         f'<div><div style="font-size:40px;font-weight:700;letter-spacing:-.03em;{"color:#22d3ee" if i == 0 else ""}">{big}</div>'

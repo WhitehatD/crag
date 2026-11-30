@@ -1,4 +1,4 @@
-<a href="https://crag.sh"><img src="./assets/banner.png" alt="crag. Your AI agents forget. crag doesn't. One memory for Claude Code, Codex, Gemini CLI, Copilot, Cursor and Grok. 2 in 5 real prompts arrive with the note the agent goes on to need. 0 LLM calls to remember; Zep made 27,000. 180 times faster to load than Zep. 6 agents share one memory."></a>
+<a href="https://crag.sh"><img src="./assets/banner.png" alt="crag. Your AI agents forget. crag doesn't. One memory for Claude Code, Codex, Gemini CLI, Copilot, Cursor and Grok. 2 in 5 real prompts arrive with the note the agent goes on to need. 0 LLM calls to remember; Zep made 27,000. 1 file on your machine, no account, no cloud. 6 agents share one memory."></a>
 
 <p align="center">
   <a href="#install"><b>Install</b></a> ·
