@@ -1172,6 +1172,10 @@ struct RecallIn {
     /// Notes only, without what was seen: the prompt hook delivers notes.
     #[serde(default)]
     notes_only: bool,
+    /// How many passages of what was said come back beside the notes, at
+    /// most [`PASSAGES_MAX`]. Absent, [`PASSAGES`].
+    #[serde(default)]
+    said: Option<usize>,
     /// One note whole, instead of searching.
     #[serde(default)]
     source_id: Option<i64>,
@@ -1500,7 +1504,7 @@ fn search(
             meaning,
             query,
             scope.projects(),
-            PASSAGES,
+            body.said.unwrap_or(PASSAGES).min(PASSAGES_MAX),
         )
         .unwrap_or_default()
         .into_iter()
@@ -1540,6 +1544,9 @@ const NEAR: f64 = 2.0;
 
 /// How many passages of what was said one recall returns beside the notes.
 const PASSAGES: usize = 10;
+
+/// The most passages one recall may ask for.
+const PASSAGES_MAX: usize = 50;
 
 /// The most candidates one recall re-reads and re-ranks.
 const RERANK_POOL_CAP: usize = 40;
