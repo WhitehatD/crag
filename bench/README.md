@@ -54,10 +54,12 @@ model extracts differently on each ingest.
 Prompt by prompt at top 3 (crag only / other only): Zep 44 / 9 (sign test
 p < 0.001), Mem0 39 / 13 (p < 0.001), ai-memory 26 / 13 (p = 0.05).
 
-Time to load the 4,543 notes through each system's normal write path: crag 2 min
-(no LLM), Mem0 about 1 h and 4,500 model calls, Zep about 6 h and 27,000. ai-memory's
-normal path re-indexes after every page; the harness loads it with one bulk
-`reindex` instead, so its load time is not compared.
+Load time is not compared. The LLM call count is fixed by each system's design
+(Mem0 one call per note, Graphiti about six), but wall-clock time depends on the
+model API's speed and on how many calls a harness runs at once, so it measures
+the harness as much as the memory. For the record: crag embedded the 4,543 notes
+in about 2 minutes on one machine; the Mem0 run took about an hour at 16 parallel
+adds, Graphiti about 6 hours at 40 parallel episodes.
 
 Setup notes: Mem0 and Graphiti embed with the same bge-small as crag. Graphiti
 runs without its cross-encoder reranker (its default needs OpenAI), in its own

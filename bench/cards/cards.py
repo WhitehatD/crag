@@ -10,10 +10,10 @@ MARK = MARK[MARK.index("<svg"):].replace('width="288" height="224"', 'width="40"
 
 # Needed note among the 20 each memory returns, 233 real agent prompts.
 DEPTH = [("crag", 41.3), ("ai-memory", 33.0), ("Vector search", 24.3), ("Zep", 22.6), ("Mem0", 21.5)]
-# name, top 20, top 3, LLM calls to load 4,543 notes, time to load, notes sent to a model
-TABLE = [("crag", "41.3%", "23.2%", "0", "2 min", "No"),
-         ("Mem0", "21.5%", "12.0%", "~4,500", "~1 h", "Every note"),
-         ("Zep", "22.6%", "8.2%", "~27,000", "~6 h", "Every note")]
+# name, top 20, top 3, LLM calls to load 4,543 notes, notes read by a model
+TABLE = [("crag", "41.3%", "23.2%", "none", "No"),
+         ("Mem0", "21.5%", "12.0%", "~4,500", "Every note"),
+         ("Zep", "22.6%", "8.2%", "~27,000", "Every note")]
 
 CSS = """
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=block');
@@ -91,7 +91,7 @@ def results():
 
 
 def compare():
-    head = ["", "Found, top 20", "Found, top 3", "LLM calls to load", "Time to load", "Notes through a model"]
+    head = ["", "Found, top 20", "Found, top 3", "LLM calls to load", "Notes read by a model"]
     th = "".join(f'<th style="text-align:{"left" if i == 0 else "right"};font-weight:500;font-size:13px;'
                  f'color:#71717a;padding:0 0 14px">{h}</th>' for i, h in enumerate(head))
     trs = ""
@@ -112,7 +112,7 @@ def compare():
     your agent say it, and finds the right note nearly twice as often.</div>
   <table style="width:100%;border-collapse:collapse;margin-top:36px;font-variant-numeric:tabular-nums">
     <thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table>
-  {foot("Mem0 and Zep with Haiku 5.5, through their normal write paths")}
+  {foot("Mem0 and Zep with Haiku 5.5 · same 4,543 notes for every memory")}
 </div>''')
 
 
