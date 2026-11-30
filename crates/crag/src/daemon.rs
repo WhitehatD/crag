@@ -1173,7 +1173,8 @@ struct RecallIn {
     #[serde(default)]
     notes_only: bool,
     /// How many passages of what was said come back beside the notes, at
-    /// most [`PASSAGES_MAX`]. Absent, [`PASSAGES`].
+    /// most [`PASSAGES_MAX`]. Absent, [`PASSAGES`], or none for a caller
+    /// asking for notes only.
     #[serde(default)]
     said: Option<usize>,
     /// One note whole, instead of searching.
@@ -1496,7 +1497,8 @@ fn search(
     };
     // What was said, by meaning and words, ranked like the notes: what no
     // note kept is still found.
-    let said: Vec<serde_json::Value> = if body.notes_only {
+    // A caller asking for notes only gets passages when it names how many.
+    let said: Vec<serde_json::Value> = if body.notes_only && body.said.is_none() {
         Vec::new()
     } else {
         // The notes ranked first lead to the passages near them.
@@ -1527,6 +1529,7 @@ fn search(
                 "first_at": p.first_at,
                 "last_at": p.last_at,
                 "text": p.text,
+                "similarity": p.similarity,
             })
         })
         .collect()

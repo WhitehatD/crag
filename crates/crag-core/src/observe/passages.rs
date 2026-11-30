@@ -61,6 +61,8 @@ pub struct Passage {
     pub last_at: String,
     pub text: String,
     pub score: f64,
+    /// Its cosine to the query, when recall ranked by meaning.
+    pub similarity: Option<f32>,
 }
 
 /// The passage tables. Idempotent.
@@ -408,6 +410,7 @@ pub fn recall(
             last_at,
             text,
             score,
+            similarity: meaning.map(|_| cosine),
         });
     }
     out.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.id.cmp(&a.id)));

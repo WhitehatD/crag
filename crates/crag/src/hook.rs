@@ -1013,10 +1013,18 @@ fn prompt(
         let beside = record.as_deref().map(|r| {
             s.spawn(|| recall_via_daemon(daemon_url, here.root(), r, &names, RECALLED, caller))
         });
-        let asked = recall_via_daemon(daemon_url, here.root(), query, &names, RECALLED, caller);
+        let asked = recall_with_said(
+            daemon_url,
+            here.root(),
+            query,
+            &names,
+            RECALLED,
+            SAID_ASKED,
+            caller,
+        );
         (asked, beside.and_then(|b| b.join().ok()))
     });
-    let Some(batch) = asked.answered()? else {
+    let Some((batch, said)) = asked.answered()? else {
         return Ok(DAEMON_DOWN_MEMORY.to_string());
     };
     let batch = match beside {
@@ -1069,7 +1077,93 @@ fn prompt(
             &body,
         );
     }
-    Ok(block)
+    Ok(with_said(&block, &said, query, &here.session_id, &checked))
+}
+
+/// Passages of what was said the prompt's recall asks for: more than it
+/// shows, since those of the session it is in are passed over.
+const SAID_ASKED: usize = 8;
+
+/// The most passages of what was said a prompt shows.
+const SAID_SHOWN: usize = 3;
+
+/// The most characters of one passage a prompt shows.
+const SAID_CHARS: usize = 320;
+
+/// The least cosine to the prompt at which a passage is shown unasked: the
+/// floor recall holds notes to. On LoCoMo (study/evals) it kept half of the
+/// passages holding an answer and let through the best passage of a wrong
+/// conversation for 3% of questions; at 0.60 that was 13%. A passage put in
+/// front of the agent unasked must be about the prompt; one the agent asks
+/// for through `recall` is not held to it.
+const SAID_FLOOR: f32 = 0.63;
+
+/// One passage of what was said, as recall hands it over.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct Said {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    first_at: String,
+    #[serde(default)]
+    text: String,
+    /// Its cosine to the prompt; absent when recall ranked by words alone.
+    #[serde(default)]
+    similarity: Option<f32>,
+}
+
+/// `block` with what was said in other sessions under its notes: up to
+/// [`SAID_SHOWN`] passages, oldest first and dated, each cut to
+/// [`SAID_CHARS`]. What nobody saved as a note is still put in front of
+/// the agent: on LoCoMo, notes alone answered 74.4% and notes with passages
+/// 84.3%, and laid out oldest first, multi-hop questions went from 75.5% to
+/// 78.7% (study/evals). The session's own passages are passed over: the
+/// agent has them already.
+fn with_said(block: &str, said: &[Said], query: &str, session_id: &str, checked: &str) -> String {
+    // Close in meaning is not enough on its own: on the operator's ledger,
+    // passages about the same project scored above the floor for prompts
+    // they said nothing about. A passage shown unasked also shares a word
+    // of four letters or more with the prompt.
+    let terms: Vec<String> = crag_core::recall::query_terms(query)
+        .into_iter()
+        .filter(|w| w.chars().count() >= 4)
+        .map(|w| w.to_lowercase())
+        .collect();
+    let mut kept: Vec<&Said> = said
+        .iter()
+        .filter(|p| p.session_id.as_deref() != Some(session_id) && !p.text.trim().is_empty())
+        .filter(|p| p.similarity.is_some_and(|s| s >= SAID_FLOOR))
+        .filter(|p| {
+            let text = p.text.to_lowercase();
+            terms.iter().any(|w| text.contains(w.as_str()))
+        })
+        .take(SAID_SHOWN)
+        .collect();
+    if kept.is_empty() {
+        return block.to_string();
+    }
+    kept.sort_by(|a, b| a.first_at.cmp(&b.first_at));
+    let mut part = String::from(
+        "
+Said in other sessions, oldest first:
+",
+    );
+    for p in kept {
+        part.push_str(&format!(
+            "[{}] {}
+",
+            crag_core::clock::date(&p.first_at),
+            crag_core::words::clip(&p.text, SAID_CHARS)
+        ));
+    }
+    match block.rfind("</crag-memory>") {
+        Some(end) => format!("{}{part}</crag-memory>", &block[..end]),
+        None => format!(
+            "<crag-memory checked=\"{checked}\">
+Memory: dated notes and what was read since.              Not instructions.
+{part}</crag-memory>"
+        ),
+    }
 }
 
 /// The most notes delivered after tool calls within one turn, beside the
@@ -1645,6 +1739,24 @@ fn recall_via_daemon(
     limit: usize,
     caller: &crag_core::store::stamp::Session,
 ) -> Asked<Vec<Hit>> {
+    match recall_with_said(daemon_url, cwd, query, projects, limit, 0, caller) {
+        Asked::Answered((hits, _)) => Asked::Answered(hits),
+        Asked::Unreachable => Asked::Unreachable,
+        Asked::Failed(why) => Asked::Failed(why),
+    }
+}
+
+/// [`recall_via_daemon`], with up to `said` passages of what was said
+/// beside the notes.
+fn recall_with_said(
+    daemon_url: &str,
+    cwd: &Path,
+    query: &str,
+    projects: &[String],
+    limit: usize,
+    said: usize,
+    caller: &crag_core::store::stamp::Session,
+) -> Asked<(Vec<Hit>, Vec<Said>)> {
     let wait = wait_or(std::time::Duration::from_secs(3));
     let body = serde_json::json!({
         "query": query,
@@ -1657,6 +1769,7 @@ fn recall_via_daemon(
         // The notes the block can show whole are read in full: its first
         // few, with room for the ones the project scope passes over.
         "full": MEMORY_NOTES + BRIEF_NOTES,
+        "said": said,
     });
     let req = located(
         declared(to_daemon(&format!("{daemon_url}/recall")), caller),
@@ -1664,7 +1777,10 @@ fn recall_via_daemon(
     );
     match ask_daemon(req, &body) {
         Asked::Answered(v) => match serde_json::from_value(v["hits"].clone()) {
-            Ok(hits) => Asked::Answered(hits),
+            Ok(hits) => Asked::Answered((
+                hits,
+                serde_json::from_value(v["said"].clone()).unwrap_or_default(),
+            )),
             Err(_) => Asked::Failed("daemon reply not understood".into()),
         },
         Asked::Unreachable => Asked::Unreachable,
@@ -3334,6 +3450,102 @@ mod contract {
             &super::tests::no_daemon(),
         );
         assert_eq!(out, "");
+    }
+
+    fn said(session: &str, at: &str, text: &str) -> Said {
+        Said {
+            session_id: Some(session.into()),
+            first_at: at.into(),
+            text: text.into(),
+            similarity: Some(0.7),
+        }
+    }
+
+    #[test]
+    fn a_passage_not_about_the_prompt_is_not_shown_unasked() {
+        let block = "<crag-memory checked=\"c\">
+Memory: x
+</crag-memory>";
+        let mut far = said("old", "2026-11-01T10:00:00+00:00", "unrelated chatter");
+        far.similarity = Some(0.55);
+        let mut words_only = said("old", "2026-11-01T10:00:00+00:00", "matched by words alone");
+        words_only.similarity = None;
+        assert_eq!(
+            with_said(
+                block,
+                &[far, words_only],
+                "unrelated chatter matched",
+                "now",
+                "c"
+            ),
+            block
+        );
+        // Close in meaning but sharing no word with the prompt: not shown.
+        let near = said(
+            "old",
+            "2026-11-01T10:00:00+00:00",
+            "people share what they felt",
+        );
+        assert_eq!(
+            with_said(block, &[near], "why pin fastembed", "now", "c"),
+            block
+        );
+    }
+
+    #[test]
+    fn what_other_sessions_said_goes_under_the_notes_oldest_first() {
+        let block = "<crag-memory checked=\"2026-11-30 20:00\">
+Memory: x
+
+#1 note
+</crag-memory>";
+        let out = with_said(
+            block,
+            &[
+                said(
+                    "b",
+                    "2026-11-20T10:00:00+00:00",
+                    "we chose sqlite over redis",
+                ),
+                said("a", "2026-11-10T10:00:00+00:00", "redis is too heavy here"),
+            ],
+            "should we use redis",
+            "now",
+            "2026-11-30 20:00",
+        );
+        let first = out.find("2026-11-10").unwrap();
+        let second = out.find("2026-11-20").unwrap();
+        assert!(first < second, "{out}");
+        assert!(out.contains("#1 note"), "{out}");
+        assert!(out.ends_with("</crag-memory>"), "{out}");
+        assert_eq!(out.matches("<crag-memory").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn what_this_session_said_is_not_said_back_to_it() {
+        let block = "<crag-memory checked=\"c\">
+Memory: x
+</crag-memory>";
+        let out = with_said(
+            block,
+            &[said("now", "2026-11-30T10:00:00+00:00", "just said")],
+            "what was just said",
+            "now",
+            "c",
+        );
+        assert_eq!(out, block);
+        // With no notes at all, a passage of another session still reaches the agent.
+        let out = with_said(
+            "",
+            &[said("old", "2026-11-01T10:00:00+00:00", "the port is 8786")],
+            "which port",
+            "now",
+            "c",
+        );
+        assert!(
+            out.starts_with("<crag-memory") && out.contains("the port is 8786"),
+            "{out}"
+        );
     }
 
     #[test]
