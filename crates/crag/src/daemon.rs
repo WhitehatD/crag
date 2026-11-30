@@ -407,6 +407,7 @@ async fn semantic_start(app: App, models: PathBuf) {
         let started = std::time::Instant::now();
         let sem = Semantic::open(&models)?;
         let loaded = sem.load(Store::open_readonly(&db)?.conn())?;
+        crag_core::observe::passages::load(Store::open_readonly(&db)?.conn(), &sem)?;
         eprintln!(
             "crag: recall ranks by meaning too: {} loaded from {} in {} ms, {loaded} vectors",
             sem.model(),
@@ -470,7 +471,53 @@ async fn semantic_start(app: App, models: PathBuf) {
             started.elapsed().as_secs()
         );
     }
+    tokio::spawn(passage_embedder(app.clone(), sem.clone()));
     sentence_backfill(app, sem).await;
+}
+
+/// Passages a batch at this size are embedded together.
+const PASSAGE_BATCH: usize = 16;
+
+/// Keep every passage of what was said embedded: a new turn makes or grows
+/// one, and this gives it a vector within a second or two. Runs for the
+/// daemon's life, off the async workers, without holding the writer while
+/// the model runs.
+async fn passage_embedder(app: App, sem: Arc<Semantic>) {
+    loop {
+        let (app2, sem2) = (app.clone(), sem.clone());
+        let step = tokio::task::spawn_blocking(move || -> Result<usize> {
+            let batch = {
+                let store = Store::open_readonly(&app2.db)?;
+                crag_core::observe::passages::pending(store.conn(), PASSAGE_BATCH)?
+            };
+            if batch.is_empty() {
+                return Ok(0);
+            }
+            let texts: Vec<String> = batch.iter().map(|(_, t)| t.clone()).collect();
+            let vectors = sem2.embed(&texts)?;
+            let rows: Vec<(i64, String, Vec<f32>)> = batch
+                .into_iter()
+                .zip(vectors)
+                .map(|((id, t), v)| (id, t, v))
+                .collect();
+            let conn = app2.write.lock().unwrap_or_else(|e| e.into_inner());
+            crag_core::observe::passages::store(&conn, &sem2, &rows)?;
+            Ok(rows.len())
+        })
+        .await;
+        match step {
+            Ok(Ok(0)) => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                eprintln!("crag: embedding passages: {e:#}");
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+            Err(e) => {
+                eprintln!("crag: embedding passages stopped: {e}");
+                return;
+            }
+        }
+    }
 }
 
 /// How many times as long as a backfill batch took the daemon idles before
@@ -600,6 +647,9 @@ fn health_body(app: &Engine) -> serde_json::Value {
         "calls": CALLS.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
         "device_id": app.device,
         "uptime_seconds": app.started.elapsed().as_secs(),
+        "passages_pending": Store::open_readonly(&app.db)
+            .ok()
+            .and_then(|s| crag_core::observe::passages::pending_count(s.conn()).ok()),
     })
 }
 
@@ -1274,7 +1324,7 @@ fn search(
     // another (30% of real prompts needed a note from another project). The
     // projects the caller stands in only rank, [`NEAR`] times, below.
     let near = scope.projects().to_vec();
-    let recalled = match embed::recall(store.conn(), meaning, query, &crag_core::Scope::All, pool) {
+    let recalled = match embed::ranked_for(store.conn(), meaning, query, &near, pool) {
         Ok(r) => r,
         Err(e) => return fail(e).into_response(),
     };
@@ -1292,7 +1342,13 @@ fn search(
             || h.project
                 .as_deref()
                 .is_none_or(|p| p.is_empty() || near.iter().any(|n| n == p));
-        let rank = if here { rank * NEAR } else { rank };
+        // The ranker already weighs the caller's projects; a words-only
+        // recall does not, so there they rank [`NEAR`] times.
+        let rank = if here && recalled.ranking == embed::Ranking::Fts {
+            rank * NEAR
+        } else {
+            rank
+        };
         if let Some(sid) = session.session_id.as_deref() {
             let shown: bool = store
                 .conn()
@@ -1434,10 +1490,38 @@ fn search(
             })
             .collect()
     };
+    // What was said, by meaning and words, ranked like the notes: what no
+    // note kept is still found.
+    let said: Vec<serde_json::Value> = if body.notes_only {
+        Vec::new()
+    } else {
+        crag_core::observe::passages::recall(
+            store.conn(),
+            meaning,
+            query,
+            scope.projects(),
+            PASSAGES,
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "session_id": p.session_id,
+                "folder": p.folder,
+                "project": p.project,
+                "first_at": p.first_at,
+                "last_at": p.last_at,
+                "text": p.text,
+            })
+        })
+        .collect()
+    };
     let reply = serde_json::json!({
         "ok": true,
         "query": query,
         "project": project,
+        "said": said,
         "projects": scope.projects(),
         "checked": crag_core::clock::now_minute(),
         "ranking": ranking,
@@ -1454,8 +1538,11 @@ fn search(
 /// the time, against 45% for searching the caller's projects alone.
 const NEAR: f64 = 2.0;
 
+/// How many passages of what was said one recall returns beside the notes.
+const PASSAGES: usize = 10;
+
 /// The most candidates one recall re-reads and re-ranks.
-const RERANK_POOL_CAP: usize = 24;
+const RERANK_POOL_CAP: usize = 40;
 
 /// The longest a recall takes to reply, embedding, ranking and re-reading
 /// together; a caller may ask for less.
@@ -3124,6 +3211,7 @@ refs: none" }),
             score: 1.0,
             matched: 1,
             terms: 1,
+            labelled: false,
             similarity,
             fused: None,
             dated: false,

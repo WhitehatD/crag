@@ -15,6 +15,7 @@
 //! Unlike the tool log, nothing here is ever pruned.
 
 pub mod import;
+pub mod passages;
 
 use crate::read::redact::scan_content_secrets;
 use crate::store::stamp::utcnow_iso;
@@ -169,6 +170,7 @@ pub(crate) fn insert(conn: &Connection, o: &Observation, seen_at: &str) -> Resul
         "INSERT INTO observations_fts (rowid, subject, text) VALUES (?1, ?2, ?3)",
         params![id, subject.unwrap_or_default(), text],
     )?;
+    passages::extend(conn, id, o, &text, seen_at)?;
     Ok(Some(id))
 }
 

@@ -90,6 +90,10 @@ pub struct Hit {
     pub matched: usize,
     /// Distinct query terms searched for, after stopword filtering.
     pub terms: usize,
+    /// Whether a query term is in the note's label: the subject and headline
+    /// the saving agent gave it ([`label_of`]). The agent said in so many
+    /// words that the note is about this, so no model judges it off topic.
+    pub labelled: bool,
     /// Cosine similarity between the query and the note's stored embedding,
     /// when recall ranked by meaning and the note has one; `None` otherwise.
     pub similarity: Option<f32>,
@@ -367,6 +371,23 @@ fn headline(content: &str) -> &str {
     &first[..end]
 }
 
+/// bm25 over `insights_fts` with a weight per column, in the index's column
+/// order: story, tags, context, type, subject, headline. A term in the
+/// subject or headline the agent wrote says more about what a note is for
+/// than the same term somewhere in its story; the note's type (`decision`,
+/// `pattern`) says nothing about its topic.
+const BM25: &str = "bm25(insights_fts, 1.0, 1.0, 1.0, 0.0, 4.0, 2.0)";
+
+/// A note's label: its subject and headline, as one text. Empty for a note
+/// saved without them.
+pub(crate) fn label_of(subject: Option<String>, headline: Option<String>) -> String {
+    [subject, headline]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The full-text ranking: `pool` candidates drawn from the index by bm25,
 /// ordered by coverage then bm25, cut to `limit`.
 pub(crate) fn ranked(
@@ -384,14 +405,15 @@ pub(crate) fn ranked(
     let needles: Vec<Vec<String>> = terms.iter().map(|t| tokens(t)).collect();
     let (in_scope, scope_args) = scope.clause("i.project", 2);
     let sql = format!(
-        "SELECT i.id, i.project, i.type, i.content, i.tags, fts.rank, i.created_at
+        "SELECT i.id, i.project, i.type, i.content, i.tags, {BM25}, i.created_at,
+                i.subject, i.headline
            FROM insights_fts fts
            JOIN insights i ON i.id = fts.rowid
           WHERE insights_fts MATCH ?1
             AND i.status = 'active'
             AND i.superseded_by IS NULL
             AND {in_scope}
-          ORDER BY fts.rank
+          ORDER BY {BM25}
           LIMIT ?{}",
         2 + scope_args.len()
     );
@@ -409,6 +431,7 @@ pub(crate) fn ranked(
             r.get::<_, Option<String>>(4)?,
             r.get::<_, f64>(5)?,
             r.get::<_, Option<String>>(6)?,
+            label_of(r.get(7)?, r.get(8)?),
         ))
     })?;
 
@@ -417,8 +440,8 @@ pub(crate) fn ranked(
     let mut scored: Vec<(Hit, f64)> = raw
         .into_iter()
         .map(
-            |(id, project, note_type, content, tags, rank, created_at)| {
-                let matched = coverage(&needles, &content, tags.as_deref());
+            |(id, project, note_type, content, tags, rank, created_at, label)| {
+                let (matched, labelled) = coverage(&needles, &content, tags.as_deref(), &label);
                 let hit = Hit {
                     id,
                     project,
@@ -428,6 +451,7 @@ pub(crate) fn ranked(
                     score: matched as f64 / total as f64,
                     matched,
                     terms: total,
+                    labelled,
                     similarity: None,
                     fused: None,
                     dated: false,
@@ -534,10 +558,11 @@ pub(crate) fn hit_of(
     content: String,
     tags: Option<String>,
     created_at: Option<String>,
+    label: &str,
 ) -> Hit {
     let terms = query_terms(query);
     let needles: Vec<Vec<String>> = terms.iter().map(|t| tokens(t)).collect();
-    let matched = coverage(&needles, &content, tags.as_deref());
+    let (matched, labelled) = coverage(&needles, &content, tags.as_deref(), label);
     Hit {
         id,
         project,
@@ -551,6 +576,7 @@ pub(crate) fn hit_of(
         },
         matched,
         terms: terms.len(),
+        labelled,
         similarity: None,
         fused: None,
         dated: false,
@@ -562,7 +588,7 @@ pub(crate) fn hit_of(
 /// Note `id` as a [`Hit`] for `query`, when it is a live ledger note.
 pub fn by_id(conn: &Connection, query: &str, id: i64) -> Result<Option<Hit>> {
     let row = conn.query_row(
-        "SELECT project, type, content, tags, created_at FROM insights
+        "SELECT project, type, content, tags, created_at, subject, headline FROM insights
           WHERE id = ?1 AND origin = 'ledger' AND status = 'active' AND superseded_by IS NULL",
         [id],
         |r| {
@@ -572,11 +598,12 @@ pub fn by_id(conn: &Connection, query: &str, id: i64) -> Result<Option<Hit>> {
                 r.get::<_, String>(2)?,
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, Option<String>>(4)?,
+                label_of(r.get(5)?, r.get(6)?),
             ))
         },
     );
     match row {
-        Ok((project, note_type, content, tags, created_at)) => Ok(Some(hit_of(
+        Ok((project, note_type, content, tags, created_at, label)) => Ok(Some(hit_of(
             query,
             id,
             project,
@@ -584,6 +611,7 @@ pub fn by_id(conn: &Connection, query: &str, id: i64) -> Result<Option<Hit>> {
             content,
             tags,
             created_at,
+            &label,
         ))),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(e.into()),
@@ -675,22 +703,27 @@ impl Scope {
 /// How many of the query's terms appear in a note's content or tags. A term
 /// of several tokens (`read-surface`) is present only where its tokens occur
 /// consecutively within one field, as an FTS5 phrase is.
-fn coverage(needles: &[Vec<String>], content: &str, tags: Option<&str>) -> usize {
-    let fields = [tokens(content), tokens(tags.unwrap_or(""))];
+fn coverage(
+    needles: &[Vec<String>],
+    content: &str,
+    tags: Option<&str>,
+    label: &str,
+) -> (usize, bool) {
+    let label = tokens(label);
+    let fields = [tokens(content), tokens(tags.unwrap_or("")), label.clone()];
     // A one-word needle, nearly every one, is looked up; a longer one is
     // found as a run.
-    let words: std::collections::HashSet<&str> =
-        fields.iter().flatten().map(String::as_str).collect();
-    needles
-        .iter()
-        .filter(|needle| match needle.as_slice() {
-            [] => false,
-            [one] => words.contains(one.as_str()),
-            _ => fields
-                .iter()
-                .any(|hay| hay.windows(needle.len()).any(|w| w == needle.as_slice())),
-        })
-        .count()
+    let found = |hay: &[&[String]], needle: &[String]| match needle {
+        [] => false,
+        [one] => hay.iter().any(|f| f.iter().any(|w| w == one)),
+        _ => hay
+            .iter()
+            .any(|f| f.windows(needle.len()).any(|w| w == needle)),
+    };
+    let all: Vec<&[String]> = fields.iter().map(Vec::as_slice).collect();
+    let matched = needles.iter().filter(|n| found(&all, n)).count();
+    let labelled = needles.iter().any(|n| found(&[&label], n));
+    (matched, labelled)
 }
 
 #[cfg(test)]

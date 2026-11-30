@@ -102,7 +102,56 @@ const MIGRATIONS: &[Migration] = &[
     (49, "headline_and_sentences", headline_and_sentences),
     (50, "note_subject", note_subject),
     (51, "note_edits", note_edits),
+    (52, "labels_are_searched", labels_are_searched),
+    (53, "passages", passages),
 ];
+
+/// What was said, grouped into passages recall ranks beside the notes
+/// ([`crate::observe::passages`]), built from every prompt and reply already
+/// recorded. Their vectors are computed by the daemon in the background.
+fn passages(conn: &Connection) -> Result<()> {
+    crate::observe::passages::ensure(conn)?;
+    crate::observe::passages::rebuild(conn)?;
+    Ok(())
+}
+
+/// The full-text index reads each note's subject and headline as well as its
+/// story ([`crate::recall`] weighs them): the words an agent chose to say
+/// what a note is about were stored but never searched. The index and its
+/// triggers are rebuilt with the two columns, then refilled from `insights`.
+fn labels_are_searched(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS insights_ai;
+         DROP TRIGGER IF EXISTS insights_au;
+         DROP TRIGGER IF EXISTS insights_ad;
+         DROP TABLE IF EXISTS insights_fts;
+         CREATE VIRTUAL TABLE insights_fts USING fts5(
+             content, tags, context, type, subject, headline,
+             content='insights',
+             content_rowid='id'
+         );
+         CREATE TRIGGER insights_ai AFTER INSERT ON insights BEGIN
+           INSERT INTO insights_fts(rowid, content, tags, context, type, subject, headline)
+             VALUES (new.id, new.content, COALESCE(new.tags,''), COALESCE(new.context,''), new.type,
+                     COALESCE(new.subject,''), COALESCE(new.headline,''));
+         END;
+         CREATE TRIGGER insights_au AFTER UPDATE ON insights BEGIN
+           INSERT INTO insights_fts(insights_fts, rowid, content, tags, context, type, subject, headline)
+             VALUES ('delete', old.id, old.content, COALESCE(old.tags,''), COALESCE(old.context,''), old.type,
+                     COALESCE(old.subject,''), COALESCE(old.headline,''));
+           INSERT INTO insights_fts(rowid, content, tags, context, type, subject, headline)
+             VALUES (new.id, new.content, COALESCE(new.tags,''), COALESCE(new.context,''), new.type,
+                     COALESCE(new.subject,''), COALESCE(new.headline,''));
+         END;
+         CREATE TRIGGER insights_ad AFTER DELETE ON insights BEGIN
+           INSERT INTO insights_fts(insights_fts, rowid, content, tags, context, type, subject, headline)
+             VALUES ('delete', old.id, old.content, COALESCE(old.tags,''), COALESCE(old.context,''), old.type,
+                     COALESCE(old.subject,''), COALESCE(old.headline,''));
+         END;
+         INSERT INTO insights_fts(insights_fts) VALUES ('rebuild');",
+    )?;
+    Ok(())
+}
 
 /// The files a note's session edited before it saved the note
 /// ([`crate::files::record_edits`]), as the tool log recorded them; and the
@@ -1151,7 +1200,9 @@ CREATE INDEX IF NOT EXISTS idx_insights_not_superseded
 
 -- Search. `content=` makes this an external-content index: the text lives in
 -- `insights` and the triggers keep the index in step, which is why recall can
--- rank without the ledger storing every note twice.
+-- rank without the ledger storing every note twice. Migration 52
+-- (`labels_are_searched`) rebuilds it with the subject and headline columns,
+-- which only exist once migrations 49 and 50 have run.
 CREATE VIRTUAL TABLE IF NOT EXISTS insights_fts USING fts5(
     content, tags, context, type,
     content='insights',
@@ -1393,6 +1444,7 @@ mod tests {
                 !n.starts_with("sqlite_")
                     && !n.starts_with("insights_fts_")
                     && !n.starts_with("observations_fts_")
+                    && !n.starts_with("passages_fts_")
             })
             .collect()
     }
@@ -1425,6 +1477,8 @@ mod tests {
                 "notes_shown_in",
                 "observations",
                 "observations_fts",
+                "passages",
+                "passages_fts",
                 "save_attempts",
                 "session_meta",
                 "sessions_answered",

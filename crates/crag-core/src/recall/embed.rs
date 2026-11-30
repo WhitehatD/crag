@@ -34,6 +34,10 @@ pub const LIST: usize = 50;
 /// `1 / (RRF_K + r)`, ranks counted from 1.
 pub const RRF_K: f64 = 60.0;
 
+/// The most query terms for which a word in a note's label keeps the note
+/// past the floor: below this, the query's vector says little.
+const SHORT_QUERY: usize = 3;
+
 /// The relevance floor: the least cosine similarity at which a [`MODEL`]
 /// vector counts as on topic for a query.
 ///
@@ -114,11 +118,11 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-pub(crate) fn encode(v: &[f32]) -> Vec<u8> {
+pub fn encode(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-pub(crate) fn decode(blob: &[u8]) -> Vec<f32> {
+pub fn decode(blob: &[u8]) -> Vec<f32> {
     blob.as_chunks::<4>()
         .0
         .iter()
@@ -134,6 +138,8 @@ pub(crate) fn decode(blob: &[u8]) -> Vec<f32> {
 pub struct Semantic {
     embedder: Box<dyn TextEmbedder>,
     vectors: RwLock<HashMap<i64, Vec<f32>>>,
+    /// Vectors of what was said ([`crate::observe::passages`]), by passage id.
+    passages: RwLock<HashMap<i64, Vec<f32>>>,
 }
 
 impl Semantic {
@@ -141,6 +147,7 @@ impl Semantic {
         Semantic {
             embedder,
             vectors: RwLock::new(HashMap::new()),
+            passages: RwLock::new(HashMap::new()),
         }
     }
 
@@ -185,6 +192,28 @@ impl Semantic {
             map.insert(id, decode(&blob));
         }
         Ok(map.len())
+    }
+
+    /// Hold `vector` as passage `id`'s, in memory only.
+    pub fn put_passage(&self, id: i64, vector: Vec<f32>) {
+        self.passages.write().unwrap().insert(id, vector);
+    }
+
+    /// Every passage with a vector, by cosine to `query`, best first, at most `n`.
+    pub fn nearest_passages(&self, query: &[f32], n: usize) -> Vec<(i64, f32)> {
+        let map = self.passages.read().unwrap();
+        let mut all: Vec<(i64, f32)> = map.iter().map(|(id, v)| (*id, dot(query, v))).collect();
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
+        all.truncate(n);
+        all
+    }
+
+    pub fn passage_similarity(&self, query: &[f32], id: i64) -> Option<f32> {
+        self.passages
+            .read()
+            .unwrap()
+            .get(&id)
+            .map(|v| dot(query, v))
     }
 
     /// Hold `vector` as `source_id`'s, in memory only.
@@ -391,7 +420,14 @@ pub fn recall(
         };
     }
     let candidates = words.len();
-    words.retain(|h| h.similarity.is_none_or(|s| s >= floor));
+    // On a short query, a note whose own label carries a query term stays
+    // whatever the model makes of it: a query of a word or three embeds as a
+    // generic vector, and the agent that wrote `shopstream.architecture`
+    // already said what the note is about. A long query nearly always shares
+    // some word with some label, so there the model judges every match.
+    words.retain(|h| {
+        (h.labelled && h.terms <= SHORT_QUERY) || h.similarity.is_none_or(|s| s >= floor)
+    });
     let dropped = candidates - words.len();
     words.truncate(LIST);
 
@@ -451,6 +487,145 @@ pub fn recall(
     })
 }
 
+/// How many candidates each list gives the ranker: the full-text matches and
+/// the nearest by meaning, over every project.
+const POOL: usize = 200;
+
+/// How many of the newest notes of the caller's projects are candidates
+/// whatever the query says: what an agent needs next was most often saved
+/// last.
+const RECENT: usize = 30;
+
+/// The ranker's weights, one per thing recall knows about a candidate. A
+/// logistic model fitted on 235 replayed real prompts (`bench/diag`, five
+/// folds by time, so no prompt scored itself): the note the agent then
+/// opened was in the top 20 for 57.4% of prompts, against 41.3% for the
+/// reciprocal-rank fusion this replaces. A fixed sum, no model is run.
+const W_IN_WORDS: f64 = 0.903;
+const W_IN_NEAR: f64 = 0.904;
+const W_COSINE: f64 = 2.686;
+const W_COSINE_WHOLE: f64 = 2.475;
+const W_LOG_AGE_DAYS: f64 = -0.975;
+const W_HERE: f64 = 1.728;
+const W_NO_PROJECT: f64 = 1.736;
+
+/// One recall for a caller standing in `here`: candidates from every project
+/// (the full-text matches, the nearest by meaning, the newest notes of
+/// `here`), nothing dropped for a low similarity, each scored by the ranker
+/// above and the best `limit` returned. A hit's `fused` is its score as a
+/// probability, `similarity` the closer of its whole-note and best-sentence
+/// cosine. Without vectors this is [`recall`] over every project.
+pub fn ranked_for(
+    conn: &Connection,
+    meaning: Option<(&Semantic, &[f32])>,
+    query: &str,
+    here: &[String],
+    limit: usize,
+) -> Result<Recalled> {
+    let Some((sem, qv)) = meaning.filter(|(s, _)| !s.is_empty()) else {
+        return recall(conn, meaning, query, &Scope::All, limit);
+    };
+    let mut hits = recall::ranked(conn, query, &Scope::All, POOL, POOL)?;
+    let in_words: std::collections::HashSet<i64> = hits.iter().map(|h| h.id).collect();
+    let near = sem.nearest(qv, POOL * 5);
+    let mut eligible = recallable(conn, query, &near, &Scope::All)?;
+    let mut in_near = std::collections::HashSet::new();
+    let kept: Vec<i64> = near
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| eligible.contains_key(id))
+        .take(POOL)
+        .collect();
+    for id in kept {
+        in_near.insert(id);
+        if !in_words.contains(&id) {
+            if let Some(h) = eligible.remove(&id) {
+                hits.push(h);
+            }
+        }
+    }
+    for id in newest(conn, here, RECENT)? {
+        if !hits.iter().any(|h| h.id == id) {
+            if let Some(h) = recall::by_id(conn, query, id)? {
+                hits.push(h);
+            }
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    for h in &mut hits {
+        let whole = sem.similarity(qv, h.id);
+        let best = super::sentences::best_cosine(conn, h.id, qv);
+        let cosine = match (whole, best) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let days = h
+            .created_at
+            .as_deref()
+            .and_then(crate::clock::unix_seconds)
+            .map_or(365.0, |t| ((now - t).max(0) as f64) / 86_400.0);
+        let project = h.project.as_deref().unwrap_or("");
+        let s = W_IN_WORDS * f64::from(u8::from(in_words.contains(&h.id)))
+            + W_IN_NEAR * f64::from(u8::from(in_near.contains(&h.id)))
+            + W_COSINE * f64::from(cosine.unwrap_or(0.0))
+            + W_COSINE_WHOLE * f64::from(whole.unwrap_or(0.0))
+            + W_LOG_AGE_DAYS * days.ln_1p()
+            + W_HERE
+                * f64::from(u8::from(
+                    !project.is_empty() && here.iter().any(|p| p == project),
+                ))
+            + W_NO_PROJECT * f64::from(u8::from(project.is_empty()));
+        h.similarity = cosine;
+        h.fused = Some(1.0 / (1.0 + (-s).exp()));
+    }
+    // A query nothing is about returns nothing: no candidate shares a word
+    // with it and none is on topic by the model's floor. Otherwise every
+    // candidate is ranked, none dropped, the newest of the caller's projects
+    // among them.
+    let floor = sem.embedder.min_similarity();
+    if in_words.is_empty() && hits.iter().all(|h| h.similarity.is_none_or(|s| s < floor)) {
+        hits.clear();
+    }
+    let by_score = |a: &Hit, b: &Hit| {
+        (b.fused.unwrap_or(0.0) * b.demotion())
+            .total_cmp(&(a.fused.unwrap_or(0.0) * a.demotion()))
+            .then(b.id.cmp(&a.id))
+    };
+    hits.sort_by(by_score);
+    hits.truncate(recall::STANDING_CAP.max(limit));
+    recall::standing(conn, &mut hits)?;
+    hits.sort_by(by_score);
+    hits.truncate(limit);
+    Ok(Recalled {
+        hits,
+        ranking: Ranking::FtsEmbed,
+        floor: None,
+        dropped: 0,
+    })
+}
+
+/// The `n` newest live notes of `projects`, newest first.
+fn newest(conn: &Connection, projects: &[String], n: usize) -> Result<Vec<i64>> {
+    if projects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let marks = vec!["?"; projects.len()].join(",");
+    let sql = format!(
+        "SELECT id FROM insights
+          WHERE project IN ({marks}) AND origin = 'ledger' AND status = 'active'
+            AND superseded_by IS NULL
+          ORDER BY created_at DESC, id DESC
+          LIMIT {n}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let ids = stmt
+        .query_map(rusqlite::params_from_iter(projects), |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(ids)
+}
+
 /// The notes among `candidates` that recall may return (active, not
 /// superseded, in `scope`) as hits scored by coverage of `query`.
 fn recallable(
@@ -465,7 +640,7 @@ fn recallable(
     let marks = vec!["?"; candidates.len()].join(",");
     let (in_scope, scope_args) = scope.clause("project", candidates.len() + 1);
     let sql = format!(
-        "SELECT id, project, type, content, tags, created_at FROM insights
+        "SELECT id, project, type, content, tags, created_at, subject, headline FROM insights
           WHERE id IN ({marks})
             AND status = 'active'
             AND superseded_by IS NULL
@@ -487,17 +662,22 @@ fn recallable(
                 r.get::<_, String>(3)?,
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, Option<String>>(5)?,
+                recall::label_of(r.get(6)?, r.get(7)?),
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows
         .into_iter()
-        .map(|(id, project, note_type, content, tags, created_at)| {
-            (
-                id,
-                recall::hit_of(query, id, project, note_type, content, tags, created_at),
-            )
-        })
+        .map(
+            |(id, project, note_type, content, tags, created_at, label)| {
+                (
+                    id,
+                    recall::hit_of(
+                        query, id, project, note_type, content, tags, created_at, &label,
+                    ),
+                )
+            },
+        )
         .collect())
 }
 
@@ -547,19 +727,32 @@ mod bge {
     /// that looks for passages.
     const QUERY_INSTRUCTION: &str = "Represent this sentence for searching relevant passages: ";
 
-    /// Texts per inference call. A recall waiting on the model waits for at
-    /// most one of these.
+    /// Texts per inference call on the document session.
     const CHUNK: usize = 8;
 
-    /// [`MODEL`] through ONNX Runtime.
-    pub struct Bge(Mutex<fastembed::TextEmbedding>);
+    /// [`MODEL`] through ONNX Runtime, as two sessions: one that only ever
+    /// embeds queries and one for everything saved. A recall never waits
+    /// behind a save: with one session, a query queued behind the sentences
+    /// of notes being saved, timed out and was ranked by words alone (162 of
+    /// 164 recalls while six LongMemEval writers saved at once).
+    pub struct Bge {
+        queries: Mutex<fastembed::TextEmbedding>,
+        documents: Mutex<fastembed::TextEmbedding>,
+    }
 
     impl Bge {
         pub fn load(cache_dir: &std::path::Path) -> Result<Self> {
-            let options = fastembed::TextInitOptions::new(fastembed::EmbeddingModel::BGESmallENV15)
-                .with_cache_dir(cache_dir.to_path_buf())
-                .with_show_download_progress(false);
-            Ok(Bge(Mutex::new(fastembed::TextEmbedding::try_new(options)?)))
+            let session = || {
+                fastembed::TextEmbedding::try_new(
+                    fastembed::TextInitOptions::new(fastembed::EmbeddingModel::BGESmallENV15)
+                        .with_cache_dir(cache_dir.to_path_buf())
+                        .with_show_download_progress(false),
+                )
+            };
+            Ok(Bge {
+                queries: Mutex::new(session()?),
+                documents: Mutex::new(session()?),
+            })
         }
     }
 
@@ -568,19 +761,19 @@ mod bge {
             MODEL
         }
 
-        /// One chunk at a time, taking the model's lock per chunk, so a
-        /// query arriving during a long batch is answered between chunks.
+        /// One chunk at a time, taking the document session's lock per
+        /// chunk, so concurrent saves share it fairly.
         fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
             let mut out = Vec::with_capacity(texts.len());
             for chunk in texts.chunks(CHUNK) {
-                let mut model = self.0.lock().unwrap();
+                let mut model = self.documents.lock().unwrap();
                 out.extend(model.embed(chunk, Some(CHUNK))?);
             }
             Ok(out)
         }
 
         fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
-            let mut model = self.0.lock().unwrap();
+            let mut model = self.queries.lock().unwrap();
             let mut v = model.embed([format!("{QUERY_INSTRUCTION}{query}")], Some(1))?;
             v.pop()
                 .ok_or_else(|| anyhow::anyhow!("the model returned no vector"))
@@ -756,6 +949,33 @@ mod tests {
             "{:?}",
             r.hits.iter().map(|h| h.similarity).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_word_in_the_subject_or_headline_is_never_dropped() {
+        // The same off-topic story, but the agent labelled the note with the
+        // query word: the label says what the note is about, so the floor
+        // keeps it, and a word found only in the label is searched at all.
+        let conn = ledger();
+        let story = "alpha bravo charlie delta echo foxtrot golf hotel india juliet              kilo lima mike november oscar papa quebec romeo sierra tango";
+        let by_subject = note(&conn, story, None);
+        let by_headline = note(&conn, story, None);
+        conn.execute(
+            "UPDATE insights SET subject = 'shopstream.architecture' WHERE id = ?1",
+            [by_subject],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE insights SET headline = 'Architecture is a modular monolith' WHERE id = ?1",
+            [by_headline],
+        )
+        .unwrap();
+        let sem = embedded(&conn);
+        let r = ask(&conn, &sem, "architecture");
+        let ids: Vec<i64> = r.hits.iter().map(|h| h.id).collect();
+        assert!(ids.contains(&by_subject), "{ids:?}");
+        assert!(ids.contains(&by_headline), "{ids:?}");
+        assert!(r.hits.iter().all(|h| h.labelled && h.matched == 1));
     }
 
     #[test]
