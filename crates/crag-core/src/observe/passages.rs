@@ -17,7 +17,7 @@ use super::{folder_key, Observation, Seen};
 use crate::recall::embed::{decode, encode, Semantic};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// A passage grows by whole turns until it would pass this many characters;
 /// a turn longer than this alone is cut into pieces of about this size.
@@ -26,14 +26,28 @@ pub const PASSAGE_CHARS: usize = 600;
 /// Candidates each list gives the ranking: word matches and nearest by meaning.
 const POOL: usize = 200;
 
-/// The ranking's weights, the ones recall ranks notes with
-/// ([`crate::recall::embed`]): found by words, found by meaning, cosine, age
-/// in days (log), in a project the caller stands in.
-const W_IN_WORDS: f64 = 0.903;
-const W_IN_NEAR: f64 = 0.904;
-const W_COSINE: f64 = 2.686 + 2.475;
+/// The ranking's weights: cosine to the query, the passage's word-match
+/// score (BM25, scaled so the best candidate's is 1), its closeness to the
+/// notes recall ranked first, age in days (log), and being in a project the
+/// caller stands in. Age and project are recall's weights for notes
+/// ([`crate::recall::embed`]); the first three were chosen on LoCoMo
+/// (`study/evals/rank_lab.py`, evidence turns found among the passages, no
+/// LLM): against a word hit counted as yes or no, the share of evidence in
+/// the top 10 went from 70.8% to 81.8%, and of multi-hop evidence in the top
+/// 30 from 70.5% to 75.7%. The notes carry what a question's words leave
+/// out (a name, a date, the event a later turn refers to), so a passage
+/// close to them is found when the question alone does not reach it.
+const W_COSINE: f64 = 5.161;
+const W_WORDS: f64 = 0.15 * W_COSINE;
+const W_NOTES: f64 = 0.5 * W_COSINE;
 const W_LOG_AGE_DAYS: f64 = -0.975;
 const W_HERE: f64 = 1.728;
+
+/// How many of the notes recall ranked first lead to passages.
+pub const LEADING_NOTES: usize = 3;
+
+/// Passages each leading note adds to the candidates, nearest first.
+const PER_NOTE: usize = 50;
 
 /// One passage as recall returns it.
 #[derive(Debug, Clone, PartialEq)]
@@ -269,12 +283,14 @@ pub fn load(conn: &Connection, sem: &Semantic) -> Result<usize> {
     Ok(n)
 }
 
-/// The passages that best answer `query`, best first: word matches and the
-/// nearest by meaning, scored with recall's weights, a passage of one of
-/// `here` (the caller's projects) ranked up, never only those.
+/// The passages that best answer `query`, best first: word matches, the
+/// nearest by meaning, and the nearest to `notes` (the vectors of the notes
+/// recall ranked first for it), a passage of one of `here` (the caller's
+/// projects) ranked up, never only those.
 pub fn recall(
     conn: &Connection,
     meaning: Option<(&Semantic, &[f32])>,
+    notes: &[Vec<f32>],
     query: &str,
     here: &[String],
     limit: usize,
@@ -287,26 +303,37 @@ pub fn recall(
         .filter(|w| w.chars().count() >= 3)
         .map(|w| format!("\"{}\"", w.replace('"', "")))
         .collect();
-    let mut in_words: HashSet<i64> = HashSet::new();
+    // Word-match score by passage, BM25 (SQLite gives it negated), scaled
+    // so the best is 1.
+    let mut in_words: HashMap<i64, f64> = HashMap::new();
     if !terms.is_empty() {
         let mut stmt = conn.prepare(
-            "SELECT rowid FROM passages_fts WHERE passages_fts MATCH ?1 ORDER BY bm25(passages_fts) LIMIT ?2",
+            "SELECT rowid, -bm25(passages_fts) FROM passages_fts WHERE passages_fts MATCH ?1 ORDER BY bm25(passages_fts) LIMIT ?2",
         )?;
-        for id in stmt.query_map(params![terms.join(" OR "), POOL as i64], |r| {
-            r.get::<_, i64>(0)
+        for row in stmt.query_map(params![terms.join(" OR "), POOL as i64], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
         })? {
-            in_words.insert(id?);
+            let (id, s) = row?;
+            in_words.insert(id, s);
+        }
+        let best = in_words.values().copied().fold(0.0_f64, f64::max);
+        if best > 0.0 {
+            in_words
+                .values_mut()
+                .for_each(|s| *s = (*s / best).max(0.0));
         }
     }
-    let near: HashMap<i64, f32> = match meaning {
-        Some((sem, qv)) => sem.nearest_passages(qv, POOL).into_iter().collect(),
-        None => HashMap::new(),
-    };
-    let mut ids: Vec<i64> = in_words
-        .iter()
-        .copied()
-        .chain(near.keys().copied())
-        .collect();
+    let mut ids: Vec<i64> = in_words.keys().copied().collect();
+    if let Some((sem, qv)) = meaning {
+        ids.extend(sem.nearest_passages(qv, POOL).into_iter().map(|(id, _)| id));
+        for v in notes {
+            ids.extend(
+                sem.nearest_passages(v, PER_NOTE)
+                    .into_iter()
+                    .map(|(id, _)| id),
+            );
+        }
+    }
     ids.sort_unstable();
     ids.dedup();
     // A passage of the caller's projects is a candidate whatever the global
@@ -356,11 +383,19 @@ pub fn recall(
         let cosine = meaning
             .and_then(|(sem, qv)| sem.passage_similarity(qv, id))
             .unwrap_or(0.0);
+        let by_notes = meaning
+            .map(|(sem, _)| {
+                notes
+                    .iter()
+                    .filter_map(|v| sem.passage_similarity(v, id))
+                    .fold(0.0_f32, f32::max)
+            })
+            .unwrap_or(0.0);
         let days = crate::clock::unix_seconds(&last_at)
             .map_or(365.0, |t| ((now - t).max(0) as f64) / 86_400.0);
         let p = project.as_deref().unwrap_or("");
-        let score = W_IN_WORDS * f64::from(u8::from(in_words.contains(&id)))
-            + W_IN_NEAR * f64::from(u8::from(near.contains_key(&id)))
+        let score = W_WORDS * in_words.get(&id).copied().unwrap_or(0.0)
+            + W_NOTES * f64::from(by_notes)
             + W_COSINE * f64::from(cosine)
             + W_LOG_AGE_DAYS * days.ln_1p()
             + W_HERE * f64::from(u8::from(!p.is_empty() && here.iter().any(|h| h == p)));
@@ -443,7 +478,7 @@ mod tests {
             &said("D:/w", "s1", Seen::Message, "the venue is the old mill"),
         )
         .unwrap();
-        let found = recall(&conn, None, "where is the venue", &[], 5).unwrap();
+        let found = recall(&conn, None, &[], "where is the venue", &[], 5).unwrap();
         assert_eq!(found.len(), 1);
         assert!(found[0].text.contains("old mill"));
     }

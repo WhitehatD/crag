@@ -1499,9 +1499,19 @@ fn search(
     let said: Vec<serde_json::Value> = if body.notes_only {
         Vec::new()
     } else {
+        // The notes ranked first lead to the passages near them.
+        let leading: Vec<Vec<f32>> = meaning
+            .map(|(sem, _)| {
+                hits.iter()
+                    .filter_map(|h| sem.note_vector(h.id))
+                    .take(crag_core::observe::passages::LEADING_NOTES)
+                    .collect()
+            })
+            .unwrap_or_default();
         crag_core::observe::passages::recall(
             store.conn(),
             meaning,
+            &leading,
             query,
             scope.projects(),
             body.said.unwrap_or(PASSAGES).min(PASSAGES_MAX),
