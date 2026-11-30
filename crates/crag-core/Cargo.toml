@@ -27,9 +27,10 @@ ureq.workspace = true
 url.workspace = true
 time.workspace = true
 fastembed = { workspace = true, optional = true }
+ort = { workspace = true, optional = true }
 
 [features]
 default = ["embed"]
 # Recall ranks by meaning as well as by words: a local embedding model joins
 # the full-text index. Without it recall is full-text only and says so.
-embed = ["dep:fastembed"]
+embed = ["dep:fastembed", "dep:ort"]

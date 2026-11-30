@@ -208,6 +208,11 @@ impl Semantic {
         all
     }
 
+    /// The vector held for note `source_id`, if any.
+    pub fn note_vector(&self, source_id: i64) -> Option<Vec<f32>> {
+        self.vectors.read().unwrap().get(&source_id).cloned()
+    }
+
     pub fn passage_similarity(&self, query: &[f32], id: i64) -> Option<f32> {
         self.passages
             .read()
@@ -740,8 +745,27 @@ mod bge {
         documents: Mutex<fastembed::TextEmbedding>,
     }
 
+    /// The threads every embedding session in the process shares. fastembed
+    /// gives each session one thread per logical core, spinning while idle:
+    /// 64 on a 32-core laptop for crag's two sessions, enough that sixteen
+    /// benchmark daemons slowed the operator's own daemon tenfold (a recall
+    /// of 0.8 s took 4 to 13 s). A query is a few dozen tokens; four threads
+    /// embed it as fast, and wait without spinning.
+    const THREADS: usize = 4;
+
     impl Bge {
         pub fn load(cache_dir: &std::path::Path) -> Result<Self> {
+            // One pool for the process, set before any session exists; the
+            // sessions then run on it instead of making their own.
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS));
+            ort::init()
+                .with_global_thread_pool(
+                    ort::environment::GlobalThreadPoolOptions::default()
+                        .with_intra_threads(threads)?
+                        .with_inter_threads(1)?
+                        .with_spin_control(false)?,
+                )
+                .commit()?;
             let session = || {
                 fastembed::TextEmbedding::try_new(
                     fastembed::TextInitOptions::new(fastembed::EmbeddingModel::BGESmallENV15)

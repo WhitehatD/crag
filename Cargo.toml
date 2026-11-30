@@ -51,6 +51,9 @@ fastembed = { version = "=5.7.0", default-features = false, features = [
     "hf-hub-rustls-tls",
     "ort-download-binaries",
 ] }
+# The ONNX Runtime fastembed runs on, named only to size its thread pool
+# (`recall::embed::Bge::load`); the version fastembed pins.
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std"] }
 
 [profile.release]
 # A device-resident binary is downloaded once and started thousands of times:
