@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 222" width="760" height="222" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Needed note among the 20 each memory returned: crag 41.3%, ai-memory 33.0%, Vector search 24.3%, Zep 22.6%, Mem0 21.5%">
+<defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="#0e7490"/><stop offset="1" stop-color="#22d3ee"/></linearGradient></defs>
+<text x="134" y="28.0" font-size="15" text-anchor="end" font-weight="650" fill="#0b0b0f">crag</text>
+<rect x="150" y="8" width="380.0" height="30" rx="6" fill="url(#g)"/>
+<text x="542.0" y="28.0" font-size="15" font-weight="700" fill="#0b0b0f">41.3%</text>
+<text x="598.0" y="28.0" font-size="12.5" fill="#0e7490">no LLM</text>
+<text x="134" y="72.0" font-size="15" text-anchor="end" font-weight="450" fill="#6b6b76">ai-memory</text>
+<rect x="150" y="52" width="303.6" height="30" rx="6" fill="#e4e4e9"/>
+<text x="465.6" y="72.0" font-size="15" font-weight="500" fill="#6b6b76">33.0%</text>
+<text x="521.6" y="72.0" font-size="12.5" fill="#9a9aa4">no LLM</text>
+<text x="134" y="116.0" font-size="15" text-anchor="end" font-weight="450" fill="#6b6b76">Vector search</text>
+<rect x="150" y="96" width="223.6" height="30" rx="6" fill="#e4e4e9"/>
+<text x="385.6" y="116.0" font-size="15" font-weight="500" fill="#6b6b76">24.3%</text>
+<text x="441.6" y="116.0" font-size="12.5" fill="#9a9aa4">no LLM</text>
+<text x="134" y="160.0" font-size="15" text-anchor="end" font-weight="450" fill="#6b6b76">Zep</text>
+<rect x="150" y="140" width="207.9" height="30" rx="6" fill="#e4e4e9"/>
+<text x="369.9" y="160.0" font-size="15" font-weight="500" fill="#6b6b76">22.6%</text>
+<text x="425.9" y="160.0" font-size="12.5" fill="#9a9aa4">27,000 LLM calls</text>
+<text x="134" y="204.0" font-size="15" text-anchor="end" font-weight="450" fill="#6b6b76">Mem0</text>
+<rect x="150" y="184" width="197.8" height="30" rx="6" fill="#e4e4e9"/>
+<text x="359.8" y="204.0" font-size="15" font-weight="500" fill="#6b6b76">21.5%</text>
+<text x="415.8" y="204.0" font-size="12.5" fill="#9a9aa4">4,500 LLM calls</text>
+</svg>
