@@ -59,6 +59,46 @@
       "records_session": true,
       "save_and_recall": true,
       "short": "Gemini"
+    },
+    {
+      "id": "kiro",
+      "instructions": true,
+      "name": "Kiro",
+      "notes_after_tool": true,
+      "notes_with_prompt": true,
+      "records_session": true,
+      "save_and_recall": true,
+      "short": "Kiro"
+    },
+    {
+      "id": "devin",
+      "instructions": true,
+      "name": "Devin (Windsurf)",
+      "notes_after_tool": true,
+      "notes_with_prompt": true,
+      "records_session": true,
+      "save_and_recall": true,
+      "short": "Devin"
+    },
+    {
+      "id": "qwen-code",
+      "instructions": true,
+      "name": "Qwen Code",
+      "notes_after_tool": true,
+      "notes_with_prompt": true,
+      "records_session": true,
+      "save_and_recall": true,
+      "short": "Qwen"
+    },
+    {
+      "id": "factory-droid",
+      "instructions": true,
+      "name": "Factory Droid",
+      "notes_after_tool": true,
+      "notes_with_prompt": true,
+      "records_session": true,
+      "save_and_recall": true,
+      "short": "Droid"
     }
   ],
   "version": "1.0.0-alpha.1"

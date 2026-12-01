@@ -37,6 +37,12 @@ pub fn path_for(h: Harness, home: &Path) -> Option<PathBuf> {
         "codex" => ".codex/AGENTS.md",
         "gemini-cli" => ".gemini/GEMINI.md",
         "copilot" => ".copilot/copilot-instructions.md",
+        // A steering file without front matter is always included.
+        "kiro" => ".kiro/steering/crag.md",
+        "devin" => ".devin/global_rules.md",
+        "qwen-code" => ".qwen/QWEN.md",
+        // Droid reads AGENTS.md from its personal dirs, ~/.factory first.
+        "factory-droid" => ".factory/AGENTS.md",
         _ => return None,
     };
     Some(home.join(rel))

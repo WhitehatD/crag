@@ -42,6 +42,9 @@ pub enum Shape {
     Matcher,
     /// `{"eventName": [{"command": …}]}`
     Flat,
+    /// Kiro CLI's own hook file, which crag owns whole:
+    /// `{"version":"v1","hooks":[{"name","trigger","matcher"?,"action":{"type":"command","command"},"timeout","enabled"}]}`
+    Kiro,
 }
 
 /// How a harness's MCP registration file is serialized. Not implied by the
@@ -208,6 +211,18 @@ pub struct Dialect {
     /// honest declaration for the harness that has no distinguishing field.
     /// Exactly one harness may declare that, and it becomes the fallback.
     pub detect_by: &'static [&'static str],
+    /// Environment variables whose PRESENCE identifies this harness, checked
+    /// before any payload field: for a harness that runs another product's
+    /// hook file and whose payload carries no field of its own.
+    pub detect_env: &'static [&'static str],
+    /// Payload fields this harness does not send but puts in the hook's
+    /// environment instead: `(field, variable)`. The variable's value stands
+    /// in for the field when the payload lacks it.
+    pub env_fields: &'static [(&'static str, &'static str)],
+    /// The `matcher` written on a tool moment's entry, `None` for none. An
+    /// omitted matcher matches every tool; `*` is not a valid regex in a
+    /// harness that reads matchers as regular expressions.
+    pub tool_matcher: Option<&'static str>,
 }
 
 /// Which product.
@@ -219,16 +234,24 @@ pub enum Harness {
     GrokBuild,
     Copilot,
     GeminiCli,
+    Kiro,
+    Devin,
+    QwenCode,
+    FactoryDroid,
 }
 
 impl Harness {
-    pub const ALL: [Harness; 6] = [
+    pub const ALL: [Harness; 10] = [
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::Cursor,
         Harness::GrokBuild,
         Harness::Copilot,
         Harness::GeminiCli,
+        Harness::Kiro,
+        Harness::Devin,
+        Harness::QwenCode,
+        Harness::FactoryDroid,
     ];
 
     /// THE declaration. Everything harness-specific in crag is here or is a
@@ -282,6 +305,9 @@ impl Harness {
                 // The fallback: recognised by having none of the others'
                 // distinguishing fields, never by a field of its own.
                 detect_by: &[],
+                detect_env: &[],
+                env_fields: &[],
+                tool_matcher: Some("*"),
             },
             Harness::Codex => Dialect {
                 name: "codex",
@@ -344,6 +370,9 @@ impl Harness {
                 response_at: &["tool_response"],
                 start_source_at: &["source"],
                 detect_by: &["turn_id"],
+                detect_env: &[],
+                env_fields: &[],
+                tool_matcher: Some("*"),
             },
             Harness::Cursor => Dialect {
                 name: "cursor",
@@ -396,6 +425,9 @@ impl Harness {
                 response_at: &[],
                 start_source_at: &[],
                 detect_by: &["workspace_roots", "conversation_id"],
+                detect_env: &[],
+                env_fields: &[],
+                tool_matcher: Some("*"),
             },
             // Pinned from xai-org/grok-build's own source (crates/codegen/
             // xai-grok-hooks: event.rs, runner/, discovery.rs), read
@@ -447,6 +479,9 @@ impl Harness {
                 // Claude Code sends `hook_event_name`; only Grok sends the
                 // camelCase one, carrying its own snake_case event name.
                 detect_by: &["hookEventName"],
+                detect_env: &[],
+                env_fields: &[],
+                tool_matcher: Some("*"),
             },
             // docs.github.com/en/copilot/reference/hooks-configuration, read
             // 2026-10-18. Every `*.json` in ~/.copilot/hooks/ is loaded, with
@@ -493,6 +528,9 @@ impl Harness {
                 response_at: &[],
                 start_source_at: &[],
                 detect_by: &["toolArgs"],
+                detect_env: &[],
+                env_fields: &[],
+                tool_matcher: Some("*"),
             },
             // google-gemini/gemini-cli's source (packages/core/src/hooks/),
             // read 2026-10-18. Hooks are on by default
@@ -537,6 +575,195 @@ impl Harness {
                 response_at: &["tool_response"],
                 start_source_at: &[],
                 detect_by: &[],
+                detect_env: &[],
+                env_fields: &[],
+                tool_matcher: Some("*"),
+            },
+            // kiro.dev/docs/hooks, /docs/hooks/types, /docs/hooks/actions,
+            // /docs/cli/v3/hooks-migration, /docs/mcp/configuration,
+            // /docs/steering, read 2026-12-01. Kiro CLI 3.x loads every
+            // `~/.kiro/hooks/*.json`; crag owns `crag.json` there. On exit 0
+            // a command's stdout is added to the agent's context (capped at
+            // 3,000 characters). The prompt rides in USER_PROMPT; the
+            // payload's own `prompt` field is not documented for V3.
+            Harness::Kiro => Dialect {
+                name: "kiro",
+                display: "Kiro",
+                short: "Kiro",
+                marker_dir: ".kiro",
+                config: ".kiro/hooks/crag.json",
+                mcp_config: Some(".kiro/settings/mcp.json"),
+                mcp_format: McpFormat::Json,
+                mcp_key: &["mcpServers", "crag"],
+                mcp_type: None,
+                shape: Shape::Kiro,
+                event_keys: [Some("UserPromptSubmit"), Some("PostToolUse"), None, None],
+                reply_at_prompt: Reply::Text,
+                reply_after_tool: Reply::Text,
+                prompt_context: true,
+                tool_context: true,
+                timeouts: [8, 5, 3, 3],
+                timeout_ms: false,
+                named_in_command: true,
+                failure_key: None,
+                failed_at: &[],
+                session_id_at: &["session_id"],
+                cwd_at: &["cwd"],
+                touched_at: &["tool_input.file_path", "tool_input.path"],
+                prompt_at: &["prompt"],
+                reply_at: &[],
+                tool_at: &["tool_name", "hook_event_name"],
+                project_at: &["tool_input.project"],
+                command_at: &["tool_input.command"],
+                arguments_at: &["tool_input"],
+                response_at: &["tool_response"],
+                start_source_at: &[],
+                detect_by: &[],
+                detect_env: &[],
+                env_fields: &[("prompt", "USER_PROMPT")],
+                tool_matcher: Some("*"),
+            },
+            // Devin Desktop (formerly Windsurf) and Devin CLI share one
+            // format (docs.devin.ai/cli/extensibility/hooks/overview.md,
+            // lifecycle-hooks.md, mcp/configuration.md; docs.devin.ai/desktop/
+            // cascade/hooks, read 2026-12-01). "Hooks from .claude/ paths are
+            // loaded when read_config_from.claude is enabled (the default)",
+            // so crag's hooks for Devin ARE Claude Code's, in
+            // ~/.claude/settings.json, entry for entry: installing either
+            // writes the same file. The payload has no `cwd`; Devin sets
+            // DEVIN_PROJECT_DIR to the project root, which also says which
+            // product is speaking.
+            Harness::Devin => Dialect {
+                name: "devin",
+                display: "Devin (Windsurf)",
+                short: "Devin",
+                marker_dir: "{config}/devin",
+                config: ".claude/settings.json",
+                mcp_config: Some("{config}/devin/mcp_config.json"),
+                mcp_format: McpFormat::Json,
+                mcp_key: &["mcpServers", "crag"],
+                mcp_type: None,
+                shape: Shape::Matcher,
+                event_keys: [
+                    Some("UserPromptSubmit"),
+                    Some("PostToolUse"),
+                    Some("PreToolUse"),
+                    Some("Stop"),
+                ],
+                reply_at_prompt: Reply::HookSpecificOutput,
+                reply_after_tool: Reply::HookSpecificOutput,
+                prompt_context: true,
+                tool_context: true,
+                timeouts: [8, 5, 3, 3],
+                timeout_ms: false,
+                named_in_command: false,
+                // The same entries as Claude Code's, including its failure
+                // key, so installing one never strips the other's.
+                failure_key: Some("PostToolUseFailure"),
+                failed_at: &["tool_response.error"],
+                session_id_at: &["session_id"],
+                cwd_at: &["cwd"],
+                touched_at: &["tool_input.file_path", "tool_input.path"],
+                prompt_at: &["prompt"],
+                reply_at: &["last_assistant_message"],
+                tool_at: &["tool_name", "hook_event_name"],
+                project_at: &["tool_input.project"],
+                command_at: &["tool_input.command"],
+                arguments_at: &["tool_input"],
+                response_at: &["tool_response"],
+                start_source_at: &[],
+                detect_by: &[],
+                detect_env: &["DEVIN_PROJECT_DIR"],
+                env_fields: &[("cwd", "DEVIN_PROJECT_DIR")],
+                tool_matcher: Some("*"),
+            },
+            // qwenlm.github.io/qwen-code-docs/en/users/features/hooks,
+            // configuration/settings, features/mcp; QwenLM/qwen-code
+            // packages/core/src/config/storage.ts, read 2026-12-01. Claude's
+            // matcher shape under `hooks` in ~/.qwen/settings.json, on by
+            // default. Plain stdout at the prompt reaches the model; after a
+            // tool only `hookSpecificOutput.additionalContext` does.
+            Harness::QwenCode => Dialect {
+                name: "qwen-code",
+                display: "Qwen Code",
+                short: "Qwen",
+                marker_dir: ".qwen",
+                config: ".qwen/settings.json",
+                mcp_config: Some(".qwen/settings.json"),
+                mcp_format: McpFormat::Json,
+                mcp_key: &["mcpServers", "crag"],
+                mcp_type: None,
+                shape: Shape::Matcher,
+                event_keys: [Some("UserPromptSubmit"), Some("PostToolUse"), None, None],
+                reply_at_prompt: Reply::Text,
+                reply_after_tool: Reply::HookSpecificOutput,
+                prompt_context: true,
+                tool_context: true,
+                timeouts: [8, 5, 3, 3],
+                timeout_ms: false,
+                // Its payload is Claude's plus `timestamp`; named, so a
+                // Claude-shaped payload is never guessed at.
+                named_in_command: true,
+                failure_key: None,
+                failed_at: &[],
+                session_id_at: &["session_id"],
+                cwd_at: &["cwd"],
+                touched_at: &["tool_input.file_path", "tool_input.path"],
+                prompt_at: &["prompt"],
+                reply_at: &[],
+                tool_at: &["tool_name", "hook_event_name"],
+                project_at: &["tool_input.project"],
+                command_at: &["tool_input.command"],
+                arguments_at: &["tool_input"],
+                response_at: &["tool_response"],
+                start_source_at: &[],
+                detect_by: &[],
+                detect_env: &[],
+                env_fields: &[],
+                tool_matcher: Some("*"),
+            },
+            // docs.factory.com/cli/configuration/hooks-guide, /mcp,
+            // /agents-md, read 2026-12-01. The hook map sits under `hooks` in
+            // ~/.factory/settings.json. A matcher is a JS regex, so crag
+            // writes none (an omitted matcher matches every tool). Plain
+            // stdout at the prompt is context; after a tool only
+            // `hookSpecificOutput.additionalContext` reaches the model.
+            Harness::FactoryDroid => Dialect {
+                name: "factory-droid",
+                display: "Factory Droid",
+                short: "Droid",
+                marker_dir: ".factory",
+                config: ".factory/settings.json",
+                mcp_config: Some(".factory/mcp.json"),
+                mcp_format: McpFormat::Json,
+                mcp_key: &["mcpServers", "crag"],
+                mcp_type: Some("stdio"),
+                shape: Shape::Matcher,
+                event_keys: [Some("UserPromptSubmit"), Some("PostToolUse"), None, None],
+                reply_at_prompt: Reply::Text,
+                reply_after_tool: Reply::HookSpecificOutput,
+                prompt_context: true,
+                tool_context: true,
+                timeouts: [8, 5, 3, 3],
+                timeout_ms: false,
+                named_in_command: true,
+                failure_key: None,
+                failed_at: &[],
+                session_id_at: &["session_id"],
+                cwd_at: &["cwd"],
+                touched_at: &["tool_input.file_path", "tool_input.path"],
+                prompt_at: &["prompt"],
+                reply_at: &[],
+                tool_at: &["tool_name", "hook_event_name"],
+                project_at: &["tool_input.project"],
+                command_at: &["tool_input.command"],
+                arguments_at: &["tool_input"],
+                response_at: &["tool_response"],
+                start_source_at: &[],
+                detect_by: &[],
+                detect_env: &[],
+                env_fields: &[],
+                tool_matcher: None,
             },
         }
     }
@@ -549,7 +776,7 @@ impl Harness {
     /// as. A harness named in its own command is never guessed at.
     fn is_fallback(self) -> bool {
         let d = self.dialect();
-        d.detect_by.is_empty() && !d.named_in_command
+        d.detect_by.is_empty() && d.detect_env.is_empty() && !d.named_in_command
     }
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -601,9 +828,17 @@ pub fn catalog() -> Value {
 }
 
 /// Join a forward-slash, home-relative declaration onto a real directory.
+///
+/// A declaration starting `{config}/` is under the per-user config
+/// directory: `~/.config` on macOS and Linux, `~/AppData/Roaming` (APPDATA)
+/// on Windows, for products that follow that split.
 fn join_rel(home: &Path, rel: &str) -> PathBuf {
-    rel.split('/')
-        .fold(home.to_path_buf(), |p, seg| p.join(seg))
+    let (base, rel) = match rel.strip_prefix("{config}/") {
+        Some(rest) if cfg!(windows) => (home.join("AppData").join("Roaming"), rest),
+        Some(rest) => (home.join(".config"), rest),
+        None => (home.to_path_buf(), rel),
+    };
+    rel.split('/').fold(base, |p, seg| p.join(seg))
 }
 
 /// The two moments crag needs, named once.
@@ -757,6 +992,18 @@ fn first(v: &Value, fields: &[&str]) -> Option<String> {
 /// Exactly one harness declares an empty `detect_by` — the fallback, tried
 /// last, for the one payload shape with no distinguishing field of its own.
 pub fn detect_from_payload(v: &Value) -> Harness {
+    detect_with(v, &|k| std::env::var_os(k).is_some())
+}
+
+/// [`detect_from_payload`], reading the environment through `has_env`: a
+/// harness whose declared variable is set wins before any payload field.
+pub fn detect_with(v: &Value, has_env: &dyn Fn(&str) -> bool) -> Harness {
+    if let Some(h) = Harness::ALL
+        .into_iter()
+        .find(|h| h.dialect().detect_env.iter().any(|k| has_env(k)))
+    {
+        return h;
+    }
     Harness::ALL
         .into_iter()
         .find(|h| {
@@ -782,7 +1029,25 @@ pub fn detect_from_payload(v: &Value) -> Harness {
 /// `None`, never an error. A hook that refuses to parse is a hook that breaks
 /// the session it was supposed to help.
 pub fn normalize(harness: Harness, v: &Value) -> Incoming {
+    normalize_with(harness, v, &|k| std::env::var(k).ok())
+}
+
+/// [`normalize`], reading the environment through `env`: a field the harness
+/// puts in a variable instead of the payload ([`Dialect::env_fields`]) is
+/// filled from it when the payload lacks it.
+pub fn normalize_with(harness: Harness, v: &Value, env: &dyn Fn(&str) -> Option<String>) -> Incoming {
     let d = harness.dialect();
+    let mut v = v.clone();
+    if let Some(obj) = v.as_object_mut() {
+        for (field, var) in d.env_fields {
+            if !obj.contains_key(*field) {
+                if let Some(value) = env(var).filter(|s| !s.is_empty()) {
+                    obj.insert(field.to_string(), Value::String(value));
+                }
+            }
+        }
+    }
+    let v = &v;
     let decoded = decode_encoded_objects(v, &d);
     let v = &decoded;
     let tool = first(v, d.tool_at);
@@ -1029,10 +1294,30 @@ fn entry_under(harness: Harness, exe: &str, event: Event, key: &str) -> Option<(
         // tool-less moments left them installed and never dispatched.
         Shape::Matcher if event != Event::Prompt => (
             key.to_string(),
-            json!({ "matcher": "*", "hooks": [
-                { "type": "command", "command": command, "timeout": timeout }
-            ] }),
+            match d.tool_matcher {
+                Some(m) => json!({ "matcher": m, "hooks": [
+                    { "type": "command", "command": command, "timeout": timeout }
+                ] }),
+                None => json!({ "hooks": [
+                    { "type": "command", "command": command, "timeout": timeout }
+                ] }),
+            },
         ),
+        Shape::Kiro => {
+            let mut e = json!({
+                "name": format!("crag-{}", event.as_str()),
+                "trigger": key,
+                "action": { "type": "command", "command": command },
+                "timeout": timeout,
+                "enabled": true,
+            });
+            if event != Event::Prompt {
+                if let Some(m) = d.tool_matcher {
+                    e["matcher"] = json!(m);
+                }
+            }
+            (key.to_string(), e)
+        }
         Shape::Matcher => (
             key.to_string(),
             json!({ "hooks": [{ "type": "command", "command": command, "timeout": timeout }] }),
@@ -1094,6 +1379,9 @@ fn crag_command(v: &Value) -> Option<String> {
     if let Some(c) = v.get("command").and_then(Value::as_str) {
         return is_crag_command(c).then(|| c.to_string());
     }
+    if let Some(c) = v.get("action").and_then(|a| a.get("command")).and_then(Value::as_str) {
+        return is_crag_command(c).then(|| c.to_string());
+    }
     v.get("hooks")?
         .as_array()?
         .iter()
@@ -1126,6 +1414,9 @@ pub struct Installed {
 /// files hold permissions, model choices and other tools' hooks, and a
 /// half-understood file is not a file to rewrite.
 pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
+    if harness.dialect().shape == Shape::Kiro {
+        return install_owned(harness, home, exe);
+    }
     let path = harness.config_path(home);
     let mut root: Value = if path.exists() {
         let raw = std::fs::read_to_string(&path)?;
@@ -1150,7 +1441,7 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
         // for.
         match harness.dialect().shape {
             Shape::Flat => json!({ "version": 1 }),
-            Shape::Matcher => json!({}),
+            Shape::Matcher | Shape::Kiro => json!({}),
         }
     };
 
@@ -1234,6 +1525,36 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
         events,
         replaced,
     })
+}
+
+/// A hook file crag owns whole (Kiro's `~/.kiro/hooks/crag.json`): written
+/// fresh each install, so there is nothing of anyone else's to keep.
+fn install_owned(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
+    let path = harness.config_path(home);
+    let replaced = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("hooks").and_then(Value::as_array).map(|a| a.len()))
+        .unwrap_or(0);
+    let mut hooks = Vec::new();
+    let mut events = Vec::new();
+    for event in Event::ALL {
+        let entries = entries_for(harness, exe, event);
+        if !entries.is_empty() {
+            events.push(event);
+        }
+        hooks.extend(entries.into_iter().map(|(_, e)| e));
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("crag-tmp");
+    std::fs::write(
+        &tmp,
+        serde_json::to_string_pretty(&json!({ "version": "v1", "hooks": hooks }))? + "\n",
+    )?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(Installed { path, events, replaced })
 }
 
 /// Register crag as an MCP server, if this harness has an established shape
@@ -1500,6 +1821,14 @@ pub fn snippet(harness: Harness, home: &Path, exe: &str, daemon_url: &str) -> St
     if d.shape == Shape::Flat {
         root["version"] = json!(1);
     }
+    if d.shape == Shape::Kiro {
+        let list: Vec<Value> = Event::ALL
+            .into_iter()
+            .flat_map(|e| entries_for(harness, exe, e))
+            .map(|(_, e)| e)
+            .collect();
+        root = json!({ "version": "v1", "hooks": list });
+    }
     let mut out = format!(
         "{}\n{}\n",
         harness.config_path(home).display(),
@@ -1533,6 +1862,16 @@ pub fn uninstall(harness: Harness, home: &Path) -> Result<usize> {
     if !path.exists() {
         return Ok(0);
     }
+    if harness.dialect().shape == Shape::Kiro {
+        // crag's own file: removing it removes exactly crag's hooks.
+        let n = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.get("hooks").and_then(Value::as_array).map(|a| a.len()))
+            .unwrap_or(0);
+        std::fs::remove_file(&path)?;
+        return Ok(n);
+    }
     let raw = std::fs::read_to_string(&path)?;
     let mut root: Value = serde_json::from_str(&raw)?;
     let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
@@ -1555,6 +1894,116 @@ pub fn uninstall(harness: Harness, home: &Path) -> Result<usize> {
         std::fs::rename(&tmp, &path)?;
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod new_agent_tests {
+    use super::*;
+
+    fn tmphome(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("crag-agents-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn kiro_gets_its_own_hook_file_in_its_v1_shape_and_loses_it_on_uninstall() {
+        let home = tmphome("kiro");
+        let i = install(Harness::Kiro, &home, "/bin/crag").unwrap();
+        assert_eq!(i.path, home.join(".kiro").join("hooks").join("crag.json"));
+        assert_eq!(i.events, vec![Event::Prompt, Event::PostTool]);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&i.path).unwrap()).unwrap();
+        assert_eq!(v["version"], "v1");
+        let hooks = v["hooks"].as_array().unwrap();
+        assert_eq!(hooks.len(), 2);
+        assert_eq!(hooks[0]["trigger"], "UserPromptSubmit");
+        assert_eq!(hooks[0]["action"]["type"], "command");
+        assert_eq!(hooks[0]["action"]["command"], "/bin/crag hook prompt --harness kiro");
+        assert!(hooks[0].get("matcher").is_none(), "a prompt has no tool to match");
+        assert_eq!(hooks[1]["trigger"], "PostToolUse");
+        assert_eq!(hooks[1]["matcher"], "*");
+        // Installing again leaves exactly crag's two, never four.
+        install(Harness::Kiro, &home, "/bin/crag").unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&i.path).unwrap()).unwrap();
+        assert_eq!(v["hooks"].as_array().unwrap().len(), 2);
+        assert_eq!(uninstall(Harness::Kiro, &home).unwrap(), 2);
+        assert!(!i.path.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn kiro_reads_the_prompt_from_user_prompt_when_the_payload_lacks_it() {
+        let v = json!({ "hook_event_name": "UserPromptSubmit", "session_id": "k1", "cwd": "/repo" });
+        let env = |k: &str| (k == "USER_PROMPT").then(|| "where is the deploy script".to_string());
+        let got = normalize_with(Harness::Kiro, &v, &env);
+        assert_eq!(got.prompt.as_deref(), Some("where is the deploy script"));
+        assert_eq!(got.cwd, Some(PathBuf::from("/repo")));
+        // A prompt the payload does carry wins over the variable.
+        let v = json!({ "session_id": "k1", "cwd": "/repo", "prompt": "from payload" });
+        assert_eq!(normalize_with(Harness::Kiro, &v, &env).prompt.as_deref(), Some("from payload"));
+    }
+
+    #[test]
+    fn devin_is_told_from_claude_code_by_its_project_dir_and_gets_its_cwd_from_it() {
+        let v = json!({ "session_id": "d1", "prompt_id": "p1", "hook_event_name": "UserPromptSubmit",
+                        "prompt": "hi" });
+        let devin = |k: &str| k == "DEVIN_PROJECT_DIR";
+        assert_eq!(detect_with(&v, &devin), Harness::Devin);
+        assert_eq!(detect_with(&v, &|_| false), Harness::ClaudeCode);
+        let env = |k: &str| (k == "DEVIN_PROJECT_DIR").then(|| "/work/app".to_string());
+        assert_eq!(normalize_with(Harness::Devin, &v, &env).cwd, Some(PathBuf::from("/work/app")));
+    }
+
+    #[test]
+    fn devin_and_claude_code_share_one_hook_file_and_installing_both_leaves_one_entry_each() {
+        let home = tmphome("devin-claude");
+        install(Harness::ClaudeCode, &home, "/bin/crag").unwrap();
+        install(Harness::Devin, &home, "/bin/crag").unwrap();
+        let v: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".claude").join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        for key in ["UserPromptSubmit", "PostToolUse", "PreToolUse", "Stop", "PostToolUseFailure"] {
+            assert_eq!(v["hooks"][key].as_array().unwrap().len(), 1, "{key}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn devin_lives_under_the_per_user_config_dir() {
+        let home = Path::new("/h");
+        let base = if cfg!(windows) { home.join("AppData").join("Roaming") } else { home.join(".config") };
+        assert_eq!(
+            Harness::Devin.mcp_config_path(home).unwrap(),
+            base.join("devin").join("mcp_config.json")
+        );
+    }
+
+    #[test]
+    fn droid_writes_no_matcher_and_qwen_and_droid_name_themselves() {
+        let home = tmphome("droid-qwen");
+        install(Harness::FactoryDroid, &home, "/bin/crag").unwrap();
+        let v: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".factory").join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(v["hooks"]["PostToolUse"][0].get("matcher").is_none(), "{v}");
+        assert_eq!(
+            v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+            "/bin/crag hook prompt --harness factory-droid"
+        );
+        install(Harness::QwenCode, &home, "/bin/crag").unwrap();
+        let q: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".qwen").join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            q["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+            "/bin/crag hook post-tool --harness qwen-code"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
 
 #[cfg(test)]
@@ -1626,8 +2075,13 @@ mod tests {
             let under_marker =
                 d.config.starts_with(&format!("{}/", d.marker_dir)) || d.config == d.marker_dir;
             let beside_marker = d.mcp_config.is_some_and(|m| !m.contains('/'));
+            // A product that runs another's hook file (Devin runs Claude
+            // Code's) declares that file as its config; its own marker still
+            // holds its MCP registration.
+            let borrowed = d.detect_env.len() > 0
+                && d.mcp_config.is_some_and(|m| m.starts_with(&format!("{}/", d.marker_dir)));
             assert!(
-                under_marker || beside_marker,
+                under_marker || beside_marker || borrowed,
                 "{}: config is unrelated to marker",
                 d.name
             );
@@ -1640,7 +2094,7 @@ mod tests {
         // crag no longer has, beside another tool's hook under the same key.
         // Installing again removes crag's, keeps the other tool's, and drops
         // a key left with nothing under it.
-        for h in Harness::ALL {
+        for h in Harness::ALL.into_iter().filter(|h| h.dialect().shape != Shape::Kiro) {
             let home = tmphome(&format!("retired-moments-{}", h.name()));
             let cfg = h.config_path(&home);
             std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
@@ -1651,6 +2105,7 @@ mod tests {
             let entry = |command: &str| match h.dialect().shape {
                 Shape::Matcher => json!({ "hooks": [{ "type": "command", "command": command }] }),
                 Shape::Flat => json!({ "command": command }),
+                Shape::Kiro => unreachable!(),
             };
             std::fs::write(
                 &cfg,
@@ -1715,6 +2170,13 @@ mod tests {
                             | Harness::Copilot
                             | Harness::GeminiCli
                             | Harness::GrokBuild
+                            // Pre-tool and turn-end are in their docs, but
+                            // no payload carries the last answer and a
+                            // pre-tool reply reaching the model is not
+                            // verified: declared when it is.
+                            | Harness::Kiro
+                            | Harness::QwenCode
+                            | Harness::FactoryDroid
                     );
                 assert!(
                     e.key_for(h).is_some() || deliberate,
@@ -1922,7 +2384,7 @@ mod tests {
         for h in Harness::ALL {
             let d = h.dialect();
             assert!(
-                !d.detect_by.is_empty() || d.named_in_command || h.is_fallback(),
+                !d.detect_by.is_empty() || !d.detect_env.is_empty() || d.named_in_command || h.is_fallback(),
                 "{}: no way to be told apart",
                 d.name
             );
@@ -2227,10 +2689,23 @@ mod tests {
                     .unwrap();
             for e in Event::ALL {
                 let Some(key) = e.key_for(h) else { continue };
-                let entry = &v["hooks"][key][0];
+                let kiro_entry;
                 let hook = match h.dialect().shape {
-                    Shape::Matcher => &entry["hooks"][0],
-                    Shape::Flat => entry,
+                    Shape::Matcher => &v["hooks"][key][0]["hooks"][0],
+                    Shape::Flat => &v["hooks"][key][0],
+                    Shape::Kiro => {
+                        let found = v["hooks"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|x| x["trigger"] == key)
+                            .unwrap();
+                        kiro_entry = json!({
+                            "command": found["action"]["command"],
+                            "timeout": found["timeout"],
+                        });
+                        &kiro_entry
+                    }
                 };
                 let named = if h.dialect().named_in_command {
                     format!(" --harness {}", h.name())
