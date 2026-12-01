@@ -555,13 +555,25 @@ fn agents(as_json: bool) -> Result<()> {
         return Ok(());
     }
     let home = home_dir();
-    println!("{:<16} {:<10} {:<8} {:<8} {}", "agent", "here", "prompt", "tool", "save+recall");
-    for (a, h) in c["agents"].as_array().into_iter().flatten().zip(harness::Harness::ALL) {
+    println!(
+        "{:<16} {:<10} {:<8} {:<8} save+recall",
+        "agent", "here", "prompt", "tool"
+    );
+    for (a, h) in c["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .zip(harness::Harness::ALL)
+    {
         let yes = |k: &str| if a[k] == true { "yes" } else { "-" };
         println!(
             "{:<16} {:<10} {:<8} {:<8} {}",
             a["name"].as_str().unwrap_or_default(),
-            if h.is_present(&home) { "installed" } else { "-" },
+            if h.is_present(&home) {
+                "installed"
+            } else {
+                "-"
+            },
             yes("notes_with_prompt"),
             yes("notes_after_tool"),
             yes("save_and_recall"),

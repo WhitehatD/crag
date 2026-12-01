@@ -1035,7 +1035,11 @@ pub fn normalize(harness: Harness, v: &Value) -> Incoming {
 /// [`normalize`], reading the environment through `env`: a field the harness
 /// puts in a variable instead of the payload ([`Dialect::env_fields`]) is
 /// filled from it when the payload lacks it.
-pub fn normalize_with(harness: Harness, v: &Value, env: &dyn Fn(&str) -> Option<String>) -> Incoming {
+pub fn normalize_with(
+    harness: Harness,
+    v: &Value,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Incoming {
     let d = harness.dialect();
     let mut v = v.clone();
     if let Some(obj) = v.as_object_mut() {
@@ -1379,7 +1383,11 @@ fn crag_command(v: &Value) -> Option<String> {
     if let Some(c) = v.get("command").and_then(Value::as_str) {
         return is_crag_command(c).then(|| c.to_string());
     }
-    if let Some(c) = v.get("action").and_then(|a| a.get("command")).and_then(Value::as_str) {
+    if let Some(c) = v
+        .get("action")
+        .and_then(|a| a.get("command"))
+        .and_then(Value::as_str)
+    {
         return is_crag_command(c).then(|| c.to_string());
     }
     v.get("hooks")?
@@ -1554,7 +1562,11 @@ fn install_owned(harness: Harness, home: &Path, exe: &str) -> Result<Installed> 
         serde_json::to_string_pretty(&json!({ "version": "v1", "hooks": hooks }))? + "\n",
     )?;
     std::fs::rename(&tmp, &path)?;
-    Ok(Installed { path, events, replaced })
+    Ok(Installed {
+        path,
+        events,
+        replaced,
+    })
 }
 
 /// Register crag as an MCP server, if this harness has an established shape
@@ -1919,8 +1931,14 @@ mod new_agent_tests {
         assert_eq!(hooks.len(), 2);
         assert_eq!(hooks[0]["trigger"], "UserPromptSubmit");
         assert_eq!(hooks[0]["action"]["type"], "command");
-        assert_eq!(hooks[0]["action"]["command"], "/bin/crag hook prompt --harness kiro");
-        assert!(hooks[0].get("matcher").is_none(), "a prompt has no tool to match");
+        assert_eq!(
+            hooks[0]["action"]["command"],
+            "/bin/crag hook prompt --harness kiro"
+        );
+        assert!(
+            hooks[0].get("matcher").is_none(),
+            "a prompt has no tool to match"
+        );
         assert_eq!(hooks[1]["trigger"], "PostToolUse");
         assert_eq!(hooks[1]["matcher"], "*");
         // Installing again leaves exactly crag's two, never four.
@@ -1934,14 +1952,18 @@ mod new_agent_tests {
 
     #[test]
     fn kiro_reads_the_prompt_from_user_prompt_when_the_payload_lacks_it() {
-        let v = json!({ "hook_event_name": "UserPromptSubmit", "session_id": "k1", "cwd": "/repo" });
+        let v =
+            json!({ "hook_event_name": "UserPromptSubmit", "session_id": "k1", "cwd": "/repo" });
         let env = |k: &str| (k == "USER_PROMPT").then(|| "where is the deploy script".to_string());
         let got = normalize_with(Harness::Kiro, &v, &env);
         assert_eq!(got.prompt.as_deref(), Some("where is the deploy script"));
         assert_eq!(got.cwd, Some(PathBuf::from("/repo")));
         // A prompt the payload does carry wins over the variable.
         let v = json!({ "session_id": "k1", "cwd": "/repo", "prompt": "from payload" });
-        assert_eq!(normalize_with(Harness::Kiro, &v, &env).prompt.as_deref(), Some("from payload"));
+        assert_eq!(
+            normalize_with(Harness::Kiro, &v, &env).prompt.as_deref(),
+            Some("from payload")
+        );
     }
 
     #[test]
@@ -1952,7 +1974,10 @@ mod new_agent_tests {
         assert_eq!(detect_with(&v, &devin), Harness::Devin);
         assert_eq!(detect_with(&v, &|_| false), Harness::ClaudeCode);
         let env = |k: &str| (k == "DEVIN_PROJECT_DIR").then(|| "/work/app".to_string());
-        assert_eq!(normalize_with(Harness::Devin, &v, &env).cwd, Some(PathBuf::from("/work/app")));
+        assert_eq!(
+            normalize_with(Harness::Devin, &v, &env).cwd,
+            Some(PathBuf::from("/work/app"))
+        );
     }
 
     #[test]
@@ -1964,7 +1989,13 @@ mod new_agent_tests {
             &std::fs::read_to_string(home.join(".claude").join("settings.json")).unwrap(),
         )
         .unwrap();
-        for key in ["UserPromptSubmit", "PostToolUse", "PreToolUse", "Stop", "PostToolUseFailure"] {
+        for key in [
+            "UserPromptSubmit",
+            "PostToolUse",
+            "PreToolUse",
+            "Stop",
+            "PostToolUseFailure",
+        ] {
             assert_eq!(v["hooks"][key].as_array().unwrap().len(), 1, "{key}");
         }
         let _ = std::fs::remove_dir_all(&home);
@@ -1973,7 +2004,11 @@ mod new_agent_tests {
     #[test]
     fn devin_lives_under_the_per_user_config_dir() {
         let home = Path::new("/h");
-        let base = if cfg!(windows) { home.join("AppData").join("Roaming") } else { home.join(".config") };
+        let base = if cfg!(windows) {
+            home.join("AppData").join("Roaming")
+        } else {
+            home.join(".config")
+        };
         assert_eq!(
             Harness::Devin.mcp_config_path(home).unwrap(),
             base.join("devin").join("mcp_config.json")
@@ -2078,8 +2113,9 @@ mod tests {
             // A product that runs another's hook file (Devin runs Claude
             // Code's) declares that file as its config; its own marker still
             // holds its MCP registration.
-            let borrowed = d.detect_env.len() > 0
-                && d.mcp_config.is_some_and(|m| m.starts_with(&format!("{}/", d.marker_dir)));
+            let borrowed = !d.detect_env.is_empty()
+                && d.mcp_config
+                    .is_some_and(|m| m.starts_with(&format!("{}/", d.marker_dir)));
             assert!(
                 under_marker || beside_marker || borrowed,
                 "{}: config is unrelated to marker",
@@ -2094,7 +2130,10 @@ mod tests {
         // crag no longer has, beside another tool's hook under the same key.
         // Installing again removes crag's, keeps the other tool's, and drops
         // a key left with nothing under it.
-        for h in Harness::ALL.into_iter().filter(|h| h.dialect().shape != Shape::Kiro) {
+        for h in Harness::ALL
+            .into_iter()
+            .filter(|h| h.dialect().shape != Shape::Kiro)
+        {
             let home = tmphome(&format!("retired-moments-{}", h.name()));
             let cfg = h.config_path(&home);
             std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
@@ -2384,7 +2423,10 @@ mod tests {
         for h in Harness::ALL {
             let d = h.dialect();
             assert!(
-                !d.detect_by.is_empty() || !d.detect_env.is_empty() || d.named_in_command || h.is_fallback(),
+                !d.detect_by.is_empty()
+                    || !d.detect_env.is_empty()
+                    || d.named_in_command
+                    || h.is_fallback(),
                 "{}: no way to be told apart",
                 d.name
             );

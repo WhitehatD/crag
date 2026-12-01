@@ -129,7 +129,10 @@ impl Drop for Reader<'_> {
 fn raise_open_files() {
     // SAFETY: getrlimit/setrlimit read and write a plain struct we own.
     unsafe {
-        let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        let mut r = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 && r.rlim_cur < r.rlim_max {
             r.rlim_cur = r.rlim_max;
             let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &r);
@@ -187,7 +190,9 @@ impl Registry {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
         if !valid {
-            return Err(format!("{LEDGER_HEADER} {name:?} is not a ledger name: letters, digits, - _ . only"));
+            return Err(format!(
+                "{LEDGER_HEADER} {name:?} is not a ledger name: letters, digits, - _ . only"
+            ));
         }
         let Some(dir) = self.ledgers.clone() else {
             return Err(format!("this daemon serves one ledger; start it with --ledgers DIR to name others with {LEDGER_HEADER}"));
@@ -222,7 +227,11 @@ impl Registry {
     /// Stop serving ledger `name`: its maintenance stops and its file is
     /// released once the calls in flight finish.
     async fn close(&self, name: &str) -> bool {
-        let cell = self.open.lock().unwrap_or_else(|e| e.into_inner()).remove(name);
+        let cell = self
+            .open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
         match cell.and_then(|c| c.get().cloned()) {
             Some(app) => {
                 app.closed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -708,8 +717,10 @@ enum Step {
 async fn maintain_step(app: &App, sem: &Arc<Semantic>) -> Result<Step> {
     let model = sem.model().to_string();
     // What was said, first: a passage without a vector cannot be recalled.
-    let passages =
-        on_ledger(app, |a| crag_core::observe::passages::pending(a.reader()?.conn(), PASSAGE_BATCH)).await?;
+    let passages = on_ledger(app, |a| {
+        crag_core::observe::passages::pending(a.reader()?.conn(), PASSAGE_BATCH)
+    })
+    .await?;
     if !passages.is_empty() {
         let texts: Vec<String> = passages.iter().map(|(_, t)| t.clone()).collect();
         let vectors = embedded(app, texts, false, Priority::Write)
@@ -750,7 +761,10 @@ async fn maintain_step(app: &App, sem: &Arc<Semantic>) -> Result<Step> {
         return Ok(Step::Background);
     }
     // The sentences of notes saved before sentences were recorded.
-    let old = on_ledger(app, |a| crag_core::recall::sentences::pending(a.reader()?.conn(), 2)).await?;
+    let old = on_ledger(app, |a| {
+        crag_core::recall::sentences::pending(a.reader()?.conn(), 2)
+    })
+    .await?;
     if old.is_empty() {
         return Ok(Step::Idle);
     }
@@ -792,7 +806,11 @@ const MAINTAIN_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 /// model is loaded or it fails. Never an error: a save or a recall without a
 /// vector is still a save or a recall.
 async fn vector_for(app: &App, text: String, query: bool) -> Option<Vec<f32>> {
-    let priority = if query { Priority::Query } else { Priority::Write };
+    let priority = if query {
+        Priority::Query
+    } else {
+        Priority::Write
+    };
     embedded(app, vec![text], query, priority).await?.pop()
 }
 
@@ -1473,9 +1491,8 @@ async fn recall(
             .flatten(),
         None => vector_for(&app, query.clone(), true).await,
     };
-    let degraded = (app.semantic.get().is_some() && query_vector.is_none()).then(|| {
-        "the query was not embedded in time; ranked by words alone".to_string()
-    });
+    let degraded = (app.semantic.get().is_some() && query_vector.is_none())
+        .then(|| "the query was not embedded in time; ranked by words alone".to_string());
     if let Some(d) = &degraded {
         eprintln!("crag: recall degraded: {d}");
     }
@@ -2103,7 +2120,8 @@ async fn first_prompt(
         Ok(()) => {
             // Where the last session left off: the newest session record of
             // the projects the prompt stands in, opened, never whole.
-            let handoff = app.reader()
+            let handoff = app
+                .reader()
                 .ok()
                 .and_then(|s| crag_core::recall::latest_handoff(s.conn(), &body.projects).ok())
                 .flatten()
@@ -3561,7 +3579,12 @@ with the hooks and the daemon",
         );
     }
 
-    async fn post_to(app: &Router, ledger: &str, path: &str, body: serde_json::Value) -> serde_json::Value {
+    async fn post_to(
+        app: &Router,
+        ledger: &str,
+        path: &str,
+        body: serde_json::Value,
+    ) -> serde_json::Value {
         let req = Request::builder()
             .method("POST")
             .uri(path)
@@ -3579,11 +3602,18 @@ with the hooks and the daemon",
         let dir = std::env::temp_dir().join(format!("crag-daemon-many-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let app = build_many(dir.join("own.db"), dir.join("ledgers"), Box::new(embed::Hashed)).unwrap();
-        let note = |story: &str| serde_json::json!({
-            "story": story, "headline": story, "subject": "user.kettle",
-            "refs": [], "files": [], "project": "p"
-        });
+        let app = build_many(
+            dir.join("own.db"),
+            dir.join("ledgers"),
+            Box::new(embed::Hashed),
+        )
+        .unwrap();
+        let note = |story: &str| {
+            serde_json::json!({
+                "story": story, "headline": story, "subject": "user.kettle",
+                "refs": [], "files": [], "project": "p"
+            })
+        };
         let a = post_to(&app, "alice", "/save", note("alice bought a red kettle")).await;
         let b = post_to(&app, "bob", "/save", note("bob bought a blue kettle")).await;
         assert_eq!(a["ok"], true, "{a}");
@@ -3592,13 +3622,22 @@ with the hooks and the daemon",
         assert!(dir.join("ledgers").join("alice.db").exists());
         assert!(dir.join("ledgers").join("bob.db").exists());
 
-        let q = serde_json::json!({"query": "what kettle did they buy", "projects": ["p"], "limit": 5});
+        let q =
+            serde_json::json!({"query": "what kettle did they buy", "projects": ["p"], "limit": 5});
         let ra = post_to(&app, "alice", "/recall", q.clone()).await;
         assert_eq!(ra["ranking"], "words+meaning", "{ra}");
         assert!(ra["degraded"].is_null(), "{ra}");
-        let hits: Vec<String> = ra["hits"].as_array().unwrap().iter()
-            .map(|h| h["headline"].as_str().unwrap_or_default().to_string()).collect();
-        assert_eq!(hits, vec!["alice bought a red kettle".to_string()], "only alice's memory: {ra}");
+        let hits: Vec<String> = ra["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["headline"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(
+            hits,
+            vec!["alice bought a red kettle".to_string()],
+            "only alice's memory: {ra}"
+        );
 
         // A bad name is refused, never turned into a path.
         let bad = post_to(&app, "../etc", "/recall", q.clone()).await;
@@ -3608,7 +3647,10 @@ with the hooks and the daemon",
         let closed = post_to(&app, "bob", "/close", serde_json::json!({})).await;
         assert_eq!(closed["closed"], true, "{closed}");
         let rb = post_to(&app, "bob", "/recall", q).await;
-        assert_eq!(rb["hits"][0]["headline"], "bob bought a blue kettle", "{rb}");
+        assert_eq!(
+            rb["hits"][0]["headline"], "bob bought a blue kettle",
+            "{rb}"
+        );
         assert_eq!(rb["ranking"], "words+meaning", "{rb}");
     }
 

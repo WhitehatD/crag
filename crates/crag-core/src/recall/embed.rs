@@ -14,11 +14,11 @@
 //! Vectors are stored little-endian `f32`, normalised to unit length, so the
 //! cosine of two of them is their dot product.
 
+use super::engine::{EmbedEngine, Priority};
 use crate::recall::{self, Hit, Scope};
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
-use super::engine::{EmbedEngine, Priority};
 use std::sync::{Arc, RwLock};
 
 /// The model whose vectors this build writes and reads. A stored row naming
@@ -825,7 +825,7 @@ mod bge {
 
         fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
             let n = texts.len().max(1);
-            Ok(self.session.lock().unwrap().embed(texts, Some(n))?)
+            self.session.lock().unwrap().embed(texts, Some(n))
         }
 
         fn embed_queries(&self, queries: &[String]) -> Result<Vec<Vec<f32>>> {
@@ -1285,5 +1285,44 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+/// Throughput of the shared engine on mixed-length texts, for tuning:
+/// `CRAG_BENCH_WORKERS=8 cargo test --release -p crag-core
+/// engine_throughput -- --ignored --nocapture`. One configuration per process.
+#[cfg(all(test, feature = "embed"))]
+mod throughput {
+    #[test]
+    #[ignore]
+    fn engine_throughput() {
+        let workers: usize = std::env::var("CRAG_BENCH_WORKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap();
+        let models = std::path::Path::new(&home).join(".crag").join("models");
+        let engine = super::open_engine(&models, workers).unwrap();
+        // Notes are short, passages long: roughly the LongMemEval write mix.
+        let word = "the launch moved to march because the vendor slipped and ";
+        let texts: Vec<String> = (0..1536)
+            .map(|i| word.repeat(if i % 4 == 0 { 30 } else { 2 + i % 5 }))
+            .collect();
+        let jobs: Vec<Vec<String>> = texts.chunks(48).map(|c| c.to_vec()).collect();
+        let t = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for j in &jobs {
+                let e = engine.clone();
+                s.spawn(move || e.embed(j, crate::recall::engine::Priority::Write).unwrap());
+            }
+        });
+        let secs = t.elapsed().as_secs_f64();
+        eprintln!(
+            "workers {workers}: {} texts in {secs:.1}s = {:.0} texts/s",
+            texts.len(),
+            texts.len() as f64 / secs
+        );
     }
 }

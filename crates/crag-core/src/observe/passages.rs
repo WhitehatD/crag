@@ -187,6 +187,16 @@ fn insert(
     Ok(())
 }
 
+/// One message or reply: id, seen_at, folder, project, session, seen, text.
+type ObservedRow = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+);
 /// Every observation already said, grouped into passages: how a ledger
 /// recorded before passages existed gets them.
 pub fn rebuild(conn: &Connection) -> Result<usize> {
@@ -197,15 +207,7 @@ pub fn rebuild(conn: &Connection) -> Result<usize> {
         "SELECT id, seen_at, folder, project, session_id, seen, text FROM observations
           WHERE seen IN ('message', 'reply') ORDER BY id",
     )?;
-    let rows: Vec<(
-        i64,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        String,
-        String,
-    )> = stmt
+    let rows: Vec<ObservedRow> = stmt
         .query_map([], |r| {
             Ok((
                 r.get(0)?,

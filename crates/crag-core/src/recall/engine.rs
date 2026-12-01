@@ -299,9 +299,9 @@ fn work(shared: Arc<Shared>, embedder: Box<dyn TextEmbedder>) {
                 let out = if job.query {
                     embed_queries(embedder.as_ref(), &job.texts[from..to])
                 } else {
-                    embedder.embed(&job.texts[from..to]).and_then(|v| {
-                        v.into_iter().map(checked).collect::<Result<Vec<_>>>()
-                    })
+                    embedder
+                        .embed(&job.texts[from..to])
+                        .and_then(|v| v.into_iter().map(checked).collect::<Result<Vec<_>>>())
                 };
                 let slot = if priority == Priority::Write { 1 } else { 2 };
                 shared.embedded[slot].fetch_add((to - from) as u64, Ordering::Relaxed);
@@ -310,11 +310,7 @@ fn work(shared: Arc<Shared>, embedder: Box<dyn TextEmbedder>) {
                         (job.reply)(Err(e));
                     }
                     Ok(v) if v.len() != to - from => {
-                        (job.reply)(Err(anyhow!(
-                            "{} texts gave {} vectors",
-                            to - from,
-                            v.len()
-                        )));
+                        (job.reply)(Err(anyhow!("{} texts gave {} vectors", to - from, v.len())));
                     }
                     Ok(v) => {
                         job.done.extend(v);
@@ -339,7 +335,11 @@ fn work(shared: Arc<Shared>, embedder: Box<dyn TextEmbedder>) {
 }
 
 fn embed_queries(embedder: &dyn TextEmbedder, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-    embedder.embed_queries(texts)?.into_iter().map(checked).collect()
+    embedder
+        .embed_queries(texts)?
+        .into_iter()
+        .map(checked)
+        .collect()
 }
 
 fn checked(v: Vec<f32>) -> Result<Vec<f32>> {
@@ -396,16 +396,28 @@ mod tests {
     #[test]
     fn every_text_gets_its_own_vector_in_order() {
         let engine = EmbedEngine::new(vec![Box::new(Hashed), Box::new(Hashed)]).unwrap();
-        let texts: Vec<String> = (0..100).map(|i| format!("note number {i} about kettles")).collect();
+        let texts: Vec<String> = (0..100)
+            .map(|i| format!("note number {i} about kettles"))
+            .collect();
         let v = engine.embed(&texts, Priority::Write).unwrap();
         assert_eq!(v.len(), 100);
-        assert_eq!(v[7], Hashed.embed(&texts[7..8]).unwrap().into_iter().map(|x| checked(x).unwrap()).next().unwrap());
+        assert_eq!(
+            v[7],
+            Hashed
+                .embed(&texts[7..8])
+                .unwrap()
+                .into_iter()
+                .map(|x| checked(x).unwrap())
+                .next()
+                .unwrap()
+        );
     }
 
     #[test]
     fn a_query_waits_for_at_most_one_batch_of_a_long_background_job() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let engine = EmbedEngine::new(vec![Box::new(Slow(Duration::from_millis(20), log.clone()))]).unwrap();
+        let engine =
+            EmbedEngine::new(vec![Box::new(Slow(Duration::from_millis(20), log.clone()))]).unwrap();
         let e2 = engine.clone();
         let texts: Vec<String> = (0..BATCH * 10).map(|i| format!("old note {i}")).collect();
         let bg = std::thread::spawn(move || e2.embed(&texts, Priority::Background).unwrap().len());
@@ -414,20 +426,29 @@ mod tests {
         engine.embed_query("kettle").unwrap();
         // At most the batch already running, then the query: about 40 ms, not
         // the 200 ms of the whole backfill.
-        assert!(t.elapsed() < Duration::from_millis(120), "{:?}", t.elapsed());
+        assert!(
+            t.elapsed() < Duration::from_millis(120),
+            "{:?}",
+            t.elapsed()
+        );
         assert_eq!(bg.join().unwrap(), BATCH * 10);
         let order = log.lock().unwrap().clone();
         let q = order.iter().position(|s| *s == "query").unwrap();
-        assert!(q < order.len() - 1, "the query ran before the backfill finished: {order:?}");
+        assert!(
+            q < order.len() - 1,
+            "the query ran before the backfill finished: {order:?}"
+        );
     }
 
     #[test]
     fn queries_waiting_together_are_embedded_in_one_call() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let engine = EmbedEngine::new(vec![Box::new(Slow(Duration::from_millis(50), log.clone()))]).unwrap();
+        let engine =
+            EmbedEngine::new(vec![Box::new(Slow(Duration::from_millis(50), log.clone()))]).unwrap();
         // Occupy the only worker, then queue ten queries behind it.
         let e0 = engine.clone();
-        let busy = std::thread::spawn(move || e0.embed(&["x".to_string()], Priority::Write).unwrap());
+        let busy =
+            std::thread::spawn(move || e0.embed(&["x".to_string()], Priority::Write).unwrap());
         std::thread::sleep(Duration::from_millis(10));
         let hs: Vec<_> = (0..10)
             .map(|i| {
@@ -439,14 +460,27 @@ mod tests {
             h.join().unwrap();
         }
         busy.join().unwrap();
-        let queries = log.lock().unwrap().iter().filter(|s| **s == "query").count();
+        let queries = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| **s == "query")
+            .count();
         assert!(queries <= 2, "ten waiting queries took {queries} calls");
     }
 
     #[test]
     fn background_gets_its_share_under_writes_that_never_stop() {
-        let job = || Job { texts: vec!["a".into()], done: vec![], query: false, reply: Box::new(|_| {}) };
-        let mut q = Queues { idle: 1, ..Default::default() };
+        let job = || Job {
+            texts: vec!["a".into()],
+            done: vec![],
+            query: false,
+            reply: Box::new(|_| {}),
+        };
+        let mut q = Queues {
+            idle: 1,
+            ..Default::default()
+        };
         for _ in 0..20 {
             q.write.push_back(job());
         }
@@ -458,18 +492,34 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds[BACKGROUND_SHARE], Priority::Background, "{kinds:?}");
-        assert!(kinds[..BACKGROUND_SHARE].iter().all(|p| *p == Priority::Write));
+        assert!(kinds[..BACKGROUND_SHARE]
+            .iter()
+            .all(|p| *p == Priority::Write));
         // Queries still go first, always.
-        q.query.push_back(Job { query: true, ..job() });
+        q.query.push_back(Job {
+            query: true,
+            ..job()
+        });
         assert!(matches!(next(&mut q, 4), Some(Turn::Queries(_))));
     }
 
     #[test]
     fn background_never_takes_the_last_idle_worker() {
-        let mut q = Queues { idle: 1, ..Default::default() };
-        q.background.push_back(Job { texts: vec!["a".into()], done: vec![], query: false, reply: Box::new(|_| {}) });
+        let mut q = Queues {
+            idle: 1,
+            ..Default::default()
+        };
+        q.background.push_back(Job {
+            texts: vec!["a".into()],
+            done: vec![],
+            query: false,
+            reply: Box::new(|_| {}),
+        });
         assert!(next(&mut q, 2).is_none());
         q.idle = 2;
-        assert!(matches!(next(&mut q, 2), Some(Turn::Chunk(_, Priority::Background))));
+        assert!(matches!(
+            next(&mut q, 2),
+            Some(Turn::Chunk(_, Priority::Background))
+        ));
     }
 }

@@ -551,6 +551,7 @@ fn tokens(text: &str) -> Vec<String> {
 
 /// One note as a [`Hit`] for `query`, scored by how many of the query's
 /// terms it carries — whether or not the full-text index found it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn hit_of(
     query: &str,
     id: i64,
