@@ -27,7 +27,7 @@ are the daemon's only calls.
 - `crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls; its two tools, `save` and `recall`, are the daemon's two calls.
 - `crates/crag/src/hook.rs`: the harness hooks. At a prompt it recalls with the prompt, the agent's last reply and the session's record, and delivers up to three notes; after a tool call it delivers the note another session saved after editing the file touched (`note_edits`); at a turn's end it records the agent's reply.
 - `crates/crag/src/instructions.rs`: the block `crag init` keeps in each harness's instruction file, between its markers.
-- `bench/`: the replay against Mem0, Graphiti, vector search and BM25 on a real ledger, and the STALE runner. Every published number comes from here.
+- `bench/`: the blind test on real sessions (`bench/ab`), the replay against Mem0, Graphiti, agentmemory, ai-memory, vector search and BM25, LoCoMo and STALE. Every published number comes from here.
 - crag reads nothing from a note's words: no name matching, no similarity cutoff, no inferred links, no checks.
 - `npm/`: the download shim that fetches the release binary; it holds no logic.
 

@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "crag"
-version = "1.0.0-alpha.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "crag-app"
-version = "1.0.0-alpha.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "crag-core",
@@ -1265,7 +1265,7 @@ dependencies = [
 
 [[package]]
 name = "crag-core"
-version = "1.0.0-alpha.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "caseless",

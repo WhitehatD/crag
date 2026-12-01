@@ -56,3 +56,7 @@ bench/*/out/
 bench/**/*.db
 bench/**/*.jsonl
 bench/**/*_rows.json
+bench/ab/cases.json
+bench/ab/deliveries.json
+bench/ab/rival_*.json
+bench/ab/work/

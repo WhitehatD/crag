@@ -1,23 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 222" width="760" height="222" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Needed note among the 20 each memory returned: crag 41.3%, ai-memory 33.0%, Vector search 24.3%, Zep 22.6%, Mem0 21.5%">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 222" width="760" height="222" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Blind test, 165 real sessions, mean score of 5: crag 2.81, agentmemory 2.39, ai-memory 2.19, Mem0 2.07, no memory 2.04">
 <defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="#0e7490"/><stop offset="1" stop-color="#22d3ee"/></linearGradient></defs>
 <text x="134" y="28.0" font-size="15" text-anchor="end" font-weight="650" fill="#f4f4f5">crag</text>
-<rect x="150" y="8" width="380.0" height="30" rx="6" fill="url(#g)"/>
-<text x="542.0" y="28.0" font-size="15" font-weight="700" fill="#f4f4f5">41.3%</text>
-<text x="598.0" y="28.0" font-size="12.5" fill="#67e8f9">no LLM</text>
-<text x="134" y="72.0" font-size="15" text-anchor="end" font-weight="450" fill="#a1a1aa">ai-memory</text>
-<rect x="150" y="52" width="303.6" height="30" rx="6" fill="#27272a"/>
-<text x="465.6" y="72.0" font-size="15" font-weight="500" fill="#a1a1aa">33.0%</text>
-<text x="521.6" y="72.0" font-size="12.5" fill="#71717a">no LLM</text>
-<text x="134" y="116.0" font-size="15" text-anchor="end" font-weight="450" fill="#a1a1aa">Vector search</text>
-<rect x="150" y="96" width="223.6" height="30" rx="6" fill="#27272a"/>
-<text x="385.6" y="116.0" font-size="15" font-weight="500" fill="#a1a1aa">24.3%</text>
-<text x="441.6" y="116.0" font-size="12.5" fill="#71717a">no LLM</text>
-<text x="134" y="160.0" font-size="15" text-anchor="end" font-weight="450" fill="#a1a1aa">Zep</text>
-<rect x="150" y="140" width="207.9" height="30" rx="6" fill="#27272a"/>
-<text x="369.9" y="160.0" font-size="15" font-weight="500" fill="#a1a1aa">22.6%</text>
-<text x="425.9" y="160.0" font-size="12.5" fill="#71717a">27,000 LLM calls</text>
-<text x="134" y="204.0" font-size="15" text-anchor="end" font-weight="450" fill="#a1a1aa">Mem0</text>
-<rect x="150" y="184" width="197.8" height="30" rx="6" fill="#27272a"/>
-<text x="359.8" y="204.0" font-size="15" font-weight="500" fill="#a1a1aa">21.5%</text>
-<text x="415.8" y="204.0" font-size="12.5" fill="#71717a">4,500 LLM calls</text>
+<rect x="150" y="8" width="226.2" height="30" rx="6" fill="url(#g)"/>
+<text x="388.2" y="28.0" font-size="15" font-weight="700" fill="#f4f4f5">2.81</text>
+<text x="436.2" y="28.0" font-size="12.5" fill="#67e8f9">no LLM</text>
+<text x="134" y="72.0" font-size="15" text-anchor="end" font-weight="450" fill="#a1a1aa">agentmemory</text>
+<rect x="150" y="52" width="173.8" height="30" rx="6" fill="#27272a"/>
+<text x="335.8" y="72.0" font-size="15" font-weight="500" fill="#a1a1aa">2.39</text>
+<text x="383.8" y="72.0" font-size="12.5" fill="#71717a">no LLM</text>
+<text x="134" y="116.0" font-size="15" text-anchor="end" font-weight="450" fill="#a1a1aa">ai-memory</text>
+<rect x="150" y="96" width="148.8" height="30" rx="6" fill="#27272a"/>
+<text x="310.8" y="116.0" font-size="15" font-weight="500" fill="#a1a1aa">2.19</text>
+<text x="358.8" y="116.0" font-size="12.5" fill="#71717a">no LLM</text>
+<text x="134" y="160.0" font-size="15" text-anchor="end" font-weight="450" fill="#a1a1aa">Mem0</text>
+<rect x="150" y="140" width="133.7" height="30" rx="6" fill="#27272a"/>
+<text x="295.8" y="160.0" font-size="15" font-weight="500" fill="#a1a1aa">2.07</text>
+<text x="343.8" y="160.0" font-size="12.5" fill="#71717a">4,500 LLM calls</text>
+<text x="134" y="204.0" font-size="15" text-anchor="end" font-weight="450" fill="#a1a1aa">no memory</text>
+<rect x="150" y="184" width="130.0" height="30" rx="6" fill="#27272a"/>
+<text x="292.0" y="204.0" font-size="15" font-weight="500" fill="#a1a1aa">2.04</text>
+<text x="340.0" y="204.0" font-size="12.5" fill="#71717a"></text>
 </svg>

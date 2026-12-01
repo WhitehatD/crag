@@ -3,6 +3,15 @@
 How crag is measured against other memory systems. Every number crag publishes comes from a
 script here, run on a ledger anyone can point it at.
 
+## ab: a blind test on your own sessions
+
+[`ab/`](./ab) opens each of your real sessions again with crag, with each rival and with no
+memory, and has a grader that cannot tell them apart score the agent's first reply against what
+really happened. On 165 of one developer's sessions (October to December 2026), out of 5:
+crag 2.81, agentmemory 2.39, ai-memory 2.19, Mem0 2.07, no memory 2.04. Three regradings
+(reshuffled, a different grader, the grader shown only the operator's next message) and what to
+discount are in the [main README](../README.md#results).
+
 ## replay: your own sessions
 
 Your real prompts, each replayed against the ledger as it stood just before it: later notes are
@@ -31,6 +40,10 @@ false premises) with crag as the memory: plain search over crag's notes against 
 same notes, same model.
 
 ## Results, 2026-11
+
+Current build (passages and the new ranking, 30 Nov 2026), needed note among the first 20
+returned: crag 55.7% (top 3: 30.6%), agentmemory hybrid 35.6%, ai-memory 33.0%, Zep 22.6%,
+Mem0 21.5%. The tables below are the 29 Nov build, kept for their setup notes.
 
 | replay, 233 real prompts | needed note in top 3 | generative LLM calls in the memory layer |
 |---|---|---|
