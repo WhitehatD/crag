@@ -65,9 +65,18 @@ struct Queues {
     write: VecDeque<Job>,
     background: VecDeque<Job>,
     idle: usize,
+    /// Write chunks taken since background last had a turn.
+    writes_since_background: usize,
     /// The engine was dropped: workers finish what is queued and exit.
     closed: bool,
 }
+
+/// Under writes that never stop, background work still gets one chunk in
+/// every `BACKGROUND_SHARE + 1`. Without it, background ran only on an empty
+/// write queue, and a busy daemon never embedded passages at all: 150
+/// LongMemEval questions writing at once left some questions' passages
+/// unembedded after 15 minutes (2026-12-01).
+pub const BACKGROUND_SHARE: usize = 4;
 
 impl Queues {
     fn is_empty(&self) -> bool {
@@ -226,15 +235,25 @@ fn next(q: &mut Queues, workers: usize) -> Option<Turn> {
         let n = q.query.len().min(QUERY_BATCH);
         return Some(Turn::Queries(q.query.drain(..n).collect()));
     }
-    if let Some(job) = q.write.pop_front() {
-        return Some(Turn::Chunk(job, Priority::Write));
+    let background_due = q.writes_since_background >= BACKGROUND_SHARE && !q.background.is_empty();
+    if !background_due {
+        if let Some(job) = q.write.pop_front() {
+            q.writes_since_background += 1;
+            return Some(Turn::Chunk(job, Priority::Write));
+        }
     }
     // Background work never takes the last idle worker: one stays free for
     // the next query. `idle` still counts this worker here.
-    if workers == 1 || q.idle > 1 {
+    if workers == 1 || q.idle > 1 || background_due {
         if let Some(job) = q.background.pop_front() {
+            q.writes_since_background = 0;
             return Some(Turn::Chunk(job, Priority::Background));
         }
+    }
+    // Background was due but this worker may not take it: writes go on.
+    if let Some(job) = q.write.pop_front() {
+        q.writes_since_background += 1;
+        return Some(Turn::Chunk(job, Priority::Write));
     }
     None
 }
@@ -422,6 +441,27 @@ mod tests {
         busy.join().unwrap();
         let queries = log.lock().unwrap().iter().filter(|s| **s == "query").count();
         assert!(queries <= 2, "ten waiting queries took {queries} calls");
+    }
+
+    #[test]
+    fn background_gets_its_share_under_writes_that_never_stop() {
+        let job = || Job { texts: vec!["a".into()], done: vec![], query: false, reply: Box::new(|_| {}) };
+        let mut q = Queues { idle: 1, ..Default::default() };
+        for _ in 0..20 {
+            q.write.push_back(job());
+        }
+        q.background.push_back(job());
+        let kinds: Vec<Priority> = (0..BACKGROUND_SHARE + 1)
+            .map(|_| match next(&mut q, 4) {
+                Some(Turn::Chunk(_, p)) => p,
+                _ => panic!("no turn"),
+            })
+            .collect();
+        assert_eq!(kinds[BACKGROUND_SHARE], Priority::Background, "{kinds:?}");
+        assert!(kinds[..BACKGROUND_SHARE].iter().all(|p| *p == Priority::Write));
+        // Queries still go first, always.
+        q.query.push_back(Job { query: true, ..job() });
+        assert!(matches!(next(&mut q, 4), Some(Turn::Queries(_))));
     }
 
     #[test]
