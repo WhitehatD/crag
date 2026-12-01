@@ -30,6 +30,11 @@ on:
 
 permissions:
   contents: write
+  # Free provenance, no paid certificate: GitHub build attestations and
+  # Sigstore keyless signatures prove each asset was built by this workflow
+  # from this repository at this tag.
+  id-token: write
+  attestations: write
 
 jobs:
   build:
@@ -148,6 +153,30 @@ jobs:
             echo "No CHANGELOG.md section found for $version — release notes will be the tag name only." > release-notes.md
           fi
 
+      # Build provenance: `gh attestation verify <asset> --repo WhitehatD/crag`
+      # checks an asset came from this workflow.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/*.tar.gz
+
+      # Keyless Sigstore signatures, one .sigstore.json bundle per asset:
+      # `cosign verify-blob --bundle <asset>.sigstore.json
+      #   --certificate-identity-regexp 'https://github.com/WhitehatD/crag/'
+      #   --certificate-oidc-issuer https://token.actions.githubusercontent.com <asset>`
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign assets
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          for f in *.zip *.tar.gz checksums.txt; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f" >/dev/null
+          done
+
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
@@ -158,4 +187,5 @@ jobs:
             dist/*.zip
             dist/*.tar.gz
             dist/checksums.txt
+            dist/*.sigstore.json
           fail_on_unmatched_files: true
