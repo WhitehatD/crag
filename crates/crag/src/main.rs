@@ -29,7 +29,7 @@ USAGE:
     crag connect   <harness>                Print what init would write for one
                                             harness, to paste by hand; writes
                                             nothing
-    crag daemon    [--db <path>] [--roots <file>] [--port N]
+    crag daemon    [--db <path>] [--roots <file>] [--port N] [--ledgers <dir>]
                                             The one process that writes the
                                             ledger, on 127.0.0.1
     crag mcp       [--url <daemon-url>]     stdio MCP bridge to the daemon
@@ -86,6 +86,7 @@ fn main() -> Result<()> {
                 args.roots,
                 args.port.unwrap_or(8786),
                 Some(models_dir()),
+                args.ledgers,
             )
         }
         Some("index") => {
@@ -122,18 +123,21 @@ struct Args {
     db: PathBuf,
     roots: Option<PathBuf>,
     port: Option<u16>,
+    ledgers: Option<PathBuf>,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args> {
     let mut db = None;
     let mut roots = None;
     let mut port = None;
+    let mut ledgers = None;
     let mut it = argv.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--db" => db = it.next().map(PathBuf::from),
             "--roots" => roots = it.next().map(PathBuf::from),
             "--port" => port = it.next().and_then(|p| p.parse().ok()),
+            "--ledgers" => ledgers = it.next().map(PathBuf::from),
             other => bail!("unknown flag {other:?}"),
         }
     }
@@ -141,6 +145,7 @@ fn parse_args(argv: &[String]) -> Result<Args> {
         db: db.unwrap_or_else(default_db),
         roots,
         port,
+        ledgers,
     })
 }
 

@@ -6,6 +6,7 @@
 //! paragraph meant.
 
 pub mod embed;
+pub mod engine;
 pub mod markup;
 pub mod sentences;
 

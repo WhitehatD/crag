@@ -24,12 +24,14 @@
 //! anything are retired ([`crate::arrival`]).
 
 use anyhow::Result;
-use axum::extract::State;
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use crag_core::recall::embed::{self, Semantic};
+use crag_core::recall::engine::{EmbedEngine, Priority};
 use crag_core::store::stamp::Session;
 use crag_core::store::{DeviceRoots, Store};
 use serde::Deserialize;
@@ -58,11 +60,214 @@ pub struct Engine {
     /// then, and for good when no model can be had: recall is full-text only
     /// and says so.
     semantic: OnceLock<Arc<Semantic>>,
+    /// Wakes this ledger's maintenance ([`maintain`]): something was written
+    /// that still needs embedding.
+    work: tokio::sync::Notify,
+    /// The ledger was closed ([`Registry::close`]): its maintenance stops.
+    closed: std::sync::atomic::AtomicBool,
+    /// Read-only connections kept open for reuse ([`Engine::reader`]).
+    readers: Mutex<Vec<Store>>,
     /// The loopback port this daemon listens on, once it is bound.
     port: OnceLock<u16>,
 }
 
 pub(crate) type App = Arc<Engine>;
+
+/// How many idle read connections a ledger keeps for reuse.
+const READERS_KEPT: usize = 4;
+
+impl Engine {
+    /// A read-only connection to this ledger, reused when one is idle.
+    ///
+    /// Opening a SQLite file costs three descriptors (db, wal, shm) and a
+    /// parse of the schema. Opened per call, the descriptors scale with the
+    /// calls in flight across every ledger the daemon serves: 128 ledgers
+    /// under load ran out of them and calls failed with "unable to open
+    /// database file". Reused, each ledger holds at most [`READERS_KEPT`]
+    /// idle, whatever the traffic. A reused connection sees every commit:
+    /// each query starts a fresh read transaction.
+    pub(crate) fn reader(&self) -> Result<Reader<'_>> {
+        let kept = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let store = match kept {
+            Some(s) => s,
+            None => Store::open_readonly(&self.db)?,
+        };
+        Ok(Reader {
+            pool: &self.readers,
+            store: Some(store),
+        })
+    }
+}
+
+/// A read-only connection lent by [`Engine::reader`], returned on drop.
+pub(crate) struct Reader<'a> {
+    pool: &'a Mutex<Vec<Store>>,
+    store: Option<Store>,
+}
+
+impl std::ops::Deref for Reader<'_> {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        self.store.as_ref().expect("held until drop")
+    }
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        if let Some(store) = self.store.take() {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < READERS_KEPT {
+                pool.push(store);
+            }
+        }
+    }
+}
+
+/// Raise this process's open-file limit to its hard limit: a daemon serving
+/// many ledgers holds a writer and a few readers for each.
+#[cfg(unix)]
+fn raise_open_files() {
+    // SAFETY: getrlimit/setrlimit read and write a plain struct we own.
+    unsafe {
+        let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 && r.rlim_cur < r.rlim_max {
+            r.rlim_cur = r.rlim_max;
+            let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &r);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_open_files() {}
+
+/// Every ledger one daemon serves, and the one embedding engine they share.
+///
+/// The unit of scale is the process, not the ledger. One model, loaded once,
+/// in a fixed number of workers sized to the machine, serves every ledger
+/// through one priority scheduler ([`EmbedEngine`]): a recall's query is
+/// always embedded first, whichever ledger it is for. Before this, every
+/// ledger was its own daemon with its own model and thread pool; on one
+/// machine they competed for the cores with nothing deciding who went first,
+/// and recall fell back to words whenever its query lost (76% of recalls
+/// with 124 ledgers on a 256-core box).
+///
+/// A call names its ledger with [`LEDGER_HEADER`]; without it, the call is
+/// for the daemon's own ledger (`--db`). Named ledgers live in the
+/// `--ledgers` directory as `<name>.db`, opened on first use.
+pub(crate) struct Registry {
+    default: App,
+    ledgers: Option<PathBuf>,
+    /// One cell per ledger name: opening one ledger never waits for another,
+    /// and callers of the same ledger share its single open.
+    open: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::OnceCell<App>>>>,
+    embed: Option<Arc<EmbedEngine>>,
+}
+
+/// The header naming which ledger a call is for.
+pub const LEDGER_HEADER: &str = "x-crag-ledger";
+
+impl Registry {
+    #[cfg(test)]
+    fn single(default: App) -> Arc<Registry> {
+        Arc::new(Registry {
+            embed: default.semantic.get().map(|s| s.engine().clone()),
+            default,
+            ledgers: None,
+            open: Default::default(),
+        })
+    }
+
+    /// The ledger called `name`, opened (and created) on first use, with its
+    /// vectors loaded and its maintenance running before any call reaches it.
+    async fn ledger(&self, name: &str) -> std::result::Result<App, String> {
+        let valid = !name.is_empty()
+            && name.len() <= 128
+            && !name.starts_with('.')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        if !valid {
+            return Err(format!("{LEDGER_HEADER} {name:?} is not a ledger name: letters, digits, - _ . only"));
+        }
+        let Some(dir) = self.ledgers.clone() else {
+            return Err(format!("this daemon serves one ledger; start it with --ledgers DIR to name others with {LEDGER_HEADER}"));
+        };
+        let cell = self
+            .open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(name.to_string())
+            .or_default()
+            .clone();
+        let (db, embed) = (dir.join(format!("{name}.db")), self.embed.clone());
+        let opened = cell
+            .get_or_try_init(|| async move {
+                let app = tokio::task::spawn_blocking(move || -> Result<App> {
+                    let app = engine(db, None)?;
+                    if let Some(embed) = embed {
+                        attach(&app, embed)?;
+                    }
+                    Ok(app)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("opening ledger {name}: {e:#}"))?;
+                tokio::spawn(maintain(app.clone()));
+                Ok::<App, String>(app)
+            })
+            .await?;
+        Ok(opened.clone())
+    }
+
+    /// Stop serving ledger `name`: its maintenance stops and its file is
+    /// released once the calls in flight finish.
+    async fn close(&self, name: &str) -> bool {
+        let cell = self.open.lock().unwrap_or_else(|e| e.into_inner()).remove(name);
+        match cell.and_then(|c| c.get().cloned()) {
+            Some(app) => {
+                app.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+                app.work.notify_one();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// The ledger a call is for: [`LEDGER_HEADER`]'s, or the daemon's own.
+pub(crate) struct Ledger(pub App);
+
+#[axum::async_trait]
+impl FromRequestParts<Arc<Registry>> for Ledger {
+    type Rejection = axum::response::Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        reg: &Arc<Registry>,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        match parts.headers.get(LEDGER_HEADER).map(|v| v.to_str()) {
+            None => Ok(Ledger(reg.default.clone())),
+            Some(Ok(name)) => reg
+                .ledger(name.trim())
+                .await
+                .map(Ledger)
+                .map_err(|e| fail(e).into_response()),
+            Some(Err(_)) => Err(fail(format!("{LEDGER_HEADER} is not text")).into_response()),
+        }
+    }
+}
+
+/// Give `app` its vectors: a [`Semantic`] on the shared `embed` engine,
+/// loaded with every vector its ledger holds. Done before the ledger serves
+/// a call, so no call ever finds it without its model.
+fn attach(app: &App, embed: Arc<EmbedEngine>) -> Result<()> {
+    let sem = Semantic::with_engine(embed);
+    let store = app.reader()?;
+    sem.load(store.conn())?;
+    crag_core::observe::passages::load(store.conn(), &sem)?;
+    let _ = app.semantic.set(Arc::new(sem));
+    Ok(())
+}
 
 /// one; `report` and `retire` serve a check of either. One list, read by
 /// BOTH the router and `/health`. That is what makes the health reply a real
@@ -80,7 +285,27 @@ pub const CALLS: [(&str, &str); 2] = [("/save", "save"), ("/recall", "recall")];
 /// dispatch table the daemon runs rather than a re-declaration of it.
 #[cfg(test)]
 pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
-    Ok(router(engine(db, roots)?))
+    Ok(router(Registry::single(engine(db, roots)?)))
+}
+
+/// A daemon serving many ledgers from `dir` on one shared engine running
+/// `embedder`, as `crag daemon --ledgers DIR` does.
+#[cfg(test)]
+pub fn build_many(
+    db: PathBuf,
+    dir: PathBuf,
+    embedder: Box<dyn embed::TextEmbedder>,
+) -> Result<Router> {
+    let engine = engine(db, None)?;
+    let embed = EmbedEngine::new(vec![embedder])?;
+    attach(&engine, embed.clone())?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(router(Arc::new(Registry {
+        default: engine,
+        ledgers: Some(dir),
+        open: Default::default(),
+        embed: Some(embed),
+    })))
 }
 
 /// [`build`], with `semantic` already loaded — recall fuses meaning from the
@@ -93,7 +318,7 @@ pub fn build_with(db: PathBuf, roots: Option<PathBuf>, semantic: Semantic) -> Re
         semantic.load(store.conn())?;
     }
     let _ = engine.semantic.set(Arc::new(semantic));
-    Ok(router(engine))
+    Ok(router(Registry::single(engine)))
 }
 
 fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
@@ -114,12 +339,15 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
         maintains: false,
         started: std::time::Instant::now(),
         semantic: OnceLock::new(),
+        work: tokio::sync::Notify::new(),
+        closed: std::sync::atomic::AtomicBool::new(false),
+        readers: Mutex::new(Vec::new()),
         port: OnceLock::new(),
     });
     Ok(engine)
 }
 
-fn router(engine: App) -> Router {
+fn router(registry: Arc<Registry>) -> Router {
     let router = CALLS
         .iter()
         .fold(
@@ -138,7 +366,8 @@ fn router(engine: App) -> Router {
         .route("/after", post(after))
         .route("/edited", post(edited))
         .route("/sighting", post(sighting))
-        .route("/delivered", post(delivered));
+        .route("/delivered", post(delivered))
+        .route("/close", post(close));
     #[cfg(test)]
     let router = router.route(
         "/test/panic",
@@ -150,7 +379,7 @@ fn router(engine: App) -> Router {
     );
     router
         .layer(axum::middleware::from_fn(catch_panic))
-        .with_state(engine)
+        .with_state(registry)
 }
 
 /// Serve one request, and answer 500 when its handler panics instead of
@@ -215,19 +444,53 @@ pub fn serve(
     roots: Option<PathBuf>,
     port: u16,
     models: Option<PathBuf>,
+    ledgers: Option<PathBuf>,
 ) -> Result<()> {
     normal_priority();
+    raise_open_files();
     let mut engine = engine(db, roots)?;
     Arc::get_mut(&mut engine)
         .expect("a fresh engine has one owner")
         .maintains = true;
     let _ = engine.port.set(port);
-    let app = router(engine.clone());
+    // The model is loaded before the port is bound: no call is ever answered
+    // by a daemon still loading it. Without a model, recall is full-text by
+    // design and says so.
+    let embed = models.and_then(|models| {
+        let started = std::time::Instant::now();
+        let workers = crag_core::recall::engine::default_workers();
+        match embed::open_engine(&models, workers) {
+            Ok(e) => {
+                eprintln!(
+                    "crag: recall ranks by meaning too: {} in {workers} workers, loaded from {} in {} ms",
+                    e.model(),
+                    models.display(),
+                    started.elapsed().as_millis()
+                );
+                Some(e)
+            }
+            Err(e) => {
+                eprintln!("crag: no embedding model ({e:#}); recall is full-text only");
+                None
+            }
+        }
+    });
+    if let Some(embed) = &embed {
+        attach(&engine, embed.clone())?;
+    }
+    if let Some(dir) = &ledgers {
+        std::fs::create_dir_all(dir)?;
+    }
+    let registry = Arc::new(Registry {
+        default: engine.clone(),
+        ledgers,
+        open: Default::default(),
+        embed,
+    });
+    let app = router(registry);
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
-        if let Some(models) = models {
-            tokio::spawn(semantic_start(engine, models));
-        }
+        tokio::spawn(maintain(engine));
         // Loopback only. This holds an entire memory and has no authentication,
         // because it is not a service — it is a part of this machine.
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -393,244 +656,187 @@ fn fail(e: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
-/// Load the model, then embed every source that has no vector from it.
-///
-/// Opening the model may fetch it, so it runs on a blocking thread. When it
-/// cannot be opened the reason is printed once and recall stays full-text.
-/// The backfill embeds [`embed::BACKFILL_BATCH`] sources at a time: the batch
-/// is chosen through a read-only connection and embedded with no lock held,
-/// and only writing its rows takes the write mutex. It pauses between batches
-/// so requests always come first, and stops when nothing is pending.
-async fn semantic_start(app: App, models: PathBuf) {
-    let db = app.db.clone();
-    let opened = tokio::task::spawn_blocking(move || -> Result<Arc<Semantic>> {
-        let started = std::time::Instant::now();
-        let sem = Semantic::open(&models)?;
-        let loaded = sem.load(Store::open_readonly(&db)?.conn())?;
-        crag_core::observe::passages::load(Store::open_readonly(&db)?.conn(), &sem)?;
-        eprintln!(
-            "crag: recall ranks by meaning too: {} loaded from {} in {} ms, {loaded} vectors",
-            sem.model(),
-            models.display(),
-            started.elapsed().as_millis()
-        );
-        Ok(Arc::new(sem))
-    })
-    .await;
-    let sem = match opened {
-        Ok(Ok(sem)) => sem,
-        Ok(Err(e)) => {
-            eprintln!("crag: no embedding model ({e:#}); recall is full-text only");
-            return;
-        }
-        Err(e) => {
-            eprintln!("crag: loading the embedding model failed ({e}); recall is full-text only");
-            return;
-        }
+/// Keep one ledger's vectors complete for as long as it is served: what was
+/// said gets its passage vectors (a write: an answer may need them next), then
+/// notes without a vector from this model and the sentences of old notes are
+/// embedded in the background. Woken by each write ([`Engine::work`]); with
+/// nothing to do it sleeps. One task per ledger, all sharing one engine, which
+/// serves every ledger's queries before any of this.
+async fn maintain(app: App) {
+    let Some(sem) = app.semantic.get().cloned() else {
+        return;
     };
-    let _ = app.semantic.set(sem.clone());
-
-    let started = std::time::Instant::now();
-    let mut done = 0usize;
     loop {
-        let (app2, sem2) = (app.clone(), sem.clone());
-        let step_started = std::time::Instant::now();
-        let step = tokio::task::spawn_blocking(move || -> Result<usize> {
-            let batch = {
-                let store = Store::open_readonly(&app2.db)?;
-                embed::pending(store.conn(), sem2.model(), embed::BACKFILL_BATCH)?
-            };
-            if batch.is_empty() {
-                return Ok(0);
-            }
-            let rows = embed::embed_batch(&sem2, &batch)?;
-            let conn = app2.write.lock().unwrap_or_else(|e| e.into_inner());
-            embed::store_batch(&conn, &sem2, rows)?;
-            Ok(batch.len())
-        })
-        .await;
+        if app.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let step = maintain_step(&app, &sem).await;
         match step {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => {
-                done += n;
-                tokio::time::sleep(step_started.elapsed() * BACKFILL_IDLE_RATIO).await;
+            Ok(Step::Idle) => {
+                let _ = tokio::time::timeout(MAINTAIN_IDLE, app.work.notified()).await;
             }
-            Ok(Err(e)) => {
-                eprintln!("crag: embedding backfill stopped after {done}: {e:#}");
-                return;
-            }
+            Ok(Step::Wrote) => {}
+            // Background work takes at most half of what the engine gives it.
+            Ok(Step::Background) => tokio::time::sleep(started.elapsed()).await,
             Err(e) => {
-                eprintln!("crag: embedding backfill stopped after {done}: {e}");
-                return;
+                eprintln!("crag: maintaining {}: {e:#}", app.db.display());
+                tokio::time::sleep(MAINTAIN_RETRY).await;
             }
         }
     }
-    if done > 0 {
-        eprintln!(
-            "crag: embedded {done} sources in {} s",
-            started.elapsed().as_secs()
-        );
-    }
-    tokio::spawn(passage_embedder(app.clone(), sem.clone()));
-    sentence_backfill(app, sem).await;
 }
 
-/// Passages a batch at this size are embedded together.
+/// Run `f` against the ledger off the async workers: SQLite reads and writes
+/// are short and bounded, unlike waiting for the model.
+async fn on_ledger<T: Send + 'static>(
+    app: &App,
+    f: impl FnOnce(&App) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || f(&app))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+}
+
+enum Step {
+    Idle,
+    Wrote,
+    Background,
+}
+
+async fn maintain_step(app: &App, sem: &Arc<Semantic>) -> Result<Step> {
+    let model = sem.model().to_string();
+    // What was said, first: a passage without a vector cannot be recalled.
+    let passages =
+        on_ledger(app, |a| crag_core::observe::passages::pending(a.reader()?.conn(), PASSAGE_BATCH)).await?;
+    if !passages.is_empty() {
+        let texts: Vec<String> = passages.iter().map(|(_, t)| t.clone()).collect();
+        let vectors = embedded(app, texts, false, Priority::Write)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("embedding passages failed"))?;
+        let rows: Vec<(i64, String, Vec<f32>)> = passages
+            .into_iter()
+            .zip(vectors)
+            .map(|((id, t), v)| (id, t, v))
+            .collect();
+        let sem = sem.clone();
+        on_ledger(app, move |a| {
+            let conn = a.write.lock().unwrap_or_else(|e| e.into_inner());
+            crag_core::observe::passages::store(&conn, &sem, &rows)
+        })
+        .await?;
+        return Ok(Step::Wrote);
+    }
+    // Notes with no vector from this model: saved before it, or by an older one.
+    let notes = on_ledger(app, move |a| {
+        embed::pending(a.reader()?.conn(), &model, embed::BACKFILL_BATCH)
+    })
+    .await?;
+    if !notes.is_empty() {
+        let mut notes = notes;
+        notes.sort_by_key(|p| p.text.len());
+        let texts: Vec<String> = notes.iter().map(|p| p.text.clone()).collect();
+        let vectors = embedded(app, texts, false, Priority::Background)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("embedding notes failed"))?;
+        let rows: Vec<(i64, Vec<f32>)> = notes.iter().map(|p| p.id).zip(vectors).collect();
+        let sem = sem.clone();
+        on_ledger(app, move |a| {
+            let conn = a.write.lock().unwrap_or_else(|e| e.into_inner());
+            embed::store_batch(&conn, &sem, rows)
+        })
+        .await?;
+        return Ok(Step::Background);
+    }
+    // The sentences of notes saved before sentences were recorded.
+    let old = on_ledger(app, |a| crag_core::recall::sentences::pending(a.reader()?.conn(), 2)).await?;
+    if old.is_empty() {
+        return Ok(Step::Idle);
+    }
+    let mut rows = Vec::with_capacity(old.len());
+    for (id, content, headline) in old {
+        let flat = crag_core::recall::sentences::flat_body(&content);
+        let spans = crag_core::recall::sentences::split(&flat);
+        let vectors = if spans.is_empty() {
+            Vec::new()
+        } else {
+            let texts = crag_core::recall::sentences::texts(&flat, headline.as_deref(), &spans);
+            embedded(app, texts, false, Priority::Background)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("embedding sentences failed"))?
+        };
+        rows.push((id, spans, vectors));
+    }
+    on_ledger(app, move |a| {
+        let conn = a.write.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, spans, vectors) in &rows {
+            crag_core::recall::sentences::store(&conn, *id, spans, vectors)?;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(Step::Background)
+}
+
+/// Passages embedded together.
 const PASSAGE_BATCH: usize = 16;
 
-/// Keep every passage of what was said embedded: a new turn makes or grows
-/// one, and this gives it a vector within a second or two. Runs for the
-/// daemon's life, off the async workers, without holding the writer while
-/// the model runs.
-async fn passage_embedder(app: App, sem: Arc<Semantic>) {
-    loop {
-        let (app2, sem2) = (app.clone(), sem.clone());
-        let step = tokio::task::spawn_blocking(move || -> Result<usize> {
-            let batch = {
-                let store = Store::open_readonly(&app2.db)?;
-                crag_core::observe::passages::pending(store.conn(), PASSAGE_BATCH)?
-            };
-            if batch.is_empty() {
-                return Ok(0);
-            }
-            let texts: Vec<String> = batch.iter().map(|(_, t)| t.clone()).collect();
-            let vectors = sem2.embed(&texts)?;
-            let rows: Vec<(i64, String, Vec<f32>)> = batch
-                .into_iter()
-                .zip(vectors)
-                .map(|((id, t), v)| (id, t, v))
-                .collect();
-            let conn = app2.write.lock().unwrap_or_else(|e| e.into_inner());
-            crag_core::observe::passages::store(&conn, &sem2, &rows)?;
-            Ok(rows.len())
-        })
-        .await;
-        match step {
-            Ok(Ok(0)) => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                eprintln!("crag: embedding passages: {e:#}");
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            }
-            Err(e) => {
-                eprintln!("crag: embedding passages stopped: {e}");
-                return;
-            }
-        }
-    }
-}
+/// How long an idle ledger's maintenance sleeps unless a write wakes it.
+const MAINTAIN_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// How many times as long as a backfill batch took the daemon idles before
-/// the next one.
-const BACKFILL_IDLE_RATIO: u32 = 19;
-
-/// Index the sentences of every note saved before sentences were recorded,
-/// a batch at a time, newest first, without holding the writer while the
-/// model runs.
-async fn sentence_backfill(app: App, sem: Arc<Semantic>) {
-    let started = std::time::Instant::now();
-    let mut done = 0usize;
-    loop {
-        let (app2, sem2) = (app.clone(), sem.clone());
-        let step_started = std::time::Instant::now();
-        let step = tokio::task::spawn_blocking(move || -> Result<usize> {
-            let batch = {
-                let store = Store::open_readonly(&app2.db)?;
-                crag_core::recall::sentences::pending(store.conn(), 2)?
-            };
-            if batch.is_empty() {
-                return Ok(0);
-            }
-            let mut rows = Vec::with_capacity(batch.len());
-            for (id, content, headline) in &batch {
-                let flat = crag_core::recall::sentences::flat_body(content);
-                let spans = crag_core::recall::sentences::split(&flat);
-                let vectors = if spans.is_empty() {
-                    Vec::new()
-                } else {
-                    sem2.embed(&crag_core::recall::sentences::texts(
-                        &flat,
-                        headline.as_deref(),
-                        &spans,
-                    ))?
-                };
-                rows.push((*id, spans, vectors));
-            }
-            let conn = app2.write.lock().unwrap_or_else(|e| e.into_inner());
-            for (id, spans, vectors) in &rows {
-                crag_core::recall::sentences::store(&conn, *id, spans, vectors)?;
-            }
-            Ok(batch.len())
-        })
-        .await;
-        match step {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => {
-                done += n;
-                // The model uses every core while it runs: idle nineteen
-                // times as long as each batch took, so the backfill takes at
-                // most a twentieth of the machine.
-                tokio::time::sleep(step_started.elapsed() * BACKFILL_IDLE_RATIO).await;
-            }
-            Ok(Err(e)) => {
-                eprintln!("crag: sentence backfill stopped after {done}: {e:#}");
-                return;
-            }
-            Err(e) => {
-                eprintln!("crag: sentence backfill stopped after {done}: {e}");
-                return;
-            }
-        }
-    }
-    if done > 0 {
-        eprintln!(
-            "crag: indexed the sentences of {done} notes in {} s",
-            started.elapsed().as_secs()
-        );
-    }
-}
+/// How long maintenance waits after a failed step before trying again.
+const MAINTAIN_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The vector for `text`, computed off the async workers — or `None` when no
 /// model is loaded or it fails. Never an error: a save or a recall without a
 /// vector is still a save or a recall.
 async fn vector_for(app: &App, text: String, query: bool) -> Option<Vec<f32>> {
-    let sem = app.semantic.get()?.clone();
-    tokio::task::spawn_blocking(move || {
-        if query {
-            sem.embed_query(&text)
-        } else {
-            sem.embed(&[text]).map(|mut v| v.remove(0))
-        }
-    })
-    .await
-    .ok()?
-    .map_err(|e| eprintln!("crag: embedding failed: {e:#}"))
-    .ok()
+    let priority = if query { Priority::Query } else { Priority::Write };
+    embedded(app, vec![text], query, priority).await?.pop()
 }
 
-/// The sentences of `story` and a vector for each, computed off the async
-/// workers, or `None` when no model is loaded.
+/// Vectors for `texts` from the shared engine, awaited without holding a
+/// thread: the request parks as a future, not as a blocking thread. When each
+/// waiting request held one, a daemon serving 128 ledgers filled tokio's 512
+/// blocking threads with writes waiting their turn, and recalls queued for a
+/// thread before they reached the engine (p99 17 s). `None` with no model, or
+/// when the model fails (said once in the log).
+async fn embedded(
+    app: &App,
+    texts: Vec<String>,
+    query: bool,
+    priority: Priority,
+) -> Option<Vec<Vec<f32>>> {
+    let sem = app.semantic.get()?.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    sem.engine().submit(texts, query, priority, move |r| {
+        let _ = tx.send(r);
+    });
+    rx.await
+        .ok()?
+        .map_err(|e| eprintln!("crag: embedding failed: {e:#}"))
+        .ok()
+}
+
+/// The sentences of `story` and a vector for each, or `None` when no model
+/// is loaded.
 async fn sentences_for(
     app: &App,
     story: &str,
     headline: Option<&str>,
 ) -> Option<(Vec<(usize, usize)>, Vec<Vec<f32>>)> {
-    let sem = app.semantic.get()?.clone();
     let flat = crag_core::recall::sentences::flat_body(story);
     let spans = crag_core::recall::sentences::split(&flat);
     if spans.is_empty() {
         return None;
     }
     let texts = crag_core::recall::sentences::texts(&flat, headline, &spans);
-    let vectors = tokio::task::spawn_blocking(move || sem.embed(&texts))
-        .await
-        .ok()?
-        .map_err(|e| eprintln!("crag: embedding sentences failed: {e:#}"))
-        .ok()?;
+    let vectors = embedded(app, texts, false, Priority::Write).await?;
     Some((spans, vectors))
 }
 
-async fn health(State(app): State<App>) -> impl IntoResponse {
+async fn health(Ledger(app): Ledger) -> impl IntoResponse {
     Json(health_body(&app))
 }
 
@@ -647,9 +853,12 @@ fn health_body(app: &Engine) -> serde_json::Value {
         "calls": CALLS.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
         "device_id": app.device,
         "uptime_seconds": app.started.elapsed().as_secs(),
-        "passages_pending": Store::open_readonly(&app.db)
+        "passages_pending": app.reader()
             .ok()
             .and_then(|s| crag_core::observe::passages::pending_count(s.conn()).ok()),
+        // The shared engine's load: workers, what waits in each class, what
+        // was embedded. Every ledger of this daemon reports the same engine.
+        "embedding": app.semantic.get().map(|s| s.engine().stats()),
     })
 }
 
@@ -817,7 +1026,7 @@ fn declare_on_note(app: &App, id: i64, body: &SaveIn) -> (StatusCode, Json<serde
 /// by origin — its checks are what its lines say, and arrive through
 /// `propose`. There is no way to name a repo source here otherwise.
 async fn save(
-    State(app): State<App>,
+    Ledger(app): Ledger,
     headers: HeaderMap,
     Json(body): Json<SaveIn>,
 ) -> impl IntoResponse {
@@ -851,7 +1060,7 @@ async fn save(
     let session = session_of(&headers);
     let created = body.source_id.is_none();
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    let store = match Store::open_readonly(&app.db) {
+    let store = match app.reader() {
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
     };
@@ -1143,7 +1352,7 @@ async fn save(
         "ok": true, "source_id": id, "project": note_project, "created": created,
         "superseded": superseded.first(),
         "refs": refs, "unreferenced": unreferenced, "unshown": unshown,
-        "subjects": Store::open_readonly(&app.db)
+        "subjects": app.reader()
             .ok()
             .and_then(|s| crag_core::subject::used(s.conn(), note_project.as_deref(), 12).ok())
             .unwrap_or_default(),
@@ -1227,7 +1436,7 @@ fn default_limit() -> usize {
 /// ([`explain`]): a search is what is known about a topic, an explanation is
 /// what is known about one question.
 async fn recall(
-    State(app): State<App>,
+    Ledger(app): Ledger,
     headers: HeaderMap,
     Json(body): Json<RecallIn>,
 ) -> impl IntoResponse {
@@ -1253,10 +1462,23 @@ async fn recall(
     // alone. A quarter was too little for a prompt searched with its reply
     // (~1,000 characters) on a busy machine: 108 of 241 replayed recalls and
     // 10 of 62 live ones fell back to words.
-    let query_vector = tokio::time::timeout(wait / 2, vector_for(&app, query.clone(), true))
-        .await
-        .ok()
-        .flatten();
+    // The query is embedded in the engine's first class: before any save,
+    // passage or backfill of any ledger. A caller with its own deadline (the
+    // prompt hook) still gets its reply in time, and is told when meaning
+    // did not make it; every other caller gets meaning.
+    let query_vector = match body.wait_ms {
+        Some(_) => tokio::time::timeout(wait / 2, vector_for(&app, query.clone(), true))
+            .await
+            .ok()
+            .flatten(),
+        None => vector_for(&app, query.clone(), true).await,
+    };
+    let degraded = (app.semantic.get().is_some() && query_vector.is_none()).then(|| {
+        "the query was not embedded in time; ranked by words alone".to_string()
+    });
+    if let Some(d) = &degraded {
+        eprintln!("crag: recall degraded: {d}");
+    }
     let embed_ms = started.elapsed().as_millis();
     // Ranking and reading touch the disk and git: off the async workers, so
     // one slow recall never holds up a tool call's record.
@@ -1270,6 +1492,7 @@ async fn recall(
             query_vector,
             started,
             embed_ms,
+            degraded,
         )
     })
     .await
@@ -1290,9 +1513,10 @@ fn search(
     query_vector: Option<Vec<f32>>,
     started: std::time::Instant,
     embed_ms: u128,
+    degraded: Option<String>,
 ) -> axum::response::Response {
     let session = session_of(headers);
-    let store = match Store::open_readonly(&app.db) {
+    let store = match app.reader() {
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
     };
@@ -1338,6 +1562,14 @@ fn search(
         embed::Ranking::Fts => "words",
     };
     let hits = &recalled.hits;
+    // The model is loaded and the query embedded, yet nothing could be ranked
+    // by meaning: the notes found have no vectors yet. Said, never hidden.
+    let degraded = degraded.or_else(|| {
+        (app.semantic.get().is_some()
+            && recalled.ranking == embed::Ranking::Fts
+            && !hits.is_empty())
+        .then(|| "the notes found have no vectors yet; ranked by words alone".to_string())
+    });
     let rank_ms = started.elapsed().as_millis() - embed_ms;
 
     let mut out: Vec<(f64, serde_json::Value)> = Vec::with_capacity(hits.len());
@@ -1542,6 +1774,7 @@ fn search(
         "projects": scope.projects(),
         "checked": crag_core::clock::now_minute(),
         "ranking": ranking,
+        "degraded": degraded,
         "elapsed_ms": elapsed_ms,
         "hits": out.into_iter().map(|(_, h)| h).collect::<Vec<_>>(),
         "seen": seen,
@@ -1716,7 +1949,7 @@ const STORY_CHARS: usize = 320;
 /// every statement as a hit carries it, the coverage of its lines) or, for
 /// an instruction file's source, its path and statements, never the file.
 fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::response::Response {
-    let store = match Store::open_readonly(&app.db) {
+    let store = match app.reader() {
         Ok(s) => s,
         Err(e) => return fail(e).into_response(),
     };
@@ -1861,7 +2094,7 @@ fn recall_log_line(
 /// says so, and answers the previous session's `session` checks, replying
 /// with every trusted rule it broke, once ([`crate::arrival::first_prompt`]).
 async fn first_prompt(
-    State(app): State<App>,
+    Ledger(app): Ledger,
     headers: HeaderMap,
     Json(body): Json<crate::arrival::FirstPrompt>,
 ) -> impl IntoResponse {
@@ -1870,7 +2103,7 @@ async fn first_prompt(
         Ok(()) => {
             // Where the last session left off: the newest session record of
             // the projects the prompt stands in, opened, never whole.
-            let handoff = Store::open_readonly(&app.db)
+            let handoff = app.reader()
                 .ok()
                 .and_then(|s| crag_core::recall::latest_handoff(s.conn(), &body.projects).ok())
                 .flatten()
@@ -1919,7 +2152,7 @@ struct DeliveredIn {
 /// `/delivered`: record what a prompt block put in front of a session, so
 /// the same note is not shown to it again.
 async fn delivered(
-    State(app): State<App>,
+    Ledger(app): Ledger,
     headers: HeaderMap,
     Json(body): Json<DeliveredIn>,
 ) -> impl IntoResponse {
@@ -1966,7 +2199,7 @@ struct SightingIn {
 
 /// `/sighting`: record one hook run in `harness_sightings`. The hook is a
 /// relay and writes nothing itself; this is where its run is counted.
-async fn sighting(State(app): State<App>, Json(body): Json<SightingIn>) -> impl IntoResponse {
+async fn sighting(Ledger(app): Ledger, Json(body): Json<SightingIn>) -> impl IntoResponse {
     use crag_core::harness::Reading;
     let reading = match body.reading.as_deref() {
         Some("understood") => Some(Reading::Understood),
@@ -2009,7 +2242,7 @@ async fn sighting(State(app): State<App>, Json(body): Json<SightingIn>) -> impl 
 }
 
 async fn touch(
-    State(app): State<App>,
+    Ledger(app): Ledger,
     headers: HeaderMap,
     Json(body): Json<crag_core::read::tool_log::Touch>,
 ) -> impl IntoResponse {
@@ -2035,10 +2268,10 @@ const BEFORE_NOTES: usize = 2;
 /// note was saved, is said before the action, with what changed. Matched by
 /// path, exactly; nothing is read from any note's words. Answers
 /// `{"say": "..."}`, empty when nothing changed.
-async fn before(State(app): State<App>, Json(body): Json<BeforeIn>) -> impl IntoResponse {
+async fn before(Ledger(app): Ledger, Json(body): Json<BeforeIn>) -> impl IntoResponse {
     let app2 = app.clone();
     let said = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-        let store = Store::open_readonly(&app2.db)?;
+        let store = app2.reader()?;
         let mut lines: Vec<String> = Vec::new();
         for path in body.paths.iter().take(8) {
             let abs = std::path::Path::new(path);
@@ -2092,10 +2325,10 @@ struct AfterIn {
 /// session saved after editing one of them, never shown to this session; the
 /// newest note of its subject when it has a newer one. Matched by project and
 /// path, exactly; no search, nothing read from any note's words.
-async fn after(State(app): State<App>, Json(body): Json<AfterIn>) -> impl IntoResponse {
+async fn after(Ledger(app): Ledger, Json(body): Json<AfterIn>) -> impl IntoResponse {
     let app2 = app.clone();
     let hit = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<serde_json::Value>> {
-        let store = Store::open_readonly(&app2.db)?;
+        let store = app2.reader()?;
         for t in &body.touched {
             let Some(project) = t.project.as_deref() else {
                 continue;
@@ -2130,7 +2363,7 @@ struct EditedIn {
 
 /// `/edited`: `session` saved `note`. The files it edited before the save
 /// are recorded as what the note is about ([`crag_core::files::record_edits`]).
-async fn edited(State(app): State<App>, Json(body): Json<EditedIn>) -> impl IntoResponse {
+async fn edited(Ledger(app): Ledger, Json(body): Json<EditedIn>) -> impl IntoResponse {
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
     match crag_core::files::record_edits(&conn, body.note, &body.session_id) {
         Ok(n) => Json(serde_json::json!({ "ok": true, "files": n })).into_response(),
@@ -2141,13 +2374,28 @@ async fn edited(State(app): State<App>, Json(body): Json<EditedIn>) -> impl Into
 /// Append one observation to the stream ([`crag_core::observe`]), under the
 /// daemon's writer like every other write.
 async fn observe(
-    State(app): State<App>,
+    Ledger(app): Ledger,
     Json(body): Json<crag_core::observe::Observation>,
 ) -> impl IntoResponse {
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
     match crag_core::observe::record(&conn, &body) {
-        Ok(id) => Json(serde_json::json!({ "ok": true, "id": id })).into_response(),
+        Ok(id) => {
+            app.work.notify_one();
+            Json(serde_json::json!({ "ok": true, "id": id })).into_response()
+        }
         Err(e) => fail(e).into_response(),
+    }
+}
+
+/// `/close`: stop serving the ledger [`LEDGER_HEADER`] names. Its file can
+/// then be copied or removed once the calls in flight are done.
+async fn close(State(reg): State<Arc<Registry>>, headers: HeaderMap) -> impl IntoResponse {
+    match headers.get(LEDGER_HEADER).and_then(|v| v.to_str().ok()) {
+        Some(name) => {
+            let closed = reg.close(name.trim()).await;
+            Json(serde_json::json!({ "ok": true, "closed": closed })).into_response()
+        }
+        None => fail(format!("/close needs {LEDGER_HEADER}")).into_response(),
     }
 }
 
@@ -3311,6 +3559,57 @@ with the hooks and the daemon",
             r["hits"][0]["relevance"]["similarity"].as_f64().unwrap() > 0.0,
             "{r}"
         );
+    }
+
+    async fn post_to(app: &Router, ledger: &str, path: &str, body: serde_json::Value) -> serde_json::Value {
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .header(LEDGER_HEADER, ledger)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn named_ledgers_are_separate_memories_on_one_engine_and_rank_by_meaning() {
+        let dir = std::env::temp_dir().join(format!("crag-daemon-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = build_many(dir.join("own.db"), dir.join("ledgers"), Box::new(embed::Hashed)).unwrap();
+        let note = |story: &str| serde_json::json!({
+            "story": story, "headline": story, "subject": "user.kettle",
+            "refs": [], "files": [], "project": "p"
+        });
+        let a = post_to(&app, "alice", "/save", note("alice bought a red kettle")).await;
+        let b = post_to(&app, "bob", "/save", note("bob bought a blue kettle")).await;
+        assert_eq!(a["ok"], true, "{a}");
+        assert_eq!(b["ok"], true, "{b}");
+        // Each ledger is its own file; ids start at 1 in both.
+        assert!(dir.join("ledgers").join("alice.db").exists());
+        assert!(dir.join("ledgers").join("bob.db").exists());
+
+        let q = serde_json::json!({"query": "what kettle did they buy", "projects": ["p"], "limit": 5});
+        let ra = post_to(&app, "alice", "/recall", q.clone()).await;
+        assert_eq!(ra["ranking"], "words+meaning", "{ra}");
+        assert!(ra["degraded"].is_null(), "{ra}");
+        let hits: Vec<String> = ra["hits"].as_array().unwrap().iter()
+            .map(|h| h["headline"].as_str().unwrap_or_default().to_string()).collect();
+        assert_eq!(hits, vec!["alice bought a red kettle".to_string()], "only alice's memory: {ra}");
+
+        // A bad name is refused, never turned into a path.
+        let bad = post_to(&app, "../etc", "/recall", q.clone()).await;
+        assert_eq!(bad["ok"], false, "{bad}");
+
+        // Closing releases the ledger; the next call opens it again, notes intact.
+        let closed = post_to(&app, "bob", "/close", serde_json::json!({})).await;
+        assert_eq!(closed["closed"], true, "{closed}");
+        let rb = post_to(&app, "bob", "/recall", q).await;
+        assert_eq!(rb["hits"][0]["headline"], "bob bought a blue kettle", "{rb}");
+        assert_eq!(rb["ranking"], "words+meaning", "{rb}");
     }
 
     #[tokio::test]

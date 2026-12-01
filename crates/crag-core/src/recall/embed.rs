@@ -15,10 +15,11 @@
 //! cosine of two of them is their dot product.
 
 use crate::recall::{self, Hit, Scope};
-use anyhow::{bail, Result};
+use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
-use std::sync::RwLock;
+use super::engine::{EmbedEngine, Priority};
+use std::sync::{Arc, RwLock};
 
 /// The model whose vectors this build writes and reads. A stored row naming
 /// any other model is treated as missing and embedded again.
@@ -91,9 +92,14 @@ pub trait TextEmbedder: Send + Sync {
     /// The vector for a query. A model trained with a query instruction
     /// prepends it here.
     fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
-        let mut v = self.embed(&[query.to_string()])?;
+        let mut v = self.embed_queries(&[query.to_string()])?;
         v.pop()
             .ok_or_else(|| anyhow::anyhow!("the model returned no vector"))
+    }
+    /// Vectors for several queries in one call. A model trained with a query
+    /// instruction prepends it to each.
+    fn embed_queries(&self, queries: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.embed(queries)
     }
 }
 
@@ -136,36 +142,53 @@ pub fn decode(blob: &[u8]) -> Vec<f32> {
 /// step by [`Semantic::put`] on every write, so a recall never reads the
 /// table.
 pub struct Semantic {
-    embedder: Box<dyn TextEmbedder>,
+    /// The process's one embedding engine, shared with every other ledger.
+    engine: Arc<EmbedEngine>,
     vectors: RwLock<HashMap<i64, Vec<f32>>>,
     /// Vectors of what was said ([`crate::observe::passages`]), by passage id.
     passages: RwLock<HashMap<i64, Vec<f32>>>,
 }
 
 impl Semantic {
+    /// A ledger's vectors, embedded by one private worker running `embedder`.
+    /// For tests and tools; a daemon shares one engine ([`Semantic::with_engine`]).
     pub fn new(embedder: Box<dyn TextEmbedder>) -> Self {
+        Self::with_engine(EmbedEngine::new(vec![embedder]).expect("one worker"))
+    }
+
+    /// A ledger's vectors, embedded by the process's shared `engine`.
+    pub fn with_engine(engine: Arc<EmbedEngine>) -> Self {
         Semantic {
-            embedder,
+            engine,
             vectors: RwLock::new(HashMap::new()),
             passages: RwLock::new(HashMap::new()),
         }
     }
 
+    /// The engine this ledger embeds with.
+    pub fn engine(&self) -> &Arc<EmbedEngine> {
+        &self.engine
+    }
+
     /// The real model, fetched into `cache_dir` on first use and read from
-    /// there after. `Err` when it cannot be had — offline on a first run.
+    /// there after, as a private engine. `Err` when it cannot be had.
     #[cfg(feature = "embed")]
     pub fn open(cache_dir: &std::path::Path) -> Result<Self> {
-        Ok(Self::new(Box::new(bge::Bge::load(cache_dir)?)))
+        Ok(Self::with_engine(open_engine(cache_dir, 1)?))
     }
 
     /// Built without the `embed` feature: there is no model to open.
     #[cfg(not(feature = "embed"))]
     pub fn open(_cache_dir: &std::path::Path) -> Result<Self> {
-        bail!("this crag was built without the `embed` feature")
+        anyhow::bail!("this crag was built without the `embed` feature")
     }
 
     pub fn model(&self) -> &str {
-        self.embedder.model()
+        self.engine.model()
+    }
+
+    pub fn min_similarity(&self) -> f32 {
+        self.engine.min_similarity()
     }
 
     /// How many sources have a vector in memory.
@@ -226,18 +249,20 @@ impl Semantic {
         self.vectors.write().unwrap().insert(source_id, vector);
     }
 
-    /// Normalised vectors for `texts`, each checked for length.
+    /// Normalised vectors for `texts`, served as a write: what a save or an
+    /// observation needs before it is searchable.
     pub fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        let out = self.embedder.embed(texts)?;
-        if out.len() != texts.len() {
-            bail!("{} texts gave {} vectors", texts.len(), out.len());
-        }
-        out.into_iter().map(checked).collect()
+        self.engine.embed(texts, Priority::Write)
     }
 
-    /// The normalised vector for a query.
+    /// Normalised vectors for `texts`, served only when nothing else waits.
+    pub fn embed_background(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.engine.embed(texts, Priority::Background)
+    }
+
+    /// The normalised vector for a query, served before anything else.
     pub fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
-        checked(self.embedder.embed_query(query)?)
+        self.engine.embed_query(query)
     }
 
     /// Every source with a vector, by cosine to `query`, best first, at most `n`.
@@ -256,13 +281,6 @@ impl Semantic {
             .get(&source_id)
             .map(|v| dot(query, v))
     }
-}
-
-fn checked(v: Vec<f32>) -> Result<Vec<f32>> {
-    if v.len() != DIMS {
-        bail!("the model returned a {}-long vector, not {DIMS}", v.len());
-    }
-    Ok(normalise(v))
 }
 
 /// Write one source's vector, replacing any it had.
@@ -405,11 +423,11 @@ pub fn recall(
         return Ok(Recalled {
             hits: Vec::new(),
             ranking: Ranking::FtsEmbed,
-            floor: Some(sem.embedder.min_similarity()),
+            floor: Some(sem.min_similarity()),
             dropped: 0,
         });
     }
-    let floor = sem.embedder.min_similarity();
+    let floor = sem.min_similarity();
 
     // Words: the full-text candidates the model does not rule out.
     let mut words = recall::ranked(conn, query, scope, LIST * 4, LIST * 4)?;
@@ -589,7 +607,7 @@ pub fn ranked_for(
     // with it and none is on topic by the model's floor. Otherwise every
     // candidate is ranked, none dropped, the newest of the caller's projects
     // among them.
-    let floor = sem.embedder.min_similarity();
+    let floor = sem.min_similarity();
     if in_words.is_empty() && hits.iter().all(|h| h.similarity.is_none_or(|s| s < floor)) {
         hits.clear();
     }
@@ -722,6 +740,25 @@ impl TextEmbedder for Hashed {
     }
 }
 
+/// The real model as a shared engine of `workers` workers, fetched into
+/// `cache_dir` on first use. One per process.
+#[cfg(feature = "embed")]
+pub fn open_engine(cache_dir: &std::path::Path, workers: usize) -> Result<Arc<EmbedEngine>> {
+    let workers = workers.max(1);
+    bge::init_threads(workers * super::engine::THREADS_PER_WORKER)?;
+    let mut all: Vec<Box<dyn TextEmbedder>> = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        all.push(Box::new(bge::Bge::load(cache_dir)?));
+    }
+    EmbedEngine::new(all)
+}
+
+/// Built without the `embed` feature: there is no model to open.
+#[cfg(not(feature = "embed"))]
+pub fn open_engine(_cache_dir: &std::path::Path, _workers: usize) -> Result<Arc<EmbedEngine>> {
+    anyhow::bail!("this crag was built without the `embed` feature")
+}
+
 #[cfg(feature = "embed")]
 mod bge {
     use super::{TextEmbedder, MODEL};
@@ -732,50 +769,51 @@ mod bge {
     /// that looks for passages.
     const QUERY_INSTRUCTION: &str = "Represent this sentence for searching relevant passages: ";
 
-    /// Texts per inference call on the document session.
-    const CHUNK: usize = 8;
-
-    /// [`MODEL`] through ONNX Runtime, as two sessions: one that only ever
-    /// embeds queries and one for everything saved. A recall never waits
-    /// behind a save: with one session, a query queued behind the sentences
-    /// of notes being saved, timed out and was ranked by words alone (162 of
-    /// 164 recalls while six LongMemEval writers saved at once).
+    /// [`MODEL`] through ONNX Runtime: one session, owned by one engine
+    /// worker. The engine decides what runs when; the session only embeds.
     pub struct Bge {
-        queries: Mutex<fastembed::TextEmbedding>,
-        documents: Mutex<fastembed::TextEmbedding>,
+        session: Mutex<fastembed::TextEmbedding>,
     }
 
-    /// The threads every embedding session in the process shares. fastembed
-    /// gives each session one thread per logical core, spinning while idle:
-    /// 64 on a 32-core laptop for crag's two sessions, enough that sixteen
-    /// benchmark daemons slowed the operator's own daemon tenfold (a recall
-    /// of 0.8 s took 4 to 13 s). A query is a few dozen tokens; four threads
-    /// embed it as fast, and wait without spinning.
-    const THREADS: usize = 4;
+    static THREADS: std::sync::OnceLock<std::result::Result<(), String>> =
+        std::sync::OnceLock::new();
+
+    /// One ONNX thread pool for the process, sized for the engine's workers,
+    /// set before any session exists, never spinning while idle. fastembed's
+    /// default (one spinning thread per core per session) let sixteen
+    /// benchmark daemons slow the operator's own tenfold. The first call sizes it.
+    pub fn init_threads(threads: usize) -> Result<()> {
+        THREADS
+            .get_or_init(|| {
+                let threads = std::thread::available_parallelism()
+                    .map_or(1, |n| n.get())
+                    .min(threads.max(1));
+                (|| -> Result<()> {
+                    ort::init()
+                        .with_global_thread_pool(
+                            ort::environment::GlobalThreadPoolOptions::default()
+                                .with_intra_threads(threads)?
+                                .with_inter_threads(1)?
+                                .with_spin_control(false)?,
+                        )
+                        .commit()?;
+                    Ok(())
+                })()
+                .map_err(|e| format!("{e:#}"))
+            })
+            .clone()
+            .map_err(|e| anyhow::anyhow!(e))
+    }
 
     impl Bge {
         pub fn load(cache_dir: &std::path::Path) -> Result<Self> {
-            // One pool for the process, set before any session exists; the
-            // sessions then run on it instead of making their own.
-            let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS));
-            ort::init()
-                .with_global_thread_pool(
-                    ort::environment::GlobalThreadPoolOptions::default()
-                        .with_intra_threads(threads)?
-                        .with_inter_threads(1)?
-                        .with_spin_control(false)?,
-                )
-                .commit()?;
-            let session = || {
-                fastembed::TextEmbedding::try_new(
+            init_threads(crate::recall::engine::THREADS_PER_WORKER)?;
+            Ok(Bge {
+                session: Mutex::new(fastembed::TextEmbedding::try_new(
                     fastembed::TextInitOptions::new(fastembed::EmbeddingModel::BGESmallENV15)
                         .with_cache_dir(cache_dir.to_path_buf())
                         .with_show_download_progress(false),
-                )
-            };
-            Ok(Bge {
-                queries: Mutex::new(session()?),
-                documents: Mutex::new(session()?),
+                )?),
             })
         }
     }
@@ -785,22 +823,17 @@ mod bge {
             MODEL
         }
 
-        /// One chunk at a time, taking the document session's lock per
-        /// chunk, so concurrent saves share it fairly.
         fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-            let mut out = Vec::with_capacity(texts.len());
-            for chunk in texts.chunks(CHUNK) {
-                let mut model = self.documents.lock().unwrap();
-                out.extend(model.embed(chunk, Some(CHUNK))?);
-            }
-            Ok(out)
+            let n = texts.len().max(1);
+            Ok(self.session.lock().unwrap().embed(texts, Some(n))?)
         }
 
-        fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
-            let mut model = self.queries.lock().unwrap();
-            let mut v = model.embed([format!("{QUERY_INSTRUCTION}{query}")], Some(1))?;
-            v.pop()
-                .ok_or_else(|| anyhow::anyhow!("the model returned no vector"))
+        fn embed_queries(&self, queries: &[String]) -> Result<Vec<Vec<f32>>> {
+            let texts: Vec<String> = queries
+                .iter()
+                .map(|q| format!("{QUERY_INSTRUCTION}{q}"))
+                .collect();
+            self.embed(&texts)
         }
     }
 }

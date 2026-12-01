@@ -1239,6 +1239,7 @@ dependencies = [
  "crag-core",
  "futures-util",
  "http-body-util",
+ "libc",
  "regex",
  "rusqlite",
  "serde",
