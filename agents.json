@@ -1,0 +1,65 @@
+{
+  "agents": [
+    {
+      "id": "claude-code",
+      "instructions": true,
+      "name": "Claude Code",
+      "notes_after_tool": true,
+      "notes_with_prompt": true,
+      "records_session": true,
+      "save_and_recall": true,
+      "short": "Claude"
+    },
+    {
+      "id": "codex",
+      "instructions": true,
+      "name": "Codex",
+      "notes_after_tool": true,
+      "notes_with_prompt": true,
+      "records_session": true,
+      "save_and_recall": true,
+      "short": "Codex"
+    },
+    {
+      "id": "cursor",
+      "instructions": false,
+      "name": "Cursor",
+      "notes_after_tool": false,
+      "notes_with_prompt": false,
+      "records_session": true,
+      "save_and_recall": true,
+      "short": "Cursor"
+    },
+    {
+      "id": "grok-build",
+      "instructions": false,
+      "name": "Grok Build",
+      "notes_after_tool": true,
+      "notes_with_prompt": false,
+      "records_session": true,
+      "save_and_recall": true,
+      "short": "Grok"
+    },
+    {
+      "id": "copilot",
+      "instructions": true,
+      "name": "GitHub Copilot",
+      "notes_after_tool": true,
+      "notes_with_prompt": false,
+      "records_session": true,
+      "save_and_recall": true,
+      "short": "Copilot"
+    },
+    {
+      "id": "gemini-cli",
+      "instructions": true,
+      "name": "Gemini CLI",
+      "notes_after_tool": true,
+      "notes_with_prompt": true,
+      "records_session": true,
+      "save_and_recall": true,
+      "short": "Gemini"
+    }
+  ],
+  "version": "1.0.0-alpha.1"
+}

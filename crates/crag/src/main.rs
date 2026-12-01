@@ -39,6 +39,8 @@ USAGE:
                                             has none, at idle priority
     crag status    [--db <path>]            The ledger, the daemon, and how the
                                             hooks are doing. Read-only
+    crag agents    [--json]                 Every agent crag supports and what it
+                                            does in each
     crag --version                          The version of this binary
 
 Everything else goes through the agent: save and recall are the daemon's two
@@ -95,6 +97,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(default_db);
             index(&db)
         }
+        Some("agents") => agents(args.iter().any(|a| a == "--json")),
         Some("status") => {
             let db = flag(&args[1..], "--db")
                 .map(PathBuf::from)
@@ -539,6 +542,29 @@ fn init(argv: &[String]) -> Result<()> {
     } else {
         println!(
             "\nReady. crag is connected to {attached} agent(s): start a new session in any of them."
+        );
+    }
+    Ok(())
+}
+
+/// `crag agents`: every supported agent and what crag does in it.
+fn agents(as_json: bool) -> Result<()> {
+    let c = harness::catalog();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&c)?);
+        return Ok(());
+    }
+    let home = home_dir();
+    println!("{:<16} {:<10} {:<8} {:<8} {}", "agent", "here", "prompt", "tool", "save+recall");
+    for (a, h) in c["agents"].as_array().into_iter().flatten().zip(harness::Harness::ALL) {
+        let yes = |k: &str| if a[k] == true { "yes" } else { "-" };
+        println!(
+            "{:<16} {:<10} {:<8} {:<8} {}",
+            a["name"].as_str().unwrap_or_default(),
+            if h.is_present(&home) { "installed" } else { "-" },
+            yes("notes_with_prompt"),
+            yes("notes_after_tool"),
+            yes("save_and_recall"),
         );
     }
     Ok(())

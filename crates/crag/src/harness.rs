@@ -79,6 +79,11 @@ pub enum Reply {
 pub struct Dialect {
     /// crag's own name for it, used in `--harness` and in the ledger.
     pub name: &'static str,
+    /// The product's own name, as people know it: what the site and `crag
+    /// agents` show.
+    pub display: &'static str,
+    /// A short form for tight spaces (a tab on a phone).
+    pub short: &'static str,
     /// The directory, or file, whose existence means this product is
     /// installed here.
     pub marker_dir: &'static str,
@@ -232,6 +237,8 @@ impl Harness {
         match self {
             Harness::ClaudeCode => Dialect {
                 name: "claude-code",
+                display: "Claude Code",
+                short: "Claude",
                 marker_dir: ".claude",
                 config: ".claude/settings.json",
                 // Claude Code keeps MCP registrations in a top-level file
@@ -278,6 +285,8 @@ impl Harness {
             },
             Harness::Codex => Dialect {
                 name: "codex",
+                display: "Codex",
+                short: "Codex",
                 marker_dir: ".codex",
                 config: ".codex/hooks.json",
                 // Codex's MCP servers live in ~/.codex/config.toml, entirely
@@ -338,6 +347,8 @@ impl Harness {
             },
             Harness::Cursor => Dialect {
                 name: "cursor",
+                display: "Cursor",
+                short: "Cursor",
                 marker_dir: ".cursor",
                 config: ".cursor/hooks.json",
                 // `mcpServers.<name>` = `{command, args, env}`, user level
@@ -394,6 +405,8 @@ impl Harness {
             // Claude Code's and the payload says which product sent it.
             Harness::GrokBuild => Dialect {
                 name: "grok-build",
+                display: "Grok Build",
+                short: "Grok",
                 marker_dir: ".grok",
                 config: ".grok/hooks/crag.json",
                 // `[mcp_servers.<name>]`; the first definition of a name
@@ -440,6 +453,8 @@ impl Harness {
             // a `version` of 1 and the camelCase events.
             Harness::Copilot => Dialect {
                 name: "copilot",
+                display: "GitHub Copilot",
+                short: "Copilot",
                 marker_dir: ".copilot",
                 config: ".copilot/hooks/crag.json",
                 mcp_config: Some(".copilot/mcp-config.json"),
@@ -484,6 +499,8 @@ impl Harness {
             // (`hooksConfig.enabled`).
             Harness::GeminiCli => Dialect {
                 name: "gemini-cli",
+                display: "Gemini CLI",
+                short: "Gemini",
                 // The settings file, not the directory: ~/.gemini also holds
                 // Antigravity's files on a machine that never ran Gemini CLI.
                 marker_dir: ".gemini/settings.json",
@@ -552,6 +569,35 @@ impl Harness {
     pub fn is_present(self, home: &Path) -> bool {
         join_rel(home, self.dialect().marker_dir).exists()
     }
+}
+
+/// Every supported agent and what crag does in it, derived from the
+/// declarations above: the ONE list of supported agents. `crag agents --json`
+/// prints it, the repository keeps it as `agents.json` (a test fails when the
+/// two differ), and the site, the setup prompt and the docs are built from that
+/// file. Adding an agent is adding a `Dialect`; every surface follows.
+pub fn catalog() -> Value {
+    let agents: Vec<Value> = Harness::ALL
+        .into_iter()
+        .map(|h| {
+            let d = h.dialect();
+            json!({
+                "id": d.name,
+                "name": d.display,
+                "short": d.short,
+                // Notes put in front of the agent with each prompt.
+                "notes_with_prompt": d.prompt_context && d.event_keys[0].is_some(),
+                // Notes delivered after a tool call (a file opened or edited).
+                "notes_after_tool": d.tool_context && d.event_keys[1].is_some(),
+                // The save and recall tools, over MCP.
+                "save_and_recall": d.mcp_config.is_some(),
+                // What it saw and did is recorded for every agent with hooks.
+                "records_session": d.event_keys.iter().any(Option::is_some),
+                "instructions": crate::instructions::path_for(h, Path::new("~")).is_some(),
+            })
+        })
+        .collect();
+    json!({ "version": env!("CARGO_PKG_VERSION"), "agents": agents })
 }
 
 /// Join a forward-slash, home-relative declaration onto a real directory.
@@ -1509,6 +1555,26 @@ pub fn uninstall(harness: Harness, home: &Path) -> Result<usize> {
         std::fs::rename(&tmp, &path)?;
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    /// agents.json at the repository root is what the site reads. It must be
+    /// exactly what this binary declares: regenerate with
+    /// `cargo run -p crag -- agents --json > agents.json`.
+    #[test]
+    fn the_published_agent_list_is_what_the_binary_declares() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agents.json");
+        let published: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&path).expect("agents.json at the repository root"),
+        )
+        .expect("agents.json is JSON");
+        assert_eq!(
+            published["agents"],
+            super::catalog()["agents"],
+            "agents.json is stale: run `cargo run -p crag -- agents --json > agents.json`"
+        );
+    }
 }
 
 #[cfg(test)]
