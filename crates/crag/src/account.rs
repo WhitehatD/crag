@@ -290,12 +290,14 @@ pub fn login(argv: &[String]) -> Result<()> {
     let mut interval = start["interval"].as_u64().unwrap_or(5).max(1);
 
     println!("\n{WHAT_IT_SENDS}\n");
-    println!("Your code: {user_code}");
     let no_browser = argv.iter().any(|a| a == "--no-browser");
     if !no_browser && open_browser(full) {
-        println!("Opened {uri} in your browser. Approve the code there.");
+        println!("Your browser is open. Press Connect there if it shows the code {user_code}.");
     } else {
-        println!("Open {uri} and enter the code.");
+        println!(
+            "Open this link and press Connect if it shows the code {user_code}:
+  {full}"
+        );
     }
     println!("Waiting...");
 
