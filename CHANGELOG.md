@@ -71,6 +71,18 @@ calls to remember. Nothing from 0.x carries over; see [Before 1.0](#before-10).
 - `crag telemetry show | on | off | status | reset-id`. `DO_NOT_TRACK`, CI
   machines and `--telemetry off` or `CRAG_TELEMETRY=off` keep it off.
 
+### Account (optional)
+
+- `crag login` links a machine to a free crag.sh account the way `gh auth
+  login` does: a code, approved in the browser. `crag logout` revokes the
+  machine's token; `crag whoami` says which account it is linked to.
+- A linked machine sends a heartbeat once an hour (crag version, connected
+  agents, the memory's size as a range) and its daily usage counts, so the
+  account page can show each machine and how crag is doing on it. Notes,
+  prompts and code never leave the machine.
+- `crag init` ends with a one-paragraph suggestion to log in. Nothing
+  requires an account.
+
 ### Measured
 
 - `bench/ab`: a blind replay of 72 days of real Claude Code sessions into

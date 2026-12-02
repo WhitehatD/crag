@@ -46,6 +46,10 @@ small report a day with counts only, like how fast hooks ran and what failed.
 Never your prompts, notes, code, file names or who you are.
 `crag telemetry show` prints a report and `crag telemetry off` stops them.
 
+An account is optional. `crag login` links the machine to a free crag.sh
+account, whose page shows how crag is doing for you on each machine and when an
+update is out. Your notes stay on the machine.
+
 ## What it does
 
 - **Picks up where you left off.** crag keeps what every session saw and said.
@@ -155,6 +159,7 @@ answering and grading calls go to the model you choose.
 ```text
 crag init | uninstall          set up or remove crag on this machine
 crag status                    what the memory holds
+crag login | logout | whoami   link this machine to a crag.sh account (optional)
 crag connect <agent>           print the config for one agent
 crag index                     embed every note now, at idle priority
 crag daemon | mcp | hook       what the agent attachments run
