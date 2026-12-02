@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.0.0] - Unreleased
 
 crag 1.0 is a new product under the old name: one memory shared by every coding
-agent on a machine. It is a single Rust binary and one SQLite file, with no LLM
-inside. Nothing from 0.x carries over; see [Before 1.0](#before-10).
+agent on a machine. It is a single Rust binary and one SQLite file, and it makes no paid AI
+calls to remember. Nothing from 0.x carries over; see [Before 1.0](#before-10).
 
 ### Memory
 

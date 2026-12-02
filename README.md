@@ -54,7 +54,7 @@ file where it is.
 - **The newest note wins.** An agent names what a note is about, such as
   `deploy.port`. Save a new note on the same subject and every agent gets the
   new value, with the old one shown under it, dated.
-- **No LLM inside, nothing leaves your machine.** One binary, one SQLite file,
+- **Stored on your machine, no paid AI calls to remember.** One binary, one SQLite file,
   local search by words and meaning. Remembering costs nothing per note.
 
 ## Works with
@@ -113,7 +113,7 @@ history.
 
 | | crag | Published, for comparison |
 |---|---:|---|
-| LongMemEval, 500 questions | 82.8% (79.4% official grader) | MemOS 89, cachly 90, Zep 80, Letta 78, Supermemory 66, Mem0 56 |
+| LongMemEval, 500 questions | 82.8% (OmniMemEval grader, as MemOS used) | MemOS 89, cachly 90, Zep 80, Letta 78, Supermemory 66, Mem0 56 |
 | LoCoMo | 84.8% | Letta 74, Mem0 68, Zep 66, LangMem 58 (Mem0 paper); whole chat pasted in 84.5 |
 | BEAM 100K, OmniMemEval's judge | 71.5 | Mem0 70.4, Zep 68.7, MemOS 66.9 on the same judge |
 | Memstate's own benchmark | 91.2 | Memstate 84.4 |
