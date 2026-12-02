@@ -377,6 +377,14 @@ fn router(registry: Arc<Registry>) -> Router {
         .route("/sighting", post(sighting))
         .route("/delivered", post(delivered))
         .route("/close", post(close));
+    // A replay of recorded sessions (bench/ab) moves the daemon's clock to
+    // each event's own time. Mounted only for a daemon started with
+    // CRAG_REPLAY=1, never for a live one.
+    let router = if std::env::var("CRAG_REPLAY").as_deref() == Ok("1") {
+        router.route("/clock", post(replay_clock))
+    } else {
+        router
+    };
     #[cfg(test)]
     let router = router.route(
         "/test/panic",
@@ -2403,6 +2411,19 @@ async fn observe(
         }
         Err(e) => fail(e).into_response(),
     }
+}
+
+/// `/clock` (replay daemons only): `{"at": "<ISO-8601 instant>"}` sets the
+/// time every ledger timestamp reads; `{"at": null}` gives it back to the
+/// system clock.
+async fn replay_clock(Json(body): Json<serde_json::Value>) -> impl IntoResponse {
+    let at = body.get("at").and_then(|v| v.as_str());
+    match at.map(crag_core::store::stamp::parse_iso_micros) {
+        Some(Some(micros)) => crag_core::store::stamp::set_replay_clock(micros),
+        Some(None) => return fail(anyhow::anyhow!("not an ISO-8601 instant")).into_response(),
+        None => crag_core::store::stamp::set_replay_clock(0),
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 /// `/close`: stop serving the ledger [`LEDGER_HEADER`] names. Its file can

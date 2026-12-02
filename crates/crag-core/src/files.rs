@@ -228,9 +228,78 @@ pub fn since(f: &Declared) -> Option<String> {
         return None;
     }
     let base = f.commit_at.as_deref()?;
+    // Asking git costs a process or two (tens of ms on Windows) and every
+    // prompt delivering this note would ask again for the same answer: kept
+    // a minute per file, base commit, the repository's HEAD and what the
+    // file holds now, so a new commit or edit is asked about at once.
+    let key = (abs.clone(), base.to_string(), now.clone(), head_of(repo));
+    if let Some(hit) = since_cache().lock().ok().and_then(|c| {
+        c.get(&key)
+            .filter(|(at, _)| at.elapsed() < SINCE_FRESH)
+            .map(|(_, v)| v.clone())
+    }) {
+        return hit;
+    }
+    let found = since_from_git(repo, rel, base, now.is_none());
+    if let Ok(mut c) = since_cache().lock() {
+        if c.len() > 4096 {
+            c.clear();
+        }
+        c.insert(key, (std::time::Instant::now(), found.clone()));
+    }
+    found
+}
+
+type SinceKey = (std::path::PathBuf, String, Option<String>, Option<String>);
+type SinceCache =
+    std::sync::Mutex<std::collections::HashMap<SinceKey, (std::time::Instant, Option<String>)>>;
+const SINCE_FRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn since_cache() -> &'static SinceCache {
+    static C: std::sync::OnceLock<SinceCache> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// The commit `repo`'s HEAD points at, read from its `.git` files: no git
+/// process, so checking it costs nothing beside the answer it guards.
+fn head_of(repo: &std::path::Path) -> Option<String> {
+    let mut git = repo.join(".git");
+    if git.is_file() {
+        // A worktree or submodule: `.git` names the real directory.
+        let link = std::fs::read_to_string(&git).ok()?;
+        git = repo.join(link.trim().strip_prefix("gitdir:")?.trim());
+    }
+    let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+    let head = head.trim();
+    let Some(r) = head.strip_prefix("ref:").map(str::trim) else {
+        return Some(head.to_string());
+    };
+    if let Ok(id) = std::fs::read_to_string(git.join(r)) {
+        return Some(id.trim().to_string());
+    }
+    // A packed ref; a worktree's refs live in the common directory.
+    let common = std::fs::read_to_string(git.join("commondir"))
+        .map(|c| git.join(c.trim()))
+        .unwrap_or_else(|_| git.clone());
+    std::fs::read_to_string(common.join(r))
+        .ok()
+        .map(|id| id.trim().to_string())
+        .or_else(|| {
+            std::fs::read_to_string(common.join("packed-refs"))
+                .ok()?
+                .lines()
+                .find_map(|l| {
+                    let (id, name) = l.split_once(' ')?;
+                    (name == r).then(|| id.to_string())
+                })
+        })
+}
+
+/// What git says happened to `rel` since `base`: the uncached half of [`since`].
+fn since_from_git(repo: &std::path::Path, rel: &str, base: &str, gone: bool) -> Option<String> {
     let git = |args: &[&str]| crate::read::git::stdout(args, repo);
     let range = format!("{base}..HEAD");
-    if now.is_none() {
+    if gone {
         // Gone: the commit that took it away, then that whole commit's
         // changes with renames found, since a log limited to the old path
         // sees only its deletion.
@@ -264,7 +333,7 @@ pub fn since(f: &Declared) -> Option<String> {
             for l in lines {
                 let cols: Vec<&str> = l.split('\t').collect();
                 if let [st, old, new] = cols.as_slice() {
-                    if st.starts_with('R') && *old == rel.as_str() {
+                    if st.starts_with('R') && *old == rel {
                         return Some(format!("{rel} was renamed to {new} by {commit}."));
                     }
                 }

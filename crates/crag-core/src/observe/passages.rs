@@ -361,9 +361,7 @@ pub fn recall(
             }
         }
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
+    let now = crate::store::stamp::now().as_secs() as i64;
     let mut out: Vec<Passage> = Vec::with_capacity(ids.len());
     let mut stmt = conn.prepare_cached(
         "SELECT session_id, folder, project, first_at, last_at, text FROM passages WHERE id = ?1",

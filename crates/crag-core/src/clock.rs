@@ -51,7 +51,11 @@ fn minute(at: OffsetDateTime) -> String {
 
 /// Now, local, to the minute: `2026-10-02 14:03`.
 pub fn now_minute() -> String {
-    minute(OffsetDateTime::now_utc())
+    let micros = crate::store::stamp::now().as_micros() as i128;
+    minute(
+        OffsetDateTime::from_unix_timestamp_nanos(micros * 1000)
+            .unwrap_or_else(|_| OffsetDateTime::now_utc()),
+    )
 }
 
 /// A stored UTC timestamp, local, to the minute; the stored text's first 16

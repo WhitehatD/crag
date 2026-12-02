@@ -104,7 +104,19 @@ const MIGRATIONS: &[Migration] = &[
     (51, "note_edits", note_edits),
     (52, "labels_are_searched", labels_are_searched),
     (53, "passages", passages),
+    (54, "subject_lookup", subject_lookup),
 ];
+
+/// A subject's notes, found by the subject alone. Every delivered note asks
+/// for the rest of its subject ([`crate::subject::live`]), whose project test
+/// (`COALESCE(project, '') = …`) cannot use the (project, subject) index, so
+/// each asked scanned every note: 40 of them cost a prompt about 250 ms.
+fn subject_lookup(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_insights_subject_only ON insights(subject);",
+    )?;
+    Ok(())
+}
 
 /// What was said, grouped into passages recall ranks beside the notes
 /// ([`crate::observe::passages`]), built from every prompt and reply already

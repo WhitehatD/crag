@@ -551,7 +551,15 @@ pub fn ranked_for(
     let mut hits = recall::ranked(conn, query, &Scope::All, POOL, POOL)?;
     let in_words: std::collections::HashSet<i64> = hits.iter().map(|h| h.id).collect();
     let near = sem.nearest(qv, POOL * 5);
-    let mut eligible = recallable(conn, query, &near, &Scope::All)?;
+    // Read nearest first, a batch at a time, until POOL of them may be
+    // recalled: reading and scoring all POOL * 5 cost most of a recall.
+    let mut eligible = HashMap::new();
+    for batch in near.chunks(POOL) {
+        eligible.extend(recallable(conn, query, batch, &Scope::All)?);
+        if eligible.len() >= POOL {
+            break;
+        }
+    }
     let mut in_near = std::collections::HashSet::new();
     let kept: Vec<i64> = near
         .iter()
@@ -574,9 +582,7 @@ pub fn ranked_for(
             }
         }
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
+    let now = crate::store::stamp::now().as_secs() as i64;
     for h in &mut hits {
         let whole = sem.similarity(qv, h.id);
         let best = super::sentences::best_cosine(conn, h.id, qv);
