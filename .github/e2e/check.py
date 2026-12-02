@@ -25,10 +25,9 @@ WINDOWS = os.name == "nt"
 HOME = Path.home()
 BIN = HOME / ".crag" / "bin" / ("crag.exe" if WINDOWS else "crag")
 DAEMON = "http://127.0.0.1:8786"
-TOKEN = f"e2e{int(time.time())}"
-# A project is a git repository: outside one, crag's hooks stay silent.
-HEADLINE = f"Deploys go out on Tuesdays ({TOKEN})"
-WORK = HOME / "e2e-project"
+STAMP = int(time.time())
+# Two projects, as users have them: a plain folder, and a git repository.
+FOLDERS = {"plain folder": HOME / "e2e-notes", "git repository": HOME / "e2e-repo"}
 
 
 def step(msg):
@@ -134,9 +133,9 @@ def claude_commands():
 class Mcp:
     """The MCP server, started and spoken to the way an agent does."""
 
-    def __init__(self, argv):
+    def __init__(self, argv, cwd):
         self.p = subprocess.Popen(
-            argv, cwd=WORK, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8"
+            argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8"
         )
         self.n = 0
 
@@ -170,10 +169,10 @@ class Mcp:
         self.p.wait(timeout=30)
 
 
-def mcp(argv):
-    step("MCP: save and recall, as Claude Code would")
-    print("server:", argv)
-    m = Mcp(argv)
+def mcp(argv, where, cwd, token):
+    step(f"MCP in a {where}: save and recall, as Claude Code would")
+    print("server:", argv, "in", cwd)
+    m = Mcp(argv, cwd)
     info = m.send("initialize", {
         "protocolVersion": "2024-11-05",
         "capabilities": {},
@@ -184,35 +183,37 @@ def mcp(argv):
     tools = [t["name"] for t in m.send("tools/list")["tools"]]
     if not {"save", "recall"} <= set(tools):
         fail(f"tools/list is {tools}")
-    m.tool("save", {
-        "headline": HEADLINE,
+    saved = m.tool("save", {
+        "headline": f"Deploys go out on Tuesdays ({token})",
         "subject": "deploy.day",
-        "story": f"The team deploys on Tuesdays so support is in for the week. Token {TOKEN}.",
+        "story": f"The team deploys on Tuesdays so support is in for the week. Token {token}.",
     })
-    found = m.tool("recall", {"query": f"deploy day {TOKEN}"})
-    if TOKEN not in found:
+    if f"in {cwd.name}." not in saved:
+        fail(f"the note was not saved in the project {cwd.name}")
+    found = m.tool("recall", {"query": f"deploy day {token}"})
+    if token not in found:
         fail("recall did not return the note just saved")
     m.close()
 
 
-def hook(command):
-    step("prompt hook, as Claude Code would run it")
+def hook(command, where, cwd, token):
+    step(f"prompt hook in a {where}, as Claude Code would run it")
     payload = {
-        "session_id": f"session-{TOKEN}",
-        "transcript_path": str(WORK / "transcript.jsonl"),
-        "cwd": str(WORK),
+        "session_id": f"session-{token}",
+        "transcript_path": str(cwd / "transcript.jsonl"),
+        "cwd": str(cwd),
         "hook_event_name": "UserPromptSubmit",
         "prompt": "which day do deploys go out?",
     }
     r = subprocess.run(argv_of(command), input=json.dumps(payload), capture_output=True,
-                       text=True, encoding="utf-8", cwd=WORK, timeout=60)
+                       text=True, encoding="utf-8", cwd=cwd, timeout=60)
     print(f"$ {command}  -> exit {r.returncode}")
     print(r.stdout[-3000:])
     if r.stderr.strip():
         print(r.stderr[-2000:])
     if r.returncode != 0:
         fail("the prompt hook failed")
-    if TOKEN not in r.stdout:
+    if token not in r.stdout:
         fail("the prompt hook did not deliver the saved note")
 
 
@@ -237,15 +238,18 @@ def uninstall():
 
 def main():
     version = sys.argv[1].lstrip("v")
-    WORK.mkdir(exist_ok=True)
-    if subprocess.run(["git", "init", "-q", str(WORK)]).returncode != 0:
+    for folder in FOLDERS.values():
+        folder.mkdir(exist_ok=True)
+    if subprocess.run(["git", "init", "-q", str(FOLDERS["git repository"])]).returncode != 0:
         fail("git init failed")
     binary(version)
     daemon()
     agents()
     prompt, server = claude_commands()
-    mcp(server)
-    hook(prompt)
+    for n, (where, cwd) in enumerate(FOLDERS.items()):
+        token = f"e2e{STAMP}x{n}"
+        mcp(server, where, cwd, token)
+        hook(prompt, where, cwd, token)
     status()
     uninstall()
     print("\nPASS", flush=True)

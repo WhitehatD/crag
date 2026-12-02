@@ -10,10 +10,11 @@
 //!   A harness reports a working directory that is often a subdirectory. The
 //!   repository is what a project means, so the root is discovered, never
 //!   assumed to be the cwd.
-//! * **No repository means no project, and no project means silence.** A hook
-//!   fires everywhere on the machine, including in directories crag has no
-//!   business in. It answers by doing nothing at all — not an error, not a
-//!   warning, nothing.
+//! * **git is used when it is there, never required.** Inside a repository
+//!   the repository is the project. A folder outside every repository is a
+//!   project of its own (or part of a known one above it), except the home
+//!   folder and a filesystem root, which are too broad to be one: there the
+//!   hook answers by doing nothing at all — not an error, not a warning.
 //! * **Never fail the session, never fail silently.** Every path here exits 0
 //!   whatever happens: a memory that breaks the tool it attaches to is worse
 //!   than no memory. But "nothing to say" and "crag is broken" must not look
@@ -151,8 +152,22 @@ fn try_standing(
                 })
             })
             .collect();
+        let session_id = incoming
+            .session_id
+            .clone()
+            .unwrap_or_else(|| UNKNOWN_SESSION.into());
         if siblings.is_empty() {
-            return Ok(None);
+            // No git here: the folder is the project, or the known project
+            // whose folder holds it. Nothing for home or a filesystem root.
+            let Some(root) = folder_root(cwd, &known, store, roots) else {
+                return Ok(None);
+            };
+            let project = project_among(&known, store, roots, &root)
+                .or_else(|| new_project(&known, store, roots, &root));
+            return Ok(Some(Standing {
+                chain: vec![RepoContext { root, project }],
+                session_id,
+            }));
         }
         let session_id = incoming
             .session_id
@@ -228,6 +243,25 @@ fn touched_among(store: &Store, session_id: &str, siblings: Vec<RepoContext>) ->
     } else {
         working
     }
+}
+
+/// The project folder for a `cwd` outside every git repository: the innermost
+/// known project rooted at `cwd` or above it, else `cwd` itself. `None` for
+/// the home folder and a filesystem root, which hold everything and are no
+/// one project.
+fn folder_root(
+    cwd: &Path,
+    known: &[String],
+    store: &Store,
+    roots: &DeviceRoots,
+) -> Option<PathBuf> {
+    let too_broad = |d: &Path| d.parent().is_none() || same_dir(d, &crate::home_dir());
+    let held = known
+        .iter()
+        .filter_map(|p| roots.resolve(store, p))
+        .filter(|r| !too_broad(r) && is_ancestor_of(r, cwd))
+        .max_by_key(|r| normalize_path_str(r).len());
+    held.or_else(|| (!too_broad(cwd)).then(|| cwd.to_path_buf()))
 }
 
 /// Forward-slash, lower-case, no trailing slash — comparable across shells
@@ -3009,17 +3043,43 @@ Shall I rotate the deploy key?"
     }
 
     #[test]
-    fn a_directory_with_no_repository_and_no_known_project_is_still_nothing() {
-        // The other half, unchanged and load-bearing: silence is still the
-        // answer where there is genuinely nothing to say. Widening the first
-        // case must not turn every scratch directory into a session.
-        let db = never_answered_ledger("nowhere");
-        let elsewhere = db.parent().unwrap().join("elsewhere");
-        std::fs::create_dir_all(&elsewhere).unwrap();
+    fn a_folder_with_no_repository_is_its_own_project() {
+        // git is used when it is there, never required: a plain folder is a
+        // project named after it.
+        let db = never_answered_ledger("plain-folder");
+        let notes = db.parent().unwrap().join("My Notes");
+        std::fs::create_dir_all(&notes).unwrap();
 
         let store = Store::open_readonly(&db).unwrap();
+        let at = |cwd: &Path| {
+            standing(
+                &Incoming {
+                    cwd: Some(cwd.to_path_buf()),
+                    session_id: Some("s".into()),
+                    ..Default::default()
+                },
+                &store,
+                &DeviceRoots::load(None),
+            )
+            .expect("a plain folder is a project")
+        };
+        let here = at(&notes);
+        assert_eq!(here.projects(), vec!["my-notes"]);
+        assert!(same_dir(here.root(), &notes));
+    }
+
+    #[test]
+    fn a_filesystem_root_is_no_project() {
+        // A root holds everything: no one project, so the hook stays silent.
+        let db = never_answered_ledger("fs-root");
+        let store = Store::open_readonly(&db).unwrap();
+        let root = std::env::temp_dir()
+            .ancestors()
+            .last()
+            .unwrap()
+            .to_path_buf();
         let incoming = Incoming {
-            cwd: Some(elsewhere),
+            cwd: Some(root),
             session_id: Some("s".into()),
             ..Default::default()
         };

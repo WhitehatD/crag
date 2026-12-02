@@ -5,6 +5,16 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-02
+
+### Changed
+
+- crag no longer needs git. A folder outside every git repository is a
+  project of its own, named after the folder, and its subfolders belong to
+  it: notes are saved there and delivered with your prompts, as in a
+  repository. Inside a repository nothing changes. The home folder and a
+  filesystem root are still no project.
+
 ## [1.0.1] - 2026-12-02
 
 ### Fixed

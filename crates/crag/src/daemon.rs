@@ -3131,7 +3131,8 @@ refs: builds on #{mine}") }),
             }
         };
         let inside = post_from(repo.join("src").to_string_lossy().into_owned()).await;
-        // Not a repository, and not a workspace directory above one either.
+        // Not a repository, and not a workspace directory above one either:
+        // a plain folder, which is a project of its own, named after it.
         let elsewhere =
             std::env::temp_dir().join(format!("crag-cwd-elsewhere-{}", std::process::id()));
         std::fs::create_dir_all(&elsewhere).unwrap();
@@ -3151,7 +3152,11 @@ refs: builds on #{mine}") }),
             Some("widget"),
             "{inside}"
         );
-        assert_eq!(project(&outside["source_id"]), None, "{outside}");
+        assert_eq!(
+            project(&outside["source_id"]),
+            Some(format!("crag-cwd-elsewhere-{}", std::process::id())),
+            "{outside}"
+        );
     }
 
     #[test]
