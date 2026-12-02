@@ -238,8 +238,21 @@ fn normalize_path_str(p: &Path) -> String {
         .to_lowercase()
 }
 
+/// `p` with every symlink resolved, normalized; `p` itself, normalized, when
+/// it cannot be resolved (it does not exist). On macOS `/var` is a link to
+/// `/private/var`, and git names a repository by the resolved path while a
+/// harness may report the linked one: the same folder, two spellings.
+fn resolved_path_str(p: &Path) -> String {
+    match std::fs::canonicalize(p) {
+        Ok(c) => normalize_path_str(Path::new(crag_core::identity::strip_verbatim(
+            &c.to_string_lossy(),
+        ))),
+        Err(_) => normalize_path_str(p),
+    }
+}
+
 pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
-    normalize_path_str(a) == normalize_path_str(b)
+    normalize_path_str(a) == normalize_path_str(b) || resolved_path_str(a) == resolved_path_str(b)
 }
 
 /// Whether `descendant` is `ancestor` itself or sits somewhere inside it.
@@ -249,9 +262,9 @@ pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
 /// (`starts_with(ancestor + "/")`) exists so `D:/play` does not match
 /// `D:/playground` — a prefix of the STRING is not a prefix of the PATH.
 fn is_ancestor_of(ancestor: &Path, descendant: &Path) -> bool {
-    let a = normalize_path_str(ancestor);
-    let d = normalize_path_str(descendant);
-    d == a || d.starts_with(&format!("{a}/"))
+    let under = |a: String, d: String| d == a || d.starts_with(&format!("{a}/"));
+    under(normalize_path_str(ancestor), normalize_path_str(descendant))
+        || under(resolved_path_str(ancestor), resolved_path_str(descendant))
 }
 
 fn known_projects(store: &Store) -> Vec<String> {
