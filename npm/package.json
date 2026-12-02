@@ -1,12 +1,9 @@
 {
   "name": "@whitehatd/crag",
-  "version": "1.0.0",
-  "description": "One memory shared by every coding agent on your machine: Claude Code, Codex, Cursor, Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid and Grok. This package downloads the native crag binary from GitHub Releases.",
+  "version": "1.0.1",
+  "description": "One memory shared by every coding agent on your machine: Claude Code, Codex, Cursor, Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid and Grok.",
   "bin": {
     "crag": "bin/crag.js"
-  },
-  "scripts": {
-    "postinstall": "node install.js"
   },
   "os": [
     "darwin",
@@ -22,7 +19,6 @@
   },
   "files": [
     "bin",
-    "install.js",
     "README.md",
     "LICENSE"
   ],
@@ -44,7 +40,7 @@
     "local-first"
   ],
   "author": "Alexandru Cioc (WhitehatD)",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "FSL-1.1-ALv2",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/WhitehatD/crag.git",

@@ -1,29 +1,157 @@
 #!/usr/bin/env node
 'use strict';
 
-// This file IS the npm package's only logic. It contains none of crag's own
-// behavior -- that all lives in the native binary postinstall downloaded to
-// ../crag-bin/. This just execs it, passing argv and stdio straight
-// through, and exits with whatever code the real binary exits with.
+// The npm package is a way to get the crag binary, nothing more. On first run
+// this downloads the binary for this machine from the GitHub Release of this
+// package's version, checks it against the release's checksums.txt, and puts it at ~/.crag/bin, where
+// every installer puts it and where agents are connected to it. Then it runs
+// it with your arguments. There is no install script: npm 12 blocks those by
+// default, and a download at first run needs nothing from npm.
+//
+// A binary already at ~/.crag/bin that is this version or newer is used as
+// it is. An older one is replaced; a running daemon keeps the old file open,
+// so it is renamed aside rather than overwritten.
 
-const path = require('path');
+const https = require('https');
 const fs = require('fs');
-const { spawnSync } = require('child_process');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { spawnSync, execFileSync } = require('child_process');
 
-const bin = process.platform === 'win32' ? 'crag.exe' : 'crag';
-const binPath = path.join(__dirname, '..', 'crag-bin', bin);
+const REPO = 'WhitehatD/crag';
+const VERSION = require('../package.json').version;
+const TAG = `v${VERSION}`;
 
-if (!fs.existsSync(binPath)) {
-  console.error(
-    `\n  crag binary not found at ${binPath}\n` +
-      '  postinstall did not complete -- try: npm rebuild @whitehatd/crag\n'
-  );
+const TARGETS = {
+  'win32-x64': { target: 'x86_64-pc-windows-msvc', ext: 'zip', bin: 'crag.exe' },
+  'linux-x64': { target: 'x86_64-unknown-linux-gnu', ext: 'tar.gz', bin: 'crag' },
+  'darwin-x64': { target: 'x86_64-apple-darwin', ext: 'tar.gz', bin: 'crag' },
+  'darwin-arm64': { target: 'aarch64-apple-darwin', ext: 'tar.gz', bin: 'crag' },
+};
+
+function die(msg) {
+  process.stderr.write(`\n  crag: ${msg}\n\n`);
   process.exit(1);
 }
 
-const result = spawnSync(binPath, process.argv.slice(2), { stdio: 'inherit' });
-if (result.error) {
-  console.error(`\n  failed to run ${binPath}: ${result.error.message}\n`);
-  process.exit(1);
+function say(msg) {
+  process.stderr.write(`  ${msg}\n`);
 }
-process.exit(result.status === null ? 1 : result.status);
+
+function fetch(url, dest) {
+  return new Promise((resolve, reject) => {
+    https
+      .get(url, { headers: { 'User-Agent': 'crag-npm' } }, (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume();
+          fetch(res.headers.location, dest).then(resolve, reject);
+          return;
+        }
+        if (res.statusCode !== 200) {
+          res.resume();
+          reject(new Error(`HTTP ${res.statusCode} for ${url}`));
+          return;
+        }
+        const file = fs.createWriteStream(dest);
+        res.pipe(file);
+        file.on('finish', () => file.close(resolve));
+        file.on('error', reject);
+      })
+      .on('error', reject);
+  });
+}
+
+/** "1.2.3" -> [1, 2, 3]; anything unreadable -> null. */
+function parse(v) {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(v || '');
+  return m ? m.slice(1).map(Number) : null;
+}
+
+function atLeast(have, want) {
+  for (let i = 0; i < 3; i++) {
+    if (have[i] !== want[i]) return have[i] > want[i];
+  }
+  return true;
+}
+
+/** The version of the binary at `bin`, or null when it is missing or will not run. */
+function installedVersion(bin) {
+  if (!fs.existsSync(bin)) return null;
+  const r = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 10000 });
+  return r.status === 0 ? parse(r.stdout) : null;
+}
+
+async function download(plat, dest) {
+  const asset = `crag-${TAG}-${plat.target}.${plat.ext}`;
+  const base = `https://github.com/${REPO}/releases/download/${TAG}`;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-'));
+  try {
+    const archive = path.join(tmp, asset);
+    say(`downloading crag ${TAG} for ${plat.target}`);
+    await fetch(`${base}/${asset}`, archive);
+    await fetch(`${base}/checksums.txt`, path.join(tmp, 'checksums.txt'));
+
+    // checksums.txt holds one sha256sum line per release asset:
+    // `<sha256>  <asset>`, or `<sha256> *<asset>` from a binary-mode run.
+    const line = fs
+      .readFileSync(path.join(tmp, 'checksums.txt'), 'utf8')
+      .split(/\r?\n/)
+      .find((l) => (l.trim().split(/\s+/)[1] || '').replace(/^\*/, '') === asset);
+    if (!line) die(`the release's checksums.txt has no line for ${asset}`);
+    const expected = line.trim().split(/\s+/)[0];
+    const actual = crypto.createHash('sha256').update(fs.readFileSync(archive)).digest('hex');
+    if (expected !== actual) die(`checksum mismatch for ${asset}\n  expected ${expected}\n  got      ${actual}`);
+
+    if (plat.ext === 'zip') {
+      execFileSync('powershell', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Expand-Archive -LiteralPath '${archive}' -DestinationPath '${tmp}' -Force`,
+      ]);
+    } else {
+      execFileSync('tar', ['-xzf', archive, '-C', tmp]);
+    }
+    const extracted = path.join(tmp, `crag-${TAG}-${plat.target}`, plat.bin);
+    if (!fs.existsSync(extracted)) die(`the release archive has no ${plat.bin} in it`);
+
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    if (fs.existsSync(dest)) {
+      try {
+        fs.renameSync(dest, `${dest}.old-${Date.now()}`);
+      } catch (_) {
+        /* the copy below says whether it could be replaced */
+      }
+    }
+    fs.copyFileSync(extracted, dest);
+    fs.chmodSync(dest, 0o755);
+    say(`installed ${dest}\n`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const key = `${process.platform}-${process.arch}`;
+  const plat = TARGETS[key];
+  if (!plat) {
+    die(`there is no prebuilt crag for ${key}.\n  Build it from source: cargo install --git https://github.com/${REPO} crag`);
+  }
+
+  const bin = path.join(os.homedir(), '.crag', 'bin', plat.bin);
+  const have = installedVersion(bin);
+  if (!have || !atLeast(have, parse(VERSION))) {
+    try {
+      await download(plat, bin);
+    } catch (e) {
+      die(`could not download crag ${TAG}: ${e.message}`);
+    }
+  }
+
+  const r = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit' });
+  if (r.error) die(`could not run ${bin}: ${r.error.message}`);
+  process.exit(r.status === null ? 1 : r.status);
+}
+
+main().catch((e) => die(e.message));

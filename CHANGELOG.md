@@ -5,6 +5,16 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-02
+
+### Fixed
+
+- The npm package works with npm 12, which blocks install scripts by default.
+  It has no install script now: the first run downloads the binary for the
+  machine from this release, checks its SHA-256 and puts it in `~/.crag/bin`,
+  where every installer puts it. `npx @whitehatd/crag init` sets crag up.
+- The npm page shows what crag is, and its license reads FSL-1.1-ALv2.
+
 ## [1.0.0] - 2026-12-02
 
 crag 1.0 is a new product under the old name: one memory shared by every coding

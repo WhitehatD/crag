@@ -1,21 +1,60 @@
-# @whitehatd/crag
+<p align="center">
+  <img src="https://raw.githubusercontent.com/WhitehatD/crag/master/assets/logo.svg" width="200" alt="crag">
+</p>
 
-This package is a download shim, not an implementation. `npm install` runs
-`postinstall` → `install.js`, which fetches the matching native binary for
-your platform from [GitHub Releases](https://github.com/WhitehatD/crag/releases)
-and verifies its checksum. `bin/crag.js` execs that binary, passing your
-arguments straight through.
+<p align="center"><b>Your AI agents forget. crag doesn't.</b></p>
 
-There is no memory logic in this package — that all lives
-in the Rust binary at `crates/crag` in the main repo. If you are reading this
-file's source rather than running the package, you are in the wrong place;
-see the [repo root README](../README.md).
+One memory shared by every coding agent on your machine: Claude Code, Codex,
+Cursor, Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid and Grok.
+Open a new session, say "continue", and the agent already knows where you left off.
+
+## Install
 
 ```bash
-npx @whitehatd/crag --help
+npx @whitehatd/crag init
 ```
 
-Supported platforms: `win32-x64`, `linux-x64`, `darwin-x64`, `darwin-arm64`
-(whatever `.github/workflows/release.yml` currently builds). Anything else
-fails `postinstall` with a message pointing at `cargo install` instead of
-silently installing a package with no binary in it.
+crag finds the agents on your machine, connects each one and runs in the
+background. Then just work. `crag uninstall` removes it and leaves your memory
+file where it is.
+
+The first run downloads the crag binary for your machine from
+[GitHub Releases](https://github.com/WhitehatD/crag/releases), checks its
+SHA-256 and puts it in `~/.crag/bin`. Without npm:
+
+```bash
+curl -fsSL https://crag.sh/install.sh | sh     # macOS, Linux
+irm https://crag.sh/install.ps1 | iex          # Windows
+```
+
+## What it does
+
+- **Picks up where you left off.** crag keeps what every session saw and said.
+  The first prompt of a new session gets where the last one stopped: your last
+  words, what the agent was doing, and the notes that matter.
+- **Every agent shares it.** A note Claude Code saves is there for Codex,
+  Cursor and the rest, in every project, with the nearest project first.
+- **It arrives before the agent asks.** In supported agents, crag puts what
+  matters next to your prompt, and next to a file when the agent opens one.
+- **The newest note wins.** Save a new note on the same subject and every agent
+  gets the new value, with the old one shown under it, dated.
+- **Stored on your machine.** One binary, one SQLite file, search by words and
+  meaning. Remembering makes no AI calls.
+
+## Results
+
+<img src="https://raw.githubusercontent.com/WhitehatD/crag/master/assets/results-light.svg" width="760" alt="After a break, how often the agent already knew where you left off: crag 51%, Mem0 34%, Letta 24%, LangMem 21%, agentmemory 21%, no memory 13%.">
+
+We replayed 72 days of real coding work into every memory, then checked 270
+times whether the agent knew where you left off after a break. A judge graded
+each answer without knowing which memory gave it.
+[How it was run](https://github.com/WhitehatD/crag#results).
+
+## Links
+
+- Website: [crag.sh](https://crag.sh)
+- Source, docs and every agent crag supports: [github.com/WhitehatD/crag](https://github.com/WhitehatD/crag)
+- Issues: [github.com/WhitehatD/crag/issues](https://github.com/WhitehatD/crag/issues)
+
+License: [Functional Source License 1.1, Apache 2.0 future](https://github.com/WhitehatD/crag/blob/master/LICENSE).
+Each version becomes Apache 2.0 two years after its release.
