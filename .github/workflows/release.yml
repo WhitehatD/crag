@@ -120,42 +120,12 @@ jobs:
             crag-*.tar.gz.sha256
           if-no-files-found: error
 
-  # Every binary runs on a machine like a user's before anything is released:
-  # the oldest Linux crag supports, and both kinds of Mac.
-  smoke:
-    name: Runs on ${{ matrix.name }}
-    needs: build
-    runs-on: ${{ matrix.os }}
-    container: ${{ matrix.container }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: Windows, os: windows-latest, target: x86_64-pc-windows-msvc, ext: zip, bin: crag.exe }
-          - { name: Ubuntu 22.04, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, ext: tar.gz, bin: crag }
-          - { name: Debian 12, os: ubuntu-latest, container: 'debian:12', target: x86_64-unknown-linux-gnu, ext: tar.gz, bin: crag }
-          - { name: Ubuntu 24.04, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, ext: tar.gz, bin: crag }
-          - { name: macOS Intel, os: macos-15-intel, target: x86_64-apple-darwin, ext: tar.gz, bin: crag }
-          - { name: macOS Apple Silicon, os: macos-15, target: aarch64-apple-darwin, ext: tar.gz, bin: crag }
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: crag-${{ matrix.target }}
-      - name: Run it
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="${{ inputs.tag || github.ref_name }}"
-          stage="crag-$tag-${{ matrix.target }}"
-          if [ "${{ matrix.ext }}" = zip ]; then 7z x -y "$stage.zip" >/dev/null; else tar -xzf "$stage.tar.gz"; fi
-          bin="$stage/${{ matrix.bin }}"
-          "$bin" --version | tee version.txt
-          grep -q "crag ${tag#v}" version.txt
-          "$bin" --help >/dev/null
-
+  # The release is published as a prerelease first: its downloads are real,
+  # but `releases/latest` (what the installers fetch) still points at the
+  # previous version until every platform has installed it and used it.
   release:
-    name: Publish GitHub Release
-    needs: [build, smoke]
+    name: Publish GitHub Release (prerelease)
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -223,6 +193,8 @@ jobs:
           tag_name: ${{ steps.tag.outputs.tag }}
           name: crag ${{ steps.tag.outputs.tag }}
           body_path: release-notes.md
+          prerelease: true
+          make_latest: false
           files: |
             dist/*.zip
             dist/*.tar.gz
@@ -230,11 +202,89 @@ jobs:
             dist/*.sigstore.json
           fail_on_unmatched_files: true
 
+  # Install crag on fresh machines the way users do, from the prerelease's
+  # real downloads, and use it the way an agent does. .github/e2e/check.py
+  # says what is checked.
+  install:
+    name: Install on ${{ matrix.name }} (${{ matrix.via }})
+    needs: release
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-latest, via: install.ps1 }
+          - { name: Windows, os: windows-latest, via: npm }
+          - { name: macOS Apple Silicon, os: macos-15, via: install.sh }
+          - { name: macOS Apple Silicon, os: macos-15, via: npm }
+          - { name: macOS Intel, os: macos-15-intel, via: install.sh }
+          - { name: Ubuntu 22.04, os: ubuntu-22.04, via: install.sh }
+          - { name: Ubuntu 24.04, os: ubuntu-24.04, via: install.sh }
+          - { name: Ubuntu 24.04, os: ubuntu-24.04, via: npm }
+          - { name: Debian 12, os: ubuntu-latest, container: 'debian:12', via: install.sh }
+          - { name: Fedora 41, os: ubuntu-latest, container: 'fedora:41', via: install.sh }
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      CRAG_VERSION: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: What a bare container lacks
+        if: matrix.container
+        run: |
+          if command -v apt-get >/dev/null; then
+            apt-get update -qq && apt-get install -y -qq curl ca-certificates python3 >/dev/null
+          else
+            dnf install -y -q curl python3 tar gzip >/dev/null
+          fi
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@v5
+        if: matrix.via == 'npm'
+        with:
+          node-version: '22'
+      # Agents a user would have: crag connects whichever it finds.
+      - name: Agents on this machine
+        shell: bash
+        run: |
+          mkdir -p ~/.claude ~/.codex ~/.cursor ~/.gemini
+          echo '{}' > ~/.gemini/settings.json
+      - name: Install with install.sh
+        if: matrix.via == 'install.sh'
+        shell: bash
+        run: sh install.sh
+      - name: Install with install.ps1
+        if: matrix.via == 'install.ps1'
+        shell: pwsh
+        run: Get-Content install.ps1 -Raw | Invoke-Expression
+      - name: Install with npm
+        if: matrix.via == 'npm'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd npm && npm pack --silent && npm install -g ./whitehatd-crag-*.tgz
+          cd "$HOME" && crag init
+      - name: Use it as an agent does
+        shell: bash
+        run: |
+          if command -v python3 >/dev/null && python3 --version >/dev/null 2>&1; then py=python3; else py=python; fi
+          "$py" .github/e2e/check.py "$TAG"
+
+  # Every platform installed it and used it: make it the latest release.
+  promote:
+    name: Make it the latest release
+    needs: install
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "${{ inputs.tag || github.ref_name }}" --repo "${{ github.repository }}" --prerelease=false --latest
+
   npm:
     name: Publish to npm
-    needs: release
-    # Runs after a release, or alone when re-publishing a tag whose release exists.
-    if: ${{ always() && (needs.release.result == 'success' || inputs.npm_only) }}
+    needs: promote
+    # Runs after a promoted release, or alone when re-publishing a tag whose release exists.
+    if: ${{ always() && (needs.promote.result == 'success' || inputs.npm_only) }}
     runs-on: ubuntu-latest
     # Trusted publishing: npm trusts this workflow (release.yml in
     # WhitehatD/crag) through GitHub's OIDC token, so there is no npm token to

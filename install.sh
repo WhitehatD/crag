@@ -77,27 +77,22 @@ say "downloading $asset"
 fetch "$base/$asset" "$tmp/$asset" || die "download failed: $base/$asset"
 
 # ── Verify before trusting ───────────────────────────────────────────────
-# A checksum that cannot be checked is reported, not silently skipped: the
-# user should know which of the two happened.
-if fetch "$base/$asset.sha256" "$tmp/$asset.sha256" 2>/dev/null; then
-    expected="$(cut -d' ' -f1 < "$tmp/$asset.sha256")"
-    if command -v sha256sum >/dev/null 2>&1; then
-        actual="$(sha256sum "$tmp/$asset" | cut -d' ' -f1)"
-    elif command -v shasum >/dev/null 2>&1; then
-        actual="$(shasum -a 256 "$tmp/$asset" | cut -d' ' -f1)"
-    else
-        actual=""
-        say "no sha256 tool available — skipping verification"
-    fi
-    if [ -n "$actual" ]; then
-        [ "$expected" = "$actual" ] || die "checksum mismatch
+# The release's checksums.txt has one sha256sum line per asset. A download
+# that cannot be checked is refused, not installed on trust.
+fetch "$base/checksums.txt" "$tmp/checksums.txt" || die "could not download $base/checksums.txt"
+expected="$(sed -n "s/^\([0-9a-f]\{64\}\) [ *]$asset\$/\1/p" "$tmp/checksums.txt" | head -n 1)"
+[ -n "$expected" ] || die "checksums.txt has no line for $asset"
+if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$tmp/$asset" | cut -d' ' -f1)"
+elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$tmp/$asset" | cut -d' ' -f1)"
+else
+    die "sha256sum or shasum is needed to verify the download"
+fi
+[ "$expected" = "$actual" ] || die "checksum mismatch for $asset
        expected $expected
        actual   $actual"
-        say "checksum ok"
-    fi
-else
-    say "no published checksum for this asset — skipping verification"
-fi
+say "checksum ok"
 
 # ── Install ──────────────────────────────────────────────────────────────
 tar -xzf "$tmp/$asset" -C "$tmp"

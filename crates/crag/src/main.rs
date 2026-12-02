@@ -58,6 +58,19 @@ calls, reached through `crag mcp`.
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `crag <command> --help` prints the usage and does nothing else. Without
+    // this, `crag init --help` ran init, rewriting every agent's config.
+    if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    // The two commands that change the machine take only the flags they know,
+    // so a typo stops them instead of being ignored.
+    match args.first().map(String::as_str) {
+        Some("init") => known_flags(&args[1..], &["--db", "--telemetry"], &["--no-service"])?,
+        Some("uninstall") => known_flags(&args[1..], &[], &[])?,
+        _ => {}
+    }
     match args.first().map(String::as_str) {
         Some("init") => init(&args[1..]),
         Some("uninstall") => uninstall_all(),
@@ -138,6 +151,22 @@ fn main() -> Result<()> {
             std::process::exit(2);
         }
     }
+}
+
+/// Refuse any argument that is not one of `valued` (followed by its value)
+/// or `bare`.
+fn known_flags(argv: &[String], valued: &[&str], bare: &[&str]) -> Result<()> {
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        if valued.contains(&a.as_str()) {
+            if it.next().is_none() {
+                bail!("{a} needs a value\n\n{USAGE}");
+            }
+        } else if !bare.contains(&a.as_str()) {
+            bail!("unknown argument {a:?}\n\n{USAGE}");
+        }
+    }
+    Ok(())
 }
 
 struct Args {

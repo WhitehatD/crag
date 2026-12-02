@@ -16,6 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The npm page shows what crag is, and its license reads FSL-1.1-ALv2.
 - The Linux binary runs on Ubuntu 22.04, Debian 12 and newer. 1.0.0's needed
   glibc 2.43 and failed to start on most Linux machines.
+- `crag init --help` printed nothing and ran init. Every command now prints
+  its usage for `--help`, and `init` and `uninstall` refuse arguments they
+  do not know.
+- install.sh and install.ps1 check the download against the release's
+  checksums.txt and stop when they cannot. They skipped the check before,
+  because the per-asset checksum files they looked for were never published.
+- Every release is installed on Windows, macOS (Apple Silicon and Intel),
+  Ubuntu 22.04 and 24.04, Debian 12 and Fedora 41, by install.sh,
+  install.ps1 and npm, and used the way an agent uses it, before it becomes
+  the latest release.
 
 ## [1.0.0] - 2026-12-02
 

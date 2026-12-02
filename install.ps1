@@ -24,6 +24,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# `irm ... | iex` cannot pass parameters; CRAG_VERSION pins a tag the same
+# way it does for install.sh.
+if (-not $Version -and $env:CRAG_VERSION) { $Version = $env:CRAG_VERSION }
 $Repo   = 'WhitehatD/crag'
 $BinDir = "$CragHome\bin"
 
@@ -62,19 +65,25 @@ try {
     }
 
     # ── Verify before trusting ────────────────────────────────────────────
-    $shaPath = Join-Path $tmp "$asset.sha256"
+    # The release's checksums.txt has one sha256sum line per asset. A
+    # download that cannot be checked is refused, not installed on trust.
+    $sumsPath = Join-Path $tmp 'checksums.txt'
     try {
-        Invoke-WebRequest -Uri "$base/$asset.sha256" -OutFile $shaPath -ErrorAction Stop
-        # Release checksums are `sha256sum` format: "<hash>  <filename>".
-        $expected = (Get-Content $shaPath).Split(' ')[0].Trim()
-        $actual   = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-        if ($expected -ne $actual) {
-            Die "checksum mismatch`n       expected $expected`n       actual   $actual"
-        }
-        Say "checksum ok"
+        Invoke-WebRequest -Uri "$base/checksums.txt" -OutFile $sumsPath
     } catch {
-        Say "no published checksum for this asset -- skipping verification"
+        Die "could not download $base/checksums.txt"
     }
+    $expected = $null
+    foreach ($line in Get-Content $sumsPath) {
+        $parts = $line.Trim() -split '\s+'
+        if ($parts.Count -ge 2 -and $parts[1].TrimStart('*') -eq $asset) { $expected = $parts[0].ToLower() }
+    }
+    if (-not $expected) { Die "checksums.txt has no line for $asset" }
+    $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+    if ($expected -ne $actual) {
+        Die "checksum mismatch for $asset`n       expected $expected`n       actual   $actual"
+    }
+    Say "checksum ok"
 
     # ── Install ───────────────────────────────────────────────────────────
     Expand-Archive -Path $zipPath -DestinationPath $tmp -Force
