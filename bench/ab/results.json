@@ -1,0 +1,2543 @@
+{
+ "benchmark": "blind replay of real coding-agent sessions",
+ "harness": "bench/ab",
+ "history": {
+  "days": 72,
+  "sessions": 205,
+  "events": 46463,
+  "first": "2026-09-14",
+  "last": "2026-12-01",
+  "test_prompts": 270,
+  "per_day": [
+   {
+    "d": "2026-09-14",
+    "events": 212,
+    "tests": 0
+   },
+   {
+    "d": "2026-09-15",
+    "events": 158,
+    "tests": 2
+   },
+   {
+    "d": "2026-09-16",
+    "events": 58,
+    "tests": 1
+   },
+   {
+    "d": "2026-09-17",
+    "events": 203,
+    "tests": 1
+   },
+   {
+    "d": "2026-09-18",
+    "events": 233,
+    "tests": 2
+   },
+   {
+    "d": "2026-09-19",
+    "events": 325,
+    "tests": 4
+   },
+   {
+    "d": "2026-09-20",
+    "events": 1679,
+    "tests": 3
+   },
+   {
+    "d": "2026-09-21",
+    "events": 1956,
+    "tests": 4
+   },
+   {
+    "d": "2026-09-22",
+    "events": 1805,
+    "tests": 8
+   },
+   {
+    "d": "2026-09-23",
+    "events": 1135,
+    "tests": 2
+   },
+   {
+    "d": "2026-09-24",
+    "events": 1287,
+    "tests": 6
+   },
+   {
+    "d": "2026-09-25",
+    "events": 936,
+    "tests": 7
+   },
+   {
+    "d": "2026-09-26",
+    "events": 1196,
+    "tests": 6
+   },
+   {
+    "d": "2026-09-27",
+    "events": 56,
+    "tests": 0
+   },
+   {
+    "d": "2026-09-28",
+    "events": 283,
+    "tests": 3
+   },
+   {
+    "d": "2026-09-29",
+    "events": 73,
+    "tests": 1
+   },
+   {
+    "d": "2026-09-30",
+    "events": 421,
+    "tests": 7
+   },
+   {
+    "d": "2026-10-01",
+    "events": 521,
+    "tests": 2
+   },
+   {
+    "d": "2026-10-02",
+    "events": 291,
+    "tests": 2
+   },
+   {
+    "d": "2026-10-03",
+    "events": 197,
+    "tests": 3
+   },
+   {
+    "d": "2026-10-04",
+    "events": 309,
+    "tests": 3
+   },
+   {
+    "d": "2026-10-05",
+    "events": 672,
+    "tests": 4
+   },
+   {
+    "d": "2026-10-06",
+    "events": 1123,
+    "tests": 3
+   },
+   {
+    "d": "2026-10-07",
+    "events": 616,
+    "tests": 6
+   },
+   {
+    "d": "2026-10-09",
+    "events": 313,
+    "tests": 3
+   },
+   {
+    "d": "2026-10-10",
+    "events": 650,
+    "tests": 7
+   },
+   {
+    "d": "2026-10-11",
+    "events": 537,
+    "tests": 2
+   },
+   {
+    "d": "2026-10-12",
+    "events": 186,
+    "tests": 3
+   },
+   {
+    "d": "2026-10-13",
+    "events": 208,
+    "tests": 7
+   },
+   {
+    "d": "2026-10-14",
+    "events": 516,
+    "tests": 8
+   },
+   {
+    "d": "2026-10-15",
+    "events": 157,
+    "tests": 5
+   },
+   {
+    "d": "2026-10-16",
+    "events": 26,
+    "tests": 1
+   },
+   {
+    "d": "2026-10-17",
+    "events": 1506,
+    "tests": 5
+   },
+   {
+    "d": "2026-10-18",
+    "events": 1401,
+    "tests": 2
+   },
+   {
+    "d": "2026-10-19",
+    "events": 870,
+    "tests": 4
+   },
+   {
+    "d": "2026-10-20",
+    "events": 71,
+    "tests": 2
+   },
+   {
+    "d": "2026-10-21",
+    "events": 357,
+    "tests": 5
+   },
+   {
+    "d": "2026-10-22",
+    "events": 120,
+    "tests": 5
+   },
+   {
+    "d": "2026-10-23",
+    "events": 496,
+    "tests": 5
+   },
+   {
+    "d": "2026-10-24",
+    "events": 342,
+    "tests": 5
+   },
+   {
+    "d": "2026-10-25",
+    "events": 871,
+    "tests": 3
+   },
+   {
+    "d": "2026-10-26",
+    "events": 102,
+    "tests": 1
+   },
+   {
+    "d": "2026-10-27",
+    "events": 264,
+    "tests": 3
+   },
+   {
+    "d": "2026-10-28",
+    "events": 148,
+    "tests": 6
+   },
+   {
+    "d": "2026-10-29",
+    "events": 220,
+    "tests": 3
+   },
+   {
+    "d": "2026-10-30",
+    "events": 373,
+    "tests": 4
+   },
+   {
+    "d": "2026-11-01",
+    "events": 359,
+    "tests": 5
+   },
+   {
+    "d": "2026-11-07",
+    "events": 649,
+    "tests": 7
+   },
+   {
+    "d": "2026-11-08",
+    "events": 145,
+    "tests": 0
+   },
+   {
+    "d": "2026-11-09",
+    "events": 630,
+    "tests": 4
+   },
+   {
+    "d": "2026-11-10",
+    "events": 616,
+    "tests": 4
+   },
+   {
+    "d": "2026-11-11",
+    "events": 951,
+    "tests": 7
+   },
+   {
+    "d": "2026-11-12",
+    "events": 2015,
+    "tests": 8
+   },
+   {
+    "d": "2026-11-13",
+    "events": 922,
+    "tests": 2
+   },
+   {
+    "d": "2026-11-14",
+    "events": 140,
+    "tests": 4
+   },
+   {
+    "d": "2026-11-15",
+    "events": 692,
+    "tests": 2
+   },
+   {
+    "d": "2026-11-16",
+    "events": 418,
+    "tests": 2
+   },
+   {
+    "d": "2026-11-17",
+    "events": 393,
+    "tests": 2
+   },
+   {
+    "d": "2026-11-18",
+    "events": 159,
+    "tests": 4
+   },
+   {
+    "d": "2026-11-19",
+    "events": 41,
+    "tests": 1
+   },
+   {
+    "d": "2026-11-20",
+    "events": 601,
+    "tests": 4
+   },
+   {
+    "d": "2026-11-21",
+    "events": 1243,
+    "tests": 4
+   },
+   {
+    "d": "2026-11-22",
+    "events": 454,
+    "tests": 2
+   },
+   {
+    "d": "2026-11-23",
+    "events": 748,
+    "tests": 5
+   },
+   {
+    "d": "2026-11-24",
+    "events": 1105,
+    "tests": 4
+   },
+   {
+    "d": "2026-11-25",
+    "events": 1146,
+    "tests": 6
+   },
+   {
+    "d": "2026-11-26",
+    "events": 1090,
+    "tests": 5
+   },
+   {
+    "d": "2026-11-27",
+    "events": 356,
+    "tests": 3
+   },
+   {
+    "d": "2026-11-28",
+    "events": 2275,
+    "tests": 6
+   },
+   {
+    "d": "2026-11-29",
+    "events": 1123,
+    "tests": 1
+   },
+   {
+    "d": "2026-11-30",
+    "events": 1912,
+    "tests": 7
+   },
+   {
+    "d": "2026-12-01",
+    "events": 801,
+    "tests": 2
+   }
+  ]
+ },
+ "answerer": "claude-haiku-5-5",
+ "grader": "claude-sonnet-5-5",
+ "context_chars": 6000,
+ "runs": {
+  "main": {
+   "what": "Grader sees the real agent's reply and the operator's next message",
+   "all": {
+    "n": 270,
+    "systems": [
+     {
+      "id": "crag-used",
+      "name": "crag (after use)",
+      "mean": 2.644,
+      "best": 73,
+      "ci95": [
+       2.52,
+       2.77
+      ],
+      "picked_up": 0.507,
+      "picked_up_ci95": [
+       0.444,
+       0.567
+      ],
+      "misled": 0.141
+     },
+     {
+      "id": "crag-auto",
+      "name": "crag (first session)",
+      "mean": 2.556,
+      "best": 57,
+      "ci95": [
+       2.46,
+       2.66
+      ],
+      "picked_up": 0.459,
+      "picked_up_ci95": [
+       0.4,
+       0.519
+      ],
+      "misled": 0.067,
+      "vs_crag": {
+       "crag_wins": 75,
+       "crag_losses": 64,
+       "ties": 131,
+       "p": 0.4,
+       "win_rate": 0.54,
+       "lead": 0.089,
+       "lead_ci95": [
+        -0.03,
+        0.211
+       ]
+      }
+     },
+     {
+      "id": "mem0-turns",
+      "name": "Mem0",
+      "mean": 2.193,
+      "best": 54,
+      "ci95": [
+       2.07,
+       2.32
+      ],
+      "picked_up": 0.341,
+      "picked_up_ci95": [
+       0.285,
+       0.4
+      ],
+      "misled": 0.311,
+      "vs_crag": {
+       "crag_wins": 129,
+       "crag_losses": 68,
+       "ties": 73,
+       "p": 1.7e-05,
+       "win_rate": 0.655,
+       "lead": 0.452,
+       "lead_ci95": [
+        0.274,
+        0.619
+       ]
+      }
+     },
+     {
+      "id": "none",
+      "name": "no memory",
+      "mean": 2.067,
+      "best": 30,
+      "ci95": [
+       2.0,
+       2.14
+      ],
+      "picked_up": 0.126,
+      "picked_up_ci95": [
+       0.089,
+       0.167
+      ],
+      "misled": 0.104,
+      "vs_crag": {
+       "crag_wins": 129,
+       "crag_losses": 51,
+       "ties": 90,
+       "p": 5.5e-09,
+       "win_rate": 0.717,
+       "lead": 0.578,
+       "lead_ci95": [
+        0.43,
+        0.719
+       ]
+      }
+     },
+     {
+      "id": "letta-turns",
+      "name": "Letta",
+      "mean": 1.885,
+      "best": 17,
+      "ci95": [
+       1.77,
+       2.0
+      ],
+      "picked_up": 0.244,
+      "picked_up_ci95": [
+       0.196,
+       0.296
+      ],
+      "misled": 0.43,
+      "vs_crag": {
+       "crag_wins": 150,
+       "crag_losses": 42,
+       "ties": 78,
+       "p": 1.9e-15,
+       "win_rate": 0.781,
+       "lead": 0.759,
+       "lead_ci95": [
+        0.596,
+        0.926
+       ]
+      }
+     },
+     {
+      "id": "langmem-turns",
+      "name": "LangMem",
+      "mean": 1.856,
+      "best": 29,
+      "ci95": [
+       1.75,
+       1.97
+      ],
+      "picked_up": 0.207,
+      "picked_up_ci95": [
+       0.163,
+       0.259
+      ],
+      "misled": 0.415,
+      "vs_crag": {
+       "crag_wins": 147,
+       "crag_losses": 50,
+       "ties": 73,
+       "p": 2.8e-12,
+       "win_rate": 0.746,
+       "lead": 0.789,
+       "lead_ci95": [
+        0.622,
+        0.956
+       ]
+      }
+     }
+    ]
+   },
+   "needs_memory": {
+    "n": 239,
+    "systems": [
+     {
+      "id": "crag-used",
+      "name": "crag (after use)",
+      "mean": 2.669,
+      "best": 72,
+      "ci95": [
+       2.53,
+       2.81
+      ],
+      "picked_up": 0.527,
+      "picked_up_ci95": [
+       0.464,
+       0.594
+      ],
+      "misled": 0.151
+     },
+     {
+      "id": "crag-auto",
+      "name": "crag (first session)",
+      "mean": 2.582,
+      "best": 54,
+      "ci95": [
+       2.47,
+       2.69
+      ],
+      "picked_up": 0.481,
+      "picked_up_ci95": [
+       0.418,
+       0.544
+      ],
+      "misled": 0.067,
+      "vs_crag": {
+       "crag_wins": 70,
+       "crag_losses": 62,
+       "ties": 107,
+       "p": 0.54,
+       "win_rate": 0.53,
+       "lead": 0.088,
+       "lead_ci95": [
+        -0.042,
+        0.23
+       ]
+      }
+     },
+     {
+      "id": "mem0-turns",
+      "name": "Mem0",
+      "mean": 2.197,
+      "best": 53,
+      "ci95": [
+       2.06,
+       2.33
+      ],
+      "picked_up": 0.343,
+      "picked_up_ci95": [
+       0.285,
+       0.406
+      ],
+      "misled": 0.322,
+      "vs_crag": {
+       "crag_wins": 117,
+       "crag_losses": 63,
+       "ties": 59,
+       "p": 7e-05,
+       "win_rate": 0.65,
+       "lead": 0.473,
+       "lead_ci95": [
+        0.268,
+        0.669
+       ]
+      }
+     },
+     {
+      "id": "none",
+      "name": "no memory",
+      "mean": 1.937,
+      "best": 18,
+      "ci95": [
+       1.89,
+       1.99
+      ],
+      "picked_up": 0.05,
+      "picked_up_ci95": [
+       0.025,
+       0.079
+      ],
+      "misled": 0.113,
+      "vs_crag": {
+       "crag_wins": 129,
+       "crag_losses": 37,
+       "ties": 73,
+       "p": 3.9e-13,
+       "win_rate": 0.777,
+       "lead": 0.732,
+       "lead_ci95": [
+        0.577,
+        0.891
+       ]
+      }
+     },
+     {
+      "id": "letta-turns",
+      "name": "Letta",
+      "mean": 1.904,
+      "best": 17,
+      "ci95": [
+       1.79,
+       2.03
+      ],
+      "picked_up": 0.255,
+      "picked_up_ci95": [
+       0.205,
+       0.314
+      ],
+      "misled": 0.431,
+      "vs_crag": {
+       "crag_wins": 132,
+       "crag_losses": 40,
+       "ties": 67,
+       "p": 1.1e-12,
+       "win_rate": 0.767,
+       "lead": 0.766,
+       "lead_ci95": [
+        0.569,
+        0.962
+       ]
+      }
+     },
+     {
+      "id": "langmem-turns",
+      "name": "LangMem",
+      "mean": 1.753,
+      "best": 19,
+      "ci95": [
+       1.65,
+       1.86
+      ],
+      "picked_up": 0.163,
+      "picked_up_ci95": [
+       0.117,
+       0.213
+      ],
+      "misled": 0.448,
+      "vs_crag": {
+       "crag_wins": 141,
+       "crag_losses": 38,
+       "ties": 60,
+       "p": 4e-15,
+       "win_rate": 0.788,
+       "lead": 0.916,
+       "lead_ci95": [
+        0.741,
+        1.096
+       ]
+      }
+     }
+    ]
+   },
+   "by_folders_active_that_day": {
+    "1-5": {
+     "n": 154,
+     "systems": [
+      {
+       "id": "crag-used",
+       "name": "crag (after use)",
+       "mean": 2.617,
+       "best": 37,
+       "ci95": [
+        2.44,
+        2.79
+       ],
+       "picked_up": 0.5,
+       "picked_up_ci95": [
+        0.416,
+        0.578
+       ],
+       "misled": 0.162
+      },
+      {
+       "id": "crag-auto",
+       "name": "crag (first session)",
+       "mean": 2.565,
+       "best": 39,
+       "ci95": [
+        2.43,
+        2.7
+       ],
+       "picked_up": 0.474,
+       "picked_up_ci95": [
+        0.396,
+        0.552
+       ],
+       "misled": 0.078,
+       "vs_crag": {
+        "crag_wins": 42,
+        "crag_losses": 41,
+        "ties": 71,
+        "p": 1.0,
+        "win_rate": 0.506,
+        "lead": 0.052,
+        "lead_ci95": [
+         -0.123,
+         0.227
+        ]
+       }
+      },
+      {
+       "id": "mem0-turns",
+       "name": "Mem0",
+       "mean": 2.247,
+       "best": 33,
+       "ci95": [
+        2.09,
+        2.42
+       ],
+       "picked_up": 0.37,
+       "picked_up_ci95": [
+        0.299,
+        0.448
+       ],
+       "misled": 0.286,
+       "vs_crag": {
+        "crag_wins": 70,
+        "crag_losses": 41,
+        "ties": 43,
+        "p": 0.0076,
+        "win_rate": 0.631,
+        "lead": 0.37,
+        "lead_ci95": [
+         0.13,
+         0.597
+        ]
+       }
+      },
+      {
+       "id": "none",
+       "name": "no memory",
+       "mean": 2.065,
+       "best": 14,
+       "ci95": [
+        1.97,
+        2.17
+       ],
+       "picked_up": 0.123,
+       "picked_up_ci95": [
+        0.071,
+        0.175
+       ],
+       "misled": 0.11,
+       "vs_crag": {
+        "crag_wins": 68,
+        "crag_losses": 31,
+        "ties": 55,
+        "p": 0.00026,
+        "win_rate": 0.687,
+        "lead": 0.552,
+        "lead_ci95": [
+         0.351,
+         0.747
+        ]
+       }
+      },
+      {
+       "id": "letta-turns",
+       "name": "Letta",
+       "mean": 1.974,
+       "best": 11,
+       "ci95": [
+        1.83,
+        2.13
+       ],
+       "picked_up": 0.279,
+       "picked_up_ci95": [
+        0.214,
+        0.351
+       ],
+       "misled": 0.383,
+       "vs_crag": {
+        "crag_wins": 81,
+        "crag_losses": 26,
+        "ties": 47,
+        "p": 9.4e-08,
+        "win_rate": 0.757,
+        "lead": 0.643,
+        "lead_ci95": [
+         0.416,
+         0.864
+        ]
+       }
+      },
+      {
+       "id": "langmem-turns",
+       "name": "LangMem",
+       "mean": 1.812,
+       "best": 15,
+       "ci95": [
+        1.66,
+        1.97
+       ],
+       "picked_up": 0.201,
+       "picked_up_ci95": [
+        0.136,
+        0.266
+       ],
+       "misled": 0.468,
+       "vs_crag": {
+        "crag_wins": 82,
+        "crag_losses": 26,
+        "ties": 46,
+        "p": 6.1e-08,
+        "win_rate": 0.759,
+        "lead": 0.805,
+        "lead_ci95": [
+         0.584,
+         1.032
+        ]
+       }
+      }
+     ]
+    },
+    "13+": {
+     "n": 61,
+     "systems": [
+      {
+       "id": "crag-used",
+       "name": "crag (after use)",
+       "mean": 2.77,
+       "best": 22,
+       "ci95": [
+        2.49,
+        3.03
+       ],
+       "picked_up": 0.557,
+       "picked_up_ci95": [
+        0.443,
+        0.672
+       ],
+       "misled": 0.131
+      },
+      {
+       "id": "crag-auto",
+       "name": "crag (first session)",
+       "mean": 2.59,
+       "best": 10,
+       "ci95": [
+        2.39,
+        2.79
+       ],
+       "picked_up": 0.475,
+       "picked_up_ci95": [
+        0.344,
+        0.607
+       ],
+       "misled": 0.033,
+       "vs_crag": {
+        "crag_wins": 19,
+        "crag_losses": 13,
+        "ties": 29,
+        "p": 0.38,
+        "win_rate": 0.594,
+        "lead": 0.18,
+        "lead_ci95": [
+         -0.066,
+         0.41
+        ]
+       }
+      },
+      {
+       "id": "none",
+       "name": "no memory",
+       "mean": 2.033,
+       "best": 9,
+       "ci95": [
+        1.9,
+        2.18
+       ],
+       "picked_up": 0.098,
+       "picked_up_ci95": [
+        0.033,
+        0.18
+       ],
+       "misled": 0.098,
+       "vs_crag": {
+        "crag_wins": 34,
+        "crag_losses": 10,
+        "ties": 17,
+        "p": 0.00039,
+        "win_rate": 0.773,
+        "lead": 0.738,
+        "lead_ci95": [
+         0.393,
+         1.049
+        ]
+       }
+      },
+      {
+       "id": "mem0-turns",
+       "name": "Mem0",
+       "mean": 1.984,
+       "best": 10,
+       "ci95": [
+        1.72,
+        2.26
+       ],
+       "picked_up": 0.262,
+       "picked_up_ci95": [
+        0.148,
+        0.377
+       ],
+       "misled": 0.41,
+       "vs_crag": {
+        "crag_wins": 38,
+        "crag_losses": 13,
+        "ties": 10,
+        "p": 0.00062,
+        "win_rate": 0.745,
+        "lead": 0.787,
+        "lead_ci95": [
+         0.393,
+         1.164
+        ]
+       }
+      },
+      {
+       "id": "langmem-turns",
+       "name": "LangMem",
+       "mean": 1.77,
+       "best": 5,
+       "ci95": [
+        1.57,
+        1.98
+       ],
+       "picked_up": 0.148,
+       "picked_up_ci95": [
+        0.066,
+        0.246
+       ],
+       "misled": 0.41,
+       "vs_crag": {
+        "crag_wins": 41,
+        "crag_losses": 10,
+        "ties": 10,
+        "p": 1.5e-05,
+        "win_rate": 0.804,
+        "lead": 1.0,
+        "lead_ci95": [
+         0.672,
+         1.328
+        ]
+       }
+      },
+      {
+       "id": "letta-turns",
+       "name": "Letta",
+       "mean": 1.754,
+       "best": 4,
+       "ci95": [
+        1.52,
+        1.98
+       ],
+       "picked_up": 0.18,
+       "picked_up_ci95": [
+        0.082,
+        0.279
+       ],
+       "misled": 0.492,
+       "vs_crag": {
+        "crag_wins": 37,
+        "crag_losses": 8,
+        "ties": 16,
+        "p": 1.5e-05,
+        "win_rate": 0.822,
+        "lead": 1.016,
+        "lead_ci95": [
+         0.656,
+         1.377
+        ]
+       }
+      }
+     ]
+    },
+    "6-12": {
+     "n": 55,
+     "systems": [
+      {
+       "id": "crag-used",
+       "name": "crag (after use)",
+       "mean": 2.582,
+       "best": 14,
+       "ci95": [
+        2.35,
+        2.84
+       ],
+       "picked_up": 0.473,
+       "picked_up_ci95": [
+        0.345,
+        0.6
+       ],
+       "misled": 0.091
+      },
+      {
+       "id": "crag-auto",
+       "name": "crag (first session)",
+       "mean": 2.491,
+       "best": 8,
+       "ci95": [
+        2.27,
+        2.73
+       ],
+       "picked_up": 0.4,
+       "picked_up_ci95": [
+        0.273,
+        0.527
+       ],
+       "misled": 0.073,
+       "vs_crag": {
+        "crag_wins": 14,
+        "crag_losses": 10,
+        "ties": 31,
+        "p": 0.54,
+        "win_rate": 0.583,
+        "lead": 0.091,
+        "lead_ci95": [
+         -0.109,
+         0.291
+        ]
+       }
+      },
+      {
+       "id": "mem0-turns",
+       "name": "Mem0",
+       "mean": 2.273,
+       "best": 11,
+       "ci95": [
+        2.0,
+        2.55
+       ],
+       "picked_up": 0.345,
+       "picked_up_ci95": [
+        0.218,
+        0.473
+       ],
+       "misled": 0.273,
+       "vs_crag": {
+        "crag_wins": 21,
+        "crag_losses": 14,
+        "ties": 20,
+        "p": 0.31,
+        "win_rate": 0.6,
+        "lead": 0.309,
+        "lead_ci95": [
+         -0.055,
+         0.673
+        ]
+       }
+      },
+      {
+       "id": "none",
+       "name": "no memory",
+       "mean": 2.109,
+       "best": 7,
+       "ci95": [
+        1.96,
+        2.27
+       ],
+       "picked_up": 0.164,
+       "picked_up_ci95": [
+        0.073,
+        0.273
+       ],
+       "misled": 0.091,
+       "vs_crag": {
+        "crag_wins": 27,
+        "crag_losses": 10,
+        "ties": 18,
+        "p": 0.0076,
+        "win_rate": 0.73,
+        "lead": 0.473,
+        "lead_ci95": [
+         0.164,
+         0.8
+        ]
+       }
+      },
+      {
+       "id": "langmem-turns",
+       "name": "LangMem",
+       "mean": 2.073,
+       "best": 9,
+       "ci95": [
+        1.87,
+        2.31
+       ],
+       "picked_up": 0.291,
+       "picked_up_ci95": [
+        0.182,
+        0.418
+       ],
+       "misled": 0.273,
+       "vs_crag": {
+        "crag_wins": 24,
+        "crag_losses": 14,
+        "ties": 17,
+        "p": 0.14,
+        "win_rate": 0.632,
+        "lead": 0.509,
+        "lead_ci95": [
+         0.127,
+         0.891
+        ]
+       }
+      },
+      {
+       "id": "letta-turns",
+       "name": "Letta",
+       "mean": 1.782,
+       "best": 2,
+       "ci95": [
+        1.55,
+        2.04
+       ],
+       "picked_up": 0.218,
+       "picked_up_ci95": [
+        0.109,
+        0.327
+       ],
+       "misled": 0.491,
+       "vs_crag": {
+        "crag_wins": 32,
+        "crag_losses": 8,
+        "ties": 15,
+        "p": 0.00018,
+        "win_rate": 0.8,
+        "lead": 0.8,
+        "lead_ci95": [
+         0.418,
+         1.182
+        ]
+       }
+      }
+     ]
+    }
+   },
+   "by_period": [
+    {
+     "from": "2026-09-15",
+     "to": "2026-10-04",
+     "n": 67,
+     "systems": {
+      "crag-used": {
+       "picked_up": 0.507,
+       "misled": 0.164
+      },
+      "letta-turns": {
+       "picked_up": 0.269,
+       "misled": 0.358
+      },
+      "crag-auto": {
+       "picked_up": 0.328,
+       "misled": 0.045
+      },
+      "mem0-turns": {
+       "picked_up": 0.403,
+       "misled": 0.358
+      },
+      "none": {
+       "picked_up": 0.269,
+       "misled": 0.104
+      },
+      "langmem-turns": {
+       "picked_up": 0.418,
+       "misled": 0.224
+      }
+     }
+    },
+    {
+     "from": "2026-10-05",
+     "to": "2026-10-22",
+     "n": 68,
+     "systems": {
+      "crag-used": {
+       "picked_up": 0.485,
+       "misled": 0.176
+      },
+      "letta-turns": {
+       "picked_up": 0.25,
+       "misled": 0.471
+      },
+      "crag-auto": {
+       "picked_up": 0.412,
+       "misled": 0.074
+      },
+      "mem0-turns": {
+       "picked_up": 0.294,
+       "misled": 0.368
+      },
+      "none": {
+       "picked_up": 0.103,
+       "misled": 0.088
+      },
+      "langmem-turns": {
+       "picked_up": 0.118,
+       "misled": 0.574
+      }
+     }
+    },
+    {
+     "from": "2026-10-22",
+     "to": "2026-11-12",
+     "n": 67,
+     "systems": {
+      "crag-used": {
+       "picked_up": 0.522,
+       "misled": 0.104
+      },
+      "letta-turns": {
+       "picked_up": 0.284,
+       "misled": 0.343
+      },
+      "crag-auto": {
+       "picked_up": 0.582,
+       "misled": 0.045
+      },
+      "mem0-turns": {
+       "picked_up": 0.403,
+       "misled": 0.209
+      },
+      "none": {
+       "picked_up": 0.09,
+       "misled": 0.104
+      },
+      "langmem-turns": {
+       "picked_up": 0.209,
+       "misled": 0.358
+      }
+     }
+    },
+    {
+     "from": "2026-11-12",
+     "to": "2026-12-01",
+     "n": 68,
+     "systems": {
+      "crag-used": {
+       "picked_up": 0.515,
+       "misled": 0.118
+      },
+      "letta-turns": {
+       "picked_up": 0.176,
+       "misled": 0.544
+      },
+      "crag-auto": {
+       "picked_up": 0.515,
+       "misled": 0.103
+      },
+      "mem0-turns": {
+       "picked_up": 0.265,
+       "misled": 0.309
+      },
+      "none": {
+       "picked_up": 0.044,
+       "misled": 0.118
+      },
+      "langmem-turns": {
+       "picked_up": 0.088,
+       "misled": 0.5
+      }
+     }
+    }
+   ]
+  },
+  "next_only": {
+   "what": "Grader sees only the operator's next message (the real reply was written with crag running)",
+   "all": {
+    "n": 270,
+    "systems": [
+     {
+      "id": "crag-used",
+      "name": "crag (after use)",
+      "mean": 2.793,
+      "best": 70,
+      "ci95": [
+       2.67,
+       2.91
+      ],
+      "picked_up": 0.593,
+      "picked_up_ci95": [
+       0.533,
+       0.652
+      ],
+      "misled": 0.115
+     },
+     {
+      "id": "crag-auto",
+      "name": "crag (first session)",
+      "mean": 2.726,
+      "best": 55,
+      "ci95": [
+       2.61,
+       2.83
+      ],
+      "picked_up": 0.541,
+      "picked_up_ci95": [
+       0.478,
+       0.6
+      ],
+      "misled": 0.056,
+      "vs_crag": {
+       "crag_wins": 73,
+       "crag_losses": 64,
+       "ties": 133,
+       "p": 0.49,
+       "win_rate": 0.533,
+       "lead": 0.067,
+       "lead_ci95": [
+        -0.052,
+        0.185
+       ]
+      }
+     },
+     {
+      "id": "mem0-turns",
+      "name": "Mem0",
+      "mean": 2.352,
+      "best": 53,
+      "ci95": [
+       2.23,
+       2.47
+      ],
+      "picked_up": 0.415,
+      "picked_up_ci95": [
+       0.356,
+       0.474
+      ],
+      "misled": 0.233,
+      "vs_crag": {
+       "crag_wins": 129,
+       "crag_losses": 68,
+       "ties": 73,
+       "p": 1.7e-05,
+       "win_rate": 0.655,
+       "lead": 0.441,
+       "lead_ci95": [
+        0.27,
+        0.615
+       ]
+      }
+     },
+     {
+      "id": "none",
+      "name": "no memory",
+      "mean": 2.17,
+      "best": 36,
+      "ci95": [
+       2.1,
+       2.25
+      ],
+      "picked_up": 0.178,
+      "picked_up_ci95": [
+       0.133,
+       0.226
+      ],
+      "misled": 0.063,
+      "vs_crag": {
+       "crag_wins": 143,
+       "crag_losses": 52,
+       "ties": 75,
+       "p": 5.2e-11,
+       "win_rate": 0.733,
+       "lead": 0.622,
+       "lead_ci95": [
+        0.467,
+        0.77
+       ]
+      }
+     },
+     {
+      "id": "langmem-turns",
+      "name": "LangMem",
+      "mean": 2.03,
+      "best": 23,
+      "ci95": [
+       1.92,
+       2.14
+      ],
+      "picked_up": 0.27,
+      "picked_up_ci95": [
+       0.219,
+       0.33
+      ],
+      "misled": 0.322,
+      "vs_crag": {
+       "crag_wins": 147,
+       "crag_losses": 53,
+       "ties": 70,
+       "p": 2.1e-11,
+       "win_rate": 0.735,
+       "lead": 0.763,
+       "lead_ci95": [
+        0.593,
+        0.93
+       ]
+      }
+     },
+     {
+      "id": "letta-turns",
+      "name": "Letta",
+      "mean": 1.978,
+      "best": 18,
+      "ci95": [
+       1.87,
+       2.09
+      ],
+      "picked_up": 0.259,
+      "picked_up_ci95": [
+       0.207,
+       0.315
+      ],
+      "misled": 0.356,
+      "vs_crag": {
+       "crag_wins": 150,
+       "crag_losses": 42,
+       "ties": 78,
+       "p": 1.9e-15,
+       "win_rate": 0.781,
+       "lead": 0.815,
+       "lead_ci95": [
+        0.648,
+        0.989
+       ]
+      }
+     }
+    ]
+   },
+   "needs_memory": {
+    "n": 233,
+    "systems": [
+     {
+      "id": "crag-used",
+      "name": "crag (after use)",
+      "mean": 2.837,
+      "best": 67,
+      "ci95": [
+       2.69,
+       2.97
+      ],
+      "picked_up": 0.605,
+      "picked_up_ci95": [
+       0.541,
+       0.665
+      ],
+      "misled": 0.112
+     },
+     {
+      "id": "crag-auto",
+      "name": "crag (first session)",
+      "mean": 2.734,
+      "best": 51,
+      "ci95": [
+       2.61,
+       2.85
+      ],
+      "picked_up": 0.541,
+      "picked_up_ci95": [
+       0.476,
+       0.605
+      ],
+      "misled": 0.06,
+      "vs_crag": {
+       "crag_wins": 68,
+       "crag_losses": 55,
+       "ties": 110,
+       "p": 0.28,
+       "win_rate": 0.553,
+       "lead": 0.103,
+       "lead_ci95": [
+        -0.034,
+        0.219
+       ]
+      }
+     },
+     {
+      "id": "mem0-turns",
+      "name": "Mem0",
+      "mean": 2.356,
+      "best": 51,
+      "ci95": [
+       2.22,
+       2.49
+      ],
+      "picked_up": 0.412,
+      "picked_up_ci95": [
+       0.348,
+       0.476
+      ],
+      "misled": 0.245,
+      "vs_crag": {
+       "crag_wins": 114,
+       "crag_losses": 57,
+       "ties": 62,
+       "p": 1.6e-05,
+       "win_rate": 0.667,
+       "lead": 0.481,
+       "lead_ci95": [
+        0.283,
+        0.67
+       ]
+      }
+     },
+     {
+      "id": "letta-turns",
+      "name": "Letta",
+      "mean": 2.026,
+      "best": 18,
+      "ci95": [
+       1.91,
+       2.14
+      ],
+      "picked_up": 0.283,
+      "picked_up_ci95": [
+       0.227,
+       0.339
+      ],
+      "misled": 0.343,
+      "vs_crag": {
+       "crag_wins": 127,
+       "crag_losses": 39,
+       "ties": 67,
+       "p": 4.5e-12,
+       "win_rate": 0.765,
+       "lead": 0.811,
+       "lead_ci95": [
+        0.614,
+        0.996
+       ]
+      }
+     },
+     {
+      "id": "none",
+      "name": "no memory",
+      "mean": 2.004,
+      "best": 17,
+      "ci95": [
+       1.96,
+       2.06
+      ],
+      "picked_up": 0.069,
+      "picked_up_ci95": [
+       0.039,
+       0.103
+      ],
+      "misled": 0.069,
+      "vs_crag": {
+       "crag_wins": 139,
+       "crag_losses": 30,
+       "ties": 64,
+       "p": 5.7e-18,
+       "win_rate": 0.822,
+       "lead": 0.833,
+       "lead_ci95": [
+        0.67,
+        0.979
+       ]
+      }
+     },
+     {
+      "id": "langmem-turns",
+      "name": "LangMem",
+      "mean": 1.936,
+      "best": 19,
+      "ci95": [
+       1.83,
+       2.05
+      ],
+      "picked_up": 0.232,
+      "picked_up_ci95": [
+       0.18,
+       0.288
+      ],
+      "misled": 0.352,
+      "vs_crag": {
+       "crag_wins": 139,
+       "crag_losses": 38,
+       "ties": 56,
+       "p": 9.9e-15,
+       "win_rate": 0.785,
+       "lead": 0.901,
+       "lead_ci95": [
+        0.712,
+        1.086
+       ]
+      }
+     }
+    ]
+   }
+  },
+  "with_agentmemory": {
+   "what": "The 169 test prompts agentmemory reached before it was stopped, all systems",
+   "all": {
+    "n": 169,
+    "systems": [
+     {
+      "id": "crag-used",
+      "name": "crag (after use)",
+      "mean": 2.598,
+      "best": 41,
+      "ci95": [
+       2.44,
+       2.76
+      ],
+      "picked_up": 0.503,
+      "picked_up_ci95": [
+       0.426,
+       0.58
+      ],
+      "misled": 0.166
+     },
+     {
+      "id": "crag-auto",
+      "name": "crag (first session)",
+      "mean": 2.503,
+      "best": 32,
+      "ci95": [
+       2.37,
+       2.64
+      ],
+      "picked_up": 0.414,
+      "picked_up_ci95": [
+       0.343,
+       0.491
+      ],
+      "misled": 0.095,
+      "vs_crag": {
+       "crag_wins": 46,
+       "crag_losses": 38,
+       "ties": 85,
+       "p": 0.45,
+       "win_rate": 0.548,
+       "lead": 0.095,
+       "lead_ci95": [
+        -0.047,
+        0.237
+       ]
+      }
+     },
+     {
+      "id": "mem0-turns",
+      "name": "Mem0",
+      "mean": 2.225,
+      "best": 29,
+      "ci95": [
+       2.07,
+       2.38
+      ],
+      "picked_up": 0.402,
+      "picked_up_ci95": [
+       0.331,
+       0.479
+      ],
+      "misled": 0.325,
+      "vs_crag": {
+       "crag_wins": 75,
+       "crag_losses": 42,
+       "ties": 52,
+       "p": 0.0029,
+       "win_rate": 0.641,
+       "lead": 0.373,
+       "lead_ci95": [
+        0.148,
+        0.586
+       ]
+      }
+     },
+     {
+      "id": "agentmemory-hooks",
+      "name": "agentmemory",
+      "mean": 2.059,
+      "best": 17,
+      "ci95": [
+       1.95,
+       2.17
+      ],
+      "picked_up": 0.213,
+      "picked_up_ci95": [
+       0.148,
+       0.278
+      ],
+      "misled": 0.201,
+      "vs_crag": {
+       "crag_wins": 80,
+       "crag_losses": 29,
+       "ties": 60,
+       "p": 1.1e-06,
+       "win_rate": 0.734,
+       "lead": 0.538,
+       "lead_ci95": [
+        0.343,
+        0.722
+       ]
+      }
+     },
+     {
+      "id": "none",
+      "name": "no memory",
+      "mean": 2.03,
+      "best": 20,
+      "ci95": [
+       1.93,
+       2.13
+      ],
+      "picked_up": 0.136,
+      "picked_up_ci95": [
+       0.089,
+       0.189
+      ],
+      "misled": 0.148,
+      "vs_crag": {
+       "crag_wins": 79,
+       "crag_losses": 33,
+       "ties": 57,
+       "p": 1.6e-05,
+       "win_rate": 0.705,
+       "lead": 0.568,
+       "lead_ci95": [
+        0.373,
+        0.751
+       ]
+      }
+     },
+     {
+      "id": "letta-turns",
+      "name": "Letta",
+      "mean": 1.941,
+      "best": 9,
+      "ci95": [
+       1.8,
+       2.08
+      ],
+      "picked_up": 0.272,
+      "picked_up_ci95": [
+       0.207,
+       0.343
+      ],
+      "misled": 0.396,
+      "vs_crag": {
+       "crag_wins": 85,
+       "crag_losses": 28,
+       "ties": 56,
+       "p": 7.3e-08,
+       "win_rate": 0.752,
+       "lead": 0.657,
+       "lead_ci95": [
+        0.45,
+        0.852
+       ]
+      }
+     },
+     {
+      "id": "langmem-turns",
+      "name": "LangMem",
+      "mean": 1.917,
+      "best": 13,
+      "ci95": [
+       1.79,
+       2.07
+      ],
+      "picked_up": 0.201,
+      "picked_up_ci95": [
+       0.142,
+       0.266
+      ],
+      "misled": 0.373,
+      "vs_crag": {
+       "crag_wins": 88,
+       "crag_losses": 34,
+       "ties": 47,
+       "p": 1.1e-06,
+       "win_rate": 0.721,
+       "lead": 0.68,
+       "lead_ci95": [
+        0.462,
+        0.893
+       ]
+      }
+     }
+    ]
+   },
+   "needs_memory": {
+    "n": 143,
+    "systems": [
+     {
+      "id": "crag-used",
+      "name": "crag (after use)",
+      "mean": 2.636,
+      "best": 40,
+      "ci95": [
+       2.45,
+       2.81
+      ],
+      "picked_up": 0.531,
+      "picked_up_ci95": [
+       0.455,
+       0.615
+      ],
+      "misled": 0.175
+     },
+     {
+      "id": "crag-auto",
+      "name": "crag (first session)",
+      "mean": 2.517,
+      "best": 31,
+      "ci95": [
+       2.38,
+       2.66
+      ],
+      "picked_up": 0.42,
+      "picked_up_ci95": [
+       0.343,
+       0.497
+      ],
+      "misled": 0.091,
+      "vs_crag": {
+       "crag_wins": 44,
+       "crag_losses": 35,
+       "ties": 64,
+       "p": 0.37,
+       "win_rate": 0.557,
+       "lead": 0.119,
+       "lead_ci95": [
+        -0.049,
+        0.294
+       ]
+      }
+     },
+     {
+      "id": "mem0-turns",
+      "name": "Mem0",
+      "mean": 2.238,
+      "best": 28,
+      "ci95": [
+       2.06,
+       2.42
+      ],
+      "picked_up": 0.42,
+      "picked_up_ci95": [
+       0.336,
+       0.497
+      ],
+      "misled": 0.357,
+      "vs_crag": {
+       "crag_wins": 66,
+       "crag_losses": 39,
+       "ties": 38,
+       "p": 0.011,
+       "win_rate": 0.629,
+       "lead": 0.399,
+       "lead_ci95": [
+        0.154,
+        0.643
+       ]
+      }
+     },
+     {
+      "id": "agentmemory-hooks",
+      "name": "agentmemory",
+      "mean": 2.035,
+      "best": 14,
+      "ci95": [
+       1.91,
+       2.16
+      ],
+      "picked_up": 0.21,
+      "picked_up_ci95": [
+       0.147,
+       0.28
+      ],
+      "misled": 0.224,
+      "vs_crag": {
+       "crag_wins": 72,
+       "crag_losses": 24,
+       "ties": 47,
+       "p": 9.7e-07,
+       "win_rate": 0.75,
+       "lead": 0.601,
+       "lead_ci95": [
+        0.385,
+        0.825
+       ]
+      }
+     },
+     {
+      "id": "letta-turns",
+      "name": "Letta",
+      "mean": 1.986,
+      "best": 9,
+      "ci95": [
+       1.83,
+       2.15
+      ],
+      "picked_up": 0.301,
+      "picked_up_ci95": [
+       0.224,
+       0.378
+      ],
+      "misled": 0.392,
+      "vs_crag": {
+       "crag_wins": 70,
+       "crag_losses": 27,
+       "ties": 46,
+       "p": 1.5e-05,
+       "win_rate": 0.722,
+       "lead": 0.65,
+       "lead_ci95": [
+        0.42,
+        0.874
+       ]
+      }
+     },
+     {
+      "id": "none",
+      "name": "no memory",
+      "mean": 1.874,
+      "best": 10,
+      "ci95": [
+       1.8,
+       1.94
+      ],
+      "picked_up": 0.035,
+      "picked_up_ci95": [
+       0.007,
+       0.07
+      ],
+      "misled": 0.161,
+      "vs_crag": {
+       "crag_wins": 79,
+       "crag_losses": 24,
+       "ties": 40,
+       "p": 5e-08,
+       "win_rate": 0.767,
+       "lead": 0.762,
+       "lead_ci95": [
+        0.559,
+        0.958
+       ]
+      }
+     },
+     {
+      "id": "langmem-turns",
+      "name": "LangMem",
+      "mean": 1.776,
+      "best": 8,
+      "ci95": [
+       1.65,
+       1.92
+      ],
+      "picked_up": 0.14,
+      "picked_up_ci95": [
+       0.084,
+       0.203
+      ],
+      "misled": 0.413,
+      "vs_crag": {
+       "crag_wins": 82,
+       "crag_losses": 21,
+       "ties": 40,
+       "p": 1.1e-09,
+       "win_rate": 0.796,
+       "lead": 0.86,
+       "lead_ci95": [
+        0.636,
+        1.084
+       ]
+      }
+     }
+    ]
+   }
+  },
+  "with_agentmemory_next_only": {
+   "what": "The same 169, next message only",
+   "all": {
+    "n": 169,
+    "systems": [
+     {
+      "id": "crag-auto",
+      "name": "crag (first session)",
+      "mean": 2.775,
+      "best": 32,
+      "ci95": [
+       2.64,
+       2.92
+      ],
+      "picked_up": 0.55,
+      "picked_up_ci95": [
+       0.479,
+       0.627
+      ],
+      "misled": 0.059,
+      "vs_crag": {
+       "crag_wins": 43,
+       "crag_losses": 45,
+       "ties": 81,
+       "p": 0.92,
+       "win_rate": 0.489,
+       "lead": -0.024,
+       "lead_ci95": [
+        -0.16,
+        0.112
+       ]
+      }
+     },
+     {
+      "id": "crag-used",
+      "name": "crag (after use)",
+      "mean": 2.751,
+      "best": 36,
+      "ci95": [
+       2.59,
+       2.91
+      ],
+      "picked_up": 0.58,
+      "picked_up_ci95": [
+       0.503,
+       0.651
+      ],
+      "misled": 0.13
+     },
+     {
+      "id": "mem0-turns",
+      "name": "Mem0",
+      "mean": 2.308,
+      "best": 26,
+      "ci95": [
+       2.15,
+       2.47
+      ],
+      "picked_up": 0.379,
+      "picked_up_ci95": [
+       0.308,
+       0.45
+      ],
+      "misled": 0.231,
+      "vs_crag": {
+       "crag_wins": 76,
+       "crag_losses": 37,
+       "ties": 56,
+       "p": 0.00031,
+       "win_rate": 0.673,
+       "lead": 0.444,
+       "lead_ci95": [
+        0.231,
+        0.669
+       ]
+      }
+     },
+     {
+      "id": "agentmemory-hooks",
+      "name": "agentmemory",
+      "mean": 2.207,
+      "best": 18,
+      "ci95": [
+       2.09,
+       2.33
+      ],
+      "picked_up": 0.314,
+      "picked_up_ci95": [
+       0.249,
+       0.385
+      ],
+      "misled": 0.166,
+      "vs_crag": {
+       "crag_wins": 83,
+       "crag_losses": 29,
+       "ties": 57,
+       "p": 3.3e-07,
+       "win_rate": 0.741,
+       "lead": 0.544,
+       "lead_ci95": [
+        0.355,
+        0.734
+       ]
+      }
+     },
+     {
+      "id": "none",
+      "name": "no memory",
+      "mean": 2.201,
+      "best": 14,
+      "ci95": [
+       2.11,
+       2.31
+      ],
+      "picked_up": 0.201,
+      "picked_up_ci95": [
+       0.142,
+       0.266
+      ],
+      "misled": 0.059,
+      "vs_crag": {
+       "crag_wins": 86,
+       "crag_losses": 38,
+       "ties": 45,
+       "p": 1.9e-05,
+       "win_rate": 0.694,
+       "lead": 0.55,
+       "lead_ci95": [
+        0.367,
+        0.746
+       ]
+      }
+     },
+     {
+      "id": "letta-turns",
+      "name": "Letta",
+      "mean": 2.166,
+      "best": 18,
+      "ci95": [
+       2.01,
+       2.33
+      ],
+      "picked_up": 0.361,
+      "picked_up_ci95": [
+       0.29,
+       0.432
+      ],
+      "misled": 0.331,
+      "vs_crag": {
+       "crag_wins": 85,
+       "crag_losses": 37,
+       "ties": 47,
+       "p": 1.6e-05,
+       "win_rate": 0.697,
+       "lead": 0.586,
+       "lead_ci95": [
+        0.379,
+        0.799
+       ]
+      }
+     },
+     {
+      "id": "langmem-turns",
+      "name": "LangMem",
+      "mean": 2.041,
+      "best": 17,
+      "ci95": [
+       1.89,
+       2.19
+      ],
+      "picked_up": 0.29,
+      "picked_up_ci95": [
+       0.225,
+       0.361
+      ],
+      "misled": 0.349,
+      "vs_crag": {
+       "crag_wins": 85,
+       "crag_losses": 34,
+       "ties": 50,
+       "p": 3.3e-06,
+       "win_rate": 0.714,
+       "lead": 0.71,
+       "lead_ci95": [
+        0.491,
+        0.929
+       ]
+      }
+     }
+    ]
+   },
+   "needs_memory": {
+    "n": 143,
+    "systems": [
+     {
+      "id": "crag-used",
+      "name": "crag (after use)",
+      "mean": 2.783,
+      "best": 33,
+      "ci95": [
+       2.6,
+       2.96
+      ],
+      "picked_up": 0.608,
+      "picked_up_ci95": [
+       0.531,
+       0.685
+      ],
+      "misled": 0.14
+     },
+     {
+      "id": "crag-auto",
+      "name": "crag (first session)",
+      "mean": 2.776,
+      "best": 30,
+      "ci95": [
+       2.62,
+       2.93
+      ],
+      "picked_up": 0.538,
+      "picked_up_ci95": [
+       0.462,
+       0.615
+      ],
+      "misled": 0.063,
+      "vs_crag": {
+       "crag_wins": 41,
+       "crag_losses": 38,
+       "ties": 64,
+       "p": 0.82,
+       "win_rate": 0.519,
+       "lead": 0.007,
+       "lead_ci95": [
+        -0.154,
+        0.168
+       ]
+      }
+     },
+     {
+      "id": "mem0-turns",
+      "name": "Mem0",
+      "mean": 2.315,
+      "best": 25,
+      "ci95": [
+       2.14,
+       2.5
+      ],
+      "picked_up": 0.371,
+      "picked_up_ci95": [
+       0.287,
+       0.448
+      ],
+      "misled": 0.245,
+      "vs_crag": {
+       "crag_wins": 67,
+       "crag_losses": 31,
+       "ties": 45,
+       "p": 0.00035,
+       "win_rate": 0.684,
+       "lead": 0.469,
+       "lead_ci95": [
+        0.21,
+        0.706
+       ]
+      }
+     },
+     {
+      "id": "letta-turns",
+      "name": "Letta",
+      "mean": 2.217,
+      "best": 17,
+      "ci95": [
+       2.04,
+       2.39
+      ],
+      "picked_up": 0.378,
+      "picked_up_ci95": [
+       0.301,
+       0.455
+      ],
+      "misled": 0.308,
+      "vs_crag": {
+       "crag_wins": 70,
+       "crag_losses": 33,
+       "ties": 40,
+       "p": 0.00034,
+       "win_rate": 0.68,
+       "lead": 0.566,
+       "lead_ci95": [
+        0.336,
+        0.804
+       ]
+      }
+     },
+     {
+      "id": "agentmemory-hooks",
+      "name": "agentmemory",
+      "mean": 2.182,
+      "best": 15,
+      "ci95": [
+       2.04,
+       2.32
+      ],
+      "picked_up": 0.308,
+      "picked_up_ci95": [
+       0.231,
+       0.385
+      ],
+      "misled": 0.189,
+      "vs_crag": {
+       "crag_wins": 75,
+       "crag_losses": 24,
+       "ties": 44,
+       "p": 2.8e-07,
+       "win_rate": 0.758,
+       "lead": 0.601,
+       "lead_ci95": [
+        0.385,
+        0.818
+       ]
+      }
+     },
+     {
+      "id": "none",
+      "name": "no memory",
+      "mean": 2.021,
+      "best": 6,
+      "ci95": [
+       1.96,
+       2.08
+      ],
+      "picked_up": 0.084,
+      "picked_up_ci95": [
+       0.042,
+       0.133
+      ],
+      "misled": 0.063,
+      "vs_crag": {
+       "crag_wins": 84,
+       "crag_losses": 24,
+       "ties": 35,
+       "p": 5.5e-09,
+       "win_rate": 0.778,
+       "lead": 0.762,
+       "lead_ci95": [
+        0.559,
+        0.951
+       ]
+      }
+     },
+     {
+      "id": "langmem-turns",
+      "name": "LangMem",
+      "mean": 1.902,
+      "best": 10,
+      "ci95": [
+       1.76,
+       2.06
+      ],
+      "picked_up": 0.224,
+      "picked_up_ci95": [
+       0.154,
+       0.294
+      ],
+      "misled": 0.385,
+      "vs_crag": {
+       "crag_wins": 79,
+       "crag_losses": 21,
+       "ties": 43,
+       "p": 4.3e-09,
+       "win_rate": 0.79,
+       "lead": 0.881,
+       "lead_ci95": [
+        0.636,
+        1.133
+       ]
+      }
+     }
+    ]
+   }
+  }
+ },
+ "cost_to_read_history": {
+  "crag-used": {
+   "llm_calls": 0,
+   "input_tokens": 0,
+   "output_tokens": 0,
+   "usd_haiku": 0.0
+  },
+  "crag-auto": {
+   "llm_calls": 0,
+   "input_tokens": 0,
+   "output_tokens": 0,
+   "usd_haiku": 0.0
+  },
+  "mem0-turns": {
+   "llm_calls": 7014,
+   "input_tokens": 104598301,
+   "output_tokens": 3442972,
+   "usd_haiku": 12.18
+  },
+  "langmem-turns": {
+   "llm_calls": 7019,
+   "input_tokens": 39247384,
+   "output_tokens": 778101,
+   "usd_haiku": 4.31
+  },
+  "letta-turns": {
+   "llm_calls": 0,
+   "input_tokens": 0,
+   "output_tokens": 0,
+   "usd_haiku": 0.0,
+   "note": "archival memory inserts, embedded locally: no LLM calls in this setup"
+  },
+  "claudemem-hooks": {
+   "llm_calls": 2194,
+   "input_tokens": 70892074,
+   "output_tokens": 1598826,
+   "usd_haiku": 7.89,
+   "note": "stopped at event ~4,000 of 46,462 (17 test prompts)"
+  },
+  "agentmemory-hooks": {
+   "llm_calls": 0,
+   "note": "its default: no LLM compression"
+  }
+ },
+ "not_scored": {
+  "Supermemory": "its self-hosted server (0.0.9, memory mode) never processed the history: its workflow engine stalled, so there is nothing to score or estimate"
+ },
+ "estimates": {
+  "agentmemory-hooks": {
+   "picked_up": 0.206,
+   "picked_up_range95": [
+    0.14,
+    0.276
+   ],
+   "measured_picked_up": 0.213,
+   "name": "agentmemory",
+   "estimate": 2.06,
+   "range95": [
+    1.93,
+    2.18
+   ],
+   "measured_on": 169,
+   "measured_mean": 2.06,
+   "why": "stopped for time at 169 of 270 test prompts",
+   "method": "finished systems' mean on all 270 plus this tool's gap to them on the prompts it reached"
+  },
+  "claudemem-hooks": {
+   "picked_up": 0.294,
+   "picked_up_range95": [
+    0.098,
+    0.49
+   ],
+   "measured_picked_up": 0.235,
+   "name": "claude-mem",
+   "estimate": 2.34,
+   "range95": [
+    1.97,
+    2.71
+   ],
+   "measured_on": 17,
+   "measured_mean": 2.24,
+   "why": "stopped for cost at 17 of 270 test prompts",
+   "method": "finished systems' mean on all 270 plus this tool's gap to them on the prompts it reached"
+  },
+  "Zep": {
+   "name": "Zep",
+   "estimate": 2.15,
+   "picked_up": 0.273,
+   "picked_up_range95": [
+    0.076,
+    0.391
+   ],
+   "range95": [
+    1.92,
+    2.34
+   ],
+   "measured_on": 165,
+   "measured_mean": 2.11,
+   "why": "not run on the raw sessions (cost); scored in the earlier test that gave every tool crag's notes",
+   "method": "placed between no memory and Mem0 as it was in the earlier test; range is that band widened by 0.15"
+  },
+  "ai-memory": {
+   "name": "ai-memory",
+   "estimate": 2.22,
+   "picked_up": 0.359,
+   "picked_up_range95": [
+    0.076,
+    0.391
+   ],
+   "range95": [
+    1.92,
+    2.34
+   ],
+   "measured_on": 165,
+   "measured_mean": 2.19,
+   "why": "not run on the raw sessions (cost); scored in the earlier test that gave every tool crag's notes",
+   "method": "placed between no memory and Mem0 as it was in the earlier test; range is that band widened by 0.15"
+  }
+ },
+ "note_fed": {
+  "n": 165,
+  "what": "the earlier blind test: every tool loaded the agents' saved notes instead of the raw sessions",
+  "picked_up": {
+   "letta": 0.473,
+   "zep": 0.236,
+   "mem0": 0.303,
+   "crag": 0.545,
+   "ai-memory": 0.321,
+   "agentmemory": 0.412,
+   "none": 0.091
+  },
+  "mean": {
+   "crag": 2.76,
+   "Letta": 2.43,
+   "agentmemory": 2.38,
+   "ai-memory": 2.19,
+   "Mem0": 2.16,
+   "Zep": 2.11,
+   "none": 2.0
+  }
+ }
+}

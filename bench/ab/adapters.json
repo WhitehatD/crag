@@ -1,0 +1,15 @@
+{
+  "_contract": "Each adapter reads cases.json and notes.db in this folder and writes its output file: {\"<case index>\": value}. kind ids: a list of note ids from notes.db, best first, saved before the case (shown as those notes). kind texts: a list of the tool's own texts, best first (its memories, facts or chunks). kind block: one string, the context the tool itself would inject at that prompt. ab.py cuts every memory to the length of crag's block.",
+  "adapters": {
+    "agentmemory":  {"file": "rival_agentmemory.json",  "kind": "ids",   "run": "npx tsx rival_agentmemory.mts cases.json notes.db rival_agentmemory.json  (from an agentmemory checkout)"},
+    "agentmem":     {"file": "rival_agentmem.json",     "kind": "ids",   "run": "python -I rival_agentmem.py"},
+    "ai-memory":    {"file": "rival_aimem.json",        "kind": "ids",   "run": "python -I rival_aimem.py <ai-memory binary> <empty data dir>"},
+    "basic-memory": {"file": "rival_basicmemory.json",  "kind": "ids",   "run": "python -I rival_basicmemory.py <basic-memory binary> <empty notes dir>"},
+    "claude-mem":   {"file": "rival_claudemem.json",    "kind": "block", "run": "CLAUDE_MEM_DATA_DIR=<empty dir> bun rival_claudemem.mjs <claude-mem package dir> ."},
+    "langmem":      {"file": "rival_langmem.json",      "kind": "texts", "run": "python -I rival_langmem.py  (LLM: about $1 per 4,500 notes on Haiku)"},
+    "letta":        {"file": "rival_letta.json",        "kind": "ids",   "run": "python -I rival_letta.py  (Letta server with the notes in archival memory: ../letta/run_letta.py)"},
+    "mem0":         {"file": "rival_mem0.json",         "kind": "texts", "run": "MEM0_STORE=<store from ../mem0/run_mem0.py> python -I rival_mem0.py"},
+    "supermemory":  {"file": "rival_supermemory.json",  "kind": "texts", "run": "MODE=superrag python -I rival_supermemory.py  (supermemory/supermemory server on :6767)"},
+    "zep":          {"file": "rival_zep.json",          "kind": "texts", "run": "ZEP_ADDED=<added.jsonl from ../zep/run_zep.py> python -I rival_zep.py  (Neo4j with the graph)"}
+  }
+}

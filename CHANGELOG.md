@@ -53,15 +53,26 @@ inside. Nothing from 0.x carries over; see [Before 1.0](#before-10).
   reverses it and leaves the memory file.
 - One daemon serves many ledgers from one embedding engine; queries pre-empt
   background embedding, and a search that falls back to words only says so.
+- A prompt's memory arrives in about 0.15 s. A note's other notes on its
+  subject are found through an index (they were read by scanning every note,
+  about 7 ms a note delivered), what git did to a note's files is asked once a
+  minute per file and commit instead of on every prompt, and candidates found
+  by meaning are read only until enough qualify. Before this, a prompt took
+  0.9 s on average and 2% ran past the hook's time limit.
 - Release assets carry build attestations and Sigstore keyless signatures.
 - `npm install -g @whitehatd/crag` downloads the same binary.
 
 ### Measured
 
-- `bench/`: a blind test on real sessions against agentmemory, ai-memory and
-  Mem0; a replay of 233 real prompts against Mem0, Zep, agentmemory,
-  ai-memory, vector search and BM25; LoCoMo; STALE. See the README for
-  results.
+- `bench/ab`: a blind replay of 72 days of real Claude Code sessions into
+  every memory through its own intake (crag, Mem0, Letta, LangMem,
+  agentmemory, claude-mem, Zep, Supermemory), graded on 270 returns to work
+  after a break. Anyone can run it on their own history; `results.json` holds
+  every score and no session content.
+- The daemon can run on a replay clock (`CRAG_REPLAY=1`, `/clock`), so a
+  replayed history is stored at the times it happened.
+- LongMemEval, LoCoMo, BEAM, Memstate's benchmark and a replay of 233 real
+  prompts. See the README for results.
 
 ## Before 1.0
 

@@ -24,11 +24,11 @@ Open a new session, say "continue", and the agent already knows where you left o
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./assets/results-dark.svg">
-    <img src="./assets/results-light.svg" width="760" alt="Blind test on 165 real coding sessions, graded 1 to 5: crag 2.81, agentmemory 2.39, ai-memory 2.19, Mem0 2.07, no memory 2.04.">
+    <img src="./assets/results-light.svg" width="760" alt="After a break, how often the agent already knew where you left off: crag 51%, Mem0 34%, Letta 24%, LangMem 21%, agentmemory 21%, no memory 13%.">
   </picture>
 </p>
 
-<p align="center"><sub>165 real coding sessions, each picked up again with the same agent and a different memory. A grader that could not see which memory was which scored each opening reply from 1 to 5. <a href="#results">Method and every variant.</a></sub></p>
+<p align="center"><sub>We replayed 72 days of real coding work into every memory. Then we checked 270 times whether the agent knew where you left off after a break. A judge graded each answer without knowing which memory gave it. Dashed bars are estimates. <a href="#results">How it was run.</a></sub></p>
 
 ## Install
 
@@ -74,52 +74,55 @@ file where it is.
 
 ## Results
 
-### Real sessions, blind
+### Real coding work, graded blind
 
-One developer's real sessions from October 1 to December 1, 2026: the first
-prompt of every session (82) and every prompt after a break of two hours or more
-(83), 165 in all. For each, the same model (Claude Haiku 5.5) wrote its opening reply five
-times, each with a different memory of the earlier work, cut to the same length:
+We replayed 72 days of one developer's real Claude Code sessions (46,463 prompts,
+tool calls and replies) into each memory through its own intake: its own hooks
+or its own add call, unchanged. We picked 270 times the developer came back to
+work after a break, and stopped the replay just before each one, so no memory
+could see ahead.
 
-- **crag**: what crag's prompt hook delivered, on the memory as it stood just
-  before that prompt
-- **agentmemory**, **ai-memory**, **Mem0**: each one's own search over the
-  same notes, saved before the prompt
-- **none**: no memory
+Each time, the same model (Claude Haiku 5.5) wrote the agent's first reply
+from each memory's context, and once with no memory. A judge (Claude Sonnet
+5.5) saw the replies shuffled and unlabelled and scored each against what
+really happened next.
 
-A grader (Claude Sonnet 5.5) saw the five replies shuffled and unlabelled, and
-scored each from 1 to 5 against what really happened next in that session.
+| | Knew where you left off | Got the facts wrong | Paid to remember |
+|---|---:|---:|---:|
+| **crag** | **51%** | 14% | **$0** |
+| crag, day one (no saved notes) | 46% | 7% | $0 |
+| Mem0 | 34% | 31% | $12.18 |
+| Letta | 24% | 43% | $0 |
+| LangMem | 21% | 41% | $4.31 |
+| agentmemory (169 of 270, stopped for time) | 21% | 20% | $0 |
+| No memory | 13% | 10% | |
 
-| Grading | Sessions | crag | agentmemory | ai-memory | Mem0 | none |
-|---|---:|---:|---:|---:|---:|---:|
-| Sonnet, against the real next reply and message | 165 | **2.81** | 2.39 | 2.19 | 2.07 | 2.04 |
-| Sonnet, against the next message only | 165 | **2.97** | 2.70 | 2.40 | 2.44 | 2.13 |
-| Same as the first row, replies reshuffled | 82 | **3.06** | 2.50 | 2.35 | 2.09 | 2.01 |
-| Haiku as the grader | 82 | **2.67** | 2.28 | 2.26 | 2.10 | 1.99 |
+Head to head on the same question, crag's reply was graded higher than Mem0's
+129 times and lower 68 times. Against Letta it was 150 to 42, LangMem 147 to
+50, agentmemory 80 to 29 and no memory 129 to 51 (sign test p < 0.0001 for
+each). The order holds when the judge never sees the real agent's reply (that
+reply was written with crag running), on the questions that need memory, and
+on the busiest days.
 
-crag came first under every grading. Session by session in the first row, it
-beat no memory 96 times and lost 25 (on the sessions that needed memory: 93 to
-14), Mem0 89 to 27, ai-memory 81 to 38 and agentmemory 74 to 45 (sign test
-p = 0.01).
-
-What to discount: these are one developer's sessions, and that developer used
-crag, so the real next reply was written with crag's memory. The second row
-takes that reply away: crag still leads every rival, but its lead over
-agentmemory falls to about a quarter of a point (95% interval +0.03 to +0.51)
-and is no longer clear session by session. The last two rows were run on the
-first 82 sessions. Mem0's memories were built from the notes up to November 28,
-so for the latest sessions it lacked the newest notes.
+claude-mem (stopped for cost after 17 of the 270, about $90 projected), Zep and
+ai-memory (too costly to run here, scored in an earlier test) are estimated:
+about 29%, 27% and 36%. Supermemory's self-hosted server never processed the
+history.
 
 ### Standard tests
 
-| | crag | For comparison |
+| | crag | Published, for comparison |
 |---|---:|---|
-| LoCoMo, answer accuracy | 84.3% | the whole conversation pasted in: 84.5% |
-| Replay of 233 real prompts, needed note among the 20 returned | 55.7% | agentmemory 35.6%, ai-memory 33.0%, Zep 22.6%, Mem0 21.5% |
-| STALE (outdated facts, false premises), 59 scenarios | 61% | plain search over the same notes: 55% |
+| LongMemEval, 500 questions | 82.8% (79.4% official grader) | MemOS 89, cachly 90, Zep 80, Letta 78, Supermemory 66, Mem0 56 |
+| LoCoMo | 84.8% | Letta 74, Mem0 68, Zep 66, LangMem 58 (Mem0 paper); whole chat pasted in 84.5 |
+| BEAM 100K, OmniMemEval's judge | 71.5 | Mem0 70.4, Zep 68.7, MemOS 66.9 on the same judge |
+| Memstate's own benchmark | 91.2 | Memstate 84.4 |
+| Search, right note in the top 20 of 233 real prompts | 55.7% | agentmemory 35.6%, ai-memory 33.0%, Zep 22.6%, Mem0 21.5% |
 
-Answers by Claude Haiku 5.5. Every script, and how each rival was set up, is in
-[`bench/`](./bench).
+Published scores use each project's own setup and judge; some tools now
+self-report over 90% on LoCoMo. Every script, and how each rival was set up,
+is in [`bench/`](./bench). Every number above is in
+[`bench/ab/results.json`](./bench/ab/results.json).
 
 ### Run it on your own sessions
 

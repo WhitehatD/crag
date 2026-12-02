@@ -60,3 +60,22 @@ bench/ab/cases.json
 bench/ab/deliveries.json
 bench/ab/rival_*.json
 bench/ab/work/
+bench/ab/events.jsonl
+bench/ab/contexts/
+bench/ab/old/
+bench/ab/*.jsonl
+bench/ab/*.log
+bench/ab/notes.db*
+bench/ab/work-crag.exe
+bench/ab/langmem_state.json
+bench/ab/sm_sent_*.txt
+bench/ab/lmtest/
+bench/ab/box/
+bench/ab/adapters/labels.json
+
+# bench/ab: the box copy of the test cases holds real prompts; box logs and Python caches stay local
+bench/ab/cases_box.json
+bench/ab/box_logs/
+__pycache__/
+bench/panel/overnight.sh
+bench/panel/resume.sh

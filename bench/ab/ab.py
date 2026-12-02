@@ -1,12 +1,8 @@
-"""Blind A/B on your own sessions: the first prompt of each session, or one after a 2h+ break.
-Arms, all answered by Haiku 5.5 with the same instruction (rivals only when their file exists):
-  crag         the block crag's real prompt hook delivered, on the ledger rewound to just before the prompt
-  agentmemory  agentmemory hybrid search (BM25 + MiniLM) over the same notes, saved before the prompt
-  mem0         Mem0's own memories (Haiku-extracted from the same notes), searched for the prompt
-  ai-memory    ai-memory's ranked memory_query over the same notes
-  none         no memory
-Every memory arm gets as many characters as crag's block. Grader: Sonnet 5.5, blind (arms
-shuffled per case as A-E), scores 1-5 against what really happened next.
+"""Blind A/B on your own sessions: the first prompt of each session, or one after a break.
+Arms, all answered by Haiku 5.5 with the same instruction: crag (the block its real prompt hook
+delivered, on the ledger rewound to just before the prompt), every adapter in adapters.json whose
+output file exists, and no memory. Every memory is cut to the length of crag's block. Grader:
+Sonnet 5.5, blind (arms shuffled and lettered per case), scores 1-5 against what really happened next.
 Usage: python -I ab.py [--n N]   (ANTHROPIC_API_KEY in env)"""
 import argparse, concurrent.futures as cf, json, os, random, re, sqlite3, sys, threading
 from math import comb
@@ -16,7 +12,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 J = lambda f: json.load(open(os.path.join(HERE, f), encoding="utf-8"))
 O = lambda f: J(f) if os.path.exists(os.path.join(HERE, f)) else None
 cases, crag = J("cases.json"), J("deliveries.json")
-agentmem, mem0, aimem = O("rival_agentmemory.json"), O("rival_mem0.json"), O("rival_aimem.json")
+# Every adapter in adapters.json whose output file exists takes part (see its "_contract").
+RIVALS = {a: (v["file"], v["kind"]) for a, v in J("adapters.json")["adapters"].items()}
+FOUND = {a: (O(f), kind) for a, (f, kind) in RIVALS.items() if O(f) is not None}
 db = sqlite3.connect(f"file:{os.path.join(HERE, 'notes.db')}?mode=ro", uri=True)
 note = {i: (p, c, h, t) for i, p, c, h, t in db.execute(
     "SELECT id, coalesce(project,''), substr(created_at,1,10), coalesce(headline,''), content FROM insights")}
@@ -28,8 +26,8 @@ PRIOR = {}
 if os.getenv("AB_REGRADE"):
     for l in open(os.path.join(HERE, os.getenv("AB_REGRADE")), encoding="utf-8"):
         r = json.loads(l); PRIOR[r["i"]] = r["answers"]
-ARMS = ["crag"] + [a for a, r in (("agentmemory", agentmem), ("mem0", mem0), ("ai-memory", aimem)) if r is not None] + ["none"]
-LETTERS = "ABCDE"[:len(ARMS)]
+ARMS = ["crag"] + list(FOUND) + ["none"]
+LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[:len(ARMS)]
 NONE = "You have no memory of earlier sessions."
 client = anthropic.Anthropic(timeout=120, max_retries=4)
 spent, lock = [0.0], threading.Lock()
@@ -55,7 +53,7 @@ def notes_block(ids, budget):
     return "\n".join(parts) if len(parts) > 1 else NONE
 
 
-def mem0_block(texts, budget):
+def texts_block(texts, budget):
     parts, used = ["Memory (memories found for this message):"], 0
     for t in texts:
         s = "\n- " + t
@@ -105,9 +103,12 @@ def run(i):
     cb = crag.get(str(i), "")
     budget = max(len(cb), 1500)
     mem = {"crag": cb or NONE, "none": NONE}
-    if agentmem is not None: mem["agentmemory"] = notes_block(agentmem.get(str(i), []), budget)
-    if mem0 is not None: mem["mem0"] = mem0_block(mem0.get(str(i), []), budget)
-    if aimem is not None: mem["ai-memory"] = notes_block(aimem.get(str(i), []), budget)
+    for a, (found, kind) in FOUND.items():
+        got = found.get(str(i), [])
+        if kind == "block":  # the rival's own session-start block, as its hook would inject it
+            mem[a] = (got[:budget] if got else NONE)
+        else:
+            mem[a] = notes_block(got, budget) if kind == "ids" else texts_block(got, budget)
     reuse = PRIOR.get(i, {})
     ans = {a: reuse.get(a) or llm("claude-haiku-5-5", ANSWER.format(cwd=c["cwd"], date=c["ts"][:10], memory=m, prompt=c["prompt"]),
                                   1200, thinking={"type": "disabled"}) for a, m in mem.items()}
