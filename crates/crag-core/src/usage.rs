@@ -1,5 +1,10 @@
 //! Usage counts, per UTC day: what an opt-in report is made of.
 //!
+//! Only what crag can count without judging: runs, failures by the reason
+//! crag itself gave, times, notes delivered, searches, saves and refusals.
+//! Whether a delivered note helped is not counted: a note shapes an answer
+//! in ways no log shows, and a guess would be reported as a fact.
+//!
 //! Counted inside writes the daemon already makes (a hook's tally, a
 //! prompt's delivery), so a hook pays nothing extra. Kept locally whether or
 //! not reports are shared: `crag telemetry show` prints the report a day
@@ -11,6 +16,9 @@
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 /// The report's format version.
 pub const VERSION: u32 = 1;
@@ -48,19 +56,55 @@ pub fn add(conn: &Connection, day: &str, key: &str, n: i64) -> Result<()> {
     Ok(())
 }
 
-/// One hook run: its harness and moment, whether it failed, and its time.
+/// Why a hook run failed, as the report names it: read from the reason the
+/// hook already printed, never from anything the user or agent wrote.
+pub const FAIL_REASONS: [&str; 7] = [
+    "timeout",
+    "refused",
+    "connection",
+    "ledger_locked",
+    "ledger_error",
+    "panicked",
+    "other",
+];
+
+/// The kind of a hook failure line's reason.
+pub fn fail_kind(reason: &str) -> &'static str {
+    if reason.contains("did not answer within") {
+        "timeout"
+    } else if reason.starts_with("daemon refused") {
+        "refused"
+    } else if reason.contains("connection broke") || reason.contains("not understood") {
+        "connection"
+    } else if reason.starts_with("ledger locked") {
+        "ledger_locked"
+    } else if reason.starts_with("ledger error") {
+        "ledger_error"
+    } else if reason == "panicked" {
+        "panicked"
+    } else {
+        "other"
+    }
+}
+
+/// One hook run: its harness and moment, why it failed if it did, and its time.
 pub fn hook_run(
     conn: &Connection,
     harness: &str,
     event: &str,
-    failed: bool,
+    failed: Option<&str>,
     ms: Option<i64>,
 ) -> Result<()> {
     let day = today();
     let h = format!("hook\t{harness}\t{event}");
     add(conn, &day, &format!("{h}\truns"), 1)?;
-    if failed {
-        add(conn, &day, &format!("{h}\tfailed"), 1)?;
+    if let Some(why) = failed {
+        let why = FAIL_REASONS
+            .iter()
+            .find(|r| **r == why)
+            .copied()
+            .unwrap_or("other");
+        add(conn, &day, &format!("{h}\tfail:{why}"), 1)?;
     }
     if let Some(ms) = ms {
         add(conn, &day, &format!("{h}\t{}", band(ms)), 1)?;
@@ -71,6 +115,69 @@ pub fn hook_run(
 /// A prompt that put at least one note in front of the agent.
 pub fn prompt_with_memory(conn: &Connection) -> Result<()> {
     add(conn, &today(), "memory\twith_memory", 1)
+}
+
+/// Recalls counted in memory, so a recall never waits on the ledger's
+/// writer: by a hook (it gives a deadline) or by the agent (it chose to
+/// search), and how many were ranked by words alone because meaning was not
+/// ready. Written to the ledger by [`RecallTally::flush`].
+#[derive(Default, Debug)]
+pub struct RecallTally {
+    hook: AtomicI64,
+    agent: AtomicI64,
+    words_only: AtomicI64,
+}
+
+impl RecallTally {
+    pub fn add(&self, by_hook: bool, words_only: bool) {
+        let who = if by_hook { &self.hook } else { &self.agent };
+        who.fetch_add(1, Ordering::Relaxed);
+        if words_only {
+            self.words_only.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Add what was counted to today's counts, on a connection that writes.
+    pub fn flush(&self, conn: &Connection) -> Result<()> {
+        let day = today();
+        for (key, n) in [
+            ("recall\thook", &self.hook),
+            ("recall\tagent", &self.agent),
+            ("recall\twords_only", &self.words_only),
+        ] {
+            let v = n.swap(0, Ordering::Relaxed);
+            if v > 0 {
+                if let Err(e) = add(conn, &day, key, v) {
+                    n.fetch_add(v, Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Count one hook run that found no daemon to tally it: a byte appended to
+/// `<home>/telemetry/unreached/<day>`, whose length is the count. Read back
+/// by [`unreached`].
+pub fn count_unreached(home: &Path) {
+    let dir = home.join("telemetry").join("unreached");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(today()))
+    {
+        let _ = f.write_all(b".");
+    }
+}
+
+/// Hook runs on `day` that found no daemon.
+pub fn unreached(home: &Path, day: &str) -> i64 {
+    std::fs::metadata(home.join("telemetry").join("unreached").join(day))
+        .map_or(0, |m| m.len() as i64)
 }
 
 /// Whether anything at all was counted for `day`.
@@ -86,18 +193,32 @@ pub fn any(conn: &Connection, day: &str) -> Result<bool> {
         .is_some())
 }
 
-/// Who is reporting: fixed per install, not read from the ledger.
+/// Who is reporting, and what was counted outside the ledger.
 pub struct Reporter<'a> {
     pub install: &'a str,
     pub crag: &'a str,
     pub os: &'a str,
+    /// Hook runs that found no daemon ([`unreached`]).
+    pub unreached: i64,
 }
 
-/// The report for `day`, exactly as it would be sent.
+/// The save refusals a report names, as `save_attempts` records them.
+const REFUSALS: [(&str, &str); 5] = [
+    ("refused_malformed", "malformed"),
+    ("refused_no_line", "no_refs_line"),
+    ("refused_bad_ref", "bad_ref"),
+    ("refused_bad_file", "bad_file"),
+    ("refused_undeclared", "undeclared"),
+];
+
+/// The report for `day`, exactly as it would be sent. Every number is a
+/// count of something crag did or recorded; nothing is inferred from what
+/// anyone wrote.
 pub fn report(conn: &Connection, day: &str, who: &Reporter) -> Result<Value> {
     let mut hooks: Map<String, Value> = Map::new();
     let mut with_memory = 0i64;
     let mut prompts = 0i64;
+    let mut recall = json!({ "hook": 0, "agent": 0, "words_only": 0 });
     // A ledger the daemon has not migrated yet has no counts: empty, not an error.
     let rows = match conn.prepare("SELECT key, n FROM usage_counts WHERE day = ?1 ORDER BY key") {
         Ok(mut stmt) => stmt
@@ -117,30 +238,44 @@ pub fn report(conn: &Connection, day: &str, who: &Reporter) -> Result<Value> {
                     .entry(event.to_string())
                     .or_insert_with(empty_hook);
                 match *what {
-                    "runs" | "failed" => e[*what] = json!(n),
+                    "runs" => e["runs"] = json!(n),
                     b if BANDS.iter().any(|(name, _)| *name == b) => e["ms"][b] = json!(n),
-                    _ => {}
+                    f => {
+                        if let Some(r) =
+                            f.strip_prefix("fail:").filter(|r| FAIL_REASONS.contains(r))
+                        {
+                            e["failed"][r] = json!(n);
+                        }
+                    }
                 }
                 if *event == "prompt" && *what == "runs" {
                     prompts += n;
                 }
             }
             ["memory", "with_memory"] => with_memory = n,
+            ["recall", k @ ("hook" | "agent" | "words_only")] => recall[*k] = json!(n),
             _ => {}
         }
     }
-    let (shown, used) = notes_shown_and_used(conn, day)?;
-    let saves =
-        |sql: &str| -> Result<i64> { Ok(conn.query_row(sql, [day], |r| r.get(0)).unwrap_or(0)) };
-    let ok = saves(
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [day], |r| r.get(0)).unwrap_or(0) };
+    let shown = count("SELECT COUNT(*) FROM notes_shown WHERE substr(shown_at, 1, 10) = ?1");
+    let mut refused = Map::new();
+    for (outcome, name) in REFUSALS {
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM save_attempts WHERE substr(at, 1, 10) = ?1 AND outcome = ?2",
+                params![day, outcome],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        refused.insert(name.to_string(), json!(n));
+    }
+    let saved = count(
         "SELECT COUNT(*) FROM save_attempts WHERE substr(at, 1, 10) = ?1 AND outcome NOT LIKE 'refused%'",
-    )?;
-    let refused = saves(
-        "SELECT COUNT(*) FROM save_attempts WHERE substr(at, 1, 10) = ?1 AND outcome LIKE 'refused%'",
-    )?;
-    let replaces = saves(
+    );
+    let replaces = count(
         "SELECT COUNT(*) FROM note_refs WHERE substr(declared_at, 1, 10) = ?1 AND relation = 'supersedes'",
-    )?;
+    );
     let notes: i64 = conn.query_row(
         "SELECT COUNT(*) FROM insights
           WHERE status = 'active' AND superseded_by IS NULL AND origin = 'ledger'",
@@ -160,13 +295,14 @@ pub fn report(conn: &Connection, day: &str, who: &Reporter) -> Result<Value> {
         "crag": who.crag,
         "os": who.os,
         "hooks": hooks,
+        "unreached": who.unreached,
         "memory": {
             "prompts": prompts,
             "with_memory": with_memory.min(prompts),
             "notes_shown": shown,
-            "notes_used": used,
         },
-        "saves": { "ok": ok, "refused": refused, "replaces": replaces },
+        "recall": recall,
+        "saves": { "saved": saved, "replaces": replaces, "refused": refused },
         "size": { "notes": notes_band(notes), "projects": projects_band(projects) },
     }))
 }
@@ -176,7 +312,11 @@ fn empty_hook() -> Value {
         .iter()
         .map(|(b, _)| (b.to_string(), json!(0)))
         .collect();
-    json!({ "runs": 0, "failed": 0, "ms": ms })
+    let failed: Map<String, Value> = FAIL_REASONS
+        .iter()
+        .map(|r| (r.to_string(), json!(0)))
+        .collect();
+    json!({ "runs": 0, "failed": failed, "ms": ms })
 }
 
 fn known_event(e: &str) -> bool {
@@ -190,32 +330,6 @@ fn safe_name(h: &str) -> bool {
         && h.len() <= 32
         && h.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-}
-
-/// The notes first shown to a session on `day`, and how many of them the
-/// agent then used in that session: it opened the note whole, saved a note
-/// naming it in its refs, or touched a file the note declares.
-fn notes_shown_and_used(conn: &Connection, day: &str) -> Result<(i64, i64)> {
-    Ok(conn.query_row(
-        "SELECT COUNT(*),
-                COALESCE(SUM(
-                  EXISTS (SELECT 1 FROM tool_calls t
-                           WHERE t.session_id = ns.session_id AND t.at >= ns.shown_at
-                             AND t.tool LIKE '%crag%'
-                             AND (t.subject LIKE '%\"source_id\":' || ns.note_id || '}%'
-                               OR t.subject LIKE '%\"source_id\":' || ns.note_id || ',%'
-                               OR t.subject LIKE '%\"note\":' || ns.note_id || ',%'
-                               OR t.subject LIKE '%\"note\":' || ns.note_id || '}%'))
-                  OR EXISTS (SELECT 1 FROM working_set w
-                               JOIN note_files f ON f.note_id = ns.note_id AND f.rel = w.path
-                              WHERE w.session_id = ns.session_id
-                                AND w.touched_at >= ns.shown_at)
-                ), 0)
-           FROM notes_shown ns
-          WHERE substr(ns.shown_at, 1, 10) = ?1",
-        [day],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?)
 }
 
 fn notes_band(n: i64) -> &'static str {
@@ -253,6 +367,7 @@ mod tests {
         install: "0123456789abcdef0123456789abcdef",
         crag: "1.0.0",
         os: "windows",
+        unreached: 3,
     };
 
     #[test]
@@ -265,24 +380,46 @@ mod tests {
     }
 
     #[test]
-    fn a_day_reports_its_hook_runs_bands_and_failures() {
+    fn a_failure_is_named_by_the_reason_crag_gave() {
+        assert_eq!(fail_kind("the daemon did not answer within 5 s"), "timeout");
+        assert_eq!(fail_kind("daemon refused: no such ledger"), "refused");
+        assert_eq!(fail_kind("the daemon connection broke (Io)"), "connection");
+        assert_eq!(fail_kind("ledger locked"), "ledger_locked");
+        assert_eq!(fail_kind("ledger error: disk I/O error"), "ledger_error");
+        assert_eq!(fail_kind("panicked"), "panicked");
+        assert_eq!(fail_kind("something new"), "other");
+    }
+
+    #[test]
+    fn a_day_reports_runs_bands_failures_by_reason_and_recalls() {
         let conn = ledger();
-        hook_run(&conn, "claude-code", "prompt", false, Some(320)).unwrap();
-        hook_run(&conn, "claude-code", "prompt", true, Some(6_000)).unwrap();
-        hook_run(&conn, "codex", "post-tool", false, Some(40)).unwrap();
+        hook_run(&conn, "claude-code", "prompt", None, Some(320)).unwrap();
+        hook_run(&conn, "claude-code", "prompt", Some("timeout"), Some(6_000)).unwrap();
+        hook_run(&conn, "claude-code", "prompt", Some("made up"), None).unwrap();
+        hook_run(&conn, "codex", "post-tool", None, Some(40)).unwrap();
         prompt_with_memory(&conn).unwrap();
+        let tally = RecallTally::default();
+        tally.add(true, false);
+        tally.add(false, true);
+        tally.add(false, false);
+        tally.flush(&conn).unwrap();
+        tally.flush(&conn).unwrap();
         let r = report(&conn, &today(), &WHO).unwrap();
         let p = &r["hooks"]["claude-code"]["prompt"];
-        assert_eq!(
-            (p["runs"].as_i64(), p["failed"].as_i64()),
-            (Some(2), Some(1))
-        );
+        assert_eq!(p["runs"], 3);
+        assert_eq!(p["failed"]["timeout"], 1);
+        assert_eq!(p["failed"]["other"], 1);
+        assert_eq!(p["failed"]["panicked"], 0);
         assert_eq!(p["ms"]["lt500"], 1);
         assert_eq!(p["ms"]["ge5000"], 1);
-        assert_eq!(p["ms"]["lt100"], 0);
         assert_eq!(r["hooks"]["codex"]["post-tool"]["ms"]["lt100"], 1);
-        assert_eq!(r["memory"]["prompts"], 2);
+        assert_eq!(r["memory"]["prompts"], 3);
         assert_eq!(r["memory"]["with_memory"], 1);
+        assert_eq!(
+            r["recall"],
+            json!({ "hook": 1, "agent": 2, "words_only": 1 })
+        );
+        assert_eq!(r["unreached"], 3);
         assert_eq!(r["size"]["notes"], "0");
     }
 
@@ -293,7 +430,7 @@ mod tests {
             &conn,
             "Some Client/1.2 (my laptop)",
             "prompt",
-            false,
+            None,
             Some(10),
         )
         .unwrap();
@@ -302,41 +439,54 @@ mod tests {
         let keys: Vec<&String> = r.as_object().unwrap().keys().collect();
         assert_eq!(
             keys,
-            ["crag", "day", "hooks", "install", "memory", "os", "saves", "size", "v"]
+            [
+                "crag",
+                "day",
+                "hooks",
+                "install",
+                "memory",
+                "os",
+                "recall",
+                "saves",
+                "size",
+                "unreached",
+                "v"
+            ]
         );
     }
 
     #[test]
-    fn a_shown_note_counts_as_used_when_its_file_is_touched_or_it_is_opened() {
+    fn saves_are_counted_by_outcome() {
         let conn = ledger();
-        let day = today();
-        let at = format!("{day}T10:00:00Z");
-        let later = format!("{day}T11:00:00Z");
-        for id in [1, 2, 3] {
+        let at = format!("{}T10:00:00Z", today());
+        for o in [
+            "refs",
+            "none",
+            "refused_malformed",
+            "refused_bad_file",
+            "refused_bad_file",
+        ] {
             conn.execute(
-                "INSERT INTO notes_shown (session_id, note_id, shown_at) VALUES ('s', ?1, ?2)",
-                params![id, at],
+                "INSERT INTO save_attempts (at, outcome) VALUES (?1, ?2)",
+                params![at, o],
             )
             .unwrap();
         }
-        conn.execute(
-            "INSERT INTO note_files (note_id, path, rel) VALUES (1, 'D:/r/src/a.rs', 'src/a.rs')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO working_set (session_id, path, tool, touched_at) VALUES ('s', 'src/a.rs', 'Edit', ?1)",
-            [&later],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO tool_calls (session_id, seq, tool, subject, at)
-             VALUES ('s', 1, 'mcp__crag__recall', '{\"source_id\":2}', ?1)",
-            [&later],
-        )
-        .unwrap();
-        let r = report(&conn, &day, &WHO).unwrap();
-        assert_eq!(r["memory"]["notes_shown"], 3);
-        assert_eq!(r["memory"]["notes_used"], 2);
+        let r = report(&conn, &today(), &WHO).unwrap();
+        assert_eq!(r["saves"]["saved"], 2);
+        assert_eq!(r["saves"]["refused"]["malformed"], 1);
+        assert_eq!(r["saves"]["refused"]["bad_file"], 2);
+        assert_eq!(r["saves"]["refused"]["no_refs_line"], 0);
+    }
+
+    #[test]
+    fn a_run_with_no_daemon_is_counted_in_a_file() {
+        let home = std::env::temp_dir().join(format!("crag-unreached-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(unreached(&home, &today()), 0);
+        count_unreached(&home);
+        count_unreached(&home);
+        assert_eq!(unreached(&home, &today()), 2);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

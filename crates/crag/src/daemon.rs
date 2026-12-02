@@ -69,6 +69,9 @@ pub struct Engine {
     readers: Mutex<Vec<Store>>,
     /// The loopback port this daemon listens on, once it is bound.
     port: OnceLock<u16>,
+    /// Recalls counted for usage, held in memory so a recall never waits on
+    /// the writer; written by the next hook tally ([`sighting`]).
+    pub(crate) recalls: crag_core::usage::RecallTally,
 }
 
 pub(crate) type App = Arc<Engine>;
@@ -352,6 +355,7 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
         closed: std::sync::atomic::AtomicBool::new(false),
         readers: Mutex::new(Vec::new()),
         port: OnceLock::new(),
+        recalls: Default::default(),
     });
     Ok(engine)
 }
@@ -1599,6 +1603,9 @@ fn search(
         .then(|| "the notes found have no vectors yet; ranked by words alone".to_string())
     });
     let rank_ms = started.elapsed().as_millis() - embed_ms;
+    // Counted for usage: who asked (a hook gives a deadline, an agent does
+    // not), and whether meaning was missing from the ranking.
+    app.recalls.add(body.wait_ms.is_some(), degraded.is_some());
 
     let mut out: Vec<(f64, serde_json::Value)> = Vec::with_capacity(hits.len());
     for h in hits {
@@ -2230,6 +2237,9 @@ struct SightingIn {
     session: Option<String>,
     #[serde(default)]
     failed: bool,
+    /// Why it failed, one of [`crag_core::usage::FAIL_REASONS`].
+    #[serde(default)]
+    reason: Option<String>,
     #[serde(default)]
     elapsed_ms: Option<i64>,
 }
@@ -2274,9 +2284,11 @@ async fn sighting(Ledger(app): Ledger, Json(body): Json<SightingIn>) -> impl Int
             &conn,
             &body.harness,
             &body.event,
-            body.failed,
+            body.failed
+                .then(|| body.reason.as_deref().unwrap_or("other")),
             body.elapsed_ms,
         )?;
+        app.recalls.flush(&conn)?;
         Ok(())
     })();
     match recorded {

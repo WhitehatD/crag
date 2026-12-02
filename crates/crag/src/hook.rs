@@ -424,6 +424,8 @@ pub(crate) struct Attempt {
     cwd: std::cell::RefCell<Option<String>>,
     session: std::cell::RefCell<Option<String>>,
     failed: std::cell::Cell<bool>,
+    /// Why it failed, as one of [`crag_core::usage::FAIL_REASONS`].
+    reason: std::cell::Cell<Option<&'static str>>,
 }
 
 impl Attempt {
@@ -434,6 +436,7 @@ impl Attempt {
             cwd: std::cell::RefCell::new(None),
             session: std::cell::RefCell::new(None),
             failed: std::cell::Cell::new(false),
+            reason: std::cell::Cell::new(None),
         }
     }
 }
@@ -448,8 +451,10 @@ pub(crate) fn tally_via_daemon(
     elapsed: std::time::Duration,
 ) {
     use crag_core::harness::Reading;
-    // A daemon this run could not connect to cannot take its tally either.
+    // A daemon this run could not connect to cannot take its tally either:
+    // the run is counted in a file the daemon reads when it next reports.
     if DAEMON_DOWN.with(|d| d.replace(false)) {
+        crag_core::usage::count_unreached(&crate::crag_home());
         return;
     }
     let Some(harness) = attempt.harness.get() else {
@@ -467,6 +472,7 @@ pub(crate) fn tally_via_daemon(
         "cwd": *attempt.cwd.borrow(),
         "session": *attempt.session.borrow(),
         "failed": attempt.failed.get(),
+        "reason": attempt.reason.get(),
         "elapsed_ms": elapsed.as_millis().min(i64::MAX as u128) as i64,
     });
     let _ = to_daemon(&format!("{daemon_url}/sighting"))
@@ -498,6 +504,9 @@ pub(crate) fn guarded(
         .unwrap_or_else(|| harness::detect_from_payload(&serde_json::Value::Null));
     attempt.harness.set(Some(harness));
     attempt.failed.set(true);
+    attempt
+        .reason
+        .set(Some(crag_core::usage::fail_kind(&reason)));
     harness::render_context(harness, event, &failure_line(event, &reason))
 }
 

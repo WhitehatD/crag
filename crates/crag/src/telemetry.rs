@@ -147,6 +147,7 @@ fn report(conn: &rusqlite::Connection, day: &str, install: &str) -> Result<serde
             install,
             crag: env!("CARGO_PKG_VERSION"),
             os: os(),
+            unreached: crag_core::usage::unreached(&crate::crag_home(), day),
         },
     )
 }
@@ -187,7 +188,8 @@ pub fn send_due(db: &Path) -> Vec<String> {
     let mut took = Vec::new();
     for day in unsent_days(&crag_core::usage::today(), s.sent_through.as_deref()) {
         // A day nothing ran on has nothing to say, and is not waited for.
-        let has = crag_core::usage::any(conn, &day).unwrap_or(false);
+        let has = crag_core::usage::any(conn, &day).unwrap_or(false)
+            || crag_core::usage::unreached(&crate::crag_home(), &day) > 0;
         if has {
             let Ok(body) = report(conn, &day, &s.install) else {
                 break;
