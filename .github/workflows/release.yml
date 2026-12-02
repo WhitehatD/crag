@@ -11,7 +11,9 @@ name: Release
 # Four native targets — no cross-compilation toolchain, each build runs on
 # the OS it targets:
 #   x86_64-pc-windows-msvc    windows-latest
-#   x86_64-unknown-linux-gnu  ubuntu-latest
+#   x86_64-unknown-linux-gnu  ubuntu-22.04 (glibc 2.35: a binary needs the
+#                             glibc it was built against or newer, so the
+#                             oldest supported runner builds it)
 #   x86_64-apple-darwin       macos-15-intel
 #   aarch64-apple-darwin      macos-15
 #
@@ -52,7 +54,7 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: zip
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             ext: tar.gz
           - os: macos-15-intel
@@ -118,9 +120,42 @@ jobs:
             crag-*.tar.gz.sha256
           if-no-files-found: error
 
+  # Every binary runs on a machine like a user's before anything is released:
+  # the oldest Linux crag supports, and both kinds of Mac.
+  smoke:
+    name: Runs on ${{ matrix.name }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-latest, target: x86_64-pc-windows-msvc, ext: zip, bin: crag.exe }
+          - { name: Ubuntu 22.04, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, ext: tar.gz, bin: crag }
+          - { name: Debian 12, os: ubuntu-latest, container: 'debian:12', target: x86_64-unknown-linux-gnu, ext: tar.gz, bin: crag }
+          - { name: Ubuntu 24.04, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, ext: tar.gz, bin: crag }
+          - { name: macOS Intel, os: macos-15-intel, target: x86_64-apple-darwin, ext: tar.gz, bin: crag }
+          - { name: macOS Apple Silicon, os: macos-15, target: aarch64-apple-darwin, ext: tar.gz, bin: crag }
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: crag-${{ matrix.target }}
+      - name: Run it
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.tag || github.ref_name }}"
+          stage="crag-$tag-${{ matrix.target }}"
+          if [ "${{ matrix.ext }}" = zip ]; then 7z x -y "$stage.zip" >/dev/null; else tar -xzf "$stage.tar.gz"; fi
+          bin="$stage/${{ matrix.bin }}"
+          "$bin" --version | tee version.txt
+          grep -q "crag ${tag#v}" version.txt
+          "$bin" --help >/dev/null
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, smoke]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   machine from this release, checks its SHA-256 and puts it in `~/.crag/bin`,
   where every installer puts it. `npx @whitehatd/crag init` sets crag up.
 - The npm page shows what crag is, and its license reads FSL-1.1-ALv2.
+- The Linux binary runs on Ubuntu 22.04, Debian 12 and newer. 1.0.0's needed
+  glibc 2.43 and failed to start on most Linux machines.
 
 ## [1.0.0] - 2026-12-02
 
