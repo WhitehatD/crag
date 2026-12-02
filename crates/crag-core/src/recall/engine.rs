@@ -419,19 +419,21 @@ mod tests {
         let engine =
             EmbedEngine::new(vec![Box::new(Slow(Duration::from_millis(20), log.clone()))]).unwrap();
         let e2 = engine.clone();
-        let texts: Vec<String> = (0..BATCH * 10).map(|i| format!("old note {i}")).collect();
+        // 40 batches of 20 ms: 800 ms of backfill, so a slow CI runner's noise
+        // cannot blur the difference between one batch and the whole job.
+        let texts: Vec<String> = (0..BATCH * 40).map(|i| format!("old note {i}")).collect();
         let bg = std::thread::spawn(move || e2.embed(&texts, Priority::Background).unwrap().len());
         std::thread::sleep(Duration::from_millis(30));
         let t = Instant::now();
         engine.embed_query("kettle").unwrap();
         // At most the batch already running, then the query: about 40 ms, not
-        // the 200 ms of the whole backfill.
+        // the ~770 ms of backfill still to go.
         assert!(
-            t.elapsed() < Duration::from_millis(120),
+            t.elapsed() < Duration::from_millis(400),
             "{:?}",
             t.elapsed()
         );
-        assert_eq!(bg.join().unwrap(), BATCH * 10);
+        assert_eq!(bg.join().unwrap(), BATCH * 40);
         let order = log.lock().unwrap().clone();
         let q = order.iter().position(|s| *s == "query").unwrap();
         assert!(
