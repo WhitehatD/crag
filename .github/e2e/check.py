@@ -26,6 +26,7 @@ HOME = Path.home()
 BIN = HOME / ".crag" / "bin" / ("crag.exe" if WINDOWS else "crag")
 DAEMON = "http://127.0.0.1:8786"
 TOKEN = f"e2e{int(time.time())}"
+# A project is a git repository: outside one, crag's hooks stay silent.
 HEADLINE = f"Deploys go out on Tuesdays ({TOKEN})"
 WORK = HOME / "e2e-project"
 
@@ -237,6 +238,8 @@ def uninstall():
 def main():
     version = sys.argv[1].lstrip("v")
     WORK.mkdir(exist_ok=True)
+    if subprocess.run(["git", "init", "-q", str(WORK)]).returncode != 0:
+        fail("git init failed")
     binary(version)
     daemon()
     agents()

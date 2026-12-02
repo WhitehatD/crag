@@ -232,9 +232,9 @@ jobs:
         if: matrix.container
         run: |
           if command -v apt-get >/dev/null; then
-            apt-get update -qq && apt-get install -y -qq curl ca-certificates python3 >/dev/null
+            apt-get update -qq && apt-get install -y -qq curl ca-certificates python3 git >/dev/null
           else
-            dnf install -y -q curl python3 tar gzip >/dev/null
+            dnf install -y -q curl python3 tar gzip git >/dev/null
           fi
       - uses: actions/checkout@v5
         with:
