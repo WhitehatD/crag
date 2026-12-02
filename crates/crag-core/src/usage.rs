@@ -320,7 +320,7 @@ fn empty_hook() -> Value {
 }
 
 fn known_event(e: &str) -> bool {
-    matches!(e, "prompt" | "post-tool")
+    matches!(e, "prompt" | "pre-tool" | "post-tool")
 }
 
 /// A harness name the report may carry: crag's own names are short and

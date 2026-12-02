@@ -132,5 +132,12 @@ esac
 # CRAG_NO_INIT=1 installs the binary and stops there.
 if [ -z "${CRAG_NO_INIT:-}" ]; then
     echo
-    "$BIN_DIR/crag" init
+    # Piped from curl, this script's stdin is the script itself: a person at
+    # a terminal is asked through it; an agent with no terminal gets the
+    # defaults init prints.
+    if [ -t 1 ] && { : </dev/tty; } 2>/dev/null; then
+        "$BIN_DIR/crag" init </dev/tty
+    else
+        "$BIN_DIR/crag" init
+    fi
 fi
