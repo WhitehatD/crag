@@ -105,7 +105,23 @@ const MIGRATIONS: &[Migration] = &[
     (52, "labels_are_searched", labels_are_searched),
     (53, "passages", passages),
     (54, "subject_lookup", subject_lookup),
+    (55, "usage_counts", usage_counts),
 ];
+
+/// Counts per UTC day ([`crate::usage`]): hook runs, their time bands and
+/// failures, prompts that carried memory. What an opt-in report is made of,
+/// kept locally either way.
+fn usage_counts(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS usage_counts (
+             day TEXT    NOT NULL,
+             key TEXT    NOT NULL,
+             n   INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (day, key)
+         );",
+    )?;
+    Ok(())
+}
 
 /// A subject's notes, found by the subject alone. Every delivered note asks
 /// for the rest of its subject ([`crate::subject::live`]), whose project test
@@ -1496,6 +1512,7 @@ mod tests {
                 "sessions_answered",
                 "source_embeddings",
                 "tool_calls",
+                "usage_counts",
                 "working_set",
             ]
         );

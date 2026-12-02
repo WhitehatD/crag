@@ -1,0 +1,391 @@
+//! Opt-in usage reports: one small report a day, counts only.
+//!
+//! Off unless the machine's owner said yes (`crag telemetry on`, or yes at
+//! `crag init`), and off whatever the setting while `DO_NOT_TRACK` is set or
+//! on a CI machine. The counts are kept in the ledger either way
+//! ([`crag_core::usage`]); this only decides whether a day's report leaves.
+//!
+//! The daemon checks once an hour. For each finished day not yet sent (at
+//! most a week back), it writes the report to `~/.crag/telemetry/<day>.json`
+//! first, then sends that file, waiting at most 3 s. A failure is retried at
+//! the next check and never shown. `crag telemetry show` prints the report
+//! exactly as it would be sent.
+
+use anyhow::{bail, Result};
+use std::path::{Path, PathBuf};
+
+/// Where reports go. `CRAG_TELEMETRY_URL` moves it (a test server).
+const ENDPOINT: &str = "https://api.crag.sh/v1/usage";
+
+/// How far back an unsent day is still sent.
+const DAYS_BACK: i64 = 7;
+
+/// How often the daemon looks for a finished day to send.
+const EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// The setting, in `~/.crag/telemetry.toml`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Setting {
+    /// Said yes. Absent means never asked, which is no.
+    pub enabled: bool,
+    /// A random id made when the owner said yes; not derived from anything.
+    pub install: String,
+    /// The last day whose report the server took.
+    pub sent_through: Option<String>,
+    /// Whether the question was ever answered.
+    pub answered: bool,
+}
+
+fn dir() -> PathBuf {
+    crate::crag_home().join("telemetry")
+}
+
+fn file() -> PathBuf {
+    crate::crag_home().join("telemetry.toml")
+}
+
+pub fn load() -> Setting {
+    load_from(&file())
+}
+
+fn load_from(path: &Path) -> Setting {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Setting::default();
+    };
+    let Ok(v) = raw.parse::<toml::Value>() else {
+        return Setting::default();
+    };
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    Setting {
+        enabled: v
+            .get("enabled")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false),
+        install: s("install")
+            .filter(|i| valid_install(i))
+            .unwrap_or_default(),
+        sent_through: s("sent_through"),
+        answered: true,
+    }
+}
+
+fn save(s: &Setting) -> Result<()> {
+    save_to(&file(), s)
+}
+
+fn save_to(path: &Path, s: &Setting) -> Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut out = format!(
+        "# crag usage reports: counts only, one a day. `crag telemetry show` prints one.\n\
+         enabled = {}\ninstall = \"{}\"\n",
+        s.enabled, s.install
+    );
+    if let Some(d) = &s.sent_through {
+        out.push_str(&format!("sent_through = \"{d}\"\n"));
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+fn valid_install(i: &str) -> bool {
+    i.len() == 32
+        && i.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn new_install() -> String {
+    crag_core::identity::fresh_token()
+}
+
+/// Why reports are off whatever the setting, if they are.
+fn overridden() -> Option<&'static str> {
+    let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty() && v != "0");
+    if set("DO_NOT_TRACK") {
+        return Some("DO_NOT_TRACK is set");
+    }
+    if set("CI") || set("GITHUB_ACTIONS") || set("BUILD_BUILDID") || set("GITLAB_CI") {
+        return Some("this looks like a CI machine");
+    }
+    None
+}
+
+/// Whether a report may leave this machine now.
+fn sending(s: &Setting) -> bool {
+    s.enabled && valid_install(&s.install) && overridden().is_none()
+}
+
+/// Turn reports on (keeping the id) or off.
+pub fn set(enabled: bool) -> Result<Setting> {
+    let mut s = load();
+    s.enabled = enabled;
+    if enabled && !valid_install(&s.install) {
+        s.install = new_install();
+    }
+    save(&s)?;
+    Ok(Setting {
+        answered: true,
+        ..s
+    })
+}
+
+fn os() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "windows",
+        "macos" => "macos",
+        "linux" => "linux",
+        _ => "other",
+    }
+}
+
+fn report(conn: &rusqlite::Connection, day: &str, install: &str) -> Result<serde_json::Value> {
+    crag_core::usage::report(
+        conn,
+        day,
+        &crag_core::usage::Reporter {
+            install,
+            crag: env!("CARGO_PKG_VERSION"),
+            os: os(),
+        },
+    )
+}
+
+/// The days before `today` back to [`DAYS_BACK`], oldest first, after
+/// `sent_through`.
+fn unsent_days(today: &str, sent_through: Option<&str>) -> Vec<String> {
+    let mut ymd = today.splitn(3, '-').map(str::parse::<i32>);
+    let (Some(Ok(y)), Some(Ok(m)), Some(Ok(d))) = (ymd.next(), ymd.next(), ymd.next()) else {
+        return Vec::new();
+    };
+    let Some(t) = time::Month::try_from(m as u8)
+        .ok()
+        .and_then(|m| time::Date::from_calendar_date(y, m, d as u8).ok())
+    else {
+        return Vec::new();
+    };
+    (1..=DAYS_BACK)
+        .rev()
+        .filter_map(|back| t.checked_sub(time::Duration::days(back)))
+        .map(|d| d.to_string())
+        .filter(|d| sent_through.is_none_or(|s| d.as_str() > s))
+        .collect()
+}
+
+/// Send what is due. Called by the daemon once an hour; returns the days the
+/// server took.
+pub fn send_due(db: &Path) -> Vec<String> {
+    let mut s = load();
+    if !sending(&s) {
+        return Vec::new();
+    }
+    let Ok(store) = crag_core::store::Store::open_readonly(db) else {
+        return Vec::new();
+    };
+    let conn = store.conn();
+    let url = std::env::var("CRAG_TELEMETRY_URL").unwrap_or_else(|_| ENDPOINT.to_string());
+    let mut took = Vec::new();
+    for day in unsent_days(&crag_core::usage::today(), s.sent_through.as_deref()) {
+        // A day nothing ran on has nothing to say, and is not waited for.
+        let has = crag_core::usage::any(conn, &day).unwrap_or(false);
+        if has {
+            let Ok(body) = report(conn, &day, &s.install) else {
+                break;
+            };
+            let _ = std::fs::create_dir_all(dir());
+            let _ = std::fs::write(
+                dir().join(format!("{day}.json")),
+                serde_json::to_string_pretty(&body).unwrap_or_default(),
+            );
+            let sent = ureq::post(&url)
+                .timeout(std::time::Duration::from_secs(3))
+                .send_json(&body);
+            if sent.is_err() {
+                break;
+            }
+            took.push(day.clone());
+        }
+        s.sent_through = Some(day);
+        let _ = save(&s);
+    }
+    took
+}
+
+/// The daemon's sender: checks a minute after start, then once an hour, on
+/// its own thread so no call ever waits on it.
+pub fn spawn(db: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("crag-usage".into())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            loop {
+                send_due(&db);
+                std::thread::sleep(EVERY);
+            }
+        });
+}
+
+/// Ask once at `crag init`, on a terminal, when the question was never
+/// answered. Elsewhere (an agent running init) it stays off and says how
+/// to turn it on.
+pub fn ask_at_init(answer: Option<&str>) -> Result<String> {
+    match answer {
+        Some("on") => {
+            set(true)?;
+            return Ok("on: one report a day, counts only (`crag telemetry show`)".into());
+        }
+        Some("off") => {
+            set(false)?;
+            return Ok("off".into());
+        }
+        Some(other) => bail!("--telemetry takes on or off, not {other:?}"),
+        None => {}
+    }
+    let s = load();
+    if s.answered {
+        return Ok(if s.enabled { "on" } else { "off" }.into());
+    }
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return Ok("off. `crag telemetry on` shares daily counts, never prompts or notes".into());
+    }
+    print!(
+        "\nShare anonymous daily usage counts with crag's author?\n\
+         Hook runs and their speed, how many prompts got memory, note counts in ranges.\n\
+         Never prompts, notes, file paths, project names or who you are.\n\
+         `crag telemetry show` prints exactly what is sent. [y/N] "
+    );
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    let yes = matches!(line.trim().to_lowercase().as_str(), "y" | "yes");
+    set(yes)?;
+    Ok(if yes {
+        "on: one report a day, counts only (`crag telemetry show`)".into()
+    } else {
+        "off".into()
+    })
+}
+
+/// `crag telemetry <show|on|off|status|reset-id>`.
+pub fn command(argv: &[String], db: &Path) -> Result<()> {
+    match argv.first().map(String::as_str) {
+        Some("on") => {
+            let s = set(true)?;
+            println!("usage reports on. install id {}", s.install);
+            if let Some(why) = overridden() {
+                println!("but none are sent while {why}");
+            }
+            println!("`crag telemetry show` prints the report for today so far.");
+        }
+        Some("off") => {
+            set(false)?;
+            println!("usage reports off. Nothing more is sent.");
+        }
+        Some("reset-id") => {
+            let mut s = load();
+            s.install = new_install();
+            save(&s)?;
+            println!("new install id {}", s.install);
+        }
+        Some("show") => {
+            let s = load();
+            let day = match argv.get(1).filter(|a| !a.starts_with("--")) {
+                Some(d) if unsent_days(d, None).is_empty() => {
+                    bail!("crag telemetry show [YYYY-MM-DD], not {d:?}")
+                }
+                Some(d) => d.clone(),
+                None => crag_core::usage::today(),
+            };
+            let store = crag_core::store::Store::open_readonly(db)?;
+            let install = if valid_install(&s.install) {
+                s.install.clone()
+            } else {
+                "0".repeat(32)
+            };
+            let body = report(store.conn(), &day, &install)?;
+            println!("{}", serde_json::to_string_pretty(&body)?);
+            eprintln!(
+                "\n{}",
+                match (sending(&s), overridden()) {
+                    (true, _) =>
+                        format!("reports are on; this day is sent once it is over, to {ENDPOINT}"),
+                    (false, Some(why)) => format!("nothing is sent: {why}"),
+                    (false, None) =>
+                        "reports are off; nothing is sent (`crag telemetry on`)".into(),
+                }
+            );
+        }
+        Some("status") | None => {
+            let s = load();
+            println!(
+                "usage reports {}",
+                match (s.enabled, overridden()) {
+                    (true, None) => "on".to_string(),
+                    (true, Some(why)) => format!("on, but none are sent while {why}"),
+                    (false, _) if s.answered => "off".to_string(),
+                    (false, _) => "off (never asked)".to_string(),
+                }
+            );
+            if valid_install(&s.install) {
+                println!("install id     {}", s.install);
+            }
+            if let Some(d) = &s.sent_through {
+                println!("sent through   {d}");
+            }
+            println!("reports kept   {}", dir().display());
+        }
+        Some(other) => {
+            bail!("crag telemetry: show [day] | on | off | status | reset-id, not {other:?}")
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("crag-telemetry-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_setting_round_trips_and_an_absent_one_is_off_and_unasked() {
+        let d = scratch("roundtrip");
+        let f = d.join("telemetry.toml");
+        assert_eq!(load_from(&f), Setting::default());
+        let s = Setting {
+            enabled: true,
+            install: new_install(),
+            sent_through: Some("2026-12-01".into()),
+            answered: true,
+        };
+        save_to(&f, &s).unwrap();
+        assert_eq!(load_from(&f), s);
+    }
+
+    #[test]
+    fn an_install_id_is_32_lowercase_hex() {
+        let i = new_install();
+        assert!(valid_install(&i), "{i}");
+        assert!(!valid_install("ABCDEF0123456789abcdef0123456789"));
+        assert!(!valid_install("short"));
+    }
+
+    #[test]
+    fn unsent_days_are_the_finished_days_of_the_last_week() {
+        let all = unsent_days("2026-12-02", None);
+        assert_eq!(all.first().map(String::as_str), Some("2026-11-25"));
+        assert_eq!(all.last().map(String::as_str), Some("2026-12-01"));
+        assert_eq!(all.len(), 7);
+        assert_eq!(
+            unsent_days("2026-12-02", Some("2026-11-30")),
+            ["2026-12-01"]
+        );
+        assert!(unsent_days("2026-12-02", Some("2026-12-01")).is_empty());
+    }
+}

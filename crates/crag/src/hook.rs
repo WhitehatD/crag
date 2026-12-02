@@ -1071,7 +1071,7 @@ fn prompt(
         .filter(|id| read.contains(&format!("#{id} ")))
         .collect();
     if here.identified() && !shown.is_empty() {
-        let body = serde_json::json!({ "session_id": here.session_id, "notes": shown });
+        let body = serde_json::json!({ "session_id": here.session_id, "notes": shown, "moment": "prompt" });
         let _ = ask_daemon(
             located(to_daemon(&format!("{daemon_url}/delivered")), here.root()),
             &body,

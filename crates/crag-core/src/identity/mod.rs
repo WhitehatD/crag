@@ -307,7 +307,7 @@ pub(crate) fn ensure_self_ignoring(crag_dir: &Path) {
 /// Hand-rolled rather than pulled from a uuid crate: this needs 128 bits that
 /// no two checkouts share, not RFC-4122 conformance, and the value is opaque
 /// to everything that reads it.
-fn fresh_token() -> String {
+pub fn fresh_token() -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     use std::time::{SystemTime, UNIX_EPOCH};

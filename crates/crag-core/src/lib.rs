@@ -61,5 +61,8 @@ pub mod paths;
 // The local clock, for the minute a hook says it checked.
 pub mod clock;
 
+// Counts per day, what an opt-in usage report is made of.
+pub mod usage;
+
 pub use recall::{recall, save_note, Hit, Scope};
 pub use source::{Origin, Source};

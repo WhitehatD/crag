@@ -13,6 +13,7 @@ mod instructions;
 mod mcp;
 mod service;
 mod status;
+mod telemetry;
 
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
@@ -21,7 +22,7 @@ const USAGE: &str = "\
 crag: the memory layer for AI agents
 
 USAGE:
-    crag init      [--db <path>] [--no-service]
+    crag init      [--db <path>] [--no-service] [--telemetry on|off]
                                             Set crag up on this machine: the
                                             memory, the daemon as a background
                                             service, and every agent found
@@ -41,6 +42,9 @@ USAGE:
                                             hooks are doing. Read-only
     crag agents    [--json]                 Every agent crag supports and what it
                                             does in each
+    crag telemetry [show [day]|on|off|status|reset-id]
+                                            Opt-in daily usage counts: what one
+                                            report holds, and whether it is sent
     crag --version                          The version of this binary
 
 Everything else goes through the agent: save and recall are the daemon's two
@@ -98,6 +102,12 @@ fn main() -> Result<()> {
             index(&db)
         }
         Some("agents") => agents(args.iter().any(|a| a == "--json")),
+        Some("telemetry") => {
+            let db = flag(&args[1..], "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_db);
+            telemetry::command(&args[1..], &db)
+        }
         Some("status") => {
             let db = flag(&args[1..], "--db")
                 .map(PathBuf::from)
@@ -174,7 +184,7 @@ fn home_dir() -> PathBuf {
 }
 
 /// crag's own directory: the ledger, the installed binary, the one setting.
-fn crag_home() -> PathBuf {
+pub(crate) fn crag_home() -> PathBuf {
     home_dir().join(".crag")
 }
 
@@ -532,6 +542,11 @@ fn init(argv: &[String]) -> Result<()> {
                 },
             }
         }
+    }
+
+    match telemetry::ask_at_init(flag(argv, "--telemetry").as_deref()) {
+        Ok(said) => println!("usage       {said}"),
+        Err(e) => println!("usage       {e}"),
     }
 
     if attached == 0 {

@@ -505,6 +505,9 @@ pub fn serve(
         embed,
     });
     let app = router(registry);
+    // Opt-in usage reports: off unless the owner said yes; a thread of its
+    // own, so no call waits on it.
+    crate::telemetry::spawn(engine.db.clone());
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         tokio::spawn(maintain(engine));
@@ -2173,6 +2176,10 @@ struct DeliveredIn {
     /// The notes the prompt block showed.
     #[serde(default)]
     notes: Vec<i64>,
+    /// `prompt` when a prompt's block showed them: counted as a prompt that
+    /// carried memory ([`crag_core::usage`]).
+    #[serde(default)]
+    moment: Option<String>,
 }
 
 /// `/delivered`: record what a prompt block put in front of a session, so
@@ -2192,6 +2199,10 @@ async fn delivered(
                 "INSERT OR IGNORE INTO notes_shown (session_id, note_id, shown_at) VALUES (?1, ?2, ?3)",
                 rusqlite::params![body.session_id, note, now],
             )?;
+        }
+        if body.moment.as_deref() == Some("prompt") && !body.notes.is_empty() {
+            crag_core::usage::prompt_with_memory(&tx)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
         }
         tx.commit()
     })();
@@ -2259,6 +2270,13 @@ async fn sighting(Ledger(app): Ledger, Json(body): Json<SightingIn>) -> impl Int
         if let Some(ms) = body.elapsed_ms {
             crag_core::harness::record_elapsed(&conn, &body.harness, &body.event, ms)?;
         }
+        crag_core::usage::hook_run(
+            &conn,
+            &body.harness,
+            &body.event,
+            body.failed,
+            body.elapsed_ms,
+        )?;
         Ok(())
     })();
     match recorded {
