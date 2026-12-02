@@ -512,6 +512,8 @@ pub fn serve(
     // Opt-in usage reports: off unless the owner said yes; a thread of its
     // own, so no call waits on it.
     crate::telemetry::spawn(engine.db.clone());
+    // A machine linked with `crag login` tells its account it is alive.
+    crate::account::spawn(engine.db.clone());
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         tokio::spawn(maintain(engine));

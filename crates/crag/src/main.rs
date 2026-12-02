@@ -5,6 +5,7 @@
 //! again when the ground moves under a question, and writes whether each rule
 //! still holds into the instruction file the agent reads while standing there.
 
+mod account;
 mod arrival;
 mod daemon;
 mod harness;
@@ -42,6 +43,10 @@ USAGE:
                                             hooks are doing. Read-only
     crag agents    [--json]                 Every agent crag supports and what it
                                             does in each
+    crag login     [--no-browser]           Link this machine to a crag.sh account.
+                                            Optional; everything local works without
+    crag logout                             Unlink this machine and revoke its token
+    crag whoami                             The account this machine is linked to
     crag telemetry [show [day]|on|off|status|reset-id]
                                             Opt-in daily usage counts: what one
                                             report holds, and whether it is sent
@@ -102,6 +107,9 @@ fn main() -> Result<()> {
             index(&db)
         }
         Some("agents") => agents(args.iter().any(|a| a == "--json")),
+        Some("login") => account::login(&args[1..]),
+        Some("logout") => account::logout(),
+        Some("whoami") => account::whoami(),
         Some("telemetry") => {
             let db = flag(&args[1..], "--db")
                 .map(PathBuf::from)
@@ -176,7 +184,7 @@ pub(crate) fn flag(argv: &[String], name: &str) -> Option<String> {
     None
 }
 
-fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -289,7 +297,7 @@ fn idle_priority() {}
 /// daemon writing to one file and its hooks to another, both succeeding, for
 /// as long as it took someone to notice. A file on disk is read at the moment
 /// it is needed and has no such window.
-fn default_db() -> PathBuf {
+pub(crate) fn default_db() -> PathBuf {
     if let Some(env) = std::env::var_os("CRAG_DB") {
         return PathBuf::from(env);
     }

@@ -140,6 +140,15 @@ fn os() -> &'static str {
     }
 }
 
+/// One day's report, as `crag telemetry show` prints it, under `install`.
+pub(crate) fn report_for(
+    conn: &rusqlite::Connection,
+    day: &str,
+    install: &str,
+) -> Result<serde_json::Value> {
+    report(conn, day, install)
+}
+
 fn report(conn: &rusqlite::Connection, day: &str, install: &str) -> Result<serde_json::Value> {
     crag_core::usage::report(
         conn,
@@ -156,6 +165,18 @@ fn report(conn: &rusqlite::Connection, day: &str, install: &str) -> Result<serde
 /// The days before `today` back to [`DAYS_BACK`], oldest first, after
 /// `sent_through`.
 fn unsent_days(today: &str, sent_through: Option<&str>) -> Vec<String> {
+    unsent_days_since(today, sent_through, DAYS_BACK)
+}
+
+/// The `n`th day before `today`, nearest first, back to `n`.
+pub(crate) fn days_before(today: &str, n: i64) -> Vec<String> {
+    let mut v = unsent_days_since(today, None, n);
+    v.reverse();
+    v
+}
+
+/// The days before `today` back to `back`, oldest first, after `sent_through`.
+pub(crate) fn unsent_days_since(today: &str, sent_through: Option<&str>, back: i64) -> Vec<String> {
     let mut ymd = today.splitn(3, '-').map(str::parse::<i32>);
     let (Some(Ok(y)), Some(Ok(m)), Some(Ok(d))) = (ymd.next(), ymd.next(), ymd.next()) else {
         return Vec::new();
@@ -166,7 +187,7 @@ fn unsent_days(today: &str, sent_through: Option<&str>) -> Vec<String> {
     else {
         return Vec::new();
     };
-    (1..=DAYS_BACK)
+    (1..=back)
         .rev()
         .filter_map(|back| t.checked_sub(time::Duration::days(back)))
         .map(|d| d.to_string())
