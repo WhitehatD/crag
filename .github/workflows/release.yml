@@ -189,3 +189,28 @@ jobs:
             dist/checksums.txt
             dist/*.sigstore.json
           fail_on_unmatched_files: true
+
+  npm:
+    name: Publish to npm
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+      # The npm package has no logic of its own: its postinstall downloads this
+      # tag's binary from the GitHub Release above, so it is published only
+      # once that release exists, and only when its version is the tag's.
+      - name: Check the package version is the tag
+        working-directory: npm
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.tag || github.ref_name }}"
+          test "v$(node -p "require('./package.json').version")" = "$tag"
+      - name: Publish
+        working-directory: npm
+        run: npm publish --access public --provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
