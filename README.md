@@ -41,6 +41,11 @@ crag finds the agents on your machine, connects each one and runs in the
 background. Then just work. `crag uninstall` removes it and leaves your memory
 file where it is.
 
+Setup also asks whether to share improvement data, and Enter says yes: one
+small report a day with counts only, like how fast hooks ran and what failed.
+Never your prompts, notes, code, file names or who you are.
+`crag telemetry show` prints a report and `crag telemetry off` stops them.
+
 ## What it does
 
 - **Picks up where you left off.** crag keeps what every session saw and said.

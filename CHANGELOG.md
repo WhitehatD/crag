@@ -62,6 +62,15 @@ calls to remember. Nothing from 0.x carries over; see [Before 1.0](#before-10).
 - Release assets carry build attestations and Sigstore keyless signatures.
 - `npm install -g @whitehatd/crag` downloads the same binary.
 
+### Improvement data
+
+- `crag init` asks whether to share improvement data, and Enter says yes: one
+  report a day of counts only (hook runs, their speed, failures by the reason
+  crag printed, prompts that got memory, searches, saves and refusals).
+  Never prompts, notes, code, paths, project names or who you are.
+- `crag telemetry show | on | off | status | reset-id`. `DO_NOT_TRACK`, CI
+  machines and `--telemetry off` or `CRAG_TELEMETRY=off` keep it off.
+
 ### Measured
 
 - `bench/ab`: a blind replay of 72 days of real Claude Code sessions into
