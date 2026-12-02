@@ -567,6 +567,9 @@ fn init(argv: &[String]) -> Result<()> {
             "\nReady. crag is connected to {attached} agent(s): start a new session in any of them."
         );
     }
+    if account::load().is_none() {
+        println!("\n{}", account::SUGGESTION);
+    }
     Ok(())
 }
 
