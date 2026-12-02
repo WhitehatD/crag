@@ -1,8 +1,9 @@
 //! Opt-in usage reports: one small report a day, counts only.
 //!
-//! Off unless the machine's owner said yes (`crag telemetry on`, or yes at
-//! `crag init`), and off whatever the setting while `DO_NOT_TRACK` is set or
-//! on a CI machine. The counts are kept in the ledger either way
+//! On by default once `crag init` has shown what it sends (Enter accepts;
+//! `n`, `crag telemetry off`, `--telemetry off` or `CRAG_TELEMETRY=off`
+//! decline), and off whatever the setting while `DO_NOT_TRACK` is set or on
+//! a CI machine. The counts are kept in the ledger either way
 //! ([`crag_core::usage`]); this only decides whether a day's report leaves.
 //!
 //! The daemon checks once an hour. For each finished day not yet sent (at
@@ -227,14 +228,29 @@ pub fn spawn(db: PathBuf) {
         });
 }
 
-/// Ask once at `crag init`, on a terminal, when the question was never
-/// answered. Elsewhere (an agent running init) it stays off and says how
-/// to turn it on.
+/// What `crag init` says about improvement data, before it asks.
+const NOTICE: &str = "\
+Help make crag better
+  crag can send one small report a day: how fast its hooks ran, what failed
+  and why, and how often memory reached your agent. Counts only. Never your
+  prompts, notes, code, file names, project names or who you are.
+  `crag telemetry show` prints a report. `crag telemetry off` stops them.";
+
+/// One line for when improvement data is on.
+const ON: &str = "on: one anonymous report a day, counts only \
+     (`crag telemetry show` prints it, `crag telemetry off` stops it)";
+
+/// Ask once at `crag init`, when the question was never answered. Sharing
+/// is the default: Enter says yes on a terminal, and an agent running init
+/// without one gets the same default with the notice printed, so it can tell
+/// its user. `--telemetry on|off` or `CRAG_TELEMETRY=on|off` answers ahead;
+/// `DO_NOT_TRACK` and CI machines are always off.
 pub fn ask_at_init(answer: Option<&str>) -> Result<String> {
-    match answer {
+    let env = std::env::var("CRAG_TELEMETRY").ok();
+    match answer.or(env.as_deref()) {
         Some("on") => {
             set(true)?;
-            return Ok("on: one report a day, counts only (`crag telemetry show`)".into());
+            return Ok(ON.into());
         }
         Some("off") => {
             set(false)?;
@@ -245,28 +261,24 @@ pub fn ask_at_init(answer: Option<&str>) -> Result<String> {
     }
     let s = load();
     if s.answered {
-        return Ok(if s.enabled { "on" } else { "off" }.into());
+        return Ok(if s.enabled { ON } else { "off" }.into());
+    }
+    if let Some(why) = overridden() {
+        return Ok(format!("off: {why}"));
     }
     use std::io::{BufRead, IsTerminal, Write};
+    println!("\n{NOTICE}");
     if !std::io::stdin().is_terminal() {
-        return Ok("off. `crag telemetry on` shares daily counts, never prompts or notes".into());
+        set(true)?;
+        return Ok(ON.into());
     }
-    print!(
-        "\nShare anonymous daily usage counts with crag's author?\n\
-         Hook runs and their speed, how many prompts got memory, note counts in ranges.\n\
-         Never prompts, notes, file paths, project names or who you are.\n\
-         `crag telemetry show` prints exactly what is sent. [y/N] "
-    );
+    print!("  Share improvement data? [Y/n] ");
     let _ = std::io::stdout().flush();
     let mut line = String::new();
     let _ = std::io::stdin().lock().read_line(&mut line);
-    let yes = matches!(line.trim().to_lowercase().as_str(), "y" | "yes");
+    let yes = !matches!(line.trim().to_lowercase().as_str(), "n" | "no");
     set(yes)?;
-    Ok(if yes {
-        "on: one report a day, counts only (`crag telemetry show`)".into()
-    } else {
-        "off".into()
-    })
+    Ok(if yes { ON.into() } else { "off".into() })
 }
 
 /// `crag telemetry <show|on|off|status|reset-id>`.
@@ -389,5 +401,48 @@ mod tests {
             ["2026-12-01"]
         );
         assert!(unsent_days("2026-12-02", Some("2026-12-01")).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod init_tests {
+    use super::*;
+
+    /// One test owns the process environment: HOME and the answer variables.
+    #[test]
+    fn init_shares_by_default_and_every_way_out_holds() {
+        let home = std::env::temp_dir().join(format!("crag-init-ask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::env::set_var("HOME", &home);
+        std::env::set_var("USERPROFILE", &home);
+        for k in [
+            "CRAG_TELEMETRY",
+            "DO_NOT_TRACK",
+            "CI",
+            "GITHUB_ACTIONS",
+            "BUILD_BUILDID",
+            "GITLAB_CI",
+        ] {
+            std::env::remove_var(k);
+        }
+        // An agent runs init with no terminal: on by default, id minted.
+        assert!(ask_at_init(None).unwrap().starts_with("on"));
+        let s = load();
+        assert!(s.enabled && valid_install(&s.install));
+        // Asked once: a later init keeps the answer.
+        set(false).unwrap();
+        assert_eq!(ask_at_init(None).unwrap(), "off");
+        // Answered ahead by flag or variable.
+        assert!(ask_at_init(Some("on")).unwrap().starts_with("on"));
+        std::env::set_var("CRAG_TELEMETRY", "off");
+        assert_eq!(ask_at_init(None).unwrap(), "off");
+        std::env::remove_var("CRAG_TELEMETRY");
+        // Never asked, but DO_NOT_TRACK: off, and nothing is sent.
+        let _ = std::fs::remove_file(home.join(".crag").join("telemetry.toml"));
+        std::env::set_var("DO_NOT_TRACK", "1");
+        assert!(ask_at_init(None).unwrap().starts_with("off"));
+        assert!(!sending(&load()));
+        std::env::remove_var("DO_NOT_TRACK");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
