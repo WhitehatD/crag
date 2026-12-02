@@ -27,6 +27,10 @@ on:
       tag:
         description: "Tag to build and release (must already exist)"
         required: true
+      npm_only:
+        description: "Only publish the tag to npm; its GitHub Release already exists"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -39,6 +43,7 @@ permissions:
 jobs:
   build:
     name: Build (${{ matrix.target }})
+    if: ${{ !inputs.npm_only }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -193,24 +198,38 @@ jobs:
   npm:
     name: Publish to npm
     needs: release
+    # Runs after a release, or alone when re-publishing a tag whose release exists.
+    if: ${{ always() && (needs.release.result == 'success' || inputs.npm_only) }}
     runs-on: ubuntu-latest
+    # Trusted publishing: npm trusts this workflow (release.yml in
+    # WhitehatD/crag) through GitHub's OIDC token, so there is no npm token to
+    # store or rotate. Provenance is attached automatically.
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-node@v5
         with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
+          node-version: '24'
+      # Trusted publishing needs npm 11.5.1 or later.
+      - name: Update npm
+        run: npm install -g npm@latest
       # The npm package has no logic of its own: its postinstall downloads this
-      # tag's binary from the GitHub Release above, so it is published only
-      # once that release exists, and only when its version is the tag's.
+      # tag's binary from the GitHub Release, so it is published only once that
+      # release exists, and only when its version is the tag's.
       - name: Check the package version is the tag
         working-directory: npm
         run: |
           set -euo pipefail
           tag="${{ inputs.tag || github.ref_name }}"
           test "v$(node -p "require('./package.json').version")" = "$tag"
+      - name: Check the GitHub Release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release view "${{ inputs.tag || github.ref_name }}" --repo "${{ github.repository }}" >/dev/null
       - name: Publish
         working-directory: npm
-        run: npm publish --access public --provenance
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public
