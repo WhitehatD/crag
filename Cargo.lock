@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "crag"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -299,6 +299,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "time",
  "tokio",
  "toml",
@@ -309,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "crag-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "caseless",

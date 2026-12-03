@@ -5,7 +5,30 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.3] - 2026-12-03
+## [1.0.4] - 2026-12-03
+
+1.0.3 was built but not published: its Windows install check caught the
+first item below.
+
+### Fixed
+
+- `crag init` on a new machine registers the agents' MCP server even while
+  the daemon is still starting (it waited 20 s; a first start took 25 s on a
+  fresh Windows machine, and the MCP server was left out).
+
+### Added
+
+- `crag status` reads, from each agent's own settings, whether it will run
+  crag, and says what to do when not: Codex hooks not trusted yet (checked
+  against the exact hash Codex stores) or changed since; Gemini CLI and Qwen
+  Code folders not trusted; hooks turned off by a setting or by managed
+  policy; Factory Droid's hooks.json replacing crag's hooks; crag's MCP
+  server missing or turned off. It also shows when crag's prompt hook last
+  ran in each agent and when the agent last saved through crag.
+- The same check goes with the usage counts as codes only (never paths), so
+  the account page and the operator page show whether crag runs in each agent.
+- `crag init` ends with the one step each installed agent needs (trust the
+  hooks, trust the folder, allow the MCP server).
 
 ### Changed
 

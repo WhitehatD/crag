@@ -8,6 +8,7 @@
 mod account;
 mod arrival;
 mod daemon;
+mod gates;
 mod harness;
 mod hook;
 mod instructions;
@@ -395,6 +396,25 @@ pub(crate) const DAEMON_URL: &str = "http://127.0.0.1:8786";
 /// them. Something else answering on the port — an older engine, another
 /// product — reports as exactly that, and the caller can decline rather than
 /// register a bridge that will 404 on every write.
+/// What answers on crag's port.
+enum Daemon {
+    /// crag's daemon, offering save and recall.
+    Ours,
+    /// Nothing yet. A daemon still starting is ours, and registering the
+    /// bridge against it is safe: the bridge waits for it.
+    Silent,
+    /// Something that is not crag. The bridge is not registered against it.
+    Foreign(String),
+}
+
+fn daemon_at(url: &str) -> Daemon {
+    match daemon_speaks_the_five_calls(url) {
+        Ok(()) => Daemon::Ours,
+        Err(why) if why.contains("is not answering") => Daemon::Silent,
+        Err(why) => Daemon::Foreign(why),
+    }
+}
+
 fn daemon_speaks_the_five_calls(url: &str) -> std::result::Result<(), String> {
     let resp = ureq::get(&format!("{url}/health"))
         .timeout(std::time::Duration::from_millis(1500))
@@ -496,18 +516,20 @@ fn init(argv: &[String]) -> Result<()> {
     // starts, and every save 404s. So ask first, and say so when the answer
     // is no. Reads capability, never a version or an engine name: a future
     // engine that answers save and recall is a fine thing to register against.
-    let mut speaks = daemon_speaks_the_five_calls(DAEMON_URL);
+    let mut speaks = daemon_at(DAEMON_URL);
     // Nothing answers: register the daemon to start at every login and start
     // it now, then wait for it to answer before anything is registered
     // against it. A daemon already answering is left as it is.
-    if speaks.is_err() && !argv.iter().any(|a| a == "--no-service") {
+    if !matches!(speaks, Daemon::Ours) && !argv.iter().any(|a| a == "--no-service") {
         match service::install(&home, &crag_home(), &exe, &db) {
             Ok(service::Started::Service(how) | service::Started::Detached(how)) => {
                 println!("service     {how}");
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                // A first start on a new machine can take most of a minute
+                // (measured 25 s on a fresh Windows runner).
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
                 while std::time::Instant::now() < until {
-                    speaks = daemon_speaks_the_five_calls(DAEMON_URL);
-                    if speaks.is_ok() {
+                    speaks = daemon_at(DAEMON_URL);
+                    if !matches!(speaks, Daemon::Silent) {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(250));
@@ -517,8 +539,11 @@ fn init(argv: &[String]) -> Result<()> {
         }
     }
     match &speaks {
-        Ok(()) => println!("daemon      {DAEMON_URL} answers save and recall"),
-        Err(why) => println!("daemon      {why}"),
+        Daemon::Ours => println!("daemon      {DAEMON_URL} answers save and recall"),
+        Daemon::Silent => {
+            println!("daemon      still starting; agents connect to it as soon as it answers")
+        }
+        Daemon::Foreign(why) => println!("daemon      {why}"),
     }
 
     let mut attached = 0usize;
@@ -569,14 +594,16 @@ fn init(argv: &[String]) -> Result<()> {
         // is how a useful line becomes noise.
         if h.mcp_config_path(&home).is_some() {
             match &speaks {
-                Err(why) => println!("  {:<12} mcp not touched: {why}", h.name()),
-                Ok(()) => match harness::register_mcp(h, &home, &exe, DAEMON_URL) {
-                    Ok(Some(path)) => {
-                        println!("  {:<12} mcp registered in {}", h.name(), path.display())
+                Daemon::Foreign(why) => println!("  {:<12} mcp not touched: {why}", h.name()),
+                Daemon::Ours | Daemon::Silent => {
+                    match harness::register_mcp(h, &home, &exe, DAEMON_URL) {
+                        Ok(Some(path)) => {
+                            println!("  {:<12} mcp registered in {}", h.name(), path.display())
+                        }
+                        Ok(None) => {}
+                        Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
                     }
-                    Ok(None) => {}
-                    Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
-                },
+                }
             }
         }
     }
@@ -594,6 +621,33 @@ fn init(argv: &[String]) -> Result<()> {
     } else {
         println!(
             "\nReady. crag is connected to {attached} agent(s): start a new session in any of them."
+        );
+        let present =
+            |name: &str| harness::Harness::parse(name).is_some_and(|h| h.is_present(&home));
+        let mut asks = Vec::new();
+        if present("codex") {
+            asks.push("  Codex asks to review new hooks when it next starts: choose Trust all.\n  Until then its hooks do not run, and Codex says nothing about it.");
+        }
+        if present("gemini-cli") {
+            asks.push("  Gemini CLI runs hooks and MCP servers only in folders you trust:\n  answer Trust when it asks in a project folder.");
+        }
+        if present("cursor") {
+            asks.push("  Cursor asks before it first uses an MCP server: allow crag.");
+        }
+        if present("kiro") {
+            asks.push("  Kiro runs hooks only in a trusted workspace: open a project folder and trust it.");
+        }
+        if present("devin") || present("factory-droid") {
+            asks.push("  Devin and Factory Droid run hooks only in folders you trust: trust the folder when asked.");
+        }
+        if present("copilot") {
+            asks.push("  Copilot CLI asks before each tool call: allow crag's save and recall\n  for the session, or start it with --allow-tool 'crag'.");
+        }
+        if !asks.is_empty() {
+            println!("\nOne step in your agent:\n{}", asks.join("\n"));
+        }
+        println!(
+            "\n`crag status` shows, for each agent, whether it runs crag and what to do if not."
         );
     }
     if account::load().is_none() {

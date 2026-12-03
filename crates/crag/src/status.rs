@@ -106,9 +106,100 @@ fn render(db: &Path, daemon_url: &str) -> String {
     if !any {
         out.push_str("          no hook has run yet: run `crag init`, then start a session\n");
     }
+
+    // Per agent: what its own files say about running crag (read, not
+    // guessed: crate::gates), and when crag's prompt hook last ran from it.
+    let home = crate::home_dir();
+    let mut header = false;
+    for h in crate::harness::Harness::ALL {
+        if !h.is_present(&home) || !hooked(h, &home) {
+            continue;
+        }
+        if !header {
+            out.push_str(
+                "\nagents    what each agent's own settings say, and when crag last ran in it\n",
+            );
+            header = true;
+        }
+        let folders = recent_folders(&conn, h.name());
+        let last = rows
+            .iter()
+            .find(|s| s.harness == h.name() && s.event == "prompt")
+            .map(|s| s.last_seen_at.clone());
+        let ran = match &last {
+            Some(at) => format!(
+                "prompt hook last ran {}",
+                &at[..16.min(at.len())].replace('T', " ")
+            ),
+            None => "prompt hook has never run".to_string(),
+        };
+        let saved = last_save(&conn, h.name())
+            .map(|at| {
+                format!(
+                    ", last save through MCP {}",
+                    &at[..16.min(at.len())].replace('T', " ")
+                )
+            })
+            .unwrap_or_default();
+        out.push_str(&format!("  {:<14} {ran}{saved}\n", h.name()));
+        for f in crate::gates::check(h.name(), &home, &folders) {
+            out.push_str(&format!(
+                "  {:<14} {} {}\n",
+                "",
+                if f.ok { "ok " } else { "!! " },
+                f.line
+            ));
+        }
+    }
     out
 }
 
+/// The connected agents and what their own settings say, as a report sends
+/// it: `{agent: {blocked: {code: count}}}`.
+pub(crate) fn agent_checks(conn: &rusqlite::Connection) -> serde_json::Value {
+    let home = crate::home_dir();
+    let agents: Vec<(&str, Vec<String>)> = crate::harness::Harness::ALL
+        .into_iter()
+        .filter(|h| h.is_present(&home) && hooked(*h, &home))
+        .map(|h| (h.name(), recent_folders(conn, h.name())))
+        .collect();
+    crate::gates::report(&home, &agents)
+}
+
+/// Whether crag's hooks are written in `h`'s hook config.
+fn hooked(h: crate::harness::Harness, home: &Path) -> bool {
+    std::fs::read_to_string(h.config_path(home))
+        .is_ok_and(|t| t.contains("crag") && t.contains(" hook "))
+}
+
+/// When `harness` last saved a note through crag's MCP server: proof the
+/// agent loaded and may call it. MCP clients name themselves; Codex's says
+/// codex-mcp-client.
+fn last_save(conn: &rusqlite::Connection, harness: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT max(at) FROM save_attempts WHERE harness = ?1 OR harness LIKE ?1 || '-%'",
+        [harness],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+}
+
+/// The working folders crag saw `harness` in over the last 14 days, most
+/// recent first, at most five: where per-folder trust matters.
+fn recent_folders(conn: &rusqlite::Connection, harness: &str) -> Vec<String> {
+    let since = crag_core::store::stamp::utc_iso_days_ago(14);
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT folder FROM observations
+          WHERE harness = ?1 AND folder IS NOT NULL AND seen_at > ?2
+          GROUP BY folder ORDER BY max(seen_at) DESC LIMIT 5",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map(rusqlite::params![harness, since], |r| r.get::<_, String>(0))
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+}
 fn daemon_health(url: &str) -> Option<serde_json::Value> {
     ureq::get(&format!("{url}/health"))
         .timeout(std::time::Duration::from_secs(2))

@@ -152,7 +152,7 @@ pub(crate) fn report_for(
 }
 
 fn report(conn: &rusqlite::Connection, day: &str, install: &str) -> Result<serde_json::Value> {
-    crag_core::usage::report(
+    let mut body = crag_core::usage::report(
         conn,
         day,
         &crag_core::usage::Reporter {
@@ -161,7 +161,13 @@ fn report(conn: &rusqlite::Connection, day: &str, install: &str) -> Result<serde
             os: os(),
             unreached: crag_core::usage::unreached(&crate::crag_home(), day),
         },
-    )
+    )?;
+    // Today's report carries what each connected agent's own settings say
+    // about running crag: codes only (crate::gates::CODES), never paths.
+    if day == crag_core::usage::today() {
+        body["agents"] = crate::status::agent_checks(conn);
+    }
+    Ok(body)
 }
 
 /// The days before `today` back to [`DAYS_BACK`], oldest first, after
@@ -359,8 +365,7 @@ pub fn command(argv: &[String], db: &Path) -> Result<()> {
             eprintln!(
                 "\n{}",
                 match (sending(&s), overridden()) {
-                    (true, _) =>
-                        format!("reports are on; this day is sent once it is over, to {ENDPOINT}"),
+                    (true, _) => format!("reports are on; sent every hour to {ENDPOINT}"),
                     (false, Some(why)) => format!("nothing is sent: {why}"),
                     (false, None) =>
                         "reports are off; nothing is sent (`crag telemetry on`)".into(),
