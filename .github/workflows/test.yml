@@ -14,14 +14,45 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  # One Cargo workspace, one binary. No path filtering, no plane matrix — the
-  # JS CLI (src/, bin/, gate/) and the Python anchor engine this replaced
-  # each had their own job here; both are retired (2026-09-06 cutover), and
-  # a two-crate workspace does not need per-subtree job splitting the way
-  # three separately-versioned packages did.
-  test:
-    name: cargo test (${{ matrix.os }})
+  # Each job runs only when what it checks changed. A commit to the README,
+  # bench/ or the docs runs no Rust job; a manual run checks everything.
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      rust: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.rust == 'true' }}
+      install: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.install == 'true' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            rust:
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain*'
+              - '.cargo/**'
+              - 'agents.json'
+              - '.github/workflows/test.yml'
+            install:
+              - 'install.sh'
+              - 'install.ps1'
+              - 'npm/**'
+              - '.github/e2e/**'
+              - '.github/workflows/test.yml'
+
+  rust:
+    name: Rust (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -36,71 +67,71 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Pull requests read master's cache and never write their own.
+          save-if: ${{ github.event_name != 'pull_request' }}
 
-      - name: Format check
+      - name: Format
+        if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy, without the embedding model
+        run: cargo clippy -p crag --no-default-features --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
-      - name: Build crag (no embedding model)
-        run: cargo build --release -p crag --no-default-features
-        env:
-          CARGO_PROFILE_RELEASE_LTO: "false"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-
-      - name: Build (release profile, compile-only)
-        # Full LTO release builds are what the release workflow ships; here we
-        # only need to know the release profile compiles on every OS, not
-        # pay LTO's build time on every push.
-        run: cargo build --workspace --release
-        env:
-          CARGO_PROFILE_RELEASE_LTO: "false"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  # The installers and the npm shim are what every user runs first. The
+  # release workflow installs each release on ten machines; this catches a
+  # broken script on the commit that breaks it.
+  install:
+    name: Installers and npm shim
+    needs: changes
+    if: needs.changes.outputs.install == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: install.sh (shellcheck, POSIX sh)
+        run: shellcheck -s sh install.sh
+      - name: install.ps1 (parses)
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) { $errors | ForEach-Object { Write-Error $_.ToString() }; exit 1 }
+      - name: npm shim (parses, packs)
+        run: |
+          node --check npm/bin/crag.js
+          cd npm && npm pack --dry-run
+      - name: e2e check script (compiles)
+        run: python3 -m py_compile .github/e2e/check.py
 
   author-identity:
     name: Author identity guard
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          # The PR's own commits, not the merge commit GitHub makes for it.
+          ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Verify commit authors/committers are allowlisted
         shell: bash
         run: |
           set -euo pipefail
-          # Author/committer emails allowed on this repo's commits. Co-author
-          # trailers (Co-Authored-By: Claude <noreply@anthropic.com>) are NOT
-          # git author/committer identity — `git log --format='%ae%n%ce'`
-          # never surfaces trailer text, so noreply@anthropic.com is
-          # intentionally absent from this list. Array (not a multi-line
-          # string) so no line accidentally carries baked-in YAML/shell
-          # indentation into the compared value.
           allowlist=(
             "alexc.forbusiness@gmail.com"
             "41898282+github-actions[bot]@users.noreply.github.com"
           )
 
-          range="origin/master..HEAD"
-          # Push-to-master: by the time this job checks out, origin/master
-          # already IS HEAD (the push already landed), so the range is empty
-          # and `git log` prints nothing. That's a pass, not a bypass — guard
-          # explicitly so an empty result never trips `set -e` or reads as a
-          # false failure.
-          emails="$(git log --format='%ae%n%ce' "$range" 2>/dev/null | sort -u || true)"
-
-          if [ -z "$emails" ]; then
-            echo "OK: no commits in range $range (push-to-master or empty compare) — nothing to check."
-            exit 0
-          fi
-
-          echo "Author/committer emails in range:"
-          echo "$emails"
+          range="origin/${{ github.base_ref }}..HEAD"
+          emails="$(git log --format='%ae%n%ce' "$range" | sort -u)"
 
           strays=""
           while IFS= read -r email; do
@@ -120,8 +151,6 @@ jobs:
           if [ -n "$strays" ]; then
             echo "FAIL: non-allowlisted author/committer email(s):"
             echo "$strays"
-            echo "Allowlisted emails:"
-            printf '  %s\n' "${allowlist[@]}"
             exit 1
           fi
 
