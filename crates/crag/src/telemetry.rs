@@ -1,4 +1,4 @@
-//! Opt-in usage reports: one small report a day, counts only.
+//! Usage reports: counts only, sent through the day.
 //!
 //! On by default once `crag init` has shown what it sends (Enter accepts;
 //! `n`, `crag telemetry off`, `--telemetry off` or `CRAG_TELEMETRY=off`
@@ -8,8 +8,10 @@
 //!
 //! The daemon checks once an hour. For each finished day not yet sent (at
 //! most a week back), it writes the report to `~/.crag/telemetry/<day>.json`
-//! first, then sends that file, waiting at most 3 s. A failure is retried at
-//! the next check and never shown. `crag telemetry show` prints the report
+//! first, then sends that file, waiting at most 3 s. Then it sends today's
+//! report so far, the same counts as they stand, which the server keeps in
+//! place of the last one for that day; today is marked sent only once it is
+//! over. A failure is retried at the next check and never shown. `crag telemetry show` prints the report
 //! exactly as it would be sent.
 
 use anyhow::{bail, Result};
@@ -21,7 +23,7 @@ const ENDPOINT: &str = "https://api.crag.sh/v1/usage";
 /// How far back an unsent day is still sent.
 const DAYS_BACK: i64 = 7;
 
-/// How often the daemon looks for a finished day to send.
+/// How often the daemon sends: finished days not yet sent, and today so far.
 const EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// The setting, in `~/.crag/telemetry.toml`.
@@ -79,7 +81,7 @@ fn save_to(path: &Path, s: &Setting) -> Result<()> {
         std::fs::create_dir_all(d)?;
     }
     let mut out = format!(
-        "# crag usage reports: counts only, one a day. `crag telemetry show` prints one.\n\
+        "# crag usage reports: counts only. `crag telemetry show` prints one.\n\
          enabled = {}\ninstall = \"{}\"\n",
         s.enabled, s.install
     );
@@ -196,7 +198,7 @@ pub(crate) fn unsent_days_since(today: &str, sent_through: Option<&str>, back: i
 }
 
 /// Send what is due. Called by the daemon once an hour; returns the days the
-/// server took.
+/// server took, today's report so far included.
 pub fn send_due(db: &Path) -> Vec<String> {
     let mut s = load();
     if !sending(&s) {
@@ -232,6 +234,20 @@ pub fn send_due(db: &Path) -> Vec<String> {
         s.sent_through = Some(day);
         let _ = save(&s);
     }
+    // Today so far. Not marked sent: it is sent again, grown, next hour.
+    let today = crag_core::usage::today();
+    let has = crag_core::usage::any(conn, &today).unwrap_or(false)
+        || crag_core::usage::unreached(&crate::crag_home(), &today) > 0;
+    if has {
+        if let Ok(body) = report(conn, &today, &s.install) {
+            let sent = ureq::post(&url)
+                .timeout(std::time::Duration::from_secs(3))
+                .send_json(&body);
+            if sent.is_ok() {
+                took.push(today);
+            }
+        }
+    }
     took
 }
 
@@ -252,13 +268,13 @@ pub fn spawn(db: PathBuf) {
 /// What `crag init` says about improvement data, before it asks.
 const NOTICE: &str = "\
 Help make crag better
-  crag can send one small report a day: how fast its hooks ran, what failed
+  crag sends small reports of counts: how fast its hooks ran, what failed
   and why, and how often memory reached your agent. Counts only. Never your
   prompts, notes, code, file names, project names or who you are.
   `crag telemetry show` prints a report. `crag telemetry off` stops them.";
 
 /// One line for when improvement data is on.
-const ON: &str = "on: one anonymous report a day, counts only \
+const ON: &str = "on: anonymous reports, counts only \
      (`crag telemetry show` prints it, `crag telemetry off` stops it)";
 
 /// Ask once at `crag init`, when the question was never answered. Sharing

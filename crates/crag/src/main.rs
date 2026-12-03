@@ -48,8 +48,8 @@ USAGE:
     crag logout                             Unlink this machine and revoke its token
     crag whoami                             The account this machine is linked to
     crag telemetry [show [day]|on|off|status|reset-id]
-                                            Opt-in daily usage counts: what one
-                                            report holds, and whether it is sent
+                                            Usage counts: what a report holds,
+                                            and whether reports are sent
     crag --version                          The version of this binary
 
 Everything else goes through the agent: save and recall are the daemon's two

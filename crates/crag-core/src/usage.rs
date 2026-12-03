@@ -33,6 +33,25 @@ const BANDS: [(&str, i64); 6] = [
     ("ge5000", i64::MAX),
 ];
 
+/// Finer bands, reported beside [`BANDS`] as `ms_fine`, so a typical time
+/// can be told to tens of milliseconds ("about 320 ms") rather than as a
+/// range. Still counts in ranges: no single run's time leaves the machine.
+const FINE: [(&str, i64); 13] = [
+    ("lt50", 50),
+    ("lt100", 100),
+    ("lt150", 150),
+    ("lt200", 200),
+    ("lt250", 250),
+    ("lt300", 300),
+    ("lt400", 400),
+    ("lt500", 500),
+    ("lt750", 750),
+    ("lt1000", 1_000),
+    ("lt2000", 2_000),
+    ("lt5000", 5_000),
+    ("ge5000", i64::MAX),
+];
+
 /// The UTC day of a stored timestamp or of now: `2026-12-02`.
 pub fn today() -> String {
     crate::store::stamp::utcnow_iso()[..10].to_string()
@@ -42,6 +61,13 @@ pub fn today() -> String {
 pub fn band(ms: i64) -> &'static str {
     BANDS
         .iter()
+        .find(|(_, upper)| ms < *upper)
+        .map_or("ge5000", |(name, _)| name)
+}
+
+/// The finer band a run of `ms` falls in.
+pub fn fine_band(ms: i64) -> &'static str {
+    FINE.iter()
         .find(|(_, upper)| ms < *upper)
         .map_or("ge5000", |(name, _)| name)
 }
@@ -108,6 +134,7 @@ pub fn hook_run(
     }
     if let Some(ms) = ms {
         add(conn, &day, &format!("{h}\t{}", band(ms)), 1)?;
+        add(conn, &day, &format!("{h}\tfine:{}", fine_band(ms)), 1)?;
     }
     Ok(())
 }
@@ -240,6 +267,12 @@ pub fn report(conn: &Connection, day: &str, who: &Reporter) -> Result<Value> {
                 match *what {
                     "runs" => e["runs"] = json!(n),
                     b if BANDS.iter().any(|(name, _)| *name == b) => e["ms"][b] = json!(n),
+                    f if f
+                        .strip_prefix("fine:")
+                        .is_some_and(|b| FINE.iter().any(|(name, _)| *name == b)) =>
+                    {
+                        e["ms_fine"][&f[5..]] = json!(n)
+                    }
                     f => {
                         if let Some(r) =
                             f.strip_prefix("fail:").filter(|r| FAIL_REASONS.contains(r))
@@ -316,7 +349,11 @@ fn empty_hook() -> Value {
         .iter()
         .map(|r| (r.to_string(), json!(0)))
         .collect();
-    json!({ "runs": 0, "failed": failed, "ms": ms })
+    let ms_fine: Map<String, Value> = FINE
+        .iter()
+        .map(|(b, _)| (b.to_string(), json!(0)))
+        .collect();
+    json!({ "runs": 0, "failed": failed, "ms": ms, "ms_fine": ms_fine })
 }
 
 fn known_event(e: &str) -> bool {
@@ -365,7 +402,7 @@ mod tests {
 
     const WHO: Reporter<'static> = Reporter {
         install: "0123456789abcdef0123456789abcdef",
-        crag: "1.0.2",
+        crag: "1.0.3",
         os: "windows",
         unreached: 3,
     };
@@ -377,6 +414,11 @@ mod tests {
         assert_eq!(band(100), "lt250");
         assert_eq!(band(4_999), "lt5000");
         assert_eq!(band(5_000), "ge5000");
+        assert_eq!(fine_band(0), "lt50");
+        assert_eq!(fine_band(299), "lt300");
+        assert_eq!(fine_band(300), "lt400");
+        assert_eq!(fine_band(1_999), "lt2000");
+        assert_eq!(fine_band(5_000), "ge5000");
     }
 
     #[test]
@@ -412,6 +454,9 @@ mod tests {
         assert_eq!(p["failed"]["panicked"], 0);
         assert_eq!(p["ms"]["lt500"], 1);
         assert_eq!(p["ms"]["ge5000"], 1);
+        assert_eq!(p["ms_fine"]["lt400"], 1);
+        assert_eq!(p["ms_fine"]["ge5000"], 1);
+        assert_eq!(p["ms_fine"]["lt300"], 0);
         assert_eq!(r["hooks"]["codex"]["post-tool"]["ms"]["lt100"], 1);
         assert_eq!(r["memory"]["prompts"], 3);
         assert_eq!(r["memory"]["with_memory"], 1);

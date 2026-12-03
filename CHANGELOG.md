@@ -5,6 +5,19 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-03
+
+### Changed
+
+- Usage reports go out through the day, not once it is over: each hour the
+  daemon sends today's counts so far, and the server keeps the newest. The
+  account page is current within the hour. What a report holds is unchanged:
+  counts only.
+- Hook times are counted in finer ranges as well (50 ms steps up to 300 ms,
+  then 400, 500, 750 ms, 1, 2 and 5 s), so a typical time reads as a number,
+  like 320 ms, instead of a range like "under 500 ms". Still ranges: no single
+  run's time leaves the machine.
+
 ## [1.0.2] - 2026-12-02
 
 ### Changed

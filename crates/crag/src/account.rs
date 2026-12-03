@@ -7,8 +7,8 @@
 //!
 //! A linked machine tells its account how it is doing: the daemon sends a
 //! heartbeat at start and once an hour (crag version, connected agents, a
-//! band for the memory's size), and once a day the same usage counts the
-//! improvement data holds, tied to the account. Being logged in is that
+//! band for the memory's size), and the same usage counts the improvement
+//! data holds, tied to the account: each finished day, and today so far. Being logged in is that
 //! consent, and `crag login` says so before it starts. `crag logout` stops
 //! both and revokes the token.
 
@@ -254,8 +254,8 @@ puts you first in line for memory in cloud agents. Your notes stay here.";
 const WHAT_IT_SENDS: &str = "\
 A linked machine shows on your account page with its crag version, the
 agents crag is connected to, and how many notes it holds (as a range).
-Once a day it sends the same counts as improvement data. Your notes,
-prompts and code stay on this machine.";
+It also sends the same counts as improvement data. Your notes, prompts
+and code stay on this machine.";
 
 /// `crag login [--no-browser]`.
 pub fn login(argv: &[String]) -> Result<()> {
@@ -485,6 +485,21 @@ fn send_usage(l: &mut Linked, db: &Path) -> Result<()> {
         }
         l.usage_through = Some(day);
         save(l)?;
+    }
+    // Today so far, so the account page is current within the hour. Not
+    // marked sent: the server replaces it each hour until the day is over.
+    if crag_core::usage::any(conn, &today).unwrap_or(false) {
+        let body = crate::telemetry::report_for(conn, &today, &install_of(&l.machine_id))?;
+        let r = post(
+            &format!("{}/v1/machine/usage", l.api),
+            Some(&l.token),
+            &body,
+            Duration::from_secs(5),
+        )?;
+        if revoked(&r) {
+            forget();
+            bail!("revoked");
+        }
     }
     Ok(())
 }
