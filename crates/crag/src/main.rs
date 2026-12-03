@@ -756,6 +756,8 @@ fn uninstall_all() -> Result<()> {
             Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
         }
     }
+    // crag's allow-list and trust entries, now that its hooks and server are gone.
+    gates::revoke(&home);
     if service::uninstall(&home) {
         removed += 1;
         println!("  {:<12} background service removed", "daemon");

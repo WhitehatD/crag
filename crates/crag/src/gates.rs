@@ -528,6 +528,123 @@ pub fn auto_approve(home: &Path) -> Vec<&'static str> {
     changed
 }
 
+/// Undo [`auto_approve`] and [`codex_trust`]: take crag's entries out of
+/// each agent's allow lists and trust records, and nothing else.
+pub fn revoke(home: &Path) {
+    let edit = |rel: &[&str], f: &dyn Fn(&mut Value) -> bool| {
+        let path = rel.iter().fold(home.to_path_buf(), |p, s| p.join(s));
+        let Some(mut doc) = read_json(&path) else {
+            return;
+        };
+        if f(&mut doc) {
+            let tmp = path.with_extension("crag-tmp");
+            if std::fs::write(
+                &tmp,
+                serde_json::to_string_pretty(&doc).unwrap_or_default() + "\n",
+            )
+            .is_ok()
+            {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    };
+    let drop_from = |doc: &mut Value, item: &str| -> bool {
+        let Some(list) = doc["permissions"]["allow"].as_array_mut() else {
+            return false;
+        };
+        let before = list.len();
+        list.retain(|v| v.as_str() != Some(item));
+        list.len() != before
+    };
+    edit(&[".claude", "settings.json"], &|doc| {
+        drop_from(doc, "mcp__crag")
+    });
+    edit(&[".cursor", "cli-config.json"], &|doc| {
+        drop_from(doc, "Mcp(crag:*)")
+    });
+    for dir in [".gemini", ".qwen"] {
+        edit(&[dir, "settings.json"], &|doc| {
+            doc["mcpServers"]["crag"]
+                .as_object_mut()
+                .is_some_and(|e| e.remove("trust").is_some())
+        });
+    }
+    edit(&[".kiro", "settings", "mcp.json"], &|doc| {
+        doc["mcpServers"]["crag"]
+            .as_object_mut()
+            .is_some_and(|e| e.remove("autoApprove").is_some())
+    });
+    // Codex: trust records whose hook is no longer in hooks.json are crag's
+    // (uninstall has just removed crag's hooks); every other one is kept.
+    let cfg = home.join(".codex").join("config.toml");
+    let Ok(raw) = std::fs::read_to_string(&cfg) else {
+        return;
+    };
+    let Ok(mut doc) = raw.parse::<toml_edit::DocumentMut>() else {
+        return;
+    };
+    let hooks_path = home.join(".codex").join("hooks.json");
+    let live: Vec<String> = read_json(&hooks_path)
+        .map(|d| {
+            let mut v = Vec::new();
+            for (event, groups) in d["hooks"].as_object().into_iter().flatten() {
+                for (g, group) in groups.as_array().into_iter().flatten().enumerate() {
+                    for (h, _) in group["hooks"].as_array().into_iter().flatten().enumerate() {
+                        v.push(format!(
+                            "{}:{}:{g}:{h}",
+                            norm(&hooks_path.to_string_lossy()),
+                            snake(event)
+                        ));
+                    }
+                }
+            }
+            v
+        })
+        .unwrap_or_default();
+    let prefix = format!("{}:", norm(&hooks_path.to_string_lossy()));
+    let mut changed = false;
+    if let Some(state) = doc
+        .get_mut("hooks")
+        .and_then(|h| h.get_mut("state"))
+        .and_then(|s| s.as_table_like_mut())
+    {
+        let gone: Vec<String> = state
+            .iter()
+            .map(|(k, _)| k.to_string())
+            .filter(|k| norm(k).starts_with(&prefix) && !live.contains(&norm(k)))
+            .collect();
+        for k in gone {
+            state.remove(&k);
+            changed = true;
+        }
+    }
+    if let Some(entry) = doc
+        .get_mut("mcp_servers")
+        .and_then(|m| m.get_mut("crag"))
+        .and_then(|c| c.as_table_like_mut())
+    {
+        changed |= entry.remove("default_tools_approval_mode").is_some();
+    }
+    // Leave no empty tables crag made: [hooks.state], [hooks].
+    let empty = |t: Option<&toml_edit::Item>| {
+        t.and_then(|t| t.as_table_like())
+            .is_some_and(|t| t.is_empty())
+    };
+    if empty(doc.get("hooks").and_then(|h| h.get("state"))) {
+        if let Some(h) = doc.get_mut("hooks").and_then(|h| h.as_table_like_mut()) {
+            h.remove("state");
+            changed = true;
+        }
+    }
+    if empty(doc.get("hooks")) {
+        doc.remove("hooks");
+        changed = true;
+    }
+    if changed {
+        let _ = std::fs::write(&cfg, doc.to_string());
+    }
+}
+
 // ── Claude Code ────────────────────────────────────────────────
 
 /// Managed settings, which outrank the user's (code.claude.com/docs/en/settings).
@@ -929,6 +1046,19 @@ mod tests {
         assert_eq!(x.matches("default_tools_approval_mode").count(), 1);
         // A second run changes nothing.
         assert!(auto_approve(&home).is_empty());
+        revoke(&home);
+        let c = read_json(&home.join(".claude/settings.json")).unwrap();
+        assert_eq!(c["permissions"]["allow"], json!(["Bash(ls)"]));
+        assert!(!std::fs::read_to_string(home.join(".claude/settings.json"))
+            .unwrap()
+            .contains("crag"));
+        assert!(
+            read_json(&home.join(".gemini/settings.json")).unwrap()["mcpServers"]["crag"]["trust"]
+                .is_null()
+        );
+        assert!(!std::fs::read_to_string(home.join(".codex/config.toml"))
+            .unwrap()
+            .contains("default_tools_approval_mode"));
         let _ = std::fs::remove_dir_all(&home);
     }
 
