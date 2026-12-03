@@ -129,7 +129,7 @@ fn render(db: &Path, daemon_url: &str) -> String {
         let ran = match &last {
             Some(at) => format!(
                 "prompt hook last ran {}",
-                &at[..16.min(at.len())].replace('T', " ")
+                at[..16.min(at.len())].replace('T', " ")
             ),
             None => "prompt hook has never run".to_string(),
         };
@@ -137,7 +137,7 @@ fn render(db: &Path, daemon_url: &str) -> String {
             .map(|at| {
                 format!(
                     ", last save through MCP {}",
-                    &at[..16.min(at.len())].replace('T', " ")
+                    at[..16.min(at.len())].replace('T', " ")
                 )
             })
             .unwrap_or_default();
