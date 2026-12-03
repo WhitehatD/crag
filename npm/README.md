@@ -8,6 +8,10 @@ One memory shared by every coding agent on your machine: Claude Code, Codex,
 Cursor, Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid and Grok.
 Open a new session, say "continue", and the agent already knows where you left off.
 
+<p align="center">
+  <a href="https://github.com/WhitehatD/crag/blob/master/assets/demo.mp4"><img src="https://raw.githubusercontent.com/WhitehatD/crag/master/assets/demo.gif" width="760" alt="One preference told to Claude Code once; Codex and Gemini CLI already know it in their next sessions."></a>
+</p>
+
 ## Install
 
 ```bash

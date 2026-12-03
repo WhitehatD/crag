@@ -19,6 +19,10 @@ Open a new session, say "continue", and the agent already knows where you left o
   <a href="./bench">Run the tests yourself</a>
 </p>
 
+<p align="center">
+  <a href="./assets/demo.mp4"><img src="./assets/demo.gif" width="760" alt="One preference told to Claude Code once; Codex and Gemini CLI already know it in their next sessions."></a>
+</p>
+
 <br>
 
 <p align="center">

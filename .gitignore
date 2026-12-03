@@ -22,6 +22,8 @@ assets/*
 !assets/logo-avatar.svg
 !assets/results-light.svg
 !assets/results-dark.svg
+!assets/demo.gif
+!assets/demo.mp4
 
 # Design notes, research and the study corpus live outside this repository.
 docs/
