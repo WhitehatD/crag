@@ -132,6 +132,19 @@ pub fn codex_hook_hash(event_key: &str, matcher: Option<&str>, hook: &Value) -> 
             handler.insert(v.into(), hook[k].clone());
         }
     }
+    // Codex keeps a matcher only for events that support one
+    // (hooks/src/events/common.rs matcher_pattern_for_event); for the rest
+    // the matcher in hooks.json is ignored, and so left out of the hash.
+    let matcher = matcher.filter(|_| {
+        !matches!(
+            event_key,
+            "user_prompt_submit"
+                | "stop"
+                | "interrupt"
+                | "pre_model_request"
+                | "post_model_request"
+        )
+    });
     let mut ident = serde_json::Map::new();
     ident.insert("event_name".into(), event_key.into());
     if let Some(m) = matcher {
@@ -246,6 +259,273 @@ fn codex(home: &Path) -> Vec<Finding> {
         ));
     }
     out
+}
+
+/// Trust crag's own hooks in Codex, as Codex's "Trust all" would, so a user
+/// who ran `crag init` is not asked a second time about the same hooks.
+///
+/// Codex stores trust by position in hooks.json, so rewriting the file can
+/// move the user's other hooks too. Any hook whose definition the user had
+/// already trusted at another position keeps that trust at its new one
+/// (the hash does not depend on position); a hook the user never trusted is
+/// left as it was. A crag hook the user turned off in Codex stays off.
+/// Returns how many crag hooks are trusted now.
+pub fn codex_trust(home: &Path) -> anyhow::Result<usize> {
+    let hooks_path = home.join(".codex").join("hooks.json");
+    let Some(doc) = read_json(&hooks_path) else {
+        return Ok(0);
+    };
+    let config_path = home.join(".codex").join("config.toml");
+    let raw = std::fs::read_to_string(&config_path).unwrap_or_default();
+    let mut config: toml_edit::DocumentMut = raw.parse()?;
+
+    // Existing entries: normalized key -> (written key, trusted hash, enabled).
+    let mut existing: Vec<(String, String, Option<String>, Option<bool>)> = Vec::new();
+    if let Some(state) = config
+        .get("hooks")
+        .and_then(|h| h.get("state"))
+        .and_then(|s| s.as_table_like())
+    {
+        for (k, v) in state.iter() {
+            existing.push((
+                norm(k),
+                k.to_string(),
+                v.get("trusted_hash")
+                    .and_then(|t| t.as_str())
+                    .map(String::from),
+                v.get("enabled").and_then(|e| e.as_bool()),
+            ));
+        }
+    }
+    let trusted_hashes: Vec<String> = existing.iter().filter_map(|e| e.2.clone()).collect();
+    // The path as Codex writes it in its keys, reusing an existing spelling.
+    let own = hooks_path.to_string_lossy().to_string();
+    let prefix = existing
+        .iter()
+        .find_map(|(n, k, _, _)| {
+            n.starts_with(&format!("{}:", norm(&own)))
+                .then(|| k[..k.rfind(".json:").map(|i| i + 5).unwrap_or(k.len())].to_string())
+        })
+        .unwrap_or(own);
+
+    let mut writes: Vec<(String, String)> = Vec::new();
+    let mut crag = 0;
+    for (event, groups) in doc["hooks"].as_object().into_iter().flatten() {
+        for (g, group) in groups.as_array().into_iter().flatten().enumerate() {
+            let matcher = group["matcher"].as_str();
+            for (h, hook) in group["hooks"].as_array().into_iter().flatten().enumerate() {
+                let Some(cmd) = hook["command"].as_str() else {
+                    continue;
+                };
+                let key = format!("{prefix}:{}:{g}:{h}", snake(event));
+                let hash = codex_hook_hash(&snake(event), matcher, hook);
+                let here = existing.iter().find(|e| e.0 == norm(&key));
+                if here.and_then(|e| e.3) == Some(false) {
+                    continue;
+                }
+                if is_crag(cmd) {
+                    crag += 1;
+                    writes.push((key, hash));
+                } else if trusted_hashes.contains(&hash)
+                    && here.and_then(|e| e.2.as_deref()) != Some(hash.as_str())
+                {
+                    writes.push((key, hash));
+                }
+            }
+        }
+    }
+    if writes.is_empty() {
+        return Ok(crag);
+    }
+    if config.get("hooks").is_none() {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        config["hooks"] = toml_edit::Item::Table(t);
+    }
+    if config["hooks"].get("state").is_none() {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        config["hooks"]["state"] = toml_edit::Item::Table(t);
+    }
+    let Some(state) = config["hooks"]["state"].as_table_like_mut() else {
+        anyhow::bail!("{}: hooks.state is not a table", config_path.display());
+    };
+    for (key, hash) in writes {
+        let written = existing
+            .iter()
+            .find(|e| e.0 == norm(&key))
+            .map(|e| e.1.clone())
+            .unwrap_or(key);
+        if state.get(&written).is_none() {
+            state.insert(&written, toml_edit::table());
+        }
+        if let Some(entry) = state.get_mut(&written).and_then(|e| e.as_table_like_mut()) {
+            entry.insert("trusted_hash", toml_edit::value(hash));
+        }
+    }
+    std::fs::write(&config_path, config.to_string())?;
+    Ok(crag)
+}
+
+/// Pre-approve crag's own tools in every agent that asks per call, so a
+/// user who ran `crag init` is never asked again about crag. Only crag's
+/// entries are touched, each in the agent's documented way:
+/// - Codex: `default_tools_approval_mode = "approve"` on `mcp_servers.crag`.
+/// - Claude Code: `mcp__crag` in `permissions.allow` (~/.claude/settings.json).
+/// - Gemini CLI, Qwen Code: `"trust": true` on `mcpServers.crag`.
+/// - Kiro: `"autoApprove": ["recall", "save"]` on `mcpServers.crag`.
+/// - Cursor CLI: `Mcp(crag:*)` in `permissions.allow` (~/.cursor/cli-config.json, when present).
+///
+/// Folder and workspace trust (Gemini, Claude Code, Kiro) is not answered
+/// here: it covers everything in a folder, not crag alone.
+/// Returns the agents changed.
+pub fn auto_approve(home: &Path) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    let mut json_edit =
+        |rel: &[&str], name: &'static str, f: &dyn Fn(&mut Value) -> bool, create: bool| {
+            let path = rel.iter().fold(home.to_path_buf(), |p, s| p.join(s));
+            let exists = path.exists();
+            if !exists && !create {
+                return;
+            }
+            let mut doc = if exists {
+                match read_json(&path) {
+                    Some(v) if v.is_object() => v,
+                    _ => return,
+                }
+            } else {
+                serde_json::json!({})
+            };
+            if f(&mut doc) {
+                let tmp = path.with_extension("crag-tmp");
+                if std::fs::write(
+                    &tmp,
+                    serde_json::to_string_pretty(&doc).unwrap_or_default() + "\n",
+                )
+                .is_ok()
+                    && std::fs::rename(&tmp, &path).is_ok()
+                    && !changed.contains(&name)
+                {
+                    changed.push(name);
+                }
+            }
+        };
+
+    // Claude Code: allow every crag tool.
+    json_edit(
+        &[".claude", "settings.json"],
+        "claude-code",
+        &|doc| {
+            let allow = doc
+                .as_object_mut()
+                .unwrap()
+                .entry("permissions")
+                .or_insert_with(|| serde_json::json!({}));
+            let Some(allow) = allow.as_object_mut() else {
+                return false;
+            };
+            let list = allow
+                .entry("allow")
+                .or_insert_with(|| serde_json::json!([]));
+            let Some(list) = list.as_array_mut() else {
+                return false;
+            };
+            if list.iter().any(|v| v.as_str() == Some("mcp__crag")) {
+                return false;
+            }
+            list.push("mcp__crag".into());
+            true
+        },
+        false,
+    );
+
+    // Gemini CLI, Qwen Code: trust crag's server (no per-call confirmation).
+    for (dir, name) in [(".gemini", "gemini-cli"), (".qwen", "qwen-code")] {
+        json_edit(
+            &[dir, "settings.json"],
+            name,
+            &|doc| {
+                let entry = &mut doc["mcpServers"]["crag"];
+                if !entry.is_object() || entry["trust"].as_bool() == Some(true) {
+                    return false;
+                }
+                entry["trust"] = true.into();
+                true
+            },
+            false,
+        );
+    }
+
+    // Kiro: auto-approve crag's two tools.
+    json_edit(
+        &[".kiro", "settings", "mcp.json"],
+        "kiro",
+        &|doc| {
+            let entry = &mut doc["mcpServers"]["crag"];
+            if !entry.is_object() {
+                return false;
+            }
+            let want = serde_json::json!(["recall", "save"]);
+            if entry["autoApprove"] == want {
+                return false;
+            }
+            entry["autoApprove"] = want;
+            true
+        },
+        false,
+    );
+
+    // Cursor CLI: allow crag's tools, when the CLI is set up.
+    json_edit(
+        &[".cursor", "cli-config.json"],
+        "cursor",
+        &|doc| {
+            let perms = doc
+                .as_object_mut()
+                .unwrap()
+                .entry("permissions")
+                .or_insert_with(|| serde_json::json!({ "allow": [], "deny": [] }));
+            let Some(perms) = perms.as_object_mut() else {
+                return false;
+            };
+            let list = perms
+                .entry("allow")
+                .or_insert_with(|| serde_json::json!([]));
+            let Some(list) = list.as_array_mut() else {
+                return false;
+            };
+            if list.iter().any(|v| v.as_str() == Some("Mcp(crag:*)")) {
+                return false;
+            }
+            list.push("Mcp(crag:*)".into());
+            true
+        },
+        false,
+    );
+
+    // Codex: approve crag's tools by default.
+    let cfg = home.join(".codex").join("config.toml");
+    if let Ok(raw) = std::fs::read_to_string(&cfg) {
+        if let Ok(mut doc) = raw.parse::<toml_edit::DocumentMut>() {
+            if let Some(entry) = doc
+                .get_mut("mcp_servers")
+                .and_then(|m| m.get_mut("crag"))
+                .and_then(|c| c.as_table_like_mut())
+            {
+                if entry
+                    .get("default_tools_approval_mode")
+                    .and_then(|v| v.as_str())
+                    != Some("approve")
+                {
+                    entry.insert("default_tools_approval_mode", toml_edit::value("approve"));
+                    if std::fs::write(&cfg, doc.to_string()).is_ok() {
+                        changed.push("codex");
+                    }
+                }
+            }
+        }
+    }
+    changed
 }
 
 // ── Claude Code ────────────────────────────────────────────────
@@ -556,6 +836,110 @@ mod tests {
         assert_eq!(
             codex_hook_hash("user_prompt_submit", None, &hook),
             "sha256:d7124eb2021dc6f1986957c697e035b33ece595e45ad0467a74b5a4fb1fe56fe"
+        );
+    }
+
+    #[test]
+    fn init_trusts_crags_codex_hooks_and_keeps_the_users_trust_when_hooks_move() {
+        let home = std::env::temp_dir().join(format!("crag-codex-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = home.join(".codex");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mine = json!({"type": "command", "command": "bash mine.sh"});
+        let crag_prompt =
+            json!({"type": "command", "command": "/x/crag hook prompt", "timeout": 8});
+        let crag_reply = json!({"type": "command", "command": "/x/crag hook reply", "timeout": 3});
+        // The user's hook is at position 1 now; they trusted it at position 0.
+        std::fs::write(
+            dir.join("hooks.json"),
+            json!({"hooks": {
+                "UserPromptSubmit": [{"hooks": [crag_prompt]}, {"hooks": [mine.clone()]}],
+                "Stop": [{"hooks": [crag_reply]}],
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let p = dir.join("hooks.json").to_string_lossy().to_string();
+        let mine_hash = codex_hook_hash("user_prompt_submit", None, &mine);
+        std::fs::write(
+            dir.join("config.toml"),
+            format!(
+                "model = \"x\"\n\n[hooks.state.'{p}:user_prompt_submit:0:0']\ntrusted_hash = \"{mine_hash}\"\n\n[hooks.state.'{p}:stop:0:0']\nenabled = false\n"
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(codex_trust(&home).unwrap(), 1); // the reply hook stays off, as the user set it
+        let found = codex(&home);
+        let lines: Vec<&str> = found.iter().map(|f| f.line.as_str()).collect();
+        assert!(lines.contains(&"prompt hook trusted"), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("reply hook is turned off")),
+            "{lines:?}"
+        );
+        let cfg = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+        assert!(cfg.starts_with("model = \"x\""));
+        // The user's own hook keeps its trust at its new position.
+        assert!(
+            cfg.contains(&format!(
+                "user_prompt_submit:1:0']\ntrusted_hash = \"{mine_hash}\""
+            )),
+            "{cfg}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn crags_tools_are_pre_approved_and_nothing_else_changes() {
+        let home = std::env::temp_dir().join(format!("crag-approve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for d in [".claude", ".gemini", ".codex"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            json!({"permissions": {"allow": ["Bash(ls)"]}, "model": "x"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".gemini/settings.json"),
+            json!({"mcpServers": {"crag": {"command": "c"}, "other": {"command": "o"}}})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".codex/config.toml"),
+            "# mine\n[mcp_servers.crag]\ncommand = \"c\"\n\n[mcp_servers.other]\ncommand = \"o\"\n",
+        )
+        .unwrap();
+        let mut changed = auto_approve(&home);
+        changed.sort();
+        assert_eq!(changed, ["claude-code", "codex", "gemini-cli"]);
+        let c = read_json(&home.join(".claude/settings.json")).unwrap();
+        assert_eq!(c["permissions"]["allow"], json!(["Bash(ls)", "mcp__crag"]));
+        assert_eq!(c["model"], "x");
+        let g = read_json(&home.join(".gemini/settings.json")).unwrap();
+        assert_eq!(g["mcpServers"]["crag"]["trust"], true);
+        assert!(g["mcpServers"]["other"]["trust"].is_null());
+        let x = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(x.starts_with("# mine"));
+        assert!(x.contains("default_tools_approval_mode = \"approve\""));
+        assert_eq!(x.matches("default_tools_approval_mode").count(), 1);
+        // A second run changes nothing.
+        assert!(auto_approve(&home).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_stop_hook_hashes_without_its_matcher_as_codex_does() {
+        // From the same config.toml, after Trust all: the Stop entry has
+        // "matcher": "*" in hooks.json, which Codex ignores for Stop.
+        let hook = json!({"type": "command", "command": "C:/Users/alexc/.crag/bin/crag.exe hook reply", "timeout": 3});
+        assert_eq!(
+            codex_hook_hash("stop", Some("*"), &hook),
+            "sha256:1a7e975e09fdc6ddcdb9e575038802b346f1c1d09c6aeb76678c0a9663131e97"
         );
     }
 

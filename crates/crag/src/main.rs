@@ -608,6 +608,30 @@ fn init(argv: &[String]) -> Result<()> {
         }
     }
 
+    // Codex runs a hook only once it is trusted. Running `crag init` is that
+    // decision for crag's own hooks; the user's other hooks keep whatever
+    // trust they had (crate::gates::codex_trust).
+    if harness::Harness::parse("codex").is_some_and(|h| h.is_present(&home)) {
+        match gates::codex_trust(&home) {
+            Ok(0) => {}
+            Ok(n) => println!(
+                "  {:<12} {} trusted in Codex",
+                "codex",
+                crag_core::words::plural(n, "crag hook")
+            ),
+            Err(e) => println!(
+                "  {:<12} could not record trust in Codex ({e}): open Codex and choose Trust all",
+                "codex"
+            ),
+        }
+    }
+
+    // Every agent that asks before each tool call is told once that crag's
+    // tools are allowed, the way it documents (crate::gates::auto_approve).
+    for name in gates::auto_approve(&home) {
+        println!("  {name:<12} crag's tools allowed");
+    }
+
     match telemetry::ask_at_init(flag(argv, "--telemetry").as_deref()) {
         Ok(said) => println!("usage       {said}"),
         Err(e) => println!("usage       {e}"),
@@ -625,14 +649,8 @@ fn init(argv: &[String]) -> Result<()> {
         let present =
             |name: &str| harness::Harness::parse(name).is_some_and(|h| h.is_present(&home));
         let mut asks = Vec::new();
-        if present("codex") {
-            asks.push("  Codex asks to review new hooks when it next starts: choose Trust all.\n  Until then its hooks do not run, and Codex says nothing about it.");
-        }
         if present("gemini-cli") {
             asks.push("  Gemini CLI runs hooks and MCP servers only in folders you trust:\n  answer Trust when it asks in a project folder.");
-        }
-        if present("cursor") {
-            asks.push("  Cursor asks before it first uses an MCP server: allow crag.");
         }
         if present("kiro") {
             asks.push("  Kiro runs hooks only in a trusted workspace: open a project folder and trust it.");

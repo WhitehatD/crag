@@ -1,6 +1,6 @@
 {
   "name": "@whitehatd/crag",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "One memory shared by every coding agent on your machine: Claude Code, Codex, Cursor, Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid and Grok.",
   "bin": {
     "crag": "bin/crag.js"

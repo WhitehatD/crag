@@ -5,6 +5,25 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.5] - 2026-12-03
+
+### Changed
+
+- `crag init` trusts crag's own hooks in Codex, as Codex's "Trust all" would,
+  so Codex no longer asks again about hooks you installed by running init.
+  Your other hooks keep the trust you gave them, even when hooks move in the
+  file; a crag hook you turned off in Codex stays off.
+- `crag init` allows crag's two tools (save, recall) in every agent that
+  asks before each tool call: Claude Code (`permissions.allow`), Codex
+  (`default_tools_approval_mode`), Gemini CLI and Qwen Code (`trust` on the
+  server), Kiro (`autoApprove`) and the Cursor CLI (`Mcp(crag:*)`). Only
+  crag's entries change.
+
+### Fixed
+
+- `crag status` reported Codex's reply hook as changed when it was trusted:
+  Codex leaves the matcher out of the trust hash for Stop and prompt hooks.
+
 ## [1.0.4] - 2026-12-03
 
 1.0.3 was built but not published: its Windows install check caught the

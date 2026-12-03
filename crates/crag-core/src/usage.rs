@@ -402,7 +402,7 @@ mod tests {
 
     const WHO: Reporter<'static> = Reporter {
         install: "0123456789abcdef0123456789abcdef",
-        crag: "1.0.4",
+        crag: "1.0.5",
         os: "windows",
         unreached: 3,
     };
