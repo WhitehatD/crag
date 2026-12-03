@@ -7,10 +7,12 @@ script here, run on a ledger anyone can point it at.
 
 [`ab/`](./ab) opens each of your real sessions again with crag, with each rival and with no
 memory, and has a grader that cannot tell them apart score the agent's first reply against what
-really happened. On 165 of one developer's sessions (October to December 2026), out of 5:
-crag 2.81, agentmemory 2.39, ai-memory 2.19, Mem0 2.07, no memory 2.04. Three regradings
-(reshuffled, a different grader, the grader shown only the operator's next message) and what to
-discount are in the [main README](../README.md#results).
+really happened. On 270 returns to work across 72 days of one developer's sessions (September to
+December 2026), the agent knew where things stood: crag 51%, Mem0 34%, Letta 24%, LangMem 21%,
+agentmemory 21% (169 of 270), no memory 13%. The rules are in [`ab/DESIGN.md`](./ab/DESIGN.md),
+every number in [`ab/results.json`](./ab/results.json), and the regradings (reshuffled, a
+different grader, the grader shown only the operator's next message) and what to discount in the
+[main README](../README.md#results).
 
 ## replay: your own sessions
 
