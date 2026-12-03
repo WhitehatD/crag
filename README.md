@@ -41,10 +41,10 @@ crag finds the agents on your machine, connects each one and runs in the
 background. Then just work. `crag uninstall` removes it and leaves your memory
 file where it is.
 
-Setup also asks whether to share improvement data, and Enter says yes: small
-reports with counts only, like how fast hooks ran and what failed.
-Never your prompts, notes, code, file names or who you are.
-`crag telemetry show` prints a report and `crag telemetry off` stops them.
+crag sends anonymous usage counts: hook speed, errors, how many notes reached
+your agents. Never prompts, notes, code, file or project names, or anything
+that identifies you. `crag telemetry show` prints exactly what is sent, and
+`crag telemetry off` turns it off.
 
 An account is optional. `crag login` links the machine to a free crag.sh
 account, whose page shows how crag is doing for you on each machine and when an

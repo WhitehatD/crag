@@ -273,20 +273,20 @@ pub fn spawn(db: PathBuf) {
 
 /// What `crag init` says about improvement data, before it asks.
 const NOTICE: &str = "\
-Help make crag better
-  crag sends small reports of counts: how fast its hooks ran, what failed
-  and why, and how often memory reached your agent. Counts only. Never your
-  prompts, notes, code, file names, project names or who you are.
-  `crag telemetry show` prints a report. `crag telemetry off` stops them.";
+Usage counts
+  crag sends anonymous counts of how it runs: hook speed, errors, how many
+  notes reached your agents. No prompts, notes, code, file or project names,
+  and nothing that identifies you. This is how crag gets faster and fixes
+  what breaks. See exactly what is sent with `crag telemetry show`;
+  turn it off any time with `crag telemetry off`.";
 
 /// One line for when improvement data is on.
-const ON: &str = "on: anonymous reports, counts only \
+const ON: &str = "on: anonymous usage counts \
      (`crag telemetry show` prints it, `crag telemetry off` stops it)";
 
-/// Ask once at `crag init`, when the question was never answered. Sharing
-/// is the default: Enter says yes on a terminal, and an agent running init
-/// without one gets the same default with the notice printed, so it can tell
-/// its user. `--telemetry on|off` or `CRAG_TELEMETRY=on|off` answers ahead;
+/// At `crag init`: usage counts are on unless the owner said otherwise. No
+/// question is asked; the notice says what is sent and how to turn it off.
+/// `--telemetry on|off` or `CRAG_TELEMETRY=on|off` decides ahead;
 /// `DO_NOT_TRACK` and CI machines are always off.
 pub fn ask_at_init(answer: Option<&str>) -> Result<String> {
     let env = std::env::var("CRAG_TELEMETRY").ok();
@@ -309,19 +309,9 @@ pub fn ask_at_init(answer: Option<&str>) -> Result<String> {
     if let Some(why) = overridden() {
         return Ok(format!("off: {why}"));
     }
-    use std::io::{BufRead, IsTerminal, Write};
     println!("\n{NOTICE}");
-    if !std::io::stdin().is_terminal() {
-        set(true)?;
-        return Ok(ON.into());
-    }
-    print!("  Share improvement data? [Y/n] ");
-    let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    let _ = std::io::stdin().lock().read_line(&mut line);
-    let yes = !matches!(line.trim().to_lowercase().as_str(), "n" | "no");
-    set(yes)?;
-    Ok(if yes { ON.into() } else { "off".into() })
+    set(true)?;
+    Ok(ON.into())
 }
 
 /// `crag telemetry <show|on|off|status|reset-id>`.

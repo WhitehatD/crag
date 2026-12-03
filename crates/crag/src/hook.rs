@@ -990,7 +990,8 @@ fn prompt(
     // Where the last session in this folder stopped, read from what it saw:
     // it was closed, not ended, so nothing it wrote is waited for.
     let left = left_off_here(store, here);
-    let mut broken = if is_first_prompt(store, here)? {
+    let first = is_first_prompt(store, here)?;
+    let mut broken = if first {
         match first_prompt_via_daemon(daemon_url, here, caller, incoming).answered()? {
             Some(handoff) => {
                 // A saved handoff only where the record has nothing: it says
@@ -1126,10 +1127,19 @@ fn prompt(
         .map(|h| h.id)
         .filter(|id| read.contains(&format!("#{id} ")))
         .collect();
-    if here.identified() && !shown.is_empty() {
-        let body = serde_json::json!({ "session_id": here.session_id, "notes": shown, "moment": "prompt" });
+    let first_with_memory = first && (!shown.is_empty() || !broken.is_empty());
+    if here.identified() && (!shown.is_empty() || first_with_memory) {
+        let body = serde_json::json!({
+            "session_id": here.session_id,
+            "notes": shown,
+            "moment": "prompt",
+            "first_with_memory": first_with_memory,
+        });
         let _ = ask_daemon(
-            located(to_daemon(&format!("{daemon_url}/delivered")), here.root()),
+            located(
+                declared(to_daemon(&format!("{daemon_url}/delivered")), caller),
+                here.root(),
+            ),
             &body,
         );
     }

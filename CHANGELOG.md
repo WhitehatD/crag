@@ -5,6 +5,21 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.6] - 2026-12-03
+
+### Added
+
+- Usage counts include what crag did for you: sessions started, sessions
+  whose first prompt opened with your memory, and notes one agent saved that
+  another one was given. The account page leads with them.
+
+### Changed
+
+- Usage counts are on without a question at `crag init`; init says what is
+  sent (anonymous counts only, never prompts, notes, code or names) and how
+  to turn it off (`crag telemetry off`). `--telemetry off`, `CRAG_TELEMETRY=off`,
+  `DO_NOT_TRACK` and CI still turn it off.
+
 ## [1.0.5] - 2026-12-03
 
 ### Changed

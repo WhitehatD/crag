@@ -2138,6 +2138,10 @@ async fn first_prompt(
     let caller = session_of(&headers);
     match crate::arrival::first_prompt(&app, &caller, &body) {
         Ok(()) => {
+            {
+                let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = crag_core::usage::session_started(&conn);
+            }
             // Where the last session left off: the newest session record of
             // the projects the prompt stands in, opened, never whole.
             let handoff = app
@@ -2189,6 +2193,23 @@ struct DeliveredIn {
     /// carried memory ([`crag_core::usage`]).
     #[serde(default)]
     moment: Option<String>,
+    /// The session's first prompt, which opened with memory (a handoff,
+    /// where work stopped, or notes): counted as a session with memory.
+    #[serde(default)]
+    first_with_memory: bool,
+}
+
+/// Whether a note `saver` saved, delivered to `reader`, crossed between
+/// agents. MCP clients name themselves loosely (`codex-mcp-client` for
+/// Codex), so names are compared by their first word.
+fn crossed(saver: &str, reader: &str) -> bool {
+    let word = |s: &str| {
+        s.split(['-', '_', ' '])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    !saver.is_empty() && !reader.is_empty() && word(saver) != word(reader)
 }
 
 /// `/delivered`: record what a prompt block put in front of a session, so
@@ -2209,9 +2230,33 @@ async fn delivered(
                 rusqlite::params![body.session_id, note, now],
             )?;
         }
+        let usage = |e: anyhow::Error| rusqlite::Error::ToSqlConversionFailure(e.into());
         if body.moment.as_deref() == Some("prompt") && !body.notes.is_empty() {
-            crag_core::usage::prompt_with_memory(&tx)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+            crag_core::usage::prompt_with_memory(&tx).map_err(usage)?;
+        }
+        if body.first_with_memory {
+            crag_core::usage::session_with_memory(&tx).map_err(usage)?;
+        }
+        // Notes another agent saved, now in front of this one.
+        if let Some(reader) = session_of(&headers).harness {
+            let mut n = 0;
+            for note in &body.notes {
+                let saver: Option<String> = tx
+                    .query_row(
+                        "SELECT harness FROM save_attempts
+                          WHERE note_id = ?1 AND harness IS NOT NULL
+                          ORDER BY at LIMIT 1",
+                        [note],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if saver.is_some_and(|s| crossed(&s, &reader)) {
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                crag_core::usage::notes_crossed(&tx, n).map_err(usage)?;
+            }
         }
         tx.commit()
     })();
@@ -2478,6 +2523,15 @@ fn roots_file(db: &std::path::Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_crosses_only_between_different_agents() {
+        assert!(crossed("codex-mcp-client", "claude-code"));
+        assert!(crossed("claude-code", "codex"));
+        assert!(!crossed("codex-mcp-client", "codex"));
+        assert!(!crossed("claude-code", "claude-code"));
+        assert!(!crossed("", "codex"));
+    }
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;

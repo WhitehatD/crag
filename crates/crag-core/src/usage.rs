@@ -144,6 +144,22 @@ pub fn prompt_with_memory(conn: &Connection) -> Result<()> {
     add(conn, &today(), "memory\twith_memory", 1)
 }
 
+/// A session's first prompt reached crag.
+pub fn session_started(conn: &Connection) -> Result<()> {
+    add(conn, &today(), "session\tstarted", 1)
+}
+
+/// A session's first prompt opened with memory: where the work stood, or
+/// notes on what was asked.
+pub fn session_with_memory(conn: &Connection) -> Result<()> {
+    add(conn, &today(), "session\twith_memory", 1)
+}
+
+/// Notes delivered to one agent that another agent saved.
+pub fn notes_crossed(conn: &Connection, n: i64) -> Result<()> {
+    add(conn, &today(), "notes\tcrossed", n)
+}
+
 /// Recalls counted in memory, so a recall never waits on the ledger's
 /// writer: by a hook (it gives a deadline) or by the agent (it chose to
 /// search), and how many were ranked by words alone because meaning was not
@@ -245,6 +261,7 @@ pub fn report(conn: &Connection, day: &str, who: &Reporter) -> Result<Value> {
     let mut hooks: Map<String, Value> = Map::new();
     let mut with_memory = 0i64;
     let mut prompts = 0i64;
+    let (mut sessions, mut sessions_with_memory, mut crossed) = (0i64, 0i64, 0i64);
     let mut recall = json!({ "hook": 0, "agent": 0, "words_only": 0 });
     // A ledger the daemon has not migrated yet has no counts: empty, not an error.
     let rows = match conn.prepare("SELECT key, n FROM usage_counts WHERE day = ?1 ORDER BY key") {
@@ -286,6 +303,9 @@ pub fn report(conn: &Connection, day: &str, who: &Reporter) -> Result<Value> {
                 }
             }
             ["memory", "with_memory"] => with_memory = n,
+            ["session", "started"] => sessions = n,
+            ["session", "with_memory"] => sessions_with_memory = n,
+            ["notes", "crossed"] => crossed = n,
             ["recall", k @ ("hook" | "agent" | "words_only")] => recall[*k] = json!(n),
             _ => {}
         }
@@ -333,6 +353,9 @@ pub fn report(conn: &Connection, day: &str, who: &Reporter) -> Result<Value> {
             "prompts": prompts,
             "with_memory": with_memory.min(prompts),
             "notes_shown": shown,
+            "sessions": sessions,
+            "sessions_with_memory": sessions_with_memory.min(sessions),
+            "crossed": crossed.min(shown),
         },
         "recall": recall,
         "saves": { "saved": saved, "replaces": replaces, "refused": refused },
@@ -402,7 +425,7 @@ mod tests {
 
     const WHO: Reporter<'static> = Reporter {
         install: "0123456789abcdef0123456789abcdef",
-        crag: "1.0.5",
+        crag: "1.0.6",
         os: "windows",
         unreached: 3,
     };
