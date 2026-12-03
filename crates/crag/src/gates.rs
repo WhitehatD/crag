@@ -970,7 +970,7 @@ mod tests {
         std::fs::write(
             dir.join("hooks.json"),
             json!({"hooks": {
-                "UserPromptSubmit": [{"hooks": [crag_prompt]}, {"hooks": [mine.clone()]}],
+                "UserPromptSubmit": [{"hooks": [crag_prompt.clone()]}, {"hooks": [mine.clone()]}],
                 "Stop": [{"hooks": [crag_reply]}],
             }})
             .to_string(),
@@ -998,11 +998,26 @@ mod tests {
         );
         let cfg = std::fs::read_to_string(dir.join("config.toml")).unwrap();
         assert!(cfg.starts_with("model = \"x\""));
-        // The user's own hook keeps its trust at its new position.
-        assert!(
-            cfg.contains(&format!(
-                "user_prompt_submit:1:0']\ntrusted_hash = \"{mine_hash}\""
-            )),
+        // The user's own hook keeps its trust at its new position. Read as
+        // TOML: the key is quoted '...' or "..." depending on the path.
+        let doc: toml::Table = cfg.parse().unwrap();
+        let state = doc["hooks"]["state"].as_table().unwrap();
+        let at = |pos: &str| {
+            state
+                .iter()
+                .find(|(k, _)| k.ends_with(pos))
+                .and_then(|(_, v)| v.get("trusted_hash"))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        };
+        assert_eq!(
+            at(":user_prompt_submit:1:0").as_deref(),
+            Some(mine_hash.as_str()),
+            "{cfg}"
+        );
+        assert_eq!(
+            at(":user_prompt_submit:0:0"),
+            Some(codex_hook_hash("user_prompt_submit", None, &crag_prompt)),
             "{cfg}"
         );
         let _ = std::fs::remove_dir_all(&home);
