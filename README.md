@@ -175,4 +175,4 @@ in [`CONTRIBUTING.md`](./CONTRIBUTING.md); the layout is in
 
 ---
 
-<p align="center"><a href="./LICENSE">FSL-1.1-ALv2</a>: free to use, change and share, not to resell; each version becomes Apache 2.0 after two years.<br>Built by <a href="https://github.com/WhitehatD">Alexandru Cioc</a> · <a href="https://crag.sh">crag.sh</a></p>
+<p align="center">Fair Source (<a href="./LICENSE">FSL-1.1-ALv2</a>): free to use, read and modify, including at work. You can't sell it as a competing product. Each version becomes Apache 2.0 after two years.<br>Built by <a href="https://github.com/WhitehatD">Alexandru Cioc</a> · <a href="https://crag.sh">crag.sh</a></p>
