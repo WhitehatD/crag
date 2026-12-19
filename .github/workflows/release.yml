@@ -247,7 +247,7 @@ jobs:
       - name: Agents on this machine
         shell: bash
         run: |
-          mkdir -p ~/.claude ~/.codex ~/.cursor ~/.gemini
+          mkdir -p ~/.claude ~/.codex ~/.cursor ~/.gemini ~/.config/opencode
           echo '{}' > ~/.gemini/settings.json
       - name: Install with install.sh
         if: matrix.via == 'install.sh'
