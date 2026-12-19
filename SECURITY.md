@@ -56,7 +56,8 @@ crag runs on a developer's machine, as the user who installed it.
 ## Scope
 
 In scope: the binary (daemon, MCP bridge, hooks, CLI), what `crag init`
-writes into a harness's configuration, the installers, and the release
+writes into a harness's configuration (including the plugin module OpenCode
+runs, `crates/crag/src/opencode/crag.js`), the installers, and the release
 pipeline (`.github/workflows/release.yml`).
 
 Out of scope: vulnerabilities in a harness itself (Claude Code, Codex,
