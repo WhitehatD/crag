@@ -1256,7 +1256,7 @@ pub fn normalize_with(
                 .filter(|s| !s.is_empty())
                 .or_else(|| first(v, d.command_at))
                 .or_else(|| touched.first().map(crag_core::paths::slash))
-                .or_else(|| serde_json::to_string(arguments).ok()),
+                .or_else(|| serde_json::to_string(&canonical(arguments.clone())).ok()),
             ok: failed.map(|f| !f),
         }),
         _ => None,
@@ -1280,6 +1280,27 @@ pub fn normalize_with(
             .find_map(|f| raw_at(v, f))
             .map(response_text)
             .filter(|t| !t.trim().is_empty()),
+    }
+}
+
+/// `v` with every object's keys in sorted order, at every depth: one
+/// spelling for one value, whatever order it arrived in. crag's maps keep
+/// the order keys were written in, so a config it edits keeps the person's
+/// order; where a value is compared or hashed, it is this form.
+pub fn canonical(v: Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k, canonical(v)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(canonical).collect()),
+        other => other,
     }
 }
 
@@ -3130,6 +3151,30 @@ mod tests {
         assert!(install(Harness::OpenCode, &home, "/bin/crag").is_err());
         assert_eq!(uninstall(Harness::OpenCode, &home).unwrap(), 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_config_crag_edits_keeps_the_order_its_keys_were_written_in() {
+        // Order can carry meaning (OpenCode cycles a model's variants in it),
+        // and a file rewritten in another order is a diff the person never
+        // asked for.
+        let home = tmphome("key-order");
+        let cfg = home.join(".config").join("opencode").join("opencode.json");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        let mine = r#"{"zeta":1,"provider":{"p":{"models":{"m":{"variants":{"off":{},"low":{},"high":{},"xhigh":{}}}}}},"alpha":2}"#;
+        std::fs::write(&cfg, mine).unwrap();
+        register_mcp(Harness::OpenCode, &home, "/bin/crag", "http://127.0.0.1:1").unwrap();
+        let after = std::fs::read_to_string(&cfg).unwrap();
+        let at = |k: &str| after.find(k).unwrap();
+        assert!(at("\"zeta\"") < at("\"provider\"") && at("\"provider\"") < at("\"alpha\""));
+        assert!(
+            at("\"off\"") < at("\"low\"")
+                && at("\"low\"") < at("\"high\"")
+                && at("\"high\"") < at("\"xhigh\"")
+        );
+        // crag's own entry goes after everything the person wrote.
+        assert!(at("\"alpha\"") < at("\"mcp\""));
         let _ = std::fs::remove_dir_all(&home);
     }
 
