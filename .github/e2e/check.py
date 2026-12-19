@@ -104,6 +104,8 @@ def agents():
         "cursor hooks": HOME / ".cursor" / "hooks.json",
         "cursor mcp": HOME / ".cursor" / "mcp.json",
         "gemini-cli": HOME / ".gemini" / "settings.json",
+        "opencode plugin": HOME / ".config" / "opencode" / "plugins" / "crag.js",
+        "opencode mcp": HOME / ".config" / "opencode" / "opencode.json",
     }
     for name, path in configs.items():
         if not path.exists():
@@ -230,6 +232,10 @@ def uninstall():
     left = (HOME / ".claude" / "settings.json").read_text(encoding="utf-8")
     if "crag" in left:
         fail("~/.claude/settings.json still runs crag after uninstall")
+    if (HOME / ".config" / "opencode" / "plugins" / "crag.js").exists():
+        fail("OpenCode's crag plugin is still there after uninstall")
+    if "crag" in load_json(HOME / ".config" / "opencode" / "opencode.json").get("mcp", {}):
+        fail("~/.config/opencode/opencode.json still registers crag after uninstall")
     ledgers = list((HOME / ".crag").glob("*.db"))
     if not ledgers:
         fail("uninstall removed the memory file")
