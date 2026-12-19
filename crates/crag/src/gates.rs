@@ -96,6 +96,7 @@ pub fn check(harness: &str, home: &Path, folders: &[String]) -> Vec<Finding> {
         "copilot" => copilot(home),
         "kiro" => kiro(home),
         "cursor" => cursor(home),
+        "opencode" => opencode(home),
         "devin" => vec![ok(
             "hooks come from ~/.claude/settings.json; Devin runs them in trusted workspaces",
         )],
@@ -941,10 +942,117 @@ fn cursor(home: &Path) -> Vec<Finding> {
     out
 }
 
+// ── OpenCode ───────────────────────────────────────────────────
+
+/// OpenCode runs every plugin in its plugin directory and every MCP server
+/// in its config, and allows every tool unless a permission says otherwise:
+/// what can stop crag there is its plugin gone, its server gone or switched
+/// off, or a second config file that overrides the first.
+fn opencode(home: &Path) -> Vec<Finding> {
+    use crate::harness::{is_crag_plugin, Harness};
+    let h = Harness::OpenCode;
+    let mut out = Vec::new();
+    let plugin = std::fs::read_to_string(h.config_path(home)).unwrap_or_default();
+    if !is_crag_plugin(&plugin) {
+        out.push(blocked(
+            "hook_missing",
+            "crag's plugin is not in ~/.config/opencode/plugins: run `crag init`",
+        ));
+    }
+    let Some(dir) = h
+        .mcp_config_path(home)
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    else {
+        return out;
+    };
+    let mut unreadable = false;
+    // OpenCode reads config.json, opencode.json and opencode.jsonc there,
+    // the later one winning a setting both name. crag writes opencode.json.
+    let mut server = Value::Null;
+    for name in ["config.json", "opencode.json", "opencode.jsonc"] {
+        let path = dir.join(name);
+        if !path.exists() {
+            continue;
+        }
+        let Some(doc) = read_json(&path) else {
+            unreadable |= name == "opencode.json";
+            if name != "opencode.json" {
+                out.push(ok(format!(
+                    "~/.config/opencode/{name} has comments crag cannot read: it must not switch crag's MCP server off"
+                )));
+            }
+            continue;
+        };
+        // The 1.x shape (`mcp.crag`) and the 2.x one (`mcp.servers.crag`).
+        for entry in [&doc["mcp"]["crag"], &doc["mcp"]["servers"]["crag"]] {
+            if entry.is_object() {
+                server = entry.clone();
+            }
+        }
+    }
+    if server.is_null() && unreadable {
+        out.push(blocked(
+            "mcp_missing",
+            "~/.config/opencode/opencode.json is not plain JSON (comments?), so crag cannot add itself: `crag connect opencode` prints what to add",
+        ));
+    } else if server.is_null() {
+        out.push(blocked(
+            "mcp_missing",
+            "crag is not in ~/.config/opencode/opencode.json: run `crag init`",
+        ));
+    } else if server["enabled"].as_bool() == Some(false)
+        || server["disabled"].as_bool() == Some(true)
+    {
+        out.push(blocked(
+            "mcp_disabled",
+            "crag's MCP server is switched off in OpenCode's config",
+        ));
+    }
+    if std::env::var_os("XDG_CONFIG_HOME").is_some() {
+        out.push(ok(
+            "XDG_CONFIG_HOME is set: OpenCode reads its config there, crag writes ~/.config/opencode",
+        ));
+    }
+    if out.iter().all(|f| f.ok) {
+        out.insert(
+            0,
+            ok("plugin loads at start, MCP enabled, tools allowed by default"),
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn opencode_is_clear_once_installed_and_says_what_is_missing_otherwise() {
+        let home = std::env::temp_dir().join(format!("crag-gates-oc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".config").join("opencode")).unwrap();
+        let codes = |home: &Path| -> Vec<&'static str> {
+            opencode(home)
+                .into_iter()
+                .filter(|f| !f.ok)
+                .map(|f| f.code)
+                .collect()
+        };
+        assert_eq!(codes(&home), vec!["hook_missing", "mcp_missing"]);
+
+        let h = crate::harness::Harness::parse("opencode").unwrap();
+        crate::harness::install(h, &home, "/bin/crag").unwrap();
+        crate::harness::register_mcp(h, &home, "/bin/crag", "http://127.0.0.1:1").unwrap();
+        assert!(codes(&home).is_empty(), "{:?}", opencode(&home));
+
+        let cfg = home.join(".config").join("opencode").join("opencode.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        v["mcp"]["crag"]["enabled"] = json!(false);
+        std::fs::write(&cfg, v.to_string()).unwrap();
+        assert_eq!(codes(&home), vec!["mcp_disabled"]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn the_codex_hash_matches_what_codex_wrote_for_a_trusted_hook() {

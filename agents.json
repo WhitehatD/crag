@@ -99,6 +99,16 @@
       "records_session": true,
       "save_and_recall": true,
       "short": "Droid"
+    },
+    {
+      "id": "opencode",
+      "instructions": true,
+      "name": "OpenCode",
+      "notes_after_tool": true,
+      "notes_with_prompt": true,
+      "records_session": true,
+      "save_and_recall": true,
+      "short": "OpenCode"
     }
   ],
   "version": "1.0.6"
