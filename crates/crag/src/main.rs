@@ -24,11 +24,14 @@ const USAGE: &str = "\
 crag: the memory layer for AI agents
 
 USAGE:
-    crag init      [--db <path>] [--no-service] [--telemetry on|off]
+    crag init      [--db <path>] [--no-service] [--telemetry on|off] [--agent <name>]...
                                             Set crag up on this machine: the
                                             memory, the daemon as a background
-                                            service, and every agent found
-    crag uninstall                          Detach it; the ledger is untouched
+                                            service, and every agent found, or
+                                            only the agents named (`crag agents`
+                                            lists the names)
+    crag uninstall [--agent <name>]...      Detach it from every agent, or only
+                                            the ones named; the ledger is untouched
     crag connect   <harness>                Print what init would write for one
                                             harness, to paste by hand; writes
                                             nothing
@@ -68,13 +71,17 @@ fn main() -> Result<()> {
     // The two commands that change the machine take only the flags they know,
     // so a typo stops them instead of being ignored.
     match args.first().map(String::as_str) {
-        Some("init") => known_flags(&args[1..], &["--db", "--telemetry"], &["--no-service"])?,
-        Some("uninstall") => known_flags(&args[1..], &[], &[])?,
+        Some("init") => known_flags(
+            &args[1..],
+            &["--db", "--telemetry", "--agent"],
+            &["--no-service"],
+        )?,
+        Some("uninstall") => known_flags(&args[1..], &["--agent"], &[])?,
         _ => {}
     }
     match args.first().map(String::as_str) {
         Some("init") => init(&args[1..]),
-        Some("uninstall") => uninstall_all(),
+        Some("uninstall") => uninstall_all(&args[1..]),
         Some("connect") => connect(&args[1..]),
         Some("mcp") => mcp::run(
             &flag(&args[1..], "--url").unwrap_or_else(|| "http://127.0.0.1:8786".to_string()),
@@ -168,6 +175,35 @@ fn known_flags(argv: &[String], valued: &[&str], bare: &[&str]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The agents a command is limited to: every `--agent <name>` given, each
+/// value also read as a comma-separated list. Every agent when none is
+/// given. A name crag does not know stops the command, so a typo never
+/// reads as "every agent".
+fn selected_agents(argv: &[String]) -> Result<Vec<harness::Harness>> {
+    let mut named = Vec::new();
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        if a != "--agent" {
+            continue;
+        }
+        for name in it.next().into_iter().flat_map(|v| v.split(',')) {
+            let name = name.trim();
+            let Some(h) = harness::Harness::parse(name) else {
+                let known: Vec<&str> = harness::Harness::ALL.iter().map(|h| h.name()).collect();
+                bail!("unknown agent {name:?}: one of {}", known.join(", "));
+            };
+            if !named.contains(&h) {
+                named.push(h);
+            }
+        }
+    }
+    Ok(if named.is_empty() {
+        harness::Harness::ALL.to_vec()
+    } else {
+        named
+    })
 }
 
 struct Args {
@@ -449,6 +485,8 @@ fn daemon_speaks_the_five_calls(url: &str) -> std::result::Result<(), String> {
 /// config and serve every repository, because every payload carries a working
 /// directory and crag resolves the project from it.
 fn init(argv: &[String]) -> Result<()> {
+    // Checked before anything is written.
+    let agents = selected_agents(argv)?;
     let db = flag(argv, "--db")
         .map(PathBuf::from)
         .unwrap_or_else(default_db);
@@ -547,7 +585,7 @@ fn init(argv: &[String]) -> Result<()> {
     }
 
     let mut attached = 0usize;
-    for h in harness::Harness::ALL {
+    for &h in &agents {
         if !h.is_present(&home) {
             println!("  {:<12} not present", h.name());
             continue;
@@ -611,7 +649,8 @@ fn init(argv: &[String]) -> Result<()> {
     // Codex runs a hook only once it is trusted. Running `crag init` is that
     // decision for crag's own hooks; the user's other hooks keep whatever
     // trust they had (crate::gates::codex_trust).
-    if harness::Harness::parse("codex").is_some_and(|h| h.is_present(&home)) {
+    let chosen = |name: &str| agents.iter().any(|h| h.name() == name);
+    if chosen("codex") && harness::Harness::parse("codex").is_some_and(|h| h.is_present(&home)) {
         match gates::codex_trust(&home) {
             Ok(0) => {}
             Ok(n) => println!(
@@ -628,7 +667,7 @@ fn init(argv: &[String]) -> Result<()> {
 
     // Every agent that asks before each tool call is told once that crag's
     // tools are allowed, the way it documents (crate::gates::auto_approve).
-    for name in gates::auto_approve(&home) {
+    for name in gates::auto_approve(&home, &chosen) {
         println!("  {name:<12} crag's tools allowed");
     }
 
@@ -646,8 +685,9 @@ fn init(argv: &[String]) -> Result<()> {
         println!(
             "\nReady. crag is connected to {attached} agent(s): start a new session in any of them."
         );
-        let present =
-            |name: &str| harness::Harness::parse(name).is_some_and(|h| h.is_present(&home));
+        let present = |name: &str| {
+            chosen(name) && harness::Harness::parse(name).is_some_and(|h| h.is_present(&home))
+        };
         let mut asks = Vec::new();
         if present("gemini-cli") {
             asks.push("  Gemini CLI runs hooks and MCP servers only in folders you trust:\n  answer Trust when it asks in a project folder.");
@@ -729,10 +769,12 @@ fn connect(argv: &[String]) -> Result<()> {
 
 /// Detach crag from every harness on this machine. Leaves the ledger alone —
 /// the memory is the asset, and uninstalling the hooks is not forgetting.
-fn uninstall_all() -> Result<()> {
+fn uninstall_all(argv: &[String]) -> Result<()> {
+    let agents = selected_agents(argv)?;
+    let every = agents.len() == harness::Harness::ALL.len();
     let home = home_dir();
     let mut removed = 0usize;
-    for h in harness::Harness::ALL {
+    for &h in &agents {
         match harness::uninstall(h, &home) {
             Ok(0) => {}
             Ok(n) => {
@@ -760,8 +802,9 @@ fn uninstall_all() -> Result<()> {
         }
     }
     // crag's allow-list and trust entries, now that its hooks and server are gone.
-    gates::revoke(&home);
-    if service::uninstall(&home) {
+    gates::revoke(&home, &|name| agents.iter().any(|h| h.name() == name));
+    // The daemon serves every agent: it stays while any of them is attached.
+    if every && service::uninstall(&home) {
         removed += 1;
         println!("  {:<12} background service removed", "daemon");
     }
@@ -776,6 +819,40 @@ fn uninstall_all() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn argv(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn no_agent_named_means_every_agent() {
+        assert_eq!(
+            selected_agents(&argv("--db x --no-service")).unwrap(),
+            harness::Harness::ALL.to_vec()
+        );
+    }
+
+    #[test]
+    fn agents_are_named_once_each_by_flag_or_by_list() {
+        use harness::Harness;
+        assert_eq!(
+            selected_agents(&argv("--agent opencode")).unwrap(),
+            [Harness::OpenCode]
+        );
+        assert_eq!(
+            selected_agents(&argv("--agent codex,opencode --no-service --agent codex")).unwrap(),
+            [Harness::Codex, Harness::OpenCode]
+        );
+    }
+
+    #[test]
+    fn an_unknown_agent_stops_the_command_and_lists_the_names() {
+        let e = selected_agents(&argv("--agent opencod"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("\"opencod\"") && e.contains("opencode"), "{e}");
+        assert!(known_flags(&argv("--agent"), &["--agent"], &[]).is_err());
+    }
 
     fn scratch(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("crag-cfg-{tag}-{}", std::process::id()));
