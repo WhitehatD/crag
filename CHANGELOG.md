@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent's. `crag status` checks the plugin and the server; `crag uninstall`
   removes all three and nothing else. A `plugins/crag.js` that crag did not
   write is never overwritten or removed.
+- `crag init --agent <name>` and `crag uninstall --agent <name>` (repeatable,
+  or comma-separated) attach or detach only the agents named; every other
+  agent's files, allow lists and trust records are left as they are. An
+  unknown name stops the command before anything is written.
 
 ## [1.0.6] - 2026-12-03
 

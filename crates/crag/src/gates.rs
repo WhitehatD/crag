@@ -379,11 +379,14 @@ pub fn codex_trust(home: &Path) -> anyhow::Result<usize> {
 ///
 /// Folder and workspace trust (Gemini, Claude Code, Kiro) is not answered
 /// here: it covers everything in a folder, not crag alone.
-/// Returns the agents changed.
-pub fn auto_approve(home: &Path) -> Vec<&'static str> {
+/// Only the agents `wanted` names are touched. Returns the agents changed.
+pub fn auto_approve(home: &Path, wanted: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
     let mut changed = Vec::new();
     let mut json_edit =
         |rel: &[&str], name: &'static str, f: &dyn Fn(&mut Value) -> bool, create: bool| {
+            if !wanted(name) {
+                return;
+            }
             let path = rel.iter().fold(home.to_path_buf(), |p, s| p.join(s));
             let exists = path.exists();
             if !exists && !create {
@@ -506,7 +509,10 @@ pub fn auto_approve(home: &Path) -> Vec<&'static str> {
 
     // Codex: approve crag's tools by default.
     let cfg = home.join(".codex").join("config.toml");
-    if let Ok(raw) = std::fs::read_to_string(&cfg) {
+    if let Some(raw) = wanted("codex")
+        .then(|| std::fs::read_to_string(&cfg).ok())
+        .flatten()
+    {
         if let Ok(mut doc) = raw.parse::<toml_edit::DocumentMut>() {
             if let Some(entry) = doc
                 .get_mut("mcp_servers")
@@ -530,9 +536,13 @@ pub fn auto_approve(home: &Path) -> Vec<&'static str> {
 }
 
 /// Undo [`auto_approve`] and [`codex_trust`]: take crag's entries out of
-/// each agent's allow lists and trust records, and nothing else.
-pub fn revoke(home: &Path) {
-    let edit = |rel: &[&str], f: &dyn Fn(&mut Value) -> bool| {
+/// each agent's allow lists and trust records, and nothing else. Only the
+/// agents `wanted` names are touched.
+pub fn revoke(home: &Path, wanted: &dyn Fn(&str) -> bool) {
+    let edit = |rel: &[&str], name: &str, f: &dyn Fn(&mut Value) -> bool| {
+        if !wanted(name) {
+            return;
+        }
         let path = rel.iter().fold(home.to_path_buf(), |p, s| p.join(s));
         let Some(mut doc) = read_json(&path) else {
             return;
@@ -557,26 +567,29 @@ pub fn revoke(home: &Path) {
         list.retain(|v| v.as_str() != Some(item));
         list.len() != before
     };
-    edit(&[".claude", "settings.json"], &|doc| {
+    edit(&[".claude", "settings.json"], "claude-code", &|doc| {
         drop_from(doc, "mcp__crag")
     });
-    edit(&[".cursor", "cli-config.json"], &|doc| {
+    edit(&[".cursor", "cli-config.json"], "cursor", &|doc| {
         drop_from(doc, "Mcp(crag:*)")
     });
-    for dir in [".gemini", ".qwen"] {
-        edit(&[dir, "settings.json"], &|doc| {
+    for (dir, name) in [(".gemini", "gemini-cli"), (".qwen", "qwen-code")] {
+        edit(&[dir, "settings.json"], name, &|doc| {
             doc["mcpServers"]["crag"]
                 .as_object_mut()
                 .is_some_and(|e| e.remove("trust").is_some())
         });
     }
-    edit(&[".kiro", "settings", "mcp.json"], &|doc| {
+    edit(&[".kiro", "settings", "mcp.json"], "kiro", &|doc| {
         doc["mcpServers"]["crag"]
             .as_object_mut()
             .is_some_and(|e| e.remove("autoApprove").is_some())
     });
     // Codex: trust records whose hook is no longer in hooks.json are crag's
     // (uninstall has just removed crag's hooks); every other one is kept.
+    if !wanted("codex") {
+        return;
+    }
     let cfg = home.join(".codex").join("config.toml");
     let Ok(raw) = std::fs::read_to_string(&cfg) else {
         return;
@@ -1154,7 +1167,7 @@ mod tests {
             "# mine\n[mcp_servers.crag]\ncommand = \"c\"\n\n[mcp_servers.other]\ncommand = \"o\"\n",
         )
         .unwrap();
-        let mut changed = auto_approve(&home);
+        let mut changed = auto_approve(&home, &|_| true);
         changed.sort();
         assert_eq!(changed, ["claude-code", "codex", "gemini-cli"]);
         let c = read_json(&home.join(".claude/settings.json")).unwrap();
@@ -1168,8 +1181,8 @@ mod tests {
         assert!(x.contains("default_tools_approval_mode = \"approve\""));
         assert_eq!(x.matches("default_tools_approval_mode").count(), 1);
         // A second run changes nothing.
-        assert!(auto_approve(&home).is_empty());
-        revoke(&home);
+        assert!(auto_approve(&home, &|_| true).is_empty());
+        revoke(&home, &|_| true);
         let c = read_json(&home.join(".claude/settings.json")).unwrap();
         assert_eq!(c["permissions"]["allow"], json!(["Bash(ls)"]));
         assert!(!std::fs::read_to_string(home.join(".claude/settings.json"))
@@ -1182,6 +1195,54 @@ mod tests {
         assert!(!std::fs::read_to_string(home.join(".codex/config.toml"))
             .unwrap()
             .contains("default_tools_approval_mode"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_agent_not_named_keeps_its_files_byte_for_byte() {
+        let home = std::env::temp_dir().join(format!("crag-approve-one-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for d in [".claude", ".gemini", ".codex"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let claude = json!({"permissions": {"allow": []}}).to_string();
+        let codex = "[mcp_servers.crag]\ncommand = \"c\"\n";
+        std::fs::write(home.join(".claude/settings.json"), &claude).unwrap();
+        std::fs::write(home.join(".codex/config.toml"), codex).unwrap();
+        std::fs::write(
+            home.join(".gemini/settings.json"),
+            json!({"mcpServers": {"crag": {"command": "c"}}}).to_string(),
+        )
+        .unwrap();
+
+        let only_gemini = |name: &str| name == "gemini-cli";
+        assert_eq!(auto_approve(&home, &only_gemini), ["gemini-cli"]);
+        assert_eq!(
+            std::fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+            claude
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
+            codex
+        );
+
+        // Every agent approved, then only Gemini's taken back.
+        auto_approve(&home, &|_| true);
+        let claude_after = std::fs::read_to_string(home.join(".claude/settings.json")).unwrap();
+        let codex_after = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        revoke(&home, &only_gemini);
+        assert!(
+            read_json(&home.join(".gemini/settings.json")).unwrap()["mcpServers"]["crag"]["trust"]
+                .is_null()
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+            claude_after
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
+            codex_after
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
