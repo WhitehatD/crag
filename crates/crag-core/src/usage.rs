@@ -504,7 +504,9 @@ mod tests {
         .unwrap();
         let r = report(&conn, &today(), &WHO).unwrap();
         assert!(r["hooks"].as_object().unwrap().is_empty());
-        let keys: Vec<&String> = r.as_object().unwrap().keys().collect();
+        // Which keys, not their order.
+        let mut keys: Vec<&String> = r.as_object().unwrap().keys().collect();
+        keys.sort();
         assert_eq!(
             keys,
             [

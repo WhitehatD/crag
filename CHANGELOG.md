@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent's files, allow lists and trust records are left as they are. An
   unknown name stops the command before anything is written.
 
+### Fixed
+
+- A config file crag edits (an agent's settings, its MCP servers) keeps its
+  keys in the order they were written. crag used to rewrite such a file with
+  every key sorted: the values were kept, but the order, which can carry
+  meaning (OpenCode cycles a model's variants in it), was not.
+
 ## [1.0.6] - 2026-12-03
 
 ### Added

@@ -152,8 +152,11 @@ pub fn codex_hook_hash(event_key: &str, matcher: Option<&str>, hook: &Value) -> 
         ident.insert("matcher".into(), m.into());
     }
     ident.insert("hooks".into(), Value::Array(vec![Value::Object(handler)]));
-    // serde_json's Map is a BTreeMap here (no preserve_order), so keys are sorted.
-    let bytes = serde_json::to_vec(&Value::Object(ident)).unwrap_or_default();
+    // Codex hashes the JSON with its keys sorted; crag's maps keep the order
+    // keys were written in (so a config it edits keeps the person's order),
+    // so the keys are sorted here.
+    let bytes =
+        serde_json::to_vec(&crate::harness::canonical(Value::Object(ident))).unwrap_or_default();
     let digest = Sha256::digest(bytes);
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     format!("sha256:{hex}")
