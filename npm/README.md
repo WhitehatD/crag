@@ -5,7 +5,7 @@
 <p align="center"><b>Your AI agents forget. crag doesn't.</b></p>
 
 One memory shared by every coding agent on your machine: Claude Code, Codex,
-Cursor, Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid and Grok.
+Cursor, Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid, OpenCode and Grok.
 Open a new session, say "continue", and the agent already knows where you left off.
 
 <p align="center">
@@ -21,6 +21,10 @@ npx @whitehatd/crag init
 crag finds the agents on your machine, connects each one and runs in the
 background. Then just work. `crag uninstall` removes it and leaves your memory
 file where it is.
+
+To connect or detach only some agents, name them: `crag init --agent opencode`,
+`crag uninstall --agent cursor,kiro`. Every other agent is left as it is.
+`crag agents` lists the names.
 
 The first run downloads the crag binary for your machine from
 [GitHub Releases](https://github.com/WhitehatD/crag/releases), checks its

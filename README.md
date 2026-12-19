@@ -45,6 +45,10 @@ crag finds the agents on your machine, connects each one and runs in the
 background. Then just work. `crag uninstall` removes it and leaves your memory
 file where it is.
 
+To connect or detach only some agents, name them: `crag init --agent opencode`,
+`crag uninstall --agent cursor,kiro`. Every other agent is left as it is.
+`crag agents` lists the names.
+
 crag sends anonymous usage counts: hook speed, errors, how many notes reached
 your agents. Never prompts, notes, code, file or project names, or anything
 that identifies you. `crag telemetry show` prints exactly what is sent, and
@@ -81,7 +85,7 @@ update is out. Your notes stay on the machine.
 | Devin (Windsurf) | ✓ | ✓ | ✓ |
 | Qwen Code | ✓ | ✓ | ✓ |
 | Factory Droid | ✓ | ✓ | ✓ |
-| OpenCode | ✓ | ✓ | ✓ |
+| OpenCode (1.x, 2.x, desktop app) | ✓ | ✓ | ✓ |
 | GitHub Copilot | | ✓ | ✓ |
 | Grok Build | | ✓ | ✓ |
 | Cursor | | | ✓ |
@@ -163,6 +167,8 @@ answering and grading calls go to the model you choose.
 
 ```text
 crag init | uninstall          set up or remove crag on this machine
+  [--agent <name>]...          only for the agents named, e.g. --agent opencode
+crag agents                    every agent crag supports and what it gets
 crag status                    what the memory holds
 crag login | logout | whoami   link this machine to a crag.sh account (optional)
 crag connect <agent>           print the config for one agent
