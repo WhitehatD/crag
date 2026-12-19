@@ -5,6 +5,21 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- OpenCode, 1.x and 2.x, the CLI and the desktop app. `crag init` writes a
+  plugin to `~/.config/opencode/plugins/crag.js` (OpenCode has hooks only as
+  plugins; the one file serves both plugin APIs), registers crag's MCP server under
+  `mcp.crag` in `~/.config/opencode/opencode.json`, and lists its
+  instructions file there under `instructions`. OpenCode gets notes with each
+  prompt, notes when a file opens, save and recall, and its prompts, tool
+  calls (failed ones included) and replies are recorded like every other
+  agent's. `crag status` checks the plugin and the server; `crag uninstall`
+  removes all three and nothing else. A `plugins/crag.js` that crag did not
+  write is never overwritten or removed.
+
 ## [1.0.6] - 2026-12-03
 
 ### Added

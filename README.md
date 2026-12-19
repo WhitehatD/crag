@@ -8,7 +8,7 @@
 
 <p align="center">
 One memory shared by every coding agent on your machine: Claude Code, Codex, Cursor,<br>
-Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid and Grok.<br>
+Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid, OpenCode and Grok.<br>
 Open a new session, say "continue", and the agent already knows where you left off.
 </p>
 
@@ -81,6 +81,7 @@ update is out. Your notes stay on the machine.
 | Devin (Windsurf) | ✓ | ✓ | ✓ |
 | Qwen Code | ✓ | ✓ | ✓ |
 | Factory Droid | ✓ | ✓ | ✓ |
+| OpenCode | ✓ | ✓ | ✓ |
 | GitHub Copilot | | ✓ | ✓ |
 | Grok Build | | ✓ | ✓ |
 | Cursor | | | ✓ |

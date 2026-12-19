@@ -658,6 +658,9 @@ fn init(argv: &[String]) -> Result<()> {
         if present("devin") || present("factory-droid") {
             asks.push("  Devin and Factory Droid run hooks only in folders you trust: trust the folder when asked.");
         }
+        if present("opencode") && std::env::var_os("XDG_CONFIG_HOME").is_some() {
+            asks.push("  OpenCode reads its config from XDG_CONFIG_HOME, which is set here; crag wrote\n  ~/.config/opencode: copy its plugins/crag.js and `mcp.crag` there, or unset it.");
+        }
         if present("copilot") {
             asks.push("  Copilot CLI asks before each tool call: allow crag's save and recall\n  for the session, or start it with --allow-tool 'crag'.");
         }

@@ -2078,8 +2078,9 @@ fn observe_via_daemon(daemon_url: &str, o: &crag_core::observe::Observation) {
 /// to the reply the hook exists to give.
 const OBSERVE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// The prefix of every tool name crag's MCP server serves.
-const CRAG_TOOL_PREFIX: &str = "mcp__crag__";
+// The prefix of every tool name crag's MCP server serves, as
+// `harness::normalize` spells it for every harness.
+use harness::CRAG_TOOL_PREFIX;
 
 /// Hand `touch` to the daemon's `/touch`. [`Asked::Unreachable`] when no
 /// daemon answered at all — a refused or unreachable connection, or a daemon

@@ -45,7 +45,30 @@ pub enum Shape {
     /// Kiro CLI's own hook file, which crag owns whole:
     /// `{"version":"v1","hooks":[{"name","trigger","matcher"?,"action":{"type":"command","command"},"timeout","enabled"}]}`
     Kiro,
+    /// A plugin module the harness loads from its plugin directory, which
+    /// crag owns whole: the harness has no hook config, so the module is the
+    /// hook. The `&str` is the module's source, holding [`PLUGIN_CONFIG`]
+    /// once; [`install`] puts this machine's binary and, under each declared
+    /// event key (the harness's own hook names), the arguments and seconds
+    /// of that moment's `crag hook` run in its place. The module spawns that
+    /// run and gives the model what it prints; every decision stays crag's.
+    Plugin(&'static str),
 }
+
+/// The spot in a [`Shape::Plugin`] module's source where [`install`] writes
+/// the module's configuration, as a JSON object literal.
+pub const PLUGIN_CONFIG: &str = "/* crag:config */ null";
+
+/// The first-line tag that marks a plugin module as crag's: a file at the
+/// plugin's path without it is someone else's, and is never overwritten or
+/// removed.
+pub const PLUGIN_MARK: &str = "// crag:plugin.";
+
+/// The prefix every tool name crag's MCP server serves carries in Claude
+/// Code's spelling (`mcp__crag__save`). A harness that spells it otherwise
+/// declares its own [`Dialect::mcp_tool_prefix`], and [`normalize`] rewrites
+/// the name to this one, so nothing past it knows the difference.
+pub const CRAG_TOOL_PREFIX: &str = "mcp__crag__";
 
 /// How a harness's MCP registration file is serialized. Not implied by the
 /// hook config's own format — Codex's hooks.json is JSON, its MCP servers
@@ -151,6 +174,18 @@ pub struct Dialect {
     pub named_in_command: bool,
     /// The `type` an MCP registration carries, where the harness wants one.
     pub mcp_type: Option<&'static str>,
+    /// Whether the MCP registration's `command` is the whole argv as one
+    /// array (`["crag", "mcp", "--url", …]`) rather than a program with a
+    /// separate `args` list. Meaningless for TOML.
+    pub mcp_argv: bool,
+    /// How this harness names crag's MCP tools in a hook payload, up to the
+    /// tool's own name: `mcp__crag__` in Claude Code's spelling, which most
+    /// harnesses keep.
+    pub mcp_tool_prefix: &'static str,
+    /// The tools whose [`Dialect::command_at`] text is a patch in Codex's
+    /// format (`*** Update File: <path>`), whose files [`normalize`] reads
+    /// from it.
+    pub patch_tools: &'static [&'static str],
     /// A second key the post-tool hook is installed under, for a harness that
     /// reports a FAILED call through an event of its own (Claude Code's
     /// `PostToolUseFailure`). Without it a failed call never reaches the
@@ -238,10 +273,11 @@ pub enum Harness {
     Devin,
     QwenCode,
     FactoryDroid,
+    OpenCode,
 }
 
 impl Harness {
-    pub const ALL: [Harness; 10] = [
+    pub const ALL: [Harness; 11] = [
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::Cursor,
@@ -252,6 +288,7 @@ impl Harness {
         Harness::Devin,
         Harness::QwenCode,
         Harness::FactoryDroid,
+        Harness::OpenCode,
     ];
 
     /// THE declaration. Everything harness-specific in crag is here or is a
@@ -270,6 +307,9 @@ impl Harness {
                 mcp_format: McpFormat::Json,
                 mcp_key: &["mcpServers", "crag"],
                 mcp_type: None,
+                mcp_argv: false,
+                mcp_tool_prefix: CRAG_TOOL_PREFIX,
+                patch_tools: &[APPLY_PATCH],
                 shape: Shape::Matcher,
                 event_keys: [
                     Some("UserPromptSubmit"),
@@ -325,6 +365,9 @@ impl Harness {
                 mcp_format: McpFormat::Toml,
                 mcp_key: &["mcp_servers", "crag"],
                 mcp_type: None,
+                mcp_argv: false,
+                mcp_tool_prefix: CRAG_TOOL_PREFIX,
+                patch_tools: &[APPLY_PATCH],
                 shape: Shape::Matcher,
                 // Both names are Claude Code's, checked against OpenAI's hook
                 // docs (learn.chatgpt.com/docs/hooks, read 2026-10-01).
@@ -387,6 +430,9 @@ impl Harness {
                 mcp_format: McpFormat::Json,
                 mcp_key: &["mcpServers", "crag"],
                 mcp_type: None,
+                mcp_argv: false,
+                mcp_tool_prefix: CRAG_TOOL_PREFIX,
+                patch_tools: &[APPLY_PATCH],
                 shape: Shape::Flat,
                 event_keys: [
                     Some("beforeSubmitPrompt"),
@@ -447,6 +493,9 @@ impl Harness {
                 mcp_format: McpFormat::Toml,
                 mcp_key: &["mcp_servers", "crag"],
                 mcp_type: None,
+                mcp_argv: false,
+                mcp_tool_prefix: CRAG_TOOL_PREFIX,
+                patch_tools: &[APPLY_PATCH],
                 shape: Shape::Matcher,
                 event_keys: [Some("UserPromptSubmit"), Some("PostToolUse"), None, None],
                 reply_at_prompt: Reply::HookSpecificOutput,
@@ -496,6 +545,9 @@ impl Harness {
                 mcp_format: McpFormat::Json,
                 mcp_key: &["mcpServers", "crag"],
                 mcp_type: Some("local"),
+                mcp_argv: false,
+                mcp_tool_prefix: CRAG_TOOL_PREFIX,
+                patch_tools: &[APPLY_PATCH],
                 shape: Shape::Flat,
                 event_keys: [Some("userPromptSubmitted"), Some("postToolUse"), None, None],
                 reply_at_prompt: Reply::AdditionalContext,
@@ -547,6 +599,9 @@ impl Harness {
                 mcp_format: McpFormat::Json,
                 mcp_key: &["mcpServers", "crag"],
                 mcp_type: None,
+                mcp_argv: false,
+                mcp_tool_prefix: CRAG_TOOL_PREFIX,
+                patch_tools: &[APPLY_PATCH],
                 shape: Shape::Matcher,
                 event_keys: [Some("BeforeAgent"), Some("AfterTool"), None, None],
                 // stdout must be one JSON object or nothing: plain text is
@@ -596,6 +651,9 @@ impl Harness {
                 mcp_format: McpFormat::Json,
                 mcp_key: &["mcpServers", "crag"],
                 mcp_type: None,
+                mcp_argv: false,
+                mcp_tool_prefix: CRAG_TOOL_PREFIX,
+                patch_tools: &[APPLY_PATCH],
                 shape: Shape::Kiro,
                 event_keys: [Some("UserPromptSubmit"), Some("PostToolUse"), None, None],
                 reply_at_prompt: Reply::Text,
@@ -643,6 +701,9 @@ impl Harness {
                 mcp_format: McpFormat::Json,
                 mcp_key: &["mcpServers", "crag"],
                 mcp_type: None,
+                mcp_argv: false,
+                mcp_tool_prefix: CRAG_TOOL_PREFIX,
+                patch_tools: &[APPLY_PATCH],
                 shape: Shape::Matcher,
                 event_keys: [
                     Some("UserPromptSubmit"),
@@ -693,6 +754,9 @@ impl Harness {
                 mcp_format: McpFormat::Json,
                 mcp_key: &["mcpServers", "crag"],
                 mcp_type: None,
+                mcp_argv: false,
+                mcp_tool_prefix: CRAG_TOOL_PREFIX,
+                patch_tools: &[APPLY_PATCH],
                 shape: Shape::Matcher,
                 event_keys: [Some("UserPromptSubmit"), Some("PostToolUse"), None, None],
                 reply_at_prompt: Reply::Text,
@@ -738,6 +802,9 @@ impl Harness {
                 mcp_format: McpFormat::Json,
                 mcp_key: &["mcpServers", "crag"],
                 mcp_type: Some("stdio"),
+                mcp_argv: false,
+                mcp_tool_prefix: CRAG_TOOL_PREFIX,
+                patch_tools: &[APPLY_PATCH],
                 shape: Shape::Matcher,
                 event_keys: [Some("UserPromptSubmit"), Some("PostToolUse"), None, None],
                 reply_at_prompt: Reply::Text,
@@ -757,6 +824,85 @@ impl Harness {
                 tool_at: &["tool_name", "hook_event_name"],
                 project_at: &["tool_input.project"],
                 command_at: &["tool_input.command"],
+                arguments_at: &["tool_input"],
+                response_at: &["tool_response"],
+                start_source_at: &[],
+                detect_by: &[],
+                detect_env: &[],
+                env_fields: &[],
+                tool_matcher: None,
+            },
+            // OpenCode 1.x and 2.x, the CLI and the desktop app alike
+            // (opencode.ai/docs: config, plugins, build/plugins,
+            // mcp-servers, instructions, migrate-v1; anomalyco/opencode at
+            // v1.19.6 and v2.6.4). It has no hook config: its hooks are
+            // plugin functions, and every `.js` file in
+            // ~/.config/opencode/plugins/ is loaded at start, by both. One
+            // module serves both APIs (1.x calls its `server`, 2.x its
+            // `setup`). Its config directory is ~/.config/opencode on every
+            // OS, Windows included, never AppData.
+            //
+            // The plugin builds each payload itself, so the fields below are
+            // the contract between it (src/opencode/crag.js) and this
+            // declaration, both crag's: Claude Code's names, where OpenCode's
+            // own arguments (`filePath` in 1.x, `path` in 2.x, `patchText`)
+            // ride inside `tool_input` as OpenCode sends them.
+            Harness::OpenCode => Dialect {
+                name: "opencode",
+                display: "OpenCode",
+                short: "OpenCode",
+                marker_dir: ".config/opencode",
+                config: ".config/opencode/plugins/crag.js",
+                // `mcp.<name>` = `{type: "local", command: [argv…]}` in the
+                // global config: the 1.x shape, which 2.x reads as well.
+                mcp_config: Some(".config/opencode/opencode.json"),
+                mcp_format: McpFormat::Json,
+                mcp_key: &["mcp", "crag"],
+                mcp_type: Some("local"),
+                mcp_argv: true,
+                // OpenCode names an MCP tool `<server>_<tool>`.
+                mcp_tool_prefix: "crag_",
+                // 1.x calls it `apply_patch`, 2.x `patch`; both take the
+                // patch as `patchText`.
+                patch_tools: &[APPLY_PATCH, "patch"],
+                shape: Shape::Plugin(include_str!("opencode/crag.js")),
+                // The 1.x plugin hooks each moment maps to; 2.x's are the
+                // session `prompt` and `context` hooks, the tool
+                // `execute.before` and `execute.after` hooks and the
+                // `session.status` event. Either way, what crag says before
+                // a tool has nowhere to go until its result, so it rides
+                // with that; what it says at a prompt rides with the turn's
+                // messages.
+                event_keys: [
+                    Some("chat.message"),
+                    Some("tool.execute.after"),
+                    Some("tool.execute.before"),
+                    Some("session.idle"),
+                ],
+                // The plugin hands the model what the hook prints, as it is.
+                reply_at_prompt: Reply::Text,
+                reply_after_tool: Reply::Text,
+                prompt_context: true,
+                tool_context: true,
+                timeouts: [8, 5, 3, 3],
+                timeout_ms: false,
+                named_in_command: true,
+                // A failed call never reaches 1.x's `tool.execute.after`;
+                // the plugin reports it from the bus event that carries the
+                // tool part's error. 2.x hands it to `execute.after`.
+                failure_key: Some("message.part.updated"),
+                failed_at: &["error"],
+                session_id_at: &["session_id"],
+                cwd_at: &["cwd"],
+                touched_at: &["tool_input.filePath", "tool_input.path"],
+                prompt_at: &["prompt"],
+                reply_at: &["last_assistant_message"],
+                tool_at: &["tool_name"],
+                project_at: &["tool_input.project"],
+                // The shell tool (`bash` in 1.x, `shell` in 2.x) carries
+                // `command`; the patch tool carries `patchText`, in Codex's
+                // format, and `normalize` reads its files from it.
+                command_at: &["tool_input.command", "tool_input.patchText"],
                 arguments_at: &["tool_input"],
                 response_at: &["tool_response"],
                 start_source_at: &[],
@@ -1054,14 +1200,23 @@ pub fn normalize_with(
     let v = &v;
     let decoded = decode_encoded_objects(v, &d);
     let v = &decoded;
-    let tool = first(v, d.tool_at);
+    let tool = first(v, d.tool_at).map(|t| match t.strip_prefix(d.mcp_tool_prefix) {
+        // Only crag's own tools: another server whose name starts the same
+        // way (`crag_dev_save`) keeps its name.
+        Some(rest)
+            if d.mcp_tool_prefix != CRAG_TOOL_PREFIX && crate::mcp::AGENT_TOOLS.contains(&rest) =>
+        {
+            format!("{CRAG_TOOL_PREFIX}{rest}")
+        }
+        _ => t,
+    });
     let cwd = first(v, d.cwd_at).map(PathBuf::from);
     // `apply_patch` names its files inside the patch text rather than in a
     // field, so the text is read for them: every file of a multi-file patch,
     // joined onto the payload's cwd when written relative.
     let patched: Option<Vec<String>> = tool
         .as_deref()
-        .filter(|t| *t == APPLY_PATCH)
+        .filter(|t| d.patch_tools.contains(t))
         .and_then(|_| first(v, d.command_at))
         .map(|text| apply_patch_paths(&text));
     let touched: Vec<PathBuf> = match &patched {
@@ -1331,7 +1486,50 @@ fn entry_under(harness: Harness, exe: &str, event: Event, key: &str) -> Option<(
             key.to_string(),
             json!({ "command": command, "timeout": timeout }),
         ),
+        // A plugin spawns the binary itself, with no shell between: the
+        // arguments as a list, and the seconds it waits for them.
+        Shape::Plugin(_) => {
+            let mut args = vec!["hook".to_string(), event.as_str().to_string()];
+            if d.named_in_command {
+                args.extend(["--harness".to_string(), d.name.to_string()]);
+            }
+            (key.to_string(), json!({ "args": args, "timeout": timeout }))
+        }
     })
+}
+
+/// The configuration a [`Shape::Plugin`] module is written with: the binary
+/// it spawns, forward-slash, and for each moment the harness declares, keyed
+/// by crag's name for it (`prompt`, `post-tool`, ...), the arguments and
+/// seconds of its run. Keyed by moment, not by the harness's hook names, so
+/// one module serves every plugin API the harness has.
+fn plugin_config(harness: Harness, exe: &str) -> Value {
+    let hooks: serde_json::Map<String, Value> = Event::ALL
+        .into_iter()
+        .filter_map(|e| {
+            let (_, entry) = entry_under(harness, exe, e, e.key_for(harness)?)?;
+            Some((e.as_str().to_string(), entry))
+        })
+        .collect();
+    json!({ "exe": crag_core::paths::slash(exe), "hooks": hooks })
+}
+
+/// The module text [`install`] writes for a [`Shape::Plugin`] harness: its
+/// source with [`plugin_config`] in place of [`PLUGIN_CONFIG`].
+fn plugin_text(harness: Harness, exe: &str, source: &str) -> Result<String> {
+    if !source.starts_with(PLUGIN_MARK) || source.matches(PLUGIN_CONFIG).count() != 1 {
+        bail!(
+            "{}: the plugin source must open with its mark and hold its config spot once",
+            harness.name()
+        );
+    }
+    let config = serde_json::to_string(&plugin_config(harness, exe))?;
+    Ok(source.replace(PLUGIN_CONFIG, &config))
+}
+
+/// Whether a file's text is a plugin module crag wrote.
+pub fn is_crag_plugin(text: &str) -> bool {
+    text.trim_start_matches('\u{feff}').starts_with(PLUGIN_MARK)
 }
 
 /// Split a hook command into the binary it spawns and the rest of the line.
@@ -1422,8 +1620,10 @@ pub struct Installed {
 /// files hold permissions, model choices and other tools' hooks, and a
 /// half-understood file is not a file to rewrite.
 pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
-    if harness.dialect().shape == Shape::Kiro {
-        return install_owned(harness, home, exe);
+    match harness.dialect().shape {
+        Shape::Kiro => return install_owned(harness, home, exe),
+        Shape::Plugin(source) => return install_plugin(harness, home, exe, source),
+        Shape::Matcher | Shape::Flat => {}
     }
     let path = harness.config_path(home);
     let mut root: Value = if path.exists() {
@@ -1449,7 +1649,7 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
         // for.
         match harness.dialect().shape {
             Shape::Flat => json!({ "version": 1 }),
-            Shape::Matcher | Shape::Kiro => json!({}),
+            Shape::Matcher | Shape::Kiro | Shape::Plugin(_) => json!({}),
         }
     };
 
@@ -1569,6 +1769,43 @@ fn install_owned(harness: Harness, home: &Path, exe: &str) -> Result<Installed> 
     })
 }
 
+/// A plugin module crag owns whole (OpenCode's `plugins/crag.js`): written
+/// fresh each install. A file at that path that crag did not write is
+/// someone else's plugin, and is left as it is.
+fn install_plugin(harness: Harness, home: &Path, exe: &str, source: &str) -> Result<Installed> {
+    let path = harness.config_path(home);
+    let before = std::fs::read_to_string(&path).ok();
+    if let Some(text) = &before {
+        if !is_crag_plugin(text) {
+            bail!(
+                "{} exists and is not crag's plugin: left untouched",
+                path.display()
+            );
+        }
+    }
+    let text = plugin_text(harness, exe, source)?;
+    let replaced = usize::from(before.as_deref().is_some_and(|b| b != text));
+    if before.as_deref() != Some(text.as_str()) {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // Beside the target and renamed, under an extension the harness's
+        // plugin loader does not pick up, so it never loads half a module.
+        let tmp = path.with_extension("crag-tmp");
+        std::fs::write(&tmp, &text)?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    let events = Event::ALL
+        .into_iter()
+        .filter(|e| e.key_for(harness).is_some())
+        .collect();
+    Ok(Installed {
+        path,
+        events,
+        replaced,
+    })
+}
+
 /// Register crag as an MCP server, if this harness has an established shape
 /// for it.
 ///
@@ -1591,17 +1828,26 @@ pub fn register_mcp(
         );
     };
     match harness.dialect().mcp_format {
-        McpFormat::Json => register_mcp_json(
-            &path,
-            outer,
-            leaf,
-            exe,
-            daemon_url,
-            harness.dialect().mcp_type,
-        )?,
+        McpFormat::Json => register_mcp_json(&path, outer, leaf, exe, daemon_url, harness)?,
         McpFormat::Toml => register_mcp_toml(&path, outer, leaf, exe, daemon_url)?,
     }
     Ok(Some(path))
+}
+
+/// crag's MCP registration in one harness's JSON: the program and its
+/// arguments, or the whole argv as one list where the harness wants that,
+/// and the `type` it asks for.
+fn mcp_entry(harness: Harness, exe: &str, daemon_url: &str) -> Value {
+    let d = harness.dialect();
+    let mut entry = if d.mcp_argv {
+        json!({ "command": [exe, "mcp", "--url", daemon_url] })
+    } else {
+        json!({ "command": exe, "args": ["mcp", "--url", daemon_url] })
+    };
+    if let Some(kind) = d.mcp_type {
+        entry["type"] = json!(kind);
+    }
+    entry
 }
 
 fn register_mcp_json(
@@ -1610,7 +1856,7 @@ fn register_mcp_json(
     leaf: &str,
     exe: &str,
     daemon_url: &str,
-    kind: Option<&str>,
+    harness: Harness,
 ) -> Result<()> {
     let mut root: Value = if path.exists() {
         let raw = std::fs::read_to_string(path)?;
@@ -1654,10 +1900,14 @@ fn register_mcp_json(
         );
     }
     let entry = entry.as_object_mut().unwrap();
-    entry.insert("command".to_string(), json!(exe));
-    entry.insert("args".to_string(), json!(["mcp", "--url", daemon_url]));
-    if let Some(kind) = kind {
-        entry.insert("type".to_string(), json!(kind));
+    let want = mcp_entry(harness, exe, daemon_url);
+    for (k, v) in want.as_object().into_iter().flatten() {
+        entry.insert(k.clone(), v.clone());
+    }
+    // An argv harness reads no `args`: one left from another shape would be
+    // an unknown key there, or a rejected one.
+    if harness.dialect().mcp_argv {
+        entry.remove("args");
     }
 
     if let Some(dir) = path.parent() {
@@ -1677,7 +1927,7 @@ fn register_mcp_json(
     // that silently keeps a stale binary path is worse than none, because it
     // looks attached and answers with someone else's version.
     let check: Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
-    if check[outer][leaf]["command"].as_str() != Some(exe) {
+    if check[outer][leaf]["command"] != want["command"] {
         bail!(
             "wrote {} but the registration did not read back",
             path.display()
@@ -1841,21 +2091,24 @@ pub fn snippet(harness: Harness, home: &Path, exe: &str, daemon_url: &str) -> St
             .collect();
         root = json!({ "version": "v1", "hooks": list });
     }
-    let mut out = format!(
-        "{}\n{}\n",
-        harness.config_path(home).display(),
-        serde_json::to_string_pretty(&root).unwrap_or_default()
-    );
+    let mut out = match d.shape {
+        Shape::Plugin(source) => format!(
+            "{}\n{}",
+            harness.config_path(home).display(),
+            plugin_text(harness, exe, source).unwrap_or_default()
+        ),
+        Shape::Matcher | Shape::Flat | Shape::Kiro => format!(
+            "{}\n{}\n",
+            harness.config_path(home).display(),
+            serde_json::to_string_pretty(&root).unwrap_or_default()
+        ),
+    };
     if let (Some(path), [outer, leaf]) = (harness.mcp_config_path(home), d.mcp_key) {
         let mcp = match d.mcp_format {
-            McpFormat::Json => {
-                let mut entry = json!({ "command": exe, "args": ["mcp", "--url", daemon_url] });
-                if let Some(kind) = d.mcp_type {
-                    entry["type"] = json!(kind);
-                }
-                serde_json::to_string_pretty(&json!({ *outer: { *leaf: entry } }))
-                    .unwrap_or_default()
-            }
+            McpFormat::Json => serde_json::to_string_pretty(
+                &json!({ *outer: { *leaf: mcp_entry(harness, exe, daemon_url) } }),
+            )
+            .unwrap_or_default(),
             McpFormat::Toml => format!(
                 "[{outer}.{leaf}]\ncommand = {}\nargs = [\"mcp\", \"--url\", {}]",
                 toml_edit::Value::from(exe).to_string().trim(),
@@ -1873,6 +2126,19 @@ pub fn uninstall(harness: Harness, home: &Path) -> Result<usize> {
     let path = harness.config_path(home);
     if !path.exists() {
         return Ok(0);
+    }
+    if let Shape::Plugin(_) = harness.dialect().shape {
+        // crag's own module, known by its mark: someone else's file at the
+        // same path is never removed.
+        if !std::fs::read_to_string(&path).is_ok_and(|t| is_crag_plugin(&t)) {
+            return Ok(0);
+        }
+        let n = Event::ALL
+            .into_iter()
+            .filter(|e| e.key_for(harness).is_some())
+            .count();
+        std::fs::remove_file(&path)?;
+        return Ok(n);
     }
     if harness.dialect().shape == Shape::Kiro {
         // crag's own file: removing it removes exactly crag's hooks.
@@ -2132,7 +2398,7 @@ mod tests {
         // a key left with nothing under it.
         for h in Harness::ALL
             .into_iter()
-            .filter(|h| h.dialect().shape != Shape::Kiro)
+            .filter(|h| matches!(h.dialect().shape, Shape::Matcher | Shape::Flat))
         {
             let home = tmphome(&format!("retired-moments-{}", h.name()));
             let cfg = h.config_path(&home);
@@ -2144,7 +2410,7 @@ mod tests {
             let entry = |command: &str| match h.dialect().shape {
                 Shape::Matcher => json!({ "hooks": [{ "type": "command", "command": command }] }),
                 Shape::Flat => json!({ "command": command }),
-                Shape::Kiro => unreachable!(),
+                Shape::Kiro | Shape::Plugin(_) => unreachable!("filtered out above"),
             };
             std::fs::write(
                 &cfg,
@@ -2726,15 +2992,36 @@ mod tests {
         for h in Harness::ALL {
             let home = tmphome(&format!("timeouts-{}", h.name()));
             install(h, &home, "/bin/crag").unwrap();
-            let v: Value =
-                serde_json::from_str(&std::fs::read_to_string(h.config_path(&home)).unwrap())
-                    .unwrap();
+            let written = std::fs::read_to_string(h.config_path(&home)).unwrap();
+            let v: Value = match h.dialect().shape {
+                Shape::Plugin(_) => plugin_config_in(&written),
+                Shape::Matcher | Shape::Flat | Shape::Kiro => {
+                    serde_json::from_str(&written).unwrap()
+                }
+            };
             for e in Event::ALL {
                 let Some(key) = e.key_for(h) else { continue };
                 let kiro_entry;
+                let plugin_entry;
                 let hook = match h.dialect().shape {
                     Shape::Matcher => &v["hooks"][key][0]["hooks"][0],
                     Shape::Flat => &v["hooks"][key][0],
+                    // The plugin spawns `exe` with `args`, no shell between:
+                    // the same command, as the list it is.
+                    Shape::Plugin(_) => {
+                        let entry = &v["hooks"][e.as_str()];
+                        let args: Vec<&str> = entry["args"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|a| a.as_str().unwrap())
+                            .collect();
+                        plugin_entry = json!({
+                            "command": format!("{} {}", v["exe"].as_str().unwrap(), args.join(" ")),
+                            "timeout": entry["timeout"],
+                        });
+                        &plugin_entry
+                    }
                     Shape::Kiro => {
                         let found = v["hooks"]
                             .as_array()
@@ -2773,6 +3060,215 @@ mod tests {
             let _ = std::fs::remove_dir_all(&home);
         }
         assert_eq!(Event::Prompt.wait_for(Harness::ClaudeCode).as_secs(), 5);
+    }
+
+    /// The configuration `install` wrote into a plugin module.
+    fn plugin_config_in(text: &str) -> Value {
+        let at = text.find("const CRAG = ").expect("the module's config") + "const CRAG = ".len();
+        let line = &text[at..text[at..].find('\n').unwrap() + at];
+        serde_json::from_str(line.trim_end().trim_end_matches(';')).expect("config is JSON")
+    }
+
+    #[test]
+    fn opencode_gets_crags_own_plugin_module_with_each_hooks_run_and_loses_it_on_uninstall() {
+        let home = tmphome("opencode-plugin");
+        let exe = r"C:\Program Files\crag\crag.exe";
+        let i = install(Harness::OpenCode, &home, exe).unwrap();
+        assert_eq!(
+            i.path,
+            home.join(".config")
+                .join("opencode")
+                .join("plugins")
+                .join("crag.js")
+        );
+        assert_eq!(i.events, Event::ALL.to_vec());
+        assert_eq!(i.replaced, 0);
+        let text = std::fs::read_to_string(&i.path).unwrap();
+        assert!(text.starts_with(PLUGIN_MARK));
+        assert!(!text.contains(PLUGIN_CONFIG), "the config spot is filled");
+        let v = plugin_config_in(&text);
+        // Spawned with no shell between, so the path is unquoted, and
+        // forward-slash like every command crag writes.
+        assert_eq!(v["exe"], "C:/Program Files/crag/crag.exe");
+        // Keyed by crag's moment, once each, so one module serves OpenCode
+        // 1.x's hooks and 2.x's alike.
+        assert_eq!(v["hooks"].as_object().unwrap().len(), 4);
+        for moment in ["prompt", "post-tool", "pre-tool", "reply"] {
+            assert_eq!(
+                v["hooks"][moment]["args"],
+                json!(["hook", moment, "--harness", "opencode"]),
+                "{moment}"
+            );
+        }
+
+        // Installing again changes nothing; a new binary path replaces it.
+        assert_eq!(install(Harness::OpenCode, &home, exe).unwrap().replaced, 0);
+        assert_eq!(
+            install(Harness::OpenCode, &home, "/bin/crag")
+                .unwrap()
+                .replaced,
+            1
+        );
+        assert_eq!(
+            plugin_config_in(&std::fs::read_to_string(&i.path).unwrap())["exe"],
+            "/bin/crag"
+        );
+
+        assert_eq!(uninstall(Harness::OpenCode, &home).unwrap(), 4);
+        assert!(!i.path.exists());
+        assert_eq!(uninstall(Harness::OpenCode, &home).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_plugin_crag_did_not_write_is_never_overwritten_or_removed() {
+        let home = tmphome("opencode-foreign");
+        let path = Harness::OpenCode.config_path(&home);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mine = "export const Mine = async () => ({})\n";
+        std::fs::write(&path, mine).unwrap();
+        assert!(install(Harness::OpenCode, &home, "/bin/crag").is_err());
+        assert_eq!(uninstall(Harness::OpenCode, &home).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn opencode_mcp_is_one_argv_list_and_keeps_the_users_other_keys() {
+        let home = tmphome("opencode-mcp");
+        let cfg = home.join(".config").join("opencode").join("opencode.json");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg,
+            json!({
+                "model": "desktop/qwen4",
+                "mcp": {
+                    "other": { "type": "remote", "url": "https://x" },
+                    // An entry another shape wrote: `args` must not survive.
+                    "crag": { "command": "/old/crag", "args": ["mcp"], "timeout": 9000 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        register_mcp(
+            Harness::OpenCode,
+            &home,
+            "/bin/crag",
+            "http://127.0.0.1:8786",
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(v["model"], "desktop/qwen4");
+        assert_eq!(v["mcp"]["other"]["url"], "https://x");
+        assert_eq!(
+            v["mcp"]["crag"],
+            json!({
+                "type": "local",
+                "command": ["/bin/crag", "mcp", "--url", "http://127.0.0.1:8786"],
+                "timeout": 9000
+            })
+        );
+        assert!(unregister_mcp(Harness::OpenCode, &home).unwrap());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert!(v["mcp"].get("crag").is_none());
+        assert_eq!(v["mcp"]["other"]["url"], "https://x");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn opencode_names_crags_tools_its_own_way_and_normalize_spells_them_as_everyone_else() {
+        let saved = normalize(
+            Harness::OpenCode,
+            &json!({ "session_id": "ses_1", "cwd": "/w", "tool_name": "crag_save",
+                     "tool_input": { "project": "crag", "headline": "h" },
+                     "tool_response": [{ "type": "text", "text": "Saved #12 in crag." }] }),
+        );
+        assert_eq!(saved.tool.as_deref(), Some("mcp__crag__save"));
+        assert_eq!(saved.project.as_deref(), Some("crag"));
+        assert!(saved.response.unwrap().contains("Saved #12 in crag."));
+        // Another server's tool whose name happens to start alike is not crag's.
+        for name in ["cragslist_find", "crag_dev_save", "crag_attach"] {
+            let other = normalize(Harness::OpenCode, &json!({ "tool_name": name }));
+            assert_eq!(other.tool.as_deref(), Some(name));
+        }
+        // Every other harness's spelling is left as it is.
+        let claude = normalize(Harness::ClaudeCode, &json!({ "tool_name": "crag_save" }));
+        assert_eq!(claude.tool.as_deref(), Some("crag_save"));
+    }
+
+    #[test]
+    fn opencode_payloads_carry_its_own_argument_names_and_its_patches_name_their_files() {
+        let edit = normalize(
+            Harness::OpenCode,
+            &json!({ "session_id": "ses_1", "cwd": "/w", "tool_name": "edit",
+                     "tool_input": { "filePath": "/w/src/a.rs", "oldString": "x", "newString": "y" },
+                     "tool_response": "Edit applied successfully." }),
+        );
+        assert_eq!(edit.touched, vec![PathBuf::from("/w/src/a.rs")]);
+        assert_eq!(
+            edit.call.as_ref().unwrap().subject.as_deref(),
+            Some("/w/src/a.rs")
+        );
+
+        let shell = normalize(
+            Harness::OpenCode,
+            &json!({ "tool_name": "bash", "tool_input": { "command": "cargo test" } }),
+        );
+        assert_eq!(shell.command.as_deref(), Some("cargo test"));
+
+        let patch = normalize(
+            Harness::OpenCode,
+            &json!({ "cwd": "/w", "tool_name": "apply_patch", "tool_input": { "patchText":
+                "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-x\n+y\n*** Add File: b.md\n+hi\n*** End Patch" } }),
+        );
+        assert_eq!(
+            patch.touched,
+            vec![
+                PathBuf::from("/w").join("src/a.rs"),
+                PathBuf::from("/w").join("b.md")
+            ]
+        );
+        assert_eq!(patch.command, None, "a patch is not a command line");
+
+        // 2.x: files ride as `path`, the shell is `shell`, the patch tool is
+        // `patch`.
+        let edit2 = normalize(
+            Harness::OpenCode,
+            &json!({ "cwd": "/w", "tool_name": "edit",
+                     "tool_input": { "path": "src/a.rs", "oldString": "x", "newString": "y" } }),
+        );
+        assert_eq!(edit2.touched, vec![PathBuf::from("/w").join("src/a.rs")]);
+        let shell2 = normalize(
+            Harness::OpenCode,
+            &json!({ "tool_name": "shell", "tool_input": { "command": "cargo test" } }),
+        );
+        assert_eq!(shell2.command.as_deref(), Some("cargo test"));
+        let patch2 = normalize(
+            Harness::OpenCode,
+            &json!({ "cwd": "/w", "tool_name": "patch", "tool_input": { "patchText":
+                "*** Begin Patch\n*** Delete File: old.md\n*** End Patch" } }),
+        );
+        assert_eq!(patch2.touched, vec![PathBuf::from("/w").join("old.md")]);
+        // A tool named `patch` elsewhere is not read as one.
+        let other = normalize(
+            Harness::Codex,
+            &json!({ "tool_name": "patch", "tool_input": { "command": "*** Add File: x" } }),
+        );
+        assert!(other.touched.is_empty());
+
+        let failed = normalize(
+            Harness::OpenCode,
+            &json!({ "tool_name": "bash", "tool_input": { "command": "false" }, "error": "exit 1" }),
+        );
+        assert_eq!(failed.failed, Some(true));
+        assert_eq!(failed.call.unwrap().ok, Some(false));
+
+        let reply = normalize(
+            Harness::OpenCode,
+            &json!({ "session_id": "ses_1", "cwd": "/w", "last_assistant_message": "done" }),
+        );
+        assert_eq!(reply.reply.as_deref(), Some("done"));
     }
 
     #[test]
@@ -3140,13 +3636,17 @@ inherit = "core"
             assert!(!h.config_path(&home).exists(), "connect writes nothing");
 
             install(h, &home, "/bin/crag").unwrap();
-            let written: Value =
-                serde_json::from_str(&std::fs::read_to_string(h.config_path(&home)).unwrap())
-                    .unwrap();
-            let body = &text[cfg.len()..];
-            let end = body.find("\n}\n").map(|i| i + 2).unwrap();
-            let printed: Value = serde_json::from_str(&body[..end]).unwrap();
-            assert_eq!(printed["hooks"], written["hooks"], "{}", h.name());
+            let written = std::fs::read_to_string(h.config_path(&home)).unwrap();
+            let body = &text[cfg.len() + 1..];
+            if let Shape::Plugin(_) = h.dialect().shape {
+                // A module is printed whole, byte for byte as written.
+                assert!(body.starts_with(&written), "{}", h.name());
+            } else {
+                let written: Value = serde_json::from_str(&written).unwrap();
+                let end = body.find("\n}\n").map(|i| i + 2).unwrap();
+                let printed: Value = serde_json::from_str(&body[..end]).unwrap();
+                assert_eq!(printed["hooks"], written["hooks"], "{}", h.name());
+            }
 
             if let Some(mcp) = h.mcp_config_path(&home) {
                 assert!(
