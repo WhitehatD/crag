@@ -515,6 +515,13 @@ pub fn serve(
     crate::telemetry::spawn(engine.db.clone());
     // A machine linked with `crag login` tells its account it is alive.
     crate::account::spawn(engine.db.clone());
+    // Messages recorded before crag kept who wrote them are given the
+    // author their harness's own records say, once, when the daemon starts:
+    // an update fills them in with no step anyone has to take.
+    {
+        let engine = engine.clone();
+        std::thread::spawn(move || settle_authors(&engine, &crate::home_dir()));
+    }
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         tokio::spawn(maintain(engine));
@@ -2523,6 +2530,32 @@ async fn observe(
     }
 }
 
+/// Give every message without an author the one its harness's records
+/// under `home` say ([`crag_core::observe::backfill`]): what the daemon does
+/// as it starts. A message stays without one only where those records hold
+/// nothing that says.
+pub(crate) fn settle_authors(app: &Engine, home: &std::path::Path) {
+    for h in crate::harness::Harness::ALL {
+        let (turns, _) = crate::harness::kept_turns(h, home);
+        if turns.is_empty() {
+            continue;
+        }
+        let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+        match crag_core::observe::backfill::authors(&conn, h.name(), &turns, true) {
+            Ok(b) if !b.given.is_empty() => {
+                let given: usize = b.given.values().sum();
+                eprintln!(
+                    "crag: {given} {} messages given the author its records say",
+                    h.name()
+                );
+                app.work.notify_one();
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("crag: reading who wrote {} messages: {e:#}", h.name()),
+        }
+    }
+}
+
 /// What a turn's end asks of `/authors`.
 #[derive(serde::Deserialize)]
 struct AuthorsIn {
@@ -3070,6 +3103,58 @@ refs: builds on #{mine}") }),
         )
         .await;
         assert_eq!(cites_mine["unshown"], serde_json::json!([]), "{cites_mine}");
+    }
+
+    #[tokio::test]
+    async fn a_daemon_starting_gives_earlier_messages_the_author_their_records_say() {
+        let Bed { app, db, .. } = bed("settle");
+        for text in [
+            "fix the recap",
+            "<task-notification>done</task-notification>",
+            "never written",
+        ] {
+            post(
+                &app,
+                "/observe",
+                serde_json::json!({"folder": "D:/w", "seen": "message", "text": text,
+                                   "harness": "claude-code", "session_id": "s1"}),
+            )
+            .await;
+        }
+        let home = std::env::temp_dir().join(format!("crag-settle-home-{}", std::process::id()));
+        let dir = home.join(".claude/projects/w");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = [
+            serde_json::json!({"type":"user","sessionId":"s1","promptId":"p1","timestamp":"2026-12-20T10:00:00Z",
+                               "origin":{"kind":"human"},"message":{"content":"fix the recap"}}),
+            serde_json::json!({"type":"user","sessionId":"s1","promptId":"p2","timestamp":"2026-12-20T10:01:00Z",
+                               "origin":{"kind":"task-notification"},
+                               "message":{"content":"<task-notification>done</task-notification>"}}),
+        ];
+        std::fs::write(
+            dir.join("s1.jsonl"),
+            lines.map(|l| l.to_string()).join("\n"),
+        )
+        .unwrap();
+        let engine = engine(db.clone(), None).unwrap();
+        settle_authors(&engine, &home);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let by: Vec<Option<String>> = conn
+            .prepare("SELECT said_by FROM observations WHERE seen = 'message' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            by,
+            vec![
+                Some("operator".to_string()),
+                Some("task-notification".to_string()),
+                None
+            ]
+        );
+        let _ = app;
     }
 
     #[tokio::test]
