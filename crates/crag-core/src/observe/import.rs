@@ -27,7 +27,14 @@ pub struct Imported {
 /// transcript already imported is imported again only if the caller asks:
 /// the stream has no notion of a duplicate, so [`imported_before`] is how a
 /// caller keeps it idempotent.
-pub fn transcript(conn: &Connection, path: &std::path::Path) -> Result<Imported> {
+///
+/// What a user line said, and who wrote it, is read by `record`: the
+/// harness's declaration of its transcripts ([`super::author::Record`]).
+pub fn transcript(
+    conn: &Connection,
+    path: &std::path::Path,
+    record: &super::author::Record,
+) -> Result<Imported> {
     let file = std::fs::File::open(path)?;
     let mut out = Imported::default();
     let mut calls: HashMap<String, (String, Option<String>, Value)> = HashMap::new();
@@ -43,24 +50,24 @@ pub fn transcript(conn: &Connection, path: &std::path::Path) -> Result<Imported>
         };
         let session = o["sessionId"].as_str().map(str::to_string);
         let content = &o["message"]["content"];
+        // Every user turn is kept, with who the transcript says wrote it: a
+        // harness's own turn is recorded as that harness's, never dropped or
+        // judged by its words.
+        for (_, prompt, said_by) in super::author::line_turns(&o, record) {
+            let obs = Observation {
+                said_by,
+                folder: cwd.into(),
+                project: None,
+                harness: Some("claude-code".into()),
+                session_id: session.clone(),
+                seen: Seen::Message,
+                tool: None,
+                subject: None,
+                text: prompt,
+            };
+            out.observations += usize::from(insert(&tx, &obs, at)?.is_some());
+        }
         match (o["type"].as_str(), content) {
-            // Every user turn is kept, with who the transcript says wrote
-            // it: a harness's own turn is recorded as that harness's, never
-            // dropped or judged by its words.
-            (Some("user"), Value::String(prompt)) => {
-                let obs = Observation {
-                    said_by: super::author::claude_code(&o),
-                    folder: cwd.into(),
-                    project: None,
-                    harness: Some("claude-code".into()),
-                    session_id: session,
-                    seen: Seen::Message,
-                    tool: None,
-                    subject: None,
-                    text: prompt.clone(),
-                };
-                out.observations += usize::from(insert(&tx, &obs, at)?.is_some());
-            }
             (Some("assistant"), Value::Array(blocks)) => {
                 for b in blocks.iter().filter(|b| b["type"] == "tool_use") {
                     let (Some(id), Some(name)) = (b["id"].as_str(), b["name"].as_str()) else {
@@ -165,6 +172,33 @@ fn strip_line_numbers(text: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A user line's text and author, the way Claude Code writes them.
+    const USER_LINES: crate::observe::author::Record = {
+        use crate::observe::author::{Record, Said, Session, Shape, Text};
+        Record {
+            kept_in: &[],
+            path_at: &[],
+            turn_at: &[],
+            session: Session::EachLine("sessionId"),
+            timestamp_at: "timestamp",
+            shapes: &[Shape {
+                when: &[("type", "user")],
+                turn_at: Some("promptId"),
+                text: Text::Blocks {
+                    at: "message.content",
+                    kind_at: "type",
+                    kind: "text",
+                    text_at: "text",
+                },
+                said: Said {
+                    flags: &[],
+                    kind_at: "origin.kind",
+                    person: "human",
+                },
+            }],
+        }
+    };
+
     #[test]
     fn a_transcript_becomes_prompts_and_tool_results_at_their_own_times() {
         let conn = Connection::open_in_memory().unwrap();
@@ -174,15 +208,23 @@ mod tests {
         let path = dir.join("s.jsonl");
         let lines = [
             serde_json::json!({"type":"user","timestamp":"2026-10-01T10:00:00Z","cwd":"D:/w/crag","sessionId":"s",
-                "message":{"content":"what port does it use"}}),
+                "origin":{"kind":"human"},"message":{"content":"what port does it use"}}),
             serde_json::json!({"type":"assistant","timestamp":"2026-10-01T10:00:01Z","cwd":"D:/w/crag","sessionId":"s",
                 "message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"D:/w/crag/a.rs"}}]}}),
             serde_json::json!({"type":"user","timestamp":"2026-10-01T10:00:02Z","cwd":"D:/w/crag","sessionId":"s",
                 "message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"     1\tconst PORT: u16 = 8786;"}]}}),
         ];
         std::fs::write(&path, lines.map(|l| l.to_string()).join("\n")).unwrap();
-        let got = transcript(&conn, &path).unwrap();
+        let got = transcript(&conn, &path, &USER_LINES).unwrap();
         assert_eq!(got.observations, 2);
+        let said_by: Option<String> = conn
+            .query_row(
+                "SELECT said_by FROM observations WHERE seen = 'message'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(said_by.as_deref(), Some(crate::observe::OPERATOR));
         assert!(imported_before(&conn, "s").unwrap());
         let (at, text): (String, String) = conn
             .query_row(

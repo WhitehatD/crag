@@ -276,32 +276,97 @@ pub enum Author {
     /// The hook is only ever given what a person typed: the harness, or
     /// crag's own integration in it, passes nothing else on.
     Typed,
-    /// The harness's transcript records each turn's author. The hook's
-    /// payload names the transcript (`path_at`) and the turn (`turn_at`);
-    /// the turn is read there, in the harness's own format.
-    Transcript {
-        path_at: &'static [&'static str],
-        turn_at: &'static [&'static str],
-        format: TranscriptFormat,
-        /// Where the harness keeps its transcripts, home-relative, each
-        /// searched below for `*.jsonl`: what `crag authors` reads to give
-        /// messages recorded before authors were.
-        kept_in: &'static [&'static str],
-    },
+    /// The harness's transcripts record each turn's author, as declared.
+    Recorded(crag_core::observe::author::Record),
 }
 
-/// A transcript format whose turns record their author.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TranscriptFormat {
-    /// Claude Code's JSONL: a user turn carries `promptId`, and
-    /// `origin.kind` says who wrote it (`human` for a person), with
-    /// `isMeta` and `isCompactSummary` on turns Claude Code inserts.
-    ClaudeCode,
-    /// Codex's rollout JSONL: a user message carries its `turn_id`, and
-    /// each content item a `provenance.type` (`user` for a person,
-    /// `harness`, `agents_md`).
-    Codex,
-}
+/// How Claude Code records who wrote a prompt, as its transcripts were seen
+/// to (2.1.x, `~/.claude/projects/<project>/<session>.jsonl`). The prompt
+/// hook's `prompt_id` is the `promptId` Claude Code stamps on the turn's
+/// user line, written before the hook runs. A user line's `origin.kind` is
+/// `human` for a person and the harness's own kind otherwise
+/// (`task-notification`, `peer`, ...); `isCompactSummary` and `isMeta` mark
+/// lines Claude Code inserts. A prompt typed while the agent works is first
+/// written as a `queued_command` attachment, with its own `origin`, before
+/// it has a turn.
+pub const CLAUDE_CODE_RECORD: crag_core::observe::author::Record = {
+    use crag_core::observe::author::{Record, Said, Session, Shape, Text};
+    Record {
+        kept_in: &[".claude/projects"],
+        path_at: &["transcript_path"],
+        turn_at: &["prompt_id"],
+        session: Session::EachLine("sessionId"),
+        timestamp_at: "timestamp",
+        shapes: &[
+            Shape {
+                when: &[("type", "user")],
+                turn_at: Some("promptId"),
+                text: Text::Blocks {
+                    at: "message.content",
+                    kind_at: "type",
+                    kind: "text",
+                    text_at: "text",
+                },
+                said: Said {
+                    flags: &[("isCompactSummary", "compact-summary"), ("isMeta", "meta")],
+                    kind_at: "origin.kind",
+                    person: "human",
+                },
+            },
+            Shape {
+                when: &[
+                    ("type", "attachment"),
+                    ("attachment.type", "queued_command"),
+                ],
+                turn_at: None,
+                text: Text::Field("attachment.prompt"),
+                said: Said {
+                    flags: &[],
+                    kind_at: "attachment.origin.kind",
+                    person: "human",
+                },
+            },
+        ],
+    }
+};
+
+/// How Codex records who wrote a prompt, as its rollouts were seen to
+/// (`~/.codex/sessions/<y>/<m>/<d>/rollout-*.jsonl`). The session is the
+/// first `session_meta` line's id. A user message is a `response_item` of
+/// role `user` carrying its `turn_id`, and each content item a
+/// `provenance.type` in the metadata element of the same index: `user` for
+/// a person, `harness` or `agents_md` for what Codex adds.
+pub const CODEX_RECORD: crag_core::observe::author::Record = {
+    use crag_core::observe::author::{Record, Said, Session, Shape, Text};
+    Record {
+        kept_in: &[".codex/sessions", ".codex/archived_sessions"],
+        path_at: &["transcript_path"],
+        turn_at: &["turn_id"],
+        session: Session::FirstLine {
+            when: &[("type", "session_meta")],
+            at: "payload.id",
+        },
+        timestamp_at: "timestamp",
+        shapes: &[Shape {
+            when: &[
+                ("type", "response_item"),
+                ("payload.type", "message"),
+                ("payload.role", "user"),
+            ],
+            turn_at: Some("payload.internal_chat_message_metadata_passthrough.turn_id"),
+            text: Text::Items {
+                at: "payload.content",
+                text_at: "text",
+                meta_at: "payload.internal_chat_message_metadata_passthrough.content_item_metadata",
+            },
+            said: Said {
+                flags: &[],
+                kind_at: "provenance.type",
+                person: "user",
+            },
+        }],
+    }
+};
 
 /// Which product.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,12 +456,7 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
-                author: Author::Transcript {
-                    path_at: &["transcript_path"],
-                    turn_at: &["prompt_id"],
-                    format: TranscriptFormat::ClaudeCode,
-                    kept_in: &[".claude/projects"],
-                },
+                author: Author::Recorded(CLAUDE_CODE_RECORD),
             },
             Harness::Codex => Dialect {
                 name: "codex",
@@ -465,12 +525,7 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
-                author: Author::Transcript {
-                    path_at: &["transcript_path"],
-                    turn_at: &["turn_id"],
-                    format: TranscriptFormat::Codex,
-                    kept_in: &[".codex/sessions", ".codex/archived_sessions"],
-                },
+                author: Author::Recorded(CODEX_RECORD),
             },
             Harness::Cursor => Dialect {
                 name: "cursor",
@@ -1364,23 +1419,13 @@ pub fn normalize_with(
 /// ([`Dialect::author`]). `None` for a payload with no prompt, a harness
 /// that records no author, or a turn its transcript does not hold.
 pub fn said_by(harness: Harness, v: &Value, prompt: &str) -> Option<String> {
-    use crag_core::observe::{author, OPERATOR};
     match harness.dialect().author {
         Author::Unrecorded => None,
-        Author::Typed => Some(OPERATOR.to_string()),
-        Author::Transcript {
-            path_at,
-            turn_at,
-            format,
-            ..
-        } => {
-            let path = first(v, path_at).filter(|p| !p.is_empty())?;
-            let turn = first(v, turn_at).filter(|t| !t.is_empty())?;
-            let path = Path::new(&path);
-            match format {
-                TranscriptFormat::ClaudeCode => author::claude_code_turn(path, &turn, prompt),
-                TranscriptFormat::Codex => author::codex_turn(path, &turn, prompt),
-            }
+        Author::Typed => Some(crag_core::observe::OPERATOR.to_string()),
+        Author::Recorded(record) => {
+            let path = first(v, record.path_at).filter(|p| !p.is_empty())?;
+            let turn = first(v, record.turn_at).filter(|t| !t.is_empty())?;
+            crag_core::observe::author::turn_author(Path::new(&path), &record, &turn, prompt)
         }
     }
 }
@@ -4025,23 +4070,16 @@ inherit = "core"
 /// ([`Author::Transcript`]'s `kept_in`), and how many files they came from.
 /// Empty for a harness that keeps none crag can read.
 pub fn kept_turns(harness: Harness, home: &Path) -> (Vec<crag_core::observe::author::Turn>, usize) {
-    use crag_core::observe::author;
-    let Author::Transcript {
-        format, kept_in, ..
-    } = harness.dialect().author
-    else {
+    let Author::Recorded(record) = harness.dialect().author else {
         return (Vec::new(), 0);
     };
     let mut files = Vec::new();
-    for dir in kept_in {
+    for dir in record.kept_in {
         jsonl_below(&join_rel(home, dir), &mut files);
     }
     let turns = files
         .iter()
-        .flat_map(|f| match format {
-            TranscriptFormat::ClaudeCode => author::claude_code_turns(f),
-            TranscriptFormat::Codex => author::codex_turns(f),
-        })
+        .flat_map(|f| crag_core::observe::author::turns(f, &record))
         .collect();
     (turns, files.len())
 }
@@ -4058,5 +4096,26 @@ fn jsonl_below(dir: &Path, out: &mut Vec<PathBuf>) {
         } else if path.extension().is_some_and(|x| x == "jsonl") {
             out.push(path);
         }
+    }
+}
+
+/// Writes the live lookup's author for every user turn of the transcripts in
+/// `CRAG_AUTHOR_TRANSCRIPT` (Claude Code) and `CRAG_AUTHOR_ROLLOUT` (Codex)
+/// to `CRAG_AUTHOR_OUT`, read by their declared records: what two builds
+/// are compared by. Run by hand with `--ignored`.
+#[cfg(test)]
+mod declared_records_on_real_transcripts {
+    #[test]
+    #[ignore]
+    fn dump() {
+        use crag_core::observe::author::dump;
+        let mut out = String::new();
+        if let Ok(p) = std::env::var("CRAG_AUTHOR_TRANSCRIPT") {
+            out += &dump(std::path::Path::new(&p), &super::CLAUDE_CODE_RECORD, "cc");
+        }
+        if let Ok(p) = std::env::var("CRAG_AUTHOR_ROLLOUT") {
+            out += &dump(std::path::Path::new(&p), &super::CODEX_RECORD, "codex");
+        }
+        std::fs::write(std::env::var("CRAG_AUTHOR_OUT").unwrap(), out).unwrap();
     }
 }

@@ -6,219 +6,277 @@
 //! author out of them. It reads the field the harness wrote beside the turn,
 //! and where there is none it records none
 //! ([`super::Observation::said_by`]).
+//!
+//! What a harness writes is declared, not coded: a [`Record`] says where its
+//! transcripts are, which of their lines are user turns ([`Shape`]), where a
+//! turn's id, text and author are in such a line, and which author value
+//! means a person. One reader serves every harness, for a live prompt
+//! ([`turn_author`]) and for messages recorded before ([`turns`]).
 
 use super::OPERATOR;
 use serde_json::Value;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// How much of the end of a transcript is read for the turn just written:
-/// the newest turns are at the end, and a hook runs as its turn is written.
-const TAIL_BYTES: u64 = 8 * 1024 * 1024;
+/// A dotted path into a JSON value: `origin.kind`, `payload.content`.
+pub type At = &'static str;
 
-/// The author of one Claude Code transcript entry: [`OPERATOR`] for a turn
-/// whose `origin.kind` is `human`, `compact-summary` and `meta` for the
-/// turns Claude Code inserts, else the origin's own kind
-/// (`task-notification`, `peer`, ...). `None` for an entry that records
-/// none.
-pub fn claude_code(entry: &Value) -> Option<String> {
-    if entry["isCompactSummary"].as_bool() == Some(true) {
-        return Some("compact-summary".into());
-    }
-    if entry["isMeta"].as_bool() == Some(true) {
-        return Some("meta".into());
-    }
-    match entry["origin"]["kind"].as_str()? {
-        "human" => Some(OPERATOR.into()),
-        kind if !kind.is_empty() => Some(kind.into()),
-        _ => None,
-    }
+/// How a harness records its conversation, so who wrote each turn can be
+/// read from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Record {
+    /// Where the harness keeps its transcripts, home-relative, each searched
+    /// below for `*.jsonl` files of one JSON value per line.
+    pub kept_in: &'static [&'static str],
+    /// The prompt hook's payload fields naming the transcript being written.
+    pub path_at: &'static [&'static str],
+    /// The prompt hook's payload fields naming the turn being written.
+    pub turn_at: &'static [&'static str],
+    /// Which session a transcript's turns belong to.
+    pub session: Session,
+    /// Where a line says when it was written.
+    pub timestamp_at: At,
+    /// The kinds of line that hold a user turn.
+    pub shapes: &'static [Shape],
 }
 
-/// A prompt Claude Code queued because it arrived while the agent was
-/// working: an `attachment` entry of type `queued_command`, whose own
-/// `origin` says who wrote it. `None` for any other entry.
-fn queued(entry: &Value) -> Option<&Value> {
-    let a = &entry["attachment"];
-    (entry["type"] == "attachment" && a["type"] == "queued_command" && a["prompt"].is_string())
-        .then_some(a)
+/// Where a transcript names its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Session {
+    /// On every line, at this path.
+    EachLine(At),
+    /// Once, on the first line matching `when`, at `at`.
+    FirstLine {
+        when: &'static [(At, &'static str)],
+        at: At,
+    },
 }
 
-/// The text of a Claude Code user entry: its string content, or its text
-/// blocks joined by newlines.
-pub fn claude_code_text(entry: &Value) -> Option<String> {
-    match &entry["message"]["content"] {
-        Value::String(s) => Some(s.clone()),
-        Value::Array(blocks) => {
-            let texts: Vec<&str> = blocks
-                .iter()
-                .filter(|b| b["type"] == "text")
-                .filter_map(|b| b["text"].as_str())
-                .collect();
-            (!texts.is_empty()).then(|| texts.join("\n"))
-        }
-        _ => None,
-    }
+/// One kind of transcript line that holds a user turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    /// The line is this kind when each path holds exactly that string.
+    pub when: &'static [(At, &'static str)],
+    /// Where the line names its turn, matched to the hook's `turn_at`.
+    /// `None` for a line written before its turn has an id (a prompt queued
+    /// while the agent works): such a line is found by its text.
+    pub turn_at: Option<At>,
+    pub text: Text,
+    pub said: Said,
 }
 
-/// The author of a Codex content item: [`OPERATOR`] for provenance `user`,
-/// else the provenance's own type (`harness`, `agents_md`).
-pub fn codex_provenance(kind: &str) -> Option<String> {
-    match kind {
-        "user" => Some(OPERATOR.into()),
-        "" => None,
-        other => Some(other.into()),
-    }
+/// Where a user line keeps what was said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Text {
+    /// A string at this path.
+    Field(At),
+    /// At `at`, a string, or an array whose blocks with `kind_at` equal to
+    /// `kind` carry text at `text_at`, joined by newlines.
+    Blocks {
+        at: At,
+        kind_at: At,
+        kind: &'static str,
+        text_at: At,
+    },
+    /// At `at`, an array of items each said on its own: the item's text at
+    /// `text_at`, and its author read ([`Said::kind_at`]) in the element of
+    /// the same index of the array at `meta_at`.
+    Items { at: At, text_at: At, meta_at: At },
 }
 
-/// Who wrote the prompt `prompt` of Claude Code turn `prompt_id`, read from
-/// the end of the transcript at `path`.
-///
-/// The user entries carrying that `promptId` are the candidates. The one
-/// whose text is the prompt decides; with none whose text is, the
-/// candidates decide only when they all record the same author. `None`
-/// when the transcript cannot be read, holds no such turn, or does not say.
-pub fn claude_code_turn(path: &Path, prompt_id: &str, prompt: &str) -> Option<String> {
-    let entries = tail_lines(path)?;
-    let candidates: Vec<(String, Option<String>)> = entries
-        .iter()
-        .filter(|e| e["type"] == "user" && e["promptId"].as_str() == Some(prompt_id))
-        .filter_map(|e| Some((claude_code_text(e)?, claude_code(e))))
-        .collect();
-    if !candidates.is_empty() {
-        return decide(candidates.into_iter(), prompt);
-    }
-    // A prompt queued while the agent worked has no turn under its id yet:
-    // the newest queued entry with its exact text is the one.
-    let newest = entries
-        .iter()
-        .rev()
-        .filter_map(queued)
-        .find(|a| a["prompt"].as_str().map(str::trim) == Some(prompt.trim()))?;
-    claude_code(newest)
+/// Where a user line says who wrote it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Said {
+    /// A line where this path is `true` was written by the harness, and is
+    /// recorded under this name. Checked first, in order.
+    pub flags: &'static [(At, &'static str)],
+    /// Where the author's kind is: `person` is a person, recorded as
+    /// [`OPERATOR`]; any other kind is recorded as the harness wrote it.
+    pub kind_at: At,
+    pub person: &'static str,
 }
 
-/// Who wrote the prompt `prompt` of Codex turn `turn_id`, read from the end
-/// of the rollout at `path`: the content items of that turn's user messages
-/// are the candidates, each with its own provenance, decided as in
-/// [`claude_code_turn`].
-pub fn codex_turn(path: &Path, turn_id: &str, prompt: &str) -> Option<String> {
-    let mut items: Vec<(String, Option<String>)> = Vec::new();
-    for entry in tail_lines(path)? {
-        let p = &entry["payload"];
-        if entry["type"] != "response_item" || p["type"] != "message" || p["role"] != "user" {
-            continue;
-        }
-        let meta = &p["internal_chat_message_metadata_passthrough"];
-        if meta["turn_id"].as_str() != Some(turn_id) {
-            continue;
-        }
-        let provenance = meta["content_item_metadata"].as_array();
-        for (i, item) in p["content"].as_array().into_iter().flatten().enumerate() {
-            let Some(text) = item["text"].as_str() else {
-                continue;
-            };
-            let author = provenance
-                .and_then(|m| m.get(i))
-                .and_then(|m| m["provenance"]["type"].as_str())
-                .and_then(codex_provenance);
-            items.push((text.to_string(), author));
-        }
-    }
-    decide(items.into_iter(), prompt)
-}
-
-/// One user turn of a transcript: its session, what it said, when, and who
-/// the transcript records as saying it.
+/// One user turn of a transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turn {
     pub session: String,
+    /// Its turn id, for a shape that has one.
+    pub turn: Option<String>,
     pub text: String,
     pub at: Option<String>,
     pub said_by: Option<String>,
 }
 
-/// Every user turn of a Claude Code transcript.
-pub fn claude_code_turns(path: &Path) -> Vec<Turn> {
-    lines(path)
-        .into_iter()
-        .filter_map(|e| {
-            let session = e["sessionId"].as_str()?.to_string();
-            let at = e["timestamp"].as_str().map(str::to_string);
-            if let Some(a) = queued(&e) {
-                return Some(Turn {
-                    session,
-                    text: a["prompt"].as_str()?.to_string(),
-                    at,
-                    said_by: claude_code(a),
-                });
-            }
-            (e["type"] == "user").then_some(())?;
-            Some(Turn {
-                session,
-                text: claude_code_text(&e)?,
-                at,
-                said_by: claude_code(&e),
-            })
-        })
-        .collect()
+/// How much of the end of a transcript is read for the turn just written:
+/// the newest turns are at the end, and a hook runs as its turn is written.
+const TAIL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The value at dotted path `at` in `v`, `Null` where there is none.
+fn get<'a>(v: &'a Value, at: &str) -> &'a Value {
+    at.split('.').fold(v, |v, key| &v[key])
 }
 
-/// Every user content item of a Codex rollout, each with its own
-/// provenance. The session is the rollout's `session_meta` id.
-pub fn codex_turns(path: &Path) -> Vec<Turn> {
-    let all = lines(path);
-    let Some(session) = all
+/// Whether every path of `when` holds exactly its string in `line`.
+fn matches(line: &Value, when: &[(At, &str)]) -> bool {
+    when.iter()
+        .all(|(at, want)| get(line, at).as_str() == Some(*want))
+}
+
+/// Who wrote what `said` reads in `v`: a flag's name, a person, or the kind
+/// as recorded. `None` where `v` records none.
+fn author(v: &Value, said: &Said) -> Option<String> {
+    if let Some((_, name)) = said
+        .flags
         .iter()
-        .find(|e| e["type"] == "session_meta")
-        .and_then(|e| e["payload"]["id"].as_str())
-        .map(str::to_string)
-    else {
+        .find(|(at, _)| get(v, at).as_bool() == Some(true))
+    {
+        return Some((*name).to_string());
+    }
+    match get(v, said.kind_at).as_str()? {
+        "" => None,
+        kind if kind == said.person => Some(OPERATOR.to_string()),
+        kind => Some(kind.to_string()),
+    }
+}
+
+/// One user turn as a line holds it: its id, text and author.
+pub type LineTurn = (Option<String>, String, Option<String>);
+
+/// The user turns `line` holds by `record`'s first shape it matches, each
+/// as its turn id, text and author. Empty for a line that is no user turn.
+pub fn line_turns(line: &Value, record: &Record) -> Vec<LineTurn> {
+    let Some(shape) = record.shapes.iter().find(|s| matches(line, s.when)) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for e in &all {
-        let p = &e["payload"];
-        if e["type"] != "response_item" || p["type"] != "message" || p["role"] != "user" {
-            continue;
-        }
-        let provenance =
-            p["internal_chat_message_metadata_passthrough"]["content_item_metadata"].as_array();
-        for (i, item) in p["content"].as_array().into_iter().flatten().enumerate() {
-            let Some(text) = item["text"].as_str() else {
-                continue;
+    let turn = shape
+        .turn_at
+        .and_then(|at| get(line, at).as_str())
+        .map(str::to_string);
+    match shape.text {
+        Text::Field(at) => get(line, at)
+            .as_str()
+            .map(|t| vec![(turn, t.to_string(), author(line, &shape.said))])
+            .unwrap_or_default(),
+        Text::Blocks {
+            at,
+            kind_at,
+            kind,
+            text_at,
+        } => {
+            let text = match get(line, at) {
+                Value::String(s) => Some(s.clone()),
+                Value::Array(blocks) => {
+                    let texts: Vec<&str> = blocks
+                        .iter()
+                        .filter(|b| get(b, kind_at).as_str() == Some(kind))
+                        .filter_map(|b| get(b, text_at).as_str())
+                        .collect();
+                    (!texts.is_empty()).then(|| texts.join("\n"))
+                }
+                _ => None,
             };
+            text.map(|t| vec![(turn, t, author(line, &shape.said))])
+                .unwrap_or_default()
+        }
+        Text::Items {
+            at,
+            text_at,
+            meta_at,
+        } => {
+            let meta = get(line, meta_at);
+            get(line, at)
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(i, item)| {
+                    let text = get(item, text_at).as_str()?;
+                    Some((
+                        turn.clone(),
+                        text.to_string(),
+                        author(&meta[i], &shape.said),
+                    ))
+                })
+                .collect()
+        }
+    }
+}
+
+/// Every user turn of the transcript at `path`, read by `record`. Turns of
+/// a session the transcript does not name are left out.
+pub fn turns(path: &Path, record: &Record) -> Vec<Turn> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let lines: Vec<Value> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    let file_session = match record.session {
+        Session::EachLine(_) => None,
+        Session::FirstLine { when, at } => match lines
+            .iter()
+            .find(|l| matches(l, when))
+            .and_then(|l| get(l, at).as_str())
+        {
+            Some(s) => Some(s.to_string()),
+            None => return Vec::new(),
+        },
+    };
+    let mut out = Vec::new();
+    for line in &lines {
+        let session = match (record.session, &file_session) {
+            (_, Some(s)) => s.clone(),
+            (Session::EachLine(at), None) => match get(line, at).as_str() {
+                Some(s) => s.to_string(),
+                None => continue,
+            },
+            (Session::FirstLine { .. }, None) => continue,
+        };
+        for (turn, text, said_by) in line_turns(line, record) {
             out.push(Turn {
                 session: session.clone(),
-                text: text.to_string(),
-                at: e["timestamp"].as_str().map(str::to_string),
-                said_by: provenance
-                    .and_then(|m| m.get(i))
-                    .and_then(|m| m["provenance"]["type"].as_str())
-                    .and_then(codex_provenance),
+                turn,
+                text,
+                at: get(line, record.timestamp_at).as_str().map(str::to_string),
+                said_by,
             });
         }
     }
     out
 }
 
-/// Every JSON line of `path`, oldest first.
-fn lines(path: &Path) -> Vec<Value> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    text.lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .collect()
+/// Who wrote the prompt `prompt` of turn `turn_id`, read by `record` from
+/// the end of the transcript at `path`.
+///
+/// The user turns with that id are the candidates: the one whose text is the
+/// prompt decides, and with none whose text is, they decide only when they
+/// all record the same author. With no turn of that id, the newest turn
+/// written without an id (a prompt queued while the agent worked) whose text
+/// is the prompt decides. `None` when the transcript cannot be read, holds no
+/// such turn, or does not say.
+pub fn turn_author(path: &Path, record: &Record, turn_id: &str, prompt: &str) -> Option<String> {
+    let all: Vec<LineTurn> = tail_lines(path)?
+        .iter()
+        .flat_map(|l| line_turns(l, record))
+        .collect();
+    let candidates: Vec<(String, Option<String>)> = all
+        .iter()
+        .filter(|(turn, _, _)| turn.as_deref() == Some(turn_id))
+        .map(|(_, text, by)| (text.clone(), by.clone()))
+        .collect();
+    if !candidates.is_empty() {
+        return decide(&candidates, prompt);
+    }
+    all.iter()
+        .rev()
+        .find(|(turn, text, _)| turn.is_none() && text.trim() == prompt.trim())
+        .and_then(|(_, _, by)| by.clone())
 }
 
 /// The author of the candidate whose text is `prompt`; else the author
 /// every candidate records, when they all record the same one.
-fn decide(
-    candidates: impl Iterator<Item = (String, Option<String>)>,
-    prompt: &str,
-) -> Option<String> {
-    let candidates: Vec<(String, Option<String>)> = candidates.collect();
+fn decide(candidates: &[(String, Option<String>)], prompt: &str) -> Option<String> {
     let prompt = prompt.trim();
     if let Some((_, author)) = candidates.iter().find(|(t, _)| t.trim() == prompt) {
         return author.clone();
@@ -252,10 +310,88 @@ fn tail_lines(path: &Path) -> Option<Vec<Value>> {
     )
 }
 
+/// Every user turn of the transcript at `path` with the author the live
+/// lookup gives it, one per line (`tag`, turn id, author, text opening): a
+/// record two builds are compared by.
+pub fn dump(path: &Path, record: &Record, tag: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for line in tail_lines(path).unwrap_or_default() {
+        for (turn, text, _) in line_turns(&line, record) {
+            let id = turn.as_deref().unwrap_or("-");
+            let by = turn_author(path, record, id, &text);
+            let opening: String = text.chars().take(80).collect();
+            writeln!(out, "{tag}\t{id}\t{by:?}\t{opening:?}").unwrap();
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A harness of no real product's shape: lines `{kind, sid, id, said,
+    /// by}`, a person's turns `by: "me"`, inserted ones flagged `inserted`.
+    const PLAIN: Record = Record {
+        kept_in: &[],
+        path_at: &[],
+        turn_at: &[],
+        session: Session::EachLine("sid"),
+        timestamp_at: "at",
+        shapes: &[
+            Shape {
+                when: &[("kind", "turn")],
+                turn_at: Some("id"),
+                text: Text::Blocks {
+                    at: "said",
+                    kind_at: "type",
+                    kind: "text",
+                    text_at: "text",
+                },
+                said: Said {
+                    flags: &[("inserted", "inserted")],
+                    kind_at: "by",
+                    person: "me",
+                },
+            },
+            Shape {
+                when: &[("kind", "queued")],
+                turn_at: None,
+                text: Text::Field("said"),
+                said: Said {
+                    flags: &[],
+                    kind_at: "by",
+                    person: "me",
+                },
+            },
+        ],
+    };
+
+    /// One line per message, each item said on its own, the session named
+    /// once.
+    const ITEMS: Record = Record {
+        session: Session::FirstLine {
+            when: &[("kind", "meta")],
+            at: "sid",
+        },
+        shapes: &[Shape {
+            when: &[("kind", "turn")],
+            turn_at: Some("id"),
+            text: Text::Items {
+                at: "items",
+                text_at: "text",
+                meta_at: "meta",
+            },
+            said: Said {
+                flags: &[],
+                kind_at: "from",
+                person: "me",
+            },
+        }],
+        ..PLAIN
+    };
 
     fn file(name: &str, lines: &[Value]) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("crag-author-{name}-{}", std::process::id()));
@@ -267,168 +403,110 @@ mod tests {
     }
 
     #[test]
-    fn a_claude_code_turn_is_the_operators_only_when_it_records_a_human() {
+    fn a_turn_is_a_persons_only_when_its_declared_author_field_says_so() {
         let path = file(
-            "cc",
+            "plain",
             &[
-                json!({"type":"user","promptId":"p1","origin":{"kind":"human"},
-                       "message":{"content":"fix the recap"}}),
-                json!({"type":"user","promptId":"p2","origin":{"kind":"task-notification"},
-                       "message":{"content":"<task-notification>done</task-notification>"}}),
-                json!({"type":"user","promptId":"p3","message":{"content":"no origin recorded"}}),
-                json!({"type":"user","promptId":"p4","isCompactSummary":true,
-                       "message":{"content":"This session is being continued"}}),
-                json!({"type":"user","promptId":"p5","origin":{"kind":"human"},
-                       "message":{"content":[{"type":"text","text":"look"},{"type":"image"}]}}),
+                json!({"kind":"turn","sid":"s","id":"1","said":"fix it","by":"me"}),
+                json!({"kind":"turn","sid":"s","id":"2","said":"done","by":"subagent"}),
+                json!({"kind":"turn","sid":"s","id":"3","said":"x"}),
+                json!({"kind":"turn","sid":"s","id":"4","said":"summary","by":"me","inserted":true}),
+                json!({"kind":"turn","sid":"s","id":"5",
+                       "said":[{"type":"text","text":"look"},{"type":"image"}],"by":"me"}),
+                json!({"kind":"reply","sid":"s","id":"6","said":"not a user turn","by":"me"}),
             ],
         );
-        assert_eq!(
-            claude_code_turn(&path, "p1", "fix the recap").as_deref(),
-            Some(OPERATOR)
-        );
-        assert_eq!(
-            claude_code_turn(&path, "p2", "<task-notification>done</task-notification>").as_deref(),
-            Some("task-notification")
-        );
-        assert_eq!(claude_code_turn(&path, "p3", "no origin recorded"), None);
-        assert_eq!(
-            claude_code_turn(&path, "p4", "x").as_deref(),
-            Some("compact-summary")
-        );
-        assert_eq!(
-            claude_code_turn(&path, "p5", "look").as_deref(),
-            Some(OPERATOR)
-        );
-        assert_eq!(claude_code_turn(&path, "missing", "x"), None);
+        let by = |id: &str, text: &str| turn_author(&path, &PLAIN, id, text);
+        assert_eq!(by("1", "fix it").as_deref(), Some(OPERATOR));
+        assert_eq!(by("2", "done").as_deref(), Some("subagent"));
+        assert_eq!(by("3", "x"), None);
+        assert_eq!(by("4", "summary").as_deref(), Some("inserted"));
+        assert_eq!(by("5", "look").as_deref(), Some(OPERATOR));
+        assert_eq!(by("6", "not a user turn"), None);
+        assert_eq!(by("9", "missing"), None);
     }
 
     #[test]
-    fn a_prompt_queued_while_the_agent_worked_is_read_from_its_queued_entry() {
+    fn two_turns_under_one_id_are_told_apart_by_their_text_or_not_at_all() {
+        let path = file(
+            "two",
+            &[
+                json!({"kind":"turn","sid":"s","id":"p","said":"typed","by":"me"}),
+                json!({"kind":"turn","sid":"s","id":"p","said":"notice","by":"task"}),
+            ],
+        );
+        assert_eq!(
+            turn_author(&path, &PLAIN, "p", "typed").as_deref(),
+            Some(OPERATOR)
+        );
+        assert_eq!(
+            turn_author(&path, &PLAIN, "p", "notice").as_deref(),
+            Some("task")
+        );
+        assert_eq!(turn_author(&path, &PLAIN, "p", "neither"), None);
+    }
+
+    #[test]
+    fn a_turn_written_before_it_has_an_id_is_found_by_its_text_newest_first() {
         let path = file(
             "queued",
             &[
-                json!({"type":"attachment","sessionId":"s","timestamp":"2026-11-25T21:58:23Z",
-                       "attachment":{"type":"queued_command","prompt":"also this",
-                                     "origin":{"kind":"human"}}}),
-                json!({"type":"attachment","sessionId":"s",
-                       "attachment":{"type":"queued_command","prompt":"<task-notification>x</task-notification>",
-                                     "origin":{"kind":"task-notification"}}}),
+                json!({"kind":"queued","sid":"s","said":"also this","by":"task"}),
+                json!({"kind":"queued","sid":"s","said":"also this","by":"me"}),
             ],
         );
         assert_eq!(
-            claude_code_turn(&path, "p9", "also this").as_deref(),
+            turn_author(&path, &PLAIN, "p", "also this").as_deref(),
             Some(OPERATOR)
         );
-        assert_eq!(
-            claude_code_turn(&path, "p9", "<task-notification>x</task-notification>").as_deref(),
-            Some("task-notification")
-        );
-        assert_eq!(claude_code_turn(&path, "p9", "not queued"), None);
-        let turns = claude_code_turns(&path);
-        assert_eq!(turns.len(), 2);
-        assert_eq!(turns[0].said_by.as_deref(), Some(OPERATOR));
+        assert_eq!(turn_author(&path, &PLAIN, "p", "not queued"), None);
     }
 
     #[test]
-    fn two_turns_under_one_prompt_id_are_told_apart_by_their_text_or_not_at_all() {
+    fn items_of_one_message_each_carry_their_own_author() {
         let path = file(
-            "cc2",
+            "items",
             &[
-                json!({"type":"user","promptId":"p","origin":{"kind":"human"},
-                       "message":{"content":"typed"}}),
-                json!({"type":"user","promptId":"p","origin":{"kind":"task-notification"},
-                       "message":{"content":"notice"}}),
+                json!({"kind":"meta","sid":"s9"}),
+                json!({"kind":"turn","id":"t","items":[{"text":"rules"},{"text":"reset it"}],
+                       "meta":[{"from":"rules_file"},{"from":"me"}]}),
             ],
         );
         assert_eq!(
-            claude_code_turn(&path, "p", "typed").as_deref(),
+            turn_author(&path, &ITEMS, "t", "reset it").as_deref(),
             Some(OPERATOR)
         );
         assert_eq!(
-            claude_code_turn(&path, "p", "notice").as_deref(),
-            Some("task-notification")
+            turn_author(&path, &ITEMS, "t", "rules").as_deref(),
+            Some("rules_file")
         );
-        assert_eq!(claude_code_turn(&path, "p", "neither"), None);
+        let all = turns(&path, &ITEMS);
+        assert_eq!(all.len(), 2);
+        assert!(all
+            .iter()
+            .all(|t| t.session == "s9" && t.turn.as_deref() == Some("t")));
     }
 
     #[test]
-    fn a_codex_turn_is_read_by_its_items_provenance() {
+    fn a_transcript_read_whole_gives_each_turn_its_session_time_and_author() {
         let path = file(
-            "codex",
+            "whole",
             &[
-                json!({"type":"response_item","payload":{"type":"message","role":"user",
-                "content":[{"type":"input_text","text":"# AGENTS.md instructions"},
-                           {"type":"input_text","text":"<environment_context>"}],
-                "internal_chat_message_metadata_passthrough":{"turn_id":"t1",
-                    "content_item_metadata":[{"provenance":{"type":"agents_md"}},
-                                             {"provenance":{"type":"harness"}}]}}}),
-                json!({"type":"response_item","payload":{"type":"message","role":"user",
-                "content":[{"type":"input_text","text":"reset its password"}],
-                "internal_chat_message_metadata_passthrough":{"turn_id":"t1",
-                    "content_item_metadata":[{"provenance":{"type":"user"}}]}}}),
+                json!({"kind":"turn","sid":"a","id":"1","at":"2026-12-20T10:00:00Z","said":"one","by":"me"}),
+                json!({"kind":"turn","id":"2","said":"no session","by":"me"}),
+                json!({"kind":"queued","sid":"a","said":"later","by":"task"}),
             ],
         );
+        let got = turns(&path, &PLAIN);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].at.as_deref(), Some("2026-12-20T10:00:00Z"));
+        assert_eq!(got[0].said_by.as_deref(), Some(OPERATOR));
         assert_eq!(
-            codex_turn(&path, "t1", "reset its password").as_deref(),
-            Some(OPERATOR)
+            (got[1].turn.as_deref(), got[1].said_by.as_deref()),
+            (None, Some("task"))
         );
-        assert_eq!(
-            codex_turn(&path, "t1", "<environment_context>").as_deref(),
-            Some("harness")
-        );
-        assert_eq!(codex_turn(&path, "t2", "reset its password"), None);
-    }
-}
-
-/// Reads every turn of a real transcript given in `CRAG_AUTHOR_TRANSCRIPT`
-/// (Claude Code) or `CRAG_AUTHOR_ROLLOUT` (Codex) and prints how many each
-/// author got. Run by hand: `cargo test -p crag-core real_transcripts --
-/// --ignored --nocapture`.
-#[cfg(test)]
-mod real {
-    use super::*;
-
-    #[test]
-    #[ignore]
-    fn real_transcripts() {
-        let mut tally = std::collections::BTreeMap::<String, usize>::new();
-        if let Ok(path) = std::env::var("CRAG_AUTHOR_TRANSCRIPT") {
-            let path = Path::new(&path);
-            for e in tail_lines(path).unwrap() {
-                let (Some(id), Some(text)) = (e["promptId"].as_str(), claude_code_text(&e)) else {
-                    continue;
-                };
-                if e["type"] != "user" {
-                    continue;
-                }
-                let by = claude_code_turn(path, id, &text).unwrap_or_else(|| "<none>".into());
-                *tally.entry(format!("claude-code {by}")).or_default() += 1;
-                if by != OPERATOR {
-                    println!("{by:20} {:?}", text.chars().take(60).collect::<String>());
-                }
-            }
-        }
-        if let Ok(path) = std::env::var("CRAG_AUTHOR_ROLLOUT") {
-            let path = Path::new(&path);
-            for e in tail_lines(path).unwrap() {
-                let p = &e["payload"];
-                let Some(turn) =
-                    p["internal_chat_message_metadata_passthrough"]["turn_id"].as_str()
-                else {
-                    continue;
-                };
-                if p["role"] != "user" {
-                    continue;
-                }
-                for item in p["content"].as_array().into_iter().flatten() {
-                    let Some(text) = item["text"].as_str() else {
-                        continue;
-                    };
-                    let by = codex_turn(path, turn, text).unwrap_or_else(|| "<none>".into());
-                    *tally.entry(format!("codex {by}")).or_default() += 1;
-                }
-            }
-        }
-        println!("{tally:#?}");
+        // A transcript naming its session nowhere gives nothing.
+        let nameless = file("nameless", &[json!({"kind":"turn","id":"t","items":[]})]);
+        assert!(turns(&nameless, &ITEMS).is_empty());
     }
 }

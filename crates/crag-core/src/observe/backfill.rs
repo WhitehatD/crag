@@ -146,6 +146,7 @@ mod tests {
     fn turn(session: &str, text: &str, by: Option<&str>) -> Turn {
         Turn {
             session: session.into(),
+            turn: None,
             text: text.into(),
             at: None,
             said_by: by.map(str::to_string),
