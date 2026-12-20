@@ -272,8 +272,10 @@ fn tool_error(message: String) -> Value {
 /// The request one tool call is forwarded as: the route, and the client's
 /// harness name when it gave one.
 fn forward(daemon_url: &str, path: &str, harness: Option<&str>) -> ureq::Request {
-    let req =
-        ureq::post(&format!("{daemon_url}{path}")).timeout(std::time::Duration::from_secs(30));
+    let req = crate::auth::signed(
+        ureq::post(&format!("{daemon_url}{path}")).timeout(std::time::Duration::from_secs(30)),
+        daemon_url,
+    );
     let req = match harness {
         Some(h) => req.set(crate::daemon::HARNESS_HEADER, h),
         None => req,

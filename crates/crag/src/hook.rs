@@ -394,13 +394,14 @@ fn parse_payload(raw: &str) -> Option<serde_json::Value> {
 /// would pay twice on every run with the daemon down.
 fn to_daemon(url: &str) -> ureq::Request {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT
+    let req = AGENT
         .get_or_init(|| {
             ureq::AgentBuilder::new()
                 .timeout_connect(CONNECT_WAIT)
                 .build()
         })
-        .post(url)
+        .post(url);
+    crate::auth::signed(req, url)
 }
 
 thread_local! {

@@ -72,9 +72,19 @@ def format_haystack(sessions, timestamps):
     return out
 
 
+def crag_auth(url):
+    """The token the crag daemon at `url` wrote for this account."""
+    port = url.rstrip("/").rsplit(":", 1)[-1].split("/")[0]
+    path = os.path.join(os.path.expanduser("~"), ".crag", f"daemon-{port}.token")
+    try:
+        return {"authorization": "Bearer " + open(path).read().strip()}
+    except OSError:
+        return {}
+
+
 def post(daemon, path, body):
     req = urllib.request.Request(daemon + path, data=json.dumps(body).encode(),
-                                 headers={"content-type": "application/json"})
+                                 headers={"content-type": "application/json", **crag_auth(daemon)})
     try:
         with urllib.request.urlopen(req, timeout=120) as r:
             return json.loads(r.read())

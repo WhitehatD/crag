@@ -38,6 +38,7 @@ crag-core = { path = "../crag-core", default-features = false }
 anyhow.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
+getrandom = "0.3"
 ureq.workspace = true
 rusqlite.workspace = true
 axum.workspace = true
