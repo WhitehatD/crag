@@ -303,8 +303,7 @@ pub const CLAUDE_CODE_RECORD: crag_core::observe::author::Record = {
                 turn_at: Some("promptId"),
                 text: Text::Blocks {
                     at: "message.content",
-                    kind_at: "type",
-                    kind: "text",
+                    kind: Some(("type", "text")),
                     text_at: "text",
                 },
                 said: Said {
@@ -327,6 +326,46 @@ pub const CLAUDE_CODE_RECORD: crag_core::observe::author::Record = {
                 },
             },
         ],
+    }
+};
+
+/// How Qwen Code records who wrote a prompt, as its source writes it
+/// (QwenLM/qwen-code, packages/core/src/services/chatRecordingService.ts;
+/// not yet seen in a transcript on this machine). Transcripts are
+/// `~/.qwen/projects/<project>/chats/<session>.jsonl` (`~/.qwen/tmp/...`
+/// before). Every user record gets `provenance: "real_user"` from
+/// `createBaseRecord('user')` unless its writer says otherwise: a Mod's
+/// prompt `mod_prompt`, notifications and cron `system`, goal runtime
+/// `goal_runtime`, another agent's message `external_agent`. Qwen's own
+/// test of a person's prompt (`userPromptTimestamp`) also refuses a record
+/// with `agentId`, `forkedFrom` or `isSidechain`; so does this. The text is
+/// the Gemini-shaped `message.parts`.
+pub const QWEN_CODE_RECORD: crag_core::observe::author::Record = {
+    use crag_core::observe::author::{Record, Said, Session, Shape, Text};
+    Record {
+        kept_in: &[".qwen/projects", ".qwen/tmp"],
+        path_at: &["transcript_path"],
+        turn_at: &["prompt_id"],
+        session: Session::EachLine("sessionId"),
+        timestamp_at: "timestamp",
+        shapes: &[Shape {
+            when: &[("type", "user")],
+            turn_at: Some("promptId"),
+            text: Text::Blocks {
+                at: "message.parts",
+                kind: None,
+                text_at: "text",
+            },
+            said: Said {
+                flags: &[
+                    ("agentId", "subagent"),
+                    ("forkedFrom", "fork"),
+                    ("isSidechain", "sidechain"),
+                ],
+                kind_at: "provenance",
+                person: "real_user",
+            },
+        }],
     }
 };
 
@@ -584,7 +623,9 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
-                // Not yet seen to record who wrote a prompt.
+                // Unrecorded: Cursor's hook docs name no author field, its
+                // transcript lines have no published schema, and `transcript_path`
+                // is reported null at beforeSubmitPrompt (checked 2026-12-20).
                 author: Author::Unrecorded,
             },
             // Pinned from xai-org/grok-build's own source (crates/codegen/
@@ -643,7 +684,10 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
-                // Not yet seen to record who wrote a prompt.
+                // Unrecorded: Grok Build records `synthetic_reason` on a user item
+                // (xai-grok-sampling-types conversation.rs), but the item is keyed by
+                // `prompt_index`, not the hook's `promptId`, and a plan-resume prompt
+                // is recorded as human though Grok calls it synthetic (2026-12-20).
                 author: Author::Unrecorded,
             },
             // docs.github.com/en/copilot/reference/hooks-configuration, read
@@ -697,7 +741,9 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
-                // Not yet seen to record who wrote a prompt.
+                // Unrecorded: Copilot's session events carry `source` and
+                // `isAutopilotContinuation` on a user message, but its prompt hook
+                // names no transcript and no message id to find it by (2026-12-20).
                 author: Author::Unrecorded,
             },
             // google-gemini/gemini-cli's source (packages/core/src/hooks/),
@@ -749,7 +795,10 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
-                // Not yet seen to record who wrote a prompt.
+                // Unrecorded: Gemini CLI records no author. A message is `type`
+                // user, info, error, warning or gemini, and background-task results
+                // and "Please continue." are recorded as `user` (gemini-cli
+                // chatRecordingTypes.ts, geminiChat.ts; checked 2026-12-20).
                 author: Author::Unrecorded,
             },
             // kiro.dev/docs/hooks, /docs/hooks/types, /docs/hooks/actions,
@@ -787,7 +836,7 @@ impl Harness {
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path", "tool_input.path"],
                 prompt_at: &["prompt"],
-                reply_at: &[],
+                reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 project_at: &["tool_input.project"],
                 command_at: &["tool_input.command"],
@@ -798,7 +847,8 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[("prompt", "USER_PROMPT")],
                 tool_matcher: Some("*"),
-                // Not yet seen to record who wrote a prompt.
+                // Unrecorded: Kiro's prompt hook names no transcript or turn, and its
+                // session files have no published schema (checked 2026-12-20).
                 author: Author::Unrecorded,
             },
             // Devin Desktop (formerly Windsurf) and Devin CLI share one
@@ -857,7 +907,9 @@ impl Harness {
                 detect_env: &["DEVIN_PROJECT_DIR"],
                 env_fields: &[("cwd", "DEVIN_PROJECT_DIR")],
                 tool_matcher: Some("*"),
-                // Not yet seen to record who wrote a prompt.
+                // Unrecorded: Devin's prompt hook gives a `prompt_id` but no
+                // transcript, and no author field is documented in its local
+                // session stores (checked 2026-12-20).
                 author: Author::Unrecorded,
             },
             // qwenlm.github.io/qwen-code-docs/en/users/features/hooks,
@@ -880,7 +932,16 @@ impl Harness {
                 mcp_tool_prefix: CRAG_TOOL_PREFIX,
                 patch_tools: &[APPLY_PATCH],
                 shape: Shape::Matcher,
-                event_keys: [Some("UserPromptSubmit"), Some("PostToolUse"), None, None],
+                // `Stop` carries `last_assistant_message` and the common
+                // `transcript_path` (packages/core/src/hooks/types.ts,
+                // StopInput): a turn's end is where its prompt's author is
+                // read, Qwen recording a prompt after UserPromptSubmit runs.
+                event_keys: [
+                    Some("UserPromptSubmit"),
+                    Some("PostToolUse"),
+                    None,
+                    Some("Stop"),
+                ],
                 reply_at_prompt: Reply::Text,
                 reply_after_tool: Reply::HookSpecificOutput,
                 prompt_context: true,
@@ -896,7 +957,7 @@ impl Harness {
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path", "tool_input.path"],
                 prompt_at: &["prompt"],
-                reply_at: &[],
+                reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 project_at: &["tool_input.project"],
                 command_at: &["tool_input.command"],
@@ -907,8 +968,7 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
-                // Not yet seen to record who wrote a prompt.
-                author: Author::Unrecorded,
+                author: Author::Recorded(QWEN_CODE_RECORD),
             },
             // docs.factory.com/cli/configuration/hooks-guide, /mcp,
             // /agents-md, read 2026-12-01. The hook map sits under `hooks` in
@@ -944,7 +1004,7 @@ impl Harness {
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path", "tool_input.path"],
                 prompt_at: &["prompt"],
-                reply_at: &[],
+                reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 project_at: &["tool_input.project"],
                 command_at: &["tool_input.command"],
@@ -955,7 +1015,10 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: None,
-                // Not yet seen to record who wrote a prompt.
+                // Unrecorded: Factory's docs say its prompt hook does not run in a
+                // Task subagent's session or for a background result, but not every
+                // automatic path is covered, and its transcript lines have no
+                // documented author field (checked 2026-12-20).
                 author: Author::Unrecorded,
             },
             // OpenCode 1.x and 2.x, the CLI and the desktop app alike
@@ -4166,5 +4229,59 @@ mod codex_hook_time_on_a_real_rollout {
         println!("typed prompts {checked}: author given before written {wrong_at_hook}, operator at turn end {right_at_end}");
         assert_eq!(wrong_at_hook, 0);
         assert_eq!(right_at_end, checked);
+    }
+}
+
+#[cfg(test)]
+mod qwen_code_record {
+    use crag_core::observe::{author, OPERATOR};
+    use serde_json::json;
+
+    /// Records as QwenLM/qwen-code's chatRecordingService writes them.
+    #[test]
+    fn only_a_real_users_own_record_is_the_operators() {
+        let dir = std::env::temp_dir().join(format!("crag-qwen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let base = |id: &str, text: &str| {
+            json!({"uuid": id, "parentUuid": null, "sessionId": "s", "timestamp": "2026-12-20T10:00:00Z",
+                   "type": "user", "cwd": "/w", "version": "1", "promptId": id,
+                   "message": {"role": "user", "parts": [{"text": text}]}})
+        };
+        let mut typed = base("p1", "fix the build");
+        typed["provenance"] = json!("real_user");
+        let mut cron = base("p2", "nightly check");
+        cron["provenance"] = json!("system");
+        cron["subtype"] = json!("cron");
+        let mut sub = base("p3", "subagent task");
+        sub["provenance"] = json!("real_user");
+        sub["agentId"] = json!("a1");
+        let mut modp = base("p4", "from a mod");
+        modp["provenance"] = json!("mod_prompt");
+        let legacy = base("p5", "no provenance written");
+        let lines = [typed, cron, sub, modp, legacy];
+        std::fs::write(&path, lines.map(|l| l.to_string()).join("\n")).unwrap();
+        let by =
+            |id: &str, text: &str| author::turn_author(&path, &super::QWEN_CODE_RECORD, id, text);
+        assert_eq!(by("p1", "fix the build").as_deref(), Some(OPERATOR));
+        assert_eq!(by("p2", "nightly check").as_deref(), Some("system"));
+        assert_eq!(by("p3", "subagent task").as_deref(), Some("subagent"));
+        assert_eq!(by("p4", "from a mod").as_deref(), Some("mod_prompt"));
+        assert_eq!(by("p5", "no provenance written"), None);
+        assert_eq!(author::turns(&path, &super::QWEN_CODE_RECORD).len(), 5);
+    }
+
+    #[test]
+    fn qwen_ends_a_turn_with_stop_and_says_what_it_answered() {
+        let d = super::Harness::QwenCode.dialect();
+        assert_eq!(d.event_keys[3], Some("Stop"));
+        let v = json!({"session_id": "s", "cwd": "/w", "hook_event_name": "Stop",
+                       "transcript_path": "/t.jsonl", "last_assistant_message": "done"});
+        assert_eq!(
+            super::normalize(super::Harness::QwenCode, &v)
+                .reply
+                .as_deref(),
+            Some("done")
+        );
     }
 }

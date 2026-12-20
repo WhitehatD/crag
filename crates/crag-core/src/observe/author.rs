@@ -70,12 +70,12 @@ pub struct Shape {
 pub enum Text {
     /// A string at this path.
     Field(At),
-    /// At `at`, a string, or an array whose blocks with `kind_at` equal to
-    /// `kind` carry text at `text_at`, joined by newlines.
+    /// At `at`, a string, or an array of blocks whose text at `text_at` is
+    /// joined by newlines; with `kind`, only blocks whose path holds that
+    /// string (`("type", "text")`).
     Blocks {
         at: At,
-        kind_at: At,
-        kind: &'static str,
+        kind: Option<(At, &'static str)>,
         text_at: At,
     },
     /// At `at`, an array of items each said on its own: the item's text at
@@ -87,8 +87,9 @@ pub enum Text {
 /// Where a user line says who wrote it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Said {
-    /// A line where this path is `true` was written by the harness, and is
-    /// recorded under this name. Checked first, in order.
+    /// A line where this path holds anything but `false` or nothing was
+    /// written by the harness, or for another agent, and is recorded under
+    /// this name. Checked first, in order.
     pub flags: &'static [(At, &'static str)],
     /// Where the author's kind is: `person` is a person, recorded as
     /// [`OPERATOR`]; any other kind is recorded as the harness wrote it.
@@ -128,7 +129,7 @@ fn author(v: &Value, said: &Said) -> Option<String> {
     if let Some((_, name)) = said
         .flags
         .iter()
-        .find(|(at, _)| get(v, at).as_bool() == Some(true))
+        .find(|(at, _)| !matches!(get(v, at), Value::Null | Value::Bool(false)))
     {
         return Some((*name).to_string());
     }
@@ -157,18 +158,13 @@ pub fn line_turns(line: &Value, record: &Record) -> Vec<LineTurn> {
             .as_str()
             .map(|t| vec![(turn, t.to_string(), author(line, &shape.said))])
             .unwrap_or_default(),
-        Text::Blocks {
-            at,
-            kind_at,
-            kind,
-            text_at,
-        } => {
+        Text::Blocks { at, kind, text_at } => {
             let text = match get(line, at) {
                 Value::String(s) => Some(s.clone()),
                 Value::Array(blocks) => {
                     let texts: Vec<&str> = blocks
                         .iter()
-                        .filter(|b| get(b, kind_at).as_str() == Some(kind))
+                        .filter(|b| kind.is_none_or(|(k, want)| get(b, k).as_str() == Some(want)))
                         .filter_map(|b| get(b, text_at).as_str())
                         .collect();
                     (!texts.is_empty()).then(|| texts.join("\n"))
@@ -341,8 +337,7 @@ mod tests {
                 turn_at: Some("id"),
                 text: Text::Blocks {
                     at: "said",
-                    kind_at: "type",
-                    kind: "text",
+                    kind: Some(("type", "text")),
                     text_at: "text",
                 },
                 said: Said {
