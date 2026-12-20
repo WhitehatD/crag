@@ -1,0 +1,26 @@
+{
+  "note": "Scores computed from the per-question result files these scripts write; the files themselves stay local.",
+  "longmemeval_s": {
+    "script": "lme_all.py",
+    "questions_answered": 282,
+    "questions_total": 500,
+    "omnimemeval_grader_pct": 81.9,
+    "longmemeval_judge_pct": 78.4,
+    "answerer": "Claude Haiku 5.5",
+    "stopped": "the run stopped after 282 of 500 questions"
+  },
+  "locomo": {
+    "script": "locomo_present.py (on the ledger locomo.py built)",
+    "questions": 1540,
+    "correct": 1307,
+    "pct": 84.9,
+    "judge": "Mem0 J-score prompt, Claude Haiku 5.5",
+    "arm": "chrono, 40 notes + 30 passages"
+  },
+  "beam_100k": {
+    "script": "beam.py, rejudge_crag_beam_omni.py",
+    "questions": 400,
+    "omnimemeval_judge_score": 71.5,
+    "judge": "OmniMemEval's prompts, GPT-4o-mini via OpenRouter"
+  }
+}

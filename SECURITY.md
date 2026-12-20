@@ -25,10 +25,15 @@ week, and a fix and advisory coordinated with you.
 
 crag runs on a developer's machine, as the user who installed it.
 
-- **The daemon listens on `127.0.0.1` only.** It is the one writer of one
-  SQLite ledger and has no authentication: anything that can open a socket
-  on loopback as the same user can call it. That is the same trust as the
-  ledger file itself, which any process of that user can read.
+- **The daemon listens on `127.0.0.1` only, and every call is checked.** At
+  each start it writes a random token to `~/.crag/daemon-<port>.token`,
+  readable by the user who runs it, and refuses any call without that token
+  (`401`). A request carrying an `Origin` header, which a browser adds to a
+  cross-origin request, is refused, and so is one whose `Host` is not
+  loopback and the daemon's port, which stops DNS rebinding (`403`).
+  `/health` carries no memory and needs no token. A process running as the
+  same user can read the token, as it can read the ledger file itself: the
+  user account is the boundary.
 - **crag keeps what sessions saw.** The hooks record every prompt, the
   agent's replies and each tool call with its output, by folder, and agents
   save notes. All of it stays in the ledger on this machine. Before anything
@@ -46,12 +51,31 @@ crag runs on a developer's machine, as the user who installed it.
   own permission model is the boundary, not crag.
 - **The hooks are bounded.** Each hook answers within the time its harness
   gives it; with the daemon down they return at once and say nothing.
-- **No network at run time** except one download: the first start fetches
-  the embedding model (`BAAI/bge-small-en-v1.5`) into `~/.crag/models`. With
-  no network, recall falls back to full-text search. crag sends no telemetry.
-- **Installers verify what they fetch.** `install.sh`, `install.ps1` and the
-  npm shim download one release asset and check it against the release's
-  checksum before running it.
+- **What leaves the machine.** Nothing from the ledger: no note, prompt,
+  file, command or path. Three things use the network:
+  - the first start downloads the embedding model
+    (`BAAI/bge-small-en-v1.5`) into `~/.crag/models`; with no network, recall
+    falls back to full-text search;
+  - **usage counts** (hook timings, error counts, how many notes and
+    passages were delivered), once a day to `api.crag.sh`. `crag init` shows
+    what is sent and turns them on unless you decline; `crag telemetry off`,
+    `CRAG_TELEMETRY=off` or `DO_NOT_TRACK` turn them off, and they are never
+    sent from CI. `crag telemetry show` prints a report exactly as it would
+    be sent;
+  - only after `crag login`: an hourly heartbeat to your account (crag
+    version, connected agents, the ledger's size band) and the same counts.
+    `crag logout` stops both and revokes the machine's token.
+- **What the installers check, and what you can check.** `install.sh`,
+  `install.ps1` and the npm shim download one release asset and compare it
+  with the checksum published in the same release. That catches a corrupted
+  or truncated download, not a tampered release. Every release asset also
+  carries a keyless Sigstore signature and a GitHub build attestation proving
+  it was built by `.github/workflows/release.yml` from this repository:
+  `gh attestation verify <asset> --repo WhitehatD/crag`, or
+  `cosign verify-blob --bundle <asset>.sigstore.json
+  --certificate-identity-regexp 'https://github.com/WhitehatD/crag/'
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+  <asset>`.
 
 ## Scope
 
