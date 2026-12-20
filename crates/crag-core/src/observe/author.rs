@@ -32,12 +32,25 @@ pub struct Record {
     pub path_at: &'static [&'static str],
     /// The prompt hook's payload fields naming the turn being written.
     pub turn_at: &'static [&'static str],
+    /// Databases the harness keeps its conversations in, read as lines too:
+    /// each row a query returns is one JSON value the shapes read.
+    pub stores: &'static [Store],
     /// Which session a transcript's turns belong to.
     pub session: Session,
     /// Where a line says when it was written.
     pub timestamp_at: At,
     /// The kinds of line that hold a user turn.
     pub shapes: &'static [Shape],
+}
+
+/// A SQLite database a harness keeps its conversations in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Store {
+    /// The database, home-relative.
+    pub at: &'static str,
+    /// A query returning one column, a JSON object per row, which the
+    /// record's shapes read as if it were a transcript line.
+    pub rows: &'static str,
 }
 
 /// Where a transcript names its session.
@@ -96,7 +109,15 @@ pub struct Said {
     /// [`OPERATOR`]; any other is recorded as the harness wrote it.
     pub kind_at: &'static [At],
     pub person: &'static [&'static str],
+    /// The author every line of this shape records, by what the line is: a
+    /// prompt the harness's record says was pulled back before it reached
+    /// the agent is a `draft`. Read before anything else.
+    pub fixed: Option<&'static str>,
 }
+
+/// [`Said::fixed`] for a prompt pulled back before it reached the agent:
+/// the operator's own words, not said to the agent as they stood.
+pub const DRAFT: &str = "draft";
 
 /// One user turn of a transcript.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -127,6 +148,9 @@ fn matches(line: &Value, when: &[(At, &str)]) -> bool {
 /// Who wrote what `said` reads in `v`: a flag's name, a person, or the kind
 /// as recorded. `None` where `v` records none.
 fn author(v: &Value, said: &Said) -> Option<String> {
+    if let Some(fixed) = said.fixed {
+        return Some(fixed.to_string());
+    }
     if let Some((_, name)) = said
         .flags
         .iter()
@@ -213,6 +237,28 @@ pub fn turns(path: &Path, record: &Record) -> Vec<Turn> {
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .collect();
+    read_turns(&lines, record)
+}
+
+/// Every user turn of the store `store` at `path`, read by `record`.
+pub fn store_turns(path: &Path, store: &Store, record: &Record) -> Vec<Turn> {
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(store.rows) else {
+        return Vec::new();
+    };
+    let lines: Vec<Value> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map(|rows| {
+            rows.filter_map(Result::ok)
+                .filter_map(|l| serde_json::from_str(&l).ok())
+                .collect()
+        })
+        .unwrap_or_default();
     read_turns(&lines, record)
 }
 
@@ -334,6 +380,7 @@ mod tests {
         kept_in: &[],
         path_at: &[],
         turn_at: &[],
+        stores: &[],
         session: Session::EachLine("sid"),
         timestamp_at: "at",
         shapes: &[
@@ -349,6 +396,7 @@ mod tests {
                     flags: &[("inserted", "inserted")],
                     kind_at: &["by"],
                     person: &["me"],
+                    fixed: None,
                 },
             },
             Shape {
@@ -359,6 +407,7 @@ mod tests {
                     flags: &[],
                     kind_at: &["by"],
                     person: &["me"],
+                    fixed: None,
                 },
             },
         ],
@@ -367,6 +416,7 @@ mod tests {
     /// One line per message, each item said on its own, the session named
     /// once.
     const ITEMS: Record = Record {
+        stores: &[],
         session: Session::FirstLine {
             when: &[("kind", "meta")],
             at: "sid",
@@ -383,6 +433,7 @@ mod tests {
                 flags: &[],
                 kind_at: &["from"],
                 person: &["me"],
+                fixed: None,
             },
         }],
         ..PLAIN

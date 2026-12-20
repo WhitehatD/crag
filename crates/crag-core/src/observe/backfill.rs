@@ -3,12 +3,21 @@
 //!
 //! A message is matched to a transcript turn by identity, not likeness: the
 //! same harness, the same session, and the same text as crag stored it (the
-//! turn's text scrubbed and capped exactly as [`super::record`] does). A
-//! message is given an author only when every turn it matches records the
-//! same one. Anything else (no transcript, no such turn, turns that disagree,
-//! a turn that records no author) is left without one and counted.
+//! turn's text scrubbed and capped exactly as [`super::record`] does). When
+//! the turns of that text agree on who wrote it, that is the author. When
+//! they do not, and the session holds as many messages of that text as the
+//! transcript holds turns of it, the n-th message is the n-th turn: a prompt
+//! pulled back and sent again unchanged is two of each, in order.
+//!
+//! A message whose text the transcript never recorded, while the session's
+//! next prompt recorded as the operator's opens with that text, was a draft:
+//! the harness ran its hook as the operator sent it, and the operator pulled
+//! it back and sent it longer ([`super::author::DRAFT`]). Anything else (no
+//! transcript, no such turn, turns that cannot be paired, a turn that
+//! records none) is left without an author and counted.
 
 use super::author::Turn;
+use super::author::DRAFT;
 use super::{scrub_lines, OPERATOR, TEXT_CAP};
 use crate::store::stamp::parse_iso_micros;
 use anyhow::Result;
@@ -87,6 +96,41 @@ fn of_sessions(
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
+    // Every message of each session and text, attributed or not, oldest
+    // first: the position of one among them pairs it with a turn.
+    let mut same_text: HashMap<(String, String), Vec<i64>> = HashMap::new();
+    for (id, session, text) in conn
+        .prepare(
+            "SELECT id, session_id, text FROM observations
+              WHERE seen = 'message' AND harness = ?1 AND session_id IS NOT NULL ORDER BY id",
+        )?
+        .query_map([harness], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    {
+        same_text.entry((session, text)).or_default().push(id);
+    }
+    // The operator's recorded prompts of each session, oldest first.
+    let mut spoken: HashMap<&str, Vec<(u64, String)>> = HashMap::new();
+    for t in turns
+        .iter()
+        .filter(|t| t.said_by.as_deref() == Some(OPERATOR))
+    {
+        if let Some(at) = t.at.as_deref().and_then(parse_iso_micros) {
+            spoken
+                .entry(t.session.as_str())
+                .or_default()
+                .push((at, scrub_lines(&t.text, TEXT_CAP)));
+        }
+    }
+    for list in spoken.values_mut() {
+        list.sort();
+    }
     let mut out = Backfilled::default();
     let mut changed: HashSet<String> = HashSet::new();
     let tx = conn.unchecked_transaction()?;
@@ -96,21 +140,54 @@ fn of_sessions(
             out.no_transcript += 1;
             continue;
         };
-        let Some(found) = by_key.get(&(session.as_str(), text)) else {
-            out.no_turn += 1;
+        let seen = parse_iso_micros(&seen_at);
+        let Some(found) = by_key.get(&(session.as_str(), text.clone())) else {
+            // The operator's next recorded prompt opens with it: a draft.
+            let next = seen.and_then(|seen| {
+                spoken
+                    .get(session.as_str())?
+                    .iter()
+                    .find(|(at, _)| *at > seen)
+            });
+            match next {
+                Some((_, later))
+                    if later.len() > text.len() && later.starts_with(text.as_str()) =>
+                {
+                    *out.given.entry(DRAFT.to_string()).or_default() += 1;
+                    changed.insert(session.clone());
+                    if write {
+                        tx.execute(
+                            "UPDATE observations SET said_by = ?1 WHERE id = ?2",
+                            params![DRAFT, id],
+                        )?;
+                    }
+                }
+                _ => out.no_turn += 1,
+            }
             continue;
         };
         let authors: HashSet<&Option<String>> = found.iter().map(|t| &t.said_by).collect();
-        if authors.len() > 1 {
-            out.ambiguous += 1;
-            continue;
-        }
-        let Some(Some(by)) = authors.into_iter().next() else {
+        let by: Option<String> = if authors.len() == 1 {
+            authors.into_iter().next().cloned().flatten()
+        } else {
+            // Turns of one text that disagree: paired in order with the
+            // session's messages of that text, when there are as many.
+            let mut ordered: Vec<&&Turn> = found.iter().collect();
+            ordered.sort_by_key(|t| t.at.as_deref().and_then(parse_iso_micros));
+            let ids = &same_text[&(session.clone(), text.clone())];
+            match ids.iter().position(|i| *i == id) {
+                Some(n) if ids.len() == ordered.len() => ordered[n].said_by.clone(),
+                _ => {
+                    out.ambiguous += 1;
+                    continue;
+                }
+            }
+        };
+        let Some(by) = by else {
             out.unrecorded += 1;
             continue;
         };
         *out.given.entry(by.clone()).or_default() += 1;
-        let seen = parse_iso_micros(&seen_at);
         let gap = found
             .iter()
             .filter_map(|t| Some(seen?.abs_diff(parse_iso_micros(t.at.as_deref()?)?)))
@@ -280,6 +357,69 @@ mod tests {
         assert!(
             !got[1].1,
             "the marked turn's passage is embedded again: {got:?}"
+        );
+    }
+
+    fn at(session: &str, text: &str, by: Option<&str>, at: &str) -> Turn {
+        Turn {
+            at: Some(at.into()),
+            ..turn(session, text, by)
+        }
+    }
+
+    #[test]
+    fn a_text_pulled_back_then_sent_is_paired_turn_by_turn_in_order() {
+        let conn = ledger();
+        record(&conn, &message("s", "fix it")).unwrap();
+        record(&conn, &message("s", "fix it")).unwrap();
+        let turns = [
+            at("s", "fix it", Some(DRAFT), "2026-12-01T10:00:00Z"),
+            at("s", "fix it", Some(OPERATOR), "2026-12-01T10:00:05Z"),
+        ];
+        let got = authors(&conn, "claude-code", &turns, true).unwrap();
+        assert_eq!(got.ambiguous, 0);
+        let by: Vec<String> = conn
+            .prepare("SELECT said_by FROM observations ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(by, vec![DRAFT, OPERATOR]);
+    }
+
+    #[test]
+    fn repeats_that_cannot_be_paired_are_left_without_an_author() {
+        let conn = ledger();
+        record(&conn, &message("s", "fix it")).unwrap();
+        let turns = [
+            at("s", "fix it", Some(DRAFT), "2026-12-01T10:00:00Z"),
+            at("s", "fix it", Some(OPERATOR), "2026-12-01T10:00:05Z"),
+        ];
+        let got = authors(&conn, "claude-code", &turns, true).unwrap();
+        assert_eq!(got.ambiguous, 1);
+    }
+
+    #[test]
+    fn what_the_operator_then_sent_longer_was_a_draft_of_it() {
+        let conn = ledger();
+        let mut first = message("s", "we have 14$ in modal");
+        first.text = "we have 14$ in modal".into();
+        crate::observe::record_at(&conn, &first, "2026-12-02T02:07:54Z").unwrap();
+        let mut other = message("s", "unrelated words");
+        other.text = "unrelated words".into();
+        crate::observe::record_at(&conn, &other, "2026-12-02T02:07:55Z").unwrap();
+        let turns = [at(
+            "s",
+            "we have 14$ in modal i hope its enough",
+            Some(OPERATOR),
+            "2026-12-02T02:08:01Z",
+        )];
+        let got = authors(&conn, "claude-code", &turns, true).unwrap();
+        assert_eq!(got.given.get(DRAFT), Some(&1));
+        assert_eq!(
+            got.no_turn, 1,
+            "a text the next prompt does not open with stays without"
         );
     }
 }

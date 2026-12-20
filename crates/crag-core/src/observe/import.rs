@@ -179,6 +179,7 @@ mod tests {
             kept_in: &[],
             path_at: &[],
             turn_at: &[],
+            stores: &[],
             session: Session::EachLine("sessionId"),
             timestamp_at: "timestamp",
             shapes: &[Shape {
@@ -193,6 +194,7 @@ mod tests {
                     flags: &[],
                     kind_at: &["origin.kind"],
                     person: &["human"],
+                    fixed: None,
                 },
             }],
         }
