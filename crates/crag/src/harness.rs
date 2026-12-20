@@ -274,8 +274,9 @@ pub enum Author {
     /// with none, and never called the operator's.
     Unrecorded,
     /// The hook is only ever given what a person typed: the harness, or
-    /// crag's own integration in it, passes nothing else on.
-    Typed,
+    /// crag's own integration in it, passes nothing else on. The record,
+    /// where there is one, is how its history says who wrote each message.
+    Typed(Option<crag_core::observe::author::Record>),
     /// The harness's transcripts record each turn's author, as declared.
     Recorded(crag_core::observe::author::Record),
 }
@@ -295,6 +296,7 @@ pub const CLAUDE_CODE_RECORD: crag_core::observe::author::Record = {
         kept_in: &[".claude/projects"],
         path_at: &["transcript_path"],
         turn_at: &["prompt_id"],
+        stores: &[],
         session: Session::EachLine("sessionId"),
         timestamp_at: "timestamp",
         shapes: &[
@@ -314,6 +316,21 @@ pub const CLAUDE_CODE_RECORD: crag_core::observe::author::Record = {
                     // prompt box, else `sdk`, `system`, ...
                     kind_at: &["origin.kind", "promptSource"],
                     person: &["human", "typed"],
+                    fixed: None,
+                },
+            },
+            // A queued prompt pulled back into the input box before it
+            // reached the agent (`queue-operation` `popAll`; Claude Code pops
+            // only entries a person can edit).
+            Shape {
+                when: &[("type", "queue-operation"), ("operation", "popAll")],
+                turn_at: None,
+                text: Text::Field("content"),
+                said: Said {
+                    flags: &[],
+                    kind_at: &[],
+                    person: &[],
+                    fixed: Some(crag_core::observe::author::DRAFT),
                 },
             },
             Shape {
@@ -332,6 +349,7 @@ pub const CLAUDE_CODE_RECORD: crag_core::observe::author::Record = {
                     flags: &[],
                     kind_at: &["attachment.origin.kind"],
                     person: &["human"],
+                    fixed: None,
                 },
             },
         ],
@@ -355,6 +373,7 @@ pub const QWEN_CODE_RECORD: crag_core::observe::author::Record = {
         kept_in: &[".qwen/projects", ".qwen/tmp"],
         path_at: &["transcript_path"],
         turn_at: &["prompt_id"],
+        stores: &[],
         session: Session::EachLine("sessionId"),
         timestamp_at: "timestamp",
         shapes: &[Shape {
@@ -373,6 +392,44 @@ pub const QWEN_CODE_RECORD: crag_core::observe::author::Record = {
                 ],
                 kind_at: &["provenance"],
                 person: &["real_user"],
+                fixed: None,
+            },
+        }],
+    }
+};
+
+/// How OpenCode records who wrote a message, as its database was seen to
+/// (`~/.local/share/opencode/opencode.db`, OpenCode 2.x): every message of
+/// a session is a `session_message` row whose `type` is `user` for what a
+/// person sent and the harness's own kind otherwise (`synthetic` for a
+/// background result, `system`, `compaction`), its text in `data.text`. A
+/// subagent runs in a session of its own.
+pub const OPENCODE_RECORD: crag_core::observe::author::Record = {
+    use crag_core::observe::author::{Record, Said, Session, Shape, Store, Text};
+    Record {
+        kept_in: &[],
+        path_at: &[],
+        turn_at: &[],
+        stores: &[Store {
+            at: ".local/share/opencode/opencode.db",
+            rows: "SELECT json_object(
+                       'session', session_id, 'type', type,
+                       'at', strftime('%Y-%m-%dT%H:%M:%fZ', time_created / 1000.0, 'unixepoch'),
+                       'text', json_extract(data, '$.text'))
+                     FROM session_message
+                    WHERE json_extract(data, '$.text') IS NOT NULL",
+        }],
+        session: Session::EachLine("session"),
+        timestamp_at: "at",
+        shapes: &[Shape {
+            when: &[],
+            turn_at: None,
+            text: Text::Field("text"),
+            said: Said {
+                flags: &[],
+                kind_at: &["type"],
+                person: &["user"],
+                fixed: None,
             },
         }],
     }
@@ -390,6 +447,7 @@ pub const CODEX_RECORD: crag_core::observe::author::Record = {
         kept_in: &[".codex/sessions", ".codex/archived_sessions"],
         path_at: &["transcript_path"],
         turn_at: &["turn_id"],
+        stores: &[],
         session: Session::FirstLine {
             when: &[("type", "session_meta")],
             at: "payload.id",
@@ -411,6 +469,7 @@ pub const CODEX_RECORD: crag_core::observe::author::Record = {
                 flags: &[],
                 kind_at: &["provenance.type"],
                 person: &["user"],
+                fixed: None,
             },
         }],
     }
@@ -1108,7 +1167,7 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: None,
-                author: Author::Typed,
+                author: Author::Typed(Some(OPENCODE_RECORD)),
             },
         }
     }
@@ -1498,7 +1557,7 @@ pub fn normalize_with(
 pub fn said_by(harness: Harness, v: &Value, prompt: &str) -> Option<String> {
     match harness.dialect().author {
         Author::Unrecorded => None,
-        Author::Typed => Some(crag_core::observe::OPERATOR.to_string()),
+        Author::Typed(_) => Some(crag_core::observe::OPERATOR.to_string()),
         Author::Recorded(record) => {
             let path = first(v, record.path_at).filter(|p| !p.is_empty())?;
             let turn = first(v, record.turn_at).filter(|t| !t.is_empty())?;
@@ -4147,18 +4206,29 @@ inherit = "core"
 /// ([`Author::Transcript`]'s `kept_in`), and how many files they came from.
 /// Empty for a harness that keeps none crag can read.
 pub fn kept_turns(harness: Harness, home: &Path) -> (Vec<crag_core::observe::author::Turn>, usize) {
-    let Author::Recorded(record) = harness.dialect().author else {
-        return (Vec::new(), 0);
+    let record = match harness.dialect().author {
+        Author::Recorded(record) | Author::Typed(Some(record)) => record,
+        Author::Unrecorded | Author::Typed(None) => return (Vec::new(), 0),
     };
     let mut files = Vec::new();
     for dir in record.kept_in {
         jsonl_below(&join_rel(home, dir), &mut files);
     }
-    let turns = files
+    let mut turns: Vec<_> = files
         .iter()
         .flat_map(|f| crag_core::observe::author::turns(f, &record))
         .collect();
-    (turns, files.len())
+    let mut read = files.len();
+    for store in record.stores {
+        let path = join_rel(home, store.at);
+        if path.is_file() {
+            turns.extend(crag_core::observe::author::store_turns(
+                &path, store, &record,
+            ));
+            read += 1;
+        }
+    }
+    (turns, read)
 }
 
 /// Every `*.jsonl` file at or below `dir`.
@@ -4292,5 +4362,47 @@ mod qwen_code_record {
                 .as_deref(),
             Some("done")
         );
+    }
+}
+
+#[cfg(test)]
+mod opencode_record {
+    use crag_core::observe::{author, OPERATOR};
+
+    /// A database shaped as OpenCode 2.x writes its `session_message` rows.
+    #[test]
+    fn a_session_message_is_the_operators_only_when_its_type_is_user() {
+        let dir = std::env::temp_dir().join(format!("crag-opencode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("opencode.db");
+        let _ = std::fs::remove_file(&db);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+                 time_created INTEGER, time_updated INTEGER, data TEXT);
+             INSERT INTO session_message VALUES
+               ('m1','ses_a','user',1,1797717577256,0,'{\"text\":\"what did you do\"}'),
+               ('m2','ses_a','synthetic',2,1797717731330,0,'{\"text\":\"<background-result>\"}'),
+               ('m3','ses_a','assistant',3,1797717731400,0,'{\"content\":[]}'),
+               ('m4','ses_a','system',4,1797717602841,0,'{\"text\":\"Today is\"}');",
+        )
+        .unwrap();
+        drop(conn);
+        let store = &super::OPENCODE_RECORD.stores[0];
+        let turns = author::store_turns(&db, store, &super::OPENCODE_RECORD);
+        let got: Vec<(&str, Option<&str>)> = turns
+            .iter()
+            .map(|t| (t.text.as_str(), t.said_by.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("what did you do", Some(OPERATOR)),
+                ("<background-result>", Some("synthetic")),
+                ("Today is", Some("system")),
+            ]
+        );
+        assert!(turns.iter().all(|t| t.session == "ses_a"));
+        assert_eq!(turns[0].at.as_deref(), Some("2026-12-19T21:59:37.256Z"));
     }
 }
