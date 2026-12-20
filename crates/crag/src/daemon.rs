@@ -509,7 +509,14 @@ pub fn serve(
         open: Default::default(),
         embed,
     });
-    let app = router(registry);
+    // Every call but /health needs the token written here, which only this
+    // account can read ([`crate::auth`]).
+    let token = crate::auth::issue(&crate::home_dir(), port)?;
+    let gate = Arc::new(crate::auth::Gate { port, token });
+    let app = router(registry).layer(axum::middleware::from_fn_with_state(
+        gate,
+        crate::auth::guard,
+    ));
     // Opt-in usage reports: off unless the owner said yes; a thread of its
     // own, so no call waits on it.
     crate::telemetry::spawn(engine.db.clone());
@@ -525,8 +532,7 @@ pub fn serve(
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         tokio::spawn(maintain(engine));
-        // Loopback only. This holds an entire memory and has no authentication,
-        // because it is not a service — it is a part of this machine.
+        // Loopback only, and every call checked by [`crate::auth::guard`].
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let listener = tokio::net::TcpListener::bind(addr).await?;
         eprintln!("crag listening on http://{addr}");

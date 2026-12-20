@@ -9,6 +9,17 @@ The agent's own `save` calls are NOT replayed here: this is crag with no notes, 
 context() is the block the real prompt hook prints for that prompt. No model calls anywhere."""
 import json, os, subprocess, sys, time, urllib.request
 
+
+def crag_auth(url):
+    """The token the crag daemon at `url` wrote for this account."""
+    import os as _os
+    port = url.rstrip("/").rsplit(":", 1)[-1].split("/")[0]
+    path = _os.path.join(_os.path.expanduser("~"), ".crag", f"daemon-{port}.token")
+    try:
+        return {"authorization": "Bearer " + open(path).read().strip()}
+    except OSError:
+        return {}
+
 EXE = os.environ.get("CRAG_EXE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "work-crag.exe")
 PORT = int(os.environ.get("CRAG_AB_PORT", "8893"))
 HOOK = {"prompt": ("prompt", "UserPromptSubmit"), "tool": ("post-tool", "PostToolUse"), "reply": ("reply", "Stop")}
@@ -40,7 +51,7 @@ class Adapter:
 
     def _post(self, path, body, headers=None):
         req = urllib.request.Request(self.url + path, data=json.dumps(body).encode(),
-                                     headers={"content-type": "application/json", **(headers or {})})
+                                     headers={"content-type": "application/json", **crag_auth(self.url), **(headers or {})})
         return json.loads(urllib.request.urlopen(req, timeout=120).read())
 
     def _clock(self, ts):

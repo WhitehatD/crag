@@ -5,6 +5,17 @@ bge cosine, what a vector-DB memory does), BM25, and the agent's own later queri
 Usage: python replay.py <daemon url>   (daemon must run on ledger.db, a copy; notes are deleted from it)"""
 import json, re, sqlite3, sys, urllib.request
 import numpy as np
+
+
+def crag_auth(url):
+    """The token the crag daemon at `url` wrote for this account."""
+    import os as _os
+    port = url.rstrip("/").rsplit(":", 1)[-1].split("/")[0]
+    path = _os.path.join(_os.path.expanduser("~"), ".crag", f"daemon-{port}.token")
+    try:
+        return {"authorization": "Bearer " + open(path).read().strip()}
+    except OSError:
+        return {}
 sys.stdout.reconfigure(encoding="utf-8")
 URL = sys.argv[1]
 K = 8
@@ -27,7 +38,7 @@ def live(n, ts):
     return not (s in notes and notes[s]["created"] < ts)
 
 def post(body):
-    r = urllib.request.Request(URL + "/recall", data=json.dumps(body).encode(), headers={"content-type": "application/json"})
+    r = urllib.request.Request(URL + "/recall", data=json.dumps(body).encode(), headers={"content-type": "application/json", **crag_auth(URL)})
     return json.load(urllib.request.urlopen(r, timeout=60))
 
 def crag(q, proj):

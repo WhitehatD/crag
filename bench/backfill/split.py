@@ -6,6 +6,17 @@ Usage: python split.py [daemon url]   (ANTHROPIC_API_KEY in env; CRAG_DB, read o
 import concurrent.futures as cf, json, os, re, sqlite3, sys, threading, urllib.request
 import anthropic
 
+
+def crag_auth(url):
+    """The token the crag daemon at `url` wrote for this account."""
+    import os as _os
+    port = url.rstrip("/").rsplit(":", 1)[-1].split("/")[0]
+    path = _os.path.join(_os.path.expanduser("~"), ".crag", f"daemon-{port}.token")
+    try:
+        return {"authorization": "Bearer " + open(path).read().strip()}
+    except OSError:
+        return {}
+
 sys.stdout.reconfigure(encoding="utf-8")
 URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8786"
 DB = os.environ.get("CRAG_DB", os.path.expanduser("~/.crag/engine.db"))
@@ -25,7 +36,7 @@ Answer with JSON only: {{"notes": [{{"id": N, "subject": "..."}}, ...]}}, one en
 
 def post(body):
     req = urllib.request.Request(URL + "/save", data=json.dumps(body).encode(),
-                                 headers={"content-type": "application/json"})
+                                 headers={"content-type": "application/json", **crag_auth(URL)})
     return json.load(urllib.request.urlopen(req, timeout=30))
 
 

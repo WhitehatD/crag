@@ -7,6 +7,7 @@
 
 mod account;
 mod arrival;
+mod auth;
 mod daemon;
 mod gates;
 mod harness;
