@@ -161,8 +161,9 @@ fn tool_defs() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "What to search for, with its names." },
-                    "source_id": { "type": "integer", "description": "One note whole, instead of a search." },
-                    "project": { "type": "string", "description": "The project ranked first. Defaults to where you stand; every project is searched either way." },
+                    "source_id": { "type": "integer", "description": "One note whole." },
+                    "session": { "type": "string", "description": "One session's record whole." },
+                    "project": { "type": "string", "description": "Ranked first (default: where you stand); all are searched." },
                     "limit": { "type": "integer", "description": "Default 5." }
                 },
                 "required": []
@@ -214,6 +215,7 @@ fn render(tool: &str, args: &Value, body: &Value, ok: bool) -> String {
     match (tool, ok) {
         (_, false) => text::refused(body),
         ("recall", true) if given("source_id") => text::whole_note(body),
+        ("recall", true) if given("session") => text::session(body),
         ("recall", true) => text::recall_hits(body),
         ("save", true) => text::saved(body),
         _ => body.to_string(),

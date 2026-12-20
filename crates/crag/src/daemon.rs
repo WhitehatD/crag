@@ -1424,6 +1424,10 @@ struct RecallIn {
     /// One note whole, instead of searching.
     #[serde(default)]
     source_id: Option<i64>,
+    /// One session's record whole, instead of searching: what was said in it,
+    /// by whom its harness recorded, and what it last did.
+    #[serde(default)]
+    session: Option<String>,
     /// One project to search in. Absent, the project of the repository the
     /// caller stands in; blank or unknown, every project.
     #[serde(default)]
@@ -1476,6 +1480,12 @@ async fn recall(
     Json(body): Json<RecallIn>,
 ) -> impl IntoResponse {
     on_arrival(&app, &headers);
+    if let Some(id) = body.session.as_deref() {
+        if body.source_id.is_some() || body.query.is_some() {
+            return fail("give one of query, source_id or session, not several").into_response();
+        }
+        return session_record(&app, id);
+    }
     let query = match (None::<i64>, body.source_id, body.query.as_deref()) {
         (None, Some(source_id), None) => return whole_note(&app, &headers, source_id),
         (None, None, Some(q)) => q,
@@ -1985,6 +1995,28 @@ const STORY_CHARS: usize = 320;
 /// `recall(source_id=N)`: one note whole (its story, what it stands as,
 /// every statement as a hit carries it, the coverage of its lines) or, for
 /// an instruction file's source, its path and statements, never the file.
+/// One session's record ([`crag_core::observe::session`]) as JSON.
+fn session_record(app: &Engine, id: &str) -> axum::response::Response {
+    let store = match app.reader() {
+        Ok(s) => s,
+        Err(e) => return fail(e).into_response(),
+    };
+    match crag_core::observe::session(store.conn(), id) {
+        Ok(Some(r)) => Json(serde_json::json!({
+            "ok": true,
+            "session": r.session_id,
+            "harness": r.harness,
+            "last_seen_at": r.last_seen_at,
+            "said": r.said,
+            "unattributed": r.unattributed,
+            "did": r.did,
+        }))
+        .into_response(),
+        Ok(None) => fail(format!("no session {id:?} in the record")).into_response(),
+        Err(e) => fail(e).into_response(),
+    }
+}
+
 fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::response::Response {
     let store = match app.reader() {
         Ok(s) => s,

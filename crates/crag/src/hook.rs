@@ -624,7 +624,13 @@ fn try_run(
         .unwrap_or_else(|| harness::detect_from_payload(&payload));
     attempt.harness.set(Some(harness));
 
-    let incoming = harness::normalize(harness, &payload);
+    let mut incoming = harness::normalize(harness, &payload);
+    if event == Event::Prompt {
+        incoming.said_by = incoming
+            .prompt
+            .as_deref()
+            .and_then(|prompt| harness::said_by(harness, &payload, prompt));
+    }
     // What the run read, for its tally, set BEFORE anything can decline to
     // continue. An event that fires outside a repository still proves the
     // harness dispatched it, and that proof is the difference between "crag
@@ -878,32 +884,21 @@ fn left_off_here(store: &Store, here: &Standing) -> Option<String> {
 }
 
 /// ```text
-/// Where work here stopped (claude-code, last seen 2026-11-25 21:58):
-///   The operator's last words: "restart and then continue"
-///   Last done: Edit crates/crag-core/src/observe.rs; Bash cargo test
+/// Where work here stopped: a claude-code session, last seen 2026-11-25 21:58. What it said and did: recall(session="9f1c…").
 /// ```
+///
+/// A pointer, not the record: the same for whatever the first prompt asks,
+/// and the agent opens the record when its work picks that session up.
 fn left_off_paragraph(left: &crag_core::observe::LeftOff) -> String {
-    let who = left.harness.as_deref().unwrap_or("a session");
-    let mut out = format!(
-        "Where work here stopped ({who}, last seen {}):",
-        crag_core::clock::local_minute(&left.last_seen_at)
-    );
-    if !left.said.is_empty() {
-        let said: Vec<String> = left.said.iter().map(|t| format!("\"{t}\"")).collect();
-        out.push_str(&format!(
-            "
-  The operator's last words: {}",
-            said.join(" / ")
-        ));
-    }
-    if !left.did.is_empty() {
-        out.push_str(&format!(
-            "
-  Last done: {}",
-            left.did.join("; ")
-        ));
-    }
-    out
+    let who = match left.harness.as_deref() {
+        Some(h) => format!("a {h} session"),
+        None => "a session".to_string(),
+    };
+    format!(
+        "Where work here stopped: {who}, last seen {}. What it said and did: recall(session=\"{}\").",
+        crag_core::clock::local_minute(&left.last_seen_at),
+        left.session_id.as_deref().unwrap_or_default()
+    )
 }
 
 /// `Where the last session left off (#5422, 2026-10-18): ...`, the paragraph
@@ -2056,6 +2051,9 @@ fn observation_of(
         project,
         harness: Some(harness.name().to_string()),
         session_id: incoming.session_id.clone(),
+        said_by: (seen == Seen::Message)
+            .then(|| incoming.said_by.clone())
+            .flatten(),
         seen,
         tool,
         subject,
@@ -2545,32 +2543,24 @@ Shall I rotate the deploy key?"
     }
 
     #[test]
-    fn where_work_stopped_reads_as_the_operators_words_then_what_was_done() {
+    fn where_work_stopped_is_a_pointer_to_the_last_sessions_record() {
         let left = crag_core::observe::LeftOff {
             session_id: Some("old".into()),
             harness: Some("codex".into()),
             last_seen_at: "2026-11-25T20:58:00+00:00".into(),
-            said: vec![
-                "add observations".into(),
-                "restart and then continue".into(),
-            ],
-            did: vec!["Edit src/observe.rs".into(), "Bash cargo test".into()],
+            said: vec!["add observations".into()],
+            ..Default::default()
         };
         let p = left_off_paragraph(&left);
         assert!(
-            p.starts_with("Where work here stopped (codex, last seen "),
+            p.starts_with("Where work here stopped: a codex session, last seen "),
             "{p}"
         );
         assert!(
-            p.contains(
-                "The operator's last words: \"add observations\" / \"restart and then continue\""
-            ),
+            p.ends_with("What it said and did: recall(session=\"old\")."),
             "{p}"
         );
-        assert!(
-            p.ends_with("Last done: Edit src/observe.rs; Bash cargo test"),
-            "{p}"
-        );
+        assert!(!p.contains("add observations"), "{p}");
     }
 
     #[test]
@@ -2619,6 +2609,57 @@ Shall I rotate the deploy key?"
     }
 
     #[test]
+    fn a_prompts_author_is_what_each_harness_records_and_none_where_it_records_none() {
+        let dir = std::env::temp_dir().join(format!("crag-said-by-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cc = dir.join("cc.jsonl");
+        std::fs::write(
+            &cc,
+            [
+                r#"{"type":"user","promptId":"p1","origin":{"kind":"human"},"message":{"content":"keep going"}}"#,
+                r#"{"type":"user","promptId":"p2","origin":{"kind":"task-notification"},"message":{"content":"<task-notification>x</task-notification>"}}"#,
+            ]
+            .join("
+"),
+        )
+        .unwrap();
+        let path = crag_core::paths::slash(&cc);
+        let payload = |id: &str| serde_json::json!({ "session_id": "s", "transcript_path": path, "prompt_id": id });
+        assert_eq!(
+            harness::said_by(Harness::ClaudeCode, &payload("p1"), "keep going").as_deref(),
+            Some(crag_core::observe::OPERATOR)
+        );
+        assert_eq!(
+            harness::said_by(
+                Harness::ClaudeCode,
+                &payload("p2"),
+                "<task-notification>x</task-notification>"
+            )
+            .as_deref(),
+            Some("task-notification")
+        );
+        // No transcript named: nothing is said about the author.
+        assert_eq!(
+            harness::said_by(
+                Harness::ClaudeCode,
+                &serde_json::json!({ "prompt_id": "p1" }),
+                "keep going"
+            ),
+            None
+        );
+        // A harness declared as passing on only what a person typed.
+        assert_eq!(
+            harness::said_by(Harness::OpenCode, &serde_json::json!({}), "hi").as_deref(),
+            Some(crag_core::observe::OPERATOR)
+        );
+        // A harness not yet seen to record an author.
+        assert_eq!(
+            harness::said_by(Harness::GeminiCli, &serde_json::json!({}), "hi"),
+            None
+        );
+    }
+
+    #[test]
     fn an_observation_reaches_the_daemons_observe_route() {
         let o = crag_core::observe::Observation {
             folder: "/repo".into(),
@@ -2629,6 +2670,7 @@ Shall I rotate the deploy key?"
             tool: None,
             subject: None,
             text: "hello".into(),
+            said_by: Some(crag_core::observe::OPERATOR.into()),
         };
         let (url, daemon) = serving("200 OK", r#"{"ok":true,"id":1}"#, false);
         observe_via_daemon(&url, &o);

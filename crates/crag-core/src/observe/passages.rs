@@ -89,12 +89,14 @@ pub fn ensure(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// The line a turn adds to its passage: what the operator said as it was
-/// said, the agent's reply marked as a reply.
-fn line_of(seen: Seen, text: &str) -> String {
+/// The line a turn adds to its passage: a message as it was said, the
+/// agent's reply marked as a reply, and a turn its harness recorded as its
+/// own marked with the harness's name for it (`task-notification: ...`).
+fn line_of(seen: Seen, said_by: Option<&str>, text: &str) -> String {
     let t = text.trim();
-    match seen {
-        Seen::Reply => format!("reply: {t}"),
+    match (seen, said_by) {
+        (Seen::Reply, _) => format!("reply: {t}"),
+        (_, Some(by)) if by != super::OPERATOR => format!("{by}: {t}"),
         _ => t.to_string(),
     }
 }
@@ -130,7 +132,7 @@ pub(crate) fn extend(
     }
     let folder = folder_key(&o.folder);
     let key = o.session_id.clone().unwrap_or_else(|| folder.clone());
-    let mut parts = pieces(&line_of(o.seen, text)).into_iter();
+    let mut parts = pieces(&line_of(o.seen, o.said_by.as_deref(), text)).into_iter();
     // The first piece joins the session's last passage when it still has room.
     if let Some(first) = parts.next() {
         let last: Option<(i64, String)> = conn
@@ -196,17 +198,30 @@ type ObservedRow = (
     Option<String>,
     String,
     String,
+    Option<String>,
 );
-/// Every observation already said, grouped into passages: how a ledger
-/// recorded before passages existed gets them.
+/// Every observation already said, grouped into passages, each turn marked
+/// by who its harness recorded as saying it.
 pub fn rebuild(conn: &Connection) -> Result<usize> {
+    rebuild_reading(conn, "said_by")
+}
+
+/// [`rebuild`] as migration 53 shipped it, before any author was recorded:
+/// how a ledger recorded before passages existed gets them. A ledger at that
+/// migration has no `said_by` column yet.
+pub fn rebuild_without_authors(conn: &Connection) -> Result<usize> {
+    rebuild_reading(conn, "NULL")
+}
+
+/// [`rebuild`], with `said_by` read from the expression `said_by`.
+fn rebuild_reading(conn: &Connection, said_by: &str) -> Result<usize> {
     conn.execute_batch(
         "DELETE FROM passages; INSERT INTO passages_fts (passages_fts) VALUES ('delete-all');",
     )?;
-    let mut stmt = conn.prepare(
-        "SELECT id, seen_at, folder, project, session_id, seen, text FROM observations
-          WHERE seen IN ('message', 'reply') ORDER BY id",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, seen_at, folder, project, session_id, seen, text, {said_by} FROM observations
+              WHERE seen IN ('message', 'reply') ORDER BY id"
+    ))?;
     let rows: Vec<ObservedRow> = stmt
         .query_map([], |r| {
             Ok((
@@ -217,11 +232,12 @@ pub fn rebuild(conn: &Connection) -> Result<usize> {
                 r.get(4)?,
                 r.get(5)?,
                 r.get(6)?,
+                r.get(7)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let n = rows.len();
-    for (id, at, folder, project, session_id, seen, text) in rows {
+    for (id, at, folder, project, session_id, seen, text, said_by) in rows {
         let o = Observation {
             folder,
             project,
@@ -235,6 +251,7 @@ pub fn rebuild(conn: &Connection) -> Result<usize> {
             tool: None,
             subject: None,
             text: String::new(),
+            said_by,
         };
         extend(conn, id, &o, &text, &at)?;
     }
@@ -432,6 +449,7 @@ mod tests {
             tool: None,
             subject: None,
             text: text.into(),
+            said_by: None,
         }
     }
 
@@ -439,6 +457,38 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::store::schema::ensure(&conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn a_turn_its_harness_wrote_is_marked_as_the_harnesss_in_the_passage() {
+        let conn = ledger();
+        let mut notice = said(
+            "D:/w",
+            "s1",
+            Seen::Message,
+            "<task-notification>done</task-notification>",
+        );
+        notice.said_by = Some("task-notification".into());
+        let mut typed = said("D:/w", "s1", Seen::Message, "keep going");
+        typed.said_by = Some(crate::observe::OPERATOR.into());
+        super::super::record(&conn, &typed).unwrap();
+        super::super::record(&conn, &notice).unwrap();
+        let text = || -> String {
+            conn.query_row("SELECT group_concat(text, '|') FROM passages", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let before = text();
+        assert!(
+            before.contains(
+                "keep going
+task-notification: <task-notification>"
+            ),
+            "{before}"
+        );
+        rebuild(&conn).unwrap();
+        assert_eq!(text(), before, "a rebuild marks it the same way");
     }
 
     #[test]

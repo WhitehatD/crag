@@ -287,6 +287,55 @@ fn fence(text: &str) -> String {
     "`".repeat((longest + 1).max(3))
 }
 
+/// One session's record as an agent reads it: who worked, when, the
+/// operator's own words, messages whose harness recorded no author, and the
+/// last actions, each list oldest first. A turn the harness wrote itself is
+/// not in it.
+pub fn session(v: &Value) -> String {
+    let harness = s(v, "harness");
+    let mut out = format!(
+        "Session {} ({}), last seen {}.",
+        s(v, "session"),
+        if harness.is_empty() {
+            "harness not recorded"
+        } else {
+            harness
+        },
+        crate::clock::local_minute(s(v, "last_seen_at"))
+    );
+    let list = |field: &str| -> Vec<String> {
+        v[field]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for (field, title) in [
+        ("said", "The operator said"),
+        ("unattributed", "Messages of no recorded author"),
+        ("did", "Last done"),
+    ] {
+        let items = list(field);
+        if !items.is_empty() {
+            out.push_str(&format!(
+                "
+{title}:"
+            ));
+            for item in items {
+                out.push_str(&format!(
+                    "
+  - {item}"
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// `recall(source_id)`: one note whole (its header, its story verbatim, and
 /// every statement with what was seen), or an instruction file's statements
 /// with their verdicts, never the file.

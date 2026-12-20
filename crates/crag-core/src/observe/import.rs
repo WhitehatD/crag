@@ -44,8 +44,12 @@ pub fn transcript(conn: &Connection, path: &std::path::Path) -> Result<Imported>
         let session = o["sessionId"].as_str().map(str::to_string);
         let content = &o["message"]["content"];
         match (o["type"].as_str(), content) {
-            (Some("user"), Value::String(prompt)) if !prompt.trim_start().starts_with('<') => {
+            // Every user turn is kept, with who the transcript says wrote
+            // it: a harness's own turn is recorded as that harness's, never
+            // dropped or judged by its words.
+            (Some("user"), Value::String(prompt)) => {
                 let obs = Observation {
+                    said_by: super::author::claude_code(&o),
                     folder: cwd.into(),
                     project: None,
                     harness: Some("claude-code".into()),
@@ -101,6 +105,7 @@ pub fn transcript(conn: &Connection, path: &std::path::Path) -> Result<Imported>
                         harness: Some("claude-code".into()),
                         session_id: session,
                         seen: Seen::Tool,
+                        said_by: None,
                         tool: Some(tool),
                         subject,
                         text,
