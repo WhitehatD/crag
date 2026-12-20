@@ -15,6 +15,7 @@
 //! Unlike the tool log, nothing here is ever pruned.
 
 pub mod author;
+pub mod backfill;
 pub mod import;
 pub mod passages;
 
