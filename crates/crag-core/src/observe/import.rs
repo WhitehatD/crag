@@ -191,8 +191,8 @@ mod tests {
                 },
                 said: Said {
                     flags: &[],
-                    kind_at: "origin.kind",
-                    person: "human",
+                    kind_at: &["origin.kind"],
+                    person: &["human"],
                 },
             }],
         }

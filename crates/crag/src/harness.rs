@@ -308,8 +308,12 @@ pub const CLAUDE_CODE_RECORD: crag_core::observe::author::Record = {
                 },
                 said: Said {
                     flags: &[("isCompactSummary", "compact-summary"), ("isMeta", "meta")],
-                    kind_at: "origin.kind",
-                    person: "human",
+                    // A line written before `origin` was recorded, or by a
+                    // caller that sets none (`claude -p`), still says where
+                    // the prompt came from in `promptSource`: `typed` in the
+                    // prompt box, else `sdk`, `system`, ...
+                    kind_at: &["origin.kind", "promptSource"],
+                    person: &["human", "typed"],
                 },
             },
             Shape {
@@ -318,11 +322,16 @@ pub const CLAUDE_CODE_RECORD: crag_core::observe::author::Record = {
                     ("attachment.type", "queued_command"),
                 ],
                 turn_at: None,
-                text: Text::Field("attachment.prompt"),
+                // A string, or text blocks when the prompt held more.
+                text: Text::Blocks {
+                    at: "attachment.prompt",
+                    kind: Some(("type", "text")),
+                    text_at: "text",
+                },
                 said: Said {
                     flags: &[],
-                    kind_at: "attachment.origin.kind",
-                    person: "human",
+                    kind_at: &["attachment.origin.kind"],
+                    person: &["human"],
                 },
             },
         ],
@@ -362,8 +371,8 @@ pub const QWEN_CODE_RECORD: crag_core::observe::author::Record = {
                     ("forkedFrom", "fork"),
                     ("isSidechain", "sidechain"),
                 ],
-                kind_at: "provenance",
-                person: "real_user",
+                kind_at: &["provenance"],
+                person: &["real_user"],
             },
         }],
     }
@@ -400,8 +409,8 @@ pub const CODEX_RECORD: crag_core::observe::author::Record = {
             },
             said: Said {
                 flags: &[],
-                kind_at: "provenance.type",
-                person: "user",
+                kind_at: &["provenance.type"],
+                person: &["user"],
             },
         }],
     }
