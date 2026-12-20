@@ -14,6 +14,7 @@
 //!
 //! Unlike the tool log, nothing here is ever pruned.
 
+pub mod author;
 pub mod import;
 pub mod passages;
 
@@ -75,7 +76,17 @@ pub struct Observation {
     /// What was seen, unscrubbed: [`record`] scrubs and caps it.
     #[serde(default)]
     pub text: String,
+    /// Who said a message, as the harness's own record of the turn says:
+    /// [`OPERATOR`] for what a person typed, else the harness's name for its
+    /// own turn (`task-notification`, `peer`, `compact-summary`). `None`
+    /// where the harness records no author: crag never works one out from
+    /// the text.
+    #[serde(default)]
+    pub said_by: Option<String>,
 }
+
+/// [`Observation::said_by`] for a message a person typed.
+pub const OPERATOR: &str = "operator";
 
 impl Observation {
     /// Whether there is nothing to keep: no text and no subject.
@@ -96,6 +107,7 @@ pub struct Recorded {
     pub tool: Option<String>,
     pub subject: Option<String>,
     pub text: String,
+    pub said_by: Option<String>,
 }
 
 /// Every line that carries a credential replaced by `[redacted: <kind>]`, the
@@ -151,8 +163,8 @@ pub(crate) fn insert(conn: &Connection, o: &Observation, seen_at: &str) -> Resul
         .filter(|s| !s.is_empty());
     conn.execute(
         "INSERT INTO observations
-             (seen_at, folder, project, harness, session_id, seen, tool, subject, text)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (seen_at, folder, project, harness, session_id, seen, tool, subject, text, said_by)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             seen_at,
             folder_key(&o.folder),
@@ -163,6 +175,7 @@ pub(crate) fn insert(conn: &Connection, o: &Observation, seen_at: &str) -> Resul
             o.tool,
             subject,
             text,
+            o.said_by,
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -181,7 +194,7 @@ pub fn recent(conn: &Connection, folder: &str, limit: usize) -> Result<Vec<Recor
     let folder = folder_key(folder);
     let folder = folder.as_str();
     let mut stmt = conn.prepare(
-        "SELECT id, seen_at, folder, project, session_id, seen, tool, subject, text
+        "SELECT id, seen_at, folder, project, session_id, seen, tool, subject, text, said_by
            FROM observations
           WHERE folder = ?1 OR folder LIKE ?2 ESCAPE '\\'
           ORDER BY id DESC
@@ -194,7 +207,7 @@ pub fn recent(conn: &Connection, folder: &str, limit: usize) -> Result<Vec<Recor
 
 /// The columns [`row`] reads, in its order.
 const COLUMNS: &str =
-    "o.id, o.seen_at, o.folder, o.project, o.session_id, o.seen, o.tool, o.subject, o.text";
+    "o.id, o.seen_at, o.folder, o.project, o.session_id, o.seen, o.tool, o.subject, o.text, o.said_by";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Recorded> {
     Ok(Recorded {
@@ -207,6 +220,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Recorded> {
         tool: r.get(6)?,
         subject: r.get(7)?,
         text: r.get(8)?,
+        said_by: r.get(9)?,
     })
 }
 
@@ -214,22 +228,26 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Recorded> {
 /// than the one asking, as its own record shows it. Sessions are closed, not
 /// ended, so this is read from what was seen, never from a note someone had
 /// to remember to write.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LeftOff {
     pub session_id: Option<String>,
     pub harness: Option<String>,
     /// When that session last saw anything here.
     pub last_seen_at: String,
-    /// The operator's last messages there, oldest first.
+    /// The operator's last messages there, oldest first: those the harness
+    /// recorded as typed by a person.
     pub said: Vec<String>,
+    /// Its last messages whose harness records no author, oldest first.
+    /// Never called the operator's: crag does not know who wrote them.
+    pub unattributed: Vec<String>,
     /// Its last distinct actions (tool and subject), oldest first.
     pub did: Vec<String>,
 }
 
-/// How many of the operator's last messages [`left_off`] keeps.
-pub const SAID_KEPT: usize = 3;
-/// How many distinct last actions [`left_off`] keeps.
-pub const DID_KEPT: usize = 6;
+/// How many of a session's last messages [`session`] keeps, of each kind.
+pub const SAID_KEPT: usize = 10;
+/// How many distinct last actions [`session`] keeps.
+pub const DID_KEPT: usize = 15;
 
 /// [`LeftOff`] for `folder`, as the session `asking` would be told it.
 ///
@@ -268,17 +286,59 @@ pub fn left_off(conn: &Connection, folder: &str, asking: Option<&str>) -> Result
     let mut stmt = conn.prepare(&format!(
         "SELECT {COLUMNS} FROM observations o
           WHERE o.session_id = ?1 AND (o.folder = ?2 OR o.folder LIKE ?3 ESCAPE '\\')
-          ORDER BY o.id DESC LIMIT 200"
+          ORDER BY o.id DESC LIMIT 400"
     ))?;
     let rows: Vec<Recorded> = stmt
         .query_map(params![session, folder, below], row)?
         .collect::<rusqlite::Result<_>>()?;
+    Ok(Some(told(session, harness, last_seen_at, &rows)))
+}
+
+/// One session's record, wherever it worked: what was said there and its
+/// last actions. `None` for a session the stream holds nothing of. This is
+/// what [`left_off`] points a new session to, opened whole.
+pub fn session(conn: &Connection, session_id: &str) -> Result<Option<LeftOff>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLUMNS}, o.harness FROM observations o
+          WHERE o.session_id = ?1 ORDER BY o.id DESC LIMIT 400"
+    ))?;
+    let rows: Vec<(Recorded, Option<String>)> = stmt
+        .query_map([session_id], |r| Ok((row(r)?, r.get(10)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let Some((newest, harness)) = rows.first() else {
+        return Ok(None);
+    };
+    let (last_seen_at, harness) = (newest.seen_at.clone(), harness.clone());
+    let rows: Vec<Recorded> = rows.into_iter().map(|(r, _)| r).collect();
+    Ok(Some(told(
+        session_id.to_string(),
+        harness,
+        last_seen_at,
+        &rows,
+    )))
+}
+
+/// [`LeftOff`] from a session's rows, newest first. A message goes by who
+/// the harness recorded as saying it: the operator's own words, a message of
+/// no recorded author, or a harness's own turn, which is left out.
+fn told(
+    session: String,
+    harness: Option<String>,
+    last_seen_at: String,
+    rows: &[Recorded],
+) -> LeftOff {
     let mut said = Vec::new();
+    let mut unattributed = Vec::new();
     let mut did: Vec<String> = Vec::new();
-    for r in &rows {
+    for r in rows {
         if r.seen == Seen::Message.as_str() {
-            if said.len() < SAID_KEPT {
-                said.push(one_line(&r.text, 200));
+            let kept = match r.said_by.as_deref() {
+                Some(OPERATOR) => &mut said,
+                None => &mut unattributed,
+                Some(_) => continue,
+            };
+            if kept.len() < SAID_KEPT {
+                kept.push(one_line(&r.text, 200));
             }
         } else if did.len() < DID_KEPT {
             let Some(action) = action(r.tool.as_deref(), r.subject.as_deref()) else {
@@ -290,14 +350,16 @@ pub fn left_off(conn: &Connection, folder: &str, asking: Option<&str>) -> Result
         }
     }
     said.reverse();
+    unattributed.reverse();
     did.reverse();
-    Ok(Some(LeftOff {
+    LeftOff {
         session_id: Some(session),
         harness,
         last_seen_at,
         said,
+        unattributed,
         did,
-    }))
+    }
 }
 
 /// What one tool call did, said the way a person would list it, or `None`
@@ -388,7 +450,7 @@ pub fn search(
     ))?;
     let pool = (limit * 8).max(40) as i64;
     let rows = stmt.query_map(params![terms.join(" OR "), pool], |r| {
-        Ok((row(r)?, r.get::<_, f64>(9)?, r.get::<_, String>(10)?))
+        Ok((row(r)?, r.get::<_, f64>(10)?, r.get::<_, String>(11)?))
     })?;
     let near = near.map(folder_key);
     let parent = near
@@ -582,6 +644,7 @@ mod tests {
             tool: Some("Read".into()),
             subject: Some("src/a.rs".into()),
             text: text.into(),
+            said_by: None,
         }
     }
 
@@ -663,7 +726,72 @@ mod tests {
             tool: None,
             subject: None,
             text: text.into(),
+            said_by: Some(OPERATOR.into()),
         }
+    }
+
+    /// A message its harness recorded as written by `by`, or by no one.
+    fn written(folder: &str, session: &str, text: &str, by: Option<&str>) -> Observation {
+        Observation {
+            said_by: by.map(str::to_string),
+            ..said(folder, session, text)
+        }
+    }
+
+    #[test]
+    fn only_what_the_harness_recorded_as_typed_is_the_operators_words() {
+        let conn = ledger();
+        record(&conn, &said("D:/w/crag", "old", "fix the recap")).unwrap();
+        record(
+            &conn,
+            &written(
+                "D:/w/crag",
+                "old",
+                "<agent-message>done</agent-message>",
+                Some("task-notification"),
+            ),
+        )
+        .unwrap();
+        record(
+            &conn,
+            &written(
+                "D:/w/crag",
+                "old",
+                "This session is being continued",
+                Some("compact-summary"),
+            ),
+        )
+        .unwrap();
+        record(
+            &conn,
+            &written(
+                "D:/w/crag",
+                "old",
+                "from an agent that records no author",
+                None,
+            ),
+        )
+        .unwrap();
+        record(&conn, &said("D:/w/crag", "new", "hi")).unwrap();
+        let got = left_off(&conn, "D:/w/crag", Some("new")).unwrap().unwrap();
+        assert_eq!(got.said, vec!["fix the recap"]);
+        assert_eq!(
+            got.unattributed,
+            vec!["from an agent that records no author"]
+        );
+    }
+
+    #[test]
+    fn a_sessions_record_is_opened_whole_by_its_id_wherever_it_worked() {
+        let conn = ledger();
+        record(&conn, &said("D:/w/crag", "s", "add observations")).unwrap();
+        record(&conn, &did("D:/w/crag/crates", "s", "Bash", "cargo test")).unwrap();
+        record(&conn, &said("D:/w/leyoda", "s", "and the brief")).unwrap();
+        let got = session(&conn, "s").unwrap().unwrap();
+        assert_eq!(got.said, vec!["add observations", "and the brief"]);
+        assert_eq!(got.did, vec!["ran cargo test"]);
+        assert_eq!(got.harness.as_deref(), Some("claude-code"));
+        assert_eq!(session(&conn, "nobody").unwrap(), None);
     }
 
     fn did(folder: &str, session: &str, tool_: &str, subject: &str) -> Observation {

@@ -258,6 +258,45 @@ pub struct Dialect {
     /// omitted matcher matches every tool; `*` is not a valid regex in a
     /// harness that reads matchers as regular expressions.
     pub tool_matcher: Option<&'static str>,
+    /// How this harness records who wrote a prompt ([`Author`]). Declared
+    /// from what the harness was seen to record, never assumed:
+    /// [`Author::Unrecorded`] until it is.
+    pub author: Author,
+}
+
+/// How a harness records who wrote a prompt: a person, or the harness itself
+/// (a subagent handing back, a background task finishing, an inserted
+/// summary). Part of the payload contract, like the fields above. crag
+/// never works an author out from the words of a prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Author {
+    /// The harness records no author crag can read: its prompts are kept
+    /// with none, and never called the operator's.
+    Unrecorded,
+    /// The hook is only ever given what a person typed: the harness, or
+    /// crag's own integration in it, passes nothing else on.
+    Typed,
+    /// The harness's transcript records each turn's author. The hook's
+    /// payload names the transcript (`path_at`) and the turn (`turn_at`);
+    /// the turn is read there, in the harness's own format.
+    Transcript {
+        path_at: &'static [&'static str],
+        turn_at: &'static [&'static str],
+        format: TranscriptFormat,
+    },
+}
+
+/// A transcript format whose turns record their author.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptFormat {
+    /// Claude Code's JSONL: a user turn carries `promptId`, and
+    /// `origin.kind` says who wrote it (`human` for a person), with
+    /// `isMeta` and `isCompactSummary` on turns Claude Code inserts.
+    ClaudeCode,
+    /// Codex's rollout JSONL: a user message carries its `turn_id`, and
+    /// each content item a `provenance.type` (`user` for a person,
+    /// `harness`, `agents_md`).
+    Codex,
 }
 
 /// Which product.
@@ -348,6 +387,11 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
+                author: Author::Transcript {
+                    path_at: &["transcript_path"],
+                    turn_at: &["prompt_id"],
+                    format: TranscriptFormat::ClaudeCode,
+                },
             },
             Harness::Codex => Dialect {
                 name: "codex",
@@ -416,6 +460,11 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
+                author: Author::Transcript {
+                    path_at: &["transcript_path"],
+                    turn_at: &["turn_id"],
+                    format: TranscriptFormat::Codex,
+                },
             },
             Harness::Cursor => Dialect {
                 name: "cursor",
@@ -474,6 +523,8 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
+                // Not yet seen to record who wrote a prompt.
+                author: Author::Unrecorded,
             },
             // Pinned from xai-org/grok-build's own source (crates/codegen/
             // xai-grok-hooks: event.rs, runner/, discovery.rs), read
@@ -531,6 +582,8 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
+                // Not yet seen to record who wrote a prompt.
+                author: Author::Unrecorded,
             },
             // docs.github.com/en/copilot/reference/hooks-configuration, read
             // 2026-10-18. Every `*.json` in ~/.copilot/hooks/ is loaded, with
@@ -583,6 +636,8 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
+                // Not yet seen to record who wrote a prompt.
+                author: Author::Unrecorded,
             },
             // google-gemini/gemini-cli's source (packages/core/src/hooks/),
             // read 2026-10-18. Hooks are on by default
@@ -633,6 +688,8 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
+                // Not yet seen to record who wrote a prompt.
+                author: Author::Unrecorded,
             },
             // kiro.dev/docs/hooks, /docs/hooks/types, /docs/hooks/actions,
             // /docs/cli/v3/hooks-migration, /docs/mcp/configuration,
@@ -680,6 +737,8 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[("prompt", "USER_PROMPT")],
                 tool_matcher: Some("*"),
+                // Not yet seen to record who wrote a prompt.
+                author: Author::Unrecorded,
             },
             // Devin Desktop (formerly Windsurf) and Devin CLI share one
             // format (docs.devin.ai/cli/extensibility/hooks/overview.md,
@@ -737,6 +796,8 @@ impl Harness {
                 detect_env: &["DEVIN_PROJECT_DIR"],
                 env_fields: &[("cwd", "DEVIN_PROJECT_DIR")],
                 tool_matcher: Some("*"),
+                // Not yet seen to record who wrote a prompt.
+                author: Author::Unrecorded,
             },
             // qwenlm.github.io/qwen-code-docs/en/users/features/hooks,
             // configuration/settings, features/mcp; QwenLM/qwen-code
@@ -785,6 +846,8 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
+                // Not yet seen to record who wrote a prompt.
+                author: Author::Unrecorded,
             },
             // docs.factory.com/cli/configuration/hooks-guide, /mcp,
             // /agents-md, read 2026-12-01. The hook map sits under `hooks` in
@@ -831,6 +894,8 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: None,
+                // Not yet seen to record who wrote a prompt.
+                author: Author::Unrecorded,
             },
             // OpenCode 1.x and 2.x, the CLI and the desktop app alike
             // (opencode.ai/docs: config, plugins, build/plugins,
@@ -910,6 +975,7 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: None,
+                author: Author::Typed,
             },
         }
     }
@@ -1089,6 +1155,10 @@ pub struct Incoming {
     /// What the tool returned, as text ([`response_text`]). `None` where the
     /// harness does not say.
     pub response: Option<String>,
+    /// Who wrote the prompt, as the harness records it ([`said_by`]):
+    /// [`crag_core::observe::OPERATOR`] for a person. `None` where the
+    /// harness does not say.
+    pub said_by: Option<String>,
 }
 
 /// One tool call as the tool log records it.
@@ -1280,6 +1350,31 @@ pub fn normalize_with(
             .find_map(|f| raw_at(v, f))
             .map(response_text)
             .filter(|t| !t.trim().is_empty()),
+        said_by: None,
+    }
+}
+
+/// Who wrote the prompt of payload `v`, as `harness` records it
+/// ([`Dialect::author`]). `None` for a payload with no prompt, a harness
+/// that records no author, or a turn its transcript does not hold.
+pub fn said_by(harness: Harness, v: &Value, prompt: &str) -> Option<String> {
+    use crag_core::observe::{author, OPERATOR};
+    match harness.dialect().author {
+        Author::Unrecorded => None,
+        Author::Typed => Some(OPERATOR.to_string()),
+        Author::Transcript {
+            path_at,
+            turn_at,
+            format,
+        } => {
+            let path = first(v, path_at).filter(|p| !p.is_empty())?;
+            let turn = first(v, turn_at).filter(|t| !t.is_empty())?;
+            let path = Path::new(&path);
+            match format {
+                TranscriptFormat::ClaudeCode => author::claude_code_turn(path, &turn, prompt),
+                TranscriptFormat::Codex => author::codex_turn(path, &turn, prompt),
+            }
+        }
     }
 }
 

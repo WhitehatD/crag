@@ -106,6 +106,7 @@ const MIGRATIONS: &[Migration] = &[
     (53, "passages", passages),
     (54, "subject_lookup", subject_lookup),
     (55, "usage_counts", usage_counts),
+    (56, "who_said_it", who_said_it),
 ];
 
 /// Counts per UTC day ([`crate::usage`]): hook runs, their time bands and
@@ -139,7 +140,7 @@ fn subject_lookup(conn: &Connection) -> Result<()> {
 /// recorded. Their vectors are computed by the daemon in the background.
 fn passages(conn: &Connection) -> Result<()> {
     crate::observe::passages::ensure(conn)?;
-    crate::observe::passages::rebuild(conn)?;
+    crate::observe::passages::rebuild_without_authors(conn)?;
     Ok(())
 }
 
@@ -1125,6 +1126,19 @@ fn trust_from_history(_conn: &Connection) -> Result<()> {
 /// One vector per ledger source, from one named model, for recall by meaning
 /// ([`crate::recall::embed`]). `vector` is `dims` little-endian `f32`s. Rows from a
 /// model other than the one a build reads are ignored and embedded again.
+/// Who said each message, as the harness recorded it
+/// ([`crate::observe::Observation::said_by`]). Messages recorded before this
+/// carry none: their author was never recorded.
+fn who_said_it(conn: &Connection) -> Result<()> {
+    let has: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('observations') WHERE name = 'said_by'")?
+        .exists([])?;
+    if !has {
+        conn.execute_batch("ALTER TABLE observations ADD COLUMN said_by TEXT;")?;
+    }
+    Ok(())
+}
+
 fn embeddings(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS source_embeddings (
