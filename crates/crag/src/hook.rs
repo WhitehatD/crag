@@ -661,6 +661,12 @@ fn try_run(
     if let Some(o) = observation_of(harness, event, &incoming, project) {
         observe_via_daemon(daemon_url, &o);
     }
+    // At a turn's end every harness has written the turn's prompt to its
+    // transcript, including one that writes it after its prompt hook runs:
+    // the daemon gives the session's messages their recorded authors.
+    if event == Event::Reply {
+        settle_authors(daemon_url, harness, &payload, &incoming);
+    }
 
     let Some(here) = standing else {
         // Not in a repository. Nothing to say, and saying so would be noise.
@@ -2069,6 +2075,31 @@ fn observe_via_daemon(daemon_url: &str, o: &crag_core::observe::Observation) {
     let _ = to_daemon(&format!("{daemon_url}/observe"))
         .timeout(OBSERVE_WAIT)
         .send_json(o);
+}
+
+/// Ask the daemon to read who wrote the session's messages from the
+/// transcript `payload` names, for a harness that records it.
+fn settle_authors(
+    daemon_url: &str,
+    harness: Harness,
+    payload: &serde_json::Value,
+    incoming: &Incoming,
+) {
+    let harness::Author::Recorded(record) = harness.dialect().author else {
+        return;
+    };
+    let (Some(path), Some(session)) = (
+        harness::field(payload, record.path_at).filter(|p| !p.is_empty()),
+        incoming.session_id.as_deref(),
+    ) else {
+        return;
+    };
+    let body = serde_json::json!({
+        "harness": harness.name(), "session_id": session, "transcript_path": path,
+    });
+    let _ = to_daemon(&format!("{daemon_url}/authors"))
+        .timeout(OBSERVE_WAIT)
+        .send_json(body);
 }
 
 /// The most one observation may take from a hook's wait. An append is a
