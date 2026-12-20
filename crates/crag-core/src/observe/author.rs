@@ -35,6 +35,15 @@ pub fn claude_code(entry: &Value) -> Option<String> {
     }
 }
 
+/// A prompt Claude Code queued because it arrived while the agent was
+/// working: an `attachment` entry of type `queued_command`, whose own
+/// `origin` says who wrote it. `None` for any other entry.
+fn queued(entry: &Value) -> Option<&Value> {
+    let a = &entry["attachment"];
+    (entry["type"] == "attachment" && a["type"] == "queued_command" && a["prompt"].is_string())
+        .then_some(a)
+}
+
 /// The text of a Claude Code user entry: its string content, or its text
 /// blocks joined by newlines.
 pub fn claude_code_text(entry: &Value) -> Option<String> {
@@ -70,17 +79,23 @@ pub fn codex_provenance(kind: &str) -> Option<String> {
 /// candidates decide only when they all record the same author. `None`
 /// when the transcript cannot be read, holds no such turn, or does not say.
 pub fn claude_code_turn(path: &Path, prompt_id: &str, prompt: &str) -> Option<String> {
-    let candidates: Vec<Value> = tail_lines(path)?
-        .into_iter()
+    let entries = tail_lines(path)?;
+    let candidates: Vec<(String, Option<String>)> = entries
+        .iter()
         .filter(|e| e["type"] == "user" && e["promptId"].as_str() == Some(prompt_id))
-        .filter(|e| claude_code_text(e).is_some())
+        .filter_map(|e| Some((claude_code_text(e)?, claude_code(e))))
         .collect();
-    decide(
-        candidates
-            .iter()
-            .map(|e| (claude_code_text(e).unwrap_or_default(), claude_code(e))),
-        prompt,
-    )
+    if !candidates.is_empty() {
+        return decide(candidates.into_iter(), prompt);
+    }
+    // A prompt queued while the agent worked has no turn under its id yet:
+    // the newest queued entry with its exact text is the one.
+    let newest = entries
+        .iter()
+        .rev()
+        .filter_map(queued)
+        .find(|a| a["prompt"].as_str().map(str::trim) == Some(prompt.trim()))?;
+    claude_code(newest)
 }
 
 /// Who wrote the prompt `prompt` of Codex turn `turn_id`, read from the end
@@ -111,6 +126,90 @@ pub fn codex_turn(path: &Path, turn_id: &str, prompt: &str) -> Option<String> {
         }
     }
     decide(items.into_iter(), prompt)
+}
+
+/// One user turn of a transcript: its session, what it said, when, and who
+/// the transcript records as saying it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    pub session: String,
+    pub text: String,
+    pub at: Option<String>,
+    pub said_by: Option<String>,
+}
+
+/// Every user turn of a Claude Code transcript.
+pub fn claude_code_turns(path: &Path) -> Vec<Turn> {
+    lines(path)
+        .into_iter()
+        .filter_map(|e| {
+            let session = e["sessionId"].as_str()?.to_string();
+            let at = e["timestamp"].as_str().map(str::to_string);
+            if let Some(a) = queued(&e) {
+                return Some(Turn {
+                    session,
+                    text: a["prompt"].as_str()?.to_string(),
+                    at,
+                    said_by: claude_code(a),
+                });
+            }
+            (e["type"] == "user").then_some(())?;
+            Some(Turn {
+                session,
+                text: claude_code_text(&e)?,
+                at,
+                said_by: claude_code(&e),
+            })
+        })
+        .collect()
+}
+
+/// Every user content item of a Codex rollout, each with its own
+/// provenance. The session is the rollout's `session_meta` id.
+pub fn codex_turns(path: &Path) -> Vec<Turn> {
+    let all = lines(path);
+    let Some(session) = all
+        .iter()
+        .find(|e| e["type"] == "session_meta")
+        .and_then(|e| e["payload"]["id"].as_str())
+        .map(str::to_string)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in &all {
+        let p = &e["payload"];
+        if e["type"] != "response_item" || p["type"] != "message" || p["role"] != "user" {
+            continue;
+        }
+        let provenance =
+            p["internal_chat_message_metadata_passthrough"]["content_item_metadata"].as_array();
+        for (i, item) in p["content"].as_array().into_iter().flatten().enumerate() {
+            let Some(text) = item["text"].as_str() else {
+                continue;
+            };
+            out.push(Turn {
+                session: session.clone(),
+                text: text.to_string(),
+                at: e["timestamp"].as_str().map(str::to_string),
+                said_by: provenance
+                    .and_then(|m| m.get(i))
+                    .and_then(|m| m["provenance"]["type"].as_str())
+                    .and_then(codex_provenance),
+            });
+        }
+    }
+    out
+}
+
+/// Every JSON line of `path`, oldest first.
+fn lines(path: &Path) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect()
 }
 
 /// The author of the candidate whose text is `prompt`; else the author
@@ -201,6 +300,33 @@ mod tests {
             Some(OPERATOR)
         );
         assert_eq!(claude_code_turn(&path, "missing", "x"), None);
+    }
+
+    #[test]
+    fn a_prompt_queued_while_the_agent_worked_is_read_from_its_queued_entry() {
+        let path = file(
+            "queued",
+            &[
+                json!({"type":"attachment","sessionId":"s","timestamp":"2026-11-25T21:58:23Z",
+                       "attachment":{"type":"queued_command","prompt":"also this",
+                                     "origin":{"kind":"human"}}}),
+                json!({"type":"attachment","sessionId":"s",
+                       "attachment":{"type":"queued_command","prompt":"<task-notification>x</task-notification>",
+                                     "origin":{"kind":"task-notification"}}}),
+            ],
+        );
+        assert_eq!(
+            claude_code_turn(&path, "p9", "also this").as_deref(),
+            Some(OPERATOR)
+        );
+        assert_eq!(
+            claude_code_turn(&path, "p9", "<task-notification>x</task-notification>").as_deref(),
+            Some("task-notification")
+        );
+        assert_eq!(claude_code_turn(&path, "p9", "not queued"), None);
+        let turns = claude_code_turns(&path);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].said_by.as_deref(), Some(OPERATOR));
     }
 
     #[test]

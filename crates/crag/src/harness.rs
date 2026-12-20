@@ -283,6 +283,10 @@ pub enum Author {
         path_at: &'static [&'static str],
         turn_at: &'static [&'static str],
         format: TranscriptFormat,
+        /// Where the harness keeps its transcripts, home-relative, each
+        /// searched below for `*.jsonl`: what `crag authors` reads to give
+        /// messages recorded before authors were.
+        kept_in: &'static [&'static str],
     },
 }
 
@@ -391,6 +395,7 @@ impl Harness {
                     path_at: &["transcript_path"],
                     turn_at: &["prompt_id"],
                     format: TranscriptFormat::ClaudeCode,
+                    kept_in: &[".claude/projects"],
                 },
             },
             Harness::Codex => Dialect {
@@ -464,6 +469,7 @@ impl Harness {
                     path_at: &["transcript_path"],
                     turn_at: &["turn_id"],
                     format: TranscriptFormat::Codex,
+                    kept_in: &[".codex/sessions", ".codex/archived_sessions"],
                 },
             },
             Harness::Cursor => Dialect {
@@ -1366,6 +1372,7 @@ pub fn said_by(harness: Harness, v: &Value, prompt: &str) -> Option<String> {
             path_at,
             turn_at,
             format,
+            ..
         } => {
             let path = first(v, path_at).filter(|p| !p.is_empty())?;
             let turn = first(v, turn_at).filter(|t| !t.is_empty())?;
@@ -4011,5 +4018,45 @@ inherit = "core"
             "tool_response": "should not be read"
         });
         assert_eq!(normalize(Harness::Copilot, &payload).response, None);
+    }
+}
+
+/// The user turns of every transcript `harness` keeps under `home`
+/// ([`Author::Transcript`]'s `kept_in`), and how many files they came from.
+/// Empty for a harness that keeps none crag can read.
+pub fn kept_turns(harness: Harness, home: &Path) -> (Vec<crag_core::observe::author::Turn>, usize) {
+    use crag_core::observe::author;
+    let Author::Transcript {
+        format, kept_in, ..
+    } = harness.dialect().author
+    else {
+        return (Vec::new(), 0);
+    };
+    let mut files = Vec::new();
+    for dir in kept_in {
+        jsonl_below(&join_rel(home, dir), &mut files);
+    }
+    let turns = files
+        .iter()
+        .flat_map(|f| match format {
+            TranscriptFormat::ClaudeCode => author::claude_code_turns(f),
+            TranscriptFormat::Codex => author::codex_turns(f),
+        })
+        .collect();
+    (turns, files.len())
+}
+
+/// Every `*.jsonl` file at or below `dir`.
+fn jsonl_below(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        if path.is_dir() {
+            jsonl_below(&path, out);
+        } else if path.extension().is_some_and(|x| x == "jsonl") {
+            out.push(path);
+        }
     }
 }

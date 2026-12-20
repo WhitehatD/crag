@@ -213,17 +213,63 @@ pub fn rebuild_without_authors(conn: &Connection) -> Result<usize> {
     rebuild_reading(conn, "NULL")
 }
 
+/// The passages of `sessions` rebuilt from their observations, as
+/// [`rebuild`] builds them: what a backfill of authors changes. Their
+/// vectors are made again when the daemon next embeds.
+pub fn rebuild_sessions(conn: &Connection, sessions: &[String]) -> Result<usize> {
+    let mut n = 0;
+    for session in sessions {
+        type Old = (i64, String, Option<Vec<u8>>);
+        let old: Vec<Old> = conn
+            .prepare("SELECT id, text, vector FROM passages WHERE session_key = ?1")?
+            .query_map([session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut vectors: HashMap<String, Vec<u8>> = HashMap::new();
+        for (id, text, vector) in old {
+            conn.execute(
+                "INSERT INTO passages_fts (passages_fts, rowid, text) VALUES ('delete', ?1, ?2)",
+                params![id, text],
+            )?;
+            conn.execute("DELETE FROM passages WHERE id = ?1", [id])?;
+            if let Some(v) = vector {
+                vectors.insert(text, v);
+            }
+        }
+        n += extend_all(conn, "said_by", "AND session_id = ?1", &[session])?;
+        // A passage whose words did not change keeps the vector it had.
+        let rebuilt: Vec<(i64, String)> = conn
+            .prepare("SELECT id, text FROM passages WHERE session_key = ?1")?
+            .query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, text) in rebuilt {
+            if let Some(v) = vectors.get(&text) {
+                conn.execute(
+                    "UPDATE passages SET vector = ?1 WHERE id = ?2",
+                    params![v, id],
+                )?;
+            }
+        }
+    }
+    Ok(n)
+}
+
 /// [`rebuild`], with `said_by` read from the expression `said_by`.
 fn rebuild_reading(conn: &Connection, said_by: &str) -> Result<usize> {
     conn.execute_batch(
         "DELETE FROM passages; INSERT INTO passages_fts (passages_fts) VALUES ('delete-all');",
     )?;
+    extend_all(conn, said_by, "", &[])
+}
+
+/// Every message and reply matching `filter` (with `args`) added to its
+/// session's passages, oldest first; how many there were.
+fn extend_all(conn: &Connection, said_by: &str, filter: &str, args: &[&String]) -> Result<usize> {
     let mut stmt = conn.prepare(&format!(
         "SELECT id, seen_at, folder, project, session_id, seen, text, {said_by} FROM observations
-              WHERE seen IN ('message', 'reply') ORDER BY id"
+              WHERE seen IN ('message', 'reply') {filter} ORDER BY id"
     ))?;
     let rows: Vec<ObservedRow> = stmt
-        .query_map([], |r| {
+        .query_map(rusqlite::params_from_iter(args), |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,

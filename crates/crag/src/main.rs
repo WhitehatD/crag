@@ -127,6 +127,12 @@ fn main() -> Result<()> {
                 .unwrap_or_else(default_db);
             index(&db)
         }
+        Some("authors") => {
+            let db = flag(&args[1..], "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_db);
+            authors(&db, args.iter().any(|a| a == "--write"))
+        }
         Some("agents") => agents(args.iter().any(|a| a == "--json")),
         Some("login") => account::login(&args[1..]),
         Some("logout") => account::logout(),
@@ -288,6 +294,50 @@ fn models_dir() -> PathBuf {
 /// idle priority, so it takes only what no other program on the machine
 /// wants. Writes only `note_sentences`, rows derived from each note's own
 /// words; the daemon backfills the same rows slowly, and either may run.
+/// Give messages recorded before crag recorded who wrote them the author
+/// their harness's own transcripts record ([`crag_core::observe::backfill`]).
+/// Counts only, unless `write`.
+fn authors(db: &std::path::Path, write: bool) -> Result<()> {
+    let conn = rusqlite::Connection::open(db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    crag_core::store::schema::ensure(&conn)?;
+    let home = home_dir();
+    for h in harness::Harness::ALL {
+        let (turns, files) = harness::kept_turns(h, &home);
+        let b = crag_core::observe::backfill::authors(&conn, h.name(), &turns, write)?;
+        if b.messages == 0 && files == 0 {
+            continue;
+        }
+        println!(
+            "{}: {} messages without an author; {files} transcripts, {} turns",
+            h.name(),
+            b.messages,
+            turns.len()
+        );
+        for (by, n) in &b.given {
+            println!("  given {by}: {n}");
+        }
+        println!(
+            "  left without: {} in no transcript, {} no turn with that text, {} turns disagree, {} turn records none",
+            b.no_transcript, b.no_turn, b.ambiguous, b.unrecorded
+        );
+        let [near, minutes, far, unknown] = b.gap;
+        println!(
+            "  time from the matched turn: {near} within 10 s, {minutes} within 10 min, {far} further, {unknown} unknown"
+        );
+        if write {
+            println!(
+                "  passages rebuilt for {} sessions",
+                b.sessions_changed.len()
+            );
+        }
+    }
+    if !write {
+        println!("Nothing written. Run with --write to record these authors.");
+    }
+    Ok(())
+}
+
 fn index(db: &std::path::Path) -> Result<()> {
     idle_priority();
     let sem = crag_core::recall::embed::Semantic::open(&models_dir())?;
