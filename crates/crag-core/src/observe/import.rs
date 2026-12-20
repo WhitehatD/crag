@@ -186,8 +186,7 @@ mod tests {
                 turn_at: Some("promptId"),
                 text: Text::Blocks {
                     at: "message.content",
-                    kind_at: "type",
-                    kind: "text",
+                    kind: Some(("type", "text")),
                     text_at: "text",
                 },
                 said: Said {
