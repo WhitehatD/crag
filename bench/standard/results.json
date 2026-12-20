@@ -2,12 +2,20 @@
   "note": "Scores computed from the per-question result files these scripts write; the files themselves stay local.",
   "longmemeval_s": {
     "script": "lme_all.py",
-    "questions_answered": 282,
-    "questions_total": 500,
-    "omnimemeval_grader_pct": 81.9,
-    "longmemeval_judge_pct": 78.4,
+    "questions": 500,
+    "omnimemeval_grader_pct": 85.4,
+    "longmemeval_judge_pct": 80.2,
+    "every_note_pasted_in_pct": 67.8,
     "answerer": "Claude Haiku 5.5",
-    "stopped": "the run stopped after 282 of 500 questions"
+    "by_type_omnimemeval_pct": {
+      "single-session-user": 94.3,
+      "single-session-assistant": 94.6,
+      "knowledge-update": 89.7,
+      "temporal-reasoning": 84.2,
+      "multi-session": 78.2,
+      "single-session-preference": 73.3
+    },
+    "settings": "LME_SAID=30 LME_REPLY_CHARS=2000, crag d9e3487; 282 questions on a rented box 2026-12-01, 40 locally and 178 on Daytona 2026-12-21, same build and settings"
   },
   "locomo": {
     "script": "locomo_present.py (on the ledger locomo.py built)",

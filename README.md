@@ -131,7 +131,7 @@ history.
 
 | | crag | Published, for comparison |
 |---|---:|---|
-| LongMemEval_S, 282 of 500 questions | 81.9% (OmniMemEval grader, as MemOS used); 78.4% with LongMemEval's own judge | MemOS 89, cachly 90, Zep 80, Letta 78, Supermemory 66, Mem0 56 |
+| LongMemEval_S, 500 questions | 85.4% (OmniMemEval grader, as MemOS used); 80.2% with LongMemEval's own judge | MemOS 89, cachly 90, Zep 80, Letta 78, Supermemory 66, Mem0 56 |
 | LoCoMo, 1,540 questions | 84.9% | Letta 74, Mem0 68, Zep 66, LangMem 58 (Mem0 paper); whole chat pasted in 84.5 |
 | BEAM 100K, OmniMemEval's judge | 71.5 | Mem0 70.4, Zep 68.7, MemOS 66.9 on the same judge |
 | Search, right note in the top 20 of 233 real prompts | 55.7% | agentmemory 35.6%, ai-memory 33.0%, Zep 22.6%, Mem0 21.5% |
