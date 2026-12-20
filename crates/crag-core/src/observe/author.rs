@@ -91,10 +91,11 @@ pub struct Said {
     /// written by the harness, or for another agent, and is recorded under
     /// this name. Checked first, in order.
     pub flags: &'static [(At, &'static str)],
-    /// Where the author's kind is: `person` is a person, recorded as
-    /// [`OPERATOR`]; any other kind is recorded as the harness wrote it.
-    pub kind_at: At,
-    pub person: &'static str,
+    /// Where the author's kind is, in order: the first path the line holds
+    /// a string at says it. A kind in `person` is a person, recorded as
+    /// [`OPERATOR`]; any other is recorded as the harness wrote it.
+    pub kind_at: &'static [At],
+    pub person: &'static [&'static str],
 }
 
 /// One user turn of a transcript.
@@ -133,10 +134,14 @@ fn author(v: &Value, said: &Said) -> Option<String> {
     {
         return Some((*name).to_string());
     }
-    match get(v, said.kind_at).as_str()? {
-        "" => None,
-        kind if kind == said.person => Some(OPERATOR.to_string()),
-        kind => Some(kind.to_string()),
+    let kind = said
+        .kind_at
+        .iter()
+        .find_map(|at| get(v, at).as_str().filter(|k| !k.is_empty()))?;
+    if said.person.contains(&kind) {
+        Some(OPERATOR.to_string())
+    } else {
+        Some(kind.to_string())
     }
 }
 
@@ -342,8 +347,8 @@ mod tests {
                 },
                 said: Said {
                     flags: &[("inserted", "inserted")],
-                    kind_at: "by",
-                    person: "me",
+                    kind_at: &["by"],
+                    person: &["me"],
                 },
             },
             Shape {
@@ -352,8 +357,8 @@ mod tests {
                 text: Text::Field("said"),
                 said: Said {
                     flags: &[],
-                    kind_at: "by",
-                    person: "me",
+                    kind_at: &["by"],
+                    person: &["me"],
                 },
             },
         ],
@@ -376,8 +381,8 @@ mod tests {
             },
             said: Said {
                 flags: &[],
-                kind_at: "from",
-                person: "me",
+                kind_at: &["from"],
+                person: &["me"],
             },
         }],
         ..PLAIN
