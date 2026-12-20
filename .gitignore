@@ -55,6 +55,8 @@ desktop.ini
 
 # A benchmark run's copies of a ledger and its outputs stay local.
 bench/*/out/
+bench/standard/runs/
+bench/standard/data/
 bench/**/*.db
 bench/**/*.jsonl
 bench/**/*_rows.json
