@@ -375,6 +375,7 @@ fn router(registry: Arc<Registry>) -> Router {
         .route("/first-prompt", post(first_prompt))
         .route("/touch", post(touch))
         .route("/observe", post(observe))
+        .route("/authors", post(authors))
         .route("/before", post(before))
         .route("/after", post(after))
         .route("/edited", post(edited))
@@ -2522,6 +2523,41 @@ async fn observe(
     }
 }
 
+/// What a turn's end asks of `/authors`.
+#[derive(serde::Deserialize)]
+struct AuthorsIn {
+    harness: String,
+    session_id: String,
+    transcript_path: String,
+}
+
+/// `/authors`: give the session's messages that have no author yet the one
+/// its harness's transcript now records ([`crag_core::observe::backfill`]).
+/// Sent at a turn's end, when every harness has written the turn; answered
+/// at once, the transcript read off the caller's clock.
+async fn authors(Ledger(app): Ledger, Json(body): Json<AuthorsIn>) -> impl IntoResponse {
+    let Some(harness) = crate::harness::Harness::parse(&body.harness) else {
+        return fail(format!("no harness {:?}", body.harness)).into_response();
+    };
+    let crate::harness::Author::Recorded(record) = harness.dialect().author else {
+        return Json(serde_json::json!({ "ok": true, "recorded": false })).into_response();
+    };
+    tokio::task::spawn_blocking(move || {
+        let path = std::path::Path::new(&body.transcript_path);
+        let turns = crag_core::observe::author::recent_turns(path, &record, &body.session_id);
+        if turns.is_empty() {
+            return;
+        }
+        let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+        if crag_core::observe::backfill::of_session(&conn, &body.harness, &body.session_id, &turns)
+            .is_ok()
+        {
+            app.work.notify_one();
+        }
+    });
+    Json(serde_json::json!({ "ok": true, "recorded": true })).into_response()
+}
+
 /// `/clock` (replay daemons only): `{"at": "<ISO-8601 instant>"}` sets the
 /// time every ledger timestamp reads; `{"at": null}` gives it back to the
 /// system clock.
@@ -3034,6 +3070,70 @@ refs: builds on #{mine}") }),
         )
         .await;
         assert_eq!(cites_mine["unshown"], serde_json::json!([]), "{cites_mine}");
+    }
+
+    #[tokio::test]
+    async fn a_turns_end_gives_its_prompt_the_author_codex_wrote_after_the_hook() {
+        let Bed { app, db, .. } = bed("authors");
+        // Codex runs its prompt hook before it writes the turn: the prompt
+        // is recorded with no author.
+        let resp = post(
+            &app,
+            "/observe",
+            serde_json::json!({
+                "folder": "D:/w", "seen": "message", "text": "reset its password",
+                "harness": "codex", "session_id": "s1"
+            }),
+        )
+        .await;
+        assert_eq!(resp["ok"], true, "{resp}");
+        // By the turn's end the rollout holds it.
+        let dir = std::env::temp_dir().join(format!("crag-authors-route-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rollout = dir.join("rollout.jsonl");
+        let lines = [
+            serde_json::json!({"type":"session_meta","payload":{"id":"s1"}}),
+            serde_json::json!({"type":"response_item","timestamp":"2026-12-20T10:00:00Z","payload":{
+                "type":"message","role":"user",
+                "content":[{"type":"input_text","text":"# AGENTS.md"},{"type":"input_text","text":"reset its password"}],
+                "internal_chat_message_metadata_passthrough":{"turn_id":"t1",
+                    "content_item_metadata":[{"provenance":{"type":"agents_md"}},{"provenance":{"type":"user"}}]}}}),
+        ];
+        std::fs::write(&rollout, lines.map(|l| l.to_string()).join("\n")).unwrap();
+        let resp = post(
+            &app,
+            "/authors",
+            serde_json::json!({
+                "harness": "codex", "session_id": "s1",
+                "transcript_path": crag_core::paths::slash(&rollout)
+            }),
+        )
+        .await;
+        assert_eq!(resp["recorded"], true, "{resp}");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let mut said_by: Option<String> = None;
+        for _ in 0..50 {
+            said_by = conn
+                .query_row(
+                    "SELECT said_by FROM observations WHERE seen = 'message'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if said_by.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(said_by.as_deref(), Some(crag_core::observe::OPERATOR));
+        // A harness that records no author is answered without reading.
+        let resp = post(
+            &app,
+            "/authors",
+            serde_json::json!({"harness": "gemini-cli", "session_id": "s1", "transcript_path": "x"}),
+        )
+        .await;
+        assert_eq!(resp["recorded"], false, "{resp}");
     }
 
     #[tokio::test]

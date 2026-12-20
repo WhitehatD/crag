@@ -1252,6 +1252,11 @@ fn at(v: &Value, field: &str) -> Option<String> {
     }
 }
 
+/// The first of `fields` that payload `v` carries, as a string.
+pub fn field(v: &Value, fields: &[&str]) -> Option<String> {
+    first(v, fields)
+}
+
 /// The first of several declared fields that this payload actually carries.
 fn first(v: &Value, fields: &[&str]) -> Option<String> {
     fields.iter().find_map(|f| at(v, f))
@@ -4117,5 +4122,49 @@ mod declared_records_on_real_transcripts {
             out += &dump(std::path::Path::new(&p), &super::CODEX_RECORD, "codex");
         }
         std::fs::write(std::env::var("CRAG_AUTHOR_OUT").unwrap(), out).unwrap();
+    }
+}
+
+/// For the Codex rollout in `CRAG_AUTHOR_ROLLOUT`: for every person-typed
+/// item, the rollout cut just before the line that holds it (what Codex has
+/// written when its prompt hook runs) must give no author, and the whole
+/// rollout (what a turn's end reads) must give the operator. Prints the
+/// counts. Run by hand with `--ignored`.
+#[cfg(test)]
+mod codex_hook_time_on_a_real_rollout {
+    #[test]
+    #[ignore]
+    fn cut() {
+        use crag_core::observe::{author, OPERATOR};
+        let src = std::env::var("CRAG_AUTHOR_ROLLOUT").unwrap();
+        let text = std::fs::read_to_string(&src).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let dir = std::env::temp_dir().join(format!("crag-codex-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cut_path = dir.join("cut.jsonl");
+        let (mut checked, mut wrong_at_hook, mut right_at_end) = (0, 0, 0);
+        for (i, l) in lines.iter().enumerate() {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap_or_default();
+            for (turn, said, by) in author::line_turns(&v, &super::CODEX_RECORD) {
+                if by.as_deref() != Some(OPERATOR) {
+                    continue;
+                }
+                let turn = turn.unwrap();
+                checked += 1;
+                std::fs::write(&cut_path, lines[..i].join("\n")).unwrap();
+                if author::turn_author(&cut_path, &super::CODEX_RECORD, &turn, &said).is_some() {
+                    wrong_at_hook += 1;
+                }
+                let whole = std::path::Path::new(&src);
+                if author::turn_author(whole, &super::CODEX_RECORD, &turn, &said).as_deref()
+                    == Some(OPERATOR)
+                {
+                    right_at_end += 1;
+                }
+            }
+        }
+        println!("typed prompts {checked}: author given before written {wrong_at_hook}, operator at turn end {right_at_end}");
+        assert_eq!(wrong_at_hook, 0);
+        assert_eq!(right_at_end, checked);
     }
 }

@@ -97,7 +97,7 @@ pub struct Said {
 }
 
 /// One user turn of a transcript.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Turn {
     pub session: String,
     /// Its turn id, for a shape that has one.
@@ -212,6 +212,11 @@ pub fn turns(path: &Path, record: &Record) -> Vec<Turn> {
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .collect();
+    read_turns(&lines, record)
+}
+
+/// The user turns of `lines`, read by `record`.
+fn read_turns(lines: &[Value], record: &Record) -> Vec<Turn> {
     let file_session = match record.session {
         Session::EachLine(_) => None,
         Session::FirstLine { when, at } => match lines
@@ -224,7 +229,7 @@ pub fn turns(path: &Path, record: &Record) -> Vec<Turn> {
         },
     };
     let mut out = Vec::new();
-    for line in &lines {
+    for line in lines {
         let session = match (record.session, &file_session) {
             (_, Some(s)) => s.clone(),
             (Session::EachLine(at), None) => match get(line, at).as_str() {
@@ -247,46 +252,36 @@ pub fn turns(path: &Path, record: &Record) -> Vec<Turn> {
 }
 
 /// Who wrote the prompt `prompt` of turn `turn_id`, read by `record` from
-/// the end of the transcript at `path`.
-///
-/// The user turns with that id are the candidates: the one whose text is the
-/// prompt decides, and with none whose text is, they decide only when they
-/// all record the same author. With no turn of that id, the newest turn
-/// written without an id (a prompt queued while the agent worked) whose text
-/// is the prompt decides. `None` when the transcript cannot be read, holds no
-/// such turn, or does not say.
+/// the end of the transcript at `path`: the author of the turn with that id
+/// whose text is the prompt; with none, of the newest turn written without
+/// an id (a prompt queued while the agent worked) whose text is the prompt.
+/// `None` when the transcript cannot be read, holds no such turn yet (a
+/// harness may write the turn after its hook runs), or does not say.
 pub fn turn_author(path: &Path, record: &Record, turn_id: &str, prompt: &str) -> Option<String> {
+    let prompt = prompt.trim();
     let all: Vec<LineTurn> = tail_lines(path)?
         .iter()
         .flat_map(|l| line_turns(l, record))
         .collect();
-    let candidates: Vec<(String, Option<String>)> = all
+    let found = all
         .iter()
-        .filter(|(turn, _, _)| turn.as_deref() == Some(turn_id))
-        .map(|(_, text, by)| (text.clone(), by.clone()))
-        .collect();
-    if !candidates.is_empty() {
-        return decide(&candidates, prompt);
-    }
-    all.iter()
-        .rev()
-        .find(|(turn, text, _)| turn.is_none() && text.trim() == prompt.trim())
-        .and_then(|(_, _, by)| by.clone())
+        .find(|(turn, text, _)| turn.as_deref() == Some(turn_id) && text.trim() == prompt)
+        .or_else(|| {
+            all.iter()
+                .rev()
+                .find(|(turn, text, _)| turn.is_none() && text.trim() == prompt)
+        })?;
+    found.2.clone()
 }
 
-/// The author of the candidate whose text is `prompt`; else the author
-/// every candidate records, when they all record the same one.
-fn decide(candidates: &[(String, Option<String>)], prompt: &str) -> Option<String> {
-    let prompt = prompt.trim();
-    if let Some((_, author)) = candidates.iter().find(|(t, _)| t.trim() == prompt) {
-        return author.clone();
-    }
-    let first = candidates.first()?.1.clone();
-    candidates
-        .iter()
-        .all(|(_, a)| *a == first)
-        .then_some(first)
-        .flatten()
+/// The user turns of the end of the transcript at `path` that belong to
+/// `session`, read by `record`: what a turn's end settles authors from.
+pub fn recent_turns(path: &Path, record: &Record, session: &str) -> Vec<Turn> {
+    let lines = tail_lines(path).unwrap_or_default();
+    read_turns(&lines, record)
+        .into_iter()
+        .filter(|t| t.session == session)
+        .collect()
 }
 
 /// The JSON lines of the last [`TAIL_BYTES`] of `path`, oldest first. A
@@ -444,6 +439,17 @@ mod tests {
             Some("task")
         );
         assert_eq!(turn_author(&path, &PLAIN, "p", "neither"), None);
+    }
+
+    #[test]
+    fn a_turn_not_yet_written_has_no_author_whatever_else_its_id_holds() {
+        // A harness that writes the prompt after its hook runs: only its own
+        // insert is under the id so far. It says nothing of the prompt.
+        let path = file(
+            "late",
+            &[json!({"kind":"turn","sid":"s","id":"t","said":"# rules file","by":"rules"})],
+        );
+        assert_eq!(turn_author(&path, &PLAIN, "t", "fix the bug"), None);
     }
 
     #[test]

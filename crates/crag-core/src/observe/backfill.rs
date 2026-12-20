@@ -47,6 +47,27 @@ pub fn authors(
     turns: &[Turn],
     write: bool,
 ) -> Result<Backfilled> {
+    of_sessions(conn, harness, None, turns, write)
+}
+
+/// [`authors`], for the messages of one session only: what a turn's end
+/// settles once its harness has written the turn.
+pub fn of_session(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+    turns: &[Turn],
+) -> Result<Backfilled> {
+    of_sessions(conn, harness, Some(session), turns, true)
+}
+
+fn of_sessions(
+    conn: &Connection,
+    harness: &str,
+    only: Option<&str>,
+    turns: &[Turn],
+    write: bool,
+) -> Result<Backfilled> {
     let mut by_key: HashMap<(&str, String), Vec<&Turn>> = HashMap::new();
     let mut sessions: HashSet<&str> = HashSet::new();
     for t in turns {
@@ -59,9 +80,10 @@ pub fn authors(
     let rows: Vec<(i64, Option<String>, String, String)> = conn
         .prepare(
             "SELECT id, session_id, text, seen_at FROM observations
-              WHERE seen = 'message' AND harness = ?1 AND said_by IS NULL ORDER BY id",
+              WHERE seen = 'message' AND harness = ?1 AND said_by IS NULL
+                AND (?2 IS NULL OR session_id = ?2) ORDER BY id",
         )?
-        .query_map([harness], |r| {
+        .query_map(params![harness, only], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
