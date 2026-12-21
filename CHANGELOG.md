@@ -5,6 +5,41 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.8] - 2026-12-21
+
+### Added
+
+- Every message crag records says who wrote it, as the agent's own record
+  says: you, a draft you pulled back before it reached the agent, or the
+  agent itself (a subagent's hand-back, a background task finishing, a
+  compacted summary). crag reads the field each agent writes beside the
+  turn, never the words. Claude Code, Codex, Qwen Code and OpenCode record
+  it; for the others crag says it was not recorded. Messages recorded
+  before this version get their author when the daemon starts, with no
+  command to run. Codex threads whose transcripts are gone are read from
+  Codex's own thread history.
+- `recall` says when a file a past session read has changed since: changed
+  in N commits (the latest named), changed on disk, or gone, from the disk
+  and git. An old value read from a file is no longer shown as if current.
+- The daemon refuses any call without a token only your account can read
+  (`~/.crag/daemon-<port>.token`), any request from a web page (an `Origin`
+  header), and any `Host` that is not this machine's loopback and port.
+
+### Changed
+
+- crag's two tools ask Claude Code to load them with the session, so an
+  agent no longer spends a turn loading them before its first call.
+- A session's first prompt no longer carries a recap of the last session in
+  its folder (the same 1,100 characters whatever the prompt asked, and it
+  could quote a subagent's hand-back as your words). It gets one line
+  naming that session and how to open it; `recall(session=...)` returns the
+  session's record whole: what you said, what the agent did.
+- crag's instructions say crag is a tool you work with, not the subject of
+  your work: a question about an add-on or a tool is about the one you name.
+- SECURITY.md says exactly what crag sends and how the daemon is guarded.
+  The standard tests (LongMemEval, LoCoMo, BEAM) have their scripts and
+  per-test scores in `bench/standard`, graded by each benchmark's own judge.
+
 ## [1.0.7] - 2026-12-19
 
 ### Added
