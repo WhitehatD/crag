@@ -114,20 +114,35 @@ const MIGRATIONS: &[Migration] = &[
 ];
 
 /// Where each shared core syncs ([`crate::cores`]): the server, this
-/// machine's member token, the core's key (never sent to the server), and how
-/// far this copy has pulled. Which entries this copy has sent, by name, and
-/// for a note's entry which note, so a deleted note's entry can be dropped
-/// from the server too.
+/// machine's member token, label and own secret, and how far this copy has
+/// pulled. Every key the core has had, by number (never sent to the server
+/// as such). On the owner's machine, each member's secret, which the next
+/// key is sealed with when someone is removed. Which entries this copy has
+/// sent, by name, and for a note's entry which note, so a deleted note's
+/// entry can be dropped from the server too.
 fn core_remotes(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS core_remotes (
-             core   TEXT PRIMARY KEY,
-             url    TEXT NOT NULL,
-             token  TEXT NOT NULL,
-             secret TEXT NOT NULL,
-             owner  INTEGER NOT NULL DEFAULT 0,
-             pulled INTEGER NOT NULL DEFAULT 0,
+             core      TEXT PRIMARY KEY,
+             url       TEXT NOT NULL,
+             token     TEXT NOT NULL,
+             label     TEXT NOT NULL,
+             member    TEXT NOT NULL,
+             owner     INTEGER NOT NULL DEFAULT 0,
+             pulled    INTEGER NOT NULL DEFAULT 0,
              synced_at TEXT
+         );
+         CREATE TABLE IF NOT EXISTS core_keys (
+             core   TEXT    NOT NULL,
+             epoch  INTEGER NOT NULL,
+             secret TEXT    NOT NULL,
+             PRIMARY KEY (core, epoch)
+         );
+         CREATE TABLE IF NOT EXISTS core_members (
+             core   TEXT NOT NULL,
+             label  TEXT NOT NULL,
+             secret TEXT NOT NULL,
+             PRIMARY KEY (core, label)
          );
          CREATE TABLE IF NOT EXISTS core_sent (
              core     TEXT NOT NULL,
@@ -1669,6 +1684,8 @@ mod tests {
                 "check_results",
                 "check_sites",
                 "checks",
+                "core_keys",
+                "core_members",
                 "core_remotes",
                 "core_sent",
                 "cores",

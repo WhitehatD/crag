@@ -34,7 +34,8 @@ Sharing a core between machines and people, through a `crag serve` server:
     crag core join <invite> Add a shared core here and pull it
     crag core sync [<owner/name>]  Pull and push now (the daemon also does)
     crag core remove-member <owner/name> <label>
-                                   That member's token stops working
+                                   That member's token stops working and
+                                   the core gets a new key they never see
 
 Without .crag/core a note goes to the core `personal`.
 ";
@@ -255,11 +256,16 @@ pub fn command(args: &[String], db: &Path) -> Result<()> {
             for (core, r) in results {
                 match r {
                     Ok(s) => println!(
-                        "{core}: {} pulled ({} new notes, {} deletions), {} pushed{}",
+                        "{core}: {} pulled ({} new notes, {} deletions), {} pushed{}{}",
                         s.pulled,
                         s.merged.notes,
                         s.merged.deletions,
                         s.pushed,
+                        if s.new_keys > 0 {
+                            ", the core's new key received (a member was removed)".to_string()
+                        } else {
+                            String::new()
+                        },
                         if s.forgotten > 0 {
                             format!(", {} deleted entries dropped from the server", s.forgotten)
                         } else {
@@ -288,7 +294,7 @@ pub fn command(args: &[String], db: &Path) -> Result<()> {
             let conn = open(db)?;
             let n = crate::sync::remove_member(&conn, name, label)?;
             println!(
-                "{n} member token{} for {label} stopped working. What they already pulled stays on their machine.",
+                "{n} member token{} for {label} stopped working, and the core has a new key only the members who stay receive. What {label} already pulled stays on their machine; nothing written from now on opens with what they hold.",
                 if n == 1 { "" } else { "s" }
             );
             Ok(())

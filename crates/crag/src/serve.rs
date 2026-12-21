@@ -73,6 +73,8 @@ fn router(server: Server) -> Router {
         .route("/v1/push", post(push))
         .route("/v1/pull", get(pull))
         .route("/v1/forget", post(forget))
+        .route("/v1/rotate", post(rotate))
+        .route("/v1/keys", get(keys))
         .layer(DefaultBodyLimit::max(64 << 20))
         .with_state(server)
 }
@@ -84,7 +86,15 @@ pub(crate) fn open_db(path: &Path) -> Result<Connection> {
         "PRAGMA journal_mode = WAL;
          CREATE TABLE IF NOT EXISTS cores (
              core       TEXT PRIMARY KEY,
-             created_at TEXT NOT NULL
+             created_at TEXT NOT NULL,
+             epoch      INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS key_envelopes (
+             core  TEXT NOT NULL,
+             label TEXT NOT NULL,
+             epoch INTEGER NOT NULL,
+             blob  BLOB NOT NULL,
+             PRIMARY KEY (core, label, epoch)
          );
          CREATE TABLE IF NOT EXISTS members (
              token_hash TEXT PRIMARY KEY,
@@ -235,6 +245,28 @@ async fn invite(State(s): State<Server>, headers: HeaderMap, Json(b): Json<Membe
             "a member's label is 1 to 64 characters",
         );
     }
+    // A label names one member: the key that member is handed after a
+    // removal is sealed for that label alone.
+    let taken = conn
+        .query_row(
+            "SELECT 1 FROM members WHERE core = ?1 AND label = ?2 AND revoked_at IS NULL",
+            params![b.core, label],
+            |_| Ok(()),
+        )
+        .optional();
+    match taken {
+        Ok(Some(())) => {
+            return refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "{label} is already a member of {}: give another label",
+                    b.core
+                ),
+            )
+        }
+        Ok(None) => {}
+        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
     let token = match new_token() {
         Ok(t) => t,
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -260,13 +292,125 @@ async fn revoke(State(s): State<Server>, headers: HeaderMap, Json(b): Json<Membe
         }
         None => return refuse(StatusCode::UNAUTHORIZED, "not a member of this core"),
     }
-    match conn.execute(
+    let removed = conn.execute(
         "UPDATE members SET revoked_at = ?3 WHERE core = ?1 AND label = ?2 AND owner = 0 AND revoked_at IS NULL",
         params![b.core, b.label, now()],
+    );
+    let dropped = conn.execute(
+        "DELETE FROM key_envelopes WHERE core = ?1 AND label = ?2",
+        params![b.core, b.label],
+    );
+    match (removed, dropped) {
+        (Ok(n), Ok(_)) => Json(json!({ "ok": true, "removed": n })).into_response(),
+        (Err(e), _) | (_, Err(e)) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct Envelope {
+    label: String,
+    blob: String,
+}
+
+#[derive(Deserialize)]
+struct RotateIn {
+    core: String,
+    epoch: i64,
+    envelopes: Vec<Envelope>,
+}
+
+/// The owner made the core's next key: from now on entries sealed with an
+/// older one are refused, and each member who stays finds the new key here,
+/// sealed with that member's own secret. The server cannot open any of it.
+async fn rotate(State(s): State<Server>, headers: HeaderMap, Json(b): Json<RotateIn>) -> Response {
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+    match member(&conn, &b.core, &headers) {
+        Some((_, true)) => {}
+        Some(_) => {
+            return refuse(
+                StatusCode::FORBIDDEN,
+                "only the core's owner changes its key",
+            )
+        }
+        None => return refuse(StatusCode::UNAUTHORIZED, "not a member of this core"),
+    }
+    let current = epoch(&conn, &b.core);
+    if b.epoch != current + 1 {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "the core's key is number {current}; the next is {}",
+                current + 1
+            ),
+        );
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let tx = match conn.unchecked_transaction() {
+        Ok(t) => t,
+        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    for e in &b.envelopes {
+        let Ok(blob) = b64.decode(&e.blob) else {
+            return refuse(StatusCode::BAD_REQUEST, "an envelope is not base64");
+        };
+        if let Err(err) = tx.execute(
+            "INSERT OR REPLACE INTO key_envelopes (core, label, epoch, blob) VALUES (?1, ?2, ?3, ?4)",
+            params![b.core, e.label, b.epoch, blob],
+        ) {
+            return refuse(StatusCode::INTERNAL_SERVER_ERROR, err);
+        }
+    }
+    if let Err(e) = tx.execute(
+        "UPDATE cores SET epoch = ?2 WHERE core = ?1",
+        params![b.core, b.epoch],
     ) {
-        Ok(n) => Json(json!({ "ok": true, "removed": n })).into_response(),
+        return refuse(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    match tx.commit() {
+        Ok(()) => Json(json!({ "ok": true, "epoch": b.epoch })).into_response(),
         Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+}
+
+#[derive(Deserialize)]
+struct KeysIn {
+    core: String,
+}
+
+/// The keys left for the calling member, still sealed, and the core's current
+/// key number.
+async fn keys(State(s): State<Server>, headers: HeaderMap, Query(q): Query<KeysIn>) -> Response {
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((label, _)) = member(&conn, &q.core, &headers) else {
+        return refuse(StatusCode::UNAUTHORIZED, "not a member of this core");
+    };
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let rows: rusqlite::Result<Vec<(i64, Vec<u8>)>> = conn
+        .prepare_cached(
+            "SELECT epoch, blob FROM key_envelopes WHERE core = ?1 AND label = ?2 ORDER BY epoch",
+        )
+        .and_then(|mut st| {
+            st.query_map(params![q.core, label], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        });
+    match rows {
+        Ok(rows) => Json(json!({
+            "ok": true,
+            "label": label,
+            "epoch": epoch(&conn, &q.core),
+            "envelopes": rows.iter().map(|(e, b)| json!({ "epoch": e, "blob": b64.encode(b) })).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// The number of core `core`'s current key.
+fn epoch(conn: &Connection, core: &str) -> i64 {
+    conn.query_row("SELECT epoch FROM cores WHERE core = ?1", [core], |r| {
+        r.get(0)
+    })
+    .unwrap_or(0)
 }
 
 #[derive(Deserialize)]
@@ -287,6 +431,7 @@ async fn push(State(s): State<Server>, headers: HeaderMap, Json(b): Json<PushIn>
         return refuse(StatusCode::UNAUTHORIZED, "not a member of this core");
     }
     let b64 = base64::engine::general_purpose::STANDARD;
+    let current = epoch(&conn, &b.core);
     let tx = match conn.unchecked_transaction() {
         Ok(t) => t,
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -301,6 +446,17 @@ async fn push(State(s): State<Server>, headers: HeaderMap, Json(b): Json<PushIn>
             return refuse(
                 StatusCode::BAD_REQUEST,
                 "an entry's name or size is not one this server keeps",
+            );
+        }
+        // Sealed with an older key: a machine that has not yet received the
+        // new one. It syncs again and seals with the new key.
+        if crag_core::seal::epoch_of(&blob).map(i64::from) != Some(current) {
+            return refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "{}'s key changed to number {current}: sync again to receive it",
+                    b.core
+                ),
             );
         }
         match tx.execute(

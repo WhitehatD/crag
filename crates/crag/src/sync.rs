@@ -10,10 +10,11 @@
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use crag_core::entries::{self, Entry};
-use crag_core::seal::CoreKey;
+use crag_core::seal::{self, CoreKey, Keyring};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 /// The most entries sent in one push.
 const PUSH_BATCH: usize = 500;
@@ -24,19 +25,27 @@ pub struct Remote {
     pub core: String,
     pub url: String,
     pub token: String,
-    pub secret: [u8; 32],
+    /// The name this machine is a member by.
+    pub label: String,
+    /// This machine's own secret: keys made after it joined reach it sealed
+    /// with this.
+    pub member: [u8; 32],
     pub owner: bool,
     pub pulled: i64,
 }
 
-/// What an invite carries: everything another machine needs to join, the
-/// core's key included. Whoever holds it can read the core.
+/// What an invite carries: everything another machine needs to join. It
+/// holds every key the core has had, so whoever holds it can read the core.
 #[derive(Serialize, Deserialize)]
 struct Invite {
     url: String,
     core: String,
     token: String,
-    secret: String,
+    label: String,
+    /// The new member's own secret.
+    member: String,
+    /// Every key so far, by number.
+    keys: BTreeMap<u32, String>,
 }
 
 const INVITE_PREFIX: &str = "crag-core-invite:";
@@ -48,11 +57,13 @@ pub struct Synced {
     pub merged: entries::Merged,
     pub pushed: usize,
     pub forgotten: usize,
+    /// Keys received from the server, after a member was removed.
+    pub new_keys: usize,
 }
 
 pub fn remotes(conn: &Connection) -> Result<Vec<Remote>> {
     let mut stmt = conn.prepare(
-        "SELECT core, url, token, secret, owner, pulled FROM core_remotes ORDER BY core",
+        "SELECT core, url, token, label, member, owner, pulled FROM core_remotes ORDER BY core",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -60,18 +71,20 @@ pub fn remotes(conn: &Connection) -> Result<Vec<Remote>> {
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
-            r.get::<_, i64>(4)?,
+            r.get::<_, String>(4)?,
             r.get::<_, i64>(5)?,
+            r.get::<_, i64>(6)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (core, url, token, secret, owner, pulled) = row?;
+        let (core, url, token, label, member, owner, pulled) = row?;
         out.push(Remote {
             core,
             url,
             token,
-            secret: secret_of(&secret)?,
+            label,
+            member: seal::secret_from_hex(&member)?,
             owner: owner != 0,
             pulled,
         });
@@ -83,31 +96,51 @@ pub fn remote(conn: &Connection, core: &str) -> Result<Option<Remote>> {
     Ok(remotes(conn)?.into_iter().find(|r| r.core == core))
 }
 
-fn secret_of(hex: &str) -> Result<[u8; 32]> {
-    if hex.len() != 64 {
-        bail!("a core key is 64 hex characters");
-    }
-    let mut out = [0u8; 32];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).context("a core key is hex")?;
-    }
-    Ok(out)
+fn hex(b: &[u8; 32]) -> String {
+    crag_core::identity::author::hex(b)
 }
 
 fn store(conn: &Connection, r: &Remote) -> Result<()> {
     conn.execute(
-        "INSERT INTO core_remotes (core, url, token, secret, owner, pulled)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0)
-         ON CONFLICT(core) DO UPDATE SET url = ?2, token = ?3, secret = ?4, owner = ?5",
+        "INSERT INTO core_remotes (core, url, token, label, member, owner, pulled)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
+         ON CONFLICT(core) DO UPDATE SET url = ?2, token = ?3, label = ?4, member = ?5, owner = ?6",
         params![
             r.core,
             r.url,
             r.token,
-            crag_core::identity::author::hex(&r.secret),
+            r.label,
+            hex(&r.member),
             r.owner as i64
         ],
     )?;
     Ok(())
+}
+
+/// Every key of `core` this machine holds, by number.
+fn secrets(conn: &Connection, core: &str) -> Result<BTreeMap<u32, [u8; 32]>> {
+    let mut stmt = conn.prepare("SELECT epoch, secret FROM core_keys WHERE core = ?1")?;
+    let rows = stmt.query_map([core], |r| {
+        Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (e, s) = row?;
+        out.insert(e, seal::secret_from_hex(&s)?);
+    }
+    Ok(out)
+}
+
+fn keep_key(conn: &Connection, core: &str, epoch: u32, secret: &[u8; 32]) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO core_keys (core, epoch, secret) VALUES (?1, ?2, ?3)",
+        params![core, epoch, hex(secret)],
+    )?;
+    Ok(())
+}
+
+fn keyring(conn: &Connection, core: &str) -> Result<Keyring> {
+    Keyring::new(core, &secrets(conn, core)?)
 }
 
 fn base(url: &str) -> String {
@@ -142,8 +175,8 @@ fn call(req: ureq::Request, token: &str, body: Option<Value>) -> Result<Value> {
     Ok(v)
 }
 
-/// Share core `core` through the server at `url`: make it there, keep a new
-/// key for it here, and send everything it holds.
+/// Share core `core` through the server at `url`: make it there, keep its
+/// first key here, and send everything it holds.
 pub fn share(conn: &Connection, core: &str, url: &str, admin: Option<&str>) -> Result<Synced> {
     let core = crag_core::cores::normalise(core)?;
     if !core.contains('/') {
@@ -153,31 +186,36 @@ pub fn share(conn: &Connection, core: &str, url: &str, admin: Option<&str>) -> R
         bail!("{core} is already shared from this machine; `crag core sync` sends what is new");
     }
     crag_core::cores::ensure(conn, &core)?;
+    let label = crag_core::origin::this_machine().unwrap_or_else(|| "owner".into());
     let made = call(
         ureq::post(&format!("{}/v1/cores", base(url))),
         admin.unwrap_or(""),
-        Some(
-            json!({ "core": core, "label": crag_core::origin::this_machine().unwrap_or_else(|| "owner".into()) }),
-        ),
+        Some(json!({ "core": core, "label": label })),
     )?;
     let token = made["token"]
         .as_str()
         .ok_or_else(|| anyhow!("the server gave no token"))?
         .to_string();
-    let r = Remote {
-        core: core.clone(),
-        url: base(url),
-        token,
-        secret: CoreKey::generate()?,
-        owner: true,
-        pulled: 0,
-    };
-    store(conn, &r)?;
+    keep_key(conn, &core, 0, &CoreKey::generate()?)?;
+    store(
+        conn,
+        &Remote {
+            core: core.clone(),
+            url: base(url),
+            token,
+            label,
+            member: CoreKey::generate()?,
+            owner: true,
+            pulled: 0,
+        },
+    )?;
     sync(conn, &core)
 }
 
-/// An invite for core `core` with member label `label`: a new member token
-/// from the server, and this core's key, as one line to pass on by hand.
+/// An invite for core `core` for member `label`: a new member token from the
+/// server, a secret of the member's own, and every key so far, as one line to
+/// pass on by hand. The owner keeps the member's secret to hand them the next
+/// key if someone else is removed.
 pub fn invite(conn: &Connection, core: &str, label: &str) -> Result<String> {
     let core = crag_core::cores::normalise(core)?;
     let r = remote(conn, &core)?.ok_or_else(|| {
@@ -186,16 +224,30 @@ pub fn invite(conn: &Connection, core: &str, label: &str) -> Result<String> {
     if !r.owner {
         bail!("only the machine that shared {core} invites; ask its owner");
     }
+    let label = label.trim();
+    if label == r.label {
+        bail!("{label} is this machine's own label: give the new member another");
+    }
     let made = call(
         ureq::post(&format!("{}/v1/members", r.url)),
         &r.token,
         Some(json!({ "core": core, "label": label })),
     )?;
+    let member = CoreKey::generate()?;
+    conn.execute(
+        "INSERT OR REPLACE INTO core_members (core, label, secret) VALUES (?1, ?2, ?3)",
+        params![core, label, hex(&member)],
+    )?;
     let inv = Invite {
         url: r.url,
-        core,
+        core: core.clone(),
         token: made["token"].as_str().unwrap_or_default().to_string(),
-        secret: crag_core::identity::author::hex(&r.secret),
+        label: label.to_string(),
+        member: hex(&member),
+        keys: secrets(conn, &core)?
+            .iter()
+            .map(|(e, k)| (*e, hex(k)))
+            .collect(),
     };
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     Ok(format!(
@@ -214,40 +266,123 @@ pub fn join(conn: &Connection, invite: &str) -> Result<Synced> {
     let inv: Invite = serde_json::from_slice(&b64.decode(raw).context("the invite is damaged")?)
         .context("the invite is damaged")?;
     let core = crag_core::cores::normalise(&inv.core)?;
+    if !inv.keys.contains_key(&0) {
+        bail!("the invite carries no first key for {core}");
+    }
     crag_core::cores::ensure(conn, &core)?;
+    let tx = conn.unchecked_transaction()?;
+    for (e, k) in &inv.keys {
+        keep_key(&tx, &core, *e, &seal::secret_from_hex(k)?)?;
+    }
     store(
-        conn,
+        &tx,
         &Remote {
             core: core.clone(),
             url: base(&inv.url),
             token: inv.token,
-            secret: secret_of(&inv.secret)?,
+            label: inv.label,
+            member: seal::secret_from_hex(&inv.member)?,
             owner: false,
             pulled: 0,
         },
     )?;
+    tx.commit()?;
     sync(conn, &core)
 }
 
-/// Stop member `label` from reaching core `core`.
+/// Remove member `label` from core `core`: the server stops answering them,
+/// and the core gets a new key that only the members who stay receive. What
+/// they already pulled stays on their machine; nothing written from now on
+/// can be opened with what they hold.
 pub fn remove_member(conn: &Connection, core: &str, label: &str) -> Result<usize> {
     let core = crag_core::cores::normalise(core)?;
     let r =
         remote(conn, &core)?.ok_or_else(|| anyhow!("{core} is not shared from this machine"))?;
+    if !r.owner {
+        bail!("only the machine that shared {core} removes members; ask its owner");
+    }
     let v = call(
         ureq::post(&format!("{}/v1/revoke", r.url)),
         &r.token,
         Some(json!({ "core": core, "label": label })),
     )?;
-    Ok(v["removed"].as_u64().unwrap_or(0) as usize)
+    let removed = v["removed"].as_u64().unwrap_or(0) as usize;
+    conn.execute(
+        "DELETE FROM core_members WHERE core = ?1 AND label = ?2",
+        params![core, label],
+    )?;
+    rotate(conn, &r)?;
+    Ok(removed)
+}
+
+/// Make core `r`'s next key, leave it on the server sealed for each member
+/// who stays, and keep it here. New entries are sealed with it from now on.
+fn rotate(conn: &Connection, r: &Remote) -> Result<u32> {
+    // Everything sealed with the old key goes first, so no machine is left
+    // holding entries the server would refuse.
+    sync(conn, &r.core)?;
+    let next = keyring(conn, &r.core)?.current() + 1;
+    let key = CoreKey::generate()?;
+    let members: Vec<(String, String)> = conn
+        .prepare("SELECT label, secret FROM core_members WHERE core = ?1 ORDER BY label")?
+        .query_map([&r.core], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut envelopes = Vec::with_capacity(members.len());
+    for (label, secret) in &members {
+        let sealed = seal::wrap(&seal::secret_from_hex(secret)?, &r.core, label, next, &key)?;
+        envelopes.push(json!({ "label": label, "blob": b64.encode(sealed) }));
+    }
+    call(
+        ureq::post(&format!("{}/v1/rotate", r.url)),
+        &r.token,
+        Some(json!({ "core": r.core, "epoch": next, "envelopes": envelopes })),
+    )?;
+    keep_key(conn, &r.core, next, &key)?;
+    Ok(next)
+}
+
+/// Take the keys the server holds for this machine that it does not have
+/// yet, opening each with this machine's own secret.
+fn fetch_keys(conn: &Connection, r: &Remote) -> Result<usize> {
+    let v = call(
+        ureq::get(&format!("{}/v1/keys", r.url)).query("core", &r.core),
+        &r.token,
+        None,
+    )?;
+    let have = secrets(conn, &r.core)?;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut got = 0;
+    for e in v["envelopes"].as_array().into_iter().flatten() {
+        let epoch = e["epoch"].as_u64().unwrap_or(0) as u32;
+        if have.contains_key(&epoch) {
+            continue;
+        }
+        let sealed = b64.decode(e["blob"].as_str().unwrap_or_default())?;
+        let key = seal::unwrap(&r.member, &r.core, &r.label, epoch, &sealed)
+            .with_context(|| format!("key {epoch} of {} did not open for this machine", r.core))?;
+        keep_key(conn, &r.core, epoch, &key)?;
+        got += 1;
+    }
+    let current = v["epoch"].as_u64().unwrap_or(0) as u32;
+    if !secrets(conn, &r.core)?.contains_key(&current) {
+        bail!(
+            "{} now uses key {current}, which was not left for this machine: it may have been removed from the core",
+            r.core
+        );
+    }
+    Ok(got)
 }
 
 /// Pull, merge and push core `core` once.
 pub fn sync(conn: &Connection, core: &str) -> Result<Synced> {
     let r = remote(conn, core)?.ok_or_else(|| anyhow!("{core} is not shared from this machine"))?;
-    let key = CoreKey::from_secret(&r.secret);
+    let mut out = Synced {
+        new_keys: fetch_keys(conn, &r)?,
+        ..Default::default()
+    };
+    let key = keyring(conn, &r.core)?;
     let b64 = base64::engine::general_purpose::STANDARD;
-    let mut out = Synced::default();
 
     // Pull: everything after what this copy has seen, page by page.
     let mut after = r.pulled;
@@ -262,7 +397,7 @@ pub fn sync(conn: &Connection, core: &str) -> Result<Synced> {
         )?;
         for e in v["entries"].as_array().into_iter().flatten() {
             let sealed = b64.decode(e["blob"].as_str().unwrap_or_default())?;
-            let text = key.open(&r.core, &sealed)?;
+            let text = key.open(&sealed)?;
             let entry: Entry = serde_json::from_str(&text)
                 .context("an entry from the server is not one this crag reads")?;
             got.push((key.entry_id(&text), entry));
@@ -330,7 +465,7 @@ pub fn sync(conn: &Connection, core: &str) -> Result<Synced> {
     for batch in fresh.chunks(PUSH_BATCH) {
         let mut sent = Vec::with_capacity(batch.len());
         for (id, text, _) in batch {
-            sent.push(json!({ "id": id, "blob": b64.encode(key.seal(&r.core, text)?) }));
+            sent.push(json!({ "id": id, "blob": b64.encode(key.seal(text)?) }));
         }
         call(
             ureq::post(&format!("{}/v1/push", r.url)),
@@ -457,10 +592,82 @@ mod tests {
         );
         assert_eq!(words(&late, "written on the desktop"), 1);
 
-        // A removed member is refused.
+        // A removed member is refused, and the core gets a key they never see.
+        let late_keys = keyring(&late, "alex/crag").unwrap();
         assert_eq!(remove_member(&laptop, "alex/crag", "late").unwrap(), 1);
         assert!(sync(&late, "alex/crag").is_err());
-        assert!(sync(&desktop, "alex/crag").is_ok());
+        assert_eq!(keyring(&laptop, "alex/crag").unwrap().current(), 1);
+        let s = sync(&desktop, "alex/crag").unwrap();
+        assert_eq!(s.new_keys, 1, "the member who stays receives the new key");
+
+        note(&laptop, "written after late was removed");
+        sync(&laptop, "alex/crag").unwrap();
+        sync(&desktop, "alex/crag").unwrap();
+        assert_eq!(words(&desktop, "after late was removed"), 1);
+        assert_eq!(export(&laptop), export(&desktop));
+
+        // Even with every blob the server holds, what late kept opens only
+        // what was written before the removal.
+        let d = remote(&desktop, "alex/crag").unwrap().unwrap();
+        let all = call(
+            ureq::get(&format!("{}/v1/pull", d.url))
+                .query("core", "alex/crag")
+                .query("after", "0"),
+            &d.token,
+            None,
+        )
+        .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let blobs: Vec<Vec<u8>> = all["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| b64.decode(e["blob"].as_str().unwrap()).unwrap())
+            .collect();
+        let after: Vec<&Vec<u8>> = blobs
+            .iter()
+            .filter(|b| seal::epoch_of(b) == Some(1))
+            .collect();
+        assert!(!after.is_empty());
+        for b in after {
+            assert!(
+                late_keys.open(b).is_err(),
+                "a removed member cannot open new entries"
+            );
+            assert!(keyring(&desktop, "alex/crag").unwrap().open(b).is_ok());
+        }
+
+        // An entry sealed with the old key is refused once the key changed.
+        let stale = late_keys.seal("{}").unwrap();
+        let refused = call(
+            ureq::post(&format!("{}/v1/push", d.url)),
+            &d.token,
+            Some(json!({ "core": "alex/crag", "entries": [
+                { "id": "0".repeat(32), "blob": b64.encode(stale) }
+            ] })),
+        );
+        assert!(refused.unwrap_err().to_string().contains("key changed"));
+
+        // A member invited after the change is given every key and reads all.
+        let later = ledger();
+        join(&later, &invite(&laptop, "alex/crag", "later").unwrap()).unwrap();
+        assert_eq!(words(&later, "written on the laptop"), 1);
+        assert_eq!(words(&later, "after late was removed"), 1);
+
+        // A second removal makes key 2; desktop and later both receive it.
+        remove_member(&laptop, "alex/crag", "later").unwrap();
+        assert_eq!(sync(&desktop, "alex/crag").unwrap().new_keys, 1);
+        assert!(sync(&later, "alex/crag").is_err());
+    }
+
+    #[test]
+    fn a_label_already_in_use_is_refused() {
+        let url = crate::serve::for_test("admin");
+        let owner = ledger();
+        note(&owner, "x");
+        share(&owner, "alex/crag", &url, Some("admin")).unwrap();
+        invite(&owner, "alex/crag", "desktop").unwrap();
+        assert!(invite(&owner, "alex/crag", "desktop").is_err());
     }
 
     #[test]
