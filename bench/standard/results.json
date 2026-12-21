@@ -79,5 +79,34 @@
    "anthropic": 36.31,
    "openai_judge": 0.63
   }
+ },
+ "locomo_sonnet": {
+  "script": "locomo_present.py --arms chrono --notes 40 --said 30 with LOCOMO_ANSWER_MODEL=claude-sonnet-5-5, on the ledger the Haiku run used (notes by Haiku 5.5, nothing rewritten), then rejudge_official.py --only locomo --locomo-run locomo_present_40_30_sonnet.jsonl",
+  "questions": 1540,
+  "correct": 1459,
+  "pct": 94.7,
+  "judge": "Mem0 paper's J-score (evaluation/metrics/llm_judge.py), gpt-4o-mini-2024-07-18, JSON mode, temperature 0",
+  "by_category_pct": {
+   "single-hop": 97.0,
+   "multi-hop": 93.3,
+   "temporal": 95.0,
+   "open-domain": 78.1
+  },
+  "answerer": "Claude Sonnet 5.5 (default thinking and effort)",
+  "note_writer": "Claude Haiku 5.5",
+  "context_chars_mean": 24704,
+  "settings": "crag d9e3487 serving runs/locomo_deep.db, one Daytona sandbox, 2026-12-21",
+  "cost_usd": {
+   "anthropic": 30.88,
+   "openai_judge": 0.11
+  }
+ },
+ "synap_regraded": {
+  "what": "Synap's published LongMemEval_S answers (maximem-ai/eval_benchmark_runs_output, question_records_gemini-3.8-flash.json) graded with rejudge_official.py, the same script and judge as crag's",
+  "claimed_pct": 95.6,
+  "regraded_correct": 475,
+  "regraded_pct": 95.0,
+  "context": "about 11,200 tokens per question (o200k): 6,355 of memories and source evidence plus a 4,857-token answer prompt; crag's context is about 5,400 tokens plus a short answer prompt",
+  "cost_usd": 0.27
  }
 }

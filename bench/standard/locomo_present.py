@@ -76,7 +76,8 @@ def main():
     a = ap.parse_args()
     arms = a.arms.split(",")
     L.budget[0] = a.budget
-    out_path = os.path.join(L.HERE, "runs", f"locomo_present_{a.notes}_{a.said}.jsonl")
+    tag = "" if L.ANSWER_MODEL == L.MODEL else "_" + L.ANSWER_MODEL.split("-")[1]
+    out_path = os.path.join(L.HERE, "runs", f"locomo_present_{a.notes}_{a.said}{tag}.jsonl")
     data = json.load(open(L.DATA, encoding="utf-8"))
     saved_by = D.saved_of(a.db)
     done = collections.defaultdict(set)
@@ -97,10 +98,10 @@ def main():
         found = [h for h in (r.get("hits") or []) if h["id"] in saved][: a.notes]
         said = [p for p in (r.get("said") or []) if p.get("project") == project]
         memory = (chrono if arm == "chrono" else ranked)(found, said, saved)
-        resp = L.llm(L.ANSWER.format(a=conv["speaker_a"], b=conv["speaker_b"], memory=memory, q=q), 300)
+        resp = L.llm(L.ANSWER.format(a=conv["speaker_a"], b=conv["speaker_b"], memory=memory, q=q), 300, L.ANSWER_MODEL)
         v = L.llm(L.JUDGE.format(q=q, a=gold, r=resp), 120).upper()
         return {"arm": arm, "sample_id": x["sample_id"], "question": q, "category": L.CATEGORY[qa["category"]],
-                "memory_chars": len(memory), "response": resp, "correct": "CORRECT" in v and "WRONG" not in v}
+                "memory_chars": len(memory), "memory": memory, "answer_model": L.ANSWER_MODEL, "response": resp, "correct": "CORRECT" in v and "WRONG" not in v}
 
     n = 0
     with cf.ThreadPoolExecutor(a.workers) as ex:
@@ -117,7 +118,7 @@ def main():
                 print(f"{n}/{len(todo)} | ${L.spent[0]:.2f}", flush=True)
     rows = list({(r["arm"], r["sample_id"], r["question"]): r
                  for r in map(json.loads, open(out_path, encoding="utf-8"))}.values())
-    print(f"\nLoCoMo presentation ({a.notes} notes, {a.said} passages), {L.MODEL}, spent ${L.spent[0]:.2f}")
+    print(f"\nLoCoMo presentation ({a.notes} notes, {a.said} passages), {L.ANSWER_MODEL}, spent ${L.spent[0]:.2f}")
     for arm in sorted({r["arm"] for r in rows}):
         rs = [r for r in rows if r["arm"] == arm]
         by = collections.defaultdict(list)

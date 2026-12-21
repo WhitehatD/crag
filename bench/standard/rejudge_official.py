@@ -171,6 +171,7 @@ def main():
     ap.add_argument("--only", choices=["lme", "locomo"])
     ap.add_argument("--n", type=int, default=0, help="grade at most N more (a pilot)")
     ap.add_argument("--workers", type=int, default=16)
+    ap.add_argument("--locomo-run", default="locomo_present_40_30.jsonl", help="the LoCoMo answers to grade, in runs/")
     ap.add_argument("--lme-run", default="lme500.jsonl", help="the LongMemEval answers to grade, in runs/")
     a = ap.parse_args()
     if not os.getenv("OPENAI_API_KEY"):
@@ -220,28 +221,32 @@ def main():
                 seen[k] += 1
             return golds
 
-        rows = [json.loads(l) for l in open(os.path.join(RUNS, "locomo_present_40_30.jsonl"), encoding="utf-8")]
+        rows = [json.loads(l) for l in open(os.path.join(RUNS, a.locomo_run), encoding="utf-8")]
+        lstem = "locomo" if a.locomo_run == "locomo_present_40_30.jsonl" else a.locomo_run[:-len(".jsonl")]
+        lmodel = rows[0].get("answer_model", "claude-haiku-5-5")
         golds = golds_of(rows)
         graded = run("LoCoMo", rows, golds, locomo_one,
                      lambda x: (x["sample_id"], x["question"], x.get("nth", 0)),
-                     os.path.join(RUNS, "locomo_official.jsonl"), a.workers, a.n)
+                     os.path.join(RUNS, f"{lstem}_official.jsonl"), a.workers, a.n)
         n = len(graded)
         ok = sum(x["correct"] for x in graded)
-        print(f"\nLoCoMo, {n} of 1540 graded by {LOCOMO_JUDGE} (Mem0 paper's J-score judge), answers by Claude Haiku 5.5")
+        print(f"\nLoCoMo, {n} of 1540 graded by {LOCOMO_JUDGE} (Mem0 paper's J-score judge), answers by {lmodel}")
         print(f"  {ok}/{n} = {100 * ok / max(1, n):.1f}%")
         by = collections.defaultdict(list)
         for x in graded:
             by[x["category"]].append(x)
         for t, v in sorted(by.items()):
             print(f"    {t:<12} n={len(v):<4} {100 * sum(x['correct'] for x in v) / len(v):5.1f}")
-        # The reference: the whole conversation pasted in (locomo.py's "full" arm).
-        rows = [json.loads(l) for l in open(os.path.join(RUNS, "locomo.jsonl"), encoding="utf-8")]
-        whole = run("LoCoMo, whole chat pasted in", rows, golds_of(rows),
-                    lambda r, g: locomo_one(r, g, arm="full"),
-                    lambda x: (x["sample_id"], x["question"], x.get("nth", 0)),
-                    os.path.join(RUNS, "locomo_whole_official.jsonl"), a.workers, a.n)
-        ok = sum(x["correct"] for x in whole)
-        print(f"  whole chat pasted in: {ok}/{len(whole)} = {100 * ok / max(1, len(whole)):.1f}%")
+        # The reference: the whole conversation pasted in (locomo.py's "full" arm),
+        # graded with the published Haiku run.
+        if lstem == "locomo":
+            rows = [json.loads(l) for l in open(os.path.join(RUNS, "locomo.jsonl"), encoding="utf-8")]
+            whole = run("LoCoMo, whole chat pasted in", rows, golds_of(rows),
+                        lambda r, g: locomo_one(r, g, arm="full"),
+                        lambda x: (x["sample_id"], x["question"], x.get("nth", 0)),
+                        os.path.join(RUNS, "locomo_whole_official.jsonl"), a.workers, a.n)
+            ok = sum(x["correct"] for x in whole)
+            print(f"  whole chat pasted in: {ok}/{len(whole)} = {100 * ok / max(1, len(whole)):.1f}%")
 
     print(f"\nspent ${sum(v for k, v in spent.items() if k != 'calls'):.2f} on {spent['calls']} judge calls this run")
 
