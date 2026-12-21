@@ -41,7 +41,14 @@ sys.path.insert(0, HERE)
 import lme_all as LME  # noqa: E402  (WRITE prompt, parse_notes)
 
 MODEL = os.getenv("BEAM_MODEL", "claude-haiku-5-5")
-PRICE_IN, PRICE_OUT = 0.10, 0.50
+# The model that answers; the writer (and the in-run grade) stay on MODEL.
+ANSWER_MODEL = os.getenv("BEAM_ANSWER_MODEL", MODEL)
+PRICES = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.00, 10.00)}  # $/MTok
+PRICE_IN, PRICE_OUT = PRICES[MODEL]
+# BEAM_GRADE=0: no in-run grade (rejudge_crag_beam_omni.py grades with OmniMemEval's judge).
+GRADE = os.getenv("BEAM_GRADE", "1") == "1"
+# A folder: each conversation's ledger is copied there before its daemon's folder is removed.
+KEEP = os.getenv("BEAM_KEEP", "")
 EXE = os.getenv("CRAG_EXE", os.path.join(HERE, "runs", "crag-beam.exe"))
 WRITERS = int(os.getenv("BEAM_WRITERS", "1"))  # units whose notes are written at once, per conversation
 NOTES, SAID = 20, 30
@@ -71,16 +78,23 @@ class Over(Exception):
     pass
 
 
-def llm(prompt, max_tokens, system=None):
+def llm(prompt, max_tokens, system=None, model=None):
+    """One call. MODEL runs with thinking off; a different answer model runs as
+    it ships (its default thinking and effort), with room for its thinking."""
+    model = model or MODEL
     if spent[0] > budget[0]:
         raise Over(f"budget ${budget[0]} reached")
+    pin, pout = PRICES[model]
     for attempt in range(6):
         try:
             kw = {"system": system} if system else {}
-            r = client.messages.create(model=MODEL, max_tokens=max_tokens, thinking={"type": "disabled"},
-                                       messages=[{"role": "user", "content": prompt}], **kw)
+            if model == MODEL:
+                kw.update(max_tokens=max_tokens, thinking={"type": "disabled"})
+            else:
+                kw.update(max_tokens=16000)
+            r = client.messages.create(model=model, messages=[{"role": "user", "content": prompt}], **kw)
             with _lock:
-                spent[0] += r.usage.input_tokens / 1e6 * PRICE_IN + r.usage.output_tokens / 1e6 * PRICE_OUT
+                spent[0] += r.usage.input_tokens / 1e6 * pin + r.usage.output_tokens / 1e6 * pout
             return "".join(b.text for b in r.content if b.type == "text").strip()
         except (anthropic.RateLimitError, anthropic.APIConnectionError, anthropic.InternalServerError):
             time.sleep(3 * (attempt + 1))
@@ -185,7 +199,7 @@ def run_conversation(conv, out_path, done, qworkers):
             shown = [h for h in (r.get("hits") or []) if h["id"] in known][:8]
             listing = "\n".join(f"#{h['id']} ({known[h['id']]['date']}) [{known[h['id']]['subject']}] "
                                 f"{known[h['id']]['story']}" for h in shown) or "(none)"
-            return LME.parse_notes(llm(LME.WRITE.format(date=u["date"], notes=listing,
+            return LME.parse_notes(llm(LME.WRITE.format(date=u["date"], notes=listing, guide=LME.GUIDE,
                                                         session=unit_text(u["msgs"])), 1500))
 
         units = conv["units"]
@@ -234,10 +248,11 @@ def run_conversation(conv, out_path, done, qworkers):
                 f"- ({saved[h['id']]['date']}) {saved[h['id']]['story']}" for h in found)
             if passages:
                 context += "\n\nWhat was said, most relevant first:\n" + "\n\n".join(passages)
-            resp = llm(ANSWER.format(context=context, question=q["question"]), 1200)
+            resp = llm(ANSWER.format(context=context, question=q["question"]), 1200, model=ANSWER_MODEL)
             return {"conv": conv["id"], "dim": q["dim"], "i": q["i"], "difficulty": q["difficulty"],
                     "question": q["question"], "response": resp, "context_chars": len(context),
-                    "nugget": grade(q, resp)}
+                    "context": context, "answer_model": ANSWER_MODEL,
+                    "nugget": grade(q, resp) if GRADE else None}
 
         todo = [q for q in conv["questions"] if (conv["id"], q["dim"], q["i"]) not in done]
         with cf.ThreadPoolExecutor(qworkers) as ex:
@@ -253,6 +268,11 @@ def run_conversation(conv, out_path, done, qworkers):
     finally:
         p.kill()
         p.wait()
+        if KEEP:
+            os.makedirs(KEEP, exist_ok=True)
+            for f in os.listdir(tmp):
+                if f.startswith("q.db"):
+                    shutil.copy(os.path.join(tmp, f), os.path.join(KEEP, f"{conv['id']}{f[1:]}"))
         shutil.rmtree(tmp, ignore_errors=True)
         with _lock:
             _ports.append(port)
@@ -262,8 +282,11 @@ def summary(out_path, scale):
     rows = list({(r["conv"], r["dim"], r["i"]): r for r in map(json.loads, open(out_path, encoding="utf-8"))}.values())
     if not rows:
         return
+    rows = [r for r in rows if r.get("nugget") is not None]
     n = len(rows)
-    print(f"\nBEAM {scale}, {n} questions, {MODEL} answering and judging, spent ${spent[0]:.2f} this run")
+    if not n:
+        return
+    print(f"\nBEAM {scale}, {n} questions, {ANSWER_MODEL} answering, {MODEL} judging, spent ${spent[0]:.2f} this run")
     print(f"  nugget score {100 * sum(r['nugget'] for r in rows) / n:.2f}")
     by = collections.defaultdict(list)
     for r in rows:
