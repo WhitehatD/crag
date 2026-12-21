@@ -8,7 +8,7 @@ way the hooks would, and answers each question from what crag recalls.
 | Test | Script | Needs |
 |---|---|---|
 | LongMemEval_S | `lme_all.py`, then `rejudge_official.py --only lme`; answered by Sonnet 5.5: `LME_ANSWER_MODEL=claude-sonnet-5-5 LME_ARMS=crag`, then `rejudge_official.py --only lme --lme-run lme500_sonnet.jsonl` | `data/longmemeval_s_cleaned.json`, `ANTHROPIC_API_KEY`, `CRAG_EXE`, `OPENAI_API_KEY` |
-| LoCoMo | `locomo.py`, then `locomo_present.py --arms chrono` on the ledger it built, then `rejudge_official.py --only locomo` | `data/locomo/locomo10.json`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` |
+| LoCoMo | `locomo.py`, then `locomo_present.py --arms chrono` on the ledger it built, then `rejudge_official.py --only locomo`; answered by Sonnet 5.5: `LOCOMO_ANSWER_MODEL=claude-sonnet-5-5`, then `rejudge_official.py --only locomo --locomo-run locomo_present_40_30_sonnet.jsonl` | `data/locomo/locomo10.json`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` |
 | BEAM 100K | `beam_prepare.py`, `beam.py --scale 100k`, then `rejudge_crag_beam_omni.py` | the BEAM parquet files, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY` |
 
 Claude Haiku 5.5 writes the notes and the answers. `rejudge_official.py`

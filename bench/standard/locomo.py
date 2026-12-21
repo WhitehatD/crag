@@ -39,7 +39,10 @@ DATA = os.path.join(HERE, "data", "locomo", "locomo10.json")
 OUT = os.path.join(HERE, "runs", os.getenv("LOCOMO_OUT", "locomo.jsonl"))
 SAID = os.getenv("LOCOMO_SAID", "1") == "1"  # every turn also goes to crag as what was said
 MODEL = os.getenv("LOCOMO_MODEL", "claude-haiku-5-5")
-PRICE_IN, PRICE_OUT = 0.10, 0.50
+# The model that answers; the writer and the running judge stay on MODEL.
+ANSWER_MODEL = os.getenv("LOCOMO_ANSWER_MODEL", MODEL)
+PRICES = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.00, 10.00)}  # $/MTok
+PRICE_IN, PRICE_OUT = PRICES[MODEL]
 CATEGORY = {1: "multi-hop", 2: "temporal", 3: "open-domain", 4: "single-hop"}
 
 # The Mem0 paper's judge (evaluation/metrics/llm_judge.py).
@@ -95,16 +98,19 @@ class Over(Exception):
     pass
 
 
-def llm(prompt, max_tokens):
+def llm(prompt, max_tokens, model=None):
+    """One call. MODEL runs with thinking off; a different answer model runs as
+    it ships (its default thinking and effort), with room for its thinking."""
+    model = model or MODEL
     if spent[0] > budget[0]:
         raise Over(f"budget ${budget[0]} reached")
+    kw = {"max_tokens": max_tokens, "thinking": {"type": "disabled"}} if model == MODEL else {"max_tokens": 16000}
+    pin, pout = PRICES[model]
     for attempt in range(6):
         try:
-            r = client.messages.create(model=MODEL, max_tokens=max_tokens,
-                                       messages=[{"role": "user", "content": prompt}],
-                                       thinking={"type": "disabled"})
+            r = client.messages.create(model=model, messages=[{"role": "user", "content": prompt}], **kw)
             with _lock:
-                spent[0] += r.usage.input_tokens / 1e6 * PRICE_IN + r.usage.output_tokens / 1e6 * PRICE_OUT
+                spent[0] += r.usage.input_tokens / 1e6 * pin + r.usage.output_tokens / 1e6 * pout
             return "".join(b.text for b in r.content if b.type == "text").strip()
         except (anthropic.RateLimitError, anthropic.APIConnectionError, anthropic.InternalServerError):
             time.sleep(3 * (attempt + 1))
