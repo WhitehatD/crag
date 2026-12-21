@@ -7,9 +7,17 @@ way the hooks would, and answers each question from what crag recalls.
 
 | Test | Script | Needs |
 |---|---|---|
-| LongMemEval_S | `lme_all.py` | `data/longmemeval_s_cleaned.json`, `ANTHROPIC_API_KEY`, `CRAG_EXE` |
-| LoCoMo | `locomo.py`, then `locomo_present.py --arms chrono` on the ledger it built | `data/locomo/locomo10.json`, `ANTHROPIC_API_KEY` |
+| LongMemEval_S | `lme_all.py`, then `rejudge_official.py --only lme` | `data/longmemeval_s_cleaned.json`, `ANTHROPIC_API_KEY`, `CRAG_EXE`, `OPENAI_API_KEY` |
+| LoCoMo | `locomo.py`, then `locomo_present.py --arms chrono` on the ledger it built, then `rejudge_official.py --only locomo` | `data/locomo/locomo10.json`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` |
 | BEAM 100K | `beam_prepare.py`, `beam.py --scale 100k`, then `rejudge_crag_beam_omni.py` | the BEAM parquet files, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY` |
+
+Claude Haiku 5.5 writes the notes and the answers. `rejudge_official.py`
+grades the saved answers with each benchmark's own judge, prompts verbatim:
+LongMemEval's `src/evaluation/evaluate_qa.py` on `gpt-4o-2024-08-06`
+(temperature 0, 10 tokens, correct when the reply says yes), and the Mem0
+paper's `evaluation/metrics/llm_judge.py` on `gpt-4o-mini-2024-07-18` (JSON
+mode, temperature 0, correct when the label is CORRECT). It refuses a reply
+from any other model version. Grading all 2,040 answers cost $0.74.
 
 The OmniMemEval answer and judge prompts are read from a checkout of
 MemTensor/OmniMemEval (`scripts/utils/prompts.py` at `ff13e4a`), copied to

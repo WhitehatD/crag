@@ -1,34 +1,56 @@
 {
-  "note": "Scores computed from the per-question result files these scripts write; the files themselves stay local.",
-  "longmemeval_s": {
-    "script": "lme_all.py",
-    "questions": 500,
-    "omnimemeval_grader_pct": 85.4,
-    "longmemeval_judge_pct": 80.2,
-    "every_note_pasted_in_pct": 67.8,
-    "answerer": "Claude Haiku 5.5",
-    "by_type_omnimemeval_pct": {
-      "single-session-user": 94.3,
-      "single-session-assistant": 94.6,
-      "knowledge-update": 89.7,
-      "temporal-reasoning": 84.2,
-      "multi-session": 78.2,
-      "single-session-preference": 73.3
-    },
-    "settings": "LME_SAID=30 LME_REPLY_CHARS=2000, crag d9e3487; 282 questions on a rented box 2026-12-01, 40 locally and 178 on Daytona 2026-12-21, same build and settings"
+ "note": "Scores computed from the per-question result files these scripts write; the files themselves stay local.",
+ "longmemeval_s": {
+  "script": "lme_all.py, then rejudge_official.py",
+  "questions": 500,
+  "longmemeval_judge_pct": 88.6,
+  "longmemeval_judge": "LongMemEval's evaluate_qa.py prompts, gpt-4o-2024-08-06, temperature 0, max_tokens 10",
+  "answer_prompt": "OmniMemEval's LongMemEval answer prompt (scripts/utils/prompts.py at ff13e4a)",
+  "crag_answer_prompt_pct": 85.6,
+  "by_type_longmemeval_judge_pct": {
+   "single-session-user": 95.7,
+   "single-session-assistant": 96.4,
+   "knowledge-update": 92.3,
+   "temporal-reasoning": 85.7,
+   "multi-session": 84.2,
+   "single-session-preference": 80.0
   },
-  "locomo": {
-    "script": "locomo_present.py (on the ledger locomo.py built)",
-    "questions": 1540,
-    "correct": 1307,
-    "pct": 84.9,
-    "judge": "Mem0 J-score prompt, Claude Haiku 5.5",
-    "arm": "chrono, 40 notes + 30 passages"
+  "every_note_pasted_in_pct": 67.8,
+  "every_note_pasted_in_judge": "Claude Haiku 5.5",
+  "answerer": "Claude Haiku 5.5",
+  "note_writer": "Claude Haiku 5.5",
+  "earlier_judge_claude_haiku_5_5": {
+   "omnimemeval_grader_pct": 85.4,
+   "longmemeval_judge_prompt_pct": 80.2
   },
-  "beam_100k": {
-    "script": "beam.py, rejudge_crag_beam_omni.py",
-    "questions": 400,
-    "omnimemeval_judge_score": 71.5,
-    "judge": "OmniMemEval's prompts, GPT-4o-mini via OpenRouter"
+  "settings": "LME_SAID=30 LME_REPLY_CHARS=2000, crag d9e3487; 282 questions on a rented box 2026-12-01, 40 locally and 178 on Daytona 2026-12-21, same build and settings"
+ },
+ "locomo": {
+  "script": "locomo.py, locomo_present.py (on the ledger locomo.py built), then rejudge_official.py",
+  "questions": 1540,
+  "correct": 1407,
+  "pct": 91.4,
+  "judge": "Mem0 paper's J-score (evaluation/metrics/llm_judge.py), gpt-4o-mini-2024-07-18, JSON mode, temperature 0",
+  "by_category_pct": {
+   "single-hop": 94.6,
+   "multi-hop": 90.4,
+   "temporal": 90.0,
+   "open-domain": 69.8
+  },
+  "answerer": "Claude Haiku 5.5",
+  "note_writer": "Claude Haiku 5.5",
+  "arm": "chrono, 40 notes + 30 passages",
+  "earlier_judge_claude_haiku_5_5": {
+   "correct": 1307,
+   "pct": 84.9
   }
+ },
+ "beam_100k": {
+  "script": "beam.py, rejudge_crag_beam_omni.py",
+  "questions": 400,
+  "omnimemeval_judge_score": 71.5,
+  "judge": "OmniMemEval's prompts, GPT-4o-mini via OpenRouter"
+ },
+ "judging_cost_usd": 0.74,
+ "judged_on": "2026-12-21"
 }
