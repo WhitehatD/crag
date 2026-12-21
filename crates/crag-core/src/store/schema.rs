@@ -112,7 +112,19 @@ const MIGRATIONS: &[Migration] = &[
     (59, "core_entries", core_entries),
     (60, "core_remotes", core_remotes),
     (61, "note_follows", note_follows),
+    (62, "jobs_done", jobs_done),
 ];
+
+/// One-time work the daemon has finished, by name, so it is never redone.
+fn jobs_done(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS jobs_done (
+             name    TEXT PRIMARY KEY,
+             done_at TEXT NOT NULL
+         );",
+    )?;
+    Ok(())
+}
 
 /// Which notes on its subject each note was saved over ([`crate::subject`]):
 /// the live ones its machine held at that moment, by key. With it two notes
@@ -1719,6 +1731,7 @@ mod tests {
                 "harness_sightings",
                 "insights",
                 "insights_fts",
+                "jobs_done",
                 "line_reasons",
                 "note_deletions",
                 "note_edits",

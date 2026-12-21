@@ -4277,7 +4277,7 @@ pub fn kept_turns(harness: Harness, home: &Path) -> (Vec<crag_core::observe::aut
 }
 
 /// Every `*.jsonl` file at or below `dir`.
-fn jsonl_below(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn jsonl_below(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };

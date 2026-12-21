@@ -531,7 +531,10 @@ pub fn serve(
     // an update fills them in with no step anyone has to take.
     {
         let engine = engine.clone();
-        std::thread::spawn(move || settle_authors(&engine, &crate::home_dir()));
+        std::thread::spawn(move || {
+            settle_authors(&engine, &crate::home_dir());
+            settle_sessions(&engine, &crate::home_dir());
+        });
     }
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
@@ -2631,6 +2634,59 @@ async fn observe(
             Json(serde_json::json!({ "ok": true, "id": id })).into_response()
         }
         Err(e) => fail(e).into_response(),
+    }
+}
+
+/// Give every note saved before notes recorded their session the session
+/// that saved it, as the Claude Code and Codex transcripts under `home` show
+/// it ([`crag_core::origin::fill_sessions`]): once per ledger, since every
+/// note saved since has its session from the hook.
+pub(crate) fn settle_sessions(app: &Engine, home: &std::path::Path) {
+    const JOB: &str = "sessions_from_transcripts";
+    let done = {
+        let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row("SELECT 1 FROM jobs_done WHERE name = ?1", [JOB], |_| Ok(()))
+            .is_ok()
+    };
+    if done {
+        return;
+    }
+    let mut found = Vec::new();
+    for (dir, read) in [
+        (
+            home.join(".claude").join("projects"),
+            crag_core::origin::saves_in_claude_code as fn(&str) -> Vec<_>,
+        ),
+        (
+            home.join(".codex").join("sessions"),
+            crag_core::origin::saves_in_codex,
+        ),
+    ] {
+        let mut files = Vec::new();
+        crate::harness::jsonl_below(&dir, &mut files);
+        for f in files {
+            if let Ok(text) = std::fs::read_to_string(&f) {
+                if text.contains("Saved #") {
+                    found.extend(read(&text));
+                }
+            }
+        }
+    }
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+    let result = conn.unchecked_transaction().and_then(|tx| {
+        let n = crag_core::origin::fill_sessions(&tx, &found)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO jobs_done (name, done_at) VALUES (?1, ?2)",
+            rusqlite::params![JOB, crag_core::store::stamp::utcnow_iso()],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    });
+    match result {
+        Ok(n) if n > 0 => eprintln!("crag: {n} notes given the session that saved them"),
+        Ok(_) => {}
+        Err(e) => eprintln!("crag: reading which sessions saved notes: {e:#}"),
     }
 }
 
