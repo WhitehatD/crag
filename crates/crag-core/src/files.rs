@@ -366,6 +366,102 @@ fn phrase(line: &str) -> String {
     format!("{h} ({d}, {})", crate::words::quote(s))
 }
 
+/// What happened to a file a session read at `seen_at`, as one dated
+/// sentence, or `None` when it has not changed since (or is not a lasting
+/// file: a scratch or temporary file changes by design). A raw record of
+/// what was read carries the file as it was; nothing in it says a later
+/// edit replaced a value. This says so from the disk and git, never from the
+/// words: the file's modification time after the read, then, inside a
+/// repository, the commits that touched it since.
+pub fn seen_since(path: &str, seen_at: &str) -> Option<String> {
+    let abs = Path::new(path);
+    if !(abs.is_absolute() || path.as_bytes().get(1) == Some(&b':')) {
+        return None;
+    }
+    let slash = crate::paths::slash(abs);
+    if !crate::observe::durable(&slash) {
+        return None;
+    }
+    let seen = crate::clock::unix_seconds(seen_at)?;
+    let key = (slash.clone(), seen);
+    if let Some(hit) = seen_cache().lock().ok().and_then(|c| {
+        c.get(&key)
+            .filter(|(at, _)| at.elapsed() < SINCE_FRESH)
+            .map(|(_, v)| v.clone())
+    }) {
+        return hit;
+    }
+    let found = seen_since_uncached(abs, &slash, seen);
+    if let Ok(mut c) = seen_cache().lock() {
+        if c.len() > 4096 {
+            c.clear();
+        }
+        c.insert(key, (std::time::Instant::now(), found.clone()));
+    }
+    found
+}
+
+/// The uncached half of [`seen_since`].
+fn seen_since_uncached(abs: &Path, slash: &str, seen: i64) -> Option<String> {
+    let anchored = crate::observe::anchored(slash);
+    let name = anchored
+        .as_ref()
+        .map_or_else(|| slash.to_string(), |a| a.rel.clone());
+    let Ok(meta) = std::fs::metadata(abs) else {
+        // Only a path that was a file of a repository is said to be gone:
+        // anything else may have been read from a mount or another machine.
+        return anchored.map(|_| format!("{name} no longer exists."));
+    };
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    // Written before the read (or within the second of it): what was read
+    // is what the file holds.
+    if modified <= seen + 1 {
+        return None;
+    }
+    let when = crate::clock::date_of_unix(modified);
+    let Some(a) = anchored else {
+        return Some(format!("{name} changed on {when}, after this was seen."));
+    };
+    let after = format!("@{}", seen + 1);
+    let log = crate::read::git::stdout(
+        &[
+            "log",
+            "--format=%h%x09%as%x09%s",
+            &format!("--since={after}"),
+            "--",
+            &a.rel,
+        ],
+        &a.root,
+    )
+    .unwrap_or_default();
+    let commits: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
+    match commits.first() {
+        Some(latest) => Some(format!(
+            "{name} changed after this was seen, in {} commit{}, the latest {}.",
+            commits.len(),
+            if commits.len() == 1 { "" } else { "s" },
+            phrase(latest)
+        )),
+        None => Some(format!(
+            "{name} changed on {when}, after this was seen (not committed)."
+        )),
+    }
+}
+
+type SeenKey = (String, i64);
+type SeenCache =
+    std::sync::Mutex<std::collections::HashMap<SeenKey, (std::time::Instant, Option<String>)>>;
+
+fn seen_cache() -> &'static SeenCache {
+    static C: std::sync::OnceLock<SeenCache> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +485,54 @@ mod tests {
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-q", "-m", "first"]);
         dir
+    }
+
+    #[test]
+    fn a_file_read_earlier_says_whether_it_changed_after_the_read() {
+        let dir = repo("seen");
+        let file = dir.join("src/a.rs");
+        let slash = crate::paths::slash(&file);
+        let mtime = |f: &Path| {
+            std::fs::metadata(f)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+        };
+        let written = mtime(&file);
+        // Read after it was last written: what was read is what it holds.
+        assert_eq!(seen_since_uncached(&file, &slash, written + 60), None);
+        // Read before the commit that wrote it: git names that commit.
+        let said = seen_since_uncached(&file, &slash, written - 3600).unwrap();
+        assert!(
+            said.starts_with("src/a.rs changed after this was seen, in 1 commit, the latest "),
+            "{said}"
+        );
+        assert!(said.contains("\"first\""), "{said}");
+        // Changed on disk after the read, nothing committed since.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(120);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let said = seen_since_uncached(&file, &slash, mtime(&file) - 60).unwrap();
+        assert!(
+            said.ends_with("after this was seen (not committed)."),
+            "{said}"
+        );
+        // A repository file that is gone says so.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(
+            seen_since_uncached(&file, &slash, written).as_deref(),
+            Some("src/a.rs no longer exists.")
+        );
+        // A scratch file is never checked: it changes by design.
+        assert_eq!(seen_since(&slash, "2026-01-01T00:00:00+00:00"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

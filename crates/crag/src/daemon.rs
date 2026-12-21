@@ -1776,7 +1776,7 @@ fn search(
             .unwrap_or_default()
             .into_iter()
             .map(|f| {
-                serde_json::json!({
+                let mut seen = serde_json::json!({
                     "id": f.observation.id,
                     "seen_at": f.observation.seen_at,
                     "folder": f.observation.folder,
@@ -1784,7 +1784,19 @@ fn search(
                     "tool": f.observation.tool,
                     "subject": f.observation.subject,
                     "snippet": f.snippet,
-                })
+                });
+                // A file read then may hold something else now: said from
+                // the disk and git, so an old value is not taken as current.
+                if let Some(since) = f
+                    .observation
+                    .tool
+                    .as_ref()
+                    .and(f.observation.subject.as_deref())
+                    .and_then(|path| crag_core::files::seen_since(path, &f.observation.seen_at))
+                {
+                    seen["since"] = serde_json::json!(since);
+                }
+                seen
             })
             .collect()
     };

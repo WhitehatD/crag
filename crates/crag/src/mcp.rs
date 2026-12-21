@@ -104,7 +104,7 @@ fn client_harness(req: &Value) -> Option<String> {
 }
 
 /// What the server tells a client about itself at `initialize`.
-const INSTRUCTIONS: &str = "crag is the memory every agent on this machine shares: what each session saw, in every folder, and the notes agents saved from it. `recall` before non-trivial work, on any error, and whenever the operator refers to something you do not see: it searches every project's notes and everything seen, nearest folder first. `save` a decision, a conclusion or a preference with a `headline` (one line: what it decides) and a `subject` (a short stable key; reuse the one shown for the same thing). The newest note on a subject is its current value, and older ones are delivered under it as `earlier on this subject`. What crag delivers is dated, never a verdict: `replaces #N` and `replaced by #N` are what an agent declared, `git since saved:` is what git did to a file.";
+const INSTRUCTIONS: &str = "crag is the memory every agent on this machine shares: what each session saw, in every folder, and the notes agents saved from it. It is a tool you work with, not the subject of the operator's work: a question about an add-on, a plugin or a tool is about the one named, never crag unless crag is named. `recall` before non-trivial work, on any error, and whenever the operator refers to something you do not see: it searches every project's notes and everything seen, nearest folder first. `save` a decision, a conclusion or a preference with a `headline` (one line: what it decides) and a `subject` (a short stable key; reuse the one shown for the same thing). The newest note on a subject is its current value, and older ones are delivered under it as `earlier on this subject`. What crag delivers is dated, never a verdict: `replaces #N` and `replaced by #N` are what an agent declared, `git since saved:` is what git did to a file.";
 
 fn initialize() -> Value {
     json!({
@@ -115,6 +115,16 @@ fn initialize() -> Value {
     })
 }
 
+/// Asks a client that defers tools behind a search step to load this one
+/// with the session instead. Claude Code defers every MCP tool by default and
+/// reads this key (`_meta` of a `tools/list` entry, v2.1.285 or later;
+/// code.claude.com/docs/en/mcp, "Mark a tool to load upfront"); other
+/// clients ignore `_meta` keys they do not know. Without it an agent spends
+/// a turn loading crag's schemas before its first call: about half a tool
+/// search per question in an outside adoption test (Dec 2026). Two short
+/// tools are the case the key exists for.
+const LOAD_UPFRONT: &str = "anthropic/alwaysLoad";
+
 /// What an agent may call: the two calls of the memory, described for the
 /// model reading the schema. The daemon serves more (the operator CLI's and
 /// the hooks' routes); none of them is an agent's to call.
@@ -124,6 +134,7 @@ fn tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "save",
+            "_meta": { LOAD_UPFRONT: true },
             "description": "Keep a decision, conclusion or preference in plain prose, about this note only. Required: `headline`, `subject`. The newest note on a subject is its current value; earlier ones are delivered under it. Optional: `files` (repo-root paths), `refs` (replaces, builds_on, see). `note` + `refs` alone declares how two notes relate.",
             "inputSchema": {
                 "type": "object",
@@ -156,7 +167,8 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "recall",
-            "description": "Search memory: every project's notes, nearest first, and everything sessions saw (prompts, files, commands, outputs) in every folder. Write the query with the names in play: people, files, projects, numbers. Each note comes dated, with lines under it saying what replaced it, what it replaced and what changed since it was saved. `source_id` opens one note whole. Replies in plain text.",
+            "_meta": { LOAD_UPFRONT: true },
+            "description": "Search memory: every project's notes, nearest first, and everything sessions saw (prompts, files, commands, outputs) in every folder. Name what is in play: people, files, projects, numbers. Each note comes dated, with what replaced it, what it replaced and what changed since it was saved. `source_id` opens one note whole. Replies in plain text.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -510,6 +522,15 @@ refs: none", "checks": [{}], "source_id": 3 }),
             None
         );
         assert!(unknown_arguments("recall", &json!({ "check_id": 9 })).is_some());
+    }
+
+    #[test]
+    fn every_tool_asks_to_load_with_the_session() {
+        // Deferred behind a tool search, the first call to crag costs the
+        // agent a turn; both tools ask the client to load them upfront.
+        for t in tool_defs() {
+            assert_eq!(t["_meta"][LOAD_UPFRONT], true, "{}", t["name"]);
+        }
     }
 
     #[test]
