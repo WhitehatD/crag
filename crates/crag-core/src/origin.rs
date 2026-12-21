@@ -29,6 +29,21 @@ pub fn new_key(millis: u64) -> Result<String> {
     Ok(key_of(millis, random))
 }
 
+/// The key of a note that existed before keys did: its save time, and in
+/// place of random bits the first 80 bits of a hash of what it says and where.
+/// Two copies of one ledger, migrated apart, give each old note the same key.
+pub fn settled_key(millis: u64, project: Option<&str>, story: &str, saved_at: &str) -> String {
+    let mut text = Vec::new();
+    for part in [project.unwrap_or(""), saved_at, story] {
+        text.extend_from_slice(part.as_bytes());
+        text.push(0);
+    }
+    let digest = crate::identity::author::sha256(&text);
+    let mut bits = [0u8; 10];
+    bits.copy_from_slice(&digest[..10]);
+    key_of(millis, bits)
+}
+
 /// The key made of `millis` and `random`, deterministic for tests.
 pub fn key_of(millis: u64, random: [u8; 10]) -> String {
     let mut value: u128 = u128::from(millis & 0xFFFF_FFFF_FFFF) << 80;
@@ -84,12 +99,23 @@ pub fn assign(
     harness: Option<&str>,
     machine: Option<&str>,
 ) -> Result<String> {
+    let millis = millis_of_iso(saved_at)
+        .ok_or_else(|| anyhow!("note {id} has a save time crag cannot read: {saved_at}"))?;
+    assign_key(conn, id, saved_at, harness, machine, new_key(millis)?)
+}
+
+/// Give note `id` the given key and origin, unless it has a key already.
+pub fn assign_key(
+    conn: &Connection,
+    id: i64,
+    saved_at: &str,
+    harness: Option<&str>,
+    machine: Option<&str>,
+    key: String,
+) -> Result<String> {
     if let Some(key) = key_for(conn, id)? {
         return Ok(key);
     }
-    let millis = millis_of_iso(saved_at)
-        .ok_or_else(|| anyhow!("note {id} has a save time crag cannot read: {saved_at}"))?;
-    let key = new_key(millis)?;
     conn.execute(
         "INSERT INTO note_origin (note_id, key, harness, machine, saved_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -198,6 +224,21 @@ mod tests {
         assert_eq!(millis_of(&a), Some(1_797_878_021_378));
         assert_eq!(millis_of(&b), Some(1_797_878_021_379));
         assert!(!a.contains(['I', 'L', 'O', 'U']));
+    }
+
+    #[test]
+    fn an_old_note_gets_the_same_key_on_every_copy_and_different_notes_differ() {
+        let a = settled_key(1000, Some("p"), "story", "1970-01-01T00:00:01Z");
+        assert_eq!(
+            a,
+            settled_key(1000, Some("p"), "story", "1970-01-01T00:00:01Z")
+        );
+        assert_ne!(
+            a,
+            settled_key(1000, Some("p"), "story!", "1970-01-01T00:00:01Z")
+        );
+        assert_ne!(a, settled_key(1000, None, "story", "1970-01-01T00:00:01Z"));
+        assert_eq!(millis_of(&a), Some(1000));
     }
 
     #[test]

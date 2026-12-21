@@ -45,7 +45,7 @@ USAGE:
                                             What a harness runs at each moment
     crag index     [--db <path>]            Index the sentences of every note that
                                             has none, at idle priority
-    crag core      <list|new|use|which|move> [--db <path>]
+    crag core      <list|new|use|which|move|export|import|delete-note> [--db <path>]
                                             Memory cores: named memories, and
                                             which one a repository saves to
     crag status    [--db <path>]            The ledger, the daemon, and how the

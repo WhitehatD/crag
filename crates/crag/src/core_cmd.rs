@@ -15,6 +15,14 @@ USAGE:
                                    .crag/core at its top, to commit
     crag core which                The core this folder saves to, and why
     crag core move <core> <#id>... Put existing notes in a core
+    crag core export <name> [<file>]
+                                   Every entry of a core as one file (to
+                                   standard output without a file)
+    crag core import <file> [--into <name>]
+                                   Merge an export into the core it names;
+                                   importing twice adds nothing
+    crag core delete-note <#id>    Remove a note's words from its core, here
+                                   now and from every copy at its next merge
 
 Without .crag/core a note goes to the core `personal`.
 ";
@@ -86,6 +94,85 @@ pub fn command(args: &[String], db: &Path) -> Result<()> {
             }
             tx.commit()?;
             println!("{moved} notes are now in {}.", cores::normalise(name)?);
+            Ok(())
+        }
+        Some("export") => {
+            let Some(name) = args.get(1) else {
+                bail!(
+                    "crag core export <name> [<file>]
+
+{USAGE}"
+                );
+            };
+            let conn = open(db)?;
+            match args.get(2) {
+                Some(file) => {
+                    let mut out = std::io::BufWriter::new(
+                        std::fs::File::create(file).with_context(|| format!("creating {file}"))?,
+                    );
+                    let n = crag_core::entries::export(&conn, name, &mut out)?;
+                    std::io::Write::flush(&mut out)?;
+                    eprintln!(
+                        "{n} entries of {} written to {file}.",
+                        cores::normalise(name)?
+                    );
+                }
+                None => {
+                    crag_core::entries::export(&conn, name, &mut std::io::stdout().lock())?;
+                }
+            }
+            Ok(())
+        }
+        Some("import") => {
+            let Some(file) = args.get(1) else {
+                bail!(
+                    "crag core import <file> [--into <name>]
+
+{USAGE}"
+                );
+            };
+            let into = crate::flag(&args[1..], "--into");
+            let conn = open(db)?;
+            let input = std::io::BufReader::new(
+                std::fs::File::open(file).with_context(|| format!("opening {file}"))?,
+            );
+            let (core, m) = crag_core::entries::import(&conn, input, into.as_deref())?;
+            println!(
+                "Merged into {core}: {} new notes, {} moved in from personal, {} relations, {} deletions; {} already here{}{}.",
+                m.notes,
+                m.moved_in,
+                m.relations,
+                m.deletions,
+                m.known,
+                if m.elsewhere > 0 {
+                    format!("; {} notes stay in another core this copy keeps them in", m.elsewhere)
+                } else {
+                    String::new()
+                },
+                if m.waiting > 0 {
+                    format!(
+                        "; {} relations point to notes this copy does not have, and wait for them",
+                        m.waiting
+                    )
+                } else {
+                    String::new()
+                }
+            );
+            Ok(())
+        }
+        Some("delete-note") => {
+            let raw = one(args, "delete-note <#id>")?;
+            let id: i64 = raw
+                .trim_start_matches('#')
+                .parse()
+                .with_context(|| format!("{raw:?} is not a note number"))?;
+            let conn = open(db)?;
+            let tx = conn.unchecked_transaction()?;
+            let key = crag_core::entries::delete(&tx, id)?;
+            tx.commit()?;
+            println!(
+                "#{id} ({key}) is deleted: its words are gone here, and go from every copy of its core at the next merge."
+            );
             Ok(())
         }
         Some("-h") | Some("--help") => {

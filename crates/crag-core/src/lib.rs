@@ -42,6 +42,9 @@ pub mod origin;
 /// Memory cores: the named memory each note belongs to, and `.crag/core`.
 pub mod cores;
 
+/// A core as entries (note, relation, deletion); export, import and merge.
+pub mod entries;
+
 // The key a note's saving agent names what it is about by.
 pub mod subject;
 

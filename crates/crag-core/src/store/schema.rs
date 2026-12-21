@@ -109,7 +109,30 @@ const MIGRATIONS: &[Migration] = &[
     (56, "who_said_it", who_said_it),
     (57, "note_origin", note_origin),
     (58, "cores", cores),
+    (59, "core_entries", core_entries),
 ];
+
+/// What merging copies of a core needs ([`crate::entries`]): the deletions a
+/// core carries, by key, and relations waiting for a note not yet here.
+fn core_entries(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS note_deletions (
+             key  TEXT PRIMARY KEY,
+             core TEXT NOT NULL,
+             at   TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_note_deletions_core ON note_deletions (core, key);
+         CREATE TABLE IF NOT EXISTS waiting_relations (
+             note        TEXT NOT NULL,
+             relation    TEXT NOT NULL,
+             target      TEXT NOT NULL,
+             declared_at TEXT NOT NULL,
+             core        TEXT NOT NULL,
+             PRIMARY KEY (note, relation, target)
+         );",
+    )?;
+    Ok(())
+}
 
 /// Memory cores ([`crate::cores`]): the cores this machine has, and the one
 /// each note belongs to. Every note there is goes to `personal`, which is
@@ -175,21 +198,49 @@ fn note_origin(conn: &Connection) -> Result<()> {
         "NULL"
     };
     let mut stmt = conn.prepare(&format!(
-        "SELECT i.id, {saved}, {harness}, {session}
+        "SELECT i.id, {saved}, {harness}, {session}, i.project, i.content
            FROM insights i
           WHERE {only_notes}
             AND NOT EXISTS (SELECT 1 FROM note_origin o WHERE o.note_id = i.id)
           ORDER BY i.id"
     ))?;
-    type Row = (i64, Option<String>, Option<String>, Option<String>);
+    struct Row {
+        id: i64,
+        at: Option<String>,
+        harness: Option<String>,
+        session: Option<String>,
+        project: Option<String>,
+        story: String,
+    }
     let rows: Vec<Row> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .query_map([], |r| {
+            Ok(Row {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                harness: r.get(2)?,
+                session: r.get(3)?,
+                project: r.get(4)?,
+                story: r.get(5)?,
+            })
+        })?
         .collect::<rusqlite::Result<_>>()?;
-    for (id, at, harness, session) in rows {
+    for Row {
+        id,
+        at,
+        harness,
+        session,
+        project,
+        story,
+    } in rows
+    {
         let at = at
             .filter(|a| crate::origin::millis_of_iso(a).is_some())
             .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
-        crate::origin::assign(conn, id, &at, harness.as_deref(), None)?;
+        // Made from the note itself, so a copy of this ledger migrated on
+        // another machine gives the note the same key.
+        let millis = crate::origin::millis_of_iso(&at).unwrap_or(0);
+        let key = crate::origin::settled_key(millis, project.as_deref(), &story, &at);
+        crate::origin::assign_key(conn, id, &at, harness.as_deref(), None, key)?;
         if let Some(s) = session {
             crate::origin::record_session(conn, id, &s)?;
         }
@@ -1600,6 +1651,7 @@ mod tests {
                 "insights",
                 "insights_fts",
                 "line_reasons",
+                "note_deletions",
                 "note_edits",
                 "note_files",
                 "note_origin",
@@ -1617,6 +1669,7 @@ mod tests {
                 "source_embeddings",
                 "tool_calls",
                 "usage_counts",
+                "waiting_relations",
                 "working_set",
             ]
         );
