@@ -1402,6 +1402,12 @@ async fn save(
                             eprintln!("crag: recording note {id}'s subject failed: {e:#}");
                         }
                     }
+                    // What it was saved over on its subject, as this machine
+                    // holds it now: how another machine tells an update from
+                    // a value saved before the two had synced.
+                    if let Err(e) = crag_core::origin::record_follows(&conn, id) {
+                        eprintln!("crag: recording what note {id} follows failed: {e:#}");
+                    }
                     if let Some((spans, vectors)) = sentence_vectors {
                         if let Err(e) =
                             crag_core::recall::sentences::store(&conn, id, &spans, &vectors)
@@ -2003,6 +2009,7 @@ fn hit_json(
         "subject": slot.as_ref().map(|s| s.subject.clone()),
         "current_on_subject": slot.as_ref().and_then(|s| s.current.clone()),
         "earlier_on_subject": slot.as_ref().map(|s| s.earlier.clone()).unwrap_or_default(),
+        "unresolved_on_subject": slot.as_ref().map(|s| s.unresolved.clone()).unwrap_or_default(),
         "headline": headline,
         "id": h.id,
         "project": h.project,

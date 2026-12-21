@@ -92,12 +92,90 @@ pub fn newer(conn: &Connection, id: i64) -> Result<Option<Same>> {
 }
 
 /// A note's place on its subject: the key, the newest live note when it is
-/// not this one, and the earlier ones with their words (at most `n`).
+/// not this one, the earlier ones with their words (at most `n`), and the
+/// notes saved without seeing each other, when there are any.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Slot {
     pub subject: String,
     pub current: Option<Same>,
     pub earlier: Vec<Earlier>,
+    pub unresolved: Vec<Unresolved>,
+}
+
+/// A live note of a subject that the newest one was saved without seeing,
+/// or the newest itself when there is such a note.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Unresolved {
+    pub id: i64,
+    pub saved: String,
+    pub machine: Option<String>,
+    pub harness: Option<String>,
+}
+
+/// The live notes of `subject` in `project` that were saved without seeing
+/// each other, newest first; empty when there are none.
+///
+/// Each note records which notes on its subject its machine held when it
+/// was saved ([`crate::origin::record_follows`]). Following those links back
+/// from the newest live note reaches every note it was written over, and
+/// those are its earlier values. A live note it never reached was saved
+/// elsewhere before the machines synced: the subject has two values and
+/// nothing says which stands, until a note saved over both settles it. Only
+/// notes saved since the links were recorded can say this; for an older
+/// newest note, nothing is reported.
+pub fn unresolved(
+    conn: &Connection,
+    project: Option<&str>,
+    subject: &str,
+) -> Result<Vec<Unresolved>> {
+    let all = live(conn, project, subject, None)?;
+    if all.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let newest = all[0].id;
+    let known: i64 = conn
+        .query_row(
+            "SELECT follows_known FROM note_origin WHERE note_id = ?1",
+            [newest],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if known == 0 {
+        return Ok(Vec::new());
+    }
+    let key_of = |id: i64| crate::origin::key_for(conn, id).ok().flatten();
+    let mut reached = std::collections::HashSet::new();
+    let mut todo: Vec<String> = key_of(newest).into_iter().collect();
+    let mut follows =
+        conn.prepare_cached("SELECT follows FROM note_follows WHERE note_key = ?1")?;
+    while let Some(k) = todo.pop() {
+        let next: Vec<String> = follows
+            .query_map([&k], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for f in next {
+            if reached.insert(f.clone()) {
+                todo.push(f);
+            }
+        }
+    }
+    let unseen: Vec<&Same> = all[1..]
+        .iter()
+        .filter(|s| key_of(s.id).is_some_and(|k| !reached.contains(&k)))
+        .collect();
+    if unseen.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for s in std::iter::once(&all[0]).chain(unseen) {
+        let o = crate::origin::of(conn, s.id)?;
+        out.push(Unresolved {
+            id: s.id,
+            saved: s.saved.clone(),
+            machine: o.as_ref().and_then(|o| o.machine.clone()),
+            harness: o.and_then(|o| o.harness),
+        });
+    }
+    Ok(out)
 }
 
 /// An earlier note of a subject, with what it said.
@@ -140,10 +218,12 @@ pub fn slot(conn: &Connection, id: i64, n: usize) -> Result<Option<Slot>> {
                 .unwrap_or_default(),
         })
         .collect();
+    let unresolved = unresolved(conn, project.as_deref(), &subject)?;
     Ok(Some(Slot {
         subject,
         current,
         earlier,
+        unresolved,
     }))
 }
 

@@ -44,6 +44,9 @@ pub struct FileRef {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "entry", rename_all = "lowercase")]
+// A note is the common entry; boxing it would cost an allocation per entry to
+// save the space of the rarer, smaller ones.
+#[allow(clippy::large_enum_variant)]
 pub enum Entry {
     Note {
         key: String,
@@ -67,6 +70,10 @@ pub enum Entry {
         tags: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<FileRef>,
+        /// The notes on its subject the saving machine held, by key, sorted;
+        /// absent for a note saved before this was recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follows: Option<Vec<String>>,
     },
     Relation {
         note: String,
@@ -124,6 +131,7 @@ pub fn of_core(conn: &Connection, core: &str) -> Result<Vec<Entry>> {
                     story: r.get(9)?,
                     tags: r.get(10)?,
                     files: Vec::new(),
+                    follows: None,
                 },
                 r.get(11)?,
             ))
@@ -134,7 +142,28 @@ pub fn of_core(conn: &Connection, core: &str) -> Result<Vec<Entry>> {
           WHERE note_id = ?1 ORDER BY COALESCE(rel, path)",
     )?;
     for (mut e, id) in rows {
-        if let Entry::Note { files: f, .. } = &mut e {
+        if let Entry::Note {
+            key,
+            files: f,
+            follows,
+            ..
+        } = &mut e
+        {
+            let known: bool = conn.query_row(
+                "SELECT follows_known FROM note_origin WHERE key = ?1",
+                [&*key],
+                |r| r.get::<_, i64>(0),
+            )? != 0;
+            if known {
+                let mut keys: Vec<String> = conn
+                    .prepare_cached(
+                        "SELECT follows FROM note_follows WHERE note_key = ?1 ORDER BY follows",
+                    )?
+                    .query_map([&*key], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                keys.sort();
+                *follows = Some(keys);
+            }
             *f = files
                 .query_map([id], |r| {
                     Ok(FileRef {
@@ -357,6 +386,7 @@ fn add_note(conn: &Connection, core: &str, e: &Entry) -> Result<()> {
         story,
         tags,
         files,
+        follows,
     } = e
     else {
         return Ok(());
@@ -387,6 +417,18 @@ fn add_note(conn: &Connection, core: &str, e: &Entry) -> Result<()> {
     )?;
     for f in files {
         stmt.execute(params![id, f.path, f.sha256, f.commit_at])?;
+    }
+    if let Some(keys) = follows {
+        for f in keys {
+            conn.execute(
+                "INSERT OR IGNORE INTO note_follows (note_key, follows) VALUES (?1, ?2)",
+                params![key, f],
+            )?;
+        }
+        conn.execute(
+            "UPDATE note_origin SET follows_known = 1 WHERE note_id = ?1",
+            [id],
+        )?;
     }
     Ok(())
 }
@@ -533,6 +575,7 @@ mod tests {
                 sha256: None,
                 commit_at: None,
             }],
+            follows: None,
         }
     }
 
@@ -735,6 +778,64 @@ mod tests {
         let (_, m) = import(&two, &shared[..], None).unwrap();
         assert_eq!((m.notes, m.moved_in), (0, 1));
         assert_eq!(exported(&one), exported(&two));
+    }
+
+    /// Save a note on `subject` the way the daemon does: its subject, then
+    /// what it was saved over, in core acme/x.
+    fn on_subject(conn: &Connection, story: &str, subject: &str) -> i64 {
+        let id = crate::recall::save_note(conn, story, Some("p"), "decision", None, None).unwrap();
+        conn.execute(
+            "UPDATE insights SET subject = ?1 WHERE id = ?2",
+            params![subject, id],
+        )
+        .unwrap();
+        crate::cores::put(conn, id, "acme/x").unwrap();
+        crate::origin::record_follows(conn, id).unwrap();
+        id
+    }
+
+    fn exchange(a: &Connection, b: &Connection) {
+        let mut out = Vec::new();
+        export(a, "acme/x", &mut out).unwrap();
+        import(b, &out[..], None).unwrap();
+        let mut back = Vec::new();
+        export(b, "acme/x", &mut back).unwrap();
+        import(a, &back[..], None).unwrap();
+    }
+
+    fn unresolved(conn: &Connection) -> usize {
+        crate::subject::unresolved(conn, Some("p"), "deploy.key")
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn values_saved_on_two_machines_before_they_synced_are_said_to_be_unresolved() {
+        let laptop = ledger();
+        let desktop = ledger();
+        on_subject(&laptop, "the key is in the vault", "deploy.key");
+        exchange(&laptop, &desktop);
+        // One after the other, through a sync: an update, nothing unresolved.
+        on_subject(&desktop, "the key moved to 1password", "deploy.key");
+        exchange(&laptop, &desktop);
+        assert_eq!((unresolved(&laptop), unresolved(&desktop)), (0, 0));
+
+        // Both save before syncing: two values, neither saw the other.
+        on_subject(&laptop, "the key is in env vars now", "deploy.key");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        on_subject(&desktop, "the key is in the CI secrets now", "deploy.key");
+        exchange(&laptop, &desktop);
+        assert_eq!((unresolved(&laptop), unresolved(&desktop)), (2, 2));
+        assert_eq!(exported(&laptop), exported(&desktop));
+
+        // A note saved over both settles it, on every copy.
+        on_subject(
+            &laptop,
+            "the key is in the CI secrets; env vars dropped",
+            "deploy.key",
+        );
+        exchange(&laptop, &desktop);
+        assert_eq!((unresolved(&laptop), unresolved(&desktop)), (0, 0));
     }
 
     #[test]

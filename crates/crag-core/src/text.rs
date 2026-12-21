@@ -256,6 +256,9 @@ pub fn subject_lines(hit: &Value) -> Vec<String> {
                 .unwrap_or_default()
         ));
     }
+    if let Some(line) = unresolved_line(&hit["unresolved_on_subject"]) {
+        out.push(line);
+    }
     for e in hit["earlier_on_subject"].as_array().into_iter().flatten() {
         out.push(format!(
             "earlier on this subject: #{} ({}), which said: {}",
@@ -265,6 +268,36 @@ pub fn subject_lines(hit: &Value) -> Vec<String> {
         ));
     }
     out
+}
+
+/// `unresolved on this subject: #12 (laptop, claude-code, 2026-12-21) and
+/// #15 (desktop, codex, 2026-12-21) were saved without seeing each other;
+/// neither replaces the other`: when two machines each saved a value before
+/// they synced. Nothing when there is no such pair.
+pub fn unresolved_line(v: &Value) -> Option<String> {
+    let notes = v.as_array().filter(|a| a.len() > 1)?;
+    let named: Vec<String> = notes
+        .iter()
+        .map(|n| {
+            let mut from: Vec<String> = Vec::new();
+            for k in ["machine", "harness"] {
+                if let Some(x) = n[k].as_str() {
+                    from.push(x.to_string());
+                }
+            }
+            from.push(crate::clock::date(n["saved"].as_str().unwrap_or_default()).to_string());
+            format!(
+                "#{} ({})",
+                n["id"].as_i64().unwrap_or_default(),
+                from.join(", ")
+            )
+        })
+        .collect();
+    let (last, rest) = named.split_last()?;
+    Some(format!(
+        "unresolved on this subject: {} and {last} were saved without seeing each other; neither replaces the other, so a note saved over them says which stands",
+        rest.join(", ")
+    ))
 }
 
 /// `git since saved: crates/a.rs changed in 3 commits, the latest ...` for
@@ -500,6 +533,20 @@ pub fn refused(v: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn two_values_saved_apart_are_named_with_where_each_came_from() {
+        let v = serde_json::json!([
+            {"id": 15, "saved": "2026-12-21T14:02:00Z", "machine": "desktop", "harness": "codex"},
+            {"id": 12, "saved": "2026-12-21T14:01:00Z", "machine": "laptop"},
+        ]);
+        assert_eq!(
+            unresolved_line(&v).unwrap(),
+            "unresolved on this subject: #15 (desktop, codex, 2026-12-21) and #12 (laptop, 2026-12-21) were saved without seeing each other; neither replaces the other, so a note saved over them says which stands"
+        );
+        assert_eq!(unresolved_line(&serde_json::json!([])), None);
+    }
+
     use super::*;
     use serde_json::json;
 

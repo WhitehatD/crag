@@ -172,6 +172,36 @@ pub fn of(conn: &Connection, id: i64) -> Result<Option<Origin>> {
         .optional()?)
 }
 
+/// Record which live notes on note `id`'s subject this machine held when it
+/// was saved: what the note was written over. Call after its subject is set.
+pub fn record_follows(conn: &Connection, id: i64) -> Result<()> {
+    let Some(key) = key_for(conn, id)? else {
+        return Ok(());
+    };
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT subject, project FROM insights WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((Some(subject), project)) = row {
+        for same in crate::subject::live(conn, project.as_deref(), &subject, Some(id))? {
+            if let Some(f) = key_for(conn, same.id)? {
+                conn.execute(
+                    "INSERT OR IGNORE INTO note_follows (note_key, follows) VALUES (?1, ?2)",
+                    params![key, f],
+                )?;
+            }
+        }
+    }
+    conn.execute(
+        "UPDATE note_origin SET follows_known = 1 WHERE note_id = ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
 /// Record the tool a note was saved from, said by the save's caller.
 pub fn record_harness(conn: &Connection, id: i64, harness: &str) -> Result<()> {
     conn.execute(

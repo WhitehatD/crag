@@ -111,7 +111,29 @@ const MIGRATIONS: &[Migration] = &[
     (58, "cores", cores),
     (59, "core_entries", core_entries),
     (60, "core_remotes", core_remotes),
+    (61, "note_follows", note_follows),
 ];
+
+/// Which notes on its subject each note was saved over ([`crate::subject`]):
+/// the live ones its machine held at that moment, by key. With it two notes
+/// on one subject saved on two machines that had not yet synced are told
+/// apart from one that followed the other. `follows_known` marks notes saved
+/// since this was recorded; older notes say nothing either way.
+fn note_follows(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "note_origin", "follows_known")? {
+        conn.execute_batch(
+            "ALTER TABLE note_origin ADD COLUMN follows_known INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS note_follows (
+             note_key TEXT NOT NULL,
+             follows  TEXT NOT NULL,
+             PRIMARY KEY (note_key, follows)
+         );",
+    )?;
+    Ok(())
+}
 
 /// Where each shared core syncs ([`crate::cores`]): the server, this
 /// machine's member token, label and own secret, and how far this copy has
@@ -1701,6 +1723,7 @@ mod tests {
                 "note_deletions",
                 "note_edits",
                 "note_files",
+                "note_follows",
                 "note_origin",
                 "note_refs",
                 "note_sentences",

@@ -1484,6 +1484,9 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
         if let Some(key) = h.subject.as_deref() {
             out.push_str(&format!("  subject {key}\n"));
         }
+        if let Some(line) = crag_core::text::unresolved_line(&h.unresolved_on_subject) {
+            out.push_str(&format!("  {line}\n"));
+        }
         // The value it followed, one line: the rest is one recall away.
         if let Some(e) = h.earlier_on_subject.first() {
             let more = match h.earlier_on_subject.len() - 1 {
@@ -1729,6 +1732,10 @@ struct Hit {
     /// What the earlier notes of its subject said, newest first.
     #[serde(default)]
     earlier_on_subject: Vec<SubjectEarlier>,
+    /// Notes of its subject saved on machines that had not synced, as the
+    /// daemon sends them.
+    #[serde(default)]
+    unresolved_on_subject: serde_json::Value,
     /// Why the note is historical, when it is.
     #[serde(default)]
     historical: Option<String>,
