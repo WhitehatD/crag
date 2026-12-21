@@ -69,6 +69,13 @@ pub fn save_note(
         params![project, note_type, story, tags, now, supersedes],
     )?;
     let id = conn.last_insert_rowid();
+    crate::origin::assign(
+        conn,
+        id,
+        &now,
+        None,
+        crate::origin::this_machine().as_deref(),
+    )?;
 
     if let Some(old) = supersedes {
         crate::source::supersede(conn, id, old)?;

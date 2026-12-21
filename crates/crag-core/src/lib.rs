@@ -36,6 +36,9 @@ pub mod later;
 // The references line every saved note carries, recorded as exact edges.
 pub mod refs;
 
+/// Each note's permanent key and where it was saved: tool, session, machine.
+pub mod origin;
+
 // The key a note's saving agent names what it is about by.
 pub mod subject;
 

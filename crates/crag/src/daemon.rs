@@ -1290,6 +1290,16 @@ async fn save(
                 superseded.first().copied(),
             ) {
                 Ok(id) => {
+                    if let Some(h) = session.harness.as_deref() {
+                        if let Err(e) = crag_core::origin::record_harness(&conn, id, h) {
+                            eprintln!("crag: recording note {id}'s tool failed: {e:#}");
+                        }
+                    }
+                    if let Some(sid) = session.session_id.as_deref() {
+                        if let Err(e) = crag_core::origin::record_session(&conn, id, sid) {
+                            eprintln!("crag: recording note {id}'s session failed: {e:#}");
+                        }
+                    }
                     for old in superseded.iter().skip(1) {
                         if let Err(e) = crag_core::source::supersede(&conn, id, *old) {
                             eprintln!("crag: note {id} replacing #{old} failed: {e:#}");
@@ -2526,6 +2536,11 @@ struct EditedIn {
 /// are recorded as what the note is about ([`crag_core::files::record_edits`]).
 async fn edited(Ledger(app): Ledger, Json(body): Json<EditedIn>) -> impl IntoResponse {
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+    // The hook says which session saved the note: the save itself, made
+    // through the MCP bridge, does not know.
+    if let Err(e) = crag_core::origin::record_session(&conn, body.note, &body.session_id) {
+        eprintln!("crag: recording note {}'s session failed: {e:#}", body.note);
+    }
     match crag_core::files::record_edits(&conn, body.note, &body.session_id) {
         Ok(n) => Json(serde_json::json!({ "ok": true, "files": n })).into_response(),
         Err(e) => fail(e).into_response(),

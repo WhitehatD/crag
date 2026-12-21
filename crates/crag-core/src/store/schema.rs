@@ -107,7 +107,73 @@ const MIGRATIONS: &[Migration] = &[
     (54, "subject_lookup", subject_lookup),
     (55, "usage_counts", usage_counts),
     (56, "who_said_it", who_said_it),
+    (57, "note_origin", note_origin),
 ];
+
+/// Every saved note's permanent key and where it was saved
+/// ([`crate::origin`]). Notes saved before this have their key made from their
+/// save time; their tool comes from the save log and their session from the
+/// files it edited, where those say. Their machine is not known and stays so.
+fn note_origin(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS note_origin (
+             note_id    INTEGER PRIMARY KEY,
+             key        TEXT    NOT NULL UNIQUE,
+             harness    TEXT,
+             session_id TEXT,
+             machine    TEXT,
+             saved_at   TEXT    NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_note_origin_session ON note_origin (session_id);",
+    )?;
+    // A ledger grown by an older engine may lack any of these columns or
+    // tables; what it lacks is simply not known for its notes.
+    let col = |c: &str| -> Result<String> {
+        Ok(if has_column(conn, "insights", c)? {
+            format!("i.{c}")
+        } else {
+            "NULL".into()
+        })
+    };
+    let saved = format!("COALESCE({}, {})", col("created_at")?, col("updated_at")?);
+    let only_notes = if has_column(conn, "insights", "origin")? {
+        "i.origin = 'ledger'"
+    } else {
+        "1"
+    };
+    let harness = if has_table(conn, "save_attempts")? {
+        "(SELECT a.harness FROM save_attempts a
+           WHERE a.note_id = i.id AND a.harness IS NOT NULL ORDER BY a.id LIMIT 1)"
+    } else {
+        "NULL"
+    };
+    let session = if has_table(conn, "note_edits")? {
+        "(SELECT MIN(e.session_id) FROM note_edits e WHERE e.note_id = i.id)"
+    } else {
+        "NULL"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT i.id, {saved}, {harness}, {session}
+           FROM insights i
+          WHERE {only_notes}
+            AND NOT EXISTS (SELECT 1 FROM note_origin o WHERE o.note_id = i.id)
+          ORDER BY i.id"
+    ))?;
+    type Row = (i64, Option<String>, Option<String>, Option<String>);
+    let rows: Vec<Row> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, at, harness, session) in rows {
+        let at = at
+            .filter(|a| crate::origin::millis_of_iso(a).is_some())
+            .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
+        crate::origin::assign(conn, id, &at, harness.as_deref(), None)?;
+        if let Some(s) = session {
+            crate::origin::record_session(conn, id, &s)?;
+        }
+    }
+    Ok(())
+}
 
 /// Counts per UTC day ([`crate::usage`]): hook runs, their time bands and
 /// failures, prompts that carried memory. What an opt-in report is made of,
@@ -1513,6 +1579,7 @@ mod tests {
                 "line_reasons",
                 "note_edits",
                 "note_files",
+                "note_origin",
                 "note_refs",
                 "note_sentences",
                 "notes_shown",
