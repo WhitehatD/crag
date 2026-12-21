@@ -1300,6 +1300,15 @@ async fn save(
                             eprintln!("crag: recording note {id}'s session failed: {e:#}");
                         }
                     }
+                    // The repository's `.crag/core` names the core this note
+                    // belongs to; without one it stays personal.
+                    if let Some((name, _)) = folder_of(&headers)
+                        .and_then(|f| crag_core::cores::for_folder(std::path::Path::new(f)))
+                    {
+                        if let Err(e) = crag_core::cores::put(&conn, id, &name) {
+                            eprintln!("crag: putting note {id} in core {name} failed: {e:#}");
+                        }
+                    }
                     for old in superseded.iter().skip(1) {
                         if let Err(e) = crag_core::source::supersede(&conn, id, *old) {
                             eprintln!("crag: note {id} replacing #{old} failed: {e:#}");
@@ -1407,8 +1416,13 @@ async fn save(
     } else {
         (Vec::new(), Vec::new())
     };
+    let core = app
+        .reader()
+        .ok()
+        .and_then(|s| crag_core::cores::of(s.conn(), id).ok().flatten());
     let reply = serde_json::json!({
         "ok": true, "source_id": id, "project": note_project, "created": created,
+        "core": core,
         "superseded": superseded.first(),
         "refs": refs, "unreferenced": unreferenced, "unshown": unshown,
         "subjects": app.reader()

@@ -404,10 +404,16 @@ pub fn whole_note(v: &Value) -> String {
 pub fn saved(v: &Value) -> String {
     let id = n(v, "source_id").unwrap_or_default();
     let project = v["project"].as_str().unwrap_or("no project");
+    // A note in a shared core says so: it reaches every copy of that core.
+    let core = v["core"]
+        .as_str()
+        .filter(|c| *c != crate::cores::PERSONAL)
+        .map(|c| format!(", core {c}"))
+        .unwrap_or_default();
     let mut parts = vec![if v["created"].as_bool().unwrap_or(true) {
-        format!("Saved #{id} in {project}.")
+        format!("Saved #{id} in {project}{core}.")
     } else {
-        format!("Added to #{id} in {project}.")
+        format!("Added to #{id} in {project}{core}.")
     }];
     let refs: Vec<String> = v["refs"]
         .as_array()

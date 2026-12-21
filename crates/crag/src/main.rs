@@ -8,6 +8,7 @@
 mod account;
 mod arrival;
 mod auth;
+mod core_cmd;
 mod daemon;
 mod gates;
 mod harness;
@@ -44,6 +45,9 @@ USAGE:
                                             What a harness runs at each moment
     crag index     [--db <path>]            Index the sentences of every note that
                                             has none, at idle priority
+    crag core      <list|new|use|which|move> [--db <path>]
+                                            Memory cores: named memories, and
+                                            which one a repository saves to
     crag status    [--db <path>]            The ledger, the daemon, and how the
                                             hooks are doing. Read-only
     crag agents    [--json]                 Every agent crag supports and what it
@@ -137,6 +141,13 @@ fn main() -> Result<()> {
                 .map(PathBuf::from)
                 .unwrap_or_else(default_db);
             telemetry::command(&args[1..], &db)
+        }
+        Some("core") => {
+            let db = flag(&args[1..], "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_db);
+            let rest: Vec<String> = strip_flag(&args[1..], "--db");
+            core_cmd::command(&rest, &db)
         }
         Some("status") => {
             let db = flag(&args[1..], "--db")
@@ -240,6 +251,20 @@ fn parse_args(argv: &[String]) -> Result<Args> {
 // ---------------------------------------------------------------------------
 // Attaching to the machine
 // ---------------------------------------------------------------------------
+
+/// `argv` without `name` and the value after it.
+fn strip_flag(argv: &[String], name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        if a == name {
+            it.next();
+        } else {
+            out.push(a.clone());
+        }
+    }
+    out
+}
 
 pub(crate) fn flag(argv: &[String], name: &str) -> Option<String> {
     let mut it = argv.iter();

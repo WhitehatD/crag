@@ -39,6 +39,9 @@ pub mod refs;
 /// Each note's permanent key and where it was saved: tool, session, machine.
 pub mod origin;
 
+/// Memory cores: the named memory each note belongs to, and `.crag/core`.
+pub mod cores;
+
 // The key a note's saving agent names what it is about by.
 pub mod subject;
 

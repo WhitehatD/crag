@@ -108,7 +108,29 @@ const MIGRATIONS: &[Migration] = &[
     (55, "usage_counts", usage_counts),
     (56, "who_said_it", who_said_it),
     (57, "note_origin", note_origin),
+    (58, "cores", cores),
 ];
+
+/// Memory cores ([`crate::cores`]): the cores this machine has, and the one
+/// each note belongs to. Every note there is goes to `personal`, which is
+/// what the whole ledger was before cores.
+fn cores(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "note_origin", "core")? {
+        conn.execute_batch(
+            "ALTER TABLE note_origin ADD COLUMN core TEXT NOT NULL DEFAULT 'personal';",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_note_origin_core ON note_origin (core, saved_at);
+         CREATE TABLE IF NOT EXISTS cores (
+             name       TEXT PRIMARY KEY,
+             created_at TEXT NOT NULL
+         );
+         INSERT OR IGNORE INTO cores (name, created_at)
+             VALUES ('personal', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));",
+    )?;
+    Ok(())
+}
 
 /// Every saved note's permanent key and where it was saved
 /// ([`crate::origin`]). Notes saved before this have their key made from their
@@ -1568,6 +1590,7 @@ mod tests {
                 "check_results",
                 "check_sites",
                 "checks",
+                "cores",
                 "corroborations",
                 "extractions",
                 "fact_cache",
