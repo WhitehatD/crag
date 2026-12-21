@@ -298,6 +298,7 @@ dependencies = [
  "http-body-util",
  "libc",
  "regex",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

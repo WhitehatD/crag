@@ -221,9 +221,13 @@ pub fn share(
     }
     crag_core::cores::ensure(conn, &core)?;
     let label = crag_core::origin::this_machine().unwrap_or_else(|| "owner".into());
+    // With an admin token: that server, as its admin. With a server and no
+    // linked account: no credential (a local `crag serve --open`; any other
+    // server refuses). Otherwise a grant from the linked account, on the
+    // given server or the one the grant names.
     let (url, authorization) = match (url, admin) {
         (Some(u), Some(a)) => (base(u), format!("Bearer {a}")),
-        (Some(u), None) if !u.starts_with("https://cores.crag.sh") => (base(u), String::new()),
+        (Some(u), None) if crate::account::load().is_none() => (base(u), String::new()),
         _ => {
             let (grant, server) = grant_from_account(&core)?;
             (base(url.unwrap_or(&server)), format!("Grant {grant}"))
