@@ -108,5 +108,29 @@
   "regraded_pct": 95.0,
   "context": "about 11,200 tokens per question (o200k): 6,355 of memories and source evidence plus a 4,857-token answer prompt; crag's context is about 5,400 tokens plus a short answer prompt",
   "cost_usd": 0.27
+ },
+ "beam_100k_sonnet": {
+  "script": "beam.py --scale 100k with BEAM_ANSWER_MODEL=claude-sonnet-5-5 BEAM_GRADE=0 BEAM_KEEP, then rejudge_crag_beam_omni.py with BEAM_RUN=beam_100k_sonnet.jsonl (OpenAI, gpt-4o-mini-2024-07-18)",
+  "questions": 400,
+  "omnimemeval_judge_score": 76.5,
+  "judge": "OmniMemEval's BEAM rubric and event-ordering prompts (ff13e4a), gpt-4o-mini-2024-07-18",
+  "by_dimension": {
+   "abstention": 65.0,
+   "contradiction_resolution": 85.3,
+   "event_ordering": 48.2,
+   "information_extraction": 89.7,
+   "instruction_following": 95.6,
+   "knowledge_update": 70.0,
+   "multi_session_reasoning": 70.8,
+   "preference_following": 94.4,
+   "summarization": 73.9,
+   "temporal_reasoning": 72.5
+  },
+  "answerer": "Claude Sonnet 5.5 (default thinking and effort)",
+  "note_writer": "Claude Haiku 5.5",
+  "settings": "crag d9e3487, 10 Daytona sandboxes of 2 conversations, 2026-12-21; every ledger kept",
+  "cost_usd": {
+   "openai_judge": 0.14
+  }
  }
 }

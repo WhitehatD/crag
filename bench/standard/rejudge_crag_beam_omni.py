@@ -18,10 +18,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import beam as B  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-KEY = os.environ["OPENROUTER_API_KEY"]
-MODEL = "openai/gpt-4o-mini"
+# OpenAI directly when OPENAI_API_KEY is set (the dated model), else OpenRouter.
+DIRECT = bool(os.getenv("OPENAI_API_KEY"))
+KEY = os.environ["OPENAI_API_KEY"] if DIRECT else os.environ["OPENROUTER_API_KEY"]
+URL = "https://api.openai.com/v1/chat/completions" if DIRECT else "https://openrouter.ai/api/v1/chat/completions"
+MODEL = "gpt-4o-mini-2024-07-18" if DIRECT else "openai/gpt-4o-mini"
+RUN = os.getenv("BEAM_RUN", "beam_100k.jsonl")  # the answers to grade, in runs/
 PRICE_IN, PRICE_OUT = 0.15, 0.60
-BUDGET = 3.0
+BUDGET = float(os.getenv("BEAM_JUDGE_BUDGET", "3.0"))
 lock, spent = threading.Lock(), [0.0]
 
 
@@ -31,7 +35,7 @@ def llm(prompt, max_tokens, system=None):
     msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
     body = json.dumps({"model": MODEL, "messages": msgs, "max_tokens": max_tokens, "temperature": 0}).encode()
     for attempt in range(6):
-        req = urllib.request.Request("https://openrouter.ai/api/v1/chat/completions", data=body,
+        req = urllib.request.Request(URL, data=body,
                                      headers={"authorization": f"Bearer {KEY}", "content-type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
@@ -51,13 +55,13 @@ B.llm = llm  # beam.grade calls B.llm through the module namespace
 def main():
     data = json.load(open(os.path.join(HERE, "data", "beam", "beam_100k.json"), encoding="utf-8"))
     qs = {(c["id"], q["dim"], q["i"]): q for c in data for q in c["questions"]}
-    rows = list({(r["conv"], r["dim"], r["i"]): r for r in map(json.loads, open(os.path.join(HERE, "runs", "beam_100k.jsonl"), encoding="utf-8"))}.values())
-    out = os.path.join(HERE, "runs", "beam_100k_omni.jsonl")
+    rows = list({(r["conv"], r["dim"], r["i"]): r for r in map(json.loads, open(os.path.join(HERE, "runs", RUN), encoding="utf-8"))}.values())
+    out = os.path.join(HERE, "runs", RUN[:-len(".jsonl")] + "_omni.jsonl")
     done = {(r["conv"], r["dim"], r["i"]) for r in map(json.loads, open(out, encoding="utf-8"))} if os.path.exists(out) else set()
 
     def one(r):
         k = (r["conv"], r["dim"], r["i"])
-        return {"conv": r["conv"], "dim": r["dim"], "i": r["i"], "nugget_haiku": r["nugget"], "nugget_omni": B.grade(qs[k], r["response"])}
+        return {"conv": r["conv"], "dim": r["dim"], "i": r["i"], "nugget_haiku": r["nugget"] or 0.0, "nugget_omni": B.grade(qs[k], r["response"])}
 
     with cf.ThreadPoolExecutor(12) as ex:
         for f in cf.as_completed([ex.submit(one, r) for r in rows if (r["conv"], r["dim"], r["i"]) not in done]):
