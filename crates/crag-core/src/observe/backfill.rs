@@ -9,12 +9,14 @@
 //! transcript holds turns of it, the n-th message is the n-th turn: a prompt
 //! pulled back and sent again unchanged is two of each, in order.
 //!
-//! A message whose text the transcript never recorded, while the session's
-//! next prompt recorded as the operator's opens with that text, was a draft:
-//! the harness ran its hook as the operator sent it, and the operator pulled
-//! it back and sent it longer ([`super::author::DRAFT`]). Anything else (no
-//! transcript, no such turn, turns that cannot be paired, a turn that
-//! records none) is left without an author and counted.
+//! A message whose text the transcript never recorded as a turn, while the
+//! transcript recorded a later turn of the operator in the same session,
+//! never reached the agent: the harness ran its prompt hook as it was sent,
+//! and it was pulled back (sent again longer or edited, moved to another
+//! window, or dropped) before the harness kept it ([`super::author::DRAFT`]).
+//! The later turn is what proves the transcript was written past it. Anything
+//! else (no transcript, no later turn, turns that cannot be paired, a turn
+//! that records none) is left without an author and counted.
 
 use super::author::Turn;
 use super::author::DRAFT;
@@ -142,7 +144,8 @@ fn of_sessions(
         };
         let seen = parse_iso_micros(&seen_at);
         let Some(found) = by_key.get(&(session.as_str(), text.clone())) else {
-            // The operator's next recorded prompt opens with it: a draft.
+            // The transcript recorded the operator's next turn and never this
+            // text: it never reached the agent.
             let next = seen.and_then(|seen| {
                 spoken
                     .get(session.as_str())?
@@ -150,9 +153,7 @@ fn of_sessions(
                     .find(|(at, _)| *at > seen)
             });
             match next {
-                Some((_, later))
-                    if later.len() > text.len() && later.starts_with(text.as_str()) =>
-                {
+                Some(_) => {
                     *out.given.entry(DRAFT.to_string()).or_default() += 1;
                     changed.insert(session.clone());
                     if write {
@@ -401,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn what_the_operator_then_sent_longer_was_a_draft_of_it() {
+    fn a_prompt_the_transcript_never_kept_before_a_later_operator_turn_never_reached_the_agent() {
         let conn = ledger();
         let mut first = message("s", "we have 14$ in modal");
         first.text = "we have 14$ in modal".into();
@@ -415,11 +416,15 @@ mod tests {
             Some(OPERATOR),
             "2026-12-02T02:08:01Z",
         )];
+        let mut after = message("s", "said after the last recorded turn");
+        after.text = "said after the last recorded turn".into();
+        crate::observe::record_at(&conn, &after, "2026-12-02T02:09:00Z").unwrap();
         let got = authors(&conn, "claude-code", &turns, true).unwrap();
-        assert_eq!(got.given.get(DRAFT), Some(&1));
+        // Sent longer, or edited into other words: neither became a turn.
+        assert_eq!(got.given.get(DRAFT), Some(&2));
         assert_eq!(
             got.no_turn, 1,
-            "a text the next prompt does not open with stays without"
+            "with no later turn recorded, the transcript may not be written yet"
         );
     }
 }
