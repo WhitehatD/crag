@@ -412,6 +412,8 @@ pub const OPENCODE_RECORD: crag_core::observe::author::Record = {
         turn_at: &[],
         stores: &[Store {
             at: ".local/share/opencode/opencode.db",
+            attach: &[],
+            session_at: "session",
             rows: "SELECT json_object(
                        'session', session_id, 'type', type,
                        'at', strftime('%Y-%m-%dT%H:%M:%fZ', time_created / 1000.0, 'unixepoch'),
@@ -442,12 +444,38 @@ pub const OPENCODE_RECORD: crag_core::observe::author::Record = {
 /// `provenance.type` in the metadata element of the same index: `user` for
 /// a person, `harness` or `agents_md` for what Codex adds.
 pub const CODEX_RECORD: crag_core::observe::author::Record = {
-    use crag_core::observe::author::{Record, Said, Session, Shape, Text};
+    use crag_core::observe::author::{Record, Said, Session, Shape, Store, Text};
     Record {
         kept_in: &[".codex/sessions", ".codex/archived_sessions"],
         path_at: &["transcript_path"],
         turn_at: &["turn_id"],
-        stores: &[],
+        // Codex's own projection of every thread (`thread_history_1.sqlite`,
+        // seen Dec 2026): a `userMessage` item is a user-role message of the
+        // rollout with the context Codex injects itself left out (its
+        // `parse_user_message` drops contextual fragments; hook prompts are
+        // items of their own). Checked on 60 sessions: all 436 such items
+        // are, text for text, the rollout's user messages. Who started the
+        // thread is in `state_5.sqlite`: a `source` naming `subagent` is a
+        // thread another agent spawned (a worker, a guardian review), whose
+        // messages that agent wrote. Read only for threads whose rollout is
+        // gone ([`kept_turns`]).
+        stores: &[Store {
+            at: ".codex/thread_history_1.sqlite",
+            attach: &[("state", ".codex/state_5.sqlite")],
+            session_at: "session",
+            rows: "SELECT json_object(
+                       'line', 'thread-history', 'session', i.thread_id, 'turn', i.turn_id,
+                       'timestamp', strftime('%Y-%m-%dT%H:%M:%fZ', i.created_at_ms / 1000.0, 'unixepoch'),
+                       'by', CASE WHEN t.id IS NULL THEN NULL
+                                  WHEN t.source LIKE '{\"subagent\"%' THEN 'subagent'
+                                  ELSE 'user' END,
+                       'text', json_extract(c.value, '$.text'))
+                     FROM thread_items i
+                     JOIN json_each(i.item_json, '$.content') c
+                     LEFT JOIN state.threads t ON t.id = i.thread_id
+                    WHERE i.item_type = 'userMessage'
+                      AND json_extract(c.value, '$.type') = 'text'",
+        }],
         session: Session::FirstLine {
             when: &[("type", "session_meta")],
             at: "payload.id",
@@ -468,6 +496,18 @@ pub const CODEX_RECORD: crag_core::observe::author::Record = {
             said: Said {
                 flags: &[],
                 kind_at: &["provenance.type"],
+                person: &["user"],
+                fixed: None,
+            },
+        },
+        // A row of the thread-history store above.
+        Shape {
+            when: &[("line", "thread-history")],
+            turn_at: Some("turn"),
+            text: Text::Field("text"),
+            said: Said {
+                flags: &[],
+                kind_at: &["by"],
                 person: &["user"],
                 fixed: None,
             },
@@ -4219,12 +4259,17 @@ pub fn kept_turns(harness: Harness, home: &Path) -> (Vec<crag_core::observe::aut
         .flat_map(|f| crag_core::observe::author::turns(f, &record))
         .collect();
     let mut read = files.len();
+    // A store is the harness's projection of its conversations: read for the
+    // sessions whose transcript is gone, never beside a transcript it copies.
+    let in_files: std::collections::HashSet<String> =
+        turns.iter().map(|t| t.session.clone()).collect();
     for store in record.stores {
-        let path = join_rel(home, store.at);
-        if path.is_file() {
-            turns.extend(crag_core::observe::author::store_turns(
-                &path, store, &record,
-            ));
+        if join_rel(home, store.at).is_file() {
+            turns.extend(
+                crag_core::observe::author::store_turns(home, store, &record)
+                    .into_iter()
+                    .filter(|t| !in_files.contains(&t.session)),
+            );
             read += 1;
         }
     }
@@ -4372,7 +4417,8 @@ mod opencode_record {
     /// A database shaped as OpenCode 2.x writes its `session_message` rows.
     #[test]
     fn a_session_message_is_the_operators_only_when_its_type_is_user() {
-        let dir = std::env::temp_dir().join(format!("crag-opencode-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("crag-opencode-{}", std::process::id()));
+        let dir = home.join(".local/share/opencode");
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("opencode.db");
         let _ = std::fs::remove_file(&db);
@@ -4389,7 +4435,7 @@ mod opencode_record {
         .unwrap();
         drop(conn);
         let store = &super::OPENCODE_RECORD.stores[0];
-        let turns = author::store_turns(&db, store, &super::OPENCODE_RECORD);
+        let turns = author::store_turns(&home, store, &super::OPENCODE_RECORD);
         let got: Vec<(&str, Option<&str>)> = turns
             .iter()
             .map(|t| (t.text.as_str(), t.said_by.as_deref()))
@@ -4404,5 +4450,82 @@ mod opencode_record {
         );
         assert!(turns.iter().all(|t| t.session == "ses_a"));
         assert_eq!(turns[0].at.as_deref(), Some("2026-12-19T21:59:37.256Z"));
+    }
+}
+
+#[cfg(test)]
+mod codex_thread_history {
+    use crag_core::observe::OPERATOR;
+
+    /// Codex's thread history and state databases, shaped as Codex writes
+    /// them (Dec 2026): who wrote a message is the thread's `source`.
+    #[test]
+    fn a_thread_history_message_is_the_operators_unless_another_agent_spawned_the_thread() {
+        let home = std::env::temp_dir().join(format!("crag-codex-th-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let codex = home.join(".codex");
+        std::fs::create_dir_all(&codex).unwrap();
+        let th = rusqlite::Connection::open(codex.join("thread_history_1.sqlite")).unwrap();
+        th.execute_batch(
+            r#"CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT,
+                   rollout_ordinal INTEGER, created_at_ms INTEGER, item_json TEXT, item_type TEXT);
+               INSERT INTO thread_items VALUES
+                 ('t-top','turn-1','i1',1,1797717577256,
+                  '{"type":"userMessage","id":"i1","clientId":null,"content":[{"type":"text","text":"ship it"},{"type":"localImage","path":"a.png"}]}','userMessage'),
+                 ('t-top','turn-1','i2',2,1797717577300,
+                  '{"type":"agentMessage","id":"i2","content":[{"type":"text","text":"done"}]}','agentMessage'),
+                 ('t-sub','turn-1','i3',1,1797717600000,
+                  '{"type":"userMessage","id":"i3","clientId":null,"content":[{"type":"text","text":"audit the repo"}]}','userMessage'),
+                 ('t-unknown','turn-1','i4',1,1797717700000,
+                  '{"type":"userMessage","id":"i4","clientId":null,"content":[{"type":"text","text":"who am i"}]}','userMessage');"#,
+        )
+        .unwrap();
+        drop(th);
+        let st = rusqlite::Connection::open(codex.join("state_5.sqlite")).unwrap();
+        st.execute_batch(
+            r#"CREATE TABLE threads (id TEXT PRIMARY KEY, source TEXT);
+               INSERT INTO threads VALUES
+                 ('t-top','vscode'),
+                 ('t-sub','{"subagent":{"thread_spawn":{"parent_thread_id":"t-top","depth":1}}}');"#,
+        )
+        .unwrap();
+        drop(st);
+        let (turns, read) = super::kept_turns(super::Harness::Codex, &home);
+        assert_eq!(read, 1, "the store is read");
+        let mut got: Vec<(&str, &str, Option<&str>)> = turns
+            .iter()
+            .map(|t| (t.session.as_str(), t.text.as_str(), t.said_by.as_deref()))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("t-sub", "audit the repo", Some("subagent")),
+                ("t-top", "ship it", Some(OPERATOR)),
+                // A thread Codex's state does not know: no author.
+                ("t-unknown", "who am i", None),
+            ]
+        );
+        assert!(turns[0]
+            .at
+            .as_deref()
+            .is_some_and(|a| a.starts_with("2026-")));
+
+        // A thread whose rollout still exists is read from the rollout alone.
+        let day = codex.join("sessions/2026/12/20");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join("rollout-t-top.jsonl"),
+            [
+                r#"{"timestamp":"2026-12-20T10:00:00Z","type":"session_meta","payload":{"id":"t-top"}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"ship it"}]},"provenance":{"type":"user"}}"#,
+            ]
+            .join("
+"),
+        )
+        .unwrap();
+        let (turns, _) = super::kept_turns(super::Harness::Codex, &home);
+        assert_eq!(turns.iter().filter(|t| t.session == "t-top").count(), 1);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

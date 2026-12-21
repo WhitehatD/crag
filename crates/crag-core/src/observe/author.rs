@@ -48,9 +48,15 @@ pub struct Record {
 pub struct Store {
     /// The database, home-relative.
     pub at: &'static str,
+    /// Other databases of the harness the query reads, each attached
+    /// read-only under its alias: `(alias, home-relative path)`. A store
+    /// whose attached database is missing yields nothing.
+    pub attach: &'static [(&'static str, &'static str)],
     /// A query returning one column, a JSON object per row, which the
     /// record's shapes read as if it were a transcript line.
     pub rows: &'static str,
+    /// Where a row names its session.
+    pub session_at: At,
 }
 
 /// Where a transcript names its session.
@@ -241,13 +247,33 @@ pub fn turns(path: &Path, record: &Record) -> Vec<Turn> {
 }
 
 /// Every user turn of the store `store` at `path`, read by `record`.
-pub fn store_turns(path: &Path, store: &Store, record: &Record) -> Vec<Turn> {
+pub fn store_turns(home: &Path, store: &Store, record: &Record) -> Vec<Turn> {
+    let path = home_join(home, store.at);
     let Ok(conn) = rusqlite::Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            // An attached database is named by a read-only URI.
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI,
     ) else {
         return Vec::new();
     };
+    for (alias, rel) in store.attach {
+        let other = home_join(home, rel);
+        if !other.is_file() {
+            return Vec::new();
+        }
+        let uri = format!(
+            "file:{}?mode=ro",
+            other.to_string_lossy().replace('\\', "/")
+        );
+        if conn
+            .execute(&format!("ATTACH DATABASE ?1 AS {alias}"), [uri])
+            .is_err()
+        {
+            return Vec::new();
+        }
+    }
     let Ok(mut stmt) = conn.prepare(store.rows) else {
         return Vec::new();
     };
@@ -259,7 +285,18 @@ pub fn store_turns(path: &Path, store: &Store, record: &Record) -> Vec<Turn> {
                 .collect()
         })
         .unwrap_or_default();
-    read_turns(&lines, record)
+    read_turns(
+        &lines,
+        &Record {
+            session: Session::EachLine(store.session_at),
+            ..*record
+        },
+    )
+}
+
+/// `rel` (forward slashes) under `home`.
+fn home_join(home: &Path, rel: &str) -> std::path::PathBuf {
+    rel.split('/').fold(home.to_path_buf(), |p, s| p.join(s))
 }
 
 /// The user turns of `lines`, read by `record`.
