@@ -530,8 +530,10 @@ mod tests {
             seen_since_uncached(&file, &slash, written).as_deref(),
             Some("src/a.rs no longer exists.")
         );
-        // A scratch file is never checked: it changes by design.
+        // A scratch or temporary file is never checked: it changes by design.
         assert_eq!(seen_since(&slash, "2026-01-01T00:00:00+00:00"), None);
+        let scratch = format!("{}/scratchpad/notes.md", crate::paths::slash(&dir));
+        assert_eq!(seen_since(&scratch, "2026-01-01T00:00:00+00:00"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

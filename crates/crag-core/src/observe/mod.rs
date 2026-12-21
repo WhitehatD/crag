@@ -527,7 +527,15 @@ pub fn durable(path: &str) -> bool {
         "/__pycache__/",
     ];
     let p = format!("/{}", folder_key(path).to_lowercase());
-    !PASSING.iter().any(|s| p.contains(s))
+    if PASSING.iter().any(|s| p.contains(s)) {
+        return false;
+    }
+    // Wherever this system keeps temporary files (macOS: /var/folders/../T).
+    let temp = format!(
+        "/{}/",
+        folder_key(&std::env::temp_dir().to_string_lossy()).to_lowercase()
+    );
+    !p.starts_with(&temp) && !p.starts_with(&format!("/private{temp}"))
 }
 
 /// Where a file read through any checkout of a repository lasts: the
