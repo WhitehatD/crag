@@ -441,7 +441,7 @@ mod tests {
             harness: "claude-code",
             at: iso(ms + 1_000),
         };
-        assert_eq!(fill_sessions(&conn, &[near.clone()]).unwrap(), 1);
+        assert_eq!(fill_sessions(&conn, std::slice::from_ref(&near)).unwrap(), 1);
         let o = of(&conn, id).unwrap().unwrap();
         assert_eq!(
             (o.session_id.as_deref(), o.harness.as_deref()),
