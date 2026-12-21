@@ -131,8 +131,8 @@ history.
 
 | | crag | Published, for comparison |
 |---|---:|---|
-| LongMemEval_S, 500 questions, LongMemEval's own judge (gpt-4o) | 88.6% | Supermemory 81.6, Zep 71.2, whole history pasted into gpt-4o 60.2 (all answered by gpt-4o) |
-| LoCoMo, 1,540 questions, the Mem0 paper's judge (gpt-4o-mini) | 91.4% | whole chat pasted in 72.9, Mem0 68, Zep 66, LangMem 58 (Mem0 paper, answered by gpt-4o-mini); Letta 74 |
+| LongMemEval_S, 500 questions, LongMemEval's own judge (gpt-4o) | 88.6% | Supermemory 81.6, Zep 71.2, whole history pasted into gpt-4o 60.2 (all answered by gpt-4o); every note crag saved pasted in 72.2 |
+| LoCoMo, 1,540 questions, the Mem0 paper's judge (gpt-4o-mini) | 91.4% | Mem0 68, Zep 66, LangMem 58, whole chat pasted in 72.9 (Mem0 paper, answered by gpt-4o-mini); Letta 74; whole chat pasted into Haiku 5.5 90.3 |
 | BEAM 100K, OmniMemEval's judge | 71.5 | Mem0 70.4, Zep 68.7, MemOS 66.9 on the same judge |
 | Search, right note in the top 20 of 233 real prompts | 55.7% | agentmemory 35.6%, ai-memory 33.0%, Zep 22.6%, Mem0 21.5% |
 

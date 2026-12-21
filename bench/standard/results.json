@@ -15,8 +15,8 @@
    "multi-session": 84.2,
    "single-session-preference": 80.0
   },
-  "every_note_pasted_in_pct": 67.8,
-  "every_note_pasted_in_judge": "Claude Haiku 5.5",
+  "every_note_pasted_in_pct": 72.2,
+  "every_note_pasted_in_judge": "gpt-4o-2024-08-06, LongMemEval's judge",
   "answerer": "Claude Haiku 5.5",
   "note_writer": "Claude Haiku 5.5",
   "earlier_judge_claude_haiku_5_5": {
@@ -43,7 +43,9 @@
   "earlier_judge_claude_haiku_5_5": {
    "correct": 1307,
    "pct": 84.9
-  }
+  },
+  "whole_chat_pasted_in_pct": 90.3,
+  "whole_chat_pasted_in": "locomo.py's full arm: the whole conversation pasted into Claude Haiku 5.5, same judge"
  },
  "beam_100k": {
   "script": "beam.py, rejudge_crag_beam_omni.py",
@@ -51,6 +53,6 @@
   "omnimemeval_judge_score": 71.5,
   "judge": "OmniMemEval's prompts, GPT-4o-mini via OpenRouter"
  },
- "judging_cost_usd": 0.74,
+ "judging_cost_usd": 1.16,
  "judged_on": "2026-12-21"
 }

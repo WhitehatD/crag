@@ -17,7 +17,9 @@ LongMemEval's `src/evaluation/evaluate_qa.py` on `gpt-4o-2024-08-06`
 (temperature 0, 10 tokens, correct when the reply says yes), and the Mem0
 paper's `evaluation/metrics/llm_judge.py` on `gpt-4o-mini-2024-07-18` (JSON
 mode, temperature 0, correct when the label is CORRECT). It refuses a reply
-from any other model version. Grading all 2,040 answers cost $0.74.
+from any other model version. It grades the references too: every note
+crag saved pasted in (LongMemEval) and the whole conversation pasted in
+(LoCoMo, `locomo.py`'s full arm). 4,580 answers graded for $1.16.
 
 The OmniMemEval answer and judge prompts are read from a checkout of
 MemTensor/OmniMemEval (`scripts/utils/prompts.py` at `ff13e4a`), copied to
