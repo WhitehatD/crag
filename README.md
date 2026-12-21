@@ -131,17 +131,20 @@ history.
 
 | | crag | Published, for comparison |
 |---|---:|---|
-| LongMemEval_S, 500 questions, LongMemEval's own judge (gpt-4o) | 88.6% | Supermemory 81.6, Zep 71.2, whole history pasted into gpt-4o 60.2 (all answered by gpt-4o); every note crag saved pasted in 72.2 |
-| LoCoMo, 1,540 questions, the Mem0 paper's judge (gpt-4o-mini) | 91.4% | Mem0 68, Zep 66, LangMem 58, whole chat pasted in 72.9 (Mem0 paper, answered by gpt-4o-mini); Letta 74; whole chat pasted into Haiku 5.5 90.3 |
+| LongMemEval_S, 500 questions | **95.4%** answered by Claude Sonnet 5.5; 88.6% by Claude Haiku 5.5. Graded by LongMemEval's own judge (gpt-4o) | Synap 95.6 (Gemini 3.8 Flash, gpt-4o judge), Mastra 94.9 (gpt-5-mini, gpt-4o), Hindsight 94.6 (Gemini 3.1 Pro, graded by Gemini 2.5 Flash-Lite with its own prompts), Mem0 94.4 (gpt-5 answering and grading with its own prompt), Supermemory 94.0 (Claude Sonnet 5.5, gpt-4o), Honcho 90.4 (Claude Haiku 4.5, gpt-4o), Zep 90.2 (gpt-5.4 answering and grading); every note crag saved pasted in 72.2 |
+| LoCoMo, 1,540 questions | **91.4%** answered by Claude Haiku 5.5, graded by the Mem0 paper's judge (gpt-4o-mini) | Supermemory 93.0 (Claude Sonnet 5.5, gpt-4o-mini), Mem0 92.5 (gpt-5, its own judge), Hindsight 92.0 (models not stated), Backboard 90.0 (Gemini 2.5 Pro, GPT-4.1 judge), Honcho 89.9 (Claude Haiku 4.5, gpt-4o-mini), Zep 75.1, Letta 74.0, LangMem 58.1; the whole chat pasted into Haiku 5.5 90.3 |
 | BEAM 100K, OmniMemEval's judge | 71.5 | Mem0 70.4, Zep 68.7, MemOS 66.9 on the same judge |
 | Search, right note in the top 20 of 233 real prompts | 55.7% | agentmemory 35.6%, ai-memory 33.0%, Zep 22.6%, Mem0 21.5% |
 
-crag's answers are written by Claude Haiku 5.5 from what crag recalls, and
-graded by each benchmark's own judge: LongMemEval's script with gpt-4o, the
-Mem0 paper's prompt with gpt-4o-mini, both prompts verbatim. LongMemEval_S is
-answered with the answer prompt OmniMemEval publishes; with crag's own answer
-prompt it is 85.6%. Published
-scores use each project's own setup; some tools self-report over 90% on both. Every script, and how each rival was set up,
+Claude Haiku 5.5 writes crag's notes in every run; the model named answers
+from what crag recalls (about 23,000 characters per question). Each benchmark's
+own judge grades, prompts verbatim: LongMemEval's script on gpt-4o, the Mem0
+paper's prompt on gpt-4o-mini. LongMemEval_S is answered with the answer
+prompt OmniMemEval publishes; with crag's own answer prompt it is 93.8% on
+Sonnet and 85.6% on Haiku. Every other score is as its maker published it,
+with the models it names; only Supermemory and Honcho used LongMemEval's own
+judge. Outside re-grades have scored some of them lower (Mem0 91.0 on
+LongMemEval; Backboard 22.4 on LoCoMo). Every script, and how each rival was set up,
 is in [`bench/`](./bench). The replay's numbers are in
 [`bench/ab/results.json`](./bench/ab/results.json); the standard tests' scripts
 and scores are in [`bench/standard/`](./bench/standard).

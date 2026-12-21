@@ -45,7 +45,12 @@ if SAID:  # OmniMemEval's own answer prompt and judge, verbatim from their sourc
     import omni_prompts
     OMNI_ANSWER, OMNI_JUDGE = omni_prompts.load(os.path.join(HERE, "runs", "omni_prompts_ff13e4a.py"))
 MODEL = os.getenv("LME_MODEL", "claude-haiku-5-5")
-PRICE_IN, PRICE_OUT = 0.10, 0.50  # Haiku 5.5, $/MTok, prompts under 100K
+# The model that answers the questions; the writer (and the running judge) stay on MODEL.
+ANSWER_MODEL = os.getenv("LME_ANSWER_MODEL", MODEL)
+# Which of crag's arms are answered: crag (its recall), flat (every note pasted in).
+ARMS = [a for a in os.getenv("LME_ARMS", "crag,flat").split(",") if a]
+PRICES = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.00, 10.00)}  # $/MTok
+PRICE_IN, PRICE_OUT = PRICES[MODEL]
 
 # LongMemEval's own judge prompts (src/evaluation/evaluate_qa.py), by question type.
 JUDGE = {
@@ -99,16 +104,23 @@ class Over(Exception):
     pass
 
 
-def llm(prompt, max_tokens):
+def llm(prompt, max_tokens, model=None):
+    """One call. The writer runs MODEL with thinking off; a different answer
+    model runs as it ships (its default thinking and effort), with room for
+    its thinking."""
+    model = model or MODEL
     if spent[0] > budget[0]:
         raise Over(f"budget ${budget[0]} reached")
+    if model == MODEL:
+        kw = {"max_tokens": max_tokens, "thinking": {"type": "disabled"}}
+    else:
+        kw = {"max_tokens": 16000}
+    pin, pout = PRICES[model]
     for attempt in range(6):
         try:
-            r = client.messages.create(model=MODEL, max_tokens=max_tokens,
-                                       messages=[{"role": "user", "content": prompt}],
-                                       thinking={"type": "disabled"})
+            r = client.messages.create(model=model, messages=[{"role": "user", "content": prompt}], **kw)
             with _lock:
-                spent[0] += r.usage.input_tokens / 1e6 * PRICE_IN + r.usage.output_tokens / 1e6 * PRICE_OUT
+                spent[0] += r.usage.input_tokens / 1e6 * pin + r.usage.output_tokens / 1e6 * pout
             return "".join(b.text for b in r.content if b.type == "text").strip()
         except (anthropic.RateLimitError, anthropic.APIConnectionError, anthropic.InternalServerError):
             time.sleep(3 * (attempt + 1))
@@ -258,15 +270,17 @@ def run_one(x, daemon):
         out["note_sessions"] = {str(k): v["session"] for k, v in saved.items()}
         out["answer_sessions"] = x["answer_session_ids"]
         out["found_ids"] = [h["id"] for h in found]
-    for arm, memory in [("crag", crag), ("flat", flat)]:
-        resp = llm(ANSWER.format(today=today, memory=memory, q=q), 600)
+    for arm, memory in [(a, m) for a, m in [("crag", crag), ("flat", flat)] if a in ARMS]:
+        resp = llm(ANSWER.format(today=today, memory=memory, q=q), 600, ANSWER_MODEL)
         out[arm] = {"response": resp,
                     "correct": llm(judge.format(q=q, a=x["answer"], r=resp), 5).lower().startswith("yes")}
     if SAID:  # the same crag context through OmniMemEval's own answer prompt and judge prompt
-        resp = llm(OMNI_ANSWER.format(context=crag, question_date=today, question=q), 600)
+        resp = llm(OMNI_ANSWER.format(context=crag, question_date=today, question=q), 600, ANSWER_MODEL)
         v = llm(OMNI_JUDGE.format(question=q, golden_answer=x["answer"], response=resp), 150).upper()
         out["omni"] = {"response": resp, "correct": "CORRECT" in v and "WRONG" not in v}
     out["context_chars"] = len(crag)
+    out["context"] = crag  # what crag handed the answerer, so it can be answered again without a rebuild
+    out["answer_model"] = ANSWER_MODEL
     with _lock:
         with open(OUT, "a", encoding="utf-8") as f:
             f.write(json.dumps(out) + "\n")
@@ -351,7 +365,7 @@ def main():
                 r = f.result()
                 rows.append(r)
                 k = sum(x["crag"]["correct"] for x in rows)
-                fl = sum(x["flat"]["correct"] for x in rows)
+                fl = sum(x["flat"]["correct"] for x in rows if "flat" in x)
                 print(f"{len(rows)}/{len(todo)} | crag {k/len(rows):.1%} | flat {fl/len(rows):.1%} | "
                       f"{r['type']} {'ok' if r['crag']['correct'] else 'miss'} | notes {r['notes']} | "
                       + (f"omni {sum(x['omni']['correct'] for x in rows if 'omni' in x) / len(rows):.1%} | " if SAID else "") +
@@ -370,14 +384,14 @@ def main():
     rows = [r for r in rows if r["question_id"] in ids]
     n = len(rows)
     print(f"\nLongMemEval_S, {n} questions, {MODEL}, spent ${spent[0]:.2f} this run")
-    for arm in (("crag", "flat", "omni") if SAID else ("crag", "flat")):
+    for arm in [a for a in ("crag", "flat", "omni") if all(a in r for r in rows)]:
         print(f"  {arm:<5} {sum(r[arm]['correct'] for r in rows)}/{n} ({100 * sum(r[arm]['correct'] for r in rows) / max(1, n):.1f}%)")
     by = {}
     for r in rows:
         by.setdefault(r["type"], []).append(r)
     for t, v in sorted(by.items()):
         line = f"  {t:<26} n={len(v):<3}"
-        for arm in (("crag", "flat", "omni") if SAID else ("crag", "flat")):
+        for arm in [a for a in ("crag", "flat", "omni") if all(a in x for x in v)]:
             line += f"  {arm} {100 * sum(x[arm]['correct'] for x in v) / len(v):5.1f}"
         print(line)
     if SAID:
