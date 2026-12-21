@@ -131,13 +131,17 @@ history.
 
 | | crag | Published, for comparison |
 |---|---:|---|
-| LongMemEval_S, 500 questions | 85.4% (OmniMemEval grader, as MemOS used); 80.2% with LongMemEval's own judge | MemOS 89, cachly 90, Zep 80, Letta 78, Supermemory 66, Mem0 56 |
-| LoCoMo, 1,540 questions | 84.9% | Letta 74, Mem0 68, Zep 66, LangMem 58 (Mem0 paper); whole chat pasted in 84.5 |
+| LongMemEval_S, 500 questions, LongMemEval's own judge (gpt-4o) | 88.6% | Supermemory 81.6, Zep 71.2, whole history pasted into gpt-4o 60.2 (all answered by gpt-4o) |
+| LoCoMo, 1,540 questions, the Mem0 paper's judge (gpt-4o-mini) | 91.4% | whole chat pasted in 72.9, Mem0 68, Zep 66, LangMem 58 (Mem0 paper, answered by gpt-4o-mini); Letta 74 |
 | BEAM 100K, OmniMemEval's judge | 71.5 | Mem0 70.4, Zep 68.7, MemOS 66.9 on the same judge |
 | Search, right note in the top 20 of 233 real prompts | 55.7% | agentmemory 35.6%, ai-memory 33.0%, Zep 22.6%, Mem0 21.5% |
 
-Published scores use each project's own setup and judge; some tools now
-self-report over 90% on LoCoMo. Every script, and how each rival was set up,
+crag's answers are written by Claude Haiku 5.5 from what crag recalls, and
+graded by each benchmark's own judge: LongMemEval's script with gpt-4o, the
+Mem0 paper's prompt with gpt-4o-mini, both prompts verbatim. LongMemEval_S is
+answered with the answer prompt OmniMemEval publishes; with crag's own answer
+prompt it is 85.6%. Published
+scores use each project's own setup; some tools self-report over 90% on both. Every script, and how each rival was set up,
 is in [`bench/`](./bench). The replay's numbers are in
 [`bench/ab/results.json`](./bench/ab/results.json); the standard tests' scripts
 and scores are in [`bench/standard/`](./bench/standard).
