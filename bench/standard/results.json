@@ -54,5 +54,30 @@
   "judge": "OmniMemEval's prompts, GPT-4o-mini via OpenRouter"
  },
  "judging_cost_usd": 1.16,
- "judged_on": "2026-12-21"
+ "judged_on": "2026-12-21",
+ "longmemeval_s_sonnet": {
+  "script": "lme_all.py with LME_ANSWER_MODEL=claude-sonnet-5-5 LME_ARMS=crag LME_SAID=30 LME_REPLY_CHARS=2000, then rejudge_official.py --lme-run lme500_sonnet.jsonl",
+  "questions": 500,
+  "correct": 477,
+  "longmemeval_judge_pct": 95.4,
+  "longmemeval_judge": "LongMemEval's evaluate_qa.py prompts, gpt-4o-2024-08-06, temperature 0, max_tokens 10",
+  "answer_prompt": "OmniMemEval's LongMemEval answer prompt (scripts/utils/prompts.py at ff13e4a)",
+  "crag_answer_prompt_pct": 93.8,
+  "by_type_longmemeval_judge_pct": {
+   "single-session-user": 98.6,
+   "single-session-assistant": 98.2,
+   "knowledge-update": 94.9,
+   "temporal-reasoning": 95.5,
+   "multi-session": 92.5,
+   "single-session-preference": 96.7
+  },
+  "answerer": "Claude Sonnet 5.5 (default thinking and effort)",
+  "note_writer": "Claude Haiku 5.5",
+  "context_chars_mean": 22896,
+  "settings": "crag d9e3487, 25 Daytona sandboxes of 20 questions, 2026-12-21; every question's ledger kept",
+  "cost_usd": {
+   "anthropic": 36.31,
+   "openai_judge": 0.63
+  }
+ }
 }

@@ -160,32 +160,41 @@ def run(name, rows, golds, one, key, out_path, workers, n):
     return list(done.values())
 
 
+def rows_model(name):
+    """The model that answered a run's questions, as the run recorded it."""
+    first = json.loads(open(os.path.join(RUNS, name), encoding="utf-8").readline())
+    return first.get("answer_model", "claude-haiku-5-5")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", choices=["lme", "locomo"])
     ap.add_argument("--n", type=int, default=0, help="grade at most N more (a pilot)")
     ap.add_argument("--workers", type=int, default=16)
+    ap.add_argument("--lme-run", default="lme500.jsonl", help="the LongMemEval answers to grade, in runs/")
     a = ap.parse_args()
     if not os.getenv("OPENAI_API_KEY"):
         sys.exit("OPENAI_API_KEY is not set")
 
     if a.only in (None, "lme"):
         data = {x["question_id"]: x for x in json.load(open(os.path.join(DATA, "longmemeval_s_cleaned.json"), encoding="utf-8"))}
-        rows = [json.loads(l) for l in open(os.path.join(RUNS, "lme500.jsonl"), encoding="utf-8")]
+        rows = [json.loads(l) for l in open(os.path.join(RUNS, a.lme_run), encoding="utf-8")]
+        stem, model = a.lme_run[:-len(".jsonl")], rows_model(a.lme_run)
         golds = [str(data[r["question_id"]]["answer"]) for r in rows]
         graded = run("LongMemEval", rows, golds, lme_one, lambda x: x["question_id"],
-                     os.path.join(RUNS, "lme500_official.jsonl"), a.workers, a.n)
+                     os.path.join(RUNS, f"{stem}_official.jsonl"), a.workers, a.n)
         n = len(graded)
-        print(f"\nLongMemEval_S, {n} of 500 graded by {LME_JUDGE} (LongMemEval's judge), answers by Claude Haiku 5.5")
+        print(f"\nLongMemEval_S, {n} of 500 graded by {LME_JUDGE} (LongMemEval's judge), answers by {model}")
         for arm in ("crag", "omni"):
             ok = sum(x[arm]["correct"] for x in graded if arm in x)
             print(f"  {arm} answer prompt: {ok}/{n} = {100 * ok / max(1, n):.1f}%")
         # The reference: every note crag saved pasted in, oldest first ("flat").
-        flat = run("LongMemEval, every note pasted in", rows, golds,
+        flat = [] if not all("flat" in r for r in rows) else run("LongMemEval, every note pasted in", rows, golds,
                    lambda r, g: lme_one(r, g, arms=("flat",)), lambda x: x["question_id"],
-                   os.path.join(RUNS, "lme500_official_flat.jsonl"), a.workers, a.n)
+                   os.path.join(RUNS, f"{stem}_official_flat.jsonl"), a.workers, a.n)
         ok = sum(x["flat"]["correct"] for x in flat)
-        print(f"  every note pasted in: {ok}/{len(flat)} = {100 * ok / max(1, len(flat)):.1f}%")
+        if flat:
+            print(f"  every note pasted in: {ok}/{len(flat)} = {100 * ok / max(1, len(flat)):.1f}%")
         by = collections.defaultdict(list)
         for x in graded:
             by[x["type"]].append(x)
