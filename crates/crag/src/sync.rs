@@ -148,8 +148,13 @@ fn base(url: &str) -> String {
 }
 
 fn call(req: ureq::Request, token: &str, body: Option<Value>) -> Result<Value> {
+    call_as(req, &format!("Bearer {token}"), body)
+}
+
+/// A call with `authorization` as given: a bearer token or a grant.
+fn call_as(req: ureq::Request, authorization: &str, body: Option<Value>) -> Result<Value> {
     let req = req
-        .set("authorization", &format!("Bearer {token}"))
+        .set("authorization", authorization)
         .timeout(std::time::Duration::from_secs(60));
     let resp = match body {
         Some(b) => req.send_json(b),
@@ -175,9 +180,38 @@ fn call(req: ureq::Request, token: &str, body: Option<Value>) -> Result<Value> {
     Ok(v)
 }
 
-/// Share core `core` through the server at `url`: make it there, keep its
-/// first key here, and send everything it holds.
-pub fn share(conn: &Connection, core: &str, url: &str, admin: Option<&str>) -> Result<Synced> {
+/// A grant from the account this machine is linked to (`crag login`) to make
+/// `core`, and the server it is for.
+fn grant_from_account(core: &str) -> Result<(String, String)> {
+    let linked = crate::account::load().ok_or_else(|| {
+        anyhow!("sharing through crag.sh needs this machine linked to an account: run `crag login`, or give --server and --admin-token for your own server")
+    })?;
+    let v = call(
+        ureq::post(&format!(
+            "{}/v1/machine/core-grant",
+            linked.api.trim_end_matches('/')
+        )),
+        &linked.token,
+        Some(json!({ "core": core })),
+    )?;
+    let grant = v["grant"]
+        .as_str()
+        .ok_or_else(|| anyhow!("the account service gave no grant"))?;
+    let server = v["server"]
+        .as_str()
+        .ok_or_else(|| anyhow!("the account service named no server"))?;
+    Ok((grant.to_string(), server.to_string()))
+}
+
+/// Share core `core`: make it on a server, keep its first key here, and send
+/// everything it holds. With `url` and `admin`, on that server with its admin
+/// token; otherwise on the server the linked account's grant names.
+pub fn share(
+    conn: &Connection,
+    core: &str,
+    url: Option<&str>,
+    admin: Option<&str>,
+) -> Result<Synced> {
     let core = crag_core::cores::normalise(core)?;
     if !core.contains('/') {
         bail!("a shared core is named owner/name (for example alex/{core}): `crag core move` its notes into one first");
@@ -187,9 +221,17 @@ pub fn share(conn: &Connection, core: &str, url: &str, admin: Option<&str>) -> R
     }
     crag_core::cores::ensure(conn, &core)?;
     let label = crag_core::origin::this_machine().unwrap_or_else(|| "owner".into());
-    let made = call(
-        ureq::post(&format!("{}/v1/cores", base(url))),
-        admin.unwrap_or(""),
+    let (url, authorization) = match (url, admin) {
+        (Some(u), Some(a)) => (base(u), format!("Bearer {a}")),
+        (Some(u), None) if !u.starts_with("https://cores.crag.sh") => (base(u), String::new()),
+        _ => {
+            let (grant, server) = grant_from_account(&core)?;
+            (base(url.unwrap_or(&server)), format!("Grant {grant}"))
+        }
+    };
+    let made = call_as(
+        ureq::post(&format!("{url}/v1/cores")),
+        &authorization,
         Some(json!({ "core": core, "label": label })),
     )?;
     let token = made["token"]
@@ -201,7 +243,7 @@ pub fn share(conn: &Connection, core: &str, url: &str, admin: Option<&str>) -> R
         conn,
         &Remote {
             core: core.clone(),
-            url: base(url),
+            url,
             token,
             label,
             member: CoreKey::generate()?,
@@ -372,6 +414,53 @@ fn fetch_keys(conn: &Connection, r: &Remote) -> Result<usize> {
         );
     }
     Ok(got)
+}
+
+/// Core `core`'s audit log on its server, oldest first. Owner only.
+pub fn log(conn: &Connection, core: &str) -> Result<Vec<Value>> {
+    let core = crag_core::cores::normalise(core)?;
+    let r =
+        remote(conn, &core)?.ok_or_else(|| anyhow!("{core} is not shared from this machine"))?;
+    let mut out = Vec::new();
+    let mut after = 0i64;
+    loop {
+        let v = call(
+            ureq::get(&format!("{}/v1/events", r.url))
+                .query("core", &core)
+                .query("after", &after.to_string()),
+            &r.token,
+            None,
+        )?;
+        let page = v["events"].as_array().cloned().unwrap_or_default();
+        if page.is_empty() {
+            break;
+        }
+        after = page.last().and_then(|e| e["id"].as_i64()).unwrap_or(after);
+        out.extend(page);
+    }
+    Ok(out)
+}
+
+/// Delete core `core` on its server, and forget here where it was shared.
+/// The notes stay on this machine, in the core. Owner only.
+pub fn delete_remote(conn: &Connection, core: &str) -> Result<()> {
+    let core = crag_core::cores::normalise(core)?;
+    let r =
+        remote(conn, &core)?.ok_or_else(|| anyhow!("{core} is not shared from this machine"))?;
+    if !r.owner {
+        bail!("only the machine that shared {core} deletes it; ask its owner");
+    }
+    call(
+        ureq::post(&format!("{}/v1/cores/delete", r.url)),
+        &r.token,
+        Some(json!({ "core": core })),
+    )?;
+    let tx = conn.unchecked_transaction()?;
+    for table in ["core_remotes", "core_keys", "core_members", "core_sent"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE core = ?1"), [&core])?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Pull, merge and push core `core` once.
@@ -549,10 +638,10 @@ mod tests {
         let desktop = ledger();
         note(&laptop, "written on the laptop");
         assert!(
-            share(&laptop, "alex/crag", &url, None).is_err(),
+            share(&laptop, "alex/crag", Some(&url), None).is_err(),
             "needs the admin token"
         );
-        share(&laptop, "alex/crag", &url, Some("admin")).unwrap();
+        share(&laptop, "alex/crag", Some(&url), Some("admin")).unwrap();
 
         let invite_line = invite(&laptop, "alex/crag", "desktop").unwrap();
         join(&desktop, &invite_line).unwrap();
@@ -658,6 +747,29 @@ mod tests {
         remove_member(&laptop, "alex/crag", "later").unwrap();
         assert_eq!(sync(&desktop, "alex/crag").unwrap().new_keys, 1);
         assert!(sync(&later, "alex/crag").is_err());
+
+        // The owner reads who did what, and deletes the core on the server.
+        let actions: Vec<String> = log(&laptop, "alex/crag")
+            .unwrap()
+            .iter()
+            .map(|e| e["action"].as_str().unwrap().to_string())
+            .collect();
+        assert!(actions.starts_with(&["created".to_string(), "invited".to_string()]));
+        assert!(actions.contains(&"key changed".to_string()));
+        assert!(
+            log(&desktop, "alex/crag").is_err(),
+            "a member does not read the log"
+        );
+        delete_remote(&laptop, "alex/crag").unwrap();
+        assert!(
+            sync(&desktop, "alex/crag").is_err(),
+            "nothing left to sync with"
+        );
+        assert_eq!(
+            words(&laptop, "written on the desktop"),
+            1,
+            "the notes stay here"
+        );
     }
 
     #[test]
@@ -665,7 +777,7 @@ mod tests {
         let url = crate::serve::for_test("admin");
         let owner = ledger();
         note(&owner, "x");
-        share(&owner, "alex/crag", &url, Some("admin")).unwrap();
+        share(&owner, "alex/crag", Some(&url), Some("admin")).unwrap();
         invite(&owner, "alex/crag", "desktop").unwrap();
         assert!(invite(&owner, "alex/crag", "desktop").is_err());
     }

@@ -40,6 +40,7 @@ serde_json.workspace = true
 sha2 = "0.10"
 getrandom = "0.3"
 base64 = "0.22"
+ring = "0.17"
 ureq.workspace = true
 rusqlite.workspace = true
 axum.workspace = true

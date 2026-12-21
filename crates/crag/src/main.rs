@@ -168,6 +168,23 @@ fn main() -> Result<()> {
             let bind = flag(&args[1..], "--bind").unwrap_or_else(|| "127.0.0.1".into());
             serve::run(data, port, &bind, args.iter().any(|a| a == "--open"))
         }
+        // The container's health probe: the image has no shell or wget.
+        Some("serve-health") => {
+            let url = args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| "http://127.0.0.1:8790/health".into());
+            match ureq::get(&url)
+                .timeout(std::time::Duration::from_secs(4))
+                .call()
+            {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    eprintln!("crag serve is not healthy at {url}: {e}");
+                    std::process::exit(1)
+                }
+            }
+        }
         Some("status") => {
             let db = flag(&args[1..], "--db")
                 .map(PathBuf::from)

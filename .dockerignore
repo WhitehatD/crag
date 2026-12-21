@@ -1,0 +1,5 @@
+# The serve image needs only the workspace sources.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/

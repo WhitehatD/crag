@@ -1,0 +1,33 @@
+# crag serve: the server shared memory cores sync through.
+#
+# The same image runs on crag.sh and on a company's own machine. It builds
+# crag without the embedding model (the server never searches), and runs it
+# as a non-root user in a distroless image: no shell, no package manager.
+#
+#   docker build -f deploy/serve/Dockerfile -t crag-serve .
+#   docker run -d -p 127.0.0.1:8790:8790 -v crag-cores:/data \
+#     --read-only --cap-drop ALL --security-opt no-new-privileges \
+#     -e CRAG_SERVE_ADMIN_TOKEN=... crag-serve
+#
+# Configuration, all optional:
+#   CRAG_SERVE_ADMIN_TOKEN  admin token (>= 32 chars); else made in /data
+#   CRAG_SERVE_GRANT_KEY    base64 Ed25519 public key of an account service
+#                           whose signed grants may make cores
+
+FROM rust:1.99.1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release --locked -p crag --no-default-features
+RUN strip target/release/crag && mkdir /data
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=build /src/target/release/crag /usr/local/bin/crag
+# Owned by the runtime user, so a volume mounted here is writable without root.
+COPY --from=build --chown=65532:65532 /data /data
+USER nonroot:nonroot
+VOLUME ["/data"]
+EXPOSE 8790
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["/usr/local/bin/crag", "serve-health", "http://127.0.0.1:8790/health"]
+ENTRYPOINT ["/usr/local/bin/crag", "serve", "--data", "/data", "--bind", "0.0.0.0", "--port", "8790"]

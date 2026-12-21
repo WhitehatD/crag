@@ -25,14 +25,20 @@ USAGE:
                                    now and from every copy at its next merge
 
 Sharing a core between machines and people, through a `crag serve` server:
-    crag core share <owner/name> --server <url> [--admin-token <t>]
-                                   Make the core there and send its notes,
-                                   sealed with a key the server never sees
+    crag core share <owner/name> [--server <url> --admin-token <t>]
+                                   Make the core on crag.sh (needs `crag
+                                   login`), or on your own `crag serve`, and
+                                   send its notes, sealed with a key the
+                                   server never sees
     crag core invite <owner/name> --label <who>
                                    One line for another machine or teammate;
                                    it holds the core's key, pass it privately
     crag core join <invite> Add a shared core here and pull it
     crag core sync [<owner/name>]  Pull and push now (the daemon also does)
+    crag core log <owner/name>     Who made, invited, removed, changed the
+                                   key and deleted entries, and when (owner)
+    crag core delete <owner/name>  Delete the core on its server (owner);
+                                   the notes stay on this machine
     crag core remove-member <owner/name> <label>
                                    That member's token stops working and
                                    the core gets a new key they never see
@@ -191,22 +197,23 @@ pub fn command(args: &[String], db: &Path) -> Result<()> {
         Some("share") => {
             let Some(name) = args.get(1) else {
                 bail!(
-                    "crag core share <owner/name> --server <url>
+                    "crag core share <owner/name> [--server <url> --admin-token <t>]
 
 {USAGE}"
                 );
             };
-            let Some(url) = crate::flag(&args[1..], "--server") else {
-                bail!("crag core share {name} --server <url>: name the server");
-            };
-            let admin = crate::flag(&args[1..], "--admin-token");
+            let server = crate::flag(&args[1..], "--server");
+            let admin = crate::flag(&args[1..], "--admin-token")
+                .or_else(|| std::env::var("CRAG_SERVE_ADMIN_TOKEN").ok());
             let conn = open(db)?;
-            let s = crate::sync::share(&conn, name, &url, admin.as_deref())?;
+            let s = crate::sync::share(&conn, name, server.as_deref(), admin.as_deref())?;
+            let name = cores::normalise(name)?;
+            let at = crate::sync::remote(&conn, &name)?
+                .map(|r| r.url)
+                .unwrap_or_default();
             println!(
-                "{} is shared through {url}: {} entries sent, sealed. `crag core invite {} --label <who>` lets another machine or person join.",
-                cores::normalise(name)?,
-                s.pushed,
-                cores::normalise(name)?
+                "{name} is shared through {at}: {} entries sent, sealed with a key the server never sees. `crag core invite {name} --label <who>` lets another machine or person join.",
+                s.pushed
             );
             Ok(())
         }
@@ -281,6 +288,33 @@ pub fn command(args: &[String], db: &Path) -> Result<()> {
             if failed {
                 std::process::exit(1);
             }
+            Ok(())
+        }
+        Some("log") => {
+            let name = one(args, "log <owner/name>")?;
+            let conn = open(db)?;
+            for e in crate::sync::log(&conn, name)? {
+                println!(
+                    "{}  {:<20} {}{}",
+                    e["at"].as_str().unwrap_or_default(),
+                    e["actor"].as_str().unwrap_or_default(),
+                    e["action"].as_str().unwrap_or_default(),
+                    e["detail"]
+                        .as_str()
+                        .map(|d| format!(" {d}"))
+                        .unwrap_or_default()
+                );
+            }
+            Ok(())
+        }
+        Some("delete") => {
+            let name = one(args, "delete <owner/name>")?;
+            let conn = open(db)?;
+            crate::sync::delete_remote(&conn, name)?;
+            println!(
+                "{} is deleted on its server: every member's copy stops syncing. Its notes stay on this machine.",
+                cores::normalise(name)?
+            );
             Ok(())
         }
         Some("remove-member") => {
