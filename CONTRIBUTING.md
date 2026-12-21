@@ -88,7 +88,7 @@ checksums, and uses that changelog section as the release notes.
 ## Security
 
 If you find a security issue, **do not open a public issue**. Email
-alexc.forbusiness@gmail.com instead.
+support@crag.sh instead.
 
 ## License
 

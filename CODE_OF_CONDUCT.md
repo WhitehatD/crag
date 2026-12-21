@@ -33,7 +33,7 @@ This Code of Conduct applies to all project spaces, including:
 
 ## Enforcement
 
-Instances of unacceptable behavior may be reported to the project maintainer at **alexc.forbusiness@gmail.com**. All complaints will be reviewed and investigated promptly and fairly.
+Instances of unacceptable behavior may be reported to the project maintainer at **support@crag.sh**. All complaints will be reviewed and investigated promptly and fairly.
 
 Project maintainers have the right to remove, edit, or reject comments, commits, code, issues, and other contributions that do not align with this Code of Conduct, and may ban contributors for behaviors they deem inappropriate.
 

@@ -9,7 +9,7 @@ released as a patch bump. Older versions do not receive backports.
 
 **Do not open a public GitHub issue for security reports.**
 
-Email `alexc.forbusiness@gmail.com`, or use "Report a vulnerability" on the
+Email `support@crag.sh`, or use "Report a vulnerability" on the
 repository's Security tab, with:
 
 1. What the issue is and the threat model it breaks: what an attacker can
