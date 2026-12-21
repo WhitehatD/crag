@@ -123,12 +123,18 @@ jobs:
 
       - name: Verify commit authors/committers are allowlisted
         shell: bash
+        env:
+          # The maintainers' commit emails, comma-separated, kept in a repository
+          # secret so no personal address is written in the repository.
+          ALLOWED_AUTHOR_EMAILS: ${{ secrets.ALLOWED_AUTHOR_EMAILS }}
         run: |
           set -euo pipefail
-          allowlist=(
-            "alexc.forbusiness@gmail.com"
-            "41898282+github-actions[bot]@users.noreply.github.com"
-          )
+          if [ -z "${ALLOWED_AUTHOR_EMAILS:-}" ]; then
+            echo "FAIL: the ALLOWED_AUTHOR_EMAILS secret is not available to this run."
+            exit 1
+          fi
+          IFS=',' read -r -a allowlist <<< "$ALLOWED_AUTHOR_EMAILS"
+          allowlist+=("41898282+github-actions[bot]@users.noreply.github.com")
 
           range="origin/${{ github.base_ref }}..HEAD"
           emails="$(git log --format='%ae%n%ce' "$range" | sort -u)"
