@@ -15,7 +15,7 @@ pub const END: &str = "<!-- crag:end -->";
 pub const BLOCK: &str = "\
 # Memory: crag
 
-crag is the memory every agent on this machine shares: one daemon, one ledger, two MCP tools. Use them on your own.
+crag is the memory every agent on this machine shares: one daemon, one ledger, two MCP tools. Use them on your own. crag is a tool you work with, not the subject of the operator's work: a question about an add-on, a plugin, a tool or a memory is about the one the operator names or the work in front of you, never about crag unless crag is named.
 
 - `recall(query?, source_id?, project?, limit?)` searches every project's notes and everything sessions saw (prompts, files, commands, outputs), nearest folder first. Write the query with the names in play. `source_id` opens one note whole. Call it before non-trivial work, on any error, and whenever the operator refers to something you cannot see.
 - `save(story, headline, subject, files?, refs?, project?)` keeps a decision, conclusion, preference or failure, in plain prose, about this note only. `headline` and `subject` are required:

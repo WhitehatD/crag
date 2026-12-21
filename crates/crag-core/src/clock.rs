@@ -73,6 +73,15 @@ pub fn local_clock(iso: &str) -> String {
     m.split_once(' ').map_or(m.clone(), |(_, t)| t.to_string())
 }
 
+/// The local date of an instant given in seconds since the epoch:
+/// `2026-09-30`.
+pub fn date_of_unix(secs: i64) -> String {
+    OffsetDateTime::from_unix_timestamp(secs)
+        .map(minute)
+        .map(|m| m.chars().take(10).collect())
+        .unwrap_or_default()
+}
+
 /// The date of a stored timestamp, as stored: `2026-09-30`.
 pub fn date(iso: &str) -> &str {
     iso.get(0..10).unwrap_or(iso)

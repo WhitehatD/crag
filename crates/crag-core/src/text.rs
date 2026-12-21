@@ -66,6 +66,8 @@ pub fn recall_hits(v: &Value) -> String {
 /// ```text
 /// Seen, matching (any folder, nearest first):
 ///   2026-11-25 21:58 D:/w/leyoda, tool Bash cat terms.txt: "pay [before] 7 Dec"
+///   2026-11-20 10:02 D:/w/leyoda, tool Read D:/w/leyoda/terms.md: "pay [before] 3 Dec"
+///     since seen: terms.md changed after this was seen, in 1 commit, the latest ...
 /// ```
 fn seen_block(v: &Value) -> Option<String> {
     let seen = v["seen"].as_array().filter(|a| !a.is_empty())?;
@@ -83,6 +85,12 @@ fn seen_block(v: &Value) -> Option<String> {
             s(o, "folder"),
             quote(s(o, "snippet"))
         ));
+        if let Some(since) = o["since"].as_str() {
+            out.push_str(&format!(
+                "
+    since seen: {since}"
+            ));
+        }
     }
     Some(out)
 }
@@ -507,6 +515,23 @@ mod tests {
         );
         assert!(
             out.contains("D:/w/leyoda, tool Bash cat terms.txt: \"pay before 7 Dec [deadline]\""),
+            "{out}"
+        );
+        assert!(!out.contains("since seen"), "{out}");
+
+        // A file read then that changed after: said under it, from git.
+        let v = json!({ "query": "deadline", "hits": [], "seen": [{
+            "id": 5, "seen_at": "2026-11-20T09:02:00+00:00", "folder": "D:/w/leyoda",
+            "seen": "tool", "tool": "Read", "subject": "D:/w/leyoda/terms.md",
+            "snippet": "pay before 3 Dec [deadline]",
+            "since": "terms.md changed after this was seen, in 1 commit, the latest ab12cd3 (2026-11-24, \"new terms\")."
+        }]});
+        let out = recall_hits(&v);
+        assert!(
+            out.contains(
+                "
+    since seen: terms.md changed after this was seen, in 1 commit"
+            ),
             "{out}"
         );
     }
