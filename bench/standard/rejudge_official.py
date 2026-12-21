@@ -108,13 +108,13 @@ def chat(model, prompt, **extra):
     raise RuntimeError("OpenAI did not answer")
 
 
-def lme_one(r, gold):
+def lme_one(r, gold, arms=("crag", "omni")):
     qid = r["question_id"]
     abstention = "_abs" in qid
     task = "abstention" if abstention else r["type"]
     template = LME_PROMPTS.get(task, LME_PROMPTS["default"])
     out = {"question_id": qid, "type": r["type"], "abstention": abstention}
-    for arm in ("crag", "omni"):
+    for arm in arms:
         if arm not in r:
             continue
         reply, served = chat(LME_JUDGE, template.format(r["question"], gold, r[arm]["response"]), max_tokens=10)
@@ -122,9 +122,10 @@ def lme_one(r, gold):
     return out
 
 
-def locomo_one(r, gold):
+def locomo_one(r, gold, arm=None):
+    response = r[arm]["response"] if arm else r["response"]
     reply, served = chat(LOCOMO_JUDGE, MEM0_PROMPT.format(question=r["question"], gold_answer=gold,
-                                                          generated_answer=r["response"]),
+                                                          generated_answer=response),
                          response_format={"type": "json_object"})
     m = re.search(r"\{.*\}", reply, re.S)  # mem0's extract_json: the JSON object in the reply
     label = json.loads(m.group(0)).get("label") if m else None
@@ -179,6 +180,12 @@ def main():
         for arm in ("crag", "omni"):
             ok = sum(x[arm]["correct"] for x in graded if arm in x)
             print(f"  {arm} answer prompt: {ok}/{n} = {100 * ok / max(1, n):.1f}%")
+        # The reference: every note crag saved pasted in, oldest first ("flat").
+        flat = run("LongMemEval, every note pasted in", rows, golds,
+                   lambda r, g: lme_one(r, g, arms=("flat",)), lambda x: x["question_id"],
+                   os.path.join(RUNS, "lme500_official_flat.jsonl"), a.workers, a.n)
+        ok = sum(x["flat"]["correct"] for x in flat)
+        print(f"  every note pasted in: {ok}/{len(flat)} = {100 * ok / max(1, len(flat)):.1f}%")
         by = collections.defaultdict(list)
         for x in graded:
             by[x["type"]].append(x)
@@ -193,14 +200,19 @@ def main():
             for qa in c["qa"]:
                 if qa.get("category") in (1, 2, 3, 4):
                     gold_of[(c["sample_id"], qa["question"])].append(str(qa["answer"]))
+
+        def golds_of(rows):  # a question asked twice in one conversation: its answers in order
+            seen = collections.Counter()
+            golds = []
+            for r in rows:
+                k = (r["sample_id"], r["question"])
+                golds.append(gold_of[k][min(seen[k], len(gold_of[k]) - 1)])
+                r["nth"] = seen[k]
+                seen[k] += 1
+            return golds
+
         rows = [json.loads(l) for l in open(os.path.join(RUNS, "locomo_present_40_30.jsonl"), encoding="utf-8")]
-        seen = collections.Counter()
-        golds = []
-        for r in rows:  # a question asked twice in one conversation: its answers in order
-            k = (r["sample_id"], r["question"])
-            golds.append(gold_of[k][min(seen[k], len(gold_of[k]) - 1)])
-            r["nth"] = seen[k]
-            seen[k] += 1
+        golds = golds_of(rows)
         graded = run("LoCoMo", rows, golds, locomo_one,
                      lambda x: (x["sample_id"], x["question"], x.get("nth", 0)),
                      os.path.join(RUNS, "locomo_official.jsonl"), a.workers, a.n)
@@ -213,6 +225,14 @@ def main():
             by[x["category"]].append(x)
         for t, v in sorted(by.items()):
             print(f"    {t:<12} n={len(v):<4} {100 * sum(x['correct'] for x in v) / len(v):5.1f}")
+        # The reference: the whole conversation pasted in (locomo.py's "full" arm).
+        rows = [json.loads(l) for l in open(os.path.join(RUNS, "locomo.jsonl"), encoding="utf-8")]
+        whole = run("LoCoMo, whole chat pasted in", rows, golds_of(rows),
+                    lambda r, g: locomo_one(r, g, arm="full"),
+                    lambda x: (x["sample_id"], x["question"], x.get("nth", 0)),
+                    os.path.join(RUNS, "locomo_whole_official.jsonl"), a.workers, a.n)
+        ok = sum(x["correct"] for x in whole)
+        print(f"  whole chat pasted in: {ok}/{len(whole)} = {100 * ok / max(1, len(whole)):.1f}%")
 
     print(f"\nspent ${sum(v for k, v in spent.items() if k != 'calls'):.2f} on {spent['calls']} judge calls this run")
 
