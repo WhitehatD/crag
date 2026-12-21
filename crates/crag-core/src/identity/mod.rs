@@ -190,7 +190,19 @@ pub fn main_worktree(repo: &Path) -> Option<PathBuf> {
 /// on the other, and the two never match. That silently drops the decomposed
 /// fingerprint for exactly the checks whose answer is "it is not there".
 fn resolved(p: &Path) -> PathBuf {
-    let c = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    // A file that no longer exists cannot be canonicalized; its directory
+    // can. Without this a deleted file kept the spelling it was given while
+    // its repository's root was resolved (macOS's /var -> /private/var, a
+    // Windows short name), and the two never shared a prefix.
+    let c = p.canonicalize().unwrap_or_else(|_| {
+        match (
+            p.parent().and_then(|d| d.canonicalize().ok()),
+            p.file_name(),
+        ) {
+            (Some(dir), Some(name)) => dir.join(name),
+            _ => p.to_path_buf(),
+        }
+    });
     PathBuf::from(strip_verbatim(&c.to_string_lossy()).to_string())
 }
 
