@@ -9,11 +9,11 @@ pub const USAGE: &str = "\
 crag core: named memories, each one shared as a unit
 
 USAGE:
-    crag core list                 Every core on this machine and its notes
-    crag core new <name>           Make a core: `name` or `owner/name`
-    crag core use <name>           This repository saves to that core: writes
+    crag core list Every core on this machine and its notes
+    crag core new <name> Make a core: `name` or `owner/name`
+    crag core use <name> This repository saves to that core: writes
                                    .crag/core at its top, to commit
-    crag core which                The core this folder saves to, and why
+    crag core which The core this folder saves to, and why
     crag core move <core> <#id>... Put existing notes in a core
     crag core export <name> [<file>]
                                    Every entry of a core as one file (to
@@ -23,6 +23,18 @@ USAGE:
                                    importing twice adds nothing
     crag core delete-note <#id>    Remove a note's words from its core, here
                                    now and from every copy at its next merge
+
+Sharing a core between machines and people, through a `crag serve` server:
+    crag core share <owner/name> --server <url> [--admin-token <t>]
+                                   Make the core there and send its notes,
+                                   sealed with a key the server never sees
+    crag core invite <owner/name> --label <who>
+                                   One line for another machine or teammate;
+                                   it holds the core's key, pass it privately
+    crag core join <invite> Add a shared core here and pull it
+    crag core sync [<owner/name>]  Pull and push now (the daemon also does)
+    crag core remove-member <owner/name> <label>
+                                   That member's token stops working
 
 Without .crag/core a note goes to the core `personal`.
 ";
@@ -172,6 +184,112 @@ pub fn command(args: &[String], db: &Path) -> Result<()> {
             tx.commit()?;
             println!(
                 "#{id} ({key}) is deleted: its words are gone here, and go from every copy of its core at the next merge."
+            );
+            Ok(())
+        }
+        Some("share") => {
+            let Some(name) = args.get(1) else {
+                bail!(
+                    "crag core share <owner/name> --server <url>
+
+{USAGE}"
+                );
+            };
+            let Some(url) = crate::flag(&args[1..], "--server") else {
+                bail!("crag core share {name} --server <url>: name the server");
+            };
+            let admin = crate::flag(&args[1..], "--admin-token");
+            let conn = open(db)?;
+            let s = crate::sync::share(&conn, name, &url, admin.as_deref())?;
+            println!(
+                "{} is shared through {url}: {} entries sent, sealed. `crag core invite {} --label <who>` lets another machine or person join.",
+                cores::normalise(name)?,
+                s.pushed,
+                cores::normalise(name)?
+            );
+            Ok(())
+        }
+        Some("invite") => {
+            let Some(name) = args.get(1) else {
+                bail!(
+                    "crag core invite <owner/name> --label <who>
+
+{USAGE}"
+                );
+            };
+            let label = crate::flag(&args[1..], "--label").unwrap_or_else(|| "member".into());
+            let conn = open(db)?;
+            let line = crate::sync::invite(&conn, name, &label)?;
+            eprintln!(
+                "Invite for {label}. It carries the core's key: anyone holding it can read the core, so send it privately. On the other machine: crag core join <invite>
+"
+            );
+            println!("{line}");
+            Ok(())
+        }
+        Some("join") => {
+            let invite = one(args, "join <invite>")?;
+            let conn = open(db)?;
+            let s = crate::sync::join(&conn, invite)?;
+            println!(
+                "Joined: {} entries pulled, {} new notes, {} this machine already had. `crag core use <name>` in a repository makes its agents save there.",
+                s.pulled,
+                s.merged.notes,
+                s.merged.moved_in + s.merged.known
+            );
+            Ok(())
+        }
+        Some("sync") => {
+            let conn = open(db)?;
+            let results = match args.get(1) {
+                Some(name) => {
+                    let name = cores::normalise(name)?;
+                    vec![(name.clone(), crate::sync::sync(&conn, &name))]
+                }
+                None => crate::sync::sync_all(&conn),
+            };
+            if results.is_empty() {
+                println!("No core on this machine is shared.");
+            }
+            let mut failed = false;
+            for (core, r) in results {
+                match r {
+                    Ok(s) => println!(
+                        "{core}: {} pulled ({} new notes, {} deletions), {} pushed{}",
+                        s.pulled,
+                        s.merged.notes,
+                        s.merged.deletions,
+                        s.pushed,
+                        if s.forgotten > 0 {
+                            format!(", {} deleted entries dropped from the server", s.forgotten)
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    Err(e) => {
+                        failed = true;
+                        println!("{core}: {e:#}")
+                    }
+                }
+            }
+            if failed {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Some("remove-member") => {
+            let (Some(name), Some(label)) = (args.get(1), args.get(2)) else {
+                bail!(
+                    "crag core remove-member <owner/name> <label>
+
+{USAGE}"
+                );
+            };
+            let conn = open(db)?;
+            let n = crate::sync::remove_member(&conn, name, label)?;
+            println!(
+                "{n} member token{} for {label} stopped working. What they already pulled stays on their machine.",
+                if n == 1 { "" } else { "s" }
             );
             Ok(())
         }

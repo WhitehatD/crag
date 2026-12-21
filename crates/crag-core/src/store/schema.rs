@@ -110,7 +110,35 @@ const MIGRATIONS: &[Migration] = &[
     (57, "note_origin", note_origin),
     (58, "cores", cores),
     (59, "core_entries", core_entries),
+    (60, "core_remotes", core_remotes),
 ];
+
+/// Where each shared core syncs ([`crate::cores`]): the server, this
+/// machine's member token, the core's key (never sent to the server), and how
+/// far this copy has pulled. Which entries this copy has sent, by name, and
+/// for a note's entry which note, so a deleted note's entry can be dropped
+/// from the server too.
+fn core_remotes(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS core_remotes (
+             core   TEXT PRIMARY KEY,
+             url    TEXT NOT NULL,
+             token  TEXT NOT NULL,
+             secret TEXT NOT NULL,
+             owner  INTEGER NOT NULL DEFAULT 0,
+             pulled INTEGER NOT NULL DEFAULT 0,
+             synced_at TEXT
+         );
+         CREATE TABLE IF NOT EXISTS core_sent (
+             core     TEXT NOT NULL,
+             entry_id TEXT NOT NULL,
+             note_key TEXT,
+             PRIMARY KEY (core, entry_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_core_sent_note ON core_sent (note_key);",
+    )?;
+    Ok(())
+}
 
 /// What merging copies of a core needs ([`crate::entries`]): the deletions a
 /// core carries, by key, and relations waiting for a note not yet here.
@@ -1641,6 +1669,8 @@ mod tests {
                 "check_results",
                 "check_sites",
                 "checks",
+                "core_remotes",
+                "core_sent",
                 "cores",
                 "corroborations",
                 "extractions",

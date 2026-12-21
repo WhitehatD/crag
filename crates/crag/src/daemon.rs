@@ -63,6 +63,9 @@ pub struct Engine {
     /// Wakes this ledger's maintenance ([`maintain`]): something was written
     /// that still needs embedding.
     work: tokio::sync::Notify,
+    /// Wakes this ledger's core sync ([`sync_cores`]): a note was saved to a
+    /// shared core.
+    sync_now: tokio::sync::Notify,
     /// The ledger was closed ([`Registry::close`]): its maintenance stops.
     closed: std::sync::atomic::AtomicBool,
     /// Read-only connections kept open for reuse ([`Engine::reader`]).
@@ -352,6 +355,7 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
         started: std::time::Instant::now(),
         semantic: OnceLock::new(),
         work: tokio::sync::Notify::new(),
+        sync_now: tokio::sync::Notify::new(),
         closed: std::sync::atomic::AtomicBool::new(false),
         readers: Mutex::new(Vec::new()),
         port: OnceLock::new(),
@@ -531,6 +535,7 @@ pub fn serve(
     }
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
+        tokio::spawn(sync_cores(engine.clone()));
         tokio::spawn(maintain(engine));
         // Loopback only, and every call checked by [`crate::auth::guard`].
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -723,6 +728,48 @@ async fn maintain(app: App) {
                 eprintln!("crag: maintaining {}: {e:#}", app.db.display());
                 tokio::time::sleep(MAINTAIN_RETRY).await;
             }
+        }
+    }
+}
+
+/// How often shared cores sync when nothing was saved to them.
+const SYNC_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Keep this ledger's shared cores in step with their servers: shortly after
+/// a note is saved to one, and every [`SYNC_EVERY`]. The network is reached
+/// on a connection of its own, outside the daemon's writer, so a slow or
+/// absent server never holds up a save or a recall; each merge is one short
+/// transaction. Nothing happens on a machine that shares no core.
+async fn sync_cores(app: App) {
+    loop {
+        let _ = tokio::time::timeout(SYNC_EVERY, app.sync_now.notified()).await;
+        if app.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        // Saves come in bursts; one sync after the burst carries them all.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let db = app.db.clone();
+        let merged = tokio::task::spawn_blocking(move || -> Result<usize> {
+            let conn = rusqlite::Connection::open(&db)?;
+            conn.busy_timeout(std::time::Duration::from_secs(10))?;
+            if !crag_core::store::schema::has_table(&conn, "core_remotes")? {
+                return Ok(0);
+            }
+            let mut merged = 0;
+            for (core, r) in crate::sync::sync_all(&conn) {
+                match r {
+                    Ok(s) => merged += s.merged.notes + s.merged.deletions,
+                    Err(e) => eprintln!("crag: syncing core {core}: {e:#}"),
+                }
+            }
+            Ok(merged)
+        })
+        .await;
+        match merged {
+            // New notes from other machines get their vectors next.
+            Ok(Ok(n)) if n > 0 => app.work.notify_one(),
+            Ok(Err(e)) => eprintln!("crag: syncing cores: {e:#}"),
+            _ => {}
         }
     }
 }
@@ -1305,8 +1352,11 @@ async fn save(
                     if let Some((name, _)) = folder_of(&headers)
                         .and_then(|f| crag_core::cores::for_folder(std::path::Path::new(f)))
                     {
-                        if let Err(e) = crag_core::cores::put(&conn, id, &name) {
-                            eprintln!("crag: putting note {id} in core {name} failed: {e:#}");
+                        match crag_core::cores::put(&conn, id, &name) {
+                            Ok(_) => app.sync_now.notify_one(),
+                            Err(e) => {
+                                eprintln!("crag: putting note {id} in core {name} failed: {e:#}")
+                            }
                         }
                     }
                     for old in superseded.iter().skip(1) {

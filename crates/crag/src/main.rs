@@ -15,8 +15,10 @@ mod harness;
 mod hook;
 mod instructions;
 mod mcp;
+mod serve;
 mod service;
 mod status;
+mod sync;
 mod telemetry;
 
 use anyhow::{bail, Result};
@@ -48,6 +50,9 @@ USAGE:
     crag core      <list|new|use|which|move|export|import|delete-note> [--db <path>]
                                             Memory cores: named memories, and
                                             which one a repository saves to
+    crag serve     [--data <dir>] [--port N] [--bind <addr>] [--open]
+                                            The server shared cores sync through;
+                                            it stores sealed entries it cannot read
     crag status    [--db <path>]            The ledger, the daemon, and how the
                                             hooks are doing. Read-only
     crag agents    [--json]                 Every agent crag supports and what it
@@ -148,6 +153,20 @@ fn main() -> Result<()> {
                 .unwrap_or_else(default_db);
             let rest: Vec<String> = strip_flag(&args[1..], "--db");
             core_cmd::command(&rest, &db)
+        }
+        Some("serve") => {
+            known_flags(&args[1..], &["--data", "--port", "--bind"], &["--open"])?;
+            let data = flag(&args[1..], "--data")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| crag_home().join("serve"));
+            let port = match flag(&args[1..], "--port") {
+                Some(p) => p
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--port {p} is not a port"))?,
+                None => 8790,
+            };
+            let bind = flag(&args[1..], "--bind").unwrap_or_else(|| "127.0.0.1".into());
+            serve::run(data, port, &bind, args.iter().any(|a| a == "--open"))
         }
         Some("status") => {
             let db = flag(&args[1..], "--db")

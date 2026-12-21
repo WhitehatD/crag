@@ -291,6 +291,7 @@ version = "1.0.8"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "crag-core",
  "futures-util",
  "getrandom 0.3.4",
@@ -319,6 +320,7 @@ dependencies = [
  "getrandom 0.3.4",
  "ort",
  "regex",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

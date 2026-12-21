@@ -27,6 +27,7 @@ ureq.workspace = true
 url.workspace = true
 time.workspace = true
 getrandom = "0.3"
+ring = "0.17"
 fastembed = { workspace = true, optional = true }
 ort = { workspace = true, optional = true }
 
