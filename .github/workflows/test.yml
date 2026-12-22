@@ -82,12 +82,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Clippy, with neither the embedding model nor the server
-        run: cargo clippy -p crag --no-default-features --all-targets --locked -- -D warnings
+      - name: Clippy, what a device gets
+        run: cargo clippy -p crag-app -p crag --no-default-features --all-targets --locked -- -D warnings
 
       - name: Clippy, the server
         if: runner.os == 'Linux'
-        run: cargo clippy -p crag --no-default-features --features server --all-targets --locked -- -D warnings
+        run: cargo clippy -p crag-app --no-default-features --features server --all-targets --locked -- -D warnings
 
       # What a device needs holds no HTTP server.
       - name: Only the server brings axum and tokio
@@ -101,7 +101,7 @@ jobs:
 
       - name: Test, the server
         if: runner.os == 'Linux'
-        run: cargo test -p crag --no-default-features --features server --locked
+        run: cargo test -p crag-app --no-default-features --features server --locked
 
       # The index has to come out the same wherever it is made.
       - name: crag-find gives the same bytes on every processor

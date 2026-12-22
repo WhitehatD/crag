@@ -13,6 +13,17 @@ pub mod seen;
 pub(crate) use crate::store::together;
 use anyhow::Result;
 use rusqlite::Connection;
+use std::sync::OnceLock;
+
+/// The encoder, out of the model this program holds packed: it is a third of the
+/// program as it is, and is read once in a while. Opened once a process.
+pub fn encoder() -> &'static notes::Encoder {
+    static MODEL: OnceLock<Vec<u8>> = OnceLock::new();
+    static OPEN: OnceLock<notes::Encoder> = OnceLock::new();
+    let packed = include_bytes!(concat!(env!("OUT_DIR"), "/encoder.zst"));
+    let unpack = || crate::store::pack::unpack(packed).expect("as the build packed it");
+    OPEN.get_or_init(|| notes::Encoder::of(MODEL.get_or_init(unpack)))
+}
 
 /// Index what changed since this was last called, in the transaction the
 /// caller has open or in one of its own. A note that is gone leaves every list

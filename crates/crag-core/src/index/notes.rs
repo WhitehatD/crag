@@ -14,7 +14,7 @@
 use super::{at_one_moment, together};
 use crate::recall::sentences::flat_body;
 use anyhow::Result;
-use crag_find::{best, lists, rank, Doc, Index, Note};
+use crag_find::{best, lists, rank, Doc, Index, Note, Ranked};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 
@@ -516,7 +516,7 @@ pub fn search(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
                 current => current.and_then(|n| u32::try_from(n).ok()),
             })
         };
-        let shown = best(&ranked(conn, ask)?, most, stands)?;
+        let shown = best(ranked(conn, ask)?, most, stands)?;
         let found = shown.into_iter().map(|s| Found {
             id: i64::from(s.number),
             score: s.score,
@@ -528,7 +528,7 @@ pub fn search(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
 
 /// Every note about what is asked with its score, best first, whether or not
 /// it still stands.
-fn ranked(conn: &Connection, ask: &Ask) -> Result<Vec<(u32, f32)>> {
+fn ranked(conn: &Connection, ask: &Ask) -> Result<Ranked> {
     let mut projects = Projects::known(conn)?;
     let changed = changed(conn)?;
     let marked = |n: i64| changed.binary_search(&n).is_ok();

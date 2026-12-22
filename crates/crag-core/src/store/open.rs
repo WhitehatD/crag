@@ -108,6 +108,25 @@ fn to_read(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Another connection to the ledger `conn` is open on, that only reads: for a
+/// second thread to look something up while `conn` does. None where that cannot
+/// be: then the one has to do.
+pub fn beside(conn: &Connection) -> Option<Connection> {
+    let path = conn.path().filter(|p| !p.is_empty())?;
+    let alone = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let other = Connection::open_with_flags(path, alone).ok()?;
+    // It reads the file the way the first does ([`tune`]).
+    let set = |what: &str| -> Result<()> {
+        let of: i64 = conn.query_row(&format!("PRAGMA {what}"), [], |r| r.get(0))?;
+        Ok(other.execute_batch(&format!("PRAGMA {what} = {of}"))?)
+    };
+    set("mmap_size").and_then(|()| set("cache_size")).ok()?;
+    // What was opened to be read as it is has no log beside it to agree on.
+    let reads = other.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()));
+    let written = !conn.is_readonly(rusqlite::DatabaseName::Main).ok()?;
+    (written && reads.is_ok()).then_some(other)
+}
+
 /// Readers beside a writer. In the old journal mode one hook waited 96 s behind
 /// others. A network file system has no such mode: there it stays the old one.
 fn write_ahead(conn: &Connection) -> Result<()> {
@@ -232,6 +251,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("crag-open-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join("deep").join("engine.db")
+    }
+
+    #[test]
+    fn a_second_reader_sees_what_the_first_wrote_and_writes_nothing() {
+        let db = place("beside");
+        let first = open(&db, Who::Hook).unwrap().conn;
+        let made = "INSERT INTO beside_test (day, what, n) SELECT 'd', 'w', 1";
+        let table = "CREATE TABLE IF NOT EXISTS beside_test (day TEXT, what TEXT, n INTEGER)";
+        first.execute_batch(&format!("{table}; {made}")).unwrap();
+        let second = beside(&first).unwrap();
+        let seen = second.query_row("SELECT n FROM beside_test", [], |r| r.get::<_, i64>(0));
+        assert_eq!(seen.unwrap(), 1);
+        assert!(second.execute_batch(made).is_err());
+        assert!(beside(&second).is_none(), "one that cannot write has none");
+        assert!(beside(&Connection::open_in_memory().unwrap()).is_none());
     }
 
     fn mode(conn: &Connection) -> String {

@@ -255,7 +255,10 @@ fn a_script_is_answered_in_json_and_may_say_what_was_seen() {
         "text": "is the kettle on the lab bench?",
     });
     assert_eq!(ask(OBSERVE, seen), json!({ "ok": true }));
-    let found = ask("recall", json!({ "query": "lab kettle", "said": 3, "reports_shown": true }));
+    let found = ask(
+        "recall",
+        json!({ "query": "lab kettle", "said": 3, "reports_shown": true }),
+    );
     assert_eq!(found["hits"][0]["id"], id, "{found}");
     assert_eq!(found["said"][0]["project"], "p", "{found}");
     let refused = ask("save", json!({ "story": "x" }));

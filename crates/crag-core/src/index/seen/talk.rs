@@ -492,7 +492,9 @@ fn find(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Talk>> {
         if let Some(r) = rows.next()? {
             let list = r.get_ref(0)?.as_blob()?;
             if term & words::WORD != 0 {
-                lists::each(list, |_, _| *having.entry(term).or_default() += 1);
+                let mut n = 0;
+                lists::each(list, |_, _| n += 1);
+                *having.entry(term).or_default() += n;
             }
             read(list);
         }

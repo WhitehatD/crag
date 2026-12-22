@@ -186,6 +186,14 @@ name = "crag"
 version = "1.0.8"
 dependencies = [
  "anyhow",
+ "crag-app",
+]
+
+[[package]]
+name = "crag-app"
+version = "1.0.8"
+dependencies = [
+ "anyhow",
  "axum",
  "base64",
  "crag-core",

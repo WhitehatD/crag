@@ -12,7 +12,10 @@ cargo run -p crag -- --help
 ```
 
 Rust 1.90 or newer (`rust-version` in `Cargo.toml`). One Cargo workspace,
-two crates: `crates/crag-core` (the library: the ledger, recall, refs, files) and `crates/crag` (the binary — daemon, hooks, MCP bridge, CLI).
+one binary: `crates/crag-find` (how a note is found, from bytes to bytes),
+`crates/crag-core` (the library: the ledger, recall, refs, files),
+`crates/crag` (all the binary does: hooks, MCP bridge, CLI) and `crates/program`
+(its `main`).
 The tests are the specification: a change in behaviour changes a test.
 
 ## The gate
@@ -26,8 +29,12 @@ cargo test --workspace
 cargo test --workspace --no-default-features
 ```
 
-The last builds crag without the embedding model, where recall is full-text
-only. CI runs the first three on Linux, Windows and macOS.
+CI runs the first three on Linux, Windows and macOS, then builds the program for
+all nine targets, refuses one over 8 MB and tries each where it has to run
+(`tests/devices`). `tools/build/build.sh <target>` makes one the same way.
+
+A change to what crag finds or costs is judged by [`bench/perf`](./bench/perf)
+against the program before it.
 
 ## The ledger and its migrations
 
@@ -49,10 +56,10 @@ migration** in `MIGRATIONS`:
 
 ## Rules for tests
 
-- A test never binds port 8786 and never opens a ledger outside a temp
-  directory: the daemon on 8786 is someone's live memory.
-- Daemon tests drive the router with `Router::oneshot`; they do not start a
-  server.
+- A test never opens a ledger outside a temp directory, and never ends a service
+  or binds port 8786: an older crag's daemon there may be someone's live memory.
+- Tests of `crag serve` drive the router with `Router::oneshot`; they do not
+  start a server.
 - The reason a constraint exists belongs in a test, not in a comment.
 
 ## How to contribute

@@ -3,6 +3,7 @@
 
 use super::{past, refuse, Caller, Ledger};
 use anyhow::Result;
+use crag_core::store::open;
 use crag_core::{clock, files, later, source, Deadline, Hit, Origin, Scope};
 use rusqlite::{params, Connection};
 use serde::Deserialize;
@@ -29,8 +30,8 @@ pub(crate) struct Recall {
     #[serde(default)]
     pub(crate) as_ranked: bool,
     /// How many of the hits are shown whole, with their fragment and what is
-    /// said under them; the rest carry their headline and subject only.
-    /// Absent, every hit.
+    /// said under them; the rest carry their headline and subject only, and one
+    /// that has no headline its fragment. Absent, every hit.
     #[serde(default)]
     pub(crate) full: Option<usize>,
     /// Notes only, without what was seen: the prompt hook delivers notes.
@@ -129,30 +130,6 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
         here,
         as_ranked: ask.as_ranked,
     };
-    let found = crag_core::recall(conn, &question, ask.limit())?;
-
-    // What the notes and the past are read for: the query, and the reply it
-    // answers.
-    let asked = ask.with_reply.as_deref().unwrap_or(query);
-    let mut hits: Vec<Value> = found.iter().map(|h| hit_json(h, conn)).collect();
-    if let Some(session) = by.session.as_deref() {
-        let mut before = conn
-            .prepare_cached("SELECT 1 FROM notes_shown WHERE session_id = ?1 AND note_id = ?2")?;
-        for (hit, found) in hits.iter_mut().zip(&found) {
-            if before.exists(params![session, found.id])? {
-                hit["shown"] = json!(true);
-            }
-        }
-    }
-    // The first `full` hits a caller can still show: one this session was
-    // shown, or that a newer note replaced, is passed over and not counted.
-    let showable = |hit: &&mut Value| {
-        hit["shown"] != true && hit["historical"].is_null() && hit["superseded_by_newer"].is_null()
-    };
-    let full = ask.full.unwrap_or(ask.limit());
-    for hit in hits.iter_mut().filter(showable).take(full) {
-        detail_hit(hit, conn, asked, until);
-    }
 
     // A caller asking for notes only gets what was said when it names how much.
     let said = match ask.said {
@@ -160,7 +137,8 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
         n => n.unwrap_or(past::PASSAGES).min(past::PASSAGES_MAX),
     };
     let of_the_past = past::Ask {
-        asked,
+        // The query, and the reply it answers.
+        asked: ask.with_reply.as_deref().unwrap_or(query),
         folder: by.folder.as_deref(),
         here,
         // A hook puts it in front of a session, which has its own words already.
@@ -168,7 +146,23 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
         seen: if ask.notes_only { 0 } else { ask.limit() },
         said,
     };
-    let past = past::find(conn, &of_the_past);
+    // It takes longer than the notes do, so a second thread looks for it
+    // meanwhile, where there is a processor for one.
+    let wanted = of_the_past.seen + of_the_past.said > 0;
+    let two = wanted && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+    let other = two.then(|| open::beside(conn)).flatten();
+    let (hits, past) = std::thread::scope(|threads| -> Result<_> {
+        let in_the_past = other.and_then(|other| {
+            let thread = std::thread::Builder::new().stack_size(1 << 20);
+            let ask = &of_the_past;
+            thread
+                .spawn_scoped(threads, move || past::find(&other, ask))
+                .ok()
+        });
+        let hits = notes(conn, &question, by, ask, until)?;
+        let past = in_the_past.and_then(|t| t.join().ok());
+        Ok((hits, past.unwrap_or_else(|| past::find(conn, &of_the_past))))
+    })?;
 
     // A hit and every note its later line names are put in front of the agent.
     let named = |hit: &Value| -> Vec<i64> {
@@ -193,6 +187,43 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
         "seen": past.seen,
     });
     Ok(Answer { reply, shown })
+}
+
+/// The notes that answer `question`, each as [`hit_json`] has it, and the first of
+/// them as [`detail_hit`] does.
+fn notes(
+    conn: &Connection,
+    question: &crag_core::Ask,
+    by: &Caller,
+    ask: &Recall,
+    until: Deadline,
+) -> Result<Vec<Value>> {
+    let asked = question.with_reply.unwrap_or(question.prompt);
+    let found = crag_core::recall(conn, question, ask.limit())?;
+    let mut hits: Vec<Value> = found.iter().map(|h| hit_json(h, conn)).collect();
+    if let Some(session) = by.session.as_deref() {
+        let mut before = conn
+            .prepare_cached("SELECT 1 FROM notes_shown WHERE session_id = ?1 AND note_id = ?2")?;
+        for (hit, found) in hits.iter_mut().zip(&found) {
+            if before.exists(params![session, found.id])? {
+                hit["shown"] = json!(true);
+            }
+        }
+    }
+    // The first `full` hits a caller can still show: one this session was
+    // shown, or that a newer note replaced, is passed over and not counted.
+    let showable = |hit: &&mut Value| {
+        hit["shown"] != true && hit["historical"].is_null() && hit["superseded_by_newer"].is_null()
+    };
+    let full = ask.full.unwrap_or(ask.limit());
+    for (i, hit) in hits.iter_mut().filter(showable).enumerate() {
+        if i < full {
+            detail_hit(hit, conn, asked, until);
+        } else if hit["headline"].as_str().is_none_or(|h| h.trim().is_empty()) {
+            tell(hit, conn, asked);
+        }
+    }
+    Ok(hits)
 }
 
 /// One session's record ([`crag_core::observe::session`]): what was said in it,
@@ -349,6 +380,19 @@ pub(crate) fn hit_json(h: &Hit, conn: &Connection) -> Value {
     hit
 }
 
+/// Fill in the fragment of a hit that answers `query`.
+fn tell(hit: &mut Value, conn: &Connection, query: &str) {
+    let content = conn.query_row(
+        "SELECT content FROM insights WHERE id = ?1",
+        [hit["id"].as_i64()],
+        |r| r.get::<_, String>(0),
+    );
+    if let Ok(content) = content {
+        let story = crag_core::recall::sentences::answering(&content, query, STORY_CHARS);
+        hit["story"] = json!(story);
+    }
+}
+
 /// Fill in what a hit shows in full: its fragment, what was declared about
 /// it since, what it named, and what git did to its declared files, asked until
 /// `until`. Only for the hits a reply shows whole; the rest go by headline and
@@ -357,12 +401,7 @@ pub(crate) fn detail_hit(hit: &mut Value, conn: &Connection, query: &str, until:
     let Some(id) = hit["id"].as_i64() else {
         return;
     };
-    if let Ok(content) = conn.query_row("SELECT content FROM insights WHERE id = ?1", [id], |r| {
-        r.get::<_, String>(0)
-    }) {
-        let story = crag_core::recall::sentences::answering(&content, query, STORY_CHARS);
-        hit["story"] = json!(story);
-    }
+    tell(hit, conn, query);
     // What was saved after this note about the same things: said with the
     // note, never as a verdict on it.
     if let Ok(later) = later::later(conn, id, RELATIONS_PER_HIT) {

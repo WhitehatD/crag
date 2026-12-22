@@ -1,9 +1,8 @@
 # crag serve: the server shared memory cores sync through.
 #
 # The same image runs on crag.sh and on a company's own machine. It builds
-# crag with the server and without what only a device needs (the daemon, the
-# embedding model: the server never searches), and runs it as a non-root user
-# in a distroless image: no shell, no package manager.
+# crag with the server, which no device's program has, and runs it as a non-root
+# user in a distroless image: no shell, no package manager.
 #
 #   docker build -f deploy/serve/Dockerfile -t crag-serve .
 #   docker run -d -p 127.0.0.1:8790:8790 -v crag-cores:/data \

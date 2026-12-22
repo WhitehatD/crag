@@ -41,12 +41,14 @@ curl -fsSL https://crag.sh/install.sh | sh     # macOS, Linux, FreeBSD
 irm https://crag.sh/install.ps1 | iex          # Windows
 ```
 
-One file, with nothing to install beside it. On Linux the same file runs on
+One file of about 8 MB, with nothing to install or download beside it. It works
+offline from the first second. On Linux the same file runs on
 every distribution, on x64, ARM64, ARMv7 and RISC-V; Windows and macOS have it
 for both of their processors.
 
-crag finds the agents on your machine, connects each one and runs in the
-background. Then just work. `crag uninstall` removes it and leaves your memory
+crag finds the agents on your machine and connects each one. Nothing runs in the
+background: crag starts when an agent needs it and ends when it has answered.
+Then just work. `crag uninstall` removes it and leaves your memory
 file where it is.
 
 To connect or detach only some agents, name them: `crag init --agent opencode`,
@@ -76,7 +78,8 @@ update is out. Your notes stay on the machine.
   `deploy.port`. Save a new note on the same subject and every agent gets the
   new value, with the old one shown under it, dated.
 - **Stored on your machine, no paid AI calls to remember.** One binary, one SQLite file,
-  local search by words and meaning. Remembering costs nothing per note.
+  local search by a note's words and by those a question about it would use.
+  Remembering costs nothing per note.
 
 ## Works with
 
@@ -140,6 +143,11 @@ history.
 | BEAM 100K, 400 questions | **76.5** answered by Claude Sonnet 5.5; 71.5 by Claude Haiku 5.5. Graded by OmniMemEval's BEAM judge (gpt-4o-mini) | Maasv 76.4, Counterparts 75.9, AI-Memory-Book 75.9, Excellent 75.9, ThreadAtlas 73.1, cachly 73.0, Mem0 70.4, Hindsight 70.2, Letta 69.2, Zep 68.7, MemOS 66.9, Supermemory 66.0, all OmniMemEval runs on the same judge |
 | Search, right note in the top 20 of 233 real prompts | 55.7% | agentmemory 35.6%, ai-memory 33.0%, Zep 22.6%, Mem0 21.5% |
 
+The results on this page were measured with crag 1.0, which searched with an
+embedding model. crag has replaced it since; on the scoreboard in
+[`bench/perf`](./bench/perf) the new search finds the right note at least as often,
+and these tests have not been run again.
+
 Claude Haiku 5.5 writes crag's notes in every run; the model named answers
 from what crag recalls (about 23,000 characters per question). Each benchmark's
 own judge grades, prompts verbatim: LongMemEval's script on gpt-4o, the Mem0
@@ -185,11 +193,13 @@ crag agents                    every agent crag supports and what it gets
 crag status                    what the memory holds
 crag login | logout | whoami   link this machine to a crag.sh account (optional)
 crag connect <agent>           print the config for one agent
-crag index                     have the encoder read every note now, at idle priority
-crag daemon | mcp | hook       what the agent attachments run
+crag index                     read and pack everything now, instead of a little at a time
+crag unpack <file>             a copy of the ledger that crag 1.0 can open
+crag mcp | hook                what the agent attachments run
 ```
 
-Rust, one binary, local semantic search with bge-small. Release binaries are
+Rust, one static binary, SQLite, and an encoder of 2.5 MB inside it that reads each
+note once, when it is saved. No model runs when an agent asks. Release binaries are
 signed (Sigstore) and carry build attestations. The gate every change passes is
 in [`CONTRIBUTING.md`](./CONTRIBUTING.md); the layout is in
 [`AGENTS.md`](./AGENTS.md); what crag keeps and how it is protected is in

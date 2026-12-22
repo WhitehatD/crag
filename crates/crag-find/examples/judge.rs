@@ -101,14 +101,13 @@ fn main() {
             })
             .collect();
         let newest = |n: u32| later.get(&n).copied().unwrap_or(n);
-        let mut ranked = rank(&ask, &index, lists).unwrap();
-        ranked.retain(|x| !gone.contains(&x.0));
+        let ranked = rank(&ask, &index, lists).unwrap();
+        let ranked = ranked.filter(|x| !gone.contains(&x.0));
         let most = q["most"].as_u64().unwrap() as usize;
         let mut line = json!({"q": q["q"]});
         if with_signs {
             let gold = numbers("gold");
             let kept: Vec<u32> = ranked
-                .iter()
                 .enumerate()
                 .filter(|(i, x)| *i < most || gold.contains(&newest(x.0)))
                 .map(|x| x.1 .0)
@@ -122,7 +121,7 @@ fn main() {
             line["rows"] = rows.map(|(n, s)| json!([n, s])).collect();
         } else {
             let stands = |n| Ok::<_, Infallible>(Some(newest(n)));
-            let shown = best(&ranked, most, stands).unwrap();
+            let shown = best(ranked, most, stands).unwrap();
             line["ids"] = shown.iter().map(|s| s.number).collect();
         }
         writeln!(out, "{line}").unwrap();

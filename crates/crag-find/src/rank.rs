@@ -9,7 +9,8 @@
 //! the caller.
 
 use crate::{lists, maths::ln_1p, wordpiece, words, Doc, HEAVIEST};
-use std::collections::VecDeque;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, VecDeque};
 
 /// A question, and where it is asked from.
 #[derive(Debug, Clone, Copy, Default)]
@@ -105,14 +106,30 @@ fn terms(asked: [Option<&str>; 3], of: impl Fn(&str) -> Vec<(u32, f32)>) -> Vec<
     out
 }
 
+/// What the notes in no part weigh for the terms asked for: the term, the note's
+/// place among them, and the weight, in that order.
+fn waiting(new: &[&[u8]], asked: impl Iterator<Item = u32>) -> Vec<(u32, u32, u8)> {
+    let mut asked: Vec<u32> = asked.collect();
+    asked.sort_unstable();
+    let mut out = Vec::new();
+    for (i, note) in new.iter().enumerate() {
+        let has = lists::terms(note).filter(|t| asked.binary_search(&t.0).is_ok());
+        out.extend(has.map(|(term, w)| (term, i as u32, w)));
+    }
+    out.sort_unstable();
+    out
+}
+
 /// The notes of `index` that `term` is in, each with what it weighs there.
-/// `empty` are the places that hold no note.
+/// `empty` are the places that hold no note, and `waiting` is what the notes in no
+/// part have ([`waiting`]).
 fn holders<E>(
     index: &Index,
     empty: &[bool],
+    waiting: &[(u32, u32, u8)],
     term: u32,
     lists: &mut impl FnMut(usize, u32, &mut dyn FnMut(&[u8])) -> Result<(), E>,
-    out: &mut Vec<(usize, u8)>,
+    out: &mut Vec<(u32, u8)>,
 ) -> Result<(), E> {
     out.clear();
     let mut base = 0;
@@ -121,19 +138,17 @@ fn holders<E>(
         lists(i, term, &mut |list| {
             lists::each(list, |place, w| {
                 if place < n {
-                    out.push((base + place, w));
+                    out.push(((base + place) as u32, w));
                 }
             })
         })?;
         base += n;
     }
-    for (i, note) in index.new.iter().enumerate() {
-        if let Some(w) = lists::weight_in(note, term) {
-            out.push((base + i, w));
-        }
-    }
+    let from = waiting.partition_point(|w| w.0 < term);
+    let its = waiting[from..].iter().take_while(|w| w.0 == term);
+    out.extend(its.map(|&(_, i, w)| (base as u32 + i, w)));
     if !empty.is_empty() {
-        out.retain(|&(i, _)| !empty[i]);
+        out.retain(|&(i, _)| !empty[i as usize]);
     }
     Ok(())
 }
@@ -188,14 +203,27 @@ pub fn signs<E>(
     let mut all = [0f32; 3];
     let each_word =
         |q: &str| -> Vec<(u32, f32)> { words::query(q).into_iter().map(|w| (w, 1.0)).collect() };
-    for (word, by) in terms(asked, each_word) {
-        holders(index, &empty, word, &mut lists, &mut found)?;
+    // Word pieces, each question's as a share of all it asks for.
+    let each_piece = |q: &str| -> Vec<(u32, f32)> {
+        let q = wordpiece::query(q);
+        let all: f32 = q.iter().fold(0.0, |a, x| a + f32::from(x.1));
+        let by = HEAVIEST / (255.0 * all.max(1.0));
+        q.into_iter()
+            .map(|(p, w)| (u32::from(p), f32::from(w) * by))
+            .collect()
+    };
+    let (asked_words, asked_pieces) = (terms(asked, each_word), terms(asked, each_piece));
+    let all_asked = asked_words.iter().chain(&asked_pieces).map(|t| t.0);
+    let waiting = waiting(index.new, all_asked);
+    for (word, by) in asked_words {
+        holders(index, &empty, &waiting, word, &mut lists, &mut found)?;
         let has = found.len() as f32;
         let rare = ln_1p((n - has + 0.5) / (has + 0.5));
         for (a, b) in all.iter_mut().zip(by) {
             *a += b * rare;
         }
         for &(i, times) in &found {
+            let i = i as usize;
             let often =
                 f32::from(times >> 4) * by_length[i][0] + f32::from(times & 15) * by_length[i][1];
             let worth = often * (AGAIN + 1.0) / (often + AGAIN) * rare;
@@ -227,23 +255,16 @@ pub fn signs<E>(
         .map(u32::from)
         .collect();
 
-    // Word pieces, each question's as a share of all it asks for.
-    let each_piece = |q: &str| -> Vec<(u32, f32)> {
-        let q = wordpiece::query(q);
-        let all: f32 = q.iter().fold(0.0, |a, x| a + f32::from(x.1));
-        let by = HEAVIEST / (255.0 * all.max(1.0));
-        q.into_iter()
-            .map(|(p, w)| (u32::from(p), f32::from(w) * by))
-            .collect()
-    };
-    for (piece, by) in terms(asked, each_piece) {
-        holders(index, &empty, piece, &mut lists, &mut found)?;
+    for (piece, by) in asked_pieces {
+        holders(index, &empty, &waiting, piece, &mut lists, &mut found)?;
         let mark = marks.contains(&piece);
         for &(i, w) in &found {
+            let (i, w) = (i as usize, f32::from(w));
             out.shares[i] |= !mark;
-            for (s, by) in out.signs[i][PIECES..].iter_mut().zip(by) {
-                *s += by * f32::from(w);
-            }
+            let s = &mut out.signs[i];
+            s[PIECES] += by[0] * w;
+            s[PIECES + 1] += by[1] * w;
+            s[PIECES + 2] += by[2] * w;
         }
     }
     Ok(out)
@@ -261,24 +282,59 @@ fn standing(d: &Doc, ask: &Ask) -> [f32; SIGNS] {
 }
 
 /// Every note found, with its score, best first, and the newer of two that
-/// score the same. `lists` is as in [`signs`].
+/// score the same. A question finds thousands and a few are looked at, so each is
+/// put in its place only when it is asked for.
+#[derive(Debug, Clone, Default)]
+pub struct Ranked(BinaryHeap<Place>);
+
+#[derive(Debug, Clone, Copy)]
+struct Place(f32, u32);
+
+impl Ord for Place {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0).then(self.1.cmp(&other.1))
+    }
+}
+
+impl PartialOrd for Place {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Place {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Place {}
+
+impl Iterator for Ranked {
+    type Item = (u32, f32);
+
+    fn next(&mut self) -> Option<(u32, f32)> {
+        self.0.pop().map(|Place(score, number)| (number, score))
+    }
+}
+
+/// Rank them. `lists` is as in [`signs`].
 pub fn rank<E>(
     ask: &Ask,
     index: &Index,
     lists: impl FnMut(usize, u32, &mut dyn FnMut(&[u8])) -> Result<(), E>,
-) -> Result<Vec<(u32, f32)>, E> {
+) -> Result<Ranked, E> {
     let found = signs(ask, index, lists)?;
     let score = |s: &[f32; SIGNS]| s.iter().zip(&WEIGHTS).fold(0.0, |a, (s, w)| a + s * w);
-    let mut out: Vec<(u32, f32)> = found
+    let all = found
         .numbers
         .iter()
         .zip(&found.signs)
         .zip(&found.shares)
         .filter(|((n, _), shares)| **n != 0 && **shares)
-        .map(|((n, s), _)| (*n, score(s)))
-        .collect();
-    out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
-    Ok(out)
+        .map(|((n, s), _)| Place(score(s), *n));
+    // Made a heap at once, which takes less than adding one after another.
+    Ok(Ranked(BinaryHeap::from(all.collect::<Vec<_>>())))
 }
 
 /// A note to show.
@@ -295,12 +351,12 @@ pub struct Shown {
 /// longer stands. The newest is shown where its own words put it, or where the
 /// older note's put that one less [`FOLLOWED`], whichever is higher.
 pub fn best<E>(
-    ranked: &[(u32, f32)],
+    ranked: impl IntoIterator<Item = (u32, f32)>,
     most: usize,
     mut current: impl FnMut(u32) -> Result<Option<u32>, E>,
 ) -> Result<Vec<Shown>, E> {
     let mut out: Vec<Shown> = Vec::new();
-    let mut ranked = ranked.iter().peekable();
+    let mut ranked = ranked.into_iter().peekable();
     // Those that stand for an older one and wait for their place. Each comes
     // after the one before it, since the older ones came in order.
     let mut wait: VecDeque<Shown> = VecDeque::new();
@@ -312,7 +368,7 @@ pub fn best<E>(
         let next = if waited {
             wait.pop_front()
         } else {
-            let Some(&(number, score)) = ranked.next() else {
+            let Some((number, score)) = ranked.next() else {
                 break;
             };
             match current(number)? {
@@ -403,6 +459,7 @@ mod tests {
             Ok::<_, Infallible>(())
         })
         .unwrap()
+        .collect()
     }
 
     #[test]
@@ -464,7 +521,7 @@ mod tests {
             }
             Ok::<_, Infallible>(())
         });
-        assert_eq!(bits(got.unwrap()), want);
+        assert_eq!(bits(got.unwrap().collect()), want);
     }
 
     #[test]
@@ -527,7 +584,8 @@ mod tests {
             prompt: "kettle",
             ..Default::default()
         };
-        assert_eq!(rank(&ask, &index, |_, _, _| Err("disk")), Err("disk"));
+        let failed = rank(&ask, &index, |_, _, _| Err("disk"));
+        assert_eq!(failed.err(), Some("disk"));
     }
 
     #[test]
@@ -541,7 +599,7 @@ mod tests {
             })
         };
         let of = |ranked: &[(u32, f32)], most| -> Vec<(u32, f32, Option<u32>)> {
-            let got = best(ranked, most, current).unwrap();
+            let got = best(ranked.to_vec(), most, current).unwrap();
             got.iter()
                 .map(|s| (s.number, s.score, s.stands_for))
                 .collect()
@@ -561,6 +619,6 @@ mod tests {
         // It was not found itself, and nothing else was.
         assert_eq!(of(&[(2, 1.0)], 5), [(3, 0.0, Some(2))]);
         assert_eq!(of(&[], 5), []);
-        assert_eq!(best(&[(1, 1.0)], 5, |_| Err("disk")), Err("disk"));
+        assert_eq!(best([(1, 1.0)], 5, |_| Err("disk")), Err("disk"));
     }
 }

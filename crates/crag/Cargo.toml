@@ -1,6 +1,6 @@
 [package]
-name = "crag"
-description = "The memory layer for AI agents: one long-term memory every agent shares, checked against the real world before every use."
+name = "crag-app"
+description = "All that the program `crag` does: the hooks, the MCP bridge and the commands."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,24 +8,13 @@ license-file = "../../LICENSE"
 authors.workspace = true
 repository.workspace = true
 
-[[bin]]
-name = "crag"
+# An internal library: `crates/program` is the program.
+publish = false
+autobins = false
+
+[lib]
+name = "crag_app"
 path = "src/main.rs"
-
-# `cargo binstall crag` without needing crates.io publication:
-# `cargo binstall --git https://github.com/WhitehatD/crag crag` reads this
-# metadata straight from the checkout. NOT YET END-TO-END TESTED — no tag has
-# been pushed through .github/workflows/release.yml yet, so this is written
-# to match that workflow's asset naming but unverified against a real
-# release. Confirm pkg-fmt = "tgz" actually maps to the ".tar.gz" suffix our
-# release produces (not ".tgz") the first time a real tag exists.
-[package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/crag-v{ version }-{ target }{ archive-suffix }"
-bin-dir = "crag-v{ version }-{ target }/{ bin }{ binary-ext }"
-pkg-fmt = "tgz"
-
-[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
-pkg-fmt = "zip"
 
 [features]
 # `crag serve`, the server shared cores sync through: its own image

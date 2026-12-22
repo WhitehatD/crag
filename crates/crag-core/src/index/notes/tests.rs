@@ -452,3 +452,11 @@ fn a_ledger_from_before_the_index_has_all_its_notes_in_it() {
     );
     assert_eq!(ids(&conn, "teapot"), [2]);
 }
+
+#[test]
+fn the_encoder_in_the_program_is_the_one_in_the_repository() {
+    let text = "The kettle in the lab listens on port 5433, not 5432.";
+    let ours = crate::index::encoder().pieces(text, 64);
+    assert_eq!(ours, Encoder::open().pieces(text, 64));
+    assert!(!ours.is_empty());
+}

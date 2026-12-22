@@ -108,7 +108,10 @@ fn is_password(text: &str) -> bool {
         let begins = same(c, 'p') && !is_word(before);
         before = Some(c);
         let mut rest = text[at..].chars();
-        let named = begins && "password".chars().all(|of| rest.next().is_some_and(|c| same(c, of)));
+        let named = begins
+            && "password"
+                .chars()
+                .all(|of| rest.next().is_some_and(|c| same(c, of)));
         let value = named.then(|| rest.as_str().trim_start().strip_prefix('='));
         value.flatten().is_some_and(|value| {
             let value = value.trim_start().chars();
@@ -236,10 +239,43 @@ mod tests {
         let patterns = PATTERNS.map(|p| regex::Regex::new(p).unwrap());
         // Texts of pieces that make a shape, break it, or stand around it.
         let pieces = [
-            "AKIA", "sk_live_", "pk_live_", "ghp_", "ghs_", "github_pat_", "-----BEGIN ", "RSA ",
-            "PRIVATE KEY", "-----", "password", "PASSWORD", "pa\u{17f}sword", "=", " = ", "'", "\t",
-            "xoxb-", "xoxq-", "Bearer", "bearer", " ", "\n", "sk-", "sk-ant-", "0123456789", "ABCDEFGH",
-            "abcdefgh", "abcdef", "x", "Z", "_", "-", ".", "é", "日", "\u{a0}",
+            "AKIA",
+            "sk_live_",
+            "pk_live_",
+            "ghp_",
+            "ghs_",
+            "github_pat_",
+            "-----BEGIN ",
+            "RSA ",
+            "PRIVATE KEY",
+            "-----",
+            "password",
+            "PASSWORD",
+            "pa\u{17f}sword",
+            "=",
+            " = ",
+            "'",
+            "\t",
+            "xoxb-",
+            "xoxq-",
+            "Bearer",
+            "bearer",
+            " ",
+            "\n",
+            "sk-",
+            "sk-ant-",
+            "0123456789",
+            "ABCDEFGH",
+            "abcdefgh",
+            "abcdef",
+            "x",
+            "Z",
+            "_",
+            "-",
+            ".",
+            "é",
+            "日",
+            "\u{a0}",
         ];
         let mut seed = 7u64;
         let mut next = |most: usize| {
@@ -250,13 +286,19 @@ mod tests {
         };
         let mut held = [0; 11];
         for _ in 0..150_000 {
-            let text: String = (0..1 + next(8)).map(|_| pieces[next(pieces.len())]).collect();
+            let text: String = (0..1 + next(8))
+                .map(|_| pieces[next(pieces.len())])
+                .collect();
             for (i, ((name, holds), pattern)) in SHAPES.iter().zip(&patterns).enumerate() {
                 assert_eq!(holds(&text), pattern.is_match(&text), "{name}: {text:?}");
                 held[i] += usize::from(holds(&text));
             }
             let first = patterns.iter().position(|p| p.is_match(&text));
-            assert_eq!(scan_content_secrets(&text), first.map(|i| SHAPES[i].0), "{text:?}");
+            assert_eq!(
+                scan_content_secrets(&text),
+                first.map(|i| SHAPES[i].0),
+                "{text:?}"
+            );
         }
         assert!(held.iter().all(|n| *n > 0), "each was met: {held:?}");
     }

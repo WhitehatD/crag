@@ -33,3 +33,6 @@ libc = "0.2"
 # What a credential looks like is held to these patterns (`read::redact`).
 [dev-dependencies]
 regex.workspace = true
+
+[build-dependencies]
+zstd.workspace = true

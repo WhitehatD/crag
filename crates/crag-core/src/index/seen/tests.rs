@@ -215,7 +215,8 @@ fn parts_are_joined_and_nothing_is_left_of_the_old_ones() {
             &conn,
             &format!("kettle number{i} boiled, and so did kettle number{half}"),
         );
-        assert!(count(&conn, "seen_part") <= 2 * parts::TOGETHER as i64);
+        // Fewer than that many of one, of four, of sixteen and of 64 together.
+        assert!(count(&conn, "seen_part") < 4 * parts::TOGETHER as i64);
     }
     assert_eq!(count(&conn, "seen_block"), 70, "blocks are never joined");
     clean(&conn);

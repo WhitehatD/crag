@@ -397,8 +397,6 @@ impl Run {
             record: self.now.record(),
             projects: names.clone(),
             limit: Some(say::PROMPT_ASKS.notes),
-            // The notes the block can show whole are read in full: its first few,
-            // with room for the ones the project scope passes over.
             full: Some(say::PROMPT_ASKS.full),
             said: Some(say::PROMPT_ASKS.said),
             notes_only: true,

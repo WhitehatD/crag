@@ -222,7 +222,13 @@ mod x86 {
 
 impl Encoder {
     pub fn open() -> Encoder {
-        let mut r = Reader(&MODEL[4..]);
+        Encoder::of(MODEL)
+    }
+
+    /// The encoder out of `model`, the bytes of `model/encoder.bin`: for a program
+    /// that keeps them smaller than they are here.
+    pub fn of(model: &'static [u8]) -> Encoder {
+        let mut r = Reader(&model[4..]);
         let [layers, size, heads, wide] = std::array::from_fn(|_| r.number());
         let r = &mut r;
         Encoder {

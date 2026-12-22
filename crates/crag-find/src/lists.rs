@@ -84,6 +84,13 @@ impl Doc {
     }
 }
 
+/// Each term of the note `bytes` hold with what it weighs, in order.
+pub fn terms(bytes: &[u8]) -> impl Iterator<Item = (u32, u8)> + '_ {
+    let terms = bytes.get(FACTS..).unwrap_or_default();
+    let (terms, _) = terms.as_chunks::<TERM>();
+    terms.iter().map(|t| (u32_at(t, 0), t[4]))
+}
+
 /// What `term` weighs in the note `bytes` hold.
 pub fn weight_in(bytes: &[u8], term: u32) -> Option<u8> {
     let (terms, _) = bytes.get(FACTS..)?.as_chunks::<TERM>();
@@ -219,9 +226,19 @@ pub fn without(list: &[u8], gone: impl Fn(usize) -> bool) -> Option<Vec<u8>> {
 
 /// Call `f` with the place in its part of each note of `list`, and with what
 /// the term weighs there.
+#[inline]
 pub fn each(list: &[u8], mut f: impl FnMut(usize, u8)) {
     let (mut at, mut place) = (0, 0usize);
-    while let Some(step) = get(list, &mut at) {
+    loop {
+        // Nearly every step is one byte, and the weight is the next.
+        while let Some(&[step @ 0..0x80, weight]) = list.get(at..).and_then(|l| l.first_chunk()) {
+            at += 2;
+            place = place.saturating_add(usize::from(step));
+            f(place, weight);
+        }
+        let Some(step) = get(list, &mut at) else {
+            return;
+        };
         let Some(weight) = list.get(at) else { return };
         at += 1;
         place = place.saturating_add(step as usize);

@@ -279,8 +279,7 @@ impl Bridge {
         }
         if let Some(note) = after.wrote {
             // Until the encoder has read it, a note is found by its own words.
-            let encoder = index::notes::Encoder::open();
-            if let Err(e) = index::read_some(conn, &encoder, READ_AFTER_SAVE, 1) {
+            if let Err(e) = index::read_some(conn, index::encoder(), READ_AFTER_SAVE, 1) {
                 eprintln!("crag: reading the note: {e:#}");
             }
             if crate::sync::is_shared(conn, note) {

@@ -79,7 +79,8 @@ Everything else goes through the agent: save and recall are its two tools,
 reached through `crag mcp`.
 ";
 
-fn main() -> Result<()> {
+/// What the program `crag` does with its arguments.
+pub fn main() -> Result<()> {
     #[cfg(target_env = "musl")]
     heap::to_sqlite();
     let args: Vec<String> = std::env::args().skip(1).collect();

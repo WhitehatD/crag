@@ -19,8 +19,8 @@
 //! ];
 //! let new: Vec<&[u8]> = notes.iter().map(Vec::as_slice).collect();
 //! let ask = Ask { prompt: "when is our data saved?", now: 1_790_100_000, ..Default::default() };
-//! let found = rank(&ask, &Index { parts: &[], new: &new }, |_, _, _| Ok::<(), ()>(())).unwrap();
-//! assert_eq!(found[0].0, 1);
+//! let mut found = rank(&ask, &Index { parts: &[], new: &new }, |_, _, _| Ok::<(), ()>(())).unwrap();
+//! assert_eq!(found.next().unwrap().0, 1);
 //! ```
 //!
 //! Notes that have been read wait as they are; many of them together become a
@@ -48,4 +48,4 @@ pub mod words;
 pub use encoder::{Encoder, HEAVIEST, LONGEST};
 pub use lists::Doc;
 pub use note::{pieces_of, Note};
-pub use rank::{best, rank, signs, Ask, Found, Index, Shown, FOLLOWED, SIGNS, WEIGHTS};
+pub use rank::{best, rank, signs, Ask, Found, Index, Ranked, Shown, FOLLOWED, SIGNS, WEIGHTS};

@@ -18,8 +18,9 @@ Open a new session, say "continue", and the agent already knows where you left o
 npx @whitehatd/crag init
 ```
 
-crag finds the agents on your machine, connects each one and runs in the
-background. Then just work. `crag uninstall` removes it and leaves your memory
+crag finds the agents on your machine and connects each one. Nothing runs in the
+background: crag starts when an agent needs it and ends when it has answered.
+Then just work. `crag uninstall` removes it and leaves your memory
 file where it is.
 
 To connect or detach only some agents, name them: `crag init --agent opencode`,
@@ -46,8 +47,8 @@ irm https://crag.sh/install.ps1 | iex          # Windows
   matters next to your prompt, and next to a file when the agent opens one.
 - **The newest note wins.** Save a new note on the same subject and every agent
   gets the new value, with the old one shown under it, dated.
-- **Stored on your machine.** One binary, one SQLite file, search by words and
-  meaning. Remembering makes no AI calls.
+- **Stored on your machine.** One binary, one SQLite file, search
+  that needs no network. Remembering makes no AI calls.
 
 ## Results
 

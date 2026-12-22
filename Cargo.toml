@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/crag-core", "crates/crag-find", "crates/crag"]
+members = ["crates/crag-core", "crates/crag-find", "crates/crag", "crates/program"]
 
 # One product, one binary, one version. The number is crag's, and every crate
 # in the workspace inherits it — there is no independently versioned plane.
@@ -53,6 +53,28 @@ panic = "unwind"
 opt-level = 3
 [profile.release.package.zstd-sys]
 opt-level = 3
+# It has only `main`, but its level is that of the last pass over the whole
+# program (`crates/program`).
+[profile.release.package.crag]
+opt-level = 3
+
+# What runs once in a while or waits for the network: smaller still.
+[profile.release.package.crag-app]
+opt-level = "z"
+[profile.release.package.rustls]
+opt-level = "z"
+[profile.release.package.rustls-webpki]
+opt-level = "z"
+[profile.release.package.ring]
+opt-level = "z"
+[profile.release.package.ureq]
+opt-level = "z"
+[profile.release.package.url]
+opt-level = "z"
+[profile.release.package.toml_edit]
+opt-level = "z"
+[profile.release.package.winnow]
+opt-level = "z"
 
 # The encoder is all arithmetic: without this its tests take minutes, not a second.
 [profile.dev.package.crag-find]

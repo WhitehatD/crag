@@ -181,12 +181,11 @@ fn is_time_for(conn: &Connection, name: &str, every: Duration) -> Result<bool> {
 /// is said and passed over: it does not hold up the others. Returns how many
 /// failed. The caller holds the [`Turn`].
 pub(crate) fn run(conn: &Connection, db: &Path, home: &Path, until: Deadline) -> usize {
-    let encoder = notes::Encoder::open();
     let work = Work {
         conn,
         db,
         home,
-        encoder: &encoder,
+        encoder: index::encoder(),
         until,
     };
     let mut failed = 0;
@@ -402,12 +401,12 @@ pub(crate) fn a_little(conn: &Connection, db: &Path) {
             return Ok(());
         };
         beat(db);
-        let encoder = notes::Encoder::open();
+        let encoder = index::encoder();
         let began = Instant::now();
         while began.elapsed() < Duration::from_millis(200)
-            && index::read_some(conn, &encoder, 1, 1)? > 0
+            && index::read_some(conn, encoder, 1, 1)? > 0
         {}
-        seen::read_some(conn, &encoder, 1)?;
+        seen::read_some(conn, encoder, 1)?;
         seen::fold(conn, seen::WAITING)?;
         open::empty_log(conn, db, open::Who::Hook);
         Ok(())
@@ -440,10 +439,10 @@ pub(crate) fn index(db: &Path) -> Result<()> {
     let waiting = notes::unread_count(&o.conn)?;
     println!("{waiting} notes to read at idle priority");
     let started = Instant::now();
-    let encoder = notes::Encoder::open();
+    let encoder = index::encoder();
     let mut done = 0;
     loop {
-        let read = index::read_some(&o.conn, &encoder, NOTES_AT_ONCE, hands())?;
+        let read = index::read_some(&o.conn, encoder, NOTES_AT_ONCE, hands())?;
         if read == 0 {
             break;
         }

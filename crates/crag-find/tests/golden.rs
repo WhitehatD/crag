@@ -84,7 +84,7 @@ fn said(encoder: &Encoder) -> String {
             }
             Ok::<_, ()>(())
         });
-        let found = found.unwrap();
+        let found: Vec<(u32, f32)> = found.unwrap().collect();
         write!(out, "asked {i}: {} found:", found.len()).unwrap();
         for (n, s) in found.iter().take(5) {
             write!(out, " {n} {:08x}", s.to_bits()).unwrap();

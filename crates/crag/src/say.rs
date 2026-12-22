@@ -25,19 +25,19 @@ pub(crate) struct Block {
 pub(crate) struct Asks {
     /// `limit`.
     pub(crate) notes: usize,
-    /// `full`: how many of them with what they say.
+    /// `full`: how many of them with all that is said under them.
     pub(crate) full: usize,
     /// `said`.
     pub(crate) said: usize,
 }
 
-/// More than a prompt shows of each: a note may be another project's, and what
-/// was said may have been said in this very session. Only a note without a
-/// headline is shown in its own words, and few have none.
+/// More notes than a prompt shows: one may be another project's. Of each it shows a
+/// line, so nothing is asked of git or of other notes, and of what was said it
+/// quotes one passage, which is never of this very session.
 pub(crate) const PROMPT_ASKS: Asks = Asks {
     notes: 12,
-    full: MEMORY_NOTES,
-    said: 8,
+    full: 0,
+    said: 1,
 };
 
 /// The most notes a prompt puts in front of the agent, best first. On 351 real

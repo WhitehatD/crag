@@ -37,24 +37,10 @@ Linux-*-windows-* | Darwin-*-darwin | MINGW*-*-windows-* | MSYS*-*-windows-*) bu
 esac
 
 # Without this a Windows program asks for vcruntime140.dll, which a machine
-# with no developer tools or a server image does not have.
+# with no developer tools or a server image does not have. The rest of the C
+# library, ucrtbase.dll, is part of every Windows that Rust's programs run on.
 case "$target" in
-*-windows-msvc) export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static" ;;
-esac
-
-case "$(uname -s)-$target" in
-Linux-*-windows-msvc)
-    cargo xwin cache xwin >&2
-    sdk="${XDG_CACHE_HOME:-$HOME/.cache}/cargo-xwin/xwin"
-    name=$(echo "$target" | tr - _)
-    include="-isystem $sdk/crt/include"
-    for part in ucrt um shared; do include="$include -isystem $sdk/sdk/include/$part"; done
-    export "CC_$name=clang" "AR_$name=llvm-lib" "CFLAGS_$name=$include"
-    export "CARGO_TARGET_$(echo "$name" | tr '[:lower:]' '[:upper:]')_LINKER=lld-link"
-    for lib in crt/lib sdk/lib/um sdk/lib/ucrt; do
-        RUSTFLAGS="$RUSTFLAGS -Lnative=$sdk/$lib/${target%%-*}"
-    done
-    ;;
+*-windows-msvc) export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C link-arg=/NODEFAULTLIB:libucrt.lib -C link-arg=/DEFAULTLIB:ucrt.lib" ;;
 esac
 
 # What of SQLite crag never uses stays out: older full-text versions, geometry
@@ -66,6 +52,27 @@ export LIBSQLITE3_FLAGS="-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -
 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_SHARED_CACHE
 -DSQLITE_OMIT_PROGRESS_CALLBACK -DSQLITE_OMIT_AUTHORIZATION -DSQLITE_OMIT_TRACE
 -DSQLITE_DEFAULT_MEMSTATUS=0"
+# And of zstd: the ways of packing that the level crag packs at does not take.
+export CFLAGS="${CFLAGS:-} -DZSTD_EXCLUDE_DFAST_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_GREEDY_BLOCK_COMPRESSOR
+-DZSTD_EXCLUDE_BTLAZY2_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_BTOPT_BLOCK_COMPRESSOR
+-DZSTD_EXCLUDE_BTULTRA_BLOCK_COMPRESSOR"
+
+case "$(uname -s)-$target" in
+Linux-*-windows-msvc)
+    cargo xwin cache xwin >&2
+    sdk="${XDG_CACHE_HOME:-$HOME/.cache}/cargo-xwin/xwin"
+    name=$(echo "$target" | tr - _)
+    # clang's own headers first: Microsoft's name the vector instructions as
+    # functions that only its own compiler knows.
+    include="-isystem $(clang -print-resource-dir)/include -isystem $sdk/crt/include"
+    for part in ucrt um shared; do include="$include -isystem $sdk/sdk/include/$part"; done
+    export "CC_$name=clang" "AR_$name=llvm-lib" "CFLAGS_$name=$CFLAGS $include"
+    export "CARGO_TARGET_$(echo "$name" | tr '[:lower:]' '[:upper:]')_LINKER=lld-link"
+    for lib in crt/lib sdk/lib/um sdk/lib/ucrt; do
+        RUSTFLAGS="$RUSTFLAGS -Lnative=$sdk/$lib/${target%%-*}"
+    done
+    ;;
+esac
 
 rustup target add "$target" >&2
 case "$what" in
@@ -76,5 +83,9 @@ probe) $build --release --locked --manifest-path tests/devices/probe/Cargo.toml 
     echo "nothing here is called $what" >&2
     exit 1
     ;;
+esac
+# A linker on Linux leaves a Mac program the names of all its functions.
+case "$(uname -s)-$target" in
+Linux-*-darwin) "$(rustc --print target-libdir --target "$(rustc -vV | sed -n 's/^host: //p')")/../bin/rust-objcopy" --strip-all "target/$target/release/$what" ;;
 esac
 echo "target/$target/release/$what$end"

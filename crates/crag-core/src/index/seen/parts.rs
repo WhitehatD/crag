@@ -3,7 +3,7 @@
 //! A part is one row of `seen_part` and, for each of its words or word pieces,
 //! one row of `seen_list`: which of its rows have it, each as how many places it
 //! stands after the one before, and for passages then what the term weighs there,
-//! as [`crag_find::lists`] has it. Eight parts of about one size become one, so
+//! as [`crag_find::lists`] has it. Four parts of about one size become one, so
 //! there are few to look in and no row is moved more than a few times.
 //!
 //! Parts are joined a few lists at a time, so that nobody waits long for the
@@ -16,7 +16,7 @@ use anyhow::Result;
 use rusqlite::{params, Connection};
 
 /// How many parts of about one size wait before they are joined.
-pub(super) const TOGETHER: usize = 8;
+pub(super) const TOGETHER: usize = 4;
 
 /// How many lists of each part are joined in one transaction.
 const LISTS: usize = 512;

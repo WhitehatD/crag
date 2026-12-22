@@ -11,17 +11,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - crag for Linux on ARM64, ARMv7 and RISC-V, for Windows on ARM64 and for
   FreeBSD. `install.sh`, `install.ps1` and `npx @whitehatd/crag` know them all.
+- crag works where there is next to nothing: with no home folder, no network, a
+  read-only disk but for a temp folder, 64 MB of memory and a tenth of a
+  processor. With a full disk it still answers, and says what it cannot keep.
+- `recall` names the file a result came from, by its whole path, in every
+  supported agent.
+- `crag tidy` does the work nobody waits for: hooks start it when enough has
+  gathered. `crag unpack <file>` writes a copy of the ledger that crag 1.0 can
+  open.
 - `CRAG_RELEASES` names a mirror the installers fetch from.
 
 ### Changed
 
+- **Nothing runs in the background any more.** The daemon, its service, port 8786
+  and its token are gone. Each hook opens the ledger, answers and ends. The first
+  run of this version ends the service an older one registered.
+- **No model to download.** The embedding model (128 MB) and the ONNX runtime are
+  gone. A small encoder inside the program reads each note once, when it is saved.
+  crag answers in full from the first second, offline.
+- An existing ledger moves over by itself, a little at a time, while crag goes on
+  working. Old text is packed and nothing is deleted.
+- crag puts 299 tokens in front of an agent per session, down from 1,441. Run
+  `crag init` once more to get the short instruction block.
+- A prompt gets up to five notes, a line each, and one quote from another session.
+- A session is pointed to the last one in its folder only when its first prompt
+  goes on with it.
 - On Linux crag is one static file for every distribution, old ones and Alpine
   included. It no longer needs glibc 2.35. The download is called
   `x86_64-unknown-linux-musl`; the old name, `x86_64-unknown-linux-gnu`, stays
   and holds the same file.
 - On Windows crag no longer needs the Visual C++ runtime.
+- `crag serve`, the server for shared cores, is a program of its own (the image
+  `ghcr.io/whitehatd/crag-serve`) and not in the download for a device.
 - The installers find the latest release without GitHub's API, which turned
   away machines that share an address with many others.
+
+### Removed
+
+- `crag daemon` only ends what an older crag left running. `--url`, `--ledgers`
+  and `--no-service` are accepted and do nothing.
+- Several containers can no longer share one daemon over HTTP. They mount the
+  ledger's folder, or share a core.
+
+### Fixed
+
+- Hooks no longer wait for a daemon that has stopped answering.
+- A save is written whole or not at all, with its relations and its files.
+- A git that hangs is ended after 10 seconds.
 
 ## [1.0.8] - 2026-12-21
 
