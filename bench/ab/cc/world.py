@@ -60,10 +60,12 @@ class Moves:
 # ---- git, read only on the owner's side --------------------------------------------------------
 
 def git(repo, *args, ok=False, **kw):
-    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, encoding="utf-8", errors="replace", **kw)
+    if "input" in kw:
+        kw["input"] = kw["input"].encode()  # as bytes: Windows would end every line with a sign git takes for a part of the name
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, **kw)
     if r.returncode and not ok:
-        raise RuntimeError(f"git {args[0]} in {repo}: {r.stderr.strip()[:300]}")
-    return "" if r.returncode else r.stdout.strip()
+        raise RuntimeError(f"git {args[0]} in {repo}: {r.stderr.decode('utf-8', 'replace').strip()[:300]}")
+    return "" if r.returncode else r.stdout.decode("utf-8", "replace").replace("\r\n", "\n").strip()
 
 
 def top_of(cwd, seen={}):
@@ -141,6 +143,9 @@ def ours(cfg):
 def empty(cfg):
     """Clear the stand-in root of every rebuilt project."""
     root = ours(cfg)
+    if (read_json(os.path.join(cfg["out"], "built.json")) or {}).get("names"):
+        from rebuilt import put_back
+        put_back(cfg)  # a rebuilt world that waits in there is moved home, not deleted
     for n in os.listdir(root):
         if os.path.isdir(os.path.join(root, n)):
             gone(os.path.join(root, n))

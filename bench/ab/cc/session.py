@@ -13,10 +13,12 @@ The private folder of a session sits under the stand-in root with a name that sa
 import glob, json, os, re, shutil, sys, time, uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import base_env, claude, clear, end, epoch, fill, read_json, say, slash, strays, write
+from common import base_env, claude, clear, day_of, end, epoch, fill, homes, read_json, say, slash, strays, write
 from intake import state_of, store_at
 from memories import MemoryFailed, copy_of
 from records import later_dates, model_use, outside, read, replay_dates
+from rebuilt import put_in
+from slots import opened
 from terminal import Ended, Terminal
 from world import build
 
@@ -25,6 +27,7 @@ EVENTS = ("SessionStart", "UserPromptSubmit", "PostToolUse", "PostToolUseFailure
 GIT = [f"Bash(git {c}:*)" for c in ("log", "show", "diff", "status", "blame", "shortlog", "ls-files", "ls-tree", "rev-parse", "describe", "cat-file", "grep", "branch", "tag", "stash", "rev-list", "-C")]
 LIMIT = re.compile(r"usage limit|limit reached|hit your .{0,20}limit|out of .{0,12}usage|resets? (at|in) ", re.I)
 PROJECT = "# Instructions of this project"
+SOURCES = "# From the earlier sessions of this work"  # the arm that is given the proofs of the facts outright: no memory, and the most any memory could hand over
 OWN_TOOLS = ["DeferredToolPlaceholder", "McpTaskCheck"]  # Claude Code adds these by itself when servers or deferred tools exist
 
 
@@ -42,6 +45,7 @@ def set_up(cfg, case, arm, home, cwd, marks, mem=None):
     config = home + "/.claude"
     project = os.path.join(cwd, "CLAUDE.md")
     project = open(project, encoding="utf-8").read().strip() if os.path.exists(project) else ""
+    whole = bool(cfg["world"].get("kept"))  # the machine as it was, not one project alone: all of the stand-in root may be read
     doc, state, own_env, said, path = {}, {}, {}, "", c["path"]
     if arm.get("memory"):
         mem = mem or copy_of(cfg, arm["memory"], home, store_at(cfg, arm["memory"], case))
@@ -50,13 +54,15 @@ def set_up(cfg, case, arm, home, cwd, marks, mem=None):
         said = open(config + "/CLAUDE.md", encoding="utf-8").read().strip() if arm["tools"] and os.path.exists(config + "/CLAUDE.md") else ""
         plain = base_env(home, path)
         own_env = {k: v for k, v in mem.env(case["ts"]).items() if plain.get(k) != v and k not in ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR")}
+    if arm.get("sources"):
+        said = SOURCES + "\n\n" + case["sources"]
     os.makedirs(config, exist_ok=True)
     write(config + "/settings.json", json.dumps(doc))
-    state.update(hasCompletedOnboarding=True, projects={slash(cwd): {"hasTrustDialogAccepted": True}})
+    state.update(hasCompletedOnboarding=True, projects={slash(d): {"hasTrustDialogAccepted": True} for d in ([cwd, cfg["world"]["root"].rstrip("/")] if whole else [cwd])})
     write(config + "/.claude.json", json.dumps(state))
     write(config + "/CLAUDE.md", "\n\n".join(x for x in (said, PROJECT + "\n\n" + project if project else "") if x) + "\n")
     own_folder = mem.folder(cwd) if mem and mem.m.get("save_file") else ""
-    hook = lambda job: f'"{slash(sys.executable)}" -I "{HERE}/gate.py" {job} "{marks}" "{cwd}" {cfg["run"]["calls"]} ' + " ".join([*prefixes(mem), *([f'"--read={own_folder}"'] if own_folder else [])])
+    hook = lambda job: f'"{slash(sys.executable)}" -I "{HERE}/gate.py" {job} "{marks}" "{cfg["world"]["root"].rstrip("/") if whole else cwd}" {cfg["run"]["calls"]} ' + " ".join([*prefixes(mem), *([f'"--read={own_folder}"'] if own_folder else [])])
     ours = {"hooks": {**{e: [{"hooks": [{"type": "command", "command": hook("mark"), "timeout": 20}]}] for e in EVENTS},
                       "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook("guard"), "timeout": 20}]}]},
             "statusLine": {"type": "command", "command": hook("mark")}, "env": own_env, "syncClaudeAiSkills": False, "syncClaudeAiPlugins": False,
@@ -70,11 +76,15 @@ def set_up(cfg, case, arm, home, cwd, marks, mem=None):
     allowed = GIT + ["Skill", "ToolSearch"] + ([p.rstrip("_") for p in prefixes(mem)] if arm.get("tools") else [])
     command = [claude(cfg), "--session-id", str(uuid.uuid4()), "--settings", home + "/harness.json", "--setting-sources", "user", "--permission-mode", "dontAsk",
                "--model", c["model"], "--effort", c["effort"], "--tools", ",".join(c["tools"]), "--allowedTools", ",".join(allowed),
-               "--append-system-prompt", fill(c["line"], date=case["ts"][:10])]
+               "--append-system-prompt", fill(c["line"], date=day_of(case["ts"]), notice=case.get("notice", ""))]
+    if whole:
+        command += ["--add-dir", cfg["world"]["root"].rstrip("/")]
     if not arm.get("tools"):
         command.append("--strict-mcp-config")  # none given: no server of any kind
     env = {**base_env(home, path), "CLAUDE_CONFIG_DIR": config, "CLAUDE_SECURESTORAGE_CONFIG_DIR": fill(c["signin"]), "DISABLE_AUTOUPDATER": "1", "DISABLE_TELEMETRY": "1",
            "DISABLE_ERROR_REPORTING": "1", "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL": "1"}
+    if whole:  # the program tells the agent the day: without this it said today's, and some replies noticed two days and hedged
+        env["CLAUDE_CODE_OVERRIDE_DATE"] = day_of(case["ts"])
     return mem, command, env
 
 
@@ -106,15 +116,20 @@ def start(mem, case, cwd):
         mem.settle(120)
 
 
-def turn(cfg, t, marks, prompt, transcript, row):
-    """Type the prompt and wait for the end of the turn. Raises Ended with the reason when there is none."""
+def turn(cfg, t, marks, prompt, transcript, row, second=False):
+    """Type the prompt and wait for the end of the turn. Raises Ended with the reason when there is none. `second`: a message in a session
+    that has answered one already."""
     run = cfg["run"]
     mark = lambda e: read_json(os.path.join(marks, e))
-    t.wait(lambda: mark("SessionStart") and re.search(r"^\s*❯", t.text(), re.M) and t.still(0.8), run["start_wait"], "the prompt box")
-    row["start_seconds"] = round(time.time() - t.started, 1)
-    time.sleep(run["settle_wait"])
+    if second:
+        t.wait(lambda: t.still(0.8), run["start_wait"], "the prompt box")
+    else:
+        t.wait(lambda: mark("SessionStart") and re.search(r"^\s*❯", t.text(), re.M) and t.still(0.8), run["start_wait"], "the prompt box")
+        row["start_seconds"] = round(time.time() - t.started, 1)
+        time.sleep(run["settle_wait"])
+    typed = time.time()
     t.type(prompt)
-    got = t.wait(lambda: mark("UserPromptSubmit"), 45, "the prompt to be taken")
+    got = t.wait(lambda: (g := mark("UserPromptSubmit")) and g["at"] >= typed and g, 45, "the prompt to be taken")
     if got["prompt"].rstrip() != prompt.replace("\r\n", "\n").rstrip():
         raise Ended("the prompt did not arrive as typed")
     sent, asked, stop = got["at"], 0, time.time() + 60 * run["minutes"]
@@ -122,7 +137,7 @@ def turn(cfg, t, marks, prompt, transcript, row):
     while True:
         t.family()
         end_, fail, question = mark("Stop"), mark("StopFailure"), mark("PermissionRequest")
-        if fail:
+        if fail and fail["at"] >= sent:
             words = json.dumps(fail)[:2000]
             if LIMIT.search(words):
                 raise LimitReached(words[:300])
@@ -201,13 +216,13 @@ def run_one(cfg, case, arm, attempt=1, place=None, planned=()):
     """`attempt` numbers every try of this return and arm, so none overwrites another's record. `planned`: days of the replay period
     that the history itself had named before this return."""
     name, today = f"{case['case']}-{arm['name']}-{attempt}", time.strftime("%Y-%m-%d")
-    home = f"{cfg['world']['root'].rstrip('/')}/s/{uuid.uuid4().hex[:8]}"
+    home = f"{homes(cfg)}/{uuid.uuid4().hex[:8]}"
     marks, kept = home + "/m", f"{place or cfg['out']}/sessions/{name}"
     os.makedirs(marks + "/calls")
-    row = {"case": case["case"], "arm": arm["name"], "attempt": attempt, "void": None, "limit": None, "memory_failed": None, "day": case["ts"][:10], "new_session": case["new_session"]}
+    row = {"case": case["case"], "arm": arm["name"], "attempt": attempt, "void": None, "limit": None, "memory_failed": None, "day": day_of(case["ts"]), "new_session": case["new_session"], "asked": bool(case.get("questions"))}
     mem = t = None
     try:
-        cwd = build(cfg, case)
+        cwd = put_in(cfg, case) if cfg["world"].get("kept") else build(cfg, case)
         mem, command, env = set_up(cfg, case, arm, home, cwd, marks)
         if mem:
             try:
@@ -216,9 +231,16 @@ def run_one(cfg, case, arm, attempt=1, place=None, planned=()):
                 row["memory_failed"] = str(e)[:300]  # its user would have gone on without it: so does this session
         sid = command[2]
         transcript = lambda: next((os.path.join(d, sid + ".jsonl") for d, _, fs in os.walk(home + "/.claude/projects") if sid + ".jsonl" in fs), None)
-        t, over = Terminal(command, cwd, env), False
+        t, over = opened(cfg, lambda: Terminal(command, cwd, env)), False
         try:
             turn(cfg, t, marks, case["prompt"], transcript, row)
+            if case.get("questions"):  # the first message is over: what it took is booked apart, then the operator writes again
+                shutil.copy(transcript(), home + "/first.jsonl")
+                second = {}
+                try:
+                    turn(cfg, t, marks, case["questions"], transcript, second, second=True)
+                finally:
+                    row["second_seconds"], row["_sent"] = second.get("seconds"), second.get("_sent", row["_sent"])
         except LimitReached as e:
             row["limit"], row["void"], over = str(e), "the usage limit was reached", True
         except Ended as e:
@@ -232,13 +254,21 @@ def run_one(cfg, case, arm, attempt=1, place=None, planned=()):
         row["refused_calls"], row["memory_seconds"] = sum(c["when"] == "refused" for c in calls), waits(calls, prefixes(mem), time.time())[0]
         path = transcript()
         if path:
-            r = read(path, prefixes(mem) if arm.get("tools") else (), cfg["claude"]["tools"] + OWN_TOOLS, mem.plugin_names() if mem else (), mem.folder(cwd) if mem and mem.m.get("save_file") else "")
+            seen = lambda p: read(p, prefixes(mem) if arm.get("tools") else (), cfg["claude"]["tools"] + OWN_TOOLS, mem.plugin_names() if mem else (), mem.folder(cwd) if mem and mem.m.get("save_file") else "")
+            first = home + "/first.jsonl"
+            r = seen(first if os.path.exists(first) else path)
             private = r.pop("private")
+            if os.path.exists(first):  # the numbers of the first message stay what they were in the first test; those of both stand beside them
+                both = seen(path)
+                row["both"] = {k: both[k] for k in ("once", "processed", "usd", "calls", "memory_calls", "requests", "handed_chars", "looked_chars")}
+                private["answers"] = both["private"]["reply"] if row.get("second_seconds") else ""
+                private.update({k: both["private"][k] for k in ("handed", "looked", "names")})
+                r["unread_hooks"], r["own_hooks_failed"] = both["unread_hooks"], both["own_hooks_failed"]
             row.update(r)
             given = private["handed"] + "\n" + private["looked"]
             stamped = replay_dates(given, state_of(cfg, arm["memory"]).get("began", today) if mem else today, today, planned)
-            row.update(later_dates=later_dates(given, case["ts"][:10]), replay_dates=stamped, wrong_clock=stamped > 0,
-                       real_paths=outside(given_first := private.pop("before"), cfg["out"], [a for a, _ in cfg["world"]["move"]]))
+            row.update(later_dates=later_dates(given, day_of(case["ts"])), replay_dates=stamped, wrong_clock=stamped > 0,
+                       real_paths=outside(given_first := private.pop("before"), [cfg["out"], cfg["world"]["root"], homes(cfg)], [a for a, _ in cfg["world"]["move"]]))
             row["instructions_missing"] = untold(home + "/.claude/CLAUDE.md", given_first)
             write(kept + ".json", json.dumps({**private, "case": case["case"], "arm": arm["name"]}, ensure_ascii=False))
             shutil.copy(path, kept + ".jsonl")
@@ -301,6 +331,8 @@ def wrong(cfg, arm, mem, row):
         return "a hook handed something over in a form this harness does not read, so it would count as silent"
     if row["real_paths"]:
         return "a real path of the owner's machine reached the agent"
+    if cfg["world"].get("kept") and row.get("second_seconds") is None and row.get("asked") and not row["memory_failed"]:
+        return "the second message was not answered"
     if not arm.get("memory") and row["handed_chars"]:
         return "something was handed to the agent with no memory installed"
     return None

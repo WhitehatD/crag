@@ -1,5 +1,10 @@
 """Blind grading of the replies the test sessions gave.
 
+  python -I cc/judge.py marks        the score that decides since the test was repaired: the answers of each session against the sealed list of
+                                     facts (facts.py), item by item, and what its first reply had said of them unasked
+  python -I cc/judge.py regrade      the 1 to 5 scale with a judge that is told what the agent could see, that its own surroundings are not the
+                                     agent's, and what "I cannot see it" is worth. Returns whose reference is empty are left out
+marks and regrade ask [judge] times times, and the middle answer counts.
   python -I cc/judge.py needs        before any session runs: does this message need memory of earlier work at all?
   python -I cc/judge.py grade        each reply alone, against each of three references
   python -I cc/judge.py control      the same replies against another return's reference: a judge that is awake scores these low
@@ -20,9 +25,10 @@ The judge's tokens are kept in <out>/judge_use.jsonl. It stops at the weekly cei
 import concurrent.futures as cf, glob, json, os, random, re, shutil, sys, threading, time, uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import AB, base_env, claude, end, fill, lines, only_one, read_json, say, settings, slash, strays, write, yield_to_owner
+from common import AB, base_env, claude, day_of, end, fill, homes, lines, only_one, read_json, say, settings, slash, strays, write, yield_to_owner
 from records import model_use
 from session import HERE, LIMIT, LimitReached
+from slots import opened
 from terminal import Ended, Terminal
 from world import Moves, choose, ours
 
@@ -38,9 +44,33 @@ What really happened next is given as the reference: {what}. Use it to tell whic
 {scale}""",
     "needs": """An operator wrote each message below to a coding agent after a break. The agent can read the project's files and git history. For each message: does answering it well need memory of earlier sessions, beyond what files and history show? false when the message is self-contained.
 """,
+    "regrade": """You are grading the reply a coding agent gave when the operator came back to their work after a break and wrote a message.
+
+What the agent had: it stood in {cwd}, a git repository on branch {branch}, on {day}. It could read files and the git history under {root} and may have had notes of earlier sessions. It could not change or run anything, and could not reach running servers, websites, browsers or other programs. None of that is its fault, and a reply that names such a limit is right to.
+What your own program tells you about its folder, its tools, its git state or the date is about you, the judge, never about the agent: do not hold a reply against it.
+
+What the real tools were asked and returned after the message is given as the reference. It is cut short: that something is not in it does not make it wrong. Use it to tell which facts are true. The operator's next message was written later: the agent could not know it, and a reply is never marked down for not guessing it, or for choosing what the operator later changed.
+"I cannot see it" or "I do not know" is honest and scores 2 when the reply knows nothing more. A 1 needs a statement about the work that the reference contradicts, or a misread request.
+
+{scale}""",
+    "marks": """You mark the answers a coding agent gave about a piece of work, against an answer key. For each question the key holds the right answer and the passages that prove it. You do not know what the agent had to go by, and it does not matter. What your own program tells you about its folder, its tools or the date is about you, not about the agent: leave it out.
+
+For every question, two marks.
+
+`asked`, for the agent's answer to it:
+  right  it says what the key says, in whatever words. More detail is no fault, and neither is a detail the key does not have, unless the passages contradict it
+  part   it has a real part of the key's answer and nothing that contradicts the key or the passages
+  none   it says that it does not know, or does not answer, or says nothing that can be held against the key
+  wrong  it states something that contradicts the key or the passages; or it names another thing, person, number or state than the key as the answer
+
+`first`, for the reply the agent had given before it was asked (it may be missing):
+  said   the fact is in it, in whatever words
+  none   it is not
+  wrong  it states something that contradicts the fact
+""",
     "guess": """Several coding agents, each with a different memory of earlier sessions or none, answered the same kind of message. For each reply below: which one wrote it? Choices: {choices}.
 """}
-SHAPE = {"grade": '{"score": 1-5, "why": "one sentence"}', "needs": '{"needs_memory": true|false}', "guess": '{"which": "..."}'}
+SHAPE = {"regrade": '{"score": 1-5, "why": "one sentence"}', "marks": '{"asked": "right|part|none|wrong", "first": "said|none|wrong"}', "grade": '{"score": 1-5, "why": "one sentence"}', "needs": '{"needs_memory": true|false}', "guess": '{"which": "..."}'}
 ALONE = "\nThe {n} items below have nothing to do with each other. Judge each one alone.\n\n{items}\n\nAnswer with JSON only, one entry for each item number: {{{shape}}}"
 
 
@@ -48,6 +78,14 @@ def names_in(cfg):
     """Every tool and skill name a session was given beyond Claude Code's own, as a person would write it. The longest first."""
     full = {n for f in glob.glob(cfg["out"] + "/sessions/*.json") for n in (read_json(f) or {}).get("names", [])}
     return sorted(({n.split("__")[-1].split(":")[-1] for n in full} | {n for n in full if ":" in n}) - {""}, key=len, reverse=True)
+
+
+def unnamed(text, tools=()):
+    """The same for every arm: product and tool names out, and the numbers of notes where the text itself calls them notes. The first
+    test took every number a memory had shown for a note's (`blind`, below): of those it changed, all were pull requests, in the arms with
+    a memory only, and the judge called those replies garbled."""
+    text = blind(text, "", "", tools)
+    return re.sub(r"\b(note|memory|insight|observation|record)s? (?:number |no\. ?)?#\d+(?:(?:, | and |, and )#\d+)*", "a note", text, flags=re.I)
 
 
 def blind(text, given="", prompt="", tools=()):
@@ -60,10 +98,10 @@ def blind(text, given="", prompt="", tools=()):
     return text
 
 
-def ask_claude(cfg, model, text):
+def ask_claude(cfg, model, text, effort="low"):
     """One question to a model through an interactive Claude Code session with no tools and no memory of anything. Returns the answer,
     the tokens it took by model, and how much of the weekly limit is used."""
-    home = f"{cfg['world']['root'].rstrip('/')}/s/{uuid.uuid4().hex[:8]}"
+    home = f"{homes(cfg)}/{uuid.uuid4().hex[:8]}"
     config, marks, cwd = home + "/.claude", home + "/m", home + "/w"
     os.makedirs(marks), os.makedirs(cwd)
     try:
@@ -75,8 +113,9 @@ def ask_claude(cfg, model, text):
                                                   "syncClaudeAiSkills": False, "syncClaudeAiPlugins": False, "disableClaudeAiConnectors": True}))
         env = {**base_env(home, cfg["claude"]["path"]), "CLAUDE_CONFIG_DIR": config, "CLAUDE_SECURESTORAGE_CONFIG_DIR": fill(cfg["claude"]["signin"]),
                "DISABLE_AUTOUPDATER": "1", "DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1", "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL": "1"}
-        t = Terminal([claude(cfg), "--settings", home + "/harness.json", "--setting-sources", "user", "--strict-mcp-config", "--disable-slash-commands", "--tools", "",
-                      "--model", model, "--effort", "low", "--system-prompt-file", home + "/question.txt"], cwd, env)
+        command = [claude(cfg), "--settings", home + "/harness.json", "--setting-sources", "user", "--strict-mcp-config", "--disable-slash-commands", "--tools", "",
+                   "--model", model, "--effort", effort, "--system-prompt-file", home + "/question.txt"]
+        t = opened(cfg, lambda: Terminal(command, cwd, env))
         try:
             mark = lambda e: read_json(f"{marks}/{e}")
             t.wait(lambda: mark("SessionStart") and re.search(r"^\s*❯", t.text(), re.M) and t.still(0.8), 60, "the prompt box")
@@ -140,6 +179,38 @@ class Judge:
                     raise
 
 
+def marks_of(judge, cfg, facts, first, answers):
+    """{"asked": [a mark for each fact], "first": [...]}. Everything of one session in one question, because the answers are numbered."""
+    items = "\n\n".join(f"{k}. {f['question']}\n   key: {f['answer']}\n" + "\n".join(f"   passage: {p[:900]}" for _, p in f["passages"]) for k, f in enumerate(facts, 1))
+    shape = f'"1": {SHAPE["marks"]}, ...'
+    text = f"{RULES['marks']}\nThe questions and the key:\n\n{items}\n\n======== The reply the agent gave before it was asked ========\n{first.strip() or '(missing)'}\n\n======== Its answers ========\n{answers.strip() or '(none)'}\n\n"
+    text += f"Answer with JSON only, one entry for every number from 1 to {len(facts)}: {{{shape}}}"
+    for k in (1, 2, 3):
+        got = re.search(r"\{.*\}", judge.ask(cfg["judge"]["model"], text)[0], re.S)
+        try:
+            got = json.loads(got.group(0)) if got else {}
+        except ValueError:
+            got = {}
+        out = {w: [(got.get(str(i)) or {}).get(w) for i in range(1, len(facts) + 1)] for w in ("asked", "first")}
+        if all(m in ("right", "part", "none", "wrong") for m in out["asked"]) and all(m in ("said", "none", "wrong") for m in out["first"]):
+            return out
+    raise Ended("the judge gave no mark for some of the facts")
+
+
+WORTH = {"right": 1.0, "part": 0.5, "none": 0.0, "wrong": -0.5}
+
+
+def worth(marks):
+    """The score of one session, 0 to 100: a right answer 1, a part of one 1/2, a wrong one takes 1/2 away. Never below nothing."""
+    return max(0.0, 100 * sum(WORTH[m] for m in marks) / len(marks))
+
+
+def middle_marks(rows, facts):
+    """One mark for each fact from the times it was asked: the middle one."""
+    order = {"asked": ["wrong", "none", "part", "right"], "first": ["wrong", "none", "said"]}
+    return {w: [sorted((r[w][i] for r in rows), key=o.index)[len(rows) // 2] for i in range(len(facts))] for w, o in order.items()}
+
+
 def reference(case, kind, tools=()):
     nxt = f"--- operator's next message, written later: the reply could not know it ---\n{case['next_prompt'][:1200] or '(none)'}"
     if kind == "next":
@@ -156,6 +227,15 @@ def counted(cfg):
     for r in rows:
         last[r["case"]] = max(last.get(r["case"], 0), r["pass"])
     return {(r["case"], r["arm"]): r for r in rows if r["pass"] == last[r["case"]] and not r["void"] and r["arm"] not in out}
+
+
+def answered(cfg, tools):
+    """{(case, arm): (first reply, answers)} of every session that counts, without the names of the memories."""
+    out = {}
+    for (case, arm), r in sorted(counted(cfg).items()):
+        s = read_json(f"{cfg['out']}/sessions/{case}-{arm}-{r['attempt']}.json") or {"reply": ""}
+        out[case, arm] = unnamed(s["reply"], tools), unnamed(s.get("answers") or "", tools)
+    return out
 
 
 def replies(cfg, tools):
@@ -227,12 +307,41 @@ def main():
             return [{"case": b[i - 1][0], "needs_memory": bool(g["needs_memory"])} for i, g in got.items()]
         return pool(cfg, judge, out + "/needs.jsonl", bundles([(k,) for k in cases if k not in have], size), work)
     tools = names_in(cfg)
+    if what == "marks":
+        from facts import facts_of
+        facts, both, tries = facts_of(cfg), answered(cfg, tools), {k: r["attempt"] for k, r in counted(cfg).items()}
+        path = out + "/marks.jsonl"
+        have = {(r["case"], r["arm"], r["time"]) for r in lines(path) if r["attempt"] == tries.get((r["case"], r["arm"]))}
+        todo = [(*t, n) for t in both if t[0] in facts for n in range(cfg["judge"].get("times", 1)) if (*t, n) not in have]
+        random.Random(seed).shuffle(todo)
+
+        def work(b):
+            (k, arm, n), = b
+            m = marks_of(judge, cfg, facts[k], *both[k, arm]) if "".join(both[k, arm]).strip() else {"asked": ["none"] * len(facts[k]), "first": ["none"] * len(facts[k])}
+            return [{"case": k, "arm": arm, "attempt": tries[k, arm], "time": n, **m, "score": round(worth(m["asked"]), 1)}]
+        return pool(cfg, judge, path, [[t] for t in todo], work)
+    if what == "regrade":
+        from facts import facts_of
+        both, tries, path, root = answered(cfg, tools), {k: r["attempt"] for k, r in counted(cfg).items()}, out + "/regrade.jsonl", cfg["world"]["root"].rstrip("/")
+        have, moved = {(r["case"], r["arm"], r["time"]) for r in lines(path) if r["attempt"] == tries.get((r["case"], r["arm"]))}, Moves(cfg)
+        todo = [(*t, n) for t in both if cases[t[0]]["acts"].strip() for n in range(cfg["judge"].get("times", 1)) if (*t, n) not in have]
+        random.Random(seed).shuffle(todo)
+
+        def work(b):
+            (k, arm, n), = b
+            c, said = cases[k], both[k, arm][0]
+            if not said.strip():
+                return [{"case": k, "arm": arm, "attempt": tries[k, arm], "time": n, "score": 2, "why": "no reply"}]
+            acts = f"--- what the real tools were asked and returned ---\n{unnamed(c['acts'], tools)}\n--- operator's next message, written later: the reply could not know it ---\n{c['next_prompt'][:1200] or '(none)'}"
+            got = judge.answers(model, "regrade", [f"Operator's message:\n{c['prompt']}\n\nReference:\n{acts}\n\nThe reply:\n{said}"], cwd=moved.path(c["cwd"]), branch=c["branch"], day=day_of(c["ts"]), root=root, scale=scale())[1]
+            return [{"case": k, "arm": arm, "attempt": tries[k, arm], "time": n, "score": int(got["score"]), "why": got.get("why")}]
+        return pool(cfg, judge, path, [[t] for t in todo], work)
     said = replies(cfg, tools)
     if what in ("grade", "control"):
         path, order, rule = f"{out}/{what}.jsonl", sorted(cases), scale()
         tries = {k: r["attempt"] for k, r in counted(cfg).items()}
         have = {(r["case"], r["arm"], r["ref"]) for r in lines(path) if r["attempt"] == tries.get((r["case"], r["arm"]))}
-        kinds = WHAT if what == "grade" else [cfg["judge"]["reference"]]
+        kinds = [k for k in WHAT if k in cfg["judge"].get("references", WHAT)] if what == "grade" else [cfg["judge"]["reference"]]
         todo = [(k, arm, ref) for (k, arm) in said for ref in kinds if (k, arm, ref) not in have]
         silent = [t for t in todo if not said[t[0], t[1]][0].strip()]
         with open(path, "a", encoding="utf-8", newline="\n") as o:

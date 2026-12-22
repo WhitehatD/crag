@@ -18,12 +18,33 @@ ceiling and at a usage limit: arms not yet started are not started. The owner's 
 import argparse, concurrent.futures as cf, glob, hashlib, json, os, random, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import HERE, claude, digest, lines, only_one, read_json, say, settings, strays, user_path, write, yield_to_owner
+from common import HERE, claude, digest, homes, lines, only_one, read_json, say, settings, strays, user_path, write, yield_to_owner
 from intake import state_of, store_at
 from memories import Memory, proven, table_of
 from records import days
 from session import run_one
 from world import build, choose, leaks
+
+
+def with_facts(cfg, returns):
+    """The returns of the repaired test: those with a sealed list of facts (facts.py), each with what its sessions are told, asked, and, in one
+    arm, handed outright."""
+    if not cfg["world"].get("kept"):
+        return returns
+    from facts import asked, facts_of, sources_text
+    from rebuilt import notice
+    facts = facts_of(cfg)
+    if not facts:
+        sys.exit("no sealed facts yet: python -I cc/facts.py past, make, check, weigh, seal")
+    return [{**c, "notice": notice(cfg, c), "questions": asked(facts[c["case"]]), "sources": sources_text(facts[c["case"]])} for c in returns if c["case"] in facts]
+
+
+def lay_out(cfg, case):
+    """The world of this return in the stand-in root."""
+    if cfg.get("world", {}).get("kept"):
+        from rebuilt import put_in
+        return put_in(cfg, case)
+    return build(cfg, case)
 
 
 def owner(cfg):
@@ -47,16 +68,19 @@ def traces(place):
     return [f for i in ids for f in glob.glob(os.path.expanduser(f"~/.claude/projects/*/{i}*"))]
 
 
+AFTER = ("report.py", "dry.py")  # they read what the sessions left, or test the harness: neither can change a session or a mark
+
+
 def seal_of(cfg, returns, arms):
     """Everything that must stay the same from the first session to the last. A copy: main() adds what it learns to the settings later (the
     version, the skills), and a seal that changed with them would never be recognised again."""
     exe = claude(cfg)
     kept = {k: v for k, v in cfg["run"].items() if k not in ("sessions", "cores", "week_ceiling")}
-    code = hashlib.sha256("".join(digest(p) for p in sorted(glob.glob(HERE + "/*.py")) + [HERE + "/../adapters/fake_now.mjs"]).encode()).hexdigest()[:16]
+    code = hashlib.sha256("".join(digest(p) for p in sorted(glob.glob(HERE + "/*.py")) + [HERE + "/../adapters/fake_now.mjs"] if os.path.basename(p) not in AFTER).encode()).hexdigest()[:16]
     mine = sorted({a["memory"] for a in arms if a.get("memory")})
     seal = {"claude": digest(exe), "harness": code, "commit": subprocess.run(["git", "-C", HERE, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
             "history": digest(cfg["data"] + "/events.jsonl"), "settings": {"run": kept, "world": cfg["world"], "claude": cfg["claude"], "judge": cfg["judge"]}, "returns": [c["case"] for c in returns],
-            "arms": arms, "memories": {m: {"settings": cfg["memory"][m], "table": table_of(cfg, m), "versions": (read_json(Memory(cfg, m).home + "/installed.json") or {}).get("versions")} for m in mine}}
+            "arms": arms, "facts": digest(f) if os.path.exists(f := cfg.get("out", "") + "/facts.json") else None, "memories": {m: {"settings": cfg["memory"][m], "table": table_of(cfg, m), "versions": (read_json(Memory(cfg, m).home + "/installed.json") or {}).get("versions")} for m in mine}}
     return json.loads(json.dumps(seal))
 
 
@@ -158,7 +182,7 @@ def sessions(cfg, returns, arms, place, seal, planned):
         if stop or (k and all(finished(rs) for rs in have.values())):
             continue
         random.Random(f"{run['seed']}-{case['case']}").shuffle(now)
-        build(cfg, case)
+        lay_out(cfg, case)
         with cf.ThreadPoolExecutor(max(1, min(run["sessions"], 3))) as ex:
             for f in [ex.submit(one, case, a, k + 1, 2) for a in now]:
                 f.result()
@@ -195,7 +219,7 @@ def main():
     ap.add_argument("--returns", type=int, default=0)
     a = ap.parse_args()
     cfg = settings()
-    every = choose(cfg)
+    every = with_facts(cfg, choose(cfg))
     every = every[:a.returns] if a.returns else every
     returns = every[:1] if a.shakedown else every
     arms = [x for x in cfg["arm"] if not a.arms or x["name"] in a.arms.split(",")]
@@ -225,7 +249,10 @@ def main():
     cfg["claude"]["version"] = subprocess.run([claude(cfg), "--version"], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.split(" ")[0].strip()
     before, signed = owner(cfg), signed_in_at()
     stop = sessions(cfg, returns, arms, place, name_of(seal), named_before(cfg, returns))
-    after, left = owner(cfg), strays(cfg["world"]["root"].rstrip("/") + "/s")
+    if cfg["world"].get("kept") and not stop:
+        from rebuilt import put_back
+        put_back(cfg)
+    after, left = owner(cfg), strays(homes(cfg))
     say("stopped: " + stop if stop else "done")
     say("the owner's own setup:", "unchanged" if after == before else f"CHANGED {[k for k in after if after[k] != before.get(k)]}", "| his sign-in file:",
         "not written" if signed_in_at() == signed else "refreshed during the run, by a test session or one of his own", "| test sessions in his folder:", traces(place) or "none",

@@ -39,6 +39,11 @@ def slash(p):
     return p.replace("\\", "/")
 
 
+def homes(cfg):
+    """Where the private folders of the sessions are: beside the stand-in root, not in it, or one session could look into another's memory."""
+    return cfg["world"].get("homes", "").rstrip("/") or cfg["world"]["root"].rstrip("/") + "/s"
+
+
 def fill(x, **kw):
     """{name} in every string of x, and ~ at a string's start."""
     if isinstance(x, dict):
@@ -91,6 +96,11 @@ def lines(path):
 
 def epoch(ts):
     return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+
+
+def day_of(ts):
+    """The day it was where the work was done, by this machine's own zone: just after midnight, the day in UTC is still the one before."""
+    return datetime.fromtimestamp(epoch(ts)).date().isoformat()
 
 
 @functools.cache  # asked for at every hook run: without this, each one would start a git as well

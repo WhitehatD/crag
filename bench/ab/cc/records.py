@@ -178,7 +178,9 @@ def replay_dates(text, began, today, planned=()):
 
 
 def outside(text, out, real=()):
-    """Real drive or home paths in what the agent was given, other than the harness's own folder. `real`: the roots the path change moves."""
-    text = re.sub(r"\\{1,4}", "/", text).lower().replace(out.lower(), "")
+    """Real drive or home paths in what the agent was given, other than the harness's own folders (`out`). `real`: the roots the path change moves."""
+    text = re.sub(r"\\{1,4}", "/", text).lower()
+    for own in sorted([out] if isinstance(out, str) else out, key=len, reverse=True):
+        text = text.replace(slash(own).rstrip("/").lower(), "")
     roots = {slash(os.path.expanduser(r)).rstrip("/").lower() for r in ("~", *real)}
     return sum(len(re.findall(r"(?<![a-z0-9])" + re.escape(r) + r"(?=/)", text)) for r in roots)

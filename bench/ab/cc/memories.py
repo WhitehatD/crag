@@ -16,7 +16,7 @@ import fnmatch, hashlib, json, os, re, shlex, shutil, sqlite3, subprocess, sys, 
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import AB, WINDOWS, base_env, claude, clear, digest, end, epoch, fill, free_port, http, lines, only_one, read_json, say, settings, slash, strays, tree, user_path, write, yield_to_owner
+from common import AB, WINDOWS, base_env, claude, clear, digest, end, epoch, fill, free_port, homes, http, lines, only_one, read_json, say, settings, slash, strays, tree, user_path, write, yield_to_owner
 from records import answers_json, days
 
 SHIM = slash(os.path.join(AB, "adapters", "fake_now.mjs"))
@@ -358,11 +358,23 @@ class Memory:
             self.clients[cwd].session = self.session
         return self.clients[cwd]
 
-    def save(self, note, cwd):
-        """A note an agent chose to keep, through this memory's own way of writing one. Raises when it was not kept."""
+    def save_call(self, note, cwd):
+        """(the name Claude Code gives its own save tool, the arguments) of this note, or None when it is not written through a tool."""
+        how = self.m.get("save")
+        return (f"mcp__{self.m['servers'][0]}__{how['tool']}", self.save_args(note, cwd)) if how and self.m.get("servers") else None
+
+    def save_args(self, note, cwd):
+        words = self.save_words(note, cwd)
+        return {k: v for k, t in self.m["save"]["args"].items() if (v := _put(t, words)) not in ("", [], None)}
+
+    def save_words(self, note, cwd):
         files = note.get("files") or []
-        words = {**note, "project": project_of(cwd), "cwd": cwd, "slug": re.sub(r"[^\w.-]+", "-", note.get("subject", "")).strip("-") or "note",
-                 "full": note.get("text", "") + ("\n\nFiles: " + ", ".join(map(str, files)) if files else "")}  # for a memory with no field for files
+        return {**note, "project": project_of(cwd), "cwd": cwd, "slug": re.sub(r"[^\w.-]+", "-", note.get("subject", "")).strip("-") or "note",
+                "full": note.get("text", "") + ("\n\nFiles: " + ", ".join(map(str, files)) if files else "")}  # for a memory with no field for files
+
+    def save(self, note, cwd):
+        """A note an agent chose to keep, through this memory's own way of writing one. Raises when it was not kept. Returns what its tool answered."""
+        words = self.save_words(note, cwd)
         if self.m.get("save_file"):
             return self.save_file({k: v for k, v in words.items() if k != "at"}, cwd)
         if self.m.get("save_http"):
@@ -374,10 +386,11 @@ class Memory:
         how = self.m.get("save")
         if not how:
             raise ValueError(f"bench.toml: {self.name} has no `save` or `save_http`, so it would get none of the saved notes")
-        said = self.client(cwd).tool(how["tool"], {k: v for k, t in how["args"].items() if (v := _put(t, words)) not in ("", [], None)})
+        said = self.client(cwd).tool(how["tool"], self.save_args(note, cwd))
         m = re.search(how.get("id") or "$^", said)
         if m and note.get("old_id"):
             self.ids[note["old_id"]] = int(m.group(1))
+        return said
 
     def folder(self, cwd):
         """Where Claude Code's own memory keeps the notes of this project: one folder for each repository."""
@@ -580,7 +593,7 @@ def prove(cfg, name, at):
     """One invented session at the time `at`, in a throwaway copy. Every check must be True; anything else is the reason it is not."""
     word, home = "quillwort", f"{cfg['out']}/memories/{name}-proof"
     if cfg["memory"][name].get("save_file"):  # it is proved by a session of Claude Code, which reads the instructions of every folder above it
-        home = f"{cfg['world']['root'].rstrip('/')}/s/{name}-proof"
+        home = f"{homes(cfg)}/{name}-proof"
         if not os.path.isdir(cfg["world"]["root"]):
             sys.exit(f"the stand-in root {cfg['world']['root']} is missing")
     path, today = user_path(), {time.strftime("%Y-%m-%d"), datetime.now(timezone.utc).date().isoformat()}

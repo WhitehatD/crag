@@ -48,12 +48,29 @@ class Transcript:
     def path(self, e):
         return self.known.setdefault(e["session"], f"{self.root}/{re.sub(r'[^A-Za-z0-9]', '-', e['cwd'])}/{e['session']}.jsonl")
 
+    def line(self, e, role, content):
+        return json.dumps({"type": role, "timestamp": e["ts"], "sessionId": e["session"], "cwd": e["cwd"], "uuid": f"{e['i']}-{role}", "isSidechain": False,
+                           "message": {"role": role, "content": content}}, ensure_ascii=False) + "\n"
+
+    def said(self, e):
+        """The lines of one event, as they stand in the file once it is over."""
+        if e["kind"] == "prompt":
+            return [self.line(e, "user", e["text"])]
+        if e["kind"] == "reply":
+            return [self.line(e, "assistant", [{"type": "text", "text": e["text"]}])]
+        try:
+            given = json.loads(e["input"])
+        except ValueError:
+            given = e["input"]
+        i = f"toolu_{e['i']}"
+        return [self.line(e, "assistant", [{"type": "tool_use", "id": i, "name": e["tool"], "input": given if isinstance(given, dict) else {"input": given}}]),
+                self.line(e, "user", [{"type": "tool_result", "tool_use_id": i, "content": e["output"]}])]
+
     def add(self, e, role, content):
         p = self.path(e)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "a", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps({"type": role, "timestamp": e["ts"], "sessionId": e["session"], "cwd": e["cwd"], "uuid": f"{e['i']}-{role}", "isSidechain": False,
-                                "message": {"role": role, "content": content}}, ensure_ascii=False) + "\n")
+            f.write(self.line(e, role, content))
 
 
 def note_of(e, given):
@@ -94,7 +111,7 @@ def play(mem, book, e, started, count):
         except ValueError:
             given = e["input"]
         if e["tool"].startswith("mcp__crag__"):
-            return own_call(mem, e, given, count)
+            return own_call(mem, e, given, count, lambda event, **k: fire(event, {**base, **k}, k["tool_name"]))
         call = {"tool_name": e["tool"], "tool_input": given if isinstance(given, dict) else {"input": given}, "tool_use_id": f"toolu_{e['i']}"}
         fire("PreToolUse", {**base, **call}, e["tool"])
         book.add(e, "assistant", [{"type": "tool_use", "id": call["tool_use_id"], "name": e["tool"], "input": call["tool_input"]}])
@@ -102,8 +119,9 @@ def play(mem, book, e, started, count):
         fire("PostToolUse", {**base, **call, "tool_response": e["output"]}, e["tool"])
 
 
-def own_call(mem, e, given, count):
-    """A call to crag's own tools: a saved note goes to this memory in its own way, everything else is left out."""
+def own_call(mem, e, given, count, fire=None):
+    """A call to crag's own tools: a saved note goes to this memory in its own way, everything else is left out. Claude Code runs the hooks
+    around a save as around any other tool call, and a memory may learn from them (which files a note is about): so does this."""
     if e["tool"] == "mcp__crag__retire":
         count["withdrawals not taken"] += 1  # no memory here has a call for it, and today's crag has none either
     if e["tool"] != "mcp__crag__save":
@@ -120,8 +138,14 @@ def own_call(mem, e, given, count):
         if "link" in note:
             count["links not taken"] += not (refs and note["link"] in mem.ids and mem.link(mem.ids[note["link"]], refs, e["cwd"]))
         else:
-            mem.save({**note, "refs": refs}, e["cwd"])
+            call = mem.save_call({**note, "refs": refs}, e["cwd"]) if fire else None
+            call = call and {"tool_name": call[0], "tool_input": call[1], "tool_use_id": f"toolu_{e['i']}"}
+            if call:
+                fire("PreToolUse", **call)
+            said = mem.save({**note, "refs": refs}, e["cwd"])
             count["notes"] += 1
+            if call:
+                fire("PostToolUse", **call, tool_response=[{"type": "text", "text": said or ""}])
     except Exception as x:  # whatever it was, this memory does not have the note; `broken` stops the intake when it is not a single case
         count["notes refused"] += 1
         say(f"{mem.name}: a note was refused: {type(x).__name__} {str(x)[:160]}")
