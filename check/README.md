@@ -20,27 +20,58 @@ crag can tell an agent to ask you. It cannot stop one. The pull request is where
 and there the check says who wants to be asked and what about. It never says that the
 change is wrong.
 
+## Share your notes first
+
+A pull request can only wait for a note your team shares. On the machine that has your
+notes, in your copy of the repository, run
+
+```
+crag core new acme/backend
+crag core share acme/backend
+crag core use acme/backend
+crag core invite acme/backend --label "Josh Miller"
+```
+
+`share` puts the core on crag.sh, sealed, once you are signed in with `crag login`. With
+`--server` it goes to a server of your own. `use` has this repository save there from now
+on, and writes `.crag/core` for you to commit. `invite` prints one line for one person, who
+types `crag core join` and that line. The name after `--label` is what agents call that
+person. Whoever made the core is called after their computer.
+
+A note you saved before that is only on your computer, and so is a mark on it. `crag
+ask-first` says so, and `crag core move acme/backend 12` puts note 12 in the core.
+
 ## Mark a decision
 
 - **Say it to your agent.** "Prices include tax. Ask me first before anyone changes this."
-  The agent saves it and marks it. For a note that is there already, tell it which one.
+  The agent saves it and marks it. For a note that is there already, name it. "Ask me first
+  about #12."
 - **Or type it.** `crag ask-first 12` marks note 12, after you typed yes. `crag ask-first`
   alone lists what you marked.
-- **Take it back** the same two ways. "Stop asking me first about this." or
-  `crag ask-first --stop 12`.
+- **Take it back** the same two ways, with words of its own. "Stop asking me first about
+  #12." or `crag ask-first --stop 12`.
 
-An agent cannot mark anything by itself. One of the last two messages you typed has to say
-it. In Claude Code, Codex, Qwen Code and OpenCode crag can see who typed a message. In the
-other tools it cannot, so there the agent asks, and you say yes with `crag ask-first`.
+An agent cannot mark anything without you. One of the last two messages you typed has to
+say "ask me first". To end it, one has to say "stop asking me first". A sentence is good for
+one note, or for the notes it names by number. "Don't ask me first" marks nothing.
+
+crag looks in the session the agent works in. When no hook of the tool says which session
+that is, it looks at what you typed in that tool in the last day.
+
+In Claude Code, Codex, Qwen Code and OpenCode crag can see who typed a message. In the other
+tools it cannot, so there the agent asks, and you say yes with `crag ask-first`.
 
 The mark stays when somebody saves a newer note about the same thing. Whoever changes the
 decision still has to ask you, and you see both notes. When you mark your own newer note,
 that one counts from then on.
 
+It also stays when somebody else deletes the note. Its words are gone then, but a pull
+request that changes its files still waits for you. `crag ask-first` lists it, and you can
+end it there. When you delete the note yourself, that ends it.
+
 ## Turn on the check
 
-You need a [shared core](https://crag.sh/docs/teams). In your copy of the repository,
-on a machine that has the core, run
+In your copy of the repository, on a machine that has the shared core, run
 
 ```
 crag check setup --core acme/backend
@@ -87,6 +118,10 @@ as it is. Run it again when somebody joins, and it shows the part to add for the
    A guess counts for nothing. Anybody on GitHub could have that name, and would answer
    for her.
 
+   Say "ask me first" about `.crag/check.toml` and `.github/workflows/crag.yml` as well.
+   Whoever changes those can change who answers for you. A pull request that edits
+   `.crag/check.toml` or `.crag/core` always gets a comment that says so.
+
    Then merge the files into your default branch. Without crag at hand, copy
    [`crag-asks.yml`](workflows/crag-asks.yml) and [`crag.yml`](workflows/crag.yml) to
    `.github/workflows/`.
@@ -99,6 +134,9 @@ as it is. Run it again when somebody joins, and it shows the part to add for the
    somebody has to be asked. The merge button waits for it once you require it, in the rules
    for your default branch. `crag check setup` prints the command. An administrator can
    still merge by changing the rule.
+
+Then try it. Mark a note, and have somebody else open a pull request that changes a file it
+is about. One you open yourself passes at once, because GitHub lets nobody approve their own.
 
 ## What counts as an answer
 
@@ -118,7 +156,8 @@ An approval counts only from somebody who may write in the repository. In a priv
 is enough that they can see it.
 
 A pull request you opened does not wait for you, also when your agent opened it in your
-name.
+name. That is so for everything in it, also for commits somebody else pushed to your branch.
+The check and the comment name whoever GitHub knows those to be by.
 
 ## Read everything that was decided
 
@@ -138,12 +177,21 @@ where it is written. Whoever you give it to can read everything in it.
 
 - **The person is away.** Nobody else is asked unless `.crag/check.toml` names somebody
   under `stand_in`.
-- **The person has left the core.** Whoever stands in is asked. Without one nobody is, the
-  check is green, and the comment says so.
+- **The person's seat in the core has ended.** Whoever stands in is asked. Without one
+  nobody is, the check is green, and the comment says so. When the person only has another
+  computer now, add its name to their `writers` in `.crag/check.toml`. Then it waits for them
+  as before.
+- **Somebody marked too much.** Only they can take it back. `.crag/check.toml` can name
+  somebody who may answer in their place, and an owner of the core can end their seat.
 - **crag does not know who somebody is on GitHub.** The line beside the check says it. Add
   them to `.crag/check.toml`.
 - **Another pull request has the same commit.** The two share one status, and it is the
   worse one. Close the other one, or add a commit to yours.
+- **It says "before this goes into main" and is not green.** The pull request goes into a
+  branch that takes everything, and passes there. What that branch has already changes
+  something in `main` that somebody wants to be asked about. GitHub keeps one answer for a
+  commit, so a green one here would be green there too. It turns green once `main` has the
+  rest. For a branch that requires this check itself, crag looks no further.
 - **crag could not look.** The red line then leads to the reason. A required check stops
   every merge while the server of your core is away. A pull request that has passed stays
   green.
@@ -190,8 +238,10 @@ less, change the line under `schedule` in `crag.yml`.
 - **The key** reads every note of the core. The check opens them in memory on the machine
   that runs the workflow, checks every signature, and keeps nothing. No file, no cache,
   nothing in the log. `crag core remove-member acme/backend github` takes the key back.
-- **Our server** learns the name of the repository when the crag app is used, and nothing of
-  what is in it.
+- **Our server** learns the name of the repository and who started the run when the crag app
+  is used. It is told nothing about the notes or the pull request. GitHub lets every app that
+  may comment on pull requests read them as well. Ours is not used for that.
+- **A mark** keeps the names of the files the note was about, also after the note is deleted.
 - **With `record`** no key is needed, and everybody who has the repository can read the
   whole core.
 
@@ -210,14 +260,18 @@ less, change the line under `schedule` in `crag.yml`.
   pass. GitHub then wants both to pass, so the red one of crag holds. Until crag has
   answered, about a minute, theirs is the only one. Somebody who can push to the repository
   can also set a status of that name by hand. crag writes its own over it at the next look.
+  A rule that takes the check from the crag app alone ends both.
+- **A commit that passed into a branch that requires this check** is green for about a
+  minute when it goes into another one, until crag has looked there.
 
 ## What it cannot know
 
 - **Who sat at the computer.** A mark says that this person's computer signed it, after a
   message that was typed there. An agent that sets out to pretend can write such a message.
-- **Whoever writes in the core is trusted.** They can delete any note. When somebody deletes
-  a note you marked, pull requests with their commits still wait for you, and on others one
-  line says that it happened.
+- **What you meant.** "Ask me first before you delete anything" has the words too. An agent
+  that takes that for a note marks one note with it, and `crag ask-first` shows which.
+- **Whoever writes in the core is trusted.** They can delete any note, and mark as many as
+  they like. They cannot take back what you marked.
 - **A server that holds back the newest notes** cannot be noticed. One that lost some of
   the others can, and then the check is red.
 - **Files in another repository**, also in a submodule, are not part of a note here.

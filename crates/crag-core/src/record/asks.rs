@@ -8,7 +8,8 @@
 //!
 //! A mark holds over the note and over every later note that stands over it: whoever
 //! says something newer on a subject does not take somebody else's mark off it. It is
-//! about the files of all of them.
+//! about the files of all of them. Whoever deletes the note does not end it either: the
+//! mark has the files of its own, and stays about those.
 //!
 //! [`ask`] is the way in. Whether a person said so is for the caller to know. What
 //! still has to wait for that, or for the session it was said in, is in
@@ -21,7 +22,7 @@ use super::write::{attempt, is_failure, Next, Writer};
 use super::{header_of, id_of, number, one_moment, within, Install};
 use crate::store::stamp;
 use anyhow::{ensure, Context, Result};
-use crag_record::{Asks, Header, Id, Link, Payload, Place};
+use crag_record::{Asks, FileSeen, Header, Id, Link, Payload, Place};
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -57,8 +58,8 @@ pub struct Asked {
     pub current: Vec<Decision>,
     /// The files of all of them.
     pub files: Vec<NamedFile>,
-    /// Who erased the note's words, when that was somebody else, and when. What it was
-    /// about nobody can say then.
+    /// Who erased the note's words, when that was somebody else, and when. The files are
+    /// then those it had when it was marked.
     pub deleted_by: Option<(String, u64)>,
 }
 
@@ -78,6 +79,9 @@ struct Mark {
     /// signed.
     said: Option<Id>,
     how: String,
+    /// The project of the note and its files, as they were signed with the mark.
+    project: String,
+    files: Vec<NamedFile>,
 }
 
 /// A mark with the notes and the files it holds over.
@@ -114,21 +118,35 @@ fn marks(conn: &Connection, core: Option<i64>) -> Result<Vec<Mark>> {
     while let Some(row) = rows.next()? {
         let header = Header::from_bytes(&row.get::<_, Vec<u8>>(4)?)?;
         let (n, about, by): (i64, i64, String) = (row.get(0)?, row.get(3)?, row.get(5)?);
-        let (holds, how) = match words(conn, n, &header)? {
-            Some(Payload::Ask(ask)) => (ask.ask == Asks::First, ask.how),
+        let ask = match words(conn, n, &header)? {
+            Some(Payload::Ask(ask)) => ask,
             // One whose words are gone still says that somebody asked.
-            _ => (true, String::new()),
+            _ => crag_record::Ask {
+                ask: Asks::First,
+                project: None,
+                files: Vec::new(),
+                chain: Vec::new(),
+                how: String::new(),
+            },
+        };
+        let named = |file: FileSeen| NamedFile {
+            path: file.path,
+            commit: file.commit,
+            existed: file.sha256.is_some(),
+            now: None,
         };
         let mark = Mark {
             core: row.get(2)?,
             by: by.clone(),
             own: row.get(7)?,
             at: header.created_at,
-            holds,
+            holds: ask.ask == Asks::First,
             note_entry: Some(about),
             note: row.get(6)?,
             said: Some(Id(row.get(1)?)),
-            how,
+            how: ask.how,
+            project: ask.project.unwrap_or_default(),
+            files: ask.files.into_iter().map(named).collect(),
         };
         last.insert((about, by), mark);
     }
@@ -164,6 +182,8 @@ fn marks_to_sign(conn: &Connection) -> Result<Vec<Mark>> {
             note: Some(r.get(0)?),
             said: None,
             how: r.get(3)?,
+            project: String::new(),
+            files: Vec::new(),
         })
     })?;
     Ok(found.collect::<rusqlite::Result<_>>()?)
@@ -177,7 +197,7 @@ pub(super) fn covers(subjects: &mut Subjects, core: i64) -> Result<Vec<Cover>> {
     for mark in marks(subjects.conn, Some(core))? {
         found.extend(cover(subjects, mark)?);
     }
-    narrow(&mut found);
+    narrow(subjects, &mut found)?;
     Ok(found)
 }
 
@@ -198,15 +218,32 @@ fn holding(subjects: &mut Subjects) -> Result<Vec<Cover>> {
     Ok(found)
 }
 
-/// Those that are about something an agent here can be told of.
+/// Those an agent here is told of.
 fn told(subjects: &mut Subjects) -> Result<Vec<Cover>> {
     let mut found = holding(subjects)?;
-    found.retain(|cover| cover.marked.is_some());
-    narrow(&mut found);
+    narrow(subjects, &mut found)?;
     Ok(found)
 }
 
-fn narrow(all: &mut Vec<Cover>) {
+fn narrow(subjects: &mut Subjects, all: &mut Vec<Cover>) -> Result<()> {
+    // Of a deleted note the ledger has no subject any more. What stood over it still says
+    // so in the record.
+    for at in 0..all.len() {
+        let Some(gone) = all[at].mark.note_entry.filter(|_| all[at].is_deleted()) else {
+            continue;
+        };
+        let is_own = |other: &&Cover| {
+            let (was, is) = (&all[at].mark, &other.mark);
+            !other.is_deleted() && was.core == is.core && was.by == is.by
+        };
+        let others = all.iter().filter(is_own);
+        let others = others.filter_map(|other| other.mark.note.zip(other.mark.note_entry));
+        for (note, entry) in others.collect::<Vec<_>>() {
+            if subjects.is_over(entry, gone)? {
+                all[at].over.insert(note);
+            }
+        }
+    }
     let is_narrowed = |cover: &Cover, later: &Cover| {
         let (was, is) = (&cover.mark, &later.mark);
         // Whom the core calls the same. One that is not signed yet has no name there.
@@ -224,6 +261,7 @@ fn narrow(all: &mut Vec<Cover>) {
         .collect();
     let mut keep = keep.into_iter();
     all.retain(|_| keep.next().unwrap_or(true));
+    Ok(())
 }
 
 /// What a mark holds over. `None` when nothing is left of what it was about.
@@ -242,6 +280,8 @@ fn cover(subjects: &mut Subjects, mark: Mark) -> Result<Option<Cover>> {
         let has_words = "SELECT 1 FROM record_entries WHERE n = ?1 AND payload IS NOT NULL";
         if cover.mark.note.is_none() || !conn.prepare_cached(has_words)?.exists([n])? {
             cover.deleted_by = deleted_by(conn, n, &cover.mark)?;
+            cover.project.clone_from(&cover.mark.project);
+            cover.files.clone_from(&cover.mark.files);
             return Ok(cover.deleted_by.is_some().then_some(cover));
         }
     }
@@ -337,6 +377,11 @@ impl Cover {
                     .map(|n| id_of(subjects.conn, n))
                     .transpose()?,
                 writer: writer(subjects.conn, mark.note_entry)?,
+                saved_at: mark
+                    .note_entry
+                    .map(|n| header_of(subjects.conn, n))
+                    .transpose()?
+                    .map(|header| header.created_at),
                 ..Decision::default()
             },
         };
@@ -456,6 +501,8 @@ pub struct NewAsk<'a> {
     pub harness: Option<&'a str>,
     /// The session it was said in. While that is not known, a hook is about to say it.
     pub session: Option<&'a str>,
+    /// The message it was said in, which is then not good for another note.
+    pub message: Option<i64>,
 }
 
 /// What came of [`ask`].
@@ -509,11 +556,12 @@ pub fn ask(conn: &Connection, install: &Install, new: &NewAsk) -> Result<AskDone
         }
         // What nobody said yes to never takes the place of what somebody did.
         conn.execute(
-            "INSERT INTO asks_waiting (note_id, first, how, harness, session_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO asks_waiting (note_id, first, how, harness, session_id, created_at, message)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (note_id) DO UPDATE
                 SET first = excluded.first, how = excluded.how, harness = excluded.harness,
-                    session_id = excluded.session_id, created_at = excluded.created_at
+                    session_id = excluded.session_id, created_at = excluded.created_at,
+                    message = excluded.message
               WHERE excluded.how IS NOT NULL OR how IS NULL",
             params![
                 id,
@@ -521,9 +569,11 @@ pub fn ask(conn: &Connection, install: &Install, new: &NewAsk) -> Result<AskDone
                 new.how,
                 new.harness,
                 new.session,
-                stamp::utcnow_iso()
+                stamp::utcnow_iso(),
+                new.message,
             ],
         )?;
+        served(conn, new.message, id, new.first)?;
         let Some(how) = new.how else {
             return Ok(AskDone::Waits);
         };
@@ -546,6 +596,8 @@ pub fn ask(conn: &Connection, install: &Install, new: &NewAsk) -> Result<AskDone
             note: Some(id),
             said: None,
             how: how.into(),
+            project: String::new(),
+            files: Vec::new(),
         };
         let cover = cover(&mut subjects, mark)?;
         let core = "SELECT COALESCE((SELECT core FROM note_origin WHERE note_id = ?1), 1)";
@@ -555,6 +607,16 @@ pub fn ask(conn: &Connection, install: &Install, new: &NewAsk) -> Result<AskDone
             is_shared: core != 1,
         })
     })
+}
+
+/// Keeps that a message was about this note, so that it is not good for another one
+/// ([`crate::observe::asked_me_first`]).
+fn served(conn: &Connection, message: Option<i64>, note: i64, first: bool) -> Result<()> {
+    if message.is_some() {
+        let sql = "INSERT OR REPLACE INTO asks_said (message, note_id, first) VALUES (?1, ?2, ?3)";
+        conn.execute(sql, params![message, note, first])?;
+    }
+    Ok(())
 }
 
 /// Signs the ask that waits on a note, after the note itself. Returns why it could not
@@ -621,17 +683,42 @@ pub fn unclear(conn: &Connection, harness: &str, session: &str) -> Result<Vec<Un
     unheard_in(conn, which, &[&harness, &session])
 }
 
-/// Gives the ask on note `id` its session, and says whether the person said it there.
-/// `None` while the tool has not said who wrote it: the person can still say yes. One
-/// they did not say is dropped, and nothing was ever signed of it.
-pub fn heard(conn: &Connection, id: i64, session: &str, is_said: Option<bool>) -> Result<()> {
-    let sql = match is_said {
-        Some(true) => "UPDATE asks_waiting SET session_id = ?2, how = 'said' WHERE note_id = ?1",
-        Some(false) => "DELETE FROM asks_waiting WHERE note_id = ?1 AND ?2 IS NOT NULL",
-        None => "UPDATE asks_waiting SET session_id = ?2, how = NULL WHERE note_id = ?1",
+/// What is known of an ask once its session is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heard {
+    /// The person said it there, in this message.
+    Said(Option<i64>),
+    /// The tool has not said who wrote it, and the person can still say yes.
+    Unclear,
+    /// They did not. It is dropped, and nothing was ever signed of it.
+    NotSaid,
+}
+
+/// Gives the ask on note `id` its session, and what the person said there. A message of
+/// another session that was taken for it is free again.
+pub fn heard(conn: &Connection, id: i64, session: &str, heard: Heard) -> Result<()> {
+    let first = "SELECT first FROM asks_waiting WHERE note_id = ?1";
+    let first: Option<bool> = conn.query_row(first, [id], |r| r.get(0)).optional()?;
+    let Some(first) = first else { return Ok(()) };
+    conn.execute(
+        "DELETE FROM asks_said
+          WHERE note_id = ?1
+            AND message = (SELECT message FROM asks_waiting WHERE note_id = ?1)",
+        [id],
+    )?;
+    let (how, message) = match heard {
+        Heard::Said(message) => (Some("said"), message),
+        Heard::Unclear => (None, None),
+        Heard::NotSaid => {
+            conn.execute("DELETE FROM asks_waiting WHERE note_id = ?1", [id])?;
+            return Ok(());
+        }
     };
-    conn.execute(sql, params![id, session])?;
-    Ok(())
+    conn.execute(
+        "UPDATE asks_waiting SET session_id = ?2, how = ?3, message = ?4 WHERE note_id = ?1",
+        params![id, session, how, message],
+    )?;
+    served(conn, message, id, first)
 }
 
 /// Whether an ask still waits for its session.
@@ -722,12 +809,21 @@ impl Ready {
         note: i64,
         was: Option<Id>,
     ) -> Result<()> {
+        let (mut project, mut files) = (None, Vec::new());
+        if self.first {
+            let mut subjects = Subjects::new(conn)?;
+            let spot = subjects.spot(self.note)?;
+            files = subjects.signed_files(&spot)?;
+            project = Some(spot.project).filter(|project| !project.is_empty());
+        }
         let payload = Payload::Ask(crag_record::Ask {
             ask: if self.first {
                 Asks::First
             } else {
                 Asks::Nobody
             },
+            project,
+            files,
             chain: self.chain.clone(),
             how: self.how.clone(),
         });
@@ -740,11 +836,24 @@ impl Ready {
     }
 }
 
+/// A mark of this ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnAsk {
+    pub note: i64,
+    pub at: u64,
+    /// Whether anyone else can have the note, and a pull request can wait for it.
+    pub is_shared: bool,
+    /// Who deleted the note, when somebody else did.
+    pub deleted_by: Option<String>,
+    pub project: String,
+    pub files: Vec<String>,
+}
+
 /// The marks this ledger has, and those that wait for its person.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OwnAsks {
-    /// The marked notes, each with when that was, the newest first.
-    pub marked: Vec<(i64, u64)>,
+    /// The marked notes, the newest first.
+    pub marked: Vec<OwnAsk>,
     /// What agents asked for in tools that do not show who typed, the newest first.
     pub waiting: Vec<Unheard>,
 }
@@ -754,13 +863,28 @@ pub fn own_asks(conn: &Connection) -> Result<OwnAsks> {
     let mut own = OwnAsks::default();
     for cover in told(&mut Subjects::new(conn)?)? {
         if let (true, Some(note)) = (cover.mark.own, cover.mark.note) {
-            own.marked.push((note, cover.mark.at));
+            own.marked.push(OwnAsk {
+                note,
+                at: cover.mark.at,
+                is_shared: cover.mark.core != 1,
+                deleted_by: cover.deleted_by.map(|(by, _)| by),
+                project: cover.project,
+                files: cover.files.into_iter().map(|file| file.path).collect(),
+            });
         }
     }
-    own.marked.sort_by_key(|(note, at)| Reverse((*at, *note)));
+    own.marked.sort_by_key(|own| Reverse((own.at, own.note)));
     let since = stamp::utc_iso_seconds_ago(YES_WAIT.as_secs());
     own.waiting = unheard_in(conn, "how IS NULL AND created_at >= ?1", &[&since])?;
     Ok(own)
+}
+
+/// How much somebody the core calls `label` wants to be asked about in core `core`.
+pub fn asks_of(conn: &Connection, core: i64, label: &str) -> Result<usize> {
+    let _one_moment = one_moment(conn)?;
+    let all = covers(&mut Subjects::new(conn)?, core)?;
+    let is_theirs = |cover: &&Cover| cover.holds() && cover.mark.by == label;
+    Ok(all.iter().filter(is_theirs).count())
 }
 
 // --- A note that is signed once more

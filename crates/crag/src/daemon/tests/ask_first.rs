@@ -268,6 +268,88 @@ async fn a_message_whose_writer_comes_later_marks_the_note_later() {
     }
 }
 
+/// She said it about one thing. Her agent does not get to mark whatever it likes with that,
+/// nor to take off what she marked.
+#[tokio::test]
+async fn one_sentence_marks_one_note_and_takes_none_off() {
+    let Bed { app, db } = bed("ask-once");
+    let tool = Harness::parse("claude-code").unwrap();
+    typed(&app, tool, "s1", SAID, Some(OPERATOR)).await;
+    let (first, _) = saves(&app, tool, &[]).await;
+    assert_eq!(edited(&app, first, "s1").await, None);
+    assert_eq!(signed(&db), 1);
+    // The sentence that marks is not the one that ends it.
+    let reply = asks_on(&app, tool, first, false).await;
+    let says = "Not taken back. Only a person can, and nobody wrote \"stop asking me first\" here.";
+    assert!(reply.starts_with(says), "{reply}");
+    // Nor is one about something else, in this session or another.
+    let clean = "Clean up the old files, and ask me first before you delete anything.";
+    typed(&app, tool, "s2", clean, Some(OPERATOR)).await;
+    for session in ["s1", "s2"] {
+        let body = json!({ "note": first, "ask_first": false });
+        let headers = [(HARNESS_HEADER, tool.name()), (SESSION_HEADER, session)];
+        let said = post_as(&app, "/save", &headers, body).await;
+        let said = crag_core::text::saved(&said);
+        assert!(said.starts_with(says), "{said}");
+    }
+    assert_eq!(signed(&db), 1);
+
+    // It was for one note, whichever session asks.
+    let other = saved_as(&app, &[], "logs.kept", "Logs are kept a year.").await;
+    let asks = |note: i64, session: &'static str| {
+        let body = json!({ "note": note, "ask_first": true });
+        let app = app.clone();
+        async move {
+            let headers = [(HARNESS_HEADER, "claude-code"), (SESSION_HEADER, session)];
+            crag_core::text::saved(&post_as(&app, "/save", &headers, body).await)
+        }
+    };
+    let used = format!(
+        "Not marked. What they wrote was for #{first}. For this one they can write \"ask \
+         me first about #{other}\", or run crag ask-first {other}"
+    );
+    assert_eq!(asks(other, "s1").await, used);
+    assert_eq!(signed(&db), 1);
+    typed(
+        &app,
+        tool,
+        "s1",
+        &format!("ask me first about #{other} too"),
+        Some(OPERATOR),
+    )
+    .await;
+    assert!(asks(other, "s1").await.starts_with("Marked #"));
+    assert_eq!(signed(&db), 2);
+
+    // Somebody who says not to is not taken at half their word.
+    let not = "Don't ask me first, just save what you find.";
+    typed(&app, tool, "s3", not, Some(OPERATOR)).await;
+    let third = saved_as(&app, &[], "buttons", "Buttons are blue.").await;
+    let reply = asks(third, "s3").await;
+    assert!(reply.starts_with(NOT_MARKED), "{reply}");
+    assert_eq!(signed(&db), 2);
+}
+
+/// The hook that names the session comes after the save. What was taken from another
+/// session is free again for the note it was meant for.
+#[tokio::test]
+async fn a_sentence_another_session_took_is_there_for_its_own() {
+    let Bed { app, db } = bed("ask-taken");
+    let tool = Harness::parse("codex").unwrap();
+    typed(&app, tool, "s1", SAID, Some(OPERATOR)).await;
+    typed(&app, tool, "s2", "Fix the total", Some(OPERATOR)).await;
+    let (theirs, _) = saves(&app, tool, &[]).await;
+    let says = edited(&app, theirs, "s2").await.unwrap();
+    assert!(says.starts_with(NOT_MARKED), "{says}");
+    let (hers, reply) = saves(&app, tool, &[]).await;
+    assert!(
+        reply.contains(&format!("Marked #{hers} ask me first.")),
+        "{reply}"
+    );
+    assert_eq!(edited(&app, hers, "s1").await, None);
+    assert_eq!((signed(&db), waiting(&db)), (1, 0));
+}
+
 // --- What the others are told
 
 /// Emily's computer and Josh's, each with its own ledger and its own name for the

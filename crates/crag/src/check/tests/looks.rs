@@ -1,7 +1,7 @@
 //! When a pull request is looked at again, who is asked to look, and what a person who
 //! opened it can do about either.
 
-use super::hub::{green, red, Hub, Ran, REPO};
+use super::hub::{green, red, Hub, Ran, APP, REPO};
 use super::*;
 use serde_json::json;
 
@@ -29,6 +29,8 @@ fn a_pull_request_that_goes_elsewhere_now_is_looked_at_again() {
     let into = |branch: &str| {
         hub.change_pull(3, |pull| pull["base"]["ref"] = branch.into());
     };
+    // A branch that wants this check itself, as one every release starts from does.
+    hub.github.lock().unwrap().ruled = vec!["josh-tax"];
     into("josh-tax");
     hub.opened(3);
     assert_eq!(hub.says(&sha), green(NONE));
@@ -42,6 +44,141 @@ fn a_pull_request_that_goes_elsewhere_now_is_looked_at_again() {
     into("main");
     hub.scheduled();
     assert_eq!(hub.says(&sha), red(WAITS_FOR_EMILY));
+}
+
+/// Josh puts the change on a branch of his own first. A pull request into that shows one
+/// harmless file, and a green answer to it would be there for main as well before crag has
+/// looked at that.
+#[test]
+fn a_commit_is_not_green_for_main_because_it_passed_somewhere_else() {
+    let mut hub = Hub::decided("hub-detour");
+    hub.has_app = true;
+    hub.bed.change(21);
+    hub.push("HEAD", "refs/heads/josh/base");
+    hub.bed.add_to("src/other.ts", "harmless");
+    let sha = hub.bed.commit(21);
+    hub.pull(3, "joshmiller", REPO);
+    hub.change_pull(3, |pull| pull["base"]["ref"] = "josh/base".into());
+    hub.review(3, "emilycarter", "APPROVED", &sha);
+    let ran = hub.opened(3);
+    let says = "Ask Emily Carter before this goes into main";
+    assert_eq!(
+        hub.says(&sha),
+        ("pending".into(), says.into()),
+        "{}",
+        ran.log
+    );
+    assert!(ran.outputs.starts_with("state=passed\n"), "{}", ran.outputs);
+    assert_eq!(
+        Hub::asked(&ran),
+        0,
+        "nobody is asked to look at what is not there"
+    );
+    let [(_, comment)] = &hub.comments_of(APP, 3)[..] else {
+        panic!("{:?}", hub.comments_of(APP, 3))
+    };
+    let tells = format!(
+        "\nThis passes where it goes now. Together with what is in `josh/base` already, it also \
+         changes `{TOTAL}` in `main`, and Emily Carter asked to be asked before that changes. A \
+         commit has one answer on GitHub, wherever it goes. So this one stays open, and is asked \
+         about in a pull request into `main`.\n"
+    );
+    assert!(comment.ends_with(&tells), "{comment}");
+    // Looking again changes nothing, and she is asked once it goes to main.
+    assert_eq!(hub.scheduled().writes, [] as [&str; 0]);
+    hub.pull(4, "joshmiller", REPO);
+    assert_eq!(hub.says(&sha).0, "pending", "before crag has looked");
+    hub.change_pull(3, |pull| pull["state"] = "closed".into());
+    let ran = hub.opened(4);
+    assert_eq!(hub.says(&sha), red(WAITS_FOR_EMILY));
+    assert_eq!(Hub::asked(&ran), 1);
+
+    // Once main has it, there is nothing left to ask about.
+    hub.change_pull(3, |pull| pull["state"] = "open".into());
+    hub.change_pull(4, |pull| pull["state"] = "closed".into());
+    hub.push("HEAD~1", "refs/heads/main");
+    hub.told(4, "closed");
+    assert_eq!(hub.says(&sha), green(NONE));
+}
+
+/// What is in such a branch passed this check to get there. So it is not asked about once
+/// more in every pull request into it.
+#[test]
+fn a_branch_that_wants_the_check_itself_has_its_own_answer() {
+    let hub = Hub::decided("hub-develop");
+    hub.bed.change(21);
+    hub.push("HEAD", "refs/heads/develop");
+    hub.bed.add_to("src/other.ts", "harmless");
+    let sha = hub.bed.commit(21);
+    hub.pull(3, "joshmiller", REPO);
+    hub.change_pull(3, |pull| pull["base"]["ref"] = "develop".into());
+    hub.opened(3);
+    assert_eq!(hub.says(&sha).0, "pending");
+    for is_old in [false, true] {
+        let mut github = hub.github.lock().unwrap();
+        (github.ruled, github.protected) = match is_old {
+            false => (vec!["develop"], vec![]),
+            true => (vec![], vec!["develop"]),
+        };
+        github.statuses.clear();
+        drop(github);
+        hub.opened(3);
+        assert_eq!(hub.says(&sha), green(NONE), "{is_old}");
+    }
+    // GitHub does not say. Then nothing is taken for granted.
+    let mut github = hub.github.lock().unwrap();
+    github.refuses = vec![
+        ("GET /repos/acme/shop/rules", 403, 1),
+        ("/branches/", 404, 1),
+    ];
+    drop(github);
+    hub.opened(3);
+    assert_eq!(hub.says(&sha).0, "pending");
+}
+
+/// Whoever may push to her branch can put a change there, and nobody can approve what they
+/// opened themselves.
+#[test]
+fn commits_of_somebody_else_in_her_pull_request_are_named() {
+    let hub = Hub::decided("hub-hers");
+    let sha = hub.bed.change(21);
+    hub.pull(3, "emilycarter", REPO);
+    let wrote = |who: Vec<&'static str>| hub.github.lock().unwrap().wrote.insert(3, who);
+    wrote(vec!["emilycarter"]);
+    hub.opened(3);
+    assert_eq!(hub.says(&sha), green("Emily Carter opened this"));
+    wrote(vec!["emilycarter", "joshmiller"]);
+    hub.opened(3);
+    let says = "Emily Carter opened this, with commits by Josh Miller";
+    assert_eq!(hub.says(&sha), green(says));
+    let comment = hub.comment(3);
+    let says = "\n\nEmily Carter opened this pull request, so nobody else is asked. It also has \
+                commits by Josh Miller.\n";
+    assert!(comment.contains(says), "{comment}");
+}
+
+/// After it is merged another account answers for her. That is worth a word where people
+/// look, also when no note is about it.
+#[test]
+fn a_change_of_who_answers_for_whom_is_said_in_a_comment() {
+    let hub = Hub::decided("hub-names-change");
+    let other = PEOPLE.replace("[people.emilycarter]", "[people.joshs-friend]");
+    hub.bed.write(SETTINGS, &other);
+    let sha = hub.bed.commit(21);
+    for is_private in [true, false] {
+        hub.pull(3, "joshmiller", REPO);
+        hub.change_pull(3, |pull| {
+            pull["base"]["repo"]["private"] = is_private.into()
+        });
+        hub.opened(3);
+        assert_eq!(hub.says(&sha), green(NONE));
+        let comment = format!(
+            "<!-- crag check -->\n{NONE}.\n\nThis change also edits .crag/check.toml. What it says \
+             there counts once it is merged. That file says who answers for whom.\n"
+        );
+        assert_eq!(hub.comment(3), comment);
+        hub.github.lock().unwrap().comments.clear();
+    }
 }
 
 /// The pull request changes the workflow that says that somebody reviewed it.

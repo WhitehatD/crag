@@ -18,6 +18,11 @@
 //! works out what is true now: somebody can ask to be asked first after that, and can
 //! stop asking.
 //!
+//! It belongs to the commit wherever that goes. A pull request into a branch anybody can
+//! push to would get a green one for what is asked about on the default branch, and the
+//! same commit would have it there. So one that passes in such a branch is compared with
+//! the default branch as well.
+//!
 //! Everything is read with the token of the workflow. The answer is written with that of
 //! the crag app where there is one ([`super::app`]), or with one the workflow brings.
 
@@ -30,7 +35,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use crag_core::check::{is_github_name, Said, Settings, Void};
 use crag_core::cores::{Named, CORE_FILE};
 use crag_core::store::{stamp, Store};
-use crag_core::words::{many, one_line};
+use crag_core::words::{clip, many, one_line, printable};
 use crag_crypto::encoding::base64;
 use serde_json::Value;
 use std::cell::RefCell;
@@ -311,6 +316,8 @@ impl Ask {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum State {
     Passed,
+    /// It passes where it goes, and would wait on the default branch.
+    NotThere,
     Waiting,
     Unreadable,
 }
@@ -318,6 +325,9 @@ enum State {
 /// What every pull request of the repository is looked at with.
 struct Source {
     repo: Repo,
+    /// The default branch, and the commit it is at.
+    default: String,
+    trusted: String,
     merged: Merged,
     record: Record,
     project: String,
@@ -382,6 +392,8 @@ struct Run<'a> {
     has_said: bool,
     /// Who works on the repository, as far as that was asked.
     works_here: RefCell<HashMap<String, bool>>,
+    /// Which branches take nothing before this check passed, as far as that was asked.
+    guarded: RefCell<HashMap<String, bool>>,
 }
 
 impl<'a> Run<'a> {
@@ -410,6 +422,7 @@ impl<'a> Run<'a> {
             is_whole: true,
             has_said: false,
             works_here: RefCell::default(),
+            guarded: RefCell::default(),
         })
     }
 
@@ -585,6 +598,8 @@ impl<'a> Run<'a> {
         let project = merged.project().unwrap_or_else(own_name);
         Ok(Source {
             repo,
+            default,
+            trusted,
             merged,
             record,
             project,
@@ -713,7 +728,9 @@ impl<'a> Run<'a> {
             }
         }
         // One that passed is not turned red by a server that is away.
-        let stays = |(_, answer): &(Pull, Answer)| answer.state != State::Waiting;
+        let stays = |(_, answer): &(Pull, Answer)| {
+            matches!(answer.state, State::Passed | State::Unreadable)
+        };
         let is_left = group.passed.is_some() && looked.iter().all(stays);
         let mut worst: Option<Written> = None;
         for (pull, answer) in looked {
@@ -833,7 +850,7 @@ impl<'a> Run<'a> {
         let waiting_for = report.waiting_for();
         let waiting_for = waiting_for.iter().filter_map(|who| who.github.clone());
         let is_unnamed = shown.is_unnamed && report.is_empty();
-        let answer = Answer {
+        let mut answer = Answer {
             state: match is_waiting {
                 true => State::Waiting,
                 false => State::Passed,
@@ -845,7 +862,9 @@ impl<'a> Run<'a> {
             asked: report.asked.len(),
             notes: report.notes.len(),
             // Where nothing of a note may be shown, that there are some is no news.
-            is_worth_it: !report.asked.is_empty() || !report.notes.is_empty() && with_words,
+            is_worth_it: !report.asked.is_empty()
+                || !report.notes.is_empty() && with_words
+                || !shown.edits.is_empty(),
             waiting_for: waiting_for.collect(),
             asks: match pull.draft {
                 true => Vec::new(),
@@ -855,7 +874,58 @@ impl<'a> Run<'a> {
             behind: Vec::new(),
             comment: Some(print::markdown(&shown, with_words)),
         };
+        if !is_waiting && !self.is_guarded(&pull.base.branch, source)? {
+            self.look_further(&mut answer, &pull, asks, source)?;
+        }
         Ok(Some((pull, answer)))
+    }
+
+    /// Whether what is in a branch had to pass this check to get there. Into the default
+    /// one is where the answer is for.
+    fn is_guarded(&self, branch: &str, source: &Source) -> Result<bool> {
+        if branch == source.default {
+            return Ok(true);
+        }
+        let known = self.guarded.borrow().get(branch).copied();
+        if let Some(known) = known {
+            return Ok(known);
+        }
+        let is_guarded = self.github.requires(branch, NAME)?;
+        self.guarded.borrow_mut().insert(branch.into(), is_guarded);
+        Ok(is_guarded)
+    }
+
+    /// Compares a pull request that passes where it goes with the default branch, and says
+    /// so when it would wait there. Whoever approved it was shown what it changes here, so
+    /// that is no answer for there.
+    fn look_further(
+        &self,
+        answer: &mut Answer,
+        pull: &Pull,
+        asks: Asks,
+        source: &Source,
+    ) -> std::result::Result<(), Failed> {
+        let asks = Asks {
+            base: source.trusted.clone(),
+            reviews: Vec::new(),
+            ..asks
+        };
+        let project = Some(source.project.as_str());
+        let there = asks.answer(&source.repo, &source.merged, &source.record, project)?;
+        if !there.report.is_waiting() {
+            return Ok(());
+        }
+        let default = clip(&printable(&source.default), 40);
+        let says = there.report.says();
+        let whom = says.strip_suffix(" first").unwrap_or(&says);
+        answer.state = State::NotThere;
+        answer.says = format!("{whom} before this goes into {default}");
+        answer.is_worth_it = true;
+        if let Some(comment) = &mut answer.comment {
+            let says = print::not_there_yet(&there.report, &pull.base.branch, &source.default);
+            comment.body.push_str(&format!("\n{says}\n"));
+        }
+        Ok(())
     }
 
     /// Says of each review that could count why it does not, as far as GitHub knows.
@@ -991,6 +1061,8 @@ impl<'a> Run<'a> {
         let state = match state {
             State::Passed => "success",
             State::Waiting => "failure",
+            // This one passes. It is not green for where it does not go yet.
+            State::NotThere => "pending",
             State::Unreadable => "error",
         };
         let writer = self.writer()?;
@@ -1029,7 +1101,7 @@ impl<'a> Run<'a> {
         append(given(self.env, "GITHUB_STEP_SUMMARY"), &self.summary())?;
         let all = || self.done.iter().map(|(_, answer)| answer);
         let state = match all().map(|answer| answer.state).max() {
-            None | Some(State::Passed) => "passed",
+            None | Some(State::Passed | State::NotThere) => "passed",
             Some(State::Waiting) => "waiting",
             Some(State::Unreadable) => "unreadable",
         };

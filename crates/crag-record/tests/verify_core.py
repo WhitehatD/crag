@@ -52,7 +52,7 @@ FORM = {
     "relation": (dict(rel=RELS), {}, False),
     "deletion": ({}, {}, False),
     "identity": (dict(chain=links), {}, False),
-    "ask": (dict(ask=one_of("first", "none"), how=text), dict(chain=links), False),
+    "ask": (dict(ask=one_of("first", "none"), how=text), dict(project=text, files=files, chain=links), False),
 }
 
 def understood(e):

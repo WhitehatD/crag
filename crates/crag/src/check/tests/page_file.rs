@@ -185,8 +185,8 @@ fn it_says_who_signed_and_who_did_not() {
     assert!(text.contains(&by_hand), "{text}");
     let late = "sarah-laptop\nDecember 3, 2026\nSigned later\nSigned later on\n";
     assert!(text.contains(late), "{text}");
-    let left = "sarah-laptop put this note here and says Ashley Brown wrote it. sarah-laptop has \
-                left the team.\n";
+    let left = "sarah-laptop put this note here and says Ashley Brown wrote it. The seat of \
+                sarah-laptop has ended.\n";
     assert!(text.contains(left), "{text}");
     for meaning in [
         "Signed\nA computer",

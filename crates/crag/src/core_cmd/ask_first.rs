@@ -6,7 +6,7 @@
 
 use super::Here;
 use anyhow::{bail, ensure, Context, Result};
-use crag_core::record::{self, Install, NewAsk};
+use crag_core::record::{self, Install, NewAsk, OwnAsk};
 use crag_core::store::stamp::iso_of_micros;
 use crag_core::text::{ask_reply, AskReply};
 use crag_core::words::{clip, many, printable};
@@ -23,8 +23,9 @@ USAGE:
     crag ask-first <#id>                Ask me first before this changes
     crag ask-first --stop <#id>         No longer
 
-You can also say \"ask me first\" to your agent about something, where its tool
-shows crag that you typed it. Every agent on the team is told to ask you. In a
+You can also say \"ask me first\" to your agent about something, and \"stop asking me
+first\" to end it, where its tool shows crag that you typed it. A sentence is good
+for one note, or for those it names, as in #12. Every agent on the team is told to ask you. In a
 repository with `crag check`, a pull request that changes a file it is about waits
 until you approve it.
 ";
@@ -104,10 +105,8 @@ impl Given {
                 if !own.marked.is_empty() {
                     let count = many(own.marked.len(), "note");
                     writeln!(out, "You want to be asked first about {count}.\n")?;
-                    for (note, at) in &own.marked {
-                        let iso = iso_of_micros(*at);
-                        let since = crag_core::clock::date(&iso);
-                        writeln!(out, "{}\n  since {since}", line(conn, *note)?)?;
+                    for own in &own.marked {
+                        writeln!(out, "{}", marked(conn, own)?)?;
                     }
                 }
                 for waits in &own.waiting {
@@ -136,7 +135,7 @@ impl Given {
                             writeln!(out, "{says}")?;
                         }
                         Answer::No => {
-                            record::heard(conn, waits.note, "", Some(false))?;
+                            record::heard(conn, waits.note, "", record::Heard::NotSaid)?;
                             writeln!(out, "Nothing changed.")?;
                         }
                         Answer::Neither => writeln!(out, "It waits for your yes, for a week.")?,
@@ -155,12 +154,43 @@ fn done(conn: &Connection, install: &Install, note: i64, first: bool) -> Result<
         how: Some("typed"),
         harness: None,
         session: None,
+        message: None,
     };
     let done = record::ask(conn, install, &new)?;
     for line in super::started_again(conn) {
         eprintln!("{line}");
     }
     Ok(ask_reply(note, first, AskReply::Done(&done)))
+}
+
+/// One mark in the list: what it is about, since when, and what a person has to know to
+/// do something about it.
+fn marked(conn: &Connection, own: &OwnAsk) -> Result<String> {
+    let iso = iso_of_micros(own.at);
+    let since = crag_core::clock::date(&iso);
+    let mut said = format!("{}\n  since {since}", line(conn, own.note)?);
+    if let Some(who) = &own.deleted_by {
+        let files: Vec<String> = own.files.iter().map(|file| printable(file)).collect();
+        let still = match files.is_empty() {
+            true => "It named no file, so no pull request waits for it".into(),
+            false => {
+                let files = clip(&files.join(", "), 200);
+                format!("A pull request that changes {files} still waits for you")
+            }
+        };
+        said.push_str(&format!(
+            "\n  {} deleted it. {still}\n  crag ask-first --stop {} ends that",
+            printable(who),
+            own.note
+        ));
+    } else if !own.is_shared {
+        said.push_str(&format!(
+            "\n  only on this computer, so no pull request waits for it\n  crag core move \
+             <owner/name> {} puts it in the core your team shares",
+            own.note
+        ));
+    }
+    Ok(said)
 }
 
 enum Answer {
@@ -260,6 +290,7 @@ mod tests {
                 how: None,
                 harness: Some("cursor"),
                 session: Some("s1"),
+                message: None,
             };
             record::ask(&self.conn, &self.install, &new).unwrap();
         }
@@ -276,7 +307,7 @@ mod tests {
 
         fn marked(&self) -> Vec<i64> {
             let own = record::own_asks(&self.conn).unwrap().marked;
-            own.into_iter().map(|(note, _)| note).collect()
+            own.into_iter().map(|own| own.note).collect()
         }
     }
 
@@ -303,6 +334,9 @@ mod tests {
         assert_eq!(desk.marked(), [note]);
         let list = desk.run(&[], None).unwrap();
         assert!(list.starts_with("You want to be asked first about 1 note.\n\n#1 acme: Prices"));
+        let here = "\n  only on this computer, so no pull request waits for it\n  crag core move \
+                    <owner/name> 1 puts it in the core your team shares\n";
+        assert!(list.ends_with(here), "{list}");
         let said = desk.run(&["--stop", "1"], Some("yes\n")).unwrap();
         assert!(
             said.ends_with("Type yes: Took ask me first off #1.\n"),
@@ -314,6 +348,24 @@ mod tests {
             none,
             "You have not asked to be asked first about anything.\n"
         );
+    }
+
+    /// It holds up pull requests all the same. So it is there to be found and ended.
+    #[test]
+    fn a_marked_note_that_somebody_deleted_is_in_the_list() {
+        let desk = desk();
+        let own = OwnAsk {
+            note: desk.save("Prices include tax"),
+            at: 0,
+            is_shared: true,
+            deleted_by: Some("josh".into()),
+            project: "acme".into(),
+            files: vec!["src/total.ts".into(), "src/cart.ts".into()],
+        };
+        let said = marked(&desk.conn, &own).unwrap();
+        let says = "\n  josh deleted it. A pull request that changes src/total.ts, src/cart.ts \
+                    still waits for you\n  crag ask-first --stop 1 ends that";
+        assert!(said.ends_with(says), "{said}");
     }
 
     #[test]

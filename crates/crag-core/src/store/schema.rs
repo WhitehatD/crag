@@ -210,8 +210,15 @@ fn asks(conn: &Connection) -> Result<()> {
              how        TEXT,
              harness    TEXT,
              session_id TEXT,
+             message    INTEGER,
              created_at TEXT    NOT NULL
          );
+         CREATE TABLE asks_said (
+             message INTEGER NOT NULL,
+             note_id INTEGER NOT NULL,
+             first   INTEGER NOT NULL,
+             PRIMARY KEY (message, note_id)
+         ) WITHOUT ROWID;
          CREATE INDEX record_entries_ask ON record_entries (core) WHERE kind = 7;",
     )?;
     crate::record::learn(conn)
@@ -1824,6 +1831,7 @@ mod tests {
         assert_eq!(
             tables(&conn),
             vec![
+                "asks_said",
                 "asks_waiting",
                 "check_lanes",
                 "check_results",

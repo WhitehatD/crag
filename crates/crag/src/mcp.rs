@@ -161,7 +161,7 @@ fn tool_defs() -> Vec<Value> {
                         "description": "Files the note is about, from the repository root as `git status` shows them (or absolute); [] when none."
                     },
                     "project": { "type": "string", "description": "Defaults to the repository you are standing in." },
-                    "ask_first": { "type": "boolean", "description": "true when the person says \"ask me first\" about this, false when they take that back; never on your own. With `note` for an existing one." }
+                    "ask_first": { "type": "boolean", "description": "true when the person says \"ask me first\" about this, false when they say \"stop asking me first\"; never on your own. With `note` for an existing one." }
                 },
                 "required": []
             }

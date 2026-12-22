@@ -14,13 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   you asked to be asked before this changes: with the prompt, before it edits a file
   the note is about where the tool lets crag speak there, after it touched one, and
   whenever it reads the note. crag can tell an agent. It cannot stop one. The mark is
-  a signed entry of its own, so it reaches everybody in the core, and it stays when
-  somebody saves a newer note about the same thing. You take it back the same way.
-- An agent cannot mark anything by itself. One of the last two messages a person
-  typed in the session has to say "ask me first". Claude Code, Codex, Qwen Code and
-  OpenCode show crag who typed a message. In the other tools the mark waits on your
+  a signed entry of its own, so it reaches everybody in the core. It stays when somebody
+  saves a newer note about the same thing, and when somebody else deletes the note. You
+  end it with "stop asking me first".
+- An agent cannot mark anything by itself. One of the last two messages a person typed
+  in the session has to say "ask me first", and to end it "stop asking me first". A
+  sentence is good for one note, or for those it names by number. When no hook says which
+  session it is, those of that tool in the last day count. Claude Code, Codex, Qwen Code
+  and OpenCode show crag who typed a message. In the other tools the mark waits on your
   computer until you say yes with `crag ask-first`, and for a week at most.
-- `crag ask-first` lists what you want to be asked about, `crag ask-first 12` marks
+- `crag ask-first` lists what you want to be asked about, with what is only on this
+  computer and what somebody else deleted. `crag ask-first 12` marks
   a note and `crag ask-first --stop 12` takes it back. It wants a terminal and the
   word yes.
 - `crag check` shows the notes about the files a change touches, and waits for
@@ -39,8 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   branch, also for pull requests from forks, checks nothing of them out, and looks at
   every open one again every two hours. In a public repository the comment leaves out
   what the notes say, unless `show-words` is on. A pull request opened in your name
-  does not wait for you, also when your agent opened it. `check/README.md` has the
-  guide and the two workflows to copy.
+  does not wait for you, also when your agent opened it, and commits of others in it are
+  named. One that edits who answers for whom always gets a comment. A pull request into a
+  branch without this check is compared with the default branch too, and its status stays
+  open while it would wait there. `check/README.md` has the guide and the two workflows to
+  copy.
 - The action can answer as a GitHub app and not as `github-actions`. With
   `id-token: write` in the workflow it asks `api.crag.sh` for a token of the crag app
   for this one repository, writes the comment, the status and the request for a review

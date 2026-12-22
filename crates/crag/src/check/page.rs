@@ -301,7 +301,7 @@ impl Page<'_> {
         let writer = decision.writer.as_ref();
         let has_left = writer.is_some_and(|writer| self.settings.has_left(writer, members));
         if let (true, true, Some(who)) = (is_now, has_left, &who) {
-            said.push(format!("{} has left the team.", who.name));
+            said.push(format!("The seat of {} has ended.", who.name));
         }
         if !said.is_empty() {
             parts.push(format!(

@@ -319,6 +319,40 @@ fn a_name_the_notes_do_not_have_is_said_before_anything_is_merged() {
     assert!(said.contains(says), "{said}");
 }
 
+/// She marked it before there was a core to share, as whoever tries it out does.
+#[test]
+fn a_mark_that_is_only_on_this_computer_is_said_with_the_way_out() {
+    let bed = Bed::new_here("setup-only-here");
+    let line = |said: String| said.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!line(bed.set_up()).contains("only on this computer"));
+    let own = |project: &str| {
+        let new = record::NewNote {
+            story: "Round at the end",
+            project: Some(project),
+            note_type: "decision",
+            ..Default::default()
+        };
+        let id = record::save(&bed.conn, &installed(EMILY), &new).unwrap().id;
+        let ask = record::NewAsk {
+            note: id,
+            first: true,
+            how: Some("typed"),
+            harness: None,
+            session: None,
+            message: None,
+        };
+        record::ask(&bed.conn, &installed(EMILY), &ask).unwrap();
+        id
+    };
+    let (here, _elsewhere) = (own("backend"), own("website"));
+    let said = line(bed.set_up());
+    let says = format!(
+        "You asked to be asked first about #{here}, which is only on this computer. No pull request \
+         waits for that before it is in acme/backend. Run crag core move acme/backend {here}"
+    );
+    assert!(said.contains(&says), "{said}");
+}
+
 /// Nothing waits by itself, so the check starts as it stays.
 #[test]
 fn what_setup_writes_is_what_a_team_goes_on_with() {
@@ -354,8 +388,7 @@ fn somebody_who_left_is_in_it_and_somebody_who_never_came_is_not() {
     }
     bed.set_up();
     let text = bed.read(SETTINGS);
-    let left =
-        "# sarah-laptop has left the team. Name who may answer in their place under stand_in.\n";
+    let left = "# The seat of sarah-laptop has ended. If they write from another computer now,";
     assert!(text.contains(left), "{text}");
     assert!(!text.contains("josh"), "{text}");
 }

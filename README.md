@@ -96,7 +96,8 @@ Mark the decisions that matter. crag tells agents to ask you first, and the pull
 waits for you.
 
 Say it to your agent. "Prices include tax. Ask me first before anyone changes this." From
-then on every agent on your team reads this beside the note.
+then on every agent on your team reads this beside the note, with the name you have in the
+core your team shares.
 
 > Emily Carter asked to be asked before this changes (2026-12-22).
 
@@ -111,7 +112,8 @@ review. It passes once she approves it or no longer asks.
 > Prices include tax. Don't add it at checkout.
 
 Every other note about those files is there too, folded away, and holds nothing up. An
-agent cannot mark anything by itself. crag never says that a change is wrong, and no AI
+agent cannot mark anything by itself. You have to type "ask me first", and "stop asking me
+first" to end it. crag never says that a change is wrong, and no AI
 reads your pull request.
 
 The check is a GitHub Action and needs a core your team shares. The merge button waits once

@@ -728,16 +728,25 @@ impl Asks {
             asides.extend(lost(asks.chain(notes), &names.lost));
         }
         let read = [SETTINGS, CORE_FILE].into_iter();
-        for path in read.chain(record.file.as_deref()) {
-            if change.files.iter().any(|file| file.path == path) {
-                report.remarks.push(format!(
-                    "This change also edits {path}. What it says there counts once it is merged."
-                ));
-            }
-        }
+        let is_edited = |path: &&str| {
+            let mut names = change.files.iter().flat_map(Changed::names);
+            names.any(|name| name == *path)
+        };
+        let edits = read.chain(record.file.as_deref()).filter(is_edited);
+        let edits = edits.map(|path| {
+            let what = match path {
+                SETTINGS => " That file says who answers for whom.",
+                _ => "",
+            };
+            format!(
+                "This change also edits {path}. What it says there counts once it is merged.{what}"
+            )
+        });
+        let edits = edits.collect();
         Ok(Shown {
             report,
             asides,
+            edits,
             is_unnamed: is_empty,
             core_id: cores::id_of(conn, &core).map_err(unreadable)?,
             core: plain.into(),

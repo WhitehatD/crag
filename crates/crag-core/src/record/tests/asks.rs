@@ -1,6 +1,7 @@
 //! Who asked to be asked first: what a mark holds over, whose it is, and what has to be
 //! known before it is signed.
 
+use super::super::decisions::Subjects;
 use super::decisions::{day, on, team, EMILY, JOSH, SARAH};
 use super::enter::assert_verifies;
 use super::*;
@@ -18,8 +19,15 @@ impl Machine {
             .conn
             .query_row(before, params![public(key), note.0], |r| r.get(0));
         let ask = if first { Asks::First } else { Asks::Nobody };
-        let (chain, how) = (Vec::new(), "typed".to_string());
-        let payload = Payload::Ask(Ask { ask, chain, how });
+        let mut subjects = Subjects::new(&self.conn).unwrap();
+        let spot = subjects.spot(self.number(note)).unwrap();
+        let payload = Payload::Ask(Ask {
+            ask,
+            files: subjects.signed_files(&spot).unwrap(),
+            project: Some(spot.project),
+            chain: Vec::new(),
+            how: "typed".into(),
+        });
         self.as_writer(key, |conn, writer| {
             let next = Next {
                 parents: [note].into_iter().chain(before.ok().map(Id)).collect(),
@@ -66,6 +74,7 @@ impl Machine {
             how,
             harness: Some("codex"),
             session,
+            message: None,
         };
         super::ask(&self.conn, &self.install, &new).unwrap()
     }
@@ -227,17 +236,44 @@ fn whoever_marked_a_note_ends_that_by_deleting_it_and_nobody_else_does() {
     });
     m.erase_note(EMILY, own);
     m.erase_note(JOSH, theirs);
-    let found = m.found("nothing.rs").asks;
+    // It stays about the file it was about, and about no other.
+    let found = m.found("a.rs").asks;
     let [asked] = &found[..] else {
         panic!("{found:?}")
     };
     assert_eq!(asked.marked.entry, Some(theirs));
-    assert_eq!((asked.by.as_str(), &asked.files[..]), ("emily", &[][..]));
+    assert_eq!(
+        (asked.by.as_str(), &*asked.files[0].path),
+        ("emily", "a.rs")
+    );
     assert_eq!(asked.deleted_by.as_ref().unwrap().0, "josh");
-    assert_eq!(m.told(m.number(theirs)), []);
+    assert_eq!(m.found("nothing.rs").asks, []);
+    let there = decisions(&m.conn, m.core, Some("q"), &|_| true).unwrap();
+    assert_eq!(there.asks, [], "nor in another repository");
+    assert_eq!(m.told(m.number(theirs)), [("emily".to_string(), true)]);
+    let named = named_files(&m.conn, m.core, Some("p")).unwrap();
+    assert_eq!(named.len(), 1, "{named:?}");
+    let list = own_asks(&m.conn).unwrap().marked;
+    assert_eq!((list.len(), list[0].note), (1, m.number(theirs)));
+    assert_eq!(list[0].deleted_by.as_deref(), Some("josh"));
     // She can still take it back.
     m.ask(EMILY, day(9), theirs, false);
-    assert_eq!(m.found("nothing.rs").asks, []);
+    assert_eq!(m.asked("a.rs"), []);
+    assert_eq!(own_asks(&m.conn).unwrap().marked, []);
+}
+
+/// She marked a later note of hers, which is what she means since. Deleting the one below
+/// it does not bring the first mark back.
+#[test]
+fn deleting_a_note_brings_no_mark_back_that_a_later_one_took_the_place_of() {
+    let m = team();
+    let tax = m.decide(EMILY, day(1), on("tax", "a.rs"));
+    m.ask(EMILY, day(2), tax, true);
+    let newer = m.decide(EMILY, day(3), on("tax", "b.rs"));
+    m.ask(EMILY, day(4), newer, true);
+    m.erase_note(JOSH, tax);
+    assert_eq!(m.asked("a.rs"), []);
+    assert_eq!(m.asked("b.rs"), [by("emily", &[newer])]);
 }
 
 #[test]
@@ -366,7 +402,7 @@ fn a_mark_waits_for_the_session_it_was_said_in() {
         harness: Some("codex".into()),
     };
     assert_eq!(unheard(&m.conn, id).unwrap(), Some(waits));
-    heard(&m.conn, id, "s1", Some(true)).unwrap();
+    heard(&m.conn, id, "s1", Heard::Said(None)).unwrap();
     assert_eq!(unheard(&m.conn, id).unwrap(), None);
     m.enter();
     assert_eq!((m.asks_signed(), m.asks_waiting()), (1, 0));
@@ -375,7 +411,7 @@ fn a_mark_waits_for_the_session_it_was_said_in() {
     let said = String::from_utf8(m.one::<Vec<u8>>(said, 7)).unwrap();
     assert_eq!(
         said,
-        r#"{"ask":"first","chain":[["agent","codex"],["session","s1"]],"how":"said"}"#
+        r#"{"ask":"first","chain":[["agent","codex"],["session","s1"]],"how":"said","project":"p"}"#
     );
 }
 
@@ -385,7 +421,7 @@ fn a_mark_that_was_not_said_in_its_session_is_never_signed() {
     m.open();
     let id = m.save_unsigned("tax", "Prices include tax.", &[]);
     m.said(id, true, Some("said"), None);
-    heard(&m.conn, id, "s1", Some(false)).unwrap();
+    heard(&m.conn, id, "s1", Heard::NotSaid).unwrap();
     m.ages("insights");
     m.enter();
     assert_eq!((m.asks_signed(), m.asks_waiting()), (0, 0));
@@ -400,14 +436,14 @@ fn a_mark_nobody_knows_the_writer_of_waits_for_that() {
     let id = m.save_unsigned("tax", "Prices include tax.", &[]);
     assert_eq!(m.said(id, true, None, None), AskDone::Waits);
     assert!(unheard(&m.conn, id).unwrap().is_some());
-    heard(&m.conn, id, "s1", None).unwrap();
+    heard(&m.conn, id, "s1", Heard::Unclear).unwrap();
     assert!(unheard(&m.conn, id).unwrap().is_none());
     m.ages("asks_waiting");
     m.enter();
     assert_eq!((m.asks_signed(), m.told(id)), (0, vec![]));
     assert_eq!(unclear(&m.conn, "codex", "s2").unwrap(), []);
     assert_eq!(unclear(&m.conn, "codex", "s1").unwrap()[0].note, id);
-    heard(&m.conn, id, "s1", Some(true)).unwrap();
+    heard(&m.conn, id, "s1", Heard::Said(None)).unwrap();
     m.enter();
     assert_eq!((m.asks_signed(), m.told(id).len()), (1, 1));
 }
@@ -445,7 +481,7 @@ fn a_mark_nobody_said_yes_to_stays_on_this_computer_and_goes_after_a_week() {
     // The person says yes, and what an agent asks for after that changes nothing.
     assert_eq!(m.typed(id, true), MARKED);
     let own = own_asks(&m.conn).unwrap();
-    assert_eq!((own.marked[0].0, own.waiting.len()), (id, 0));
+    assert_eq!((own.marked[0].note, own.waiting.len()), (id, 0));
     assert_eq!(m.said(id, false, None, Some("s1")), AskDone::Waits);
     assert_eq!(own_asks(&m.conn).unwrap().waiting.len(), 1);
     m.enter();
@@ -475,6 +511,7 @@ fn a_mark_that_cannot_be_signed_holds_here_and_is_signed_once_it_can() {
         how: Some("typed"),
         harness: None,
         session: None,
+        message: None,
     };
     let done = super::ask(&m.conn, &locked, &new).unwrap();
     assert!(matches!(done, AskDone::Unsigned(_)), "{done:?}");
@@ -503,9 +540,11 @@ fn a_mark_goes_with_its_note_when_whoever_moves_it_set_it() {
     assert_eq!(josh.one::<i64>(signed, 1), 1);
     // In the core it left, he deleted a note she wants to be asked about.
     emily.pull(&josh);
-    let asks = emily.found("a.rs").asks;
-    assert_eq!((asks.len(), asks[0].by.as_str()), (1, "emily"));
-    assert_eq!(asks[0].deleted_by.as_ref().unwrap().0, "josh");
+    let left = own_asks(&emily.conn).unwrap().marked;
+    assert_eq!(
+        (left.len(), left[0].deleted_by.as_deref()),
+        (1, Some("josh"))
+    );
 }
 
 #[test]
@@ -540,7 +579,8 @@ fn asks_an_older_crag_took_in_are_understood_once_it_is_updated() {
     m.conn
         .execute_batch(
             "UPDATE record_entries SET state = 5, about = NULL WHERE kind = 7;
-             DROP TABLE asks_waiting; DROP INDEX record_entries_ask;
+             DROP TABLE asks_waiting; DROP TABLE asks_said;
+             DROP INDEX record_entries_ask;
              PRAGMA user_version = 63;",
         )
         .unwrap();

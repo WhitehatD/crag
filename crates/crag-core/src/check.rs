@@ -334,9 +334,11 @@ pub struct Guess {
     pub name: String,
 }
 
-/// The longest name that is shown. GitHub cuts the line beside a check at 140
-/// characters, and that names up to two people.
+/// The longest name that is shown: the line beside a check names up to two people.
 const NAME_CHARS: usize = 40;
+
+/// How long GitHub lets the line beside a check be.
+const SAYS_CHARS: usize = 140;
 
 impl Who {
     fn new(name: &str, github: Option<&str>) -> Who {
@@ -373,7 +375,6 @@ pub enum State {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Judged {
     pub asked: Asked,
-    /// Empty for a note that was deleted: what it was about went with its words.
     pub files: Vec<Touched>,
     /// Who asked.
     pub by: Who,
@@ -386,6 +387,9 @@ pub struct Judged {
     pub is_refused: bool,
     /// Who else may answer.
     pub stand_in: Vec<Who>,
+    /// Who else the commits are by when whoever asked opened the change, as far as GitHub
+    /// knows them. Nobody is asked about those.
+    pub others: Vec<Who>,
     /// Who deleted the note, and when.
     pub deleted_by: Option<(Who, u64)>,
     /// Approvals that do not count for it.
@@ -510,7 +514,7 @@ impl Report {
         self.is_waiting() && self.waiting().all(|judged| judged.who_can().is_empty())
     }
 
-    /// The line beside the check. At most 140 characters.
+    /// The line beside the check. At most [`SAYS_CHARS`].
     pub fn says(&self) -> String {
         let by = |state| each_once(self.of(state).map(|judged| &judged.by));
         if self.is_waiting() {
@@ -530,8 +534,15 @@ impl Report {
         }
         let left = by(State::Left);
         if !left.is_empty() {
-            let have = if left.len() == 1 { "has" } else { "have" };
-            return format!("{} {have} left, and nobody is asked now", names(&left));
+            let have = match left.len() {
+                1 => "The seat of",
+                _ => "The seats of",
+            };
+            let has = if left.len() == 1 { "has" } else { "have" };
+            return format!(
+                "{have} {} {has} ended, and nobody is asked now",
+                names(&left)
+            );
         }
         let no_more = by(State::TakenBack);
         if !no_more.is_empty() {
@@ -540,7 +551,12 @@ impl Report {
         }
         let own = by(State::Own);
         if !own.is_empty() {
-            return format!("{} opened this", names(&own));
+            let others = each_once(self.of(State::Own).flat_map(|judged| &judged.others));
+            let with = match others.is_empty() {
+                true => String::new(),
+                false => format!(", with commits by {}", names(&others)),
+            };
+            return clip(&format!("{} opened this{with}", names(&own)), SAYS_CHARS);
         }
         match self.notes.len() {
             0 => "No notes about these files".into(),
@@ -594,14 +610,8 @@ pub fn judge(found: &Decisions, change: &Change, settings: &Settings) -> Report 
         settings,
         files: by_name(&change.files),
     };
-    let mut remarks = Vec::new();
-    let mut asked: Vec<Judged> = Vec::new();
-    for mark in &found.asks {
-        match rules.judged(mark) {
-            Some(judged) => asked.push(judged),
-            None => remarks.extend(rules.erased(mark)),
-        }
-    }
+    let asked = found.asks.iter().filter_map(|mark| rules.judged(mark));
+    let mut asked: Vec<Judged> = asked.collect();
     let shown = asked.iter().flat_map(|judged| &judged.asked.current);
     let shown: Vec<i64> = shown.map(|decision| decision.note).collect();
     let notes = found.notes.iter().filter_map(|decision| {
@@ -619,10 +629,9 @@ pub fn judge(found: &Decisions, change: &Change, settings: &Settings) -> Report 
     let notes = notes.collect();
     // The order of the record stays where nothing tells two apart.
     asked.sort_by_key(|judged| judged.state != State::Waiting);
-    remarks.splice(0..0, not_counted(&asked));
     Report {
         unknown: unknown(&asked),
-        remarks,
+        remarks: not_counted(&asked),
         asked,
         notes,
     }
@@ -698,28 +707,34 @@ impl Rules<'_> {
         person.is_some_and(|person| self.is_author(&person.github))
     }
 
-    /// Whether a writer is, or may be, somebody whose own work the change is.
-    fn is_own(&self, writer: &str) -> bool {
-        let settings = self.settings;
-        let person = settings.person_of(writer).or(settings.guess_of(writer));
-        person.is_some_and(|person| self.worked_on_it(&person.github))
+    /// Who else the commits are by than whoever opened the change. `web-flow` is what
+    /// GitHub calls itself when somebody merges on the website.
+    fn others(&self) -> Vec<Who> {
+        let helped = self
+            .change
+            .helped
+            .iter()
+            .filter(|login| !self.is_author(login));
+        let helped = helped.filter(|login| *login != "web-flow");
+        let who = helped.map(|login| match self.settings.person(login) {
+            Some(person) => person.into(),
+            None => Who::new(login, Some(login)),
+        });
+        who.collect()
     }
 
     /// Where the change stands with one mark. `None` when that is about no file here, or
     /// was taken back before anybody could have waited for it.
     ///
-    /// Of a note that was deleted nobody can say what it was about. So it holds up what
-    /// whoever deleted it works on, and nothing else: without that, deleting a note would
-    /// be a way around whoever marked it.
+    /// Whoever deletes a note takes nobody's mark off it, whoever they are: only the same
+    /// person ends it that way, from whichever of their seats.
     fn judged(&self, asked: &Asked) -> Option<Judged> {
         let deleted_by = asked.deleted_by.as_ref();
         let files = touched(&asked.files, &self.files);
-        let is_about = match deleted_by {
-            Some((by, _)) => self.is_own(by) && !self.settings.is_same_person(by, &asked.by),
-            None => !files.is_empty(),
-        };
+        let is_ended =
+            deleted_by.is_some_and(|(by, _)| self.settings.is_same_person(by, &asked.by));
         let was_open = |at: u64| self.change.opened.is_some_and(|opened| opened < at);
-        if !is_about || asked.taken_back.is_some_and(|at| !was_open(at)) {
+        if files.is_empty() || is_ended || asked.taken_back.is_some_and(|at| !was_open(at)) {
             return None;
         }
         let mut stand_in = self.named_for(&asked.by);
@@ -733,12 +748,14 @@ impl Rules<'_> {
             approved_by: None,
             is_refused: false,
             stand_in,
+            others: Vec::new(),
             deleted_by: deleted_by.map(|(by, at)| (self.settings.who(by), *at)),
             unseen: Vec::new(),
         };
         // The first of these that holds.
         judged.state = if self.is_by_author(&asked.by) && !judged.has_left {
             // Nobody can approve what they opened, so it would wait for ever.
+            judged.others = self.others();
             State::Own
         } else if asked.taken_back.is_some() {
             State::TakenBack
@@ -752,21 +769,6 @@ impl Rules<'_> {
             }
         };
         Some(judged)
-    }
-
-    /// What is said of a marked note that somebody deleted who has nothing to do with the
-    /// change.
-    fn erased(&self, asked: &Asked) -> Option<String> {
-        let (by, _) = asked.deleted_by.as_ref()?;
-        let settings = self.settings;
-        let is_asked = asked.taken_back.is_none() && !settings.is_same_person(by, &asked.by);
-        is_asked.then(|| {
-            let (by, whose) = (settings.who(by).name, settings.who(&asked.by).name);
-            format!(
-                "{by} deleted a note that {whose} asked to be asked about. crag cannot tell any \
-                 more what it was about."
-            )
-        })
     }
 
     /// Who is named to answer in the place of a writer: those named for that person,
@@ -838,11 +840,7 @@ impl Rules<'_> {
         }
         // Whoever asked knows what they asked for. Somebody else cannot have answered for
         // what was not asked yet.
-        let asked = match &judged.deleted_by {
-            Some((_, at)) => *at,
-            None => judged.asked.at,
-        };
-        let is_older = review.at.is_some_and(|at| at < asked);
+        let is_older = review.at.is_some_and(|at| at < judged.asked.at);
         if stands_in && is_older {
             return Some(Unseen::Older);
         }
@@ -851,9 +849,7 @@ impl Rules<'_> {
             Saw::Unknown => return Some(Unseen::Gone),
             Saw::Files(files) => by_name(files),
         };
-        let is_about = |file: &&Changed| {
-            judged.deleted_by.is_some() || judged.files.iter().any(|t| t.path == file.path)
-        };
+        let is_about = |file: &&Changed| judged.files.iter().any(|t| t.path == file.path);
         let about: Vec<&Changed> = self.change.files.iter().filter(is_about).collect();
         let had = |file: &Changed| file.names().any(|name| seen.contains_key(name));
         let is_same = |file: &Changed| {
@@ -1020,12 +1016,13 @@ mod tests {
         }
     }
 
+    /// Emily's mark on a note that somebody deleted since. What it was about it still has.
     fn deleted(by: &str) -> Asked {
         Asked {
-            by: "emily".into(),
-            at: 10,
             deleted_by: Some((by.into(), OPENED + 1)),
-            ..Asked::default()
+            current: Vec::new(),
+            marked: Decision::default(),
+            ..asked(10, "emily")
         }
     }
 
@@ -1299,9 +1296,21 @@ mod tests {
         assert_eq!(report.says(), "Ask Josh Miller first");
         let states: Vec<State> = report.asked.iter().map(|judged| judged.state).collect();
         assert_eq!(states, [State::Waiting, State::Own]);
-        let alone = judge(&found(vec![asked(1, "emily")]), &own, &settings(""));
+        let one = found(vec![asked(1, "emily")]);
+        let alone = judge(&one, &own, &settings(""));
         assert_eq!(alone.says(), "Emily Carter opened this");
         assert!(!alone.is_waiting());
+        // Somebody can push to her branch, and she is not asked about that. So it is said.
+        let helped = |all: &[&str]| Change {
+            helped: all.iter().map(|login| login.to_string()).collect(),
+            ..own.clone()
+        };
+        let mixed = helped(&["emilycarter", "web-flow", "JoshMiller", "ashleybrown"]);
+        let says = "Emily Carter opened this, with commits by Josh Miller and ashleybrown";
+        assert_eq!(judge(&one, &mixed, &settings("")).says(), says);
+        let hers = helped(&["EmilyCarter", "web-flow"]);
+        let says = "Emily Carter opened this";
+        assert_eq!(judge(&one, &hers, &settings("")).says(), says);
     }
 
     /// Whatever was said on the subject since is in `current`, and answers nothing: not
@@ -1373,14 +1382,17 @@ mod tests {
         assert_eq!(report.asked[0].state, State::Left);
         assert_eq!(
             report.says_on_github(),
-            "Emily Carter has left, and nobody is asked now"
+            "The seat of Emily Carter has ended, and nobody is asked now"
         );
         let gone = judge(
             &found(vec![asked(1, "ben")]),
             &change(),
             &Settings::default(),
         );
-        assert_eq!(gone.says(), "ben has left, and nobody is asked now");
+        assert_eq!(
+            gone.says(),
+            "The seat of ben has ended, and nobody is asked now"
+        );
     }
 
     /// Anybody on GitHub can have the name that was guessed.
@@ -1619,37 +1631,35 @@ mod tests {
         assert_eq!(says(&one, &named, &settings), waits);
     }
 
-    /// Any writer can delete any note, and what a deleted one was about nobody can say.
+    /// Any writer can delete any note. That ends nobody's mark but their own, whoever they
+    /// are and whether or not anybody said who that is.
     #[test]
-    fn a_marked_note_deleted_by_whoever_works_on_the_change_still_waits() {
+    fn a_marked_note_that_somebody_deleted_waits_as_before() {
         let gone = |by: &str| found(vec![deleted(by)]);
-        let by_josh = opened_by("joshmiller");
-        let report = judge(&gone("josh"), &by_josh, &settings(""));
         let waits = "Ask Emily Carter first";
-        assert_eq!(report.says(), waits);
-        assert_eq!(report.asked[0].files, []);
+        for by in ["josh", "nobody-named-this-one"] {
+            for author in ["joshmiller", "sarahjones", "acme-agent[bot]"] {
+                let report = judge(&gone(by), &opened_by(author), &settings(""));
+                assert_eq!(report.says(), waits, "{by} {author}");
+                assert_eq!(report.asked[0].files[0].path, "total.ts");
+            }
+        }
+        let report = judge(&gone("josh"), &change(), &settings(""));
         let (who, _) = report.asked[0].deleted_by.as_ref().unwrap();
         assert_eq!(who.name, "Josh Miller");
-        let helped = Change {
-            helped: vec!["joshmiller".into()],
-            ..opened_by("acme-agent[bot]")
-        };
-        assert_eq!(says(&gone("josh"), &helped, &settings("")), waits);
-        // An approval of just this change answers for it.
-        let mut approved = by_josh.clone();
-        approved.reviews = vec![review("emilycarter", Said::Approved)];
+        let approved = reviewed(&[("emilycarter", Said::Approved)]);
         let said = says(&gone("josh"), &approved, &settings(""));
         assert_eq!(said, "Emily Carter approved");
-        approved.reviews[0].saw = Saw::Files(vec![modified("other.ts")]);
-        assert_eq!(says(&gone("josh"), &approved, &settings("")), waits);
-        // On anybody else's change it is one line and holds nothing up, and deleting her
-        // own ends her mark.
-        let report = judge(&gone("josh"), &change(), &settings(""));
+        // It is about its own files, also for whoever deleted it.
+        let elsewhere = Change {
+            files: vec![modified("docs/new.md")],
+            ..opened_by("joshmiller")
+        };
+        let report = judge(&gone("josh"), &elsewhere, &settings(""));
         assert_eq!(report.says(), "No notes about these files");
-        let line = "Josh Miller deleted a note that Emily Carter asked to be asked about. crag \
-                    cannot tell any more what it was about.";
-        assert_eq!(report.remarks, [line]);
-        let own = judge(&gone("emily-desktop"), &by_josh, &settings(""));
+        assert_eq!(report.remarks, [] as [&str; 0]);
+        // She deleted it herself, on another computer of hers.
+        let own = judge(&gone("emily-desktop"), &change(), &settings(""));
         assert_eq!((own.asked, own.remarks), (vec![], vec![]));
     }
 

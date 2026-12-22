@@ -48,8 +48,9 @@ mod write;
 mod tests;
 
 pub use accept::{accept, Taken};
-pub use asks::{ask, asked_about, asked_first, has_asks, heard, own_asks, unclear, unheard};
-pub use asks::{AskDone, Asked, AskedAbout, Asker, NewAsk, OwnAsks, Unheard};
+pub use asks::{ask, asked_about, asked_first, asks_of, has_asks, heard};
+pub use asks::{own_asks, unclear, unheard};
+pub use asks::{AskDone, Asked, AskedAbout, Asker, Heard, NewAsk, OwnAsk, OwnAsks, Unheard};
 pub use decisions::{decisions, named_files, projects, topics};
 pub use decisions::{Decision, Decisions, NamedFile, Topic, Topics};
 pub use enter::{enter, put, put_wanted, saved_order, try_again, waits_for_a_session};

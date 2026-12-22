@@ -15,11 +15,11 @@
 //! stood before it.
 
 use super::asks::{covers, in_order, Asked, Asker, Cover};
-use super::place::{self, placed, Placed, Places, PLACED};
+use super::place::{self, placed, At, Placed, Places, PLACED};
 use super::{header_of, id_of, one_moment, payload_of, rest_of, view};
 use crate::store::stamp;
 use anyhow::{anyhow, Context, Result};
-use crag_record::{json, Id, Kind, Late, Note, Payload};
+use crag_record::{json, FileSeen, Id, Kind, Late, Note, Payload};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -101,9 +101,8 @@ pub struct Decisions {
 }
 
 /// The current notes of one project of core `core` that name a file `meets` says yes
-/// to, and the marks that hold over one. A mark on a note whose words are gone comes
-/// whatever the files are: nobody knows any more which they were. An absent project is
-/// the same as an empty one.
+/// to, and the marks that hold over one, also over a note that somebody deleted. An absent
+/// project is the same as an empty one.
 pub fn decisions(
     conn: &Connection,
     core: i64,
@@ -118,9 +117,8 @@ pub fn decisions(
     };
     let mut marked: HashSet<i64> = HashSet::new();
     for cover in covers(&mut subjects, core)? {
-        let is_here = cover.project == project.unwrap_or_default()
-            && cover.files.iter().any(|file| meets(&file.path));
-        if !(is_here || cover.is_deleted() && cover.holds()) {
+        let is_here = cover.project == project.unwrap_or_default();
+        if !is_here || !cover.files.iter().any(|file| meets(&file.path)) {
             continue;
         }
         let asked = cover.read(&mut subjects)?;
@@ -208,8 +206,9 @@ pub fn topics(conn: &Connection, core: i64, project: Option<&str>) -> Result<Top
     Ok(found)
 }
 
-/// The files the notes of a project name, current or not. A file comes once for each
-/// commit a note about it was saved at.
+/// The files the notes of a project name, current or not, and those somebody asked to be
+/// asked about whose note is deleted. A file comes once for each commit a note about it was
+/// saved at.
 pub fn named_files(conn: &Connection, core: i64, project: Option<&str>) -> Result<Vec<NamedFile>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT DISTINCT f.rel, f.commit_at, f.sha256 IS NOT NULL {OF_PROJECT}
@@ -223,7 +222,14 @@ pub fn named_files(conn: &Connection, core: i64, project: Option<&str>) -> Resul
             now: None,
         })
     })?;
-    Ok(files.collect::<rusqlite::Result<_>>()?)
+    let mut files: Vec<NamedFile> = files.collect::<rusqlite::Result<_>>()?;
+    let _one_moment = one_moment(conn)?;
+    for cover in covers(&mut Subjects::new(conn)?, core)? {
+        if cover.is_deleted() && cover.project == project.unwrap_or_default() {
+            files.extend(cover.files);
+        }
+    }
+    Ok(files)
 }
 
 /// What the repositories are called whose files the notes of a core name.
@@ -396,8 +402,8 @@ impl<'c> Subjects<'c> {
         Ok(found)
     }
 
-    /// The files of the nearest notes under `note` on its subject that name any.
-    pub fn files_under(&mut self, note: &Spot) -> Result<Vec<NamedFile>> {
+    /// The nearest notes under `note` on its subject that name a file.
+    fn naming_under(&mut self, note: &Spot) -> Result<Vec<Spot>> {
         let Some(subject) = &note.subject else {
             return Ok(Vec::new());
         };
@@ -408,15 +414,46 @@ impl<'c> Subjects<'c> {
                 naming.push(placed);
             }
         }
+        let nearest = self.places.heads(&naming)?.into_iter();
+        Ok(nearest.map(|placed| note.with(placed)).collect())
+    }
+
+    /// The files of the nearest notes under `note` on its subject that name any.
+    pub fn files_under(&mut self, note: &Spot) -> Result<Vec<NamedFile>> {
         let mut files: Vec<NamedFile> = Vec::new();
-        for nearest in self.places.heads(&naming)? {
-            for file in self.files_of(&note.with(nearest))? {
+        for nearest in self.naming_under(note)? {
+            for file in self.files_of(&nearest)? {
                 if !files.iter().any(|known| known.path == file.path) {
                     files.push(file);
                 }
             }
         }
         Ok(files)
+    }
+
+    /// What was signed of the files a signed note is about: its own, or those of the
+    /// notes under it.
+    pub fn signed_files(&mut self, note: &Spot) -> Result<Vec<FileSeen>> {
+        let mut all = vec![note.clone()];
+        if self.files_of(note)?.is_empty() {
+            all = self.naming_under(note)?;
+        }
+        let mut files: Vec<FileSeen> = Vec::new();
+        for note in all {
+            let Some(n) = note.placed.entry else { continue };
+            for file in self.rest(n)?.files {
+                if files.iter().all(|known| known.path != file.path) {
+                    files.push(file);
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    /// Whether the note of entry `upper` stands over that of entry `lower`, also when one
+    /// of them has no words any more.
+    pub fn is_over(&mut self, upper: i64, lower: i64) -> Result<bool> {
+        self.places.stands_over(At::Entry(upper), At::Entry(lower))
     }
 
     /// The files a note names. Of a signed one that is what was signed: the ledger it

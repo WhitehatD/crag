@@ -266,6 +266,8 @@ pub enum AskReply<'a> {
     Done(&'a AskDone),
     /// Nobody typed it.
     NotSaid,
+    /// They did, about this other note.
+    Used(i64),
     /// It is in a message whose writer the tool has not said yet.
     Unclear,
     /// This tool does not say who typed.
@@ -278,6 +280,7 @@ pub fn ask_reply(id: i64, first: bool, reply: AskReply) -> String {
         true => format!("crag ask-first {id}"),
         false => format!("crag ask-first --stop {id}"),
     };
+    let words = crate::words::ask_words(first);
     let not = if first {
         "Not marked"
     } else {
@@ -285,8 +288,12 @@ pub fn ask_reply(id: i64, first: bool, reply: AskReply) -> String {
     };
     match (reply, first) {
         (AskReply::NotSaid, _) => format!(
-            "{not}. Only a person can, and nobody wrote \"ask me first\" here. They can say it, or \
-             run {command}"
+            "{not}. Only a person can, and nobody wrote \"{words}\" here. They can say it, or run \
+             {command}"
+        ),
+        (AskReply::Used(other), _) => format!(
+            "{not}. What they wrote was for #{other}. For this one they can write \
+             \"{words} about #{id}\", or run {command}"
         ),
         (AskReply::Unseen(tool), _) => format!(
             "{not} yet. crag cannot see who typed in {tool}. Ask the person to run crag ask-first"
@@ -311,7 +318,8 @@ fn ask_done(id: i64, first: bool, done: &AskDone) -> String {
         AskDone::Marked {
             is_shared: false, ..
         } => format!(
-            "{marked}. #{id} is only on this computer, so no pull request will wait for it."
+            "{marked}. #{id} is only on this computer, so no pull request will wait for it. This \
+             puts it in the core your team shares: crag core move <owner/name> {id}"
         ),
         AskDone::Marked { .. } => format!("{marked}."),
         AskDone::TakenBack(others) if others.is_empty() => format!("{took}."),
@@ -833,7 +841,7 @@ mod tests {
             says(true, marked(false, true)),
             "Marked #12 ask me first. #12 names no file, so no pull request will wait for it."
         );
-        assert!(says(true, marked(true, false)).contains("only on this computer"));
+        assert!(says(true, marked(true, false)).ends_with("crag core move <owner/name> 12"));
         let emily = || vec!["Emily Carter".to_string()];
         assert_eq!(
             says(false, AskDone::Theirs(emily())),
@@ -853,7 +861,16 @@ mod tests {
             "Not marked yet. crag cannot see who typed in Cursor. Ask the person to run crag \
              ask-first"
         );
-        assert!(ask_reply(12, false, AskReply::NotSaid).ends_with("crag ask-first --stop 12"));
+        assert_eq!(
+            ask_reply(12, false, AskReply::NotSaid),
+            "Not taken back. Only a person can, and nobody wrote \"stop asking me first\" here. \
+             They can say it, or run crag ask-first --stop 12"
+        );
+        assert_eq!(
+            ask_reply(12, true, AskReply::Used(9)),
+            "Not marked. What they wrote was for #9. For this one they can write \"ask \
+             me first about #12\", or run crag ask-first 12"
+        );
 
         let saved_with = |only: bool| {
             saved(

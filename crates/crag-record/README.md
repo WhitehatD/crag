@@ -226,9 +226,12 @@ Repeating one renews it. No rule of section 3 reads it.
 |---|---|---|
 | `ask` | string | `first`: ask me first. `none`: no longer. Required. |
 | `how` | string | `said` to an agent, or `typed` as a command. Any other word is kept and shown as it is. Required. |
+| `project`, `files` | as in a note | with `first`: the project of the note, and the files it was about when its writer asked. A note that names none is about those of the note it stands over. |
 | `chain` | links | the agent and the session it was said to |
 
-It says nothing about what the note says and has no part in section 4. For one
+It says nothing about what the note says and has no part in section 4. Its files stay
+when the note is deleted, or anybody could end what somebody else asked for by deleting
+the note. For one
 note and one seat, the ask with the highest place is the current one. One whose
 words are gone counts as `first`. It shows what that writer's machine signed, not
 who sat in front of it.

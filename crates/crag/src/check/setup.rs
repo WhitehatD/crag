@@ -98,6 +98,7 @@ pub fn run(core: Option<&str>, here: &Path, db: &Path, install: &Install) -> Res
         }
     }
     lines.extend(odd_name(conn, record.core, core, &named)?);
+    lines.extend(only_here(conn, core, &named)?);
     out.extend(lines.iter().map(|line| wrapped(0, line)));
 
     let steps = Steps {
@@ -154,6 +155,31 @@ fn odd_name(conn: &Connection, n: i64, core: &str, named: &Named) -> Result<Opti
          word project in {CORE_FILE}. Without that the check finds no note.",
         printable(project),
         listed(&there)
+    )))
+}
+
+/// What is said when this person asked to be asked about something in this repository
+/// before it had a shared core. No pull request would ever wait for that, and nobody would
+/// know why.
+fn only_here(conn: &Connection, core: &str, named: &Named) -> Result<Option<String>> {
+    let project = named.project.as_deref().unwrap_or_default();
+    let own = record::own_asks(conn)?.marked.into_iter();
+    let own = own.filter(|own| !own.is_shared && own.project == project);
+    let notes: Vec<i64> = own.map(|own| own.note).collect();
+    if notes.is_empty() {
+        return Ok(None);
+    }
+    let numbers: Vec<String> = notes.iter().map(|note| format!("#{note}")).collect();
+    let (is, them) = match notes.len() {
+        1 => ("is", "it"),
+        _ => ("are", "them"),
+    };
+    let ids: Vec<String> = notes.iter().map(i64::to_string).collect();
+    Ok(Some(format!(
+        "You asked to be asked first about {}, which {is} only on this computer. No pull request \
+         waits for that before {them} {is} in {core}. Run crag core move {core} {}",
+        listed(&numbers),
+        ids.join(" ")
     )))
 }
 
@@ -337,7 +363,8 @@ impl Member {
         let mut said = vec![self.why.clone()];
         if self.has_left {
             said.push(format!(
-                "{} has left the team. Name who may answer in their place under stand_in.",
+                "The seat of {} has ended. If they write from another computer now, add its name \
+                 to these writers. Otherwise name who may answer in their place under stand_in.",
                 self.name
             ));
         }
@@ -499,6 +526,10 @@ impl Steps {
                     page("settings/rules", "Settings, Rules, Rulesets")
                 )),
                 say("An administrator can still merge by changing the rule."),
+                say(
+                    "To try it, have somebody else open a pull request that changes a file of a \
+                     note you marked. One you open yourself does not wait for you.",
+                ),
             ],
         ));
         steps

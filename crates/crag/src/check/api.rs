@@ -402,6 +402,34 @@ impl GitHub {
         Ok(all.into_iter().find(is_this))
     }
 
+    /// Whether a branch takes nothing before the check of this name passed, by a rule of
+    /// the repository or by the older settings of the branch.
+    pub fn requires(&self, branch: &str, context: &str) -> Result<bool> {
+        let branch = in_address(branch);
+        let is_this = |name: &Value| {
+            let name = name.as_str();
+            name.is_some_and(|name| name.eq_ignore_ascii_case(context))
+        };
+        let has = |checks: &Value| {
+            let mut checks = checks.as_array().into_iter().flatten();
+            checks.any(|check| is_this(check) || is_this(&check["context"]))
+        };
+        // Whoever may not be told, or a branch that is gone, has no rule crag can go by.
+        let known = |reply: Result<Value>| match reply {
+            Err(why) if matches!(status_of(&why), Some(403 | 404)) => Ok(Value::Null),
+            reply => reply.context("GitHub did not say what a branch requires"),
+        };
+        let rules = format!("{}/rules/branches/{branch}?per_page={PAGE}", self.repo);
+        let rules = known(self.get(&rules))?;
+        let mut rules = rules.as_array().into_iter().flatten();
+        if rules.any(|rule| has(&rule["parameters"]["required_status_checks"])) {
+            return Ok(true);
+        }
+        let there = known(self.get(&format!("{}/branches/{branch}", self.repo)))?;
+        let checks = &there["protection"]["required_status_checks"];
+        Ok(has(&checks["checks"]) || has(&checks["contexts"]))
+    }
+
     // --- What is written
 
     pub fn comment(&self, number: u64, body: &str) -> Result<Comment> {
@@ -476,6 +504,16 @@ fn needs(done: Result<Value>, permission: &str) -> Result<Value> {
         )),
         _ => why,
     })
+}
+
+/// A name of a branch, for an address: with nothing in it that means something there.
+fn in_address(name: &str) -> String {
+    let is_plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+    let one = |b: u8| match is_plain(b) {
+        true => char::from(b).to_string(),
+        false => format!("%{b:02X}"),
+    };
+    name.bytes().map(one).collect()
 }
 
 fn hex(sha: &str) -> Result<&str> {

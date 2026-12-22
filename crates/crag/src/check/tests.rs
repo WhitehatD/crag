@@ -207,9 +207,26 @@ impl Bed {
         let mut before = self.conn.prepare(before).unwrap();
         let before = before.query_map((public(key), id), |r| Ok(Id(r.get(0)?)));
         let before = before.unwrap().map(|id| id.unwrap());
-        let ask = if first { Asks::First } else { Asks::Nobody };
-        let (chain, how) = (Vec::new(), "said".to_string());
-        let payload = Payload::Ask(Ask { ask, chain, how });
+        let sql = "SELECT payload, (SELECT project FROM insights WHERE id = ?2)
+                     FROM record_entries WHERE id = ?1";
+        let row = |r: &rusqlite::Row| Ok((r.get::<_, Option<Vec<u8>>>(0)?, r.get(1)?));
+        let row = self.conn.query_row(sql, (self.entry(id).0, id), row);
+        let (note, project) = row.unwrap();
+        let note: Value = serde_json::from_slice(&note.unwrap_or(b"{}".to_vec())).unwrap();
+        let text = |value: &Value| value.as_str().map(String::from).filter(|t| !t.is_empty());
+        let file = |file: &Value| FileSeen {
+            path: text(&file[0]).unwrap(),
+            sha256: text(&file[1]),
+            commit: text(&file[2]),
+        };
+        let files = note["files"].as_array().into_iter().flatten().map(file);
+        let payload = Payload::Ask(Ask {
+            ask: if first { Asks::First } else { Asks::Nobody },
+            project,
+            files: files.collect(),
+            chain: Vec::new(),
+            how: "said".into(),
+        });
         let next = Next {
             parents: [self.entry(id)].into_iter().chain(before).collect(),
             created_at: micros(day),
@@ -795,12 +812,12 @@ fn somebody_who_left_or_is_not_known_is_waited_for_and_that_is_said() {
     assert_eq!(value["says"], "Ask Josh Miller first");
     assert_eq!(value["asks"][0]["by"]["has_left"], true);
     let (text, _) = bed.run(&[]);
-    let says = "\n  Sarah Jones has left the team\n\nAsk Josh Miller first\nIt waits until Josh \
-                Miller approves this pull request.\n";
+    let says = "\n  The seat Sarah Jones asked from has ended\n\nAsk Josh Miller first\nIt waits \
+                until Josh Miller approves this pull request.\n";
     assert!(text.contains(says), "{text}");
     let (comment, _) = bed.run(&["--markdown"]);
-    let says = "\n\nSarah Jones has left the team.\n\nIt waits until Josh Miller approves this \
-                pull request.\n";
+    let says = "\n\nThe seat Sarah Jones asked from has ended.\n\nIt waits until Josh Miller \
+                approves this pull request.\n";
     assert!(comment.contains(says), "{comment}");
     assert_eq!(
         bed.says(&["--approved-by", "joshmiller"]),
@@ -1218,6 +1235,7 @@ fn a_program_reads_this() {
       "asked_for_changes": false,
       "approved_by": null,
       "stand_in": [],
+      "commits_by_others": [],
       "deleted": null
     }}
   ],

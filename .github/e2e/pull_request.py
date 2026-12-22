@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,8 @@ class GitHub:
         self.git_root = git_root
         self.pulls, self.reviews, self.comments, self.statuses = {}, {}, [], {}
         self.made, self.is_installed, self.ended = 0, True, 0
+        # The branches whose rules want the check.
+        self.ruled = []
         self.writes, self.fetches = [], 0
         hub = self
 
@@ -193,6 +196,12 @@ class GitHub:
             case "DELETE", "issues", "comments", number:
                 self.comments = [c for c in self.comments if c["id"] != int(number)]
                 return 204, None
+            case "GET", "rules", "branches", branch:
+                checks = [{"context": "crag / decisions"}] if branch in self.ruled else []
+                return 200, [{"type": "required_status_checks",
+                              "parameters": {"required_status_checks": checks}}]
+            case "GET", "branches", _:
+                return 200, {"protected": False}
             case "GET", "commits", sha, "statuses":
                 return 200, self.statuses.get(sha, []) if first else []
             case "POST", "statuses", sha:
@@ -369,6 +378,16 @@ def emily_says_it(team, url):
     show("Her agent saves it, and is told", reply)
     expect("what she said is marked", re.search(r"Marked #\d+ ask me first\.", reply), reply)
     expect("and nothing is taken back after it", after == "", after)
+    marked = int(re.search(r"Marked #(\d+)", reply).group(1))
+    reply, _ = team.agent_saves(url, "emily-1", {"note": marked, "ask_first": False})
+    show("Her agent tries to take it off again", reply)
+    expect("what she said does not end it", reply.startswith("Not taken back.") and
+           'nobody wrote "stop asking me first" here' in reply, reply)
+    reply, after = team.agent_saves(url, "emily-1", {
+        "headline": "Logs are kept a year", "subject": "logs.kept", "files": ["src/other.ts"],
+        "ask_first": True, "story": "Logs are kept a year."})
+    show("Her agent marks something else with the same words", reply)
+    expect("one sentence is for one note", "Not marked. What they wrote was for #" in reply, reply)
 
 
 def josh_is_told(josh, url):
@@ -660,6 +679,45 @@ def main(crag):
         expect("a newer note does not take her mark away",
                hub.statuses[sha][0]["description"] == WAITS and hub.statuses[sha][0]["state"] == "failure"
                and TAX.split(".")[0] in comment and NEWER in comment, comment)
+
+        # Josh deletes her note. What it was about stays with her mark.
+        theirs = sqlite3.connect(josh.env["CRAG_DB"])
+        note = theirs.execute("SELECT id FROM insights WHERE headline = ?", [TAX]).fetchone()[0]
+        theirs.close()
+        said = josh.run("core", "delete-note", str(note))
+        show("Josh deletes her note", said)
+        expect("he is told that she still asks",
+               "Emilys-MacBook still asks to be asked first about its files." in said, said)
+        josh.run("core", "sync", CORE)
+        code, log = runner.woken(214, "pull_request")
+        comment = hub.comments[0]["body"]
+        show("The comment after that", comment)
+        expect("deleting it does not take her mark away",
+               (hub.statuses[sha][0]["state"], hub.statuses[sha][0]["description"]) == ("failure", WAITS)
+               and "deleted the note about it" in comment and "Prices include" not in comment, comment)
+        team.run("core", "sync", CORE)
+        listed = team.run("ask-first")
+        show("What Emily finds", listed)
+        expect("she finds it, with what it is about and how to end it", TOTAL in listed and
+               "josh deleted it" in listed and "crag ask-first --stop" in listed, listed)
+        # The same change in a pull request into a branch of his own, with one harmless file.
+        josh.git("push", "-q", str(there), "HEAD:refs/heads/josh-base")
+        josh.git("checkout", "-q", "-b", "detour")
+        josh.write("docs/new.md", "hello\n")
+        detour = josh.commit()
+        josh.git("push", "-q", str(there), "HEAD:refs/pull/215/head")
+        hub.pulls[215] = json.loads(json.dumps(hub.pulls[214])) | {"number": 215}
+        hub.pulls[215]["head"] |= {"ref": "detour", "sha": detour}
+        hub.pulls[215]["base"]["ref"] = "josh-base"
+        kept, hub.comments = hub.comments, []
+        code, log = runner.woken(215, "pull_request")
+        status = hub.statuses[detour][0]
+        show("Into a branch of his own", f"{log}\n{hub.comments[0]['body']}")
+        expect("a commit is not green for main because it passed somewhere else",
+               (status["state"], status["description"]) == ("pending", "Ask Emily Carter before this goes into main"),
+               status)
+        hub.comments = kept
+        del hub.pulls[215]
 
         # The same in the name of the crag app, once it is there.
         runner.has_the_app()

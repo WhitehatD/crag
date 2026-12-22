@@ -95,18 +95,26 @@ fn somebody_who_left_answers_for_nothing() {
     bed.change(21);
     let owner = installed(EMILY);
     record::remove(&bed.conn, &owner, bed.core, "sarah-laptop", 1, &[]).unwrap();
-    let left = "Sarah Jones has left, and nobody is asked now";
+    let left = "The seat of Sarah Jones has ended, and nobody is asked now";
     let approved = ["--author", "mallory", "--approved-by", "sarahjones"];
     assert_eq!(bed.says(&approved), left);
     assert_eq!(bed.says(&["--author", "sarahjones"]), left);
     let comment = bed.comment(&approved);
     let says =
-        "\n\nSarah Jones has left the team. Nobody is named to answer instead, so nobody is \
-                asked. Name somebody under stand\\_in in .crag/check.toml.\n";
+        "\n\nThe seat Sarah Jones asked from has ended. Nobody is named to answer instead, so \
+                nobody is asked. If Sarah Jones writes from another computer now, add its name to \
+                their writers in .crag/check.toml. Otherwise name somebody under stand\\_in there.\n";
     assert!(comment.ends_with(says), "{comment}");
     // Once somebody is named, that one is asked.
     bed.settle(22, &format!("stand_in = ['joshmiller']\n{known}"));
     assert_eq!(bed.says(&approved), "Ask Josh Miller first");
+    // Or she has another computer, and then it is her again.
+    record::let_in(&bed.conn, &owner, bed.core, &public(9), "sarah-desktop").unwrap();
+    bed.settle(
+        23,
+        &known.replace("'sarah-laptop'", "'sarah-laptop', 'sarah-desktop'"),
+    );
+    assert_eq!(bed.says(&["--author", "mallory"]), "Ask Sarah Jones first");
 }
 
 // --- What they saw
@@ -200,38 +208,58 @@ fn a_note_nobody_signed_does_not_hide_a_signed_one() {
     assert_eq!(bed.says(&["--record", &file]), WAITS_FOR_EMILY);
 }
 
-/// Any writer can delete any note, and with the words goes what it was about.
+/// Any writer can delete any note. What somebody asked for stays, about the files it was
+/// about and no others, and for everybody.
 #[test]
-fn a_marked_note_that_was_deleted_by_whoever_it_holds_up_still_does() {
+fn deleting_a_marked_note_is_no_way_around_whoever_marked_it() {
     let bed = Bed::new("deleted");
+    // Nobody said who this one is on GitHub, as with everybody who came later.
+    bed.git(16, &["checkout", "-q", "main"]);
+    bed.write(SETTINGS, &PEOPLE.replace("[\"josh\"]", "[]"));
+    bed.commit(16);
     let id = bed.decide(EMILY, 18, bed.note(TAX, &[TOTAL]));
     bed.branch("rework");
     let sha = bed.change(21);
     assert_eq!(bed.says(&BY_JOSH), WAITS_FOR_EMILY);
     record::delete(&bed.conn, &installed(JOSH), id).unwrap();
-    assert_eq!(bed.says(&BY_JOSH), WAITS_FOR_EMILY);
+    for author in ["joshmiller", "ashleybrown", "some-agent[bot]"] {
+        assert_eq!(bed.says(&["--author", author]), WAITS_FOR_EMILY, "{author}");
+    }
     let comment = bed.comment(&BY_JOSH);
     let start =
         "<!-- crag check -->\n**Ask Emily Carter first**\n\nEmily Carter asked to be asked \
-                 before a note changes, and Josh Miller deleted it on ";
+                 before this changes. josh deleted the note about it on ";
     assert!(comment.starts_with(start), "{comment}");
-    let end = ". crag cannot tell any more what it was about.\n\nIt waits until Emily Carter \
-               approves this pull request or no longer asks.\n";
-    assert!(comment.ends_with(end), "{comment}");
+    let end = format!(
+        ", so what it said is gone. This pull request changes `{TOTAL}`.\n\nIt waits until Emily \
+         Carter approves this pull request or no longer asks.\n"
+    );
+    assert!(comment.ends_with(&end), "{comment}");
     let approved = format!("emilycarter@{sha}");
     let approved = [&BY_JOSH[..], &["--approved-by", &approved]].concat();
     assert_eq!(bed.says(&approved), APPROVED);
     let file = bed.export();
     let there = [&BY_JOSH[..], &["--record", &file]].concat();
     assert_eq!(bed.says(&there), WAITS_FOR_EMILY);
-    // It holds nobody else up, and one line says that it happened.
-    let other = ["--author", "ashleybrown"];
-    let value = bed.json(&other);
-    assert_eq!(value["says"], NONE);
-    let says = "Josh Miller deleted a note that Emily Carter asked to be asked about. crag cannot \
-                tell any more what it was about.";
-    assert_eq!(value["remarks"][0], says);
-    // What was over it is all the more hers to say.
+    // The file has another name by now, which nothing but the mark could tell.
+    bed.git(22, &["checkout", "-q", "main"]);
+    bed.git(22, &["mv", TOTAL, "src/sum.ts"]);
+    bed.commit(22);
+    bed.git(22, &["checkout", "-q", "-b", "later"]);
+    bed.add_to("src/sum.ts", "x");
+    bed.commit(23);
+    assert_eq!(bed.says(&BY_JOSH), WAITS_FOR_EMILY);
+    // What else he works on is nobody's to hold up.
+    bed.git(23, &["checkout", "-q", "-B", "docs", "main"]);
+    bed.write("docs/new.md", "hello\n");
+    bed.commit(23);
+    let value = bed.json(&BY_JOSH);
+    assert_eq!(
+        (&value["says"], &value["remarks"]),
+        (&NONE.into(), &serde_json::json!([]))
+    );
+    // She ends it herself.
+    bed.git(23, &["checkout", "-q", "later"]);
     bed.mark(EMILY, 24, id, false);
     assert_eq!(bed.says(&BY_JOSH), NONE);
 }

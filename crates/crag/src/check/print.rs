@@ -20,6 +20,8 @@ pub struct Shown {
     /// What is worth knowing about the notes themselves and not about this change. A
     /// pull request does not say it: it would be under every one.
     pub asides: Vec<String>,
+    /// Which files the change edits that say what the check looks for and who answers.
+    pub edits: Vec<String>,
     /// Whether no note at all is about a file of the repository.
     pub is_unnamed: bool,
     pub core: String,
@@ -171,8 +173,8 @@ fn who_asked(judged: &Judged) -> String {
     match &judged.deleted_by {
         None => format!("{by} asked to be asked before this changes."),
         Some((who, at)) => format!(
-            "{by} asked to be asked before a note changes, and {} deleted it on {}. crag cannot \
-             tell any more what it was about.",
+            "{by} asked to be asked before this changes. {} deleted the note about it on {}, so \
+             what it said is gone.",
             who.name,
             long_date(*at)
         ),
@@ -185,7 +187,7 @@ fn about_answer(judged: &Judged, is_only: bool) -> Vec<String> {
     let by = &judged.by.name;
     let mut said = Vec::new();
     if judged.has_left {
-        said.push(format!("{by} has left the team."));
+        said.push(format!("The seat {by} asked from has ended."));
     }
     match judged.state {
         State::Waiting if judged.is_refused && !is_only => {
@@ -194,12 +196,19 @@ fn about_answer(judged: &Judged, is_only: bool) -> Vec<String> {
         State::Waiting | State::Approved | State::TakenBack if is_only => {}
         State::Waiting => {}
         State::Approved => said.push(approved(judged) + "."),
-        State::Own => said.push(format!(
-            "{by} opened this pull request, so nobody else is asked."
-        )),
+        State::Own => {
+            said.push(format!(
+                "{by} opened this pull request, so nobody else is asked."
+            ));
+            let others: Vec<&str> = judged.others.iter().map(|who| &*who.name).collect();
+            if !others.is_empty() {
+                said.push(format!("It also has commits by {}.", list(&others, "and")));
+            }
+        }
         State::Left => said.push(format!(
-            "Nobody is named to answer instead, so nobody is asked. Name somebody under stand_in \
-             in {SETTINGS}."
+            "Nobody is named to answer instead, so nobody is asked. If {by} writes from another \
+             computer now, add its name to their writers in {SETTINGS}. Otherwise name somebody \
+             under stand_in there."
         )),
         State::TakenBack => said.push(format!("{by} no longer asks.")),
     }
@@ -350,7 +359,7 @@ pub fn text(shown: &Shown) -> String {
 pub fn remarks_of(shown: &Shown) -> Vec<&String> {
     let report = &shown.report;
     let all = report.unknown.iter().chain(&report.remarks);
-    all.chain(&shown.asides).collect()
+    all.chain(&shown.edits).chain(&shown.asides).collect()
 }
 
 /// Why it could not look: what is wrong, and then each reason for that.
@@ -446,6 +455,7 @@ fn json_ask(shown: &Shown, judged: &Judged) -> Value {
         "asked_for_changes": judged.is_refused,
         "approved_by": judged.approved_by.as_ref().map(json_name),
         "stand_in": judged.stand_in.iter().map(json_name).collect::<Vec<_>>(),
+        "commits_by_others": judged.others.iter().map(json_name).collect::<Vec<_>>(),
         "deleted": judged.deleted_by.as_ref().map(|(who, at)| {
             json!({ "name": who.name, "github": who.github, "date": json_day(*at) })
         }),
@@ -517,11 +527,14 @@ pub fn markdown(shown: &Shown, with_words: bool) -> Comment {
     let report = &shown.report;
     let fold = notes(report, with_words);
     if report.asked.is_empty() {
-        // The fold is the whole comment, and says it all.
-        let body = match fold.is_empty() {
+        // The fold says it all, but for what else there is to know.
+        let mut body = match fold.is_empty() {
             true => format!("{MARK}\n{}.\n", report.says()),
             false => format!("{MARK}\n"),
         };
+        for remark in report.remarks.iter().chain(&shown.edits) {
+            body.push_str(&format!("\n{}\n", plain(remark)));
+        }
         return Comment { body, fold };
     }
     let mut body = String::new();
@@ -641,7 +654,36 @@ fn comment(shown: &Shown, most: usize, words: Words) -> String {
         let more = many(report.remarks.len() - REMARKS, "more remark");
         parts.push(format!("The log has {more}."));
     }
+    parts.extend(shown.edits.iter().map(|edit| plain(edit)));
     format!("{MARK}\n{}\n", parts.join("\n\n"))
+}
+
+/// Of a change that passes where it goes now, what is said about where it does not yet:
+/// `there` is what came of comparing it with branch `default`, and it goes into `now`.
+pub fn not_there_yet(there: &Report, now: &str, default: &str) -> String {
+    let who: Vec<&str> = there.waiting_for().iter().map(|who| &*who.name).collect();
+    let who = plain(&list(&who, "and"));
+    let mut files: Vec<String> = Vec::new();
+    for file in there.waiting().flat_map(|judged| &judged.files) {
+        let file = code(&file.path);
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    if files.len() > FILES {
+        let more = many(files.len() - FILES, "more file");
+        files.truncate(FILES);
+        files.push(more);
+    }
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let files = list(&files, "and");
+    let (now, default) = (code(now), code(default));
+    format!(
+        "This passes where it goes now. Together with what is in {now} already, it also changes \
+         {files} in {default}, and {who} asked to be asked before that changes. A commit has one \
+         answer on GitHub, wherever it goes. So this one stays open, and is asked about in a pull \
+         request into {default}."
+    )
 }
 
 /// The words of a note in a frame.

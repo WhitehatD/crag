@@ -2565,12 +2565,13 @@ mod tests {
                 &url,
             )
         };
-        assert_eq!(run("s1"), "");
         let told: serde_json::Value = serde_json::from_str(&run("s2")).unwrap();
         let says = told["hookSpecificOutput"]["additionalContext"]
             .as_str()
             .unwrap();
         assert!(says.starts_with("Not marked. Only a person can"), "{says}");
+        // Where it was said it is still good.
+        assert_eq!(run("s1"), "");
         let conn = rusqlite::Connection::open(&db).unwrap();
         let marks = "SELECT COUNT(*) FROM record_entries WHERE kind = 7";
         let marks: i64 = conn.query_row(marks, [], |r| r.get(0)).unwrap();

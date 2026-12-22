@@ -466,6 +466,8 @@ impl Here<'_> {
             eprintln!("{line}");
         }
         let mut out = deleted_text(id, &deleted);
+        let askers = record::asked_first(&conn, &[id])?.remove(&id);
+        out.push_str(&still_asked(&askers.unwrap_or_default()));
         if record::has_erased_in_log(&conn)? {
             out.push_str(
                 "Another process was reading, so the files of this ledger can still hold the \
@@ -705,6 +707,7 @@ impl Here<'_> {
         let last = given.last.iter();
         let last = last.map(|word| record::entry_named(&conn, core, word));
         let last = last.collect::<Result<Vec<_>>>()?;
+        let asks = record::asks_of(&conn, core, label)?;
         let removed = sync::remove_member(&conn, self.install, core, label, &last)?;
         let mut out = if removed.could_write {
             format!(
@@ -718,6 +721,17 @@ impl Here<'_> {
                  the core has a new key that only the members who stay receive.\n"
             )
         };
+        if asks > 0 {
+            writeln!(
+                out,
+                "{label} asked to be asked first about {}. No pull request waits for {label} any \
+                 more. If the same person writes from another computer now, put its name beside \
+                 {label} under writers in {}, and it does again. Otherwise somebody under stand_in \
+                 there can answer.",
+                many(asks, "note"),
+                crag_core::check::SETTINGS
+            )?;
+        }
         if !removed.others.is_empty() {
             writeln!(
                 out,
@@ -1345,6 +1359,22 @@ fn deleted_text(id: i64, deleted: &record::Deleted) -> String {
     out
 }
 
+/// What is said to somebody who deleted a note that others want to be asked about.
+fn still_asked(askers: &[record::Asker]) -> String {
+    let names: Vec<&str> = askers.iter().map(|asker| &*asker.name).collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    let (ask, they) = match names.len() {
+        1 => ("asks", "they"),
+        _ => ("ask", "each of them"),
+    };
+    format!(
+        "{} still {ask} to be asked first about its files. Only {they} can end that.\n",
+        crag_core::words::printable(&names.join(", "))
+    )
+}
+
 fn moved_text(moved: &[(i64, record::Moved)]) -> String {
     let Some((_, first)) = moved.first() else {
         return String::new();
@@ -1683,6 +1713,7 @@ mod tests {
             how: Some("typed"),
             harness: None,
             session: None,
+            message: None,
         };
         record::ask(&ana.conn(), ana.here().install, &ask).unwrap();
         let file = ana.dir.join("core.jsonl");
@@ -2139,11 +2170,43 @@ mod tests {
             ana.here().remove_member(&words)
         };
         assert!(why(end("--last zz")).contains("acme/backend has no entry zz"));
+        // What somebody asked for hangs on their seat, and deleting the note ends it only
+        // for whoever asked.
+        let three = tower.save("t", "the third");
+        tower
+            .here()
+            .move_notes(&args(&format!("acme/backend #{three}")))
+            .unwrap();
+        tower.here().sync(&[]).unwrap();
+        ben.here().sync(&[]).unwrap();
+        let there = "SELECT id FROM insights WHERE content = 'the third'";
+        let there: i64 = ben.conn().query_row(there, [], |r| r.get(0)).unwrap();
+        let ask = record::NewAsk {
+            note: there,
+            first: true,
+            how: Some("typed"),
+            harness: None,
+            session: None,
+            message: None,
+        };
+        record::ask(&ben.conn(), &ben.install, &ask).unwrap();
+        ben.here().sync(&[]).unwrap();
+        tower.here().sync(&[]).unwrap();
+        let deleted = tower.here().delete_note(&[three.to_string()]).unwrap();
+        let still =
+            "desktop still asks to be asked first about its files. Only they can end that.\n";
+        assert!(deleted.ends_with(still), "{deleted}");
+        tower.here().sync(&[]).unwrap();
+        ana.here().sync(&[]).unwrap();
+        ben.here().sync(&[]).unwrap();
         assert_eq!(
             end(&format!("--last {}", &last[..8])).unwrap(),
             "desktop is out of acme/backend. What desktop signs from now on does not count, and \
              the core has a new key that only the members who stay receive. What desktop has \
-             already stays there.\n"
+             already stays there.\ndesktop asked to be asked first about 1 note. No pull request \
+             waits for desktop any more. If the same person writes from another computer now, put \
+             its name beside desktop under writers in .crag/check.toml, and it does again. \
+             Otherwise somebody under stand_in there can answer.\n"
         );
         let (said, code) = ben.here().sync(&[]).unwrap();
         assert!(said.starts_with(&format!(

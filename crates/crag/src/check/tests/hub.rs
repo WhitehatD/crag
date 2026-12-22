@@ -56,9 +56,9 @@ pub struct State {
     since: BTreeMap<u64, Value>,
     reviews: BTreeMap<u64, Vec<Value>>,
     /// Each with the pull request it is on.
-    comments: Vec<(u64, Value)>,
+    pub comments: Vec<(u64, Value)>,
     /// Of each commit, the newest first.
-    statuses: BTreeMap<String, Vec<Value>>,
+    pub statuses: BTreeMap<String, Vec<Value>>,
     /// Every call that changed something.
     writes: Vec<String>,
     /// Calls that are refused, by how they start, with the status and how often.
@@ -69,6 +69,10 @@ pub struct State {
     /// Who wrote the commits of a pull request, and when it was made to go elsewhere.
     pub wrote: BTreeMap<u64, Vec<&'static str>>,
     pub retargeted: BTreeMap<u64, String>,
+    /// The branches whose rules want the check before anything goes in, by the new way of
+    /// GitHub and by the older one.
+    pub ruled: Vec<&'static str>,
+    pub protected: Vec<&'static str>,
     /// The day it is, in December 2026.
     pub today: u32,
     /// Another run that writes a comment right before this one does.
@@ -256,6 +260,27 @@ impl State {
                 }
                 self.comments[at].1["body"] = body["body"].clone();
                 (200, self.comments[at].1.clone())
+            }
+            ("GET", ["rules", "branches", branch]) => {
+                let checks = match self.ruled.contains(branch) {
+                    true => json!([{ "context": "build" }, { "context": NAME }]),
+                    false => json!([{ "context": "build" }]),
+                };
+                let checks = json!({ "required_status_checks": checks });
+                let rule = json!({ "type": "required_status_checks", "parameters": checks });
+                (200, json!([{ "type": "deletion" }, rule]))
+            }
+            ("GET", ["branches", branch]) => {
+                let is_protected = self.protected.contains(branch);
+                let contexts = if is_protected {
+                    json!([NAME])
+                } else {
+                    json!([])
+                };
+                let checks = json!({ "contexts": contexts, "checks": [] });
+                let protection = json!({ "required_status_checks": checks });
+                let there = json!({ "protected": is_protected, "protection": protection });
+                (200, there)
             }
             ("GET", ["commits", sha, "statuses"]) => {
                 let all = self.statuses.get(*sha).cloned().unwrap_or_default();

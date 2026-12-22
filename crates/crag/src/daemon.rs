@@ -1319,10 +1319,11 @@ fn declare_on_note(
 /// and says what came of it.
 ///
 /// An agent sets the field, and an agent's word is not a person's. It counts together
-/// with what the person typed: one of their last messages has to say so. Only the hook
-/// knows which session this is ([`edited`]), so where the client does not say it, any
-/// session of that tool is looked at here and the very one there. A tool that does not
-/// show who typed gets the same answer whoever did: the mark waits for the person.
+/// with what the person typed: one of their last messages has to say so, in the words for
+/// this and not for the other, and no message is good for two notes unless it names them.
+/// Only the hook knows which session this is ([`edited`]), so where the client does not
+/// say it, any session of that tool is looked at here and the very one there. A tool that
+/// does not show who typed gets the same answer whoever did: the mark waits for the person.
 fn ask_first(
     app: &App,
     conn: &rusqlite::Connection,
@@ -1337,21 +1338,27 @@ fn ask_first(
     let said_in = session.session_id.as_deref();
     let shows_who = harness.filter(|harness| harness.ask_first() == "say");
     let is_said = match shows_who {
-        Some(harness) => crag_core::observe::asked_me_first(conn, harness.name(), said_in)?,
+        Some(harness) => {
+            crag_core::observe::asked_me_first(conn, harness.name(), said_in, id, first)?
+        }
         None => AskedMeFirst::Unclear,
     };
-    if is_said == AskedMeFirst::No {
-        return Ok(ask_reply(id, first, AskReply::NotSaid));
-    }
+    let message = match is_said {
+        AskedMeFirst::Yes(message) => Some(message),
+        AskedMeFirst::Unclear => None,
+        AskedMeFirst::Used(other) => return Ok(ask_reply(id, first, AskReply::Used(other))),
+        AskedMeFirst::No => return Ok(ask_reply(id, first, AskReply::NotSaid)),
+    };
     let done = record::ask(
         conn,
         &app.install,
         &record::NewAsk {
             note: id,
             first,
-            how: (is_said == AskedMeFirst::Yes).then_some("said"),
+            how: message.map(|_| "said"),
             harness: harness.map(|harness| harness.name()).or(client),
             session: said_in,
+            message,
         },
     )?;
     app.to_sign.notify_one();
@@ -1382,13 +1389,17 @@ fn heard_in(
     let Some(harness) = harness.filter(|harness| harness.ask_first() == "say") else {
         return Ok(None);
     };
-    let is_said = match crag_core::observe::asked_me_first(conn, harness.name(), Some(session))? {
-        AskedMeFirst::Yes => Some(true),
-        AskedMeFirst::Unclear if !is_over => None,
-        _ => Some(false),
+    let (note, first) = (waits.note, waits.first);
+    let name = harness.name();
+    let is_said = crag_core::observe::asked_me_first(conn, name, Some(session), note, first)?;
+    let (heard, says) = match is_said {
+        AskedMeFirst::Yes(message) => (record::Heard::Said(Some(message)), None),
+        AskedMeFirst::Unclear if !is_over => (record::Heard::Unclear, None),
+        AskedMeFirst::Used(other) => (record::Heard::NotSaid, Some(AskReply::Used(other))),
+        _ => (record::Heard::NotSaid, Some(AskReply::NotSaid)),
     };
-    record::heard(conn, waits.note, session, is_said)?;
-    Ok((is_said == Some(false)).then(|| ask_reply(waits.note, waits.first, AskReply::NotSaid)))
+    record::heard(conn, note, session, heard)?;
+    Ok(says.map(|says| ask_reply(note, first, says)))
 }
 
 /// Puts who asked to be asked first beside each of these hits, for

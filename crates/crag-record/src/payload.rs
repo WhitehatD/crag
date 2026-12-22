@@ -165,6 +165,10 @@ words! {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ask {
     pub ask: Asks,
+    /// The project of the note and the files it was about, as they were when somebody
+    /// asked. Whoever deletes the note does not erase them here.
+    pub project: Option<String>,
+    pub files: Vec<FileSeen>,
     /// The agent and the session it was said to, when it was.
     pub chain: Vec<Link>,
     /// How the person did it: `said` to an agent, or `typed` as a command. Any
@@ -256,8 +260,15 @@ impl Payload {
             Payload::Ask(ask) => {
                 put("ask", text(ask.ask.as_str()));
                 put("how", text(&ask.how));
-                if let Some(chain) = list_of(&ask.chain, link_value) {
-                    put("chain", chain);
+                let optional = [
+                    ("project", ask.project.as_deref().map(text)),
+                    ("files", list_of(&ask.files, file_value)),
+                    ("chain", list_of(&ask.chain, link_value)),
+                ];
+                for (key, value) in optional {
+                    if let Some(value) = value {
+                        put(key, value);
+                    }
                 }
             }
         }
@@ -383,6 +394,8 @@ fn note(o: &Object, parents: usize) -> Option<Note> {
 fn ask(o: &Object) -> Option<Ask> {
     Some(Ask {
         ask: required(o, "ask", |v| Asks::parse(word(v)?))?,
+        project: optional(o, "project", string)?,
+        files: optional(o, "files", |v| list(v, file))?.unwrap_or_default(),
         chain: optional(o, "chain", chain)?.unwrap_or_default(),
         how: required(o, "how", string)?,
     })
@@ -606,9 +619,21 @@ mod tests {
             epoch: u32::MAX,
         });
         let identity = Payload::Identity(vec![link("person", "ana"), link("machine", "laptop")]);
-        let asks = |ask, chain, how: &str| {
-            let how = how.into();
-            Payload::Ask(Ask { ask, chain, how })
+        let asks = |ask, chain, how: &str| Ask {
+            ask,
+            project: None,
+            files: Vec::new(),
+            chain,
+            how: how.into(),
+        };
+        let about = Ask {
+            project: Some("shop".into()),
+            files: vec![FileSeen {
+                path: "a.rs".into(),
+                sha256: Some(HEX.into()),
+                commit: None,
+            }],
+            ..asks(Asks::First, vec![], "said")
         };
         for (payload, text) in [
             (genesis, r#"{"label":"ana","name":"acme/backend"}"#),
@@ -633,11 +658,15 @@ mod tests {
                 r#"{"chain":[["person","ana"],["machine","laptop"]]}"#,
             ),
             (
-                asks(Asks::First, vec![link("agent", "codex")], "said"),
+                Payload::Ask(asks(Asks::First, vec![link("agent", "codex")], "said")),
                 r#"{"ask":"first","chain":[["agent","codex"]],"how":"said"}"#,
             ),
             (
-                asks(Asks::Nobody, vec![], "typed"),
+                Payload::Ask(about),
+                r#"{"ask":"first","files":[["a.rs","HEX",""]],"how":"said","project":"shop"}"#,
+            ),
+            (
+                Payload::Ask(asks(Asks::Nobody, vec![], "typed")),
                 r#"{"ask":"none","how":"typed"}"#,
             ),
         ] {
@@ -803,6 +832,9 @@ mod tests {
             (Ask, r#"{"how":"said"}"#),
             (Ask, r#"{"ask":"second","how":"said"}"#),
             (Ask, r#"{"ask":"first","chain":[],"how":"said"}"#),
+            (Ask, r#"{"ask":"first","files":[],"how":"said"}"#),
+            (Ask, r#"{"ask":"first","files":["a.rs"],"how":"said"}"#),
+            (Ask, r#"{"ask":"first","how":"said","project":1}"#),
         ] {
             let bad = bad.replace("HEX", HEX);
             assert_eq!(read(kind, &bad, 2), None, "{kind:?} {bad}");
