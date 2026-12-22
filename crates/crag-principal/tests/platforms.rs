@@ -494,7 +494,7 @@ fn the_settings_in_the_readme_are_taken() {
         )
         .unwrap();
     let (settings, _) = rest.split_once("```").unwrap();
-    assert_eq!(settings.matches("[[issuer]]").count(), 8);
+    assert_eq!(settings.matches("[[issuer]]").count(), 9);
     Organisation::from_toml(settings).unwrap();
 }
 

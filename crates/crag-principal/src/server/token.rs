@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 /// Longer than any platform's token, and about what an HTTP header may be.
-const MAX_TOKEN: usize = 16 << 10;
+pub(super) const MAX_TOKEN: usize = 16 << 10;
 
 /// A signature algorithm a token may use. RFC 8725, section 3.1: no other
 /// one is ever run, whatever the token's header asks for. None of them takes a
@@ -18,6 +18,8 @@ pub(crate) enum Algorithm {
     Rs256,
     #[serde(rename = "ES256")]
     Es256,
+    #[serde(rename = "ES384")]
+    Es384,
     /// With an Ed25519 key (RFC 8037, section 3.1); Ed448 is not read.
     #[serde(rename = "EdDSA")]
     EdDsa,

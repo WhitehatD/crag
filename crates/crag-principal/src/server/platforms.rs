@@ -16,6 +16,7 @@ pub(crate) enum Preset {
     Circleci,
     Buildkite,
     Spiffe,
+    Aws,
     /// Any other OpenID Connect issuer; the settings say what its subject is.
     Custom,
 }
@@ -47,7 +48,7 @@ pub(crate) struct Map {
     pub attributes: &'static [(&'static str, &'static str)],
 }
 
-pub(crate) const PRESETS: [Preset; 8] = [
+pub(crate) const PRESETS: [Preset; 9] = [
     Preset::GithubActions,
     Preset::GitlabCi,
     Preset::Kubernetes,
@@ -55,6 +56,7 @@ pub(crate) const PRESETS: [Preset; 8] = [
     Preset::Circleci,
     Preset::Buildkite,
     Preset::Spiffe,
+    Preset::Aws,
     Preset::Custom,
 ];
 
@@ -68,6 +70,7 @@ impl Preset {
             Preset::Circleci => &CIRCLECI,
             Preset::Buildkite => &BUILDKITE,
             Preset::Spiffe => &SPIFFE,
+            Preset::Aws => &AWS,
             Preset::Custom => &CUSTOM,
         }
     }
@@ -294,7 +297,8 @@ const BUILDKITE: Platform = Platform {
     ],
 };
 
-/// <https://github.com/spiffe/spiffe/blob/main/standards/JWT-SVID.md>
+/// <https://github.com/spiffe/spiffe/blob/main/standards/JWT-SVID.md>, and the
+/// X.509-SVID beside it, which has the same name and the same bundle.
 ///
 /// The issuer is the trust domain in `sub`. The program that hands out SPIFFE
 /// identities on a machine may give the same token again.
@@ -308,6 +312,31 @@ const SPIFFE: Platform = Platform {
         subject: &["sub"],
         attributes: &[],
     }],
+};
+
+/// <https://docs.aws.amazon.com/STS/latest/APIReference/API_GetCallerIdentity.html>
+///
+/// Not a token: the claims are AWS's answer, taken apart in `aws.rs`. The
+/// session is a name that whoever assumed the role chose. An IAM user is a
+/// workload too, because AWS does not say whether a person or a program has its
+/// keys.
+const AWS: Platform = Platform {
+    method: Method::AwsSts,
+    issuer: Some("https://sts.amazonaws.com"),
+    owners: &["account", "arn"],
+    single_use: true,
+    links: &[
+        Map {
+            kind: Kind::Organisation,
+            subject: &["account"],
+            attributes: &[("partition", "partition")],
+        },
+        Map {
+            kind: Kind::Workload,
+            subject: &["principal"],
+            attributes: &[("session", "session"), ("user_id", "user_id")],
+        },
+    ],
 };
 
 const CUSTOM: Platform = Platform {

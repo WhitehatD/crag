@@ -1,5 +1,5 @@
-//! Checking the tokens that platforms give their jobs and workloads, for a
-//! server.
+//! Checking who someone is, for a server: the tokens that platforms give their
+//! jobs and workloads, and the logins of those that have a key.
 //!
 //! ```no_run
 //! use crag_principal::server::{Error, Https, Organisation, Verifier};
@@ -30,7 +30,7 @@
 //! 1. It is a signed JWT of at most 16 KiB, needs no extension and does not
 //!    say it is another type.
 //! 2. Its issuer is one the organisation trusts, and its algorithm is one the
-//!    organisation allows for it: RS256, ES256 or EdDSA with Ed25519.
+//!    organisation allows for it: RS256, ES256, ES384 or EdDSA with Ed25519.
 //! 3. One of that issuer's current keys, of the type for that algorithm, made
 //!    its signature.
 //! 4. It has not expired, is not from the future, and is not good for longer
@@ -39,48 +39,67 @@
 //! 6. It has the claims the organisation requires.
 //! 7. It was not used before, where the platform gives a new one each time.
 //!
+//! Where there is no token, the client asks for a [`Verifier::challenge`] and
+//! answers it with one of three logins. Each is taken once:
+//!
+//! | The client has | It sends | The server calls |
+//! | --- | --- | --- |
+//! | an AWS role | [`AwsLogin`](crate::AwsLogin) | [`Verifier::verify_aws`] |
+//! | a SPIFFE certificate | [`CertificateLogin`](crate::CertificateLogin) | [`Verifier::verify_certificate`] |
+//! | a key of its own | [`DeviceLogin`](crate::DeviceLogin) | [`Verifier::verify_device`], after [`Verifier::enroll`] |
+//!
 //! The caller passes the time. The only network access is through [`Fetch`],
-//! and only to an issuer the organisation trusts.
+//! and only to an issuer the organisation trusts, and through the
+//! [`crag_aws::Transport`] given to `verify_aws`.
 
 mod act;
+mod aws;
+mod certificate;
+mod devices;
 mod fetch;
 mod keys;
+mod once;
 mod platforms;
 mod token;
 mod trust;
 mod verify;
+mod x509;
 
+pub use devices::{join_token, Device, DeviceStore, JoinGrant, Scope};
 pub use fetch::{Fetch, Https};
 pub use trust::Organisation;
 pub use verify::{Verified, Verifier};
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
+use token::Algorithm;
 
-/// Why a token was not taken, or settings were not. No message has any of the
-/// token in it.
+/// Why a token or a login was not taken, or settings were not. No message has
+/// any of the token in it.
 ///
-/// [`Keys`](Error::Keys) and [`Busy`](Error::Busy) are the server's trouble
-/// and may pass; the others are about the token or the settings.
+/// [`Keys`](Error::Keys), [`Aws`](Error::Aws), [`Store`](Error::Store),
+/// [`Busy`](Error::Busy) and [`Crypto`](Error::Crypto) are the server's trouble
+/// and may pass; the others are about the token, the login or the settings.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("the trust settings cannot be used: {0}")]
     Settings(String),
     #[error("this is not a token that is read here: {0}")]
     Malformed(&'static str),
-    #[error("the token's issuer is not one this organisation trusts")]
+    #[error("the issuer is not one this organisation trusts")]
     Issuer,
-    #[error("the token's signature algorithm is not allowed")]
+    #[error("the signature algorithm is not allowed")]
     Algorithm,
     /// The reason names a URL and what it answered. It is for the server's log.
     #[error("the issuer's keys could not be had: {0}")]
     Keys(String),
-    #[error("the issuer has no key like the one that signed the token")]
+    #[error("the issuer has no key like the one that signed it")]
     UnknownKey,
-    #[error("the token's signature is not its issuer's")]
+    #[error("the signature is not by the key it should be, or is for another server")]
     Signature,
-    #[error("the token has expired")]
+    #[error("the token or certificate has expired")]
     Expired,
-    #[error("the token is from the future")]
+    #[error("the token or certificate is from the future")]
     NotYetValid,
     #[error("the token is good for longer than the {0} seconds allowed")]
     Lifetime(i64),
@@ -88,14 +107,45 @@ pub enum Error {
     #[error("the token is not for {0} alone")]
     Audience(String),
     /// It names the claim.
-    #[error("the token's claim {0} is missing or not accepted")]
+    #[error("the claim {0} is missing or not accepted")]
     Claim(String),
-    #[error("the token was used before")]
+    #[error("the token or challenge was used before")]
     Replayed,
-    #[error("too many tokens of this issuer are in use")]
+    #[error("too many tokens or challenges are in use")]
     Busy,
+    #[error("the challenge is not from this server, or is too old: ask for another")]
+    Challenge,
+    /// The reason is `crag-aws`'s, or the code with which AWS refused.
+    #[error("this does not prove an AWS identity: {0}")]
+    AwsProof(String),
+    /// AWS could not be asked. The reason is for the server's log.
+    #[error("AWS did not answer: {0}")]
+    Aws(String),
+    #[error("this certificate is not taken: {0}")]
+    Certificate(String),
+    #[error("the join token was used, has expired or never was one")]
+    JoinToken,
+    #[error("no device is enrolled with this key")]
+    NotEnrolled,
+    #[error("the device waits for an administrator to approve it")]
+    NotApproved,
+    /// What the [`DeviceStore`] said. It is for the server's log.
+    #[error("the store of devices failed: {0}")]
+    Store(String),
+    #[error(transparent)]
+    Crypto(#[from] crag_crypto::Error),
     #[error(transparent)]
     Chain(#[from] crate::Error),
+}
+
+/// Seconds since 1970, which is what everything here counts in.
+fn since_1970(time: SystemTime) -> i64 {
+    let since = time.duration_since(SystemTime::UNIX_EPOCH);
+    since.map_or(0, |since| since.as_secs() as i64)
+}
+
+fn at(seconds: i64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(seconds.max(0) as u64)
 }
 
 /// Takes a lock that a panic elsewhere may have left behind. What the locks

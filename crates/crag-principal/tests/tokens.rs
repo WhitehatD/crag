@@ -63,7 +63,12 @@ impl Setup {
 
 #[test]
 fn a_good_token_gives_a_vouched_chain_whatever_its_algorithm() {
-    for key in [Key::rs256("k"), Key::es256("k"), Key::eddsa("k")] {
+    for key in [
+        Key::rs256("k"),
+        Key::es256("k"),
+        Key::es384("k"),
+        Key::eddsa("k"),
+    ] {
         let server = Verifier::new(SERVER, Web::of(ISSUER, &[&key]));
         let token = key.token(&claims());
         let verified = server.verify(&acme(""), &token, at(NOW)).unwrap();
@@ -317,7 +322,12 @@ fn a_token_longer_than_16_kib_is_refused_unread() {
 /// They must be zero, or one token would have several spellings.
 #[test]
 fn any_change_to_a_token_makes_it_invalid() {
-    for key in [Key::rs256("k"), Key::es256("k"), Key::eddsa("k")] {
+    for key in [
+        Key::rs256("k"),
+        Key::es256("k"),
+        Key::es384("k"),
+        Key::eddsa("k"),
+    ] {
         let server = Verifier::new(SERVER, Web::of(ISSUER, &[&key]));
         let organisation = acme("single_use = false");
         let good = key.token(&claims());

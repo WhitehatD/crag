@@ -1,16 +1,17 @@
 //! The verifier: every check of a token in one place, in one order.
 
 use super::keys::KeyCache;
+use super::once::{Challenges, Used};
 use super::token::{time, Jws};
 use super::trust::{Organisation, LONGEST_LIFETIME};
-use super::{lock, Error, Fetch};
+use super::{at, lock, since_1970, Error, Fetch};
 use crate::{evidence_digest, PrincipalChain};
 use crag_crypto::{sha256, Domain};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 const TOKEN_ID: Domain = Domain::new("crag-principal/token-id/v1");
 
@@ -18,52 +19,54 @@ const TOKEN_ID: Domain = Domain::new("crag-principal/token-id/v1");
 /// "usually no more than a few minutes".
 const LEEWAY: i64 = 60;
 
-/// The most tokens of one issuer that are remembered at a time: 6 MB. Only
-/// tokens that pass every other check are.
-const MAX_USED: usize = 100_000;
-
 /// An issuer nobody has used for this long is forgotten. By then every token
 /// it was remembered for has expired.
 const KEEP: i64 = 2 * LONGEST_LIFETIME;
 
-/// Checks tokens for one server. It keeps the issuers' keys and which tokens
-/// were used, both in memory, so a server has one and shares it.
+/// Checks tokens and logins for one server. It keeps the issuers' keys and
+/// which tokens and challenges were used, all in memory, so a server has one
+/// and shares it.
 ///
 /// [`verify`](Self::verify) blocks while it fetches keys, with [`Https`] for up
 /// to 20 seconds: an async server calls it where blocking is allowed.
 ///
 /// [`Https`]: super::Https
 pub struct Verifier {
-    audience: String,
-    fetch: Box<dyn Fetch>,
+    pub(super) audience: String,
+    pub(super) fetch: Box<dyn Fetch>,
+    pub(super) challenges: Challenges,
     issuers: Mutex<HashMap<[u8; 32], Arc<Issuer>>>,
 }
 
 /// What is remembered about an issuer, for all organisations that trust it.
 #[derive(Default)]
-struct Issuer {
-    keys: KeyCache,
-    /// Tokens that cannot be used again, and when each may be forgotten.
-    used: Mutex<HashMap<[u8; 32], i64>>,
+pub(super) struct Issuer {
+    pub keys: KeyCache,
+    used: Used,
     last_asked: AtomicI64,
 }
 
-/// A token that passed every check.
+/// A token or a login that passed every check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
     /// Whom it speaks for. Every link is vouched for by its issuer.
     pub chain: PrincipalChain,
-    /// When the token expires. What is granted for it should end by then, or
-    /// soon after.
+    /// When what is granted for it should end, or soon after. A token has its
+    /// own time. A login lasts an hour, or what the settings allow a token,
+    /// and never longer than its certificate.
     pub expires_at: SystemTime,
 }
 
 impl Verifier {
-    /// `audience` is what a token's `aud` must be: this server's own URL.
+    /// `audience` is this server's own URL. It is what a token's `aud` must
+    /// be, and what a client must have signed, letter for letter.
+    ///
+    /// Panics when the system has no random bytes to give.
     pub fn new(audience: impl Into<String>, fetch: impl Fetch + 'static) -> Verifier {
         Verifier {
             audience: audience.into(),
             fetch: Box::new(fetch),
+            challenges: Challenges::new(),
             issuers: Mutex::default(),
         }
     }
@@ -77,9 +80,7 @@ impl Verifier {
         token: &str,
         now: SystemTime,
     ) -> Result<Verified, Error> {
-        let since_1970 = now.duration_since(SystemTime::UNIX_EPOCH);
-        let now = since_1970.map_or(0, |d| d.as_secs() as i64);
-
+        let now = since_1970(now);
         let token = Jws::parse(token)?;
         let claims = token.claims()?;
         let trusted = organisation.issuer(&claims)?;
@@ -87,16 +88,18 @@ impl Verifier {
             return Err(Error::Algorithm);
         }
         let issuer = self.issuer(trusted.id, now);
-        issuer
-            .keys
-            .verify(&token, now, || trusted.fetch_keys(&*self.fetch))?;
+        issuer.keys.check(
+            now,
+            |keys| keys.verify(&token),
+            || trusted.fetch_keys(&*self.fetch),
+        )?;
 
         // From here on the claims are the issuer's own words.
         let expires = check_times(&claims, trusted.longest_lifetime, now)?;
         self.check_audience(&claims)?;
         trusted.check_required(&claims)?;
         let digest = evidence_digest(token.signed.as_bytes());
-        let chain = trusted.chain(&claims, digest)?;
+        let chain = trusted.chain(&claims, trusted.method(), digest)?;
         // Last, so a token that fails is not used up.
         if trusted.single_use {
             // RFC 7519, section 4.1.7. Without a `jti` it is the signed text
@@ -106,11 +109,11 @@ impl Verifier {
                 Some(jti) => sha256(TOKEN_ID.over(&[jti.as_bytes()])),
                 None => digest,
             };
-            issuer.use_up(id, expires + LEEWAY, now)?;
+            issuer.used.once(id, expires + LEEWAY, now)?;
         }
         Ok(Verified {
             chain,
-            expires_at: SystemTime::UNIX_EPOCH + Duration::from_secs(expires.max(0) as u64),
+            expires_at: at(expires),
         })
     }
 
@@ -129,7 +132,7 @@ impl Verifier {
         Ok(())
     }
 
-    fn issuer(&self, id: [u8; 32], now: i64) -> Arc<Issuer> {
+    pub(super) fn issuer(&self, id: [u8; 32], now: i64) -> Arc<Issuer> {
         let mut issuers = lock(&self.issuers);
         if !issuers.contains_key(&id) {
             issuers.retain(|_, issuer| now.abs_diff(issuer.last_asked.load(Relaxed)) < KEEP as u64);
@@ -160,21 +163,4 @@ fn check_times(claims: &Map<String, Value>, longest: i64, now: i64) -> Result<i6
         return Err(Error::Lifetime(longest));
     }
     Ok(expires)
-}
-
-impl Issuer {
-    /// Refuses a token that was used before and remembers it until `until`.
-    fn use_up(&self, id: [u8; 32], until: i64, now: i64) -> Result<(), Error> {
-        let mut used = lock(&self.used);
-        used.retain(|_, until| *until > now);
-        if used.contains_key(&id) {
-            return Err(Error::Replayed);
-        }
-        // To forget one would let it be used twice.
-        if used.len() >= MAX_USED {
-            return Err(Error::Busy);
-        }
-        used.insert(id, until);
-        Ok(())
-    }
 }

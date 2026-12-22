@@ -19,17 +19,42 @@
 //! # Ok::<(), crag_principal::Error>(())
 //! ```
 //!
-//! A device needs no more than that, and gets no more. Checking the tokens
-//! that platforms issue is in `server`, behind the feature of the same name.
-//! The README says how to wire both in.
+//! A device that no platform vouches for has a key of its own, and signs in
+//! with it:
+//!
+//! ```no_run
+//! use crag_principal::{DeviceLogin, Enrollment, FileKey};
+//!
+//! # let (path, token, challenge) = (std::path::Path::new(""), "", "");
+//! // The server as this device was set up with it.
+//! let server = "https://crag.example";
+//! let key = FileKey::open_or_create(path)?;
+//! // Once, with the token an administrator made:
+//! let request = Enrollment::new(server, token, "alice-laptop", &key)?;
+//! // For each session, with a new challenge from the server:
+//! let login = DeviceLogin::new(server, challenge, &key)?;
+//! # Ok::<(), crag_principal::KeyError>(())
+//! ```
+//!
+//! A device needs no more than that, and gets no more. A program that signs in
+//! with an AWS role turns on `aws`. Checking all of it is in `server`, behind
+//! the feature of the same name. The README says how to wire them in.
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "aws")]
+mod aws;
 mod chain;
+mod key;
+mod login;
 #[cfg(feature = "server")]
 pub mod server;
 
+#[cfg(feature = "aws")]
+pub use aws::AwsLogin;
 pub use chain::{evidence_digest, ChainLink, Kind, Method, PrincipalChain, Vouch};
+pub use key::{FileKey, KeyError, KeyStore, PublicKey};
+pub use login::{CertificateLogin, DeviceLogin, Enrollment};
 
 /// Why something is not a principal chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

@@ -2,8 +2,9 @@
 #![allow(dead_code)] // each test file uses its own part
 
 use crag_crypto::encoding::{base64url, unbase64url};
-use crag_crypto::{ed25519, p256, Message};
+use crag_crypto::{ed25519, p256, p384, Message};
 use crag_principal::server::Fetch;
+use crag_principal::{KeyError, KeyStore, PublicKey};
 use ring::rsa::{KeyPair, KeyPairComponents, PublicKeyComponents};
 use ring::{rand::SystemRandom, signature::RSA_PKCS1_SHA256};
 use serde_json::{json, Value};
@@ -22,6 +23,7 @@ pub fn at(seconds: i64) -> SystemTime {
 enum Secret {
     Rsa(Box<KeyPair>),
     P256(p256::SigningKey),
+    P384(p384::SigningKey),
     Ed25519(ed25519::SigningKey),
 }
 
@@ -72,6 +74,20 @@ impl Key {
         }
     }
 
+    /// crag-crypto reads P-384 keys and makes none.
+    pub fn es384(kid: &str) -> Key {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let key = p384::SigningKey::from_pkcs8(&key.serialize_der()).unwrap();
+        let point = *key.verifying_key().as_sec1();
+        let (x, y) = (base64url(&point[1..49]), base64url(&point[49..]));
+        Key {
+            kid: kid.into(),
+            alg: "ES384",
+            secret: Secret::P384(key),
+            public: json!({ "kty": "EC", "crv": "P-384", "x": x, "y": y }),
+        }
+    }
+
     pub fn eddsa(kid: &str) -> Key {
         let key = ed25519::SigningKey::generate().unwrap();
         let x = base64url(key.verifying_key().as_bytes());
@@ -101,23 +117,54 @@ impl Key {
     pub fn token_with(&self, header: &Value, claims: &Value) -> String {
         let encode = |value: &Value| base64url(value.to_string().as_bytes());
         let signed = format!("{}.{}", encode(header), encode(claims));
-        let message = Message::external(signed.as_bytes());
-        let signature = match &self.secret {
+        format!("{signed}.{}", base64url(&self.sign(signed.as_bytes())))
+    }
+
+    pub fn sign(&self, signed: &[u8]) -> Vec<u8> {
+        let message = Message::external(signed);
+        match &self.secret {
             Secret::Rsa(key) => {
                 let mut signature = vec![0; key.public().modulus_len()];
                 key.sign(
                     &RSA_PKCS1_SHA256,
                     &SystemRandom::new(),
-                    signed.as_bytes(),
+                    signed,
                     &mut signature,
                 )
                 .unwrap();
                 signature
             }
             Secret::P256(key) => key.sign(message).unwrap().to_vec(),
+            Secret::P384(key) => key.sign(message).unwrap().to_vec(),
             Secret::Ed25519(key) => key.sign(message).to_vec(),
-        };
-        format!("{signed}.{}", base64url(&signature))
+        }
+    }
+
+    /// An RSA key as a certificate has it: `RSAPublicKey`, in DER.
+    pub fn rsa_public_key(&self) -> Vec<u8> {
+        match &self.secret {
+            Secret::Rsa(key) => key.public().as_ref().to_vec(),
+            _ => panic!("not an RSA key"),
+        }
+    }
+}
+
+/// An Ed25519 key that is in no file.
+pub struct Memory(ed25519::SigningKey);
+
+impl Memory {
+    pub fn new() -> Memory {
+        Memory(ed25519::SigningKey::generate().unwrap())
+    }
+}
+
+impl KeyStore for Memory {
+    fn public_key(&self) -> PublicKey {
+        PublicKey::Ed25519(self.0.verifying_key())
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, KeyError> {
+        Ok(self.0.sign(Message::external(message)).to_vec())
     }
 }
 

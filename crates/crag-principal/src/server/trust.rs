@@ -17,7 +17,8 @@ pub(crate) const LONGEST_LIFETIME: i64 = 24 * 60 * 60;
 
 /// What Google, Kubernetes and CircleCI give a token. One from GitLab lasts as
 /// long as its job may run, which can be longer.
-const USUAL_LIFETIME: i64 = 60 * 60;
+/// A login, which has no time of its own, is good for as long.
+pub(super) const USUAL_LIFETIME: i64 = 60 * 60;
 
 /// The issuers an organisation trusts. The README has the settings with an
 /// example for each platform.
@@ -114,15 +115,42 @@ impl Organisation {
             // bundle corresponding to the trust domain that the SVID resides
             // in" (SPIFFE Trust Domain and Bundle, section 3).
             Method::JwtSvid => sub.is_some_and(|sub| is_spiffe_id(sub, &issuer.iss)),
-            _ => iss == Some(&issuer.iss),
+            Method::Oidc => iss == Some(&issuer.iss),
+            _ => false,
         };
         self.issuers.iter().find(is_theirs).ok_or(Error::Issuer)
+    }
+
+    /// The trust domain that a workload with this SPIFFE ID is in.
+    pub(super) fn trust_domain_of(&self, id: &str) -> Result<&TrustedIssuer, Error> {
+        let is_theirs = |issuer: &&TrustedIssuer| {
+            issuer.platform.method == Method::JwtSvid && is_spiffe_id(id, &issuer.iss)
+        };
+        self.issuers.iter().find(is_theirs).ok_or(Error::Issuer)
+    }
+
+    /// AWS, for an organisation that trusts identities from there.
+    pub(super) fn aws(&self) -> Result<&TrustedIssuer, Error> {
+        let is_aws = |issuer: &&TrustedIssuer| issuer.platform.method == Method::AwsSts;
+        self.issuers.iter().find(is_aws).ok_or(Error::Issuer)
     }
 }
 
 impl Entry {
     fn check(self) -> Result<TrustedIssuer, String> {
         let platform = self.preset.platform();
+        let of_tokens = self.issuer.is_some()
+            || self.jwks_url.is_some()
+            || self.jwks.is_some()
+            || self.algorithms.is_some()
+            || self.single_use.is_some();
+        if self.preset == Preset::Aws && of_tokens {
+            return Err(
+                "AWS gives no tokens here, so of the settings it has only `require` and \
+                 `longest_lifetime_seconds`"
+                    .into(),
+            );
+        }
         let svid = self.preset == Preset::Spiffe;
         let given = self.issuer.or(platform.issuer.map(String::from));
         let iss = given.ok_or("it needs `issuer`, the `iss` of its tokens")?;
@@ -160,9 +188,12 @@ impl Entry {
         let id = sha256(ISSUER.over(&[iss.as_bytes(), url.as_bytes(), keys.as_bytes()]));
         let source = key_source(self.jwks_url, self.jwks, svid)?;
 
-        let algorithms =
-            self.algorithms
-                .unwrap_or(vec![Algorithm::Rs256, Algorithm::Es256, Algorithm::EdDsa]);
+        let algorithms = self.algorithms.unwrap_or(vec![
+            Algorithm::Rs256,
+            Algorithm::Es256,
+            Algorithm::Es384,
+            Algorithm::EdDsa,
+        ]);
         if algorithms.is_empty() {
             return Err("`algorithms` allows none".into());
         }
@@ -245,7 +276,7 @@ fn key_source(url: Option<String>, json: Option<String>, svid: bool) -> Result<K
             let keys =
                 KeySet::parse(json.as_bytes(), svid).map_err(|why| format!("`jwks`: {why}"))?;
             if keys.is_empty() {
-                return Err("`jwks` has no key that can sign its tokens".into());
+                return Err("`jwks` has no key that can sign its tokens or certificates".into());
             }
             Ok(KeySource::Fixed(keys))
         }
@@ -257,6 +288,16 @@ impl TrustedIssuer {
     pub fn fetch_keys(&self, web: &dyn Fetch) -> Result<KeySet, String> {
         let svid = self.platform.method == Method::JwtSvid;
         self.source.fetch(&self.iss, svid, web)
+    }
+
+    /// How this issuer vouches with a token.
+    pub fn method(&self) -> Method {
+        self.platform.method
+    }
+
+    /// Whether the settings say what this claim must be.
+    pub fn requires(&self, claim: &str) -> bool {
+        self.require.contains_key(claim)
     }
 
     /// Whether the token is one the organisation takes from this issuer.
@@ -279,11 +320,12 @@ impl TrustedIssuer {
     pub fn chain(
         &self,
         claims: &Map<String, Value>,
+        method: Method,
         evidence_digest: [u8; 32],
     ) -> Result<PrincipalChain, Error> {
         let vouch = Vouch::Issuer {
             iss: self.iss.clone(),
-            method: self.platform.method,
+            method,
             evidence_digest,
         };
         let link = |kind, subject, attributes| ChainLink {

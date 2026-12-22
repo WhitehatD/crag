@@ -10,17 +10,35 @@ repository.workspace = true
 publish = false
 
 [features]
-# What only a server needs: checking tokens, and the trust settings and network
-# access for it. Off by default, so a program for a device gets the chain alone.
-server = ["dep:toml", "dep:ureq", "dep:url"]
+# For a program that signs in with an AWS role: makes the proof.
+aws = ["dep:crag-aws"]
+# What only a server needs: checking tokens and proofs, and the trust settings
+# and network access for it. Off by default, so a program for a device gets the
+# chain and its own key alone.
+server = [
+    "aws",
+    "dep:rustls-pki-types",
+    "dep:rustls-webpki",
+    "dep:time",
+    "dep:toml",
+    "dep:ureq",
+    "dep:url",
+]
 # Hashes and signatures come from the AWS-LC FIPS module: crag-crypto's switch.
-fips = ["crag-crypto/fips"]
+fips = ["crag-crypto/fips", "crag-aws?/fips"]
 
 [dependencies]
+crag-aws = { path = "../crag-aws", optional = true }
 crag-crypto = { path = "../crag-crypto" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
+# The path from a certificate to its authority (RFC 5280). Without its own
+# cryptography: crag-crypto checks the signatures. rustls brings both anyway.
+rustls-pki-types = { version = "1.12", optional = true }
+rustls-webpki = { version = "0.103", optional = true, default-features = false, features = ["std"] }
+time = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
@@ -29,5 +47,7 @@ url = { workspace = true, optional = true }
 # Itself, with the server side on: `cargo test` and `clippy --all-targets`
 # cover both sides, and a plain build stays the device's.
 crag-principal = { path = ".", features = ["server"] }
+# Makes the test certificates.
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 # Signs RS256 test tokens. crag-crypto verifies RSA and never signs with it.
 ring = "0.17"

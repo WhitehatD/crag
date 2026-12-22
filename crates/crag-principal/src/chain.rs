@@ -17,7 +17,8 @@ pub enum Kind {
     /// The program an agent runs in: Claude Code, Codex, a script.
     Harness,
     Session,
-    /// A service that runs by itself: a pod, a virtual machine.
+    /// A service that runs by itself: a pod, a virtual machine, whatever has
+    /// an AWS role.
     Workload,
     CiJob,
     Repository,
@@ -51,12 +52,13 @@ pub enum Method {
 pub enum Vouch {
     /// Someone else does, and a server checked the evidence.
     Issuer {
-        /// The issuer: an OIDC issuer's URL, or `spiffe://` and a trust
-        /// domain.
+        /// The issuer: an OIDC issuer's URL, `spiffe://` and a trust domain,
+        /// `https://sts.amazonaws.com`, or for an enrolled key the URL of the
+        /// server it is enrolled at.
         iss: String,
         method: Method,
-        /// The [`evidence_digest`] of what was checked. It finds the token in
-        /// an audit store without the chain carrying it.
+        /// The [`evidence_digest`] of what was checked. It finds the token or
+        /// the login in an audit store without the chain carrying it.
         #[serde(with = "base64url")]
         evidence_digest: [u8; 32],
     },
@@ -183,25 +185,31 @@ fn rewrites_a_line(c: char) -> bool {
 
 /// The digest a chain carries of the evidence for a link.
 ///
-/// For a token the evidence is the text before its last dot, which is what its
-/// issuer signed. The signature is left out because anyone can turn an ES256
-/// one into a second that is also valid.
+/// The evidence is what was signed: for a token the text before its last dot,
+/// for a certificate or an enrolled key the message its login signs. The
+/// signature is left out because anyone can turn an ES256 one into a second
+/// that is also valid. For AWS it is the presigned URL as it is, whose
+/// signature has one form.
 pub fn evidence_digest(evidence: &[u8]) -> [u8; 32] {
     sha256(EVIDENCE.over(&[evidence]))
 }
 
-/// 32 bytes as 43 characters.
-mod base64url {
+/// Bytes as text: 32 bytes are 43 characters.
+pub(crate) mod base64url {
     use crag_crypto::encoding;
     use serde::{de::Error, Deserialize, Deserializer, Serializer};
 
-    pub fn serialize<S: Serializer>(bytes: &[u8; 32], out: S) -> Result<S::Ok, S::Error> {
-        out.serialize_str(&encoding::base64url(bytes))
+    pub fn serialize<S: Serializer>(bytes: impl AsRef<[u8]>, out: S) -> Result<S::Ok, S::Error> {
+        out.serialize_str(&encoding::base64url(bytes.as_ref()))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<[u8; 32], D::Error> {
+    pub fn deserialize<'de, D, B>(from: D) -> Result<B, D::Error>
+    where
+        D: Deserializer<'de>,
+        B: TryFrom<Vec<u8>>,
+    {
         let bytes = encoding::unbase64url(&String::deserialize(from)?).map_err(D::Error::custom)?;
-        let wrong = |_| D::Error::custom("a digest is 32 bytes");
+        let wrong = |_| D::Error::custom("the wrong number of bytes");
         bytes.try_into().map_err(wrong)
     }
 }

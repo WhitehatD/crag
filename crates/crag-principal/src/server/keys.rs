@@ -2,9 +2,10 @@
 //! is good for.
 
 use super::token::{Algorithm, Jws};
+use super::x509::Authority;
 use super::{lock, Error, Fetch};
-use crag_crypto::encoding::unbase64url;
-use crag_crypto::{ed25519, p256, rsa, Message};
+use crag_crypto::encoding::{unbase64, unbase64url};
+use crag_crypto::{ed25519, p256, p384, rsa, Message};
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -28,6 +29,7 @@ const MAX_KEYS: usize = 100;
 enum PublicKey {
     Rsa(rsa::VerifyingKey),
     P256(p256::VerifyingKey),
+    P384(p384::VerifyingKey),
     Ed25519(ed25519::VerifyingKey),
 }
 
@@ -38,6 +40,7 @@ impl PublicKey {
         match self {
             PublicKey::Rsa(_) => Algorithm::Rs256,
             PublicKey::P256(_) => Algorithm::Es256,
+            PublicKey::P384(_) => Algorithm::Es384,
             PublicKey::Ed25519(_) => Algorithm::EdDsa,
         }
     }
@@ -47,6 +50,7 @@ impl PublicKey {
         let result = match self {
             PublicKey::Rsa(key) => key.verify(message, signature),
             PublicKey::P256(key) => key.verify_fixed(message, signature),
+            PublicKey::P384(key) => key.verify_fixed(message, signature),
             PublicKey::Ed25519(key) => key.verify(message, signature),
         };
         result.is_ok()
@@ -68,6 +72,7 @@ struct Jwk {
     e: Option<String>,
     x: Option<String>,
     y: Option<String>,
+    x5c: Option<Vec<String>>,
 }
 
 impl Jwk {
@@ -91,12 +96,12 @@ impl Jwk {
                 (PublicKey::Rsa(key.ok()?), "RS256")
             }
             ("EC", Some("P-256")) => {
-                let (x, y) = (bytes(&self.x)?, bytes(&self.y)?);
-                if x.len() != 32 {
-                    return None;
-                }
-                let key = p256::VerifyingKey::from_sec1(&[&[4], &x[..], &y[..]].concat());
+                let key = p256::VerifyingKey::from_sec1(&self.point(32)?);
                 (PublicKey::P256(key.ok()?), "ES256")
+            }
+            ("EC", Some("P-384")) => {
+                let key = p384::VerifyingKey::from_sec1(&self.point(48)?);
+                (PublicKey::P384(key.ok()?), "ES384")
             }
             ("OKP", Some("Ed25519")) => {
                 let x = bytes(&self.x)?.try_into().ok()?;
@@ -108,11 +113,35 @@ impl Jwk {
         let same = self.alg.as_deref().is_none_or(|named| named == alg);
         same.then_some(key)
     }
+
+    /// The point of a curve whose numbers have this length, uncompressed. RFC
+    /// 7518, section 6.2.1.2: each is written in full.
+    fn point(&self, length: usize) -> Option<Vec<u8>> {
+        let number = |field: &Option<String>| {
+            let bytes = unbase64url(field.as_deref()?).ok()?;
+            (bytes.len() == length).then_some(bytes)
+        };
+        Some([vec![4], number(&self.x)?, number(&self.y)?].concat())
+    }
+
+    /// The authority for certificates a SPIFFE bundle's entry stands for: the
+    /// first certificate in it, whatever the entry says of its key (X.509-SVID,
+    /// section 6.2).
+    fn authority(&self) -> Option<Authority> {
+        if self.usage.as_deref() != Some("x509-svid") {
+            return None;
+        }
+        Authority::read(&unbase64(self.x5c.as_ref()?.first()?).ok()?)
+    }
 }
 
-/// The keys of an issuer that can sign its tokens.
+/// The keys of an issuer that can sign its tokens, and for a SPIFFE trust
+/// domain the authorities that can sign its certificates.
 #[derive(Debug, Clone)]
-pub(crate) struct KeySet(Vec<(Option<String>, PublicKey)>);
+pub(crate) struct KeySet {
+    tokens: Vec<(Option<String>, PublicKey)>,
+    pub(super) authorities: Vec<Authority>,
+}
 
 impl KeySet {
     /// Reads a JWK Set, or a SPIFFE bundle when `svid` is set. Keys of other
@@ -127,16 +156,26 @@ impl KeySet {
         if set.keys.len() > MAX_KEYS {
             return Err(format!("a JWK Set of more than {MAX_KEYS} keys"));
         }
-        let read = |jwk: &Value| {
-            let jwk = Jwk::deserialize(jwk).ok()?;
-            let key = jwk.public_key(svid)?;
-            Some((jwk.kid, key))
+        let mut keys = KeySet {
+            tokens: Vec::new(),
+            authorities: Vec::new(),
         };
-        Ok(KeySet(set.keys.iter().filter_map(read).collect()))
+        for jwk in &set.keys {
+            let Ok(jwk) = Jwk::deserialize(jwk) else {
+                continue;
+            };
+            if svid {
+                keys.authorities.extend(jwk.authority());
+            }
+            if let Some(key) = jwk.public_key(svid) {
+                keys.tokens.push((jwk.kid, key));
+            }
+        }
+        Ok(keys)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.tokens.is_empty() && self.authorities.is_empty()
     }
 
     /// Checks a token's signature with the key it names. The key id is optional
@@ -144,7 +183,7 @@ impl KeySet {
     /// every key of its algorithm is tried.
     pub fn verify(&self, token: &Jws<'_>) -> Result<(), Error> {
         let mut found = false;
-        for (kid, key) in &self.0 {
+        for (kid, key) in &self.tokens {
             if key.algorithm() == token.algorithm && (token.kid.is_none() || token.kid == *kid) {
                 found = true;
                 if key.verifies(token.signed, &token.signature) {
@@ -212,17 +251,17 @@ pub(crate) struct KeyCache {
 }
 
 impl KeyCache {
-    /// Checks a token's signature, and fetches the keys when there are none,
-    /// when they are old or when none of them signed the token: an issuer that
-    /// changes its key starts to sign with one that was never seen here.
-    pub fn verify(
+    /// Checks something against the keys, and fetches them when there are
+    /// none, when they are old or when it fails: an issuer that changes its key
+    /// starts to sign with one that was never seen here.
+    pub fn check(
         &self,
-        token: &Jws<'_>,
         now: i64,
+        check: impl Fn(&KeySet) -> Result<(), Error>,
         fetch: impl FnOnce() -> Result<KeySet, String>,
     ) -> Result<(), Error> {
         if let Some(keys) = self.not_older_than(REFRESH, now) {
-            if keys.verify(token).is_ok() {
+            if check(&keys).is_ok() {
                 return Ok(());
             }
         }
@@ -239,7 +278,7 @@ impl KeyCache {
             tried.as_ref().map(|(_, why)| why.clone())
         };
         match self.not_older_than(MAX_STALENESS, now) {
-            Some(keys) => keys.verify(token),
+            Some(keys) => check(&keys),
             None => Err(Error::Keys(why.unwrap_or_default())),
         }
     }
@@ -302,6 +341,34 @@ mod tests {
         }
         assert_eq!(file["numberOfTests"], seen);
         passed
+    }
+
+    /// go-spiffe's bundles: one with keys to pass over, and one whose entry has
+    /// two certificates, of which the first counts.
+    #[test]
+    fn a_spiffe_bundle_has_keys_for_tokens_and_authorities_for_certificates() {
+        for bundle in [
+            include_str!("../../tests/vectors/go-spiffe/spiffebundle_ignored_keys.json"),
+            include_str!("../../tests/vectors/go-spiffe/spiffebundle_multiple_x509.json"),
+        ] {
+            let keys = KeySet::parse(bundle.as_bytes(), true).unwrap();
+            assert_eq!((keys.tokens.len(), keys.authorities.len()), (1, 1));
+            // To an issuer of other tokens they are nothing.
+            let keys = KeySet::parse(bundle.as_bytes(), false).unwrap();
+            assert!(keys.authorities.is_empty());
+        }
+        let with = |entry: Value| {
+            let set = serde_json::json!({ "keys": [entry] }).to_string();
+            KeySet::parse(set.as_bytes(), true).unwrap()
+        };
+        for x5c in [
+            Value::Null,
+            serde_json::json!([]),
+            serde_json::json!(["MA=="]),
+        ] {
+            let entry = serde_json::json!({ "kty": "EC", "use": "x509-svid", "x5c": x5c });
+            assert!(with(entry).is_empty());
+        }
     }
 
     /// Every RS256 and ES256 token the file calls valid, and nothing else. The
