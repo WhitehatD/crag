@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 use crag_core::index::{self, notes, seen};
+use crag_core::moving::{stage, Stage};
 use crag_core::Deadline;
 use rusqlite::Connection;
 use std::path::Path;
@@ -12,10 +13,8 @@ use std::path::Path;
 /// What a job works with.
 pub(crate) struct Work<'a> {
     pub(crate) conn: &'a Connection,
-    #[allow(dead_code, reason = "the reports open the ledger by its path")]
     pub(crate) db: &'a Path,
     /// The user's home folder: transcripts, and what crag keeps beside them.
-    #[allow(dead_code, reason = "the transcripts are below it")]
     pub(crate) home: &'a Path,
     pub(crate) encoder: &'a notes::Encoder,
     pub(crate) until: Deadline,
@@ -28,6 +27,7 @@ pub(crate) type Job = (&'static str, fn(&Work) -> Result<bool>);
 /// Everything there is to do, in the order it is done in. Each step of the
 /// design puts its work behind the function named here, not in this list.
 pub(crate) const JOBS: &[Job] = &[
+    ("ending the old service", end_service),
     ("reading notes", read_notes),
     ("reading what was said", read_said),
     ("packing what was seen", fold_seen),
@@ -36,6 +36,15 @@ pub(crate) const JOBS: &[Job] = &[
     ("which session saved a note", sessions),
     ("reports", reports),
 ];
+
+/// First, so that nothing an older crag left running outlives the first run.
+/// Once the ledger is packed there is none.
+fn end_service(w: &Work) -> Result<bool> {
+    if stage(w.conn)? < Stage::Packed {
+        crate::moving::end_service(w.home)?;
+    }
+    Ok(false)
+}
 
 /// Notes the encoder reads in one piece: a few seconds of one processor.
 const NOTES_AT_ONCE: usize = 64;
@@ -54,11 +63,11 @@ fn read_said(w: &Work) -> Result<bool> {
 }
 
 fn fold_seen(w: &Work) -> Result<bool> {
-    seen::fold(w.conn, seen::WAITING)
+    Ok(crate::moving::may_pack(w.conn, w.db)? && seen::fold(w.conn, seen::WAITING)?)
 }
 
 fn move_over(w: &Work) -> Result<bool> {
-    crag_core::moving::step(w.conn, w.until)
+    crate::moving::step(w.conn, w.db, w.until)
 }
 
 /// What the daemon does as it starts (`daemon::settle_authors`).
@@ -120,7 +129,6 @@ pub(crate) fn due(_conn: &Connection) -> Result<bool> {
 
 /// Start `crag tidy` on the ledger at `db`, detached and at low priority, and
 /// return at once. It is no error that one is running already.
-#[allow(dead_code, reason = "step 5 calls it from the hooks and the bridge")]
 pub(crate) fn start(_db: &Path) -> Result<()> {
     Err(crag_core::not_built(5, "starting crag tidy"))
 }

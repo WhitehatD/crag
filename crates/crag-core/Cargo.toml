@@ -31,6 +31,10 @@ ring = "0.17"
 fastembed = { workspace = true, optional = true }
 ort = { workspace = true, optional = true }
 
+# How much room a disk has left (`moving::room`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 default = ["embed"]
 # What was said is found by meaning as well as by words, through a local

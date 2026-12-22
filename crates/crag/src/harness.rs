@@ -2156,12 +2156,7 @@ fn install_plugin(harness: Harness, home: &Path, exe: &str, source: &str) -> Res
 /// Ground truth read back from the file after writing, never trusted from the
 /// write succeeding: a registration that silently pointed at the wrong binary
 /// is worse than no registration, because it looks attached and is not.
-pub fn register_mcp(
-    harness: Harness,
-    home: &Path,
-    exe: &str,
-    daemon_url: &str,
-) -> Result<Option<PathBuf>> {
+pub fn register_mcp(harness: Harness, home: &Path, exe: &str) -> Result<Option<PathBuf>> {
     let Some(path) = harness.mcp_config_path(home) else {
         return Ok(None);
     };
@@ -2172,8 +2167,8 @@ pub fn register_mcp(
         );
     };
     match harness.dialect().mcp_format {
-        McpFormat::Json => register_mcp_json(&path, outer, leaf, exe, daemon_url, harness)?,
-        McpFormat::Toml => register_mcp_toml(&path, outer, leaf, exe, daemon_url)?,
+        McpFormat::Json => register_mcp_json(&path, outer, leaf, exe, harness)?,
+        McpFormat::Toml => register_mcp_toml(&path, outer, leaf, exe)?,
     }
     Ok(Some(path))
 }
@@ -2181,12 +2176,12 @@ pub fn register_mcp(
 /// crag's MCP registration in one harness's JSON: the program and its
 /// arguments, or the whole argv as one list where the harness wants that,
 /// and the `type` it asks for.
-fn mcp_entry(harness: Harness, exe: &str, daemon_url: &str) -> Value {
+fn mcp_entry(harness: Harness, exe: &str) -> Value {
     let d = harness.dialect();
     let mut entry = if d.mcp_argv {
-        json!({ "command": [exe, "mcp", "--url", daemon_url] })
+        json!({ "command": [exe, "mcp"] })
     } else {
-        json!({ "command": exe, "args": ["mcp", "--url", daemon_url] })
+        json!({ "command": exe, "args": ["mcp"] })
     };
     if let Some(kind) = d.mcp_type {
         entry["type"] = json!(kind);
@@ -2199,7 +2194,6 @@ fn register_mcp_json(
     outer: &str,
     leaf: &str,
     exe: &str,
-    daemon_url: &str,
     harness: Harness,
 ) -> Result<()> {
     let mut root: Value = if path.exists() {
@@ -2223,10 +2217,8 @@ fn register_mcp_json(
             path.display()
         );
     }
-    // A subprocess, not an HTTP endpoint: `crag mcp` speaks stdio MCP and is
-    // itself a thin client of the daemon's five HTTP calls — the harness
-    // launches the bridge, the bridge talks to the daemon, never the harness
-    // to the daemon directly.
+    // A subprocess, not an HTTP endpoint: the harness launches `crag mcp`,
+    // which speaks stdio MCP and lives as long as the session.
     //
     // Update command/args on an existing entry rather than replacing it: an
     // existing registration may carry keys this function knows nothing
@@ -2244,7 +2236,7 @@ fn register_mcp_json(
         );
     }
     let entry = entry.as_object_mut().unwrap();
-    let want = mcp_entry(harness, exe, daemon_url);
+    let want = mcp_entry(harness, exe);
     for (k, v) in want.as_object().into_iter().flatten() {
         entry.insert(k.clone(), v.clone());
     }
@@ -2286,13 +2278,7 @@ fn register_mcp_json(
 /// `toml::Value` gives no guarantee any of that survives. `toml_edit` edits
 /// the document in place: only the table this function touches changes: every
 /// other byte, key order and comment in the file is untouched.
-fn register_mcp_toml(
-    path: &Path,
-    outer: &str,
-    leaf: &str,
-    exe: &str,
-    daemon_url: &str,
-) -> Result<()> {
+fn register_mcp_toml(path: &Path, outer: &str, leaf: &str, exe: &str) -> Result<()> {
     let raw = if path.exists() {
         std::fs::read_to_string(path)?
     } else {
@@ -2327,8 +2313,6 @@ fn register_mcp_toml(
     entry.insert("command", toml_edit::value(exe));
     let mut args = toml_edit::Array::new();
     args.push("mcp");
-    args.push("--url");
-    args.push(daemon_url);
     entry.insert(
         "args",
         toml_edit::Item::Value(toml_edit::Value::Array(args)),
@@ -2415,7 +2399,7 @@ fn unregister_mcp_toml(path: &Path, outer: &str, leaf: &str) -> Result<bool> {
 ///
 /// The same entries the writers build, never a second template of them, so
 /// the snippet cannot drift from what an install does.
-pub fn snippet(harness: Harness, home: &Path, exe: &str, daemon_url: &str) -> String {
+pub fn snippet(harness: Harness, home: &Path, exe: &str) -> String {
     let d = harness.dialect();
     let mut hooks = serde_json::Map::new();
     for event in Event::ALL {
@@ -2449,14 +2433,13 @@ pub fn snippet(harness: Harness, home: &Path, exe: &str, daemon_url: &str) -> St
     };
     if let (Some(path), [outer, leaf]) = (harness.mcp_config_path(home), d.mcp_key) {
         let mcp = match d.mcp_format {
-            McpFormat::Json => serde_json::to_string_pretty(
-                &json!({ *outer: { *leaf: mcp_entry(harness, exe, daemon_url) } }),
-            )
-            .unwrap_or_default(),
+            McpFormat::Json => {
+                serde_json::to_string_pretty(&json!({ *outer: { *leaf: mcp_entry(harness, exe) } }))
+                    .unwrap_or_default()
+            }
             McpFormat::Toml => format!(
-                "[{outer}.{leaf}]\ncommand = {}\nargs = [\"mcp\", \"--url\", {}]",
+                "[{outer}.{leaf}]\ncommand = {}\nargs = [\"mcp\"]",
                 toml_edit::Value::from(exe).to_string().trim(),
-                toml_edit::Value::from(daemon_url).to_string().trim(),
             ),
         };
         out.push_str(&format!("\n{}\n{mcp}\n", path.display()));
@@ -3487,7 +3470,7 @@ mod tests {
         std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         let mine = r#"{"zeta":1,"provider":{"p":{"models":{"m":{"variants":{"off":{},"low":{},"high":{},"xhigh":{}}}}}},"alpha":2}"#;
         std::fs::write(&cfg, mine).unwrap();
-        register_mcp(Harness::OpenCode, &home, "/bin/crag", "http://127.0.0.1:1").unwrap();
+        register_mcp(Harness::OpenCode, &home, "/bin/crag").unwrap();
         let after = std::fs::read_to_string(&cfg).unwrap();
         let at = |k: &str| after.find(k).unwrap();
         assert!(at("\"zeta\"") < at("\"provider\"") && at("\"provider\"") < at("\"alpha\""));
@@ -3519,13 +3502,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        register_mcp(
-            Harness::OpenCode,
-            &home,
-            "/bin/crag",
-            "http://127.0.0.1:8786",
-        )
-        .unwrap();
+        register_mcp(Harness::OpenCode, &home, "/bin/crag").unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(v["model"], "desktop/qwen4");
         assert_eq!(v["mcp"]["other"]["url"], "https://x");
@@ -3533,7 +3510,7 @@ mod tests {
             v["mcp"]["crag"],
             json!({
                 "type": "local",
-                "command": ["/bin/crag", "mcp", "--url", "http://127.0.0.1:8786"],
+                "command": ["/bin/crag", "mcp"],
                 "timeout": 9000
             })
         );
@@ -3762,23 +3739,15 @@ mod tests {
     #[test]
     fn mcp_registration_launches_the_bridge_as_a_subprocess_not_an_http_call() {
         let home = tmphome("mcpreg");
-        let path = register_mcp(
-            Harness::ClaudeCode,
-            &home,
-            "/bin/crag",
-            "http://127.0.0.1:8786",
-        )
-        .unwrap()
-        .expect("Claude Code has an established MCP shape");
+        let path = register_mcp(Harness::ClaudeCode, &home, "/bin/crag")
+            .unwrap()
+            .expect("Claude Code has an established MCP shape");
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["mcpServers"]["crag"]["command"], "/bin/crag");
-        assert_eq!(
-            v["mcpServers"]["crag"]["args"],
-            json!(["mcp", "--url", "http://127.0.0.1:8786"])
-        );
+        assert_eq!(v["mcpServers"]["crag"]["args"], json!(["mcp"]));
         // Cursor's file lives inside its marker directory, which a fresh
         // machine may not have yet: the registration creates it.
-        let path = register_mcp(Harness::Cursor, &home, "/bin/crag", "http://127.0.0.1:8786")
+        let path = register_mcp(Harness::Cursor, &home, "/bin/crag")
             .unwrap()
             .expect("Cursor has an established MCP shape");
         assert!(path.ends_with(".cursor/mcp.json"));
@@ -3802,13 +3771,7 @@ mod tests {
         )
         .unwrap();
 
-        register_mcp(
-            Harness::ClaudeCode,
-            &home,
-            "/bin/crag",
-            "http://127.0.0.1:8786",
-        )
-        .unwrap();
+        register_mcp(Harness::ClaudeCode, &home, "/bin/crag").unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["someOtherKey"], "kept");
         assert_eq!(
@@ -3849,13 +3812,7 @@ mod tests {
         )
         .unwrap();
 
-        register_mcp(
-            Harness::ClaudeCode,
-            &home,
-            "/bin/crag",
-            "http://127.0.0.1:8786",
-        )
-        .unwrap();
+        register_mcp(Harness::ClaudeCode, &home, "/bin/crag").unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["mcpServers"]["crag"]["command"], "/bin/crag");
         assert_eq!(v["mcpServers"]["crag"]["someUnknownKey"], "kept");
@@ -3895,7 +3852,7 @@ inherit = "core"
 "#;
         std::fs::write(&path, original).unwrap();
 
-        register_mcp(Harness::Codex, &home, "/bin/crag", "http://127.0.0.1:8786").unwrap();
+        register_mcp(Harness::Codex, &home, "/bin/crag").unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
         let doc: toml_edit::DocumentMut = written.parse().unwrap();
 
@@ -3905,7 +3862,7 @@ inherit = "core"
         );
         assert_eq!(
             doc["mcp_servers"]["crag"]["args"].as_array().unwrap().len(),
-            3
+            1
         );
         // crag's OWN entry is UPDATED, not replaced — a stale command/args
         // must not take a trust setting down with it. approval_mode governs whether Codex asks before
@@ -3998,7 +3955,7 @@ inherit = "core"
         // pasting it by hand attaches crag the way `crag init` would.
         for h in Harness::ALL {
             let home = tmphome(&format!("snippet-{}", h.name()));
-            let text = snippet(h, &home, "/bin/crag", "http://127.0.0.1:8786");
+            let text = snippet(h, &home, "/bin/crag");
             let cfg = h.config_path(&home).display().to_string();
             assert!(text.starts_with(&cfg), "{}: {text}", h.name());
             assert!(!h.config_path(&home).exists(), "connect writes nothing");
@@ -4101,13 +4058,7 @@ inherit = "core"
         .unwrap();
         assert!(Harness::GeminiCli.is_present(&home));
         install(Harness::GeminiCli, &home, "/bin/crag").unwrap();
-        register_mcp(
-            Harness::GeminiCli,
-            &home,
-            "/bin/crag",
-            "http://127.0.0.1:8786",
-        )
-        .unwrap();
+        register_mcp(Harness::GeminiCli, &home, "/bin/crag").unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(v["theme"], "dark");
         assert!(v.get("version").is_none(), "{v}");
@@ -4138,14 +4089,9 @@ inherit = "core"
             v["hooks"]["postToolUse"][0]["command"],
             "/bin/crag hook post-tool --harness copilot"
         );
-        let path = register_mcp(
-            Harness::Copilot,
-            &home,
-            "/bin/crag",
-            "http://127.0.0.1:8786",
-        )
-        .unwrap()
-        .unwrap();
+        let path = register_mcp(Harness::Copilot, &home, "/bin/crag")
+            .unwrap()
+            .unwrap();
         let m: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(m["mcpServers"]["crag"]["type"], "local");
         let _ = std::fs::remove_dir_all(&home);
