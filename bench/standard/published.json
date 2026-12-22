@@ -1,0 +1,453 @@
+{
+ "note": "Scores other makers published on the public tests, and who answered and graded. crag's own scores are in results.json beside this file. bench/chart.py draws the picture and writes the tables from the two.",
+ "looked_at": "December 22, 2026",
+ "tests": [
+  {
+   "id": "locomo",
+   "name": "LoCoMo",
+   "about": "1,540 questions about long chats between two people",
+   "unit": "percent",
+   "crag": {
+    "from": ["locomo_sonnet", "pct"],
+    "with_haiku_from": ["locomo", "pct"],
+    "answered": "Claude Sonnet 5.5",
+    "graded": "the Mem0 paper's judge, gpt-4o-mini",
+    "grader": "gpt-4o-mini"
+   },
+   "rows": [
+    {
+     "id": "byterover",
+     "name": "ByteRover",
+     "score": 96.1,
+     "answered": "Gemini 3.1 Pro",
+     "graded": "Gemini 3 Flash",
+     "grader": "Gemini 3 Flash",
+     "run": "self-reported",
+     "source": "https://github.com/campfirein/brv-bench"
+    },
+    {
+     "id": "contextstream",
+     "name": "ContextStream",
+     "score": 95.7,
+     "answered": "Claude Opus 5.5",
+     "graded": "gpt-4o-mini, the majority of three gradings",
+     "grader": "gpt-4o-mini",
+     "run": "self-reported",
+     "source": "https://contextstream.io/benchmarks"
+    },
+    {
+     "id": "zep",
+     "name": "Zep",
+     "score": 94.7,
+     "answered": "gpt-5.4",
+     "graded": "gpt-5.4",
+     "grader": "gpt-5.4",
+     "also": [
+      ["75.1", "as listed by Backboard, gpt-4o-mini answering"],
+      ["66.0", "in the Mem0 paper"]
+     ],
+     "run": "self-reported",
+     "source": "https://www.getzep.com/research/memory-benchmarks/"
+    },
+    {
+     "id": "synap",
+     "name": "Synap",
+     "score": 93.2,
+     "answered": "gpt-5-mini",
+     "graded": "gpt-5-mini",
+     "grader": "gpt-5-mini",
+     "run": "self-reported",
+     "source": "https://www.maximem.ai/evals"
+    },
+    {
+     "id": "supermemory",
+     "name": "Supermemory",
+     "score": 93.0,
+     "answered": "Claude Sonnet 5.5",
+     "graded": "gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "self-reported",
+     "source": "https://supermemory.ai/research"
+    },
+    {
+     "id": "mem0",
+     "name": "Mem0",
+     "score": 92.5,
+     "answered": "gpt-5",
+     "graded": "gpt-5, its own prompt",
+     "grader": "gpt-5",
+     "run": "self-reported",
+     "also": [
+      ["88.5", "an outside re-grade of its answers"],
+      ["68.4", "in the Mem0 paper"]
+     ],
+     "source": "https://mem0.ai/research"
+    },
+    {
+     "id": "hindsight",
+     "name": "Hindsight",
+     "score": 92.0,
+     "answered": "not stated",
+     "graded": "not stated",
+     "grader": null,
+     "run": "self-reported",
+     "also": [
+      ["89.6", "in its paper"]
+     ]
+    },
+    {
+     "id": "backboard",
+     "name": "Backboard",
+     "score": 90.0,
+     "answered": "Gemini 2.5 Pro",
+     "graded": "GPT-4.1",
+     "grader": "GPT-4.1",
+     "run": "self-reported",
+     "also": [
+      ["22.4", "in an outside rerun"]
+     ]
+    },
+    {
+     "id": "honcho",
+     "name": "Honcho",
+     "score": 89.9,
+     "answered": "Claude Haiku 4.5, up to 20 searches",
+     "graded": "gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "self-reported"
+    },
+    {
+     "id": "letta",
+     "name": "Letta",
+     "score": 74.0,
+     "answered": "gpt-4o-mini",
+     "graded": "the Mem0 paper's judge",
+     "grader": null,
+     "run": "self-reported"
+    },
+    {
+     "id": "langmem",
+     "name": "LangMem",
+     "score": 58.1,
+     "answered": "gpt-4o-mini",
+     "graded": "the Mem0 paper's judge",
+     "grader": null,
+     "run": "the Mem0 paper"
+    }
+   ],
+   "not_a_memory": [
+    {
+     "id": "whole",
+     "name": "Whole chat pasted in",
+     "score": 90.3,
+     "what": "This only works because these chats are short. Same judge as crag, Haiku 5.5 answering"
+    }
+   ]
+  },
+  {
+   "id": "longmemeval",
+   "name": "LongMemEval_S",
+   "about": "500 questions about long chat histories",
+   "unit": "percent",
+   "crag": {
+    "from": ["longmemeval_s_sonnet", "longmemeval_judge_pct"],
+    "with_haiku_from": ["longmemeval_s", "longmemeval_judge_pct"],
+    "answered": "Claude Sonnet 5.5",
+    "graded": "LongMemEval's own judge, gpt-4o",
+    "grader": "gpt-4o"
+   },
+   "rows": [
+    {
+     "id": "contextstream",
+     "name": "ContextStream",
+     "score": 96.8,
+     "answered": "Claude Opus 5.5",
+     "graded": "LongMemEval's own judge, gpt-4o",
+     "grader": "gpt-4o",
+     "run": "self-reported",
+     "source": "https://contextstream.io/benchmarks"
+    },
+    {
+     "id": "loom",
+     "name": "ClickHouse Loom",
+     "score": 96.6,
+     "answered": "Claude Opus 5.5 and gpt-6-luna",
+     "graded": "LongMemEval's own judge, gpt-4o",
+     "grader": "gpt-4o",
+     "run": "self-reported",
+     "source": "https://github.com/ClickHouse/loom/blob/main/docs/benchmarks/results.md"
+    },
+    {
+     "id": "aimemorybook",
+     "name": "AI-Memory-Book",
+     "score": 96.0,
+     "answered": "gpt-6.2-sol",
+     "graded": "OmniMemEval's judge, gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "run by its maker with OmniMemEval",
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/longmemeval.md"
+    },
+    {
+     "id": "synap",
+     "name": "Synap",
+     "score": 95.6,
+     "answered": "Gemini 3.8 Flash, about 11K tokens with its 4.9K-token answer prompt",
+     "graded": "gpt-4o, LongMemEval's prompts",
+     "grader": "gpt-4o",
+     "run": "self-reported",
+     "also": [
+      ["95.0", "its published answers, graded by us with LongMemEval's judge"]
+     ],
+     "source": "https://www.maximem.ai/evals"
+    },
+    {
+     "id": "agentzero",
+     "name": "Agent Zero Memory",
+     "score": 95.6,
+     "answered": "gpt-5.5",
+     "graded": "LongMemEval's own judge",
+     "grader": null,
+     "run": "self-reported",
+     "source": "https://arxiv.org/abs/2608.29606"
+    },
+    {
+     "id": "mastra",
+     "name": "Mastra",
+     "score": 94.9,
+     "answered": "gpt-5-mini",
+     "graded": "gpt-4o",
+     "grader": "gpt-4o",
+     "run": "self-reported",
+     "source": "https://mastra.ai/research/observational-memory"
+    },
+    {
+     "id": "hindsight",
+     "name": "Hindsight",
+     "score": 94.6,
+     "answered": "Gemini 3.1 Pro, 44K tokens",
+     "graded": "Gemini 2.5 Flash-Lite, its own prompts",
+     "grader": "Gemini 2.5 Flash-Lite",
+     "run": "self-reported",
+     "also": [
+      ["91.4", "in its paper"]
+     ]
+    },
+    {
+     "id": "mem0",
+     "name": "Mem0",
+     "score": 94.4,
+     "answered": "gpt-5",
+     "graded": "gpt-5, its own prompt",
+     "grader": "gpt-5",
+     "run": "self-reported",
+     "also": [
+      ["91.0", "an outside re-grade of its answers"]
+     ],
+     "source": "https://mem0.ai/research"
+    },
+    {
+     "id": "supermemory",
+     "name": "Supermemory",
+     "score": 94.0,
+     "answered": "Claude Sonnet 5.5",
+     "graded": "LongMemEval's own judge, gpt-4o",
+     "grader": "gpt-4o",
+     "run": "self-reported",
+     "source": "https://supermemory.ai/research"
+    },
+    {
+     "id": "honcho",
+     "name": "Honcho",
+     "score": 90.4,
+     "answered": "Claude Haiku 4.5, up to 20 searches",
+     "graded": "LongMemEval's own judge, gpt-4o",
+     "grader": "gpt-4o",
+     "run": "self-reported"
+    },
+    {
+     "id": "zep",
+     "name": "Zep",
+     "score": 90.2,
+     "answered": "gpt-5.4",
+     "graded": "gpt-5.4",
+     "grader": "gpt-5.4",
+     "run": "self-reported",
+     "also": [
+      ["71.2", "in its paper, on gpt-4o"]
+     ],
+     "source": "https://www.getzep.com/research/memory-benchmarks/"
+    }
+   ],
+   "not_a_memory": [
+    {
+     "id": "paste",
+     "name": "Every note pasted in",
+     "score": 72.2,
+     "what": "All of crag's notes handed over at once, Haiku 5.5 answering."
+    },
+    {
+     "id": "whole",
+     "name": "Whole history pasted in",
+     "score": 60.2,
+     "what": "All 115,000 tokens handed to gpt-4o."
+    }
+   ]
+  },
+  {
+   "id": "beam",
+   "name": "BEAM 100K",
+   "about": "400 questions about chats of about 100,000 tokens",
+   "unit": "points",
+   "crag": {
+    "from": ["beam_100k_sonnet", "omnimemeval_judge_score"],
+    "with_haiku_from": ["beam_100k", "omnimemeval_judge_score"],
+    "answered": "Claude Sonnet 5.5",
+    "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
+    "grader": "gpt-4o-mini"
+   },
+   "rows": [
+    {
+     "id": "pastdev",
+     "name": "past.dev",
+     "score": 92.1,
+     "answered": "gpt-5.6-luna",
+     "graded": "gpt-5.6-luna",
+     "grader": "gpt-5.6-luna",
+     "run": "self-reported",
+     "source": "https://past.dev/benchmarks/beam"
+    },
+    {
+     "id": "mastra",
+     "name": "Mastra",
+     "score": 83.3,
+     "answered": "Claude Opus 5.5",
+     "graded": "Gemini 3 Flash",
+     "grader": "Gemini 3 Flash",
+     "run": "self-reported",
+     "source": "https://mastra.ai/research/observational-memory-beam"
+    },
+    {
+     "id": "maasv",
+     "name": "Maasv",
+     "score": 76.4,
+     "answered": "gpt-4.1-mini",
+     "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "run by its maker with OmniMemEval",
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+    },
+    {
+     "id": "counterparts",
+     "name": "Counterparts",
+     "score": 75.9,
+     "answered": "gpt-4.1-mini",
+     "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "run by its maker with OmniMemEval",
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+    },
+    {
+     "id": "aimemorybook",
+     "name": "AI-Memory-Book",
+     "score": 75.9,
+     "answered": "gpt-6.1-terra",
+     "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "run by its maker with OmniMemEval",
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+    },
+    {
+     "id": "excellent",
+     "name": "Excellent",
+     "score": 75.9,
+     "answered": "gpt-4.1-mini",
+     "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "run by its maker with OmniMemEval",
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+    },
+    {
+     "id": "threadatlas",
+     "name": "ThreadAtlas",
+     "score": 73.1,
+     "answered": "gpt-4.1-mini",
+     "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "run by its maker with OmniMemEval",
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+    },
+    {
+     "id": "cachly",
+     "name": "cachly",
+     "score": 73.0,
+     "answered": "gpt-4.1-mini",
+     "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "run by its maker with OmniMemEval",
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+    },
+    {
+     "id": "mem0",
+     "name": "Mem0",
+     "score": 70.4,
+     "answered": "gpt-4.1-mini",
+     "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "run by OmniMemEval",
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+    },
+    {
+     "id": "hindsight",
+     "name": "Hindsight",
+     "score": 70.2,
+     "answered": "gpt-4.1-mini",
+     "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "run by OmniMemEval",
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+    },
+    {
+     "id": "letta",
+     "name": "Letta",
+     "score": 69.2,
+     "answered": "gpt-4.1-mini",
+     "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "run by OmniMemEval",
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+    },
+    {
+     "id": "zep",
+     "name": "Zep",
+     "score": 68.7,
+     "answered": "gpt-4.1-mini",
+     "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "run by OmniMemEval",
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+    },
+    {
+     "id": "memos",
+     "name": "MemOS",
+     "score": 66.9,
+     "answered": "gpt-4.1-mini",
+     "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "run by OmniMemEval",
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+    },
+    {
+     "id": "supermemory",
+     "name": "Supermemory",
+     "score": 66.0,
+     "answered": "gpt-4.1-mini",
+     "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "run by OmniMemEval",
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+    }
+   ],
+   "not_a_memory": []
+  }
+ ]
+}

@@ -1,8 +1,31 @@
-# The blind test: design
+# How the blind test is built
 
-One question: when a developer comes back to their work, which memory gives the agent
-what it needs? Every system is measured the same way, from the same raw material, through
-its own normal use.
+There is one question. When a developer comes back to their work, which memory gives the
+agent what it needs? Every system is measured the same way, from the same raw material,
+through its own normal use.
+
+These are the rules the test was written to. **The run of December 2026 did not keep
+them all, so its result is not a fair comparison.**
+
+- **Its own normal use (rule 2).** Mem0's clock was never set to the day of the events it
+  read, so it dated them with the day of the test.
+- **One input for all (rule 1).** Most of crag's notes had a headline and a subject that were
+  written later. No other memory got those.
+- **The cost beside the score.** What crag's notes cost the developer's own agent to write
+  was left out.
+- **Published with every variant (rule 7).** Only one of the three is in `results.json`, the
+  one where the grader sees just the developer's next message.
+
+It also ran on a rented server, not on the developer's computer. The numbers behind each
+point are in [`README.md`](./README.md#what-is-wrong-with-the-december-result).
+<!-- NOW bench/claude-code -->
+The test is being run again inside the normal Claude Code, with the tokens counted. That
+method is not in this file yet.
+<!-- /NOW bench/claude-code -->
+<!-- THEN bench/claude-code
+In the last sentence above, write "That method is the second half of this file." and delete
+these markers.
+-->
 
 ## Rules
 

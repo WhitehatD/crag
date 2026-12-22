@@ -1,69 +1,223 @@
-"""The README's one chart, the same as crag.sh/benchmarks: after a break, how often the agent's
-first reply already knew where you left off, for every memory in the blind replay of 72 days of
-real coding sessions (bench/ab/results.json), with what each paid an AI model to remember.
-Estimates (runs stopped early, or scored only in the earlier test) are drawn hollow.
-Writes assets/results-{light,dark}.svg.
-Run: python bench/chart.py"""
+"""The results picture and the score tables, drawn from the two files that hold every number:
+
+  standard/results.json     crag's own scores, computed from the per-question grades
+  standard/published.json   what other makers published, who answered, who graded, and where
+
+It writes assets/results-{light,dark}.svg and the tables in standard/README.md.
+
+  python bench/chart.py                       write them
+  python bench/chart.py --site bench.ts       also compare every number with crag.sh's
+                                              web/lib/bench.ts (crag-cloud), and exit 1 on a difference
+
+The picture shows crag and the four in SHOWN, well known memories with a score on all three
+tests. It is no ranking, and says so. Python 3.9 or newer, nothing to install."""
+import argparse
+import base64
+import html
 import json
 import os
+import re
+import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "..", "assets")
-FONT = "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+STANDARD = os.path.join(HERE, "standard")
+ASSETS = os.path.join(HERE, "..", "assets")
+SHOWN = ["zep", "supermemory", "mem0", "hindsight"]  # beside crag, in the order of the first test
 
-R = json.load(open(os.path.join(HERE, "ab", "results.json"), encoding="utf-8"))
-NAMES = {"crag-used": "crag", "crag-auto": "crag, day one", "none": "no memory"}
-COST = R["cost_to_read_history"]
-
-
-def paid(sid):
-    if sid == "claudemem-hooks":
-        return "~$90"
-    if sid == "Zep":
-        return "$25-55"
-    c = COST.get(sid) or {}
-    return f"${c['usd_haiku']:.2f}" if c.get("llm_calls") else "$0"
-
-
-rows = [(NAMES.get(s["id"], s["name"]), s["picked_up"] * 100, paid(s["id"]) if s["id"] != "none" else "", False)
-        for s in R["runs"]["main"]["all"]["systems"] if s["id"] not in R["estimates"]]
-rows += [(e["name"], e["picked_up"] * 100, paid(sid), True) for sid, e in R["estimates"].items()]
-rows.sort(key=lambda r: (r[0] == "no memory", -r[1]))
-
+# The website's grounds and inks (crag-cloud, the shared system): one ink in strengths, one accent.
 THEMES = {
-    "light": dict(ink="#0b0b0f", soft="#6b6b76", faint="#9a9aa4", bar="#e4e4e9", lo="#0e7490", hi="#22d3ee", note="#0e7490"),
-    "dark": dict(ink="#f4f4f5", soft="#a1a1aa", faint="#71717a", bar="#27272a", lo="#0e7490", hi="#22d3ee", note="#67e8f9"),
+    "light": dict(ground="#e5f1f5", ink="#032841", ink2="#2f5270", ink3="#51687a", rule="#b9cfd9", accent="#006a78", mark="#36bfcd"),
+    "dark": dict(ground="#032843", ink="#c4eafa", ink2="#92bfd8", ink3="#7ea4bc", rule="#2e526e", accent="#4bcbd9", mark="#36bfcd"),
 }
+CRAB = """
+##..##....##..##
+##..##....##..##
+######....######
+.####......####.
+..##........##..
+..############..
+.##############.
+###..######..###
+###..######..###
+################
+.##############.
+.##.##....##.##.""".split()
 
-W, LEFT, TOP, BAR, GAP = 760, 150, 8, 26, 10
-SPAN = 470
-H = TOP + len(rows) * (BAR + GAP) - GAP + 8
-PEAK = max(r[1] for r in rows)
 
-for theme, c in THEMES.items():
-    label = ", ".join(f"{n} {v:.0f}%" for n, v, _, _ in rows)
-    s = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" '
-         f'font-family="{FONT}" role="img" aria-label="How often the agent knew where you left off: {label}">',
-         f'<defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="{c["lo"]}"/>'
-         f'<stop offset="1" stop-color="{c["hi"]}"/></linearGradient></defs>']
-    for i, (name, v, cost, est) in enumerate(rows):
-        y = TOP + i * (BAR + GAP)
-        w = SPAN * v / PEAK
-        me = name.startswith("crag")
-        mid = y + BAR / 2 + 5
-        s.append(f'<text x="{LEFT - 16}" y="{mid}" font-size="15" text-anchor="end" '
-                 f'font-weight="{650 if me else 450}" fill="{c["ink"] if me else c["soft"]}">{name}</text>')
-        if est:
-            s.append(f'<rect x="{LEFT + 0.75}" y="{y + 0.75}" width="{w - 1.5:.1f}" height="{BAR - 1.5}" rx="6" '
-                     f'fill="none" stroke="{c["faint"]}" stroke-dasharray="4 3"/>')
-        else:
-            s.append(f'<rect x="{LEFT}" y="{y}" width="{w:.1f}" height="{BAR}" rx="6" '
-                     f'fill="{"url(#g)" if me else c["bar"]}"/>')
-        x = LEFT + w + 12
-        s.append(f'<text x="{x:.1f}" y="{mid}" font-size="15" font-weight="{700 if me else 500}" '
-                 f'fill="{c["ink"] if me else c["soft"]}">{"~" if est else ""}{v:.0f}%</text>')
-        s.append(f'<text x="{x + 50:.1f}" y="{mid}" font-size="12.5" '
-                 f'fill="{c["note"] if me else c["faint"]}">{cost}</text>')
-    s.append("</svg>")
-    open(os.path.join(OUT, f"results-{theme}.svg"), "w", encoding="utf-8").write("\n".join(s))
-print("written", [(n, round(v)) for n, v, _, _ in rows])
+def read(name):
+    with open(os.path.join(STANDARD, name), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load():
+    """The tests, each with crag's row filled in from results.json."""
+    results, published = read("results.json"), read("published.json")
+    for t in published["tests"]:
+        c = t["crag"]
+        run, key = c["from"]
+        small, small_key = c["with_haiku_from"]
+        assert c["answered"] in results[run]["answerer"], f"{t['id']}: results.json names another answering model"
+        c.update(id="crag", name="crag", score=results[run][key], with_haiku=results[small][small_key], run="our run", source="./results.json")
+        t["rows"] = sorted([c] + t["rows"], key=lambda r: -r["score"])  # sorted() keeps crag first among equals
+    return published
+
+
+def shown(t, v):
+    return f"{v:.1f}" + ("%" if t["unit"] == "percent" else "")
+
+
+def model(words):
+    """Who answered, as short as a table cell: the model without its settings."""
+    return (words or "not stated").split(",")[0]
+
+
+# ---- the picture -----------------------------------------------------------------------------
+
+W, PAD, FIRST, COL = 760, 32, 144, 184
+HEAD, ROW = 172, 78
+
+
+def picture(tests, theme, font):
+    c = THEMES[theme]
+    ids = ["crag"] + SHOWN
+    rows = [[next(r for r in t["rows"] if r["id"] == i) for t in tests] for i in ids]
+    foot = [
+        "Scores are as published. On BEAM, OmniMemEval ran the other four. BEAM counts points, not percent.",
+        f"With the smaller Claude Haiku 5.5 answering, crag gets {', '.join(shown(t, t['crag']['with_haiku']) for t in tests[:2])} and {shown(tests[2], tests[2]['crag']['with_haiku'])}.",
+        "This is not a ranking. Each test has higher published scores, and bench/standard lists those we know.",
+    ]
+    high = HEAD + ROW * len(rows) + 30 + 20 * len(foot) + PAD - 14
+    out = []
+
+    def text(x, y, words, size=14, ink="ink3", weight=400, spacing=0):
+        out.append(f'<text x="{x}" y="{y}" font-size="{size}" font-weight="{weight}" fill="{c[ink]}"'
+                   + (f' letter-spacing="{spacing}"' if spacing else "") + f'>{html.escape(words, quote=False)}</text>')
+
+    def rule(y):
+        out.append(f'<rect x="{PAD}" y="{y}" width="{W - 2 * PAD}" height="1" fill="{c["rule"]}"/>')
+
+    pixels = "".join(f"M{x} {y}h{len(run)}v1h-{len(run)}z" for y, line in enumerate(CRAB)
+                     for run, x in ((m[0], m.start()) for m in re.finditer("#+", line)))
+    out.append(f'<path transform="translate({PAD} {PAD}) scale(2)" fill="{c["mark"]}" shape-rendering="crispEdges" d="{pixels}"/>')
+    text(PAD + 48, PAD + 21, "Three public tests of AI memory", 24, "ink", 500, -0.36)
+    text(PAD + 48, PAD + 46, "crag beside four well known memory tools. Each test asks about long chats.", 14, "ink2")
+    for k, t in enumerate(tests):
+        x = PAD + FIRST + k * COL
+        text(x, HEAD - 36, t["name"].replace("_S", ""), 16, "ink", 500)
+        text(x, HEAD - 16, re.match(r"[\d,]+ questions", t["about"])[0])
+    rule(HEAD)
+    for n, row in enumerate(rows):
+        y, us = HEAD + n * ROW, n == 0
+        text(PAD, y + 29, row[0]["name"], 16, "accent" if us else "ink", 500)
+        text(PAD, y + 48, "answered by", ink="accent" if us else "ink3")
+        text(PAD, y + 65, "graded by", ink="accent" if us else "ink3")
+        for k, (t, r) in enumerate(zip(tests, row)):
+            x = PAD + FIRST + k * COL
+            text(x, y + 29, shown(t, r["score"]), 20, "accent" if us else "ink", 500)
+            text(x, y + 48, model(r["answered"]), ink="accent" if us else "ink3")
+            text(x, y + 65, r["grader"] or "not stated", ink="accent" if us else "ink3")
+        rule(y + ROW)
+    for k, line in enumerate(foot):
+        text(PAD, HEAD + ROW * len(rows) + 30 + 20 * k, line)
+
+    label = ". ".join(f"{t['name']}, " + ", ".join(f"{r['name']} {shown(t, r['score'])}" for r in (row[k] for row in rows)) for k, t in enumerate(tests))
+    return "\n".join([
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {high}" width="{W}" height="{high}" role="img" aria-label="{html.escape(label)}">',
+        "<!-- Written by bench/chart.py. Host Grotesk, SIL Open Font License, bench/host-grotesk.OFL.txt -->",
+        f'<style>@font-face{{font-family:"Host Grotesk";font-weight:400 500;src:url(data:font/woff2;base64,{font}) format("woff2")}}'
+        'text{font-family:"Host Grotesk","Segoe UI",system-ui,sans-serif}</style>',
+        f'<rect width="{W}" height="{high}" fill="{c["ground"]}"/>', *out, "</svg>", ""]), label
+
+
+# ---- the tables in standard/README.md --------------------------------------------------------
+
+def tables(published):
+    out = ["| Test | Claude Sonnet 5.5 answering | Claude Haiku 5.5 answering | Graded by |", "|---|---:|---:|---|"]
+    for t in published["tests"]:
+        c = t["crag"]
+        out.append(f"| {t['name']} | **{shown(t, c['score'])}** | {shown(t, c['with_haiku'])} | {c['graded']} |")
+    out += ["", "BEAM counts points, not percent.", "", "## Beside the scores others publish", "",
+            f"Every published score above crag's that we found by {published['looked_at']}, and well known memories below it. "
+            "The link is where the score stands.", ""]
+    for t in published["tests"]:
+        out += [f"### {t['name']}", "", f"{t['about'][0].upper()}{t['about'][1:]}.", "",
+                f"| Memory | {'Correct' if t['unit'] == 'percent' else 'Points'} | Answered by | Graded by | Whose run |", "|---|---:|---|---|---|"]
+        for r in t["rows"]:
+            b = "**" if r["id"] == "crag" else ""
+            run = r.get("run") or "not stated"
+            out.append(f"| {b}{r['name']}{b} | {b}{shown(t, r['score'])}{b} | {r['answered'] or 'not stated'} | {r['graded'] or 'not stated'} | "
+                       + (f"[{run}]({r['source']})" if r.get("source") else run) + " |")
+        for r in t["not_a_memory"]:
+            out.append(f"| {r['name']}, no memory | {shown(t, r['score'])} | | | {r['what'].rstrip('.')} |")
+        also = [f"{r['name']} {shown(t, float(v))}, {what}" for r in t["rows"] for v, what in r.get("also", [])]
+        if also:
+            out += ["", "The same memories in other hands or other settings. " + ". ".join(also) + "."]
+        out.append("")
+    return "\n".join(out)
+
+
+def write(path, body):
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(body)
+
+
+# ---- the website's numbers --------------------------------------------------------------------
+
+def compare(published, path):
+    """Every row of web/lib/bench.ts beside ours. Prints and counts the differences."""
+    with open(path, encoding="utf-8") as f:
+        ts = f.read().replace("’", "'")
+    wrong = 0
+
+    def say(words):
+        nonlocal wrong
+        wrong += 1
+        print("  " + words)
+
+    for t in published["tests"]:
+        a = ts.index(f"id: '{t['id']}'")
+        site = {}
+        for m in re.finditer(r"^\s*t\('([^']+)', '((?:[^'])+)', ([\d.]+), (.*)$", ts[a:ts.find("\n  },", a)], re.M):
+            tip = dict(re.findall(r"\['((?:Answered|Graded) by)', '(.*?)'\](?=[,\]])", m[4]))
+            site["crag" if m[2] == "crag" else m[1]] = (m[2], float(m[3]), tip)
+        print(f"{t['name']}, {len(site)} rows on the site")
+        for r in t["rows"] + t["not_a_memory"]:
+            if r["id"] not in site:
+                say(f"{r['name']} {shown(t, r['score'])} is not on the site ({r.get('source', '')})")
+                continue
+            name, score, tip = site.pop(r["id"])
+            if score != r["score"]:
+                say(f"{name} is {shown(t, score)} on the site and {shown(t, r['score'])} here ({r.get('source', '')})")
+            for key, ours in (("Answered by", r.get("answered")), ("Graded by", r.get("graded"))):
+                if "answered" in r and tip.get(key) != ours:
+                    say(f"{name}, {key.lower()}: '{tip.get(key)}' on the site and '{ours}' here")
+        for name, score, _ in site.values():
+            say(f"{name} {shown(t, score)} is on the site and not here")
+    return wrong
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--site", metavar="BENCH_TS", help="crag-cloud's web/lib/bench.ts, to compare with")
+    a = ap.parse_args()
+    published = load()
+    with open(os.path.join(HERE, "host-grotesk.woff2"), "rb") as f:
+        font = base64.b64encode(f.read()).decode()
+    for theme in THEMES:
+        svg, label = picture(published["tests"], theme, font)
+        write(os.path.join(ASSETS, f"results-{theme}.svg"), svg)
+    print(label)
+    readme = os.path.join(STANDARD, "README.md")
+    with open(readme, encoding="utf-8") as f:
+        body = f.read()
+    start, end = "<!-- scores, written by bench/chart.py -->\n", "<!-- /scores -->"
+    if start in body:
+        head, rest = body.split(start)
+        write(readme, head + start + "\n" + tables(published) + "\n" + end + rest.split(end)[1])
+    if a.site and compare(published, a.site):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,99 +1,117 @@
-# bench
+# How crag is tested
 
-How crag is measured against other memory systems. Every number crag publishes comes from a
-script here, run on a ledger anyone can point it at.
+The scores crag gives for itself come from the scripts in this folder. Where a script
+is missing, the page says so. A score of another memory is what its maker or another
+test published, or what a script here measured.
 
-## ab: a blind test on your own sessions
+| Folder | What it asks | Where it stands |
+|---|---|---|
+| [`standard`](./standard) | Can an AI answer questions about long chats from what the memory hands it? Three public tests | Runs of December 21, 2026 |
+| [`ab`](./ab) | After a break, does the agent know where your work stands? Your own sessions, graded blind | December's result is not a fair comparison. It is being run again |
+| [`replay`](./replay) | Does the note the agent needed come back? Your own prompts | Runs of November 2026 |
+| [`stale`](./stale) | Does the agent notice that a fact has changed? A public test | Run of December 1, 2026 |
+| [`load`](./load) | Does crag keep answering while twenty agents use it? | Prints the result on your computer |
 
-[`ab/`](./ab) opens each of your real sessions again with crag, with each rival and with no
-memory, and has a grader that cannot tell them apart score the agent's first reply against what
-really happened. On 270 returns to work across 72 days of one developer's sessions (September to
-December 2026), the agent knew where things stood: crag 51%, Mem0 34%, Letta 24%, LangMem 21%,
-agentmemory 21% (169 of 270), no memory 13%. The rules are in [`ab/DESIGN.md`](./ab/DESIGN.md),
-every number in [`ab/results.json`](./ab/results.json), and the regradings (reshuffled, a
-different grader, the grader shown only the operator's next message) and what to discount in the
-[main README](../README.md#results).
+The folders named after other memories hold the scripts that put the same notes into
+them for `replay`. [`panel`](./panel) is a page that shows which tests are running.
 
-## replay: your own sessions
+## The public tests
 
-Your real prompts, each replayed against the ledger as it stood just before it: later notes are
-deleted and later replacements undone on a copy. The needed note is the one the agent then
-opened (`recall(source_id=N)`) or cited. A system scores when that note is in its top 3 for the
-same prompt.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../assets/results-dark.svg">
+    <img src="../assets/results-light.svg" width="760" alt="crag beside Zep, Supermemory, Mem0 and Hindsight on LoCoMo, LongMemEval and BEAM 100K, with who answered and who graded. The same numbers are in the tables of bench/standard.">
+  </picture>
+</p>
+
+[`standard/README.md`](./standard/README.md) has every score we know, the higher ones
+too, and how to run each test. `python bench/chart.py` draws this picture and writes
+those tables from two files, [`standard/results.json`](./standard/results.json) and
+[`standard/published.json`](./standard/published.json).
+
+## Your own work, graded blind
+
+`ab` opens your real sessions again with crag, with other memories and with none. A
+grader who cannot tell them apart scores the agent's first reply against what really
+happened next. We ran it in December 2026 on 72 days of one developer's work. **Do not
+read that result as crag against the others.** One of the others had the wrong clock,
+and crag's cost left out the notes its own agent wrote.
+[`ab/README.md`](./ab/README.md) explains what went wrong and how the test is being run
+again.
+
+## Does the right note come back?
+
+`replay` takes each of your real prompts and asks a memory for notes, as things stood
+just before that prompt. The note that was needed is the one the agent then opened or
+named. A memory scores when that note is among its first results.
+
+| 233 real prompts of one developer | In the first 20 | In the first 3 | AI calls to keep one note |
+|---|---:|---:|---|
+| crag, November 30 | 55.7% | 30.6% | none |
+| crag, November 29 | 41.3% | 23.2% | none |
+| agentmemory 0.9.34 | 35.6% | 15.9% | none |
+| ai-memory 3.6.5 | 33.0% | 17.6% | none |
+| Vector search, bge-small | 24.3% | 15.9% | none |
+| Zep's engine, Graphiti 0.32 | 22.6% | 8.2% | about six |
+| Mem0 2.2.1 | 21.5% | 12.0% | one |
+| Word search, BM25 | not measured | 12.0% | none |
+| agentmem | 9.4% | 2.1% | none |
+
+What to keep in mind.
+
+- The developer worked with crag. The needed note is one that the agent opened in crag,
+  or named after crag had shown it, so the test leans towards crag.
+- A note that arrived by itself and was simply used leaves no trace, so it is not
+  counted for anyone.
+- crag's search was changed between the two dates and measured on the same prompts, so
+  the newer line shows crag at its best here.
+- Mem0 and Graphiti used Claude Haiku 5.5 and the same bge-small as crag. Graphiti ran
+  without its reranker, which needs OpenAI, and could not take in 20 of the 4,543 notes.
+- Mem0 writes its memories a little differently each time. An earlier intake of the same
+  notes had 18.5% in the first 3, and we show the later one, 12.0%, because only that
+  one was read at both depths.
+
+The numbers were noted from the runs. The files behind them hold private notes and are
+not in the repository. Nor is the script that read crag's first 20. The one below reads
+the first 3.
+
+To run it, take crag 1.0.8 or older. The script removes later notes from a copy of your
+memory, and a crag with signed notes refuses to remove one.
 
 ```sh
-export CRAG_DB=~/.crag/engine.db          # read only; the replay works on a copy
-python replay/dataset.py                  # prompts from your Claude Code transcripts
-crag daemon --db out/ledger.db --port 8799 &
-python replay/hook_rows.py http://127.0.0.1:8799
+cd bench/replay
+python dataset.py                                    # your prompts, from Claude Code's own files
+sqlite3 ~/.crag/engine.db ".backup ledger.db"        # a copy, the real one is only read
+crag daemon --db ledger.db --port 8799 &
+python hook_rows.py http://127.0.0.1:8799            # the first 3, beside vector and word search
 ```
 
-`mem0/run_mem0.py` and `zep/run_zep.py` feed the same notes, in save order, into Mem0 and into
-Graphiti (Zep's open-source engine) and score them on the same prompts.
+`dataset.py` knows the author's project folders by name. Put yours in its `project()`.
+For the other memories, make a new folder with `dataset.json` and a fresh copy of your
+memory in it, named both `ledger.db` and `ledger0.db`. Set `CRAG_REPLAY_DIR` to that
+folder and run the script in the folder with their name.
 
-What it measures and what it does not: it counts a prompt only where the agent later went and
-looked a note up. A note the hook delivered and the agent simply used leaves no such trace, so
-the replay understates any system that delivers unasked, crag first.
+## Does it notice that a fact has changed?
 
-## load: a daemon under twenty agents
+`stale/crag_arms.py` runs [STALE](https://github.com/icedreamc/STALE), a public test of
+facts that change without anyone saying so. It compares notes as crag hands them over
+with a plain search through the same notes.
 
-`load/daemon.py` starts a daemon of its own on a copy of a ledger and calls it as twenty agents'
-hooks do, the end of each turn included, each call gone at its own timeout, while the ledger is
-backed up (copied in one step, then the copy checked) and then held by another process. It
-prints, per phase and call, how many were answered, refused as busy or left to time out.
+| 308 scenarios with three questions each, Claude Haiku 5.5 | Right |
+|---|---:|
+| Notes as crag hands them over | 569 of 924, 62% |
+| Plain search through the same notes | 562 of 924, 61% |
+
+That is no real difference. A first run on 59 scenarios had 61% against 55%, and the
+full run did not confirm it.
+
+## Twenty agents at once
+
+`load/daemon.py` starts a crag of its own on a copy of your memory and calls it as
+twenty agents would, each call gone at its own time limit. Meanwhile the memory is
+backed up, and then another program holds it. The script prints how many calls were
+answered, refused as busy or left to time out.
 
 ```sh
 python load/daemon.py --crag target/release/crag --ledger copy.db --models ~/.crag/models
 ```
-
-## stale: someone else's benchmark
-
-`stale/crag_arms.py` runs [STALE](https://github.com/icedreamc/STALE) (implicit conflicts,
-false premises) with crag as the memory: plain search over crag's notes against crag's delivery,
-same notes, same model.
-
-## Results, 2026-11
-
-Current build (passages and the new ranking, 30 Nov 2026), needed note among the first 20
-returned: crag 55.7% (top 3: 30.6%), agentmemory hybrid 35.6%, ai-memory 33.0%, Zep 22.6%,
-Mem0 21.5%. The tables below are the 29 Nov build, kept for their setup notes.
-
-| replay, 233 real prompts | needed note in top 3 | generative LLM calls in the memory layer |
-|---|---|---|
-| crag prompt hook | 23.2% | none |
-| ai-memory 3.6.5 | 17.6% | none |
-| vector search, bge-small | 15.9% | none |
-| Mem0 2.2.1 (Haiku 5.5) | 12.0% | one per note saved |
-| BM25 | 12.0% | none |
-| Zep / Graphiti 0.32 (Haiku 5.5) | 8.2% | six per note saved |
-
-At depth, needed note among each system's first 20 (crag's prompt block names 20):
-crag 41.3%, ai-memory 33.0%, vector search 24.3%, Zep 22.6%, Mem0 21.5%. ai-memory
-and Zep were searched on their finished stores with later notes filtered out, and
-match their live top-3 scores (18.0% and 8.5%). Mem0 rewrites and deletes memories
-as later notes arrive, so it was run live, read at top 3 and top 20 at each prompt
-(`DEPTH=20 MEM0_DIR=... python mem0/run_mem0.py`): 21.5% top 20, 12.0% top 3. Every
-Mem0 figure crag publishes is from that one run. A first ingest of the same notes,
-read at top 3 only, scored 18.5% (crag only / Mem0 only 32 / 21, p = 0.17): Mem0's
-model extracts differently on each ingest.
-
-Prompt by prompt at top 3 (crag only / other only): Zep 44 / 9 (sign test
-p < 0.001), Mem0 39 / 13 (p < 0.001), ai-memory 26 / 13 (p = 0.05).
-
-Load time is not compared. The LLM call count is fixed by each system's design
-(Mem0 one call per note, Graphiti about six), but wall-clock time depends on the
-model API's speed and on how many calls a harness runs at once, so it measures
-the harness as much as the memory. For the record: crag embedded the 4,543 notes
-in about 2 minutes on one machine; the Mem0 run took about an hour at 16 parallel
-adds, Graphiti about 6 hours at 40 parallel episodes.
-
-Setup notes: Mem0 and Graphiti embed with the same bge-small as crag. Graphiti
-runs without its cross-encoder reranker (its default needs OpenAI), in its own
-hybrid BM25 + vector order; 20 of 4,543 notes failed its extraction. A Mem0
-memory or Graphiti fact credits every note it came from. ai-memory is loaded
-by its own `reindex` and searched with its ranked `memory_query`.
-
-| STALE, 59 scenarios, Haiku 5.5 | score |
-|---|---|
-| crag | 61% |
-| plain search over the same notes | 55% |
