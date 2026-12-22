@@ -103,7 +103,8 @@ Another program or another setting is another run: give it its own `out` folder.
 It is heavy: playing 15,000 events into one memory starts 15,000 to 27,000 short programs, and grading through Claude
 Code opens about twice as many sessions as the test itself. Do it when nobody needs the machine. Everything uses your own
 Claude Code sign-in, read in place, and stops at `week_ceiling` percent of your weekly limit: the sessions, the judge, and
-the intake of a memory that calls a model. Only one of these commands runs at a time.
+the intake of a memory that calls a model. Installs, proofs and intakes of different memories may run side by side; the sessions and the
+judge run alone. `cores` in `[run]` caps the processors all of it may use: agentmemory's own model takes every one it sees.
 
 ## Variants
 

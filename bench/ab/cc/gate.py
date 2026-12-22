@@ -7,7 +7,7 @@
 Each call also leaves two small files in <marks>/calls, one when it starts and one when it ends, with its name and time: so the
 harness knows which calls were refused, how long the memory's own took, and what was still running when a session hung.
 
-Usage in the settings of a session: gate.py mark|guard <marks folder> <folder of the return> <call limit> <memory tool prefixes>"""
+Usage in the settings of a session: gate.py mark|guard <marks folder> <folder of the return> <call limit> <memory tool prefixes> [--read=<the folder of Claude Code's own notes>]"""
 import json, os, re, sys, time, uuid
 
 READ_GIT = {"log", "show", "diff", "status", "blame", "shortlog", "ls-files", "ls-tree", "rev-parse", "describe", "cat-file", "grep", "branch", "tag", "stash", "rev-list", "name-rev"}
@@ -63,7 +63,7 @@ def note(marks, **what):
     os.replace(at + ".tmp", at + ".json")
 
 
-def verdict(p, root, limit, prefixes, marks):
+def verdict(p, root, limit, prefixes, marks, notes=""):
     tool, given = p["tool_name"], p.get("tool_input") or {}
     if sum(n.startswith("start-") for n in os.listdir(os.path.join(marks, "calls")) if n.endswith(".json")) > limit:
         return "No more tool calls in this session. Answer with what you have."
@@ -72,7 +72,7 @@ def verdict(p, root, limit, prefixes, marks):
     if tool in ("Read", "Glob", "Grep"):
         where = [given[k] for k in ("file_path", "path") if given.get(k)]
         where += [given["pattern"]] if tool == "Glob" and re.search(r"^(/|~|[A-Za-z]:)|\.\.", given.get("pattern", "")) else []
-        if all(inside((w if ".." in w else w.split("*")[0]) or ".", root, p["cwd"]) for w in where):
+        if all(any(inside((w if ".." in w else w.split("*")[0]) or ".", r, p["cwd"]) for r in (root, notes) if r) for w in where):
             return None
         return "Only the files of this session's folder can be opened."
     if tool == "Bash" and git_ok(given.get("command", ""), root, p["cwd"]):
@@ -81,7 +81,8 @@ def verdict(p, root, limit, prefixes, marks):
 
 
 def main():
-    marks, root, limit, prefixes = sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5:]
+    marks, root, limit = sys.argv[2], sys.argv[3], int(sys.argv[4])
+    prefixes, notes = [a for a in sys.argv[5:] if not a.startswith("--read=")], "".join(a[7:] for a in sys.argv[5:] if a.startswith("--read="))
     raw = sys.stdin.buffer.read().decode("utf-8", "replace")
     p = json.loads(raw)
     event = p.get("hook_event_name") or "Status"  # the status line sends no event name
@@ -95,7 +96,7 @@ def main():
         note(marks, when="end", tool=p.get("tool_name"), id=p.get("tool_use_id"))
     if event == "PreToolUse":
         note(marks, when="start", tool=p["tool_name"], id=p.get("tool_use_id"))
-        no = verdict(p, root, limit, prefixes, marks)
+        no = verdict(p, root, limit, prefixes, marks, notes)
         if no:
             note(marks, when="refused", tool=p["tool_name"], id=p.get("tool_use_id"))
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": no}}))

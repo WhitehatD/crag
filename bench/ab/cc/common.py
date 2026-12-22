@@ -1,5 +1,5 @@
 """Shared by every part of the Claude Code test: the settings, the environment a program gets, small helpers."""
-import atexit, functools, hashlib, json, os, re, shutil, socket, subprocess, sys, time, tomllib, urllib.request
+import atexit, functools, glob, hashlib, json, os, re, shutil, socket, subprocess, sys, time, tomllib, urllib.request
 from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -58,6 +58,19 @@ def write(path, text):
         f.write(text)
 
 
+def clear(folder):
+    """Delete a folder of ours. Git marks its packs read-only, and a plugin's marketplace is a git clone: on Windows those would stay."""
+    def again(f, p, e):
+        try:
+            os.chmod(p, 0o700)
+            f(p)
+        except OSError:
+            pass
+    shutil.rmtree(folder, onerror=again)
+    if os.path.isdir(folder):
+        raise RuntimeError(f"{folder} could not be deleted: something still has a file of it open")
+
+
 def read_json(path, default=None):
     try:
         return json.load(open(path, encoding="utf-8"))
@@ -92,7 +105,7 @@ def base_env(home, path=()):
     """A small environment whose home, app data and temp folders are all inside `home`."""
     env = {k: v for k, v in os.environ.items() if k.upper() in KEEP}
     roots = [os.path.join(os.environ["SYSTEMROOT"], d) for d in ("System32", "", "System32/Wbem", "System32/WindowsPowerShell/v1.0")] if WINDOWS else []
-    env["PATH"] = os.pathsep.join([*map(os.path.expanduser, path), *git_dirs(), *roots])
+    env["PATH"] = os.pathsep.join(os.path.normpath(os.path.expanduser(p)) for p in [*path, *git_dirs(), *roots])  # spelled as the system spells it: a program that looks for its own folder in there compares the text, and "adds" it when it finds it missing
     own = {"HOME": "", "USERPROFILE": "", "APPDATA": "AppData/Roaming", "LOCALAPPDATA": "AppData/Local", "TEMP": "tmp", "TMP": "tmp", "TMPDIR": "tmp",
            "XDG_CONFIG_HOME": ".config", "XDG_DATA_HOME": ".local/share", "XDG_CACHE_HOME": ".cache"}
     for k, sub in own.items():
@@ -131,8 +144,12 @@ def claude(cfg):
     copy = f"{cfg['out']}/bin/claude{os.path.splitext(own)[1]}"
     if not os.path.exists(copy) and os.path.exists(own):
         os.makedirs(os.path.dirname(copy), exist_ok=True)
-        shutil.copy2(own, copy + ".part")
-        os.replace(copy + ".part", copy)
+        part = f"{copy}.{os.getpid()}"  # two parts of the test may start at the same moment
+        shutil.copy2(own, part)
+        try:
+            os.replace(part, copy)
+        except OSError:  # the other one was first, and may be running it already
+            os.remove(part)
     return copy
 
 
@@ -148,20 +165,25 @@ def user_path():
         return "none"
 
 
-def only_one(cfg, what):
-    """One heavy part of the test at a time: two of them share the stand-in root, and the machine belongs to somebody."""
+def only_one(cfg, what, memory=""):
+    """One heavy part of the test at a time: two of them share the stand-in root, and the machine belongs to somebody. Parts that each work
+    on one memory of their own (install, proof, intake) may run side by side. Returns what else is running now."""
     import psutil
-    path = cfg["out"] + "/busy.json"
-    held = read_json(path)
-    if held:
+    others = []
+    for path in glob.glob(cfg["out"] + "/busy*.json"):
+        held = read_json(path) or {}
         try:
             p = psutil.Process(held["pid"])
-            if abs(p.create_time() - held["started"]) < 1:
-                sys.exit(f"{held['what']} is running (process {held['pid']}): wait for it")
-        except psutil.Error:
-            pass
-    write(path, json.dumps({"what": what, "pid": os.getpid(), "started": psutil.Process().create_time()}))
+            alive = abs(p.create_time() - held["started"]) < 1
+        except (psutil.Error, KeyError):
+            alive = False
+        if alive and (not memory or held.get("memory", "") in ("", memory)):
+            sys.exit(f"{held['what']} is running (process {held['pid']}): wait for it")
+        others += [held["what"]] if alive else []
+    path = f"{cfg['out']}/busy{'-' + memory if memory else ''}.json"
+    write(path, json.dumps({"what": what, "memory": memory, "pid": os.getpid(), "started": psutil.Process().create_time()}))
     atexit.register(lambda: os.path.exists(path) and os.remove(path))
+    return others
 
 
 def tree(pid):
@@ -198,10 +220,14 @@ def strays(home):
     return [p for p in psutil.process_iter(["cmdline"]) if p.pid not in mine and holds(home, " ".join(p.info["cmdline"] or []))]
 
 
-def yield_to_owner():
-    """The harness, and all it starts, gives way to whatever the person at the machine is doing."""
+def yield_to_owner(cfg=None):
+    """The harness, and all it starts, gives way to whatever the person at the machine is doing, and keeps to [run] cores processors: a
+    memory that runs a model of its own takes every one it can see."""
     import psutil
-    psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if WINDOWS else 10)
+    me, cores = psutil.Process(), (cfg or {}).get("run", {}).get("cores", 0)
+    me.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if WINDOWS else 10)
+    if cores and hasattr(me, "cpu_affinity"):
+        me.cpu_affinity(me.cpu_affinity()[-cores:])
 
 
 def say(*a):

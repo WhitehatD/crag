@@ -109,6 +109,7 @@ installed, does the agent know where the work stands, and how many tokens did it
 |---|---|
 | no memory | Claude Code with its built-in memory off; the project's own instructions are there |
 | each memory | installed as its documentation says, with its tools, skills and instruction text. This is what a user gets, and the only arm that may be shown |
+| built-in | Claude Code's own memory, off in every other arm. It gets the saved notes as files in the form its own instructions ask for, one line each in its index, newest on top: only the first 200 are loaded. Kept in a named folder, so that nothing goes to or comes from the account of the sign-in |
 | crag, handed only | its hooks without its tools and without its instruction text. No user has this. It shows where the result comes from, and stays out of every headline |
 | one reply | the December method on the same returns, with today's versions |
 
@@ -258,14 +259,15 @@ Two designs were written and then attacked. Every objection, and what became of 
 - Sign-in uses a variable Claude Code does not document. A sign-in of its own for the test avoids it. Through it the account's
   email reaches every session, the same in every arm.
 - The developer's name stays in the history where it is not part of a path, the same for every memory.
-- ai-memory and basic-memory have no way to be told the time. If the proof finds today's date in what they hand over, rule 6 leaves
-  them out, and the table says so.
+- ai-memory cannot be told the time: only its events take a date from outside, its server dates its pages and handoffs itself, and every
+  session opens with one. Rule 6 leaves it out, and the table says so.
+- Compactions are not in the history (`events.py` drops them). That is when basic-memory writes its only automatic note, and when
+  others save too: until they are played, basic-memory has nothing but the saved notes.
 - The harness is written by crag's author. The plan first, each rival's own hooks and this code in the open help.
   Someone else running it on their own sessions would settle it.
 
 **Not built yet:** the run without saved notes, a plain keyword search as a free baseline, a row for Mem0.
-**Not proven yet:** any real session through this code, and every rival's install, clock and store. `memories.py prove` and
-`run.py --shakedown` are the first steps.
+**Not proven yet:** claude-mem and ai-memory, both stopped (see below).
 
 ## What the second review changed
 
@@ -302,6 +304,23 @@ folder of their own. All of this was changed before the pilot's seal, and none o
 
 The judge is not steady. The same 18 questions asked twice: 7 answers moved by one point, and 4 of 18 crossed the line between right and not
 right. With 30 returns that alone hides any small difference. Not changed here: a larger run should ask more than once and take the middle.
+
+## What the first installs changed
+
+22 December 2026, on Windows, each memory in a private home. A fault here would have made a rival look broken or weak:
+
+| Finding | Now |
+|---|---|
+| The proof passed a memory that names no day at all | It must name the day of the work; tools that say when are asked (`dated`) |
+| agentmemory starts its server with a cleaned environment: it ran on today's date | The clock follows into every program a program starts |
+| basic-memory is Python and takes a note's day from its file | A clock for Python that also dates the files it writes |
+| ai-memory's server ended at once; its tools refused to start | Started over HTTP, as its service does; its server is told the session's number, as Claude Code does |
+| ai-memory's published plugin named a version that was not out | Installed from the release's own tag |
+| Every session would have downloaded models and engines again | Fetched once at install (`warm`), programs shared by all copies |
+| The line given to every session said that nothing outside the project could be opened | It says what is read-only. With the old words the agent took Claude Code's own notes for forbidden and did not open them |
+| basic-memory's server needs 9 to 25 seconds to come up, the harness waits 10 | Its time is recorded for each session (`server_seconds`). In one of three sessions its tools never came. A longer `settle_wait` is a choice to make before a seal |
+| A plugin's folder could not be copied twice: git had made files of it read-only | Deleted properly, after each session too |
+| **claude-mem added a folder to the user's own PATH** | Undone within two minutes, and claude-mem stopped: it does so again at the start of every session. The harness had spelled that folder with forward slashes in the PATH it gave, so it was not recognised; it is spelled as Windows does now. Trying again is the machine owner's decision |
 
 ## What to know about December's numbers
 

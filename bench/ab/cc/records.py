@@ -60,8 +60,9 @@ def total(u):
     return u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0)
 
 
-def read(path, prefixes=(), builtin=(), plugins=()):
-    """`prefixes`: how the memory's tools are named; `plugins`: the names of its plugins, which name its skills."""
+def read(path, prefixes=(), builtin=(), plugins=(), folder=""):
+    """`prefixes`: how the memory's tools are named; `plugins`: the names of its plugins, which name its skills; `folder`: where Claude
+    Code's own memory keeps its notes: opening one is a call to that memory."""
     rs = list(lines(path))
     usage, calls, results, given, handed, unread, said, last_said, before, answered = {}, [], {}, {}, [], 0, "", "", "", False
     names, skills, trouble, ours_failed, entry = set(), [], [], 0, set()
@@ -83,6 +84,8 @@ def read(path, prefixes=(), builtin=(), plugins=()):
         elif r.get("type") == "user":
             for b in texts(m.get("content"), "tool_result"):
                 results[b["tool_use_id"]] = flat(b.get("content"))
+        elif kind == "instructions":  # the index of Claude Code's own memory is among the instruction files it reads at the start
+            handed += [f.get("content") or "" for f in a.get("files") or [] if f.get("type") == "AutoMem"]
         elif kind == "hook_additional_context":
             handed.append(flat(a.get("content")))
         elif kind == "hook_success" and (a.get("stdout") or a.get("content")) and "gate.py" not in (a.get("command") or ""):
@@ -104,7 +107,8 @@ def read(path, prefixes=(), builtin=(), plugins=()):
             before += seen(r)
     inputs, outs = [total(u) for u, _ in usage.values()], [u.get("output_tokens", 0) for u, _ in usage.values()]
     cost = [r for r in rs if r.get("type") == "cost-state"]
-    ours = [i for i, n in calls if prefixes and n.startswith(prefixes)]
+    plain = lambda s: re.sub(r"[\\/]+", "/", s).lower()
+    ours = [i for i, n in calls if (prefixes and n.startswith(prefixes)) or (folder and plain(folder) in plain(given[i]))]
     of_memory = lambda n: bool(prefixes and n.startswith(prefixes))
     new, out = max(inputs, default=0), sum(outs)
     reread, looked = sum(inputs) - new, "\n".join(results.get(i, "") for i in ours)
@@ -121,7 +125,7 @@ def read(path, prefixes=(), builtin=(), plugins=()):
         "memory_loads": sum(n == "ToolSearch" and any(p in given[i] + results.get(i, "") for p in prefixes) for i, n in calls),
         "memory_skills": sum(n == "Skill" and any(f"{p}:" in given[i] for p in plugins) for i, n in calls),
         "handed_chars": sum(map(len, handed)), "looked_chars": len(looked), "unread_hooks": unread, "hook_trouble": trouble, "own_hooks_failed": ours_failed,
-        "memory_there": bool(prefixes) and any(p in before for p in prefixes),
+        "memory_there": any(p in before for p in prefixes) or bool(folder) and plain(folder) in plain(before),
         "unexpected_tools": sorted(n for n in names if n not in builtin and not of_memory(n)), "skills": sorted(set(skills)), "reply_chars": len(said.strip() or last_said),
         "private": {"reply": said.strip() or last_said, "handed": "\n\n".join(handed), "looked": looked, "before": before,
                     "names": sorted(n for n in all_names if n.startswith("mcp__")) + sorted(s for s in set(skills) if ":" in s)},

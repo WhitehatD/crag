@@ -20,7 +20,7 @@ measure of a memory that speaks at every prompt and file."""
 import json, os, re, shutil, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import end, lines, only_one, read_json, say, settings, strays, write, yield_to_owner
+from common import clear, end, lines, only_one, read_json, say, settings, strays, write, yield_to_owner
 from memories import copy_of, elsewhere, keep, proven, table_of
 from records import model_use
 from world import Moves, choose, empty, top_of
@@ -137,7 +137,7 @@ def broken(count):
     return None
 
 
-def take_in(cfg, name):
+def take_in(cfg, name, alone=True):
     returns, mv = {c["event"]: c for c in choose(cfg)}, Moves(cfg)
     no = proven(cfg, name)
     if no:
@@ -150,8 +150,9 @@ def take_in(cfg, name):
     s = s or {"upto": -1, "started": [], "ids": {}, "began": time.strftime("%Y-%m-%d"), "models": {}, "count": dict.fromkeys(COUNTS, 0)}
     live = f"{cfg['out']}/memories/{name}-live"
     end(strays(live))
-    shutil.rmtree(live, ignore_errors=True)
-    empty(cfg)  # hooks run in the session's folder: no rebuilt project of an earlier run may be found there
+    clear(live)
+    if alone:  # another memory's intake may be working in there; it found the root empty when it began
+        empty(cfg)  # hooks run in the session's folder: no rebuilt project of an earlier run may be found there
     mem = copy_of(cfg, name, live, store_at(cfg, name, {"case": s["case"]}) if s["upto"] >= 0 else None)  # go on from the last copy, whatever happened after it
     mem.ids, started, count, book = {int(k): v for k, v in s["ids"].items()}, set(s["started"]), s["count"], Transcript(mem.config)
     mem.tally = {k: count[k] for k in mem.tally}
@@ -213,6 +214,6 @@ def size(folder):
 
 if __name__ == "__main__":
     cfg = settings()
-    only_one(cfg, f"intake.py {sys.argv[1]}")
-    yield_to_owner()
-    take_in(cfg, sys.argv[1])
+    others = only_one(cfg, f"intake.py {sys.argv[1]}", sys.argv[1])
+    yield_to_owner(cfg)
+    take_in(cfg, sys.argv[1], alone=not any(o.startswith("intake") for o in others))

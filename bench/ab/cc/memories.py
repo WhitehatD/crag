@@ -16,12 +16,12 @@ import fnmatch, hashlib, json, os, re, shlex, shutil, sqlite3, subprocess, sys, 
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import AB, WINDOWS, base_env, claude, digest, end, epoch, fill, free_port, http, lines, only_one, read_json, say, settings, slash, strays, tree, user_path, write
+from common import AB, WINDOWS, base_env, claude, clear, digest, end, epoch, fill, free_port, http, lines, only_one, read_json, say, settings, slash, strays, tree, user_path, write, yield_to_owner
 from records import answers_json, days
 
 SHIM = slash(os.path.join(AB, "adapters", "fake_now.mjs"))
 TROUBLE = re.compile(r"not (found|active|captured|installed|running|connected)|could ?n.t|cannot|failed|unavailable|error", re.I)
-OURS = ("tmp", "now.txt", "server.log", "installed.json", ".claude/plugins/installed_plugins.json", ".claude/plugins/known_marketplaces.json")
+OURS = ("tmp", "m", "harness.json", "now.txt", "server.log", "installed.json", ".claude/plugins/installed_plugins.json", ".claude/plugins/known_marketplaces.json")
 
 
 class MemoryFailed(Exception):
@@ -37,15 +37,22 @@ class Memory:
         self.config, self.port, self.up = self.home + "/.claude", free_port(), False
         self.now_file, self.procs, self.clients, self.ids = self.home + "/now.txt", [], {}, {}
         self.tally, self.complaints = {"hook runs": 0, "failed hooks": 0}, []
-        self.words = {"home": self.home, "store": self.home + "/store", "port": self.port, "port2": free_port(), "port3": free_port(), "cfg": self.config, "now": self.now_file,
+        self.session, self.shared = "", f"{cfg['out']}/shared/{name}"
+        self.words = {"home": self.home, "shared": self.shared, "store": self.home + "/store", "port": self.port, "port2": free_port(), "port3": free_port(), "cfg": self.config, "now": self.now_file,
                       "here": slash(os.path.dirname(os.path.abspath(__file__))), "exe": fill(self.m.get("exe", "")), "claude": claude(cfg), "claude_dir": os.path.dirname(claude(cfg))}
 
     # ---- install
 
     def install(self, first):
         """`first`: the time of the first event of the history. Nothing later may be in the ledger this memory starts from."""
+        if self.m.get("stopped"):
+            sys.exit(f"{self.name} is stopped in bench.toml: {self.m['stopped']}")
         path = user_path()
-        os.makedirs(self.config, exist_ok=True)
+        end(strays(self.home) + strays(self.shared))
+        for d in (self.home, self.shared):
+            clear(d)  # what an earlier try left behind is not what its documentation installs
+        for d in (self.config, self.home + "/bin", self.shared):
+            os.makedirs(d, exist_ok=True)
         ledger = None
         if self.m.get("connect"):  # prints the settings its installer would write; one JSON document per file
             os.makedirs(self.home + "/store", exist_ok=True)
@@ -67,9 +74,38 @@ class Memory:
         if self.m.get("settings"):  # what its documented setup step writes, given in bench.toml
             write(self.config + "/settings.json", json.dumps({**(read_json(self.config + "/settings.json") or {}), **fill(self.m["settings"], **self.words)}, indent=1))
         end(strays(self.home))
-        write(self.home + "/installed.json", json.dumps({"at": time.strftime("%Y-%m-%d"), "versions": {**self.versions(), **({"ledger": ledger} if ledger else {})}}))
         if user_path() != path:
             sys.exit(f"{self.name}: its installer changed your own user PATH in the registry. Undo that before anything else, and stop it in bench.toml")
+        versions = {**self.versions(), **({"ledger": ledger} if ledger else {})}
+        if self.m.get("warm"):
+            self.warm(first)
+        write(self.home + "/installed.json", json.dumps({"at": time.strftime("%Y-%m-%d"), "versions": versions, "shared": listing(self.shared)}))
+
+    def warm(self, at):
+        """Its first start fetches models and engines, which its user waits for once. Without this, every session would. One invented session
+        in a throwaway copy, and only the folders named in `warm` come back from it: they hold downloads, no memories."""
+        to = self.home + "-warm"
+        end(strays(to))
+        clear(to)
+        mem, cwd = copy_of(self.cfg, self.name, to), to + "/tmp/shop"
+        try:
+            mem.open(at)
+            invented(mem, cwd, at)
+            size, stop = lambda: [sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(f"{to}/{p}") for f in fs) for p in self.m["warm"]], time.time() + 900
+            before = size()
+            while time.time() < stop:
+                time.sleep(8)
+                now = size()
+                if all(now) and now == before:
+                    break
+                before = now
+            else:
+                raise MemoryFailed(f"{self.name}: {self.m['warm']} did not all arrive in 15 minutes: {before} bytes")
+        finally:
+            mem.close()
+        for p in self.m["warm"]:
+            shutil.copytree(f"{to}/{p}", f"{self.home}/{p}", dirs_exist_ok=True)
+        clear(to)
 
     def _ledger(self, first):
         src = fill(self.m["ledger"])
@@ -102,6 +138,10 @@ class Memory:
         for root in self._plugins():
             p = read_json(root + "/.claude-plugin/plugin.json") or {}
             out[p.get("name") or os.path.basename(root)] = p.get("version")
+        if self.m.get("version"):
+            run = self.flags("version")
+            r = subprocess.run([_found(run[0], self.env()["PATH"]), *run[1:]], env=self.env(), cwd=self.home, capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=900)
+            out["program"] = (r.stdout.strip() or r.stderr.strip())[-120:]
         return out
 
     def installed(self):
@@ -162,6 +202,8 @@ class Memory:
             env.update(NODE_OPTIONS=f"--import=file:///{SHIM.lstrip('/')}", AB_NOW_FILE=self.now_file)
         elif clock == "bun":
             env.update(NODE_OPTIONS=f"--import=file:///{SHIM.lstrip('/')}", BUN_OPTIONS=f"--preload={SHIM}", AB_NOW_FILE=self.now_file)
+        elif clock == "python":
+            env.update(PYTHONPATH=slash(os.path.dirname(SHIM)) + "/fake_now_py", AB_NOW_FILE=self.now_file)
         elif clock == "crag" and at:
             env["CRAG_REPLAY_AT"] = at
         return env
@@ -271,7 +313,10 @@ class Memory:
 
     def fire(self, event, payload, match=""):
         """Run every hook of this event as Claude Code does. Returns the text they add for the agent; runs and failures go to `tally`."""
-        said = []
+        said, self.session = [], payload["session_id"]
+        payload = {**payload, **fill(self.m.get("stamp", {}), at=self.at)}
+        if event == "SessionStart" and self.m.get("save_file") and os.path.exists(index := self.folder(payload["cwd"]) + "/MEMORY.md"):
+            said.append("\n".join(open(index, encoding="utf-8").read().splitlines()[:200])[:25000])  # what Claude Code itself loads of it
         for run, root in self.commands(event, match):
             env = {**self.env(self.at), "CLAUDE_PROJECT_DIR": payload["cwd"], "CLAUDE_PLUGIN_ROOT": root}
             self.tally["hook runs"] += 1
@@ -302,18 +347,24 @@ class Memory:
         return self._hooks
 
     def client(self, cwd):
-        if cwd not in self.clients:
+        """Its MCP server as this session would have it: Claude Code starts one for each, in its folder, and tells it which session it is."""
+        if cwd not in self.clients or self.clients[cwd].session != self.session:
             server = next(iter(self.server().values()), None)
             if not server:
                 raise MemoryFailed(f"{self.name}: it installed no MCP server")
-            self.clients[cwd] = Client(server, self.env(self.at), cwd if os.path.isdir(cwd) else self.home)
+            if cwd in self.clients:
+                self.clients.pop(cwd).close()
+            self.clients[cwd] = Client(server, {**self.env(self.at), "CLAUDE_CODE_SESSION_ID": self.session, "CLAUDE_PROJECT_DIR": cwd}, cwd if os.path.isdir(cwd) else self.home)
+            self.clients[cwd].session = self.session
         return self.clients[cwd]
 
     def save(self, note, cwd):
         """A note an agent chose to keep, through this memory's own way of writing one. Raises when it was not kept."""
         files = note.get("files") or []
-        words = {**note, "project": os.path.basename(cwd.rstrip("/")) or "root", "cwd": cwd, "slug": re.sub(r"[^\w.-]+", "-", note.get("subject", "")).strip("-") or "note",
+        words = {**note, "project": project_of(cwd), "cwd": cwd, "slug": re.sub(r"[^\w.-]+", "-", note.get("subject", "")).strip("-") or "note",
                  "full": note.get("text", "") + ("\n\nFiles: " + ", ".join(map(str, files)) if files else "")}  # for a memory with no field for files
+        if self.m.get("save_file"):
+            return self.save_file({k: v for k, v in words.items() if k != "at"}, cwd)
         if self.m.get("save_http"):
             address, body = self.m["save_http"]
             r = http(fill(address, **self.words), {k: _put(v, words) for k, v in body.items()}, self.headers())
@@ -328,6 +379,23 @@ class Memory:
         if m and note.get("old_id"):
             self.ids[note["old_id"]] = int(m.group(1))
 
+    def folder(self, cwd):
+        """Where Claude Code's own memory keeps the notes of this project: one folder for each repository."""
+        return f"{self.config}/projects/{re.sub(r'[^A-Za-z0-9]', '-', root_of(cwd))}/memory"
+
+    def save_file(self, words, cwd):
+        """A note in Claude Code's own memory is a file, and a line in the index that is loaded at every start. A second note on a subject
+        rewrites the first one's file and line, as the agent is told to. New lines go on top: only the first 200 are loaded, and an agent
+        that keeps its index in order would not let the newest fall off. The file is as old as the note."""
+        how, at = self.m["save_file"], epoch(self.at)
+        name, index = f"{self.folder(cwd)}/{words['slug']}.md", self.folder(cwd) + "/MEMORY.md"
+        words = {**words, "at": self.at, "quoted": json.dumps(words["headline"], ensure_ascii=False), "hook": words["headline"][:150]}
+        write(name, _put(how["text"], words))
+        old = open(index, encoding="utf-8").read().splitlines() if os.path.exists(index) else []
+        write(index, "\n".join([_put(how["line"], words), *(l for l in old if f"({words['slug']}.md)" not in l)]) + "\n")
+        for f in (name, index):
+            os.utime(f, (at, at))
+
     def link(self, note, refs, cwd):
         """A relation an agent declared between two notes that were already there. False when this memory has no way to take one."""
         how = self.m.get("link")
@@ -336,8 +404,29 @@ class Memory:
         return bool(how)
 
     def find(self, text, cwd):
+        if self.m.get("save_file"):  # no search of its own: the agent reads the index, then the files it names
+            files = [f"{self.folder(cwd)}/{f}" for f in listing(self.folder(cwd))]
+            return "\n\n".join(t for f in files if text in (t := open(f, encoding="utf-8").read()).lower())
         how = self.m["find"]
         return self.client(cwd).tool(how["tool"], {k: _put(t, {"text": text}) for k, t in how["args"].items()})
+
+
+def root_of(cwd):
+    """The repository a folder is in, or the folder itself: what the memories, and Claude Code's own, take for the project."""
+    at = os.path.abspath(cwd)
+    while not os.path.exists(os.path.join(at, ".git")):
+        if os.path.dirname(at) == at:
+            return slash(cwd).rstrip("/")
+        at = os.path.dirname(at)
+    return slash(at).rstrip("/")
+
+
+def project_of(cwd):
+    return os.path.basename(root_of(cwd)) or "root"
+
+
+def listing(folder):
+    return sorted(slash(os.path.relpath(os.path.join(d, f), folder)) for d, _, fs in os.walk(folder) for f in fs)
 
 
 def _found(program, path):
@@ -382,7 +471,7 @@ def _moment(v):
 
 def parts(mem):
     """What is copied for each return: `store` must be there, `also` is taken when it is."""
-    return [*mem.m["store"], *mem.m.get("also", []), ".claude/projects"]
+    return list(dict.fromkeys([*mem.m["store"], *mem.m.get("also", []), ".claude/projects"]))
 
 
 def keep(mem, to):
@@ -391,7 +480,7 @@ def keep(mem, to):
         raise RuntimeError(f"{mem.name}: {missing} is named as its store in bench.toml and is not there: every session would get an empty memory, or the wrong one")
     if shutil.disk_usage(mem.home).free < 8e9:
         raise RuntimeError("less than 8 GB of disk left: stopping before the next copy")
-    shutil.rmtree(to, ignore_errors=True)
+    clear(to)
     for p in parts(mem):
         if os.path.isdir(f"{mem.home}/{p}"):
             shutil.copytree(f"{mem.home}/{p}", os.path.join(to, p))
@@ -430,7 +519,8 @@ def elsewhere(mem):
                 a, b = os.path.join(d, n), os.path.join(source.home, at(n))
                 if not os.path.exists(b) or os.path.getsize(a) != os.path.getsize(b) or (os.path.getmtime(a) != os.path.getmtime(b) and digest(a) != digest(b)):
                     found.append(at(n))
-    return found
+    known = set((read_json(source.home + "/installed.json") or {}).get("shared", []))
+    return found + [f"shared/{p}" for p in listing(mem.shared) if p not in known and not any(fnmatch.fnmatch(f"shared/{p}", k) for k in mem.m.get("other", []))]
 
 
 # ---- proof ------------------------------------------------------------------------------------------
@@ -446,6 +536,8 @@ def proof_at(cfg, name):
 
 def proven(cfg, name):
     """Why this memory may not be scored yet, or None."""
+    if cfg["memory"][name].get("stopped"):
+        return "stopped: " + cfg["memory"][name]["stopped"]
     p, installed = read_json(proof_at(cfg, name)), read_json(Memory(cfg, name).home + "/installed.json") or {}
     if not p or p["settings"] != table_of(cfg, name) or p["versions"] != installed.get("versions"):
         return f"python -I cc/memories.py prove {name}"
@@ -453,16 +545,48 @@ def proven(cfg, name):
     return "its proof failed: " + "; ".join(f"{k}: {p['checks'][k]}" for k in bad) if bad else None
 
 
+def invented(mem, cwd, at, note="The quillwort till counts in euros"):
+    """One session of an invented project, as Claude Code would tell the memory about it, and one note its agent saves."""
+    os.makedirs(cwd, exist_ok=True)
+    subprocess.run(["git", "init", "-q", cwd], check=True)  # a project of its own: many memories name one by its repository
+    session = {"session_id": "00000000-0000-4000-8000-000000000001", "cwd": cwd, "transcript_path": f"{mem.config}/projects/shop/00000000-0000-4000-8000-000000000001.jsonl", "permission_mode": "default"}
+    line = lambda role, content: json.dumps({"type": role, "timestamp": at, "sessionId": session["session_id"], "cwd": cwd, "message": {"role": role, "content": content}}) + "\n"
+    write(session["transcript_path"], line("user", "where is the till?") + line("assistant", [{"type": "text", "text": "In till.py."}]))
+    call = {"tool_name": "Read", "tool_input": {"file_path": cwd + "/till.py"}, "tool_use_id": "toolu_1"}
+    mem.fire("SessionStart", {**session, "source": "startup"}, "startup")
+    mem.fire("UserPromptSubmit", {**session, "prompt": "where is the till?"})
+    mem.fire("PreToolUse", {**session, **call}, "Read")
+    mem.fire("PostToolUse", {**session, **call, "tool_response": "x = 1"}, "Read")
+    mem.fire("Stop", {**session, "stop_hook_active": False, "last_assistant_message": "In till.py."})
+    kept = None
+    try:
+        mem.save({"text": note + ", never in cents.", "headline": note, "subject": "till.currency", "old_id": 1}, cwd)
+    except Exception as e:
+        kept = f"{type(e).__name__}: {str(e)[:240]}"
+    mem.fire("SessionEnd", {**session, "reason": "other"})
+    return session, kept
+
+
+def clock_of(given, at, today):
+    """True when what it said names the day of the work and never today's. A memory that names no day at all has not shown that it knows it."""
+    named = set(days(given))
+    if today & named:
+        return "it stamps today's date, not the day of the work: its clock is wrong"
+    near = {datetime.fromtimestamp(epoch(at) + k * 86400, timezone.utc).date().isoformat() for k in (-1, 0, 1)}  # the day there and in every other time zone
+    return bool(near & named) or f"no day is named in anything it said ({sorted(named) or 'none at all'}): name a tool of its own that says when, in `dated`"
+
+
 def prove(cfg, name, at):
     """One invented session at the time `at`, in a throwaway copy. Every check must be True; anything else is the reason it is not."""
     word, home = "quillwort", f"{cfg['out']}/memories/{name}-proof"
+    if cfg["memory"][name].get("save_file"):  # it is proved by a session of Claude Code, which reads the instructions of every folder above it
+        home = f"{cfg['world']['root'].rstrip('/')}/s/{name}-proof"
+        if not os.path.isdir(cfg["world"]["root"]):
+            sys.exit(f"the stand-in root {cfg['world']['root']} is missing")
     path, today = user_path(), {time.strftime("%Y-%m-%d"), datetime.now(timezone.utc).date().isoformat()}
     end(strays(home))
-    shutil.rmtree(home, ignore_errors=True)
+    clear(home)
     mem, checks, cwd = copy_of(cfg, name, home), {}, home + "/tmp/shop"
-    os.makedirs(cwd)
-    session = {"session_id": "00000000-0000-4000-8000-000000000001", "cwd": cwd, "transcript_path": f"{mem.config}/projects/shop/00000000-0000-4000-8000-000000000001.jsonl", "permission_mode": "default"}
-    write(session["transcript_path"], json.dumps({"type": "user", "timestamp": at, "sessionId": session["session_id"], "cwd": cwd, "message": {"role": "user", "content": "where is the till?"}}) + "\n")
 
     def check(what, do):
         try:
@@ -472,26 +596,30 @@ def prove(cfg, name, at):
         say(name, what + ":", "ok" if checks[what] is True else checks[what])
 
     def events():
-        call = {"tool_name": "Read", "tool_input": {"file_path": cwd + "/till.py"}, "tool_use_id": "toolu_1"}
-        mem.fire("SessionStart", {**session, "source": "startup"}, "startup")
-        mem.fire("UserPromptSubmit", {**session, "prompt": "where is the till?"})
-        mem.fire("PreToolUse", {**session, **call}, "Read")
-        mem.fire("PostToolUse", {**session, **call, "tool_response": "x = 1"}, "Read")
-        mem.fire("Stop", {**session, "stop_hook_active": False, "last_assistant_message": "In till.py."})
-        mem.fire("SessionEnd", {**session, "reason": "other"})
-        return True if mem.tally["hook runs"] and not mem.tally["failed hooks"] and not mem.complaints else f"{mem.tally}, {mem.complaints[:4]}"
-    given = []
+        said.update(zip(("session", "kept"), invented(mem, cwd, at)))
+        return True if (mem.tally["hook runs"] or not mem.installed_hooks()) and not mem.tally["failed hooks"] and not mem.complaints else f"{mem.tally}, {mem.complaints[:4]}"
+
+    given, said = [], {}
     held = lambda: sorted((f, os.path.getsize(p), os.path.getmtime(p)) for s in mem.m["store"] for d, _, fs in os.walk(f"{home}/{s}") for f in fs if os.path.exists(p := os.path.join(d, f)))
     try:
         check("it starts", lambda: bool(mem.open(at)))
-        check("its hooks run and complain of nothing", events)
         before = held()
-        check("it keeps a note", lambda: mem.save({"text": f"The {word} till counts in euros, never in cents.", "headline": f"The {word} till counts in euros", "subject": "till.currency", "old_id": 1}, cwd) is None)
+        check("its hooks run and complain of nothing", events)
+        check("it keeps a note", lambda: said.get("kept", "its hooks did not get that far") is None or said["kept"])
         check("nothing is left to do", lambda: mem.settle(600) is None)
-        check("the note went into this copy, not somewhere else", lambda: held() != before or "nothing in its store changed: it was written somewhere else")
+        check("what it keeps went into this copy, not somewhere else", lambda: held() != before or "nothing in its store changed: it was written somewhere else")
         check("it finds the note again", lambda: given.append(mem.find(word, cwd)) or word in given[-1].lower() or f"not in what it answered: {given[-1][:160]}")
-        given.append(mem.fire("SessionStart", {**session, "session_id": "00000000-0000-4000-8000-000000000002", "source": "startup"}, "startup"))
-        check("it knows the day", lambda: not today & set(days("\n".join(given))) or "it stamps today's date, not the day of the work: its clock is wrong")
+        for how in mem.m.get("dated", []):  # its other tools, those that say when: a search that names no day proves nothing about its clock
+            check(f"its {how['tool']} answers", lambda: given.append(mem.client(cwd).tool(how["tool"], how["args"])) or True)
+        given.append(mem.fire("SessionStart", {**said.get("session", {"session_id": "x", "cwd": cwd}), "session_id": "00000000-0000-4000-8000-000000000002", "source": "startup"}, "startup"))
+        write(proof_at(cfg, name).replace(".proof.json", ".said.txt"), "\n\n-----\n\n".join(given))
+        check("it knows the day", lambda: clock_of("\n".join(given), at, today))
+        if mem.m.get("save_file"):  # nothing but Claude Code reads these files: only a session of it can show that it does
+            from session import asked
+            r = {}
+            check("Claude Code opens with it", lambda: r.update(asked(cfg, mem, cwd, "What does the quillwort till count in? Say it in one short sentence, with the day that was noted.", at)) or r["memory_there"] or "its index is not in what the session was given")
+            check("and answers from it", lambda: "euro" in r["reply"].lower() or f"it said: {r['reply'][:160]}")
+            check("its notes stay on this machine", lambda: r["local"] or "the session does not say that its notes are in the folder it was given")
         if cfg["memory"][name].get("signin"):
             from records import model_use
             check("its own model calls leave a record", lambda: bool(model_use(home)) or "they cannot be counted")
@@ -502,8 +630,8 @@ def prove(cfg, name, at):
     check("your own PATH is unchanged", lambda: user_path() == path or "CHANGED: undo it before anything else")
     write(proof_at(cfg, name), json.dumps({"at": time.strftime("%Y-%m-%d %H:%M"), "settings": table_of(cfg, name), "versions": (read_json(Memory(cfg, name).home + "/installed.json") or {}).get("versions"), "checks": checks}, indent=1))
     if all(v is True for v in checks.values()):
-        shutil.rmtree(home, ignore_errors=True)
-    shutil.rmtree(home + "-kept", ignore_errors=True)
+        clear(home)
+    clear(home + "-kept")
     say(name, proven(cfg, name) or "is proven")
 
 
@@ -554,17 +682,20 @@ def main():
     m = Memory(cfg, sys.argv[2])
     first = next(lines(cfg["data"] + "/events.jsonl"))["ts"]
     if what in ("install", "prove"):
-        only_one(cfg, f"memories.py {what} {m.name}")
+        only_one(cfg, f"memories.py {what} {m.name}", "" if what == "prove" and m.m.get("save_file") else m.name)  # that proof is a session, under the stand-in root
+        yield_to_owner(cfg)
     if what == "install":
         m.install(first)
     if what == "prove":
+        if m.m.get("stopped"):
+            sys.exit(f"{m.name} is stopped in bench.toml: {m.m['stopped']}")
         return prove(cfg, m.name, first)
     for h in m.hooks():
         print("hook  ", h[0], h[1] or "*", h[2], h[3] or "")
     for k, v in m.server().items():
         print("server", k, v.get("command") or v.get("url"), v.get("args"))
     text = open(m.config + "/CLAUDE.md", encoding="utf-8").read() if os.path.exists(m.config + "/CLAUDE.md") else ""
-    print("instruction text:", len(text), "characters;", read_json(m.home + "/installed.json"), "|", proven(cfg, m.name) or "proven")
+    print("instruction text:", len(text), "characters;", {k: v for k, v in (read_json(m.home + "/installed.json") or {}).items() if k != "shared"}, "|", proven(cfg, m.name) or "proven")
 
 
 if __name__ == "__main__":

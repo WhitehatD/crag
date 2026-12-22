@@ -94,7 +94,8 @@ def fake_server(log):
         m = json.loads(l)
         said, p = "Saved #900", m.get("params") or {}
         if m.get("method") == "tools/call" and p["name"] == "save":
-            open(log, "a", encoding="utf-8").write(json.dumps({"saved": p["arguments"]}) + "\n")
+            now = open(os.path.dirname(os.path.dirname(log)) + "/now.txt", encoding="utf-8").read()  # it knows the replayed day, as a real one must
+            open(log, "a", encoding="utf-8").write(json.dumps({"saved": p["arguments"], "at": now}) + "\n")
         elif m.get("method") == "tools/call":
             said = "\n".join(x for x in open(log, encoding="utf-8") if p["arguments"]["query"] in x)
         if "id" in m:
@@ -199,6 +200,78 @@ def words(out):
     yield "dates, later than the return", later_dates("### Dec 2, 2026 and 2026-09-01", "2026-10-01") == 1, "", ""
     yield "dates, of the replay", replay_dates("Dec 21, 2026 and 2026-12-22 and 2026-11-30", "2026-12-21", "2026-12-23", ["2026-12-22"]) == 1, "", ""
     yield "real paths", outside(f"see D:{b}{b}shop and W:/x", "D:/bench/out", ["D:/"]) == 1 and outside("D:/bench/out/x", "D:/bench/out", ["D:/"]) == 0, "", ""
+
+
+def the_rest_of_a_memory(out):
+    """What the first installs of real rivals needed: a PATH spelled as the system does, folders that git made read-only, a clock that
+    reaches the programs a program starts, the day of a note, the project of a folder, and Claude Code's own memory."""
+    import common, memories
+    from gate import verdict
+    from records import read
+    root = out + "/rest"
+    if os.path.isdir(root):
+        common.clear(root)
+    path = base_env(root, [root + "/a/bin"])["PATH"].split(os.pathsep)
+    yield "a folder on PATH is spelled as the system spells it", path[0] == os.path.normpath(root + "/a/bin"), path[:2], ""
+    write(root + "/packs/one.idx", "x")
+    os.chmod(root + "/packs/one.idx", 0o400)
+    common.clear(root + "/packs")
+    yield "a read-only file goes with its folder", not os.path.exists(root + "/packs"), "", ""
+    write(root + "/now.txt", "2026-10-01T10:00:00.000Z")
+    shim = os.path.dirname(HERE) + "/adapters"
+    env = {**base_env(root), "AB_NOW_FILE": root + "/now.txt"}
+    code = ("import datetime as d, os, pickle, time; a = d.datetime.now(d.timezone.utc); assert pickle.loads(pickle.dumps(a)) == a and type(a) is d.datetime; class_ = type('S', (d.datetime,), {});"
+            "open('n.tmp', 'w').close(); os.replace('n.tmp', 'n.md'); print(a.date(), d.datetime.fromtimestamp(time.time(), d.timezone.utc).date(), d.datetime.fromtimestamp(os.stat('n.md').st_mtime, d.timezone.utc).date())")
+    got = subprocess.run([sys.executable, "-c", code], cwd=root, env={**env, "PYTHONPATH": shim + "/fake_now_py"}, capture_output=True, text=True)
+    yield "the clock of a Python program, and of the files it writes", got.stdout.split() == ["2026-10-01"] * 3, got.stdout, got.stderr[-300:]
+    node = shutil.which("node", path=os.pathsep.join([*settings()["claude"]["path"], os.environ["PATH"]]))
+    if node:
+        inner = "console.log(new Date().toISOString().slice(0, 10))"
+        js = f"import {{ execFileSync }} from 'node:child_process'; console.log(String(execFileSync(process.execPath, ['-e', {json.dumps(inner)}], {{ env: {{ PATH: '' }} }})).trim())"
+        got = subprocess.run([node, "--input-type=module", "-e", js], cwd=root, env={**env, "NODE_OPTIONS": f"--import=file:///{memories.SHIM.lstrip('/')}"}, capture_output=True, text=True)
+        yield "the clock of a server that is started with a cleaned environment", got.stdout.strip() == "2026-10-01", got.stdout, got.stderr[-300:]
+    of = memories.clock_of
+    yield "the day of the work is known", of("noted 2026-10-01", "2026-10-01T10:00:00Z", {"2026-12-22"}) is True and of("noted Oct 2, 2026", "2026-10-01T22:30:00Z", {"2026-12-22"}) is True, "", ""
+    yield "today's date, or none at all, is not", all(of(t, "2026-10-01T10:00:00Z", {"2026-12-22"}) is not True for t in ("made 2026-12-22, about 2026-10-01", "a note", "")), "", ""
+    os.makedirs(root + "/shop/.git")
+    os.makedirs(root + "/shop/web/app")
+    yield "a project is called after its repository", memories.project_of(root + "/shop/web/app") == "shop" and memories.root_of(root + "/shop/web").endswith("/rest/shop"), memories.root_of(root + "/shop/web"), ""
+    how = {"line": "- [{subject}]({slug}.md) - {hook}", "text": "{headline}\n{full}\n{at}"}
+    mem = memories.Memory({"out": root + "/out", "claude": {"exe": "", "path": []}, "memory": {"own": {"store": [".claude/projects"], "save_file": how}}}, "own")
+    for at, subject, text in (("2026-10-01T10:00:00Z", "till", "Euros."), ("2026-10-02T10:00:00Z", "door", "Locked."), ("2026-10-03T10:00:00Z", "till", "Dollars.")):
+        mem.at = at
+        mem.save({"text": text, "headline": text, "subject": subject}, root + "/shop/web")
+    folder = mem.folder(root + "/shop")
+    index = open(folder + "/MEMORY.md", encoding="utf-8").read().splitlines()
+    yield "Claude Code's own memory: the newest first, one line a subject", index == ["- [till](till.md) - Dollars.", "- [door](door.md) - Locked."], index, ""
+    yield "Claude Code's own memory: a note is as old as it was", os.path.getmtime(folder + "/door.md") == common.epoch("2026-10-02T10:00:00Z") and "Dollars." in mem.find("dollars", root + "/shop"), "", ""
+    os.makedirs(root + "/m/calls")
+    ask = lambda p, notes: verdict({"tool_name": "Read", "tool_input": {"file_path": p}, "cwd": root + "/shop"}, root + "/shop", 40, [], root + "/m", notes)
+    yield "the guard lets its notes be read, and only in its own arm", ask(folder + "/till.md", folder) is None and ask(folder + "/till.md", "") and ask(root + "/now.txt", folder), "", ""
+    write(root + "/t.jsonl", json.dumps({"type": "assistant", "message": {"id": "1", "model": "m", "usage": {}, "content": [{"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": (folder + "/till.md").replace("/", "\\")}}]}}) + "\n")
+    yield "opening one of its notes is a call to the memory", read(root + "/t.jsonl", (), (), (), folder)["memory_calls"] == 1 and read(root + "/t.jsonl")["memory_calls"] == 0, "", ""
+    write(root + "/i.jsonl", json.dumps({"type": "attachment", "attachment": {"type": "instructions", "files": [{"path": folder + "/MEMORY.md", "type": "AutoMem", "content": "- [till]"}, {"path": "x/CLAUDE.md", "type": "User", "content": "Build."}]}}) + "\n")
+    got = read(root + "/i.jsonl", (), (), (), folder)
+    yield "its index is what it hands over", got["private"]["handed"] == "- [till]" and got["memory_there"], got["private"]["handed"], ""
+    alone = {"out": root + "/locks"}
+    os.makedirs(root + "/locks")
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    import psutil
+    busy = lambda name, **k: write(f"{root}/locks/busy{name}.json", json.dumps({"what": "other", "pid": other.pid, "started": psutil.Process(other.pid).create_time(), **k}))
+
+    def free(memory):
+        try:
+            return common.only_one(alone, "this", memory)
+        except SystemExit:
+            return None
+    busy("-a", memory="a")
+    got = [free("b"), free("a"), free("")]
+    os.remove(root + "/locks/busy-a.json")
+    busy("", memory="")
+    got.append(free("b"))
+    other.kill()
+    yield "two memories side by side, never one twice, and sessions alone", got == [["other"], None, None, None], got, ""
+    common.clear(root)
 
 
 def one_record(out):
@@ -494,7 +567,7 @@ if __name__ == "__main__":
         {"fake-hook": fake_hook, "fake-server": fake_server}[sys.argv[1]](sys.argv[2])
         sys.exit(0)
     bad, out = 0, settings()["out"] + "/dry"
-    checks = [words, one_record, one_ledger, whose_failure, a_guard, a_password, one_session, a_run, a_world] + ([] if "--light" in sys.argv else [an_intake, driver])
+    checks = [words, the_rest_of_a_memory, one_record, one_ledger, whose_failure, a_guard, a_password, one_session, a_run, a_world] + ([] if "--light" in sys.argv else [an_intake, driver])
     for part in checks:
         try:
             for name, ok, *more in part(out):

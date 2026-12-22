@@ -51,7 +51,7 @@ def seal_of(cfg, returns, arms):
     """Everything that must stay the same from the first session to the last. A copy: main() adds what it learns to the settings later (the
     version, the skills), and a seal that changed with them would never be recognised again."""
     exe = claude(cfg)
-    kept = {k: v for k, v in cfg["run"].items() if k not in ("sessions", "week_ceiling")}
+    kept = {k: v for k, v in cfg["run"].items() if k not in ("sessions", "cores", "week_ceiling")}
     code = hashlib.sha256("".join(digest(p) for p in sorted(glob.glob(HERE + "/*.py")) + [HERE + "/../adapters/fake_now.mjs"]).encode()).hexdigest()[:16]
     mine = sorted({a["memory"] for a in arms if a.get("memory")})
     seal = {"claude": digest(exe), "harness": code, "commit": subprocess.run(["git", "-C", HERE, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
@@ -122,6 +122,7 @@ def session_line(r):
     if r["void"]:
         return f"VOID: {r['void'][:140]}"
     tail = f"  MEMORY FAILED: {r['memory_failed'][:100]}" if r["memory_failed"] else ""
+    tail += "  its tools were NOT there" if "server_seconds" in r and not r.get("memory_there") else ""
     return f"{r.get('seconds') or 0:6.1f} s  first {r.get('first', 0):6} once {r.get('once', 0):6} processed {r.get('processed', 0):7} calls {r.get('calls', 0):2} memory {r.get('memory_calls', 0):2}  week {r['week']}%{tail}"
 
 
@@ -207,7 +208,7 @@ def main():
     if not os.path.isdir(cfg["world"]["root"]) or leaks(cfg["world"]["root"]):
         sys.exit(f"the stand-in root {cfg['world']['root']} is missing or is not clean: {leaks(cfg['world']['root'])}")
     only_one(cfg, "run.py")
-    yield_to_owner()
+    yield_to_owner(cfg)
     seal = seal_of(cfg, every, arms)
     place = cfg["out"] + ("/shakedown" if a.shakedown else "")
     old = read_json(place + "/seal.json")

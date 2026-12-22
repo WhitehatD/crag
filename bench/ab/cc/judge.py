@@ -216,7 +216,7 @@ def main():
     cases, model, judge = {c["case"]: c for c in choose(cfg)}, cfg["judge"]["model"], Judge(cfg, what)
     out, size, seed = cfg["out"], max(1, cfg["judge"].get("batch", 1)), cfg["run"]["seed"]
     only_one(cfg, f"judge.py {what}")
-    yield_to_owner()
+    yield_to_owner(cfg)
     if cfg["judge"]["via"] == "claude":
         ours(cfg)
     if what == "needs":

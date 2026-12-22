@@ -13,7 +13,7 @@ The private folder of a session sits under the stand-in root with a name that sa
 import glob, json, os, re, shutil, sys, time, uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import base_env, claude, end, fill, read_json, say, slash, strays, write
+from common import base_env, claude, clear, end, epoch, fill, read_json, say, slash, strays, write
 from intake import state_of, store_at
 from memories import MemoryFailed, copy_of
 from records import later_dates, model_use, outside, read, replay_dates
@@ -36,15 +36,15 @@ def prefixes(mem):
     return [f"mcp__{s}__" for s in mem.m["servers"]] if mem else []
 
 
-def set_up(cfg, case, arm, home, cwd, marks):
-    """The private home, config folder and flags of this session. Returns (memory or None, command, environment)."""
-    c, mem = cfg["claude"], None
+def set_up(cfg, case, arm, home, cwd, marks, mem=None):
+    """The private home, config folder and flags of this session. Returns (memory or None, command, environment). `mem`: one that is there already."""
+    c = cfg["claude"]
     config = home + "/.claude"
     project = os.path.join(cwd, "CLAUDE.md")
     project = open(project, encoding="utf-8").read().strip() if os.path.exists(project) else ""
     doc, state, own_env, said, path = {}, {}, {}, "", c["path"]
     if arm.get("memory"):
-        mem = copy_of(cfg, arm["memory"], home, store_at(cfg, arm["memory"], case))
+        mem = mem or copy_of(cfg, arm["memory"], home, store_at(cfg, arm["memory"], case))
         doc, state, path = mem.settings_doc(), read_json(config + "/.claude.json") or {}, mem.path()
         state["mcpServers"] = {k: v for k, v in mem.server().items() if not k.startswith("plugin:")} if arm["tools"] else {}
         said = open(config + "/CLAUDE.md", encoding="utf-8").read().strip() if arm["tools"] and os.path.exists(config + "/CLAUDE.md") else ""
@@ -55,11 +55,17 @@ def set_up(cfg, case, arm, home, cwd, marks):
     state.update(hasCompletedOnboarding=True, projects={slash(cwd): {"hasTrustDialogAccepted": True}})
     write(config + "/.claude.json", json.dumps(state))
     write(config + "/CLAUDE.md", "\n\n".join(x for x in (said, PROJECT + "\n\n" + project if project else "") if x) + "\n")
-    hook = lambda job: f'"{slash(sys.executable)}" -I "{HERE}/gate.py" {job} "{marks}" "{cwd}" {cfg["run"]["calls"]} ' + " ".join(prefixes(mem))
+    own_folder = mem.folder(cwd) if mem and mem.m.get("save_file") else ""
+    hook = lambda job: f'"{slash(sys.executable)}" -I "{HERE}/gate.py" {job} "{marks}" "{cwd}" {cfg["run"]["calls"]} ' + " ".join([*prefixes(mem), *([f'"--read={own_folder}"'] if own_folder else [])])
     ours = {"hooks": {**{e: [{"hooks": [{"type": "command", "command": hook("mark"), "timeout": 20}]}] for e in EVENTS},
                       "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook("guard"), "timeout": 20}]}]},
             "statusLine": {"type": "command", "command": hook("mark")}, "env": own_env, "syncClaudeAiSkills": False, "syncClaudeAiPlugins": False,
-            "disableClaudeAiConnectors": True, "autoMemoryEnabled": False, "includeGitInstructions": True}
+            "disableClaudeAiConnectors": True, "autoMemoryEnabled": bool(own_folder), "includeGitInstructions": True}
+    if own_folder:  # named outright, though it is the usual place: with a folder of its own Claude Code keeps these notes in files, and
+        ours["autoMemoryDirectory"] = own_folder  # neither sends them to the account of the sign-in nor hands over what is kept there
+        for f in glob.glob(own_folder + "/*"):  # it tells the agent how many days old a note is, by today's clock: each gets the age it had that day
+            t = time.time() - max(0, epoch(case["ts"]) - os.path.getmtime(f))
+            os.utime(f, (t, t))
     write(home + "/harness.json", json.dumps(ours))
     allowed = GIT + ["Skill", "ToolSearch"] + ([p.rstrip("_") for p in prefixes(mem)] if arm.get("tools") else [])
     command = [claude(cfg), "--session-id", str(uuid.uuid4()), "--settings", home + "/harness.json", "--setting-sources", "user", "--permission-mode", "dontAsk",
@@ -70,6 +76,24 @@ def set_up(cfg, case, arm, home, cwd, marks):
     env = {**base_env(home, path), "CLAUDE_CONFIG_DIR": config, "CLAUDE_SECURESTORAGE_CONFIG_DIR": fill(c["signin"]), "DISABLE_AUTOUPDATER": "1", "DISABLE_TELEMETRY": "1",
            "DISABLE_ERROR_REPORTING": "1", "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL": "1"}
     return mem, command, env
+
+
+def asked(cfg, mem, cwd, prompt, at):
+    """One question to the normal Claude Code in this memory's own home, for the proof. Returns what records.read makes of it."""
+    marks = mem.home + "/m"
+    os.makedirs(marks + "/calls", exist_ok=True)
+    _, command, env = set_up(cfg, {"ts": at}, {"memory": mem.name, "tools": True}, mem.home, cwd, marks, mem)
+    t = Terminal(command, cwd, env)
+    find = lambda: next((os.path.join(d, command[2] + ".jsonl") for d, _, fs in os.walk(mem.config + "/projects") if command[2] + ".jsonl" in fs), None)
+    try:
+        turn(cfg, t, marks, prompt, find, {})
+        t.close(polite=True)
+    finally:
+        t.close(polite=False)
+    shutil.copy(find(), f"{cfg['out']}/memories/{mem.name}.asked.jsonl")
+    r = read(find(), prefixes(mem), cfg["claude"]["tools"] + OWN_TOOLS, mem.plugin_names(), mem.folder(cwd))
+    kept = os.path.exists(mem.folder(cwd) + "/MEMORY.md")  # Claude Code sets files aside once it has moved them to the account
+    return {**r, "reply": r["private"]["reply"], "local": kept and mem.folder(cwd).lower() in slash(r["private"]["before"]).replace("//", "/").lower()}
 
 
 def start(mem, case, cwd):
@@ -208,7 +232,7 @@ def run_one(cfg, case, arm, attempt=1, place=None, planned=()):
         row["refused_calls"], row["memory_seconds"] = sum(c["when"] == "refused" for c in calls), waits(calls, prefixes(mem), time.time())[0]
         path = transcript()
         if path:
-            r = read(path, prefixes(mem) if arm.get("tools") else (), cfg["claude"]["tools"] + OWN_TOOLS, mem.plugin_names() if mem else ())
+            r = read(path, prefixes(mem) if arm.get("tools") else (), cfg["claude"]["tools"] + OWN_TOOLS, mem.plugin_names() if mem else (), mem.folder(cwd) if mem and mem.m.get("save_file") else "")
             private = r.pop("private")
             row.update(r)
             given = private["handed"] + "\n" + private["looked"]
@@ -218,6 +242,11 @@ def run_one(cfg, case, arm, attempt=1, place=None, planned=()):
             row["instructions_missing"] = untold(home + "/.claude/CLAUDE.md", given_first)
             write(kept + ".json", json.dumps({**private, "case": case["case"], "arm": arm["name"]}, ensure_ascii=False))
             shutil.copy(path, kept + ".jsonl")
+        logged = [l for f in glob.glob(home + "/**/mcp-logs-*/*.jsonl", recursive=True) for l in open(f, encoding="utf-8", errors="replace")] if prefixes(mem) else []
+        if logged:  # what Claude Code itself wrote about the memory's server: whether it came up, and how long it took
+            write(kept + ".server.jsonl", "".join(logged))
+            took = re.search(r"Successfully connected .{0,40}? in (\d+)ms", "".join(logged))
+            row["server_seconds"] = int(took.group(1)) / 1000 if took else None
         row["memory_models"] = model_use(home, sid) if mem and mem.m.get("signin") else {}
         status = read_json(marks + "/Status") or {}
         row["week"] = ((status.get("rate_limits") or {}).get("seven_day") or {}).get("used_percentage")
@@ -235,7 +264,7 @@ def run_one(cfg, case, arm, attempt=1, place=None, planned=()):
                 row.pop(k, None)
             if left:
                 raise RuntimeError(f"processes {left} of {name} could not be ended")
-            shutil.rmtree(home, ignore_errors=True)
+            clear(home)
     return row
 
 
