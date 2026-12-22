@@ -16,8 +16,9 @@
 
 pub mod author;
 pub mod backfill;
-pub mod import;
+pub mod call;
 pub mod passages;
+pub mod records;
 
 use crate::read::redact::scan_content_secrets;
 use crate::store::stamp::utcnow_iso;
@@ -28,6 +29,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// result past it, a whole file read or a long build log, keeps its head and
 /// says how much was cut.
 pub const TEXT_CAP: usize = 12_000;
+
+/// The most characters [`scrub_lines`] adds to a text it cut.
+const CUT_MARK: usize = 40;
 
 /// The most characters of an observation's subject that are kept.
 pub const SUBJECT_CAP: usize = 600;
@@ -146,17 +150,39 @@ pub fn record(conn: &Connection, o: &Observation) -> Result<Option<i64>> {
 /// seen.
 pub fn record_at(conn: &Connection, o: &Observation, seen_at: &str) -> Result<Option<i64>> {
     let tx = conn.unchecked_transaction()?;
-    let id = insert(&tx, o, seen_at)?;
+    let id = insert(&tx, o, seen_at, None)?;
     tx.commit()?;
     Ok(id)
 }
 
-/// The two inserts of one observation, inside the caller's transaction.
-pub(crate) fn insert(conn: &Connection, o: &Observation, seen_at: &str) -> Result<Option<i64>> {
+/// What an imported observation belongs to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Batch<'a> {
+    /// The import that brings it in ([`crate::import::ledger`]).
+    pub import: i64,
+    /// The passages it joins: one source's turns are grouped among
+    /// themselves, never with what was recorded live.
+    pub passages: &'a str,
+}
+
+/// The inserts of one observation, inside the caller's transaction.
+pub(crate) fn insert(
+    conn: &Connection,
+    o: &Observation,
+    seen_at: &str,
+    batch: Option<Batch<'_>>,
+) -> Result<Option<i64>> {
     if o.is_empty() || o.folder.trim().is_empty() {
         return Ok(None);
     }
-    let text = scrub_lines(&o.text, TEXT_CAP);
+    // An imported text was cut to the cap where it was read
+    // ([`crate::import::Entry::trimmed`]) and says how much is missing: it is
+    // scrubbed again here, and cut only when it was not cut there.
+    let cap = match batch {
+        Some(_) if o.text.chars().count() <= TEXT_CAP + CUT_MARK => usize::MAX,
+        _ => TEXT_CAP,
+    };
+    let text = scrub_lines(&o.text, cap);
     let subject = o
         .subject
         .as_deref()
@@ -180,11 +206,15 @@ pub(crate) fn insert(conn: &Connection, o: &Observation, seen_at: &str) -> Resul
         ],
     )?;
     let id = conn.last_insert_rowid();
+    if let Some(b) = batch {
+        conn.prepare_cached("UPDATE observations SET import_id = ?1 WHERE id = ?2")?
+            .execute(params![b.import, id])?;
+    }
     conn.execute(
         "INSERT INTO observations_fts (rowid, subject, text) VALUES (?1, ?2, ?3)",
         params![id, subject.unwrap_or_default(), text],
     )?;
-    passages::extend(conn, id, o, &text, seen_at)?;
+    passages::extend(conn, id, o, &text, seen_at, batch)?;
     Ok(Some(id))
 }
 
@@ -198,7 +228,7 @@ pub fn recent(conn: &Connection, folder: &str, limit: usize) -> Result<Vec<Recor
         "SELECT id, seen_at, folder, project, session_id, seen, tool, subject, text, said_by
            FROM observations
           WHERE folder = ?1 OR folder LIKE ?2 ESCAPE '\\'
-          ORDER BY id DESC
+          ORDER BY seen_at DESC, id DESC
           LIMIT ?3",
     )?;
     let below = format!("{}/%", escape_like(folder));
@@ -276,7 +306,7 @@ pub fn left_off(conn: &Connection, folder: &str, asking: Option<&str>) -> Result
             "SELECT session_id, harness, seen_at FROM observations
               WHERE (folder = ?1 OR folder LIKE ?2 ESCAPE '\\')
                 AND session_id IS NOT NULL AND session_id IS NOT ?3
-              ORDER BY id DESC LIMIT 1",
+              ORDER BY seen_at DESC, id DESC LIMIT 1",
             params![folder, below, asking],
             |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -287,7 +317,7 @@ pub fn left_off(conn: &Connection, folder: &str, asking: Option<&str>) -> Result
     let mut stmt = conn.prepare(&format!(
         "SELECT {COLUMNS} FROM observations o
           WHERE o.session_id = ?1 AND (o.folder = ?2 OR o.folder LIKE ?3 ESCAPE '\\')
-          ORDER BY o.id DESC LIMIT 400"
+          ORDER BY o.seen_at DESC, o.id DESC LIMIT 400"
     ))?;
     let rows: Vec<Recorded> = stmt
         .query_map(params![session, folder, below], row)?
@@ -301,7 +331,7 @@ pub fn left_off(conn: &Connection, folder: &str, asking: Option<&str>) -> Result
 pub fn session(conn: &Connection, session_id: &str) -> Result<Option<LeftOff>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {COLUMNS}, o.harness FROM observations o
-          WHERE o.session_id = ?1 ORDER BY o.id DESC LIMIT 400"
+          WHERE o.session_id = ?1 ORDER BY o.seen_at DESC, o.id DESC LIMIT 400"
     ))?;
     let rows: Vec<(Recorded, Option<String>)> = stmt
         .query_map([session_id], |r| Ok((row(r)?, r.get(10)?)))?
@@ -442,12 +472,18 @@ pub fn search(
     if terms.is_empty() {
         return Ok(Vec::new());
     }
+    // Ranked in the index alone, then read: with months of history a common
+    // word matches a hundred thousand rows, and reading each to rank it took
+    // as long again.
     let mut stmt = conn.prepare(&format!(
-        "SELECT {COLUMNS}, bm25(observations_fts),
-                snippet(observations_fts, 1, '[', ']', '…', 16)
-           FROM observations_fts JOIN observations o ON o.id = observations_fts.rowid
-          WHERE observations_fts MATCH ?1
-          ORDER BY bm25(observations_fts) LIMIT ?2"
+        "WITH best AS MATERIALIZED (
+             SELECT rowid AS id, rank AS score FROM observations_fts
+              WHERE observations_fts MATCH ?1 ORDER BY rank LIMIT ?2)
+         SELECT {COLUMNS}, best.score,
+                (SELECT snippet(observations_fts, 1, '[', ']', '…', 16) FROM observations_fts
+                  WHERE observations_fts MATCH ?1 AND rowid = best.id)
+           FROM best JOIN observations o ON o.id = best.id
+          ORDER BY best.score"
     ))?;
     let pool = (limit * 8).max(40) as i64;
     let rows = stmt.query_map(params![terms.join(" OR "), pool], |r| {
@@ -457,11 +493,14 @@ pub fn search(
     let parent = near
         .as_deref()
         .and_then(|n| n.rsplit_once('/').map(|(p, _)| p.to_string()));
-    let newest = conn
-        .query_row("SELECT COALESCE(MAX(id), 1) FROM observations", [], |r| {
-            r.get::<_, i64>(0)
-        })?
-        .max(1) as f64;
+    // How new an observation is, 0 to 1 over the time the stream covers: by
+    // when it was seen, since history brought in later has the highest ids.
+    let seconds = |sql: &str| -> Result<Option<i64>> {
+        let at: Option<String> = conn.query_row(sql, [], |r| r.get(0))?;
+        Ok(at.as_deref().and_then(crate::clock::unix_seconds))
+    };
+    let oldest = seconds("SELECT MIN(seen_at) FROM observations")?.unwrap_or(0);
+    let span = (seconds("SELECT MAX(seen_at) FROM observations")?.unwrap_or(0) - oldest).max(1);
     let mut found: Vec<Found> = Vec::new();
     for got in rows {
         let (o, bm25, snippet) = got?;
@@ -473,7 +512,8 @@ pub fn search(
         } else if parent.as_deref().is_some_and(at) {
             score *= 1.4;
         }
-        score *= 1.0 + 0.3 * (o.id as f64 / newest);
+        let at = crate::clock::unix_seconds(&o.seen_at).unwrap_or(oldest);
+        score *= 1.0 + 0.3 * ((at - oldest) as f64 / span as f64);
         found.push(Found {
             observation: o,
             snippet: one_line(&snippet, 240),

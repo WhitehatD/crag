@@ -16,7 +16,8 @@
 //! window, or dropped) before the harness kept it ([`super::author::DRAFT`]).
 //! The later turn is what proves the transcript was written past it. Anything
 //! else (no transcript, no later turn, turns that cannot be paired, a turn
-//! that records none) is left without an author and counted.
+//! that records none) is left without an author and counted. Imported
+//! messages were given their author as they were read ([`crate::import`]).
 
 use super::author::Turn;
 use super::author::DRAFT;
@@ -92,6 +93,7 @@ fn of_sessions(
         .prepare(
             "SELECT id, session_id, text, seen_at FROM observations
               WHERE seen = 'message' AND harness = ?1 AND said_by IS NULL
+                AND import_id IS NULL
                 AND (?2 IS NULL OR session_id = ?2) ORDER BY id",
         )?
         .query_map(params![harness, only], |r| {
@@ -104,7 +106,8 @@ fn of_sessions(
     for (id, session, text) in conn
         .prepare(
             "SELECT id, session_id, text FROM observations
-              WHERE seen = 'message' AND harness = ?1 AND session_id IS NOT NULL ORDER BY id",
+              WHERE seen = 'message' AND harness = ?1 AND session_id IS NOT NULL
+                AND import_id IS NULL ORDER BY id",
         )?
         .query_map([harness], |r| {
             Ok((

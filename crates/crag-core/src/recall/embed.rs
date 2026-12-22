@@ -222,6 +222,14 @@ impl Semantic {
         self.passages.write().unwrap().insert(id, vector);
     }
 
+    /// Let go of the vectors of passages that are no longer kept.
+    pub fn drop_passages(&self, ids: &[i64]) {
+        let mut map = self.passages.write().unwrap();
+        for id in ids {
+            map.remove(id);
+        }
+    }
+
     /// Every passage with a vector, by cosine to `query`, best first, at most `n`.
     pub fn nearest_passages(&self, query: &[f32], n: usize) -> Vec<(i64, f32)> {
         let map = self.passages.read().unwrap();

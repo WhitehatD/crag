@@ -1696,7 +1696,7 @@ fn with_last_reply(conn: &rusqlite::Connection, here: &Standing, prompt: &str) -
     let reply: Option<String> = conn
         .query_row(
             "SELECT text FROM observations WHERE session_id = ?1 AND seen = 'reply'
-              ORDER BY id DESC LIMIT 1",
+              ORDER BY seen_at DESC, id DESC LIMIT 1",
             [&here.session_id],
             |r| r.get(0),
         )

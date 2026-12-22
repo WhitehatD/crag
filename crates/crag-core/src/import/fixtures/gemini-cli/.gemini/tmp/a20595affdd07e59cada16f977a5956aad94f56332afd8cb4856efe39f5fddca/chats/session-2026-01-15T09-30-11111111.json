@@ -1,0 +1,71 @@
+{
+  "sessionId": "11111111-aaaa-4bbb-8ccc-000000000001",
+  "projectHash": "a20595affdd07e59cada16f977a5956aad94f56332afd8cb4856efe39f5fddca",
+  "startTime": "2026-01-15T09:30:12.001Z",
+  "lastUpdated": "2026-01-15T09:31:40.500Z",
+  "messages": [
+    {
+      "id": "m1",
+      "timestamp": "2026-01-15T09:30:20.000Z",
+      "type": "user",
+      "content": "Read the config file"
+    },
+    {
+      "id": "m2",
+      "timestamp": "2026-01-15T09:30:24.000Z",
+      "type": "gemini",
+      "content": "",
+      "thoughts": [
+        {
+          "subject": "Reading",
+          "description": "Open the config.",
+          "timestamp": "2026-01-15T09:30:23.000Z"
+        }
+      ],
+      "tokens": {
+        "input": 10,
+        "output": 5,
+        "cached": 0,
+        "thoughts": 1,
+        "tool": 0,
+        "total": 16
+      },
+      "model": "gemini-2.5-pro",
+      "toolCalls": [
+        {
+          "id": "read_file-1",
+          "name": "read_file",
+          "args": {
+            "absolute_path": "C:\\Work\\Shop App\\config.toml"
+          },
+          "result": [
+            {
+              "functionResponse": {
+                "id": "read_file-1",
+                "name": "read_file",
+                "response": {
+                  "output": "port = 8080"
+                }
+              }
+            }
+          ],
+          "status": "success",
+          "timestamp": "2026-01-15T09:30:25.000Z",
+          "displayName": "ReadFile",
+          "description": "config.toml",
+          "resultDisplay": "",
+          "renderOutputAsMarkdown": true
+        }
+      ]
+    },
+    {
+      "id": "m3",
+      "timestamp": "2026-01-15T09:30:30.000Z",
+      "type": "gemini",
+      "content": "The port is 8080.",
+      "thoughts": [],
+      "tokens": null,
+      "model": "gemini-2.5-pro"
+    }
+  ]
+}

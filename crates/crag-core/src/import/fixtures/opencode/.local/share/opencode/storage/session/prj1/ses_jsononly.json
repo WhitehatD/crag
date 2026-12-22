@@ -1,0 +1,11 @@
+{
+  "id": "ses_jsononly",
+  "projectID": "prj1",
+  "directory": "/home/sam/kettle",
+  "title": "x",
+  "version": "1.1.60",
+  "time": {
+    "created": 1765000000000,
+    "updated": 1765000009000
+  }
+}

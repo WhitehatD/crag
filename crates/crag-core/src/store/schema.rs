@@ -107,6 +107,8 @@ const MIGRATIONS: &[Migration] = &[
     (54, "subject_lookup", subject_lookup),
     (55, "usage_counts", usage_counts),
     (56, "who_said_it", who_said_it),
+    // 57 to 63 are reserved for a concurrent change; 64 keeps its number.
+    (64, "imports", imports),
 ];
 
 /// Counts per UTC day ([`crate::usage`]): hook runs, their time bands and
@@ -1139,6 +1141,50 @@ fn who_said_it(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// History brought in from what agents kept before crag was attached
+/// ([`crate::import`]). Each run is one row of `imports`, and everything it
+/// added carries its number, so it is taken back as one unit. `import_keys`
+/// holds a digest of every event ever brought in, so the same event is never
+/// brought in twice, and `import_sources` each file or stored session read to
+/// its end, with what it looked like then, so an unchanged one is not read
+/// again.
+fn imports(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "observations", "import_id", "INTEGER")?;
+    add_column_if_missing(conn, "passages", "import_id", "INTEGER")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS imports (
+             id          INTEGER PRIMARY KEY AUTOINCREMENT,
+             started_at  TEXT    NOT NULL,
+             finished_at TEXT,
+             state       TEXT    NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS import_keys (
+             key       BLOB    PRIMARY KEY,
+             import_id INTEGER NOT NULL
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_import_keys_import ON import_keys (import_id);
+         CREATE TABLE IF NOT EXISTS import_sources (
+             harness    TEXT    NOT NULL,
+             source     TEXT    NOT NULL,
+             stamp      TEXT    NOT NULL,
+             session_id TEXT,
+             import_id  INTEGER NOT NULL,
+             PRIMARY KEY (harness, source)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_import_sources_session
+             ON import_sources (harness, session_id);
+         CREATE INDEX IF NOT EXISTS idx_observations_import
+             ON observations (import_id) WHERE import_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_passages_import
+             ON passages (import_id) WHERE import_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_passages_pending_live
+             ON passages (id) WHERE vector IS NULL AND import_id IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_passages_pending_imported
+             ON passages (id) WHERE vector IS NULL AND import_id IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
 fn embeddings(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS source_embeddings (
@@ -1508,6 +1554,9 @@ mod tests {
                 "fact_deliveries",
                 "git_watermarks",
                 "harness_sightings",
+                "import_keys",
+                "import_sources",
+                "imports",
                 "insights",
                 "insights_fts",
                 "line_reasons",

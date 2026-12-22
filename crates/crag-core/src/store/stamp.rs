@@ -79,11 +79,16 @@ pub fn parse_iso_micros(s: &str) -> Option<u64> {
 /// ISO-T lexically and silently corrupts same-day ordering.
 pub fn utcnow_iso() -> String {
     let now = now();
-    let (secs, nanos) = (now.as_secs() as i64, now.subsec_nanos());
-    let (y, mo, d, h, mi, s) = civil_from_unix(secs);
+    iso_from_micros(now.as_secs() * 1_000_000 + u64::from(now.subsec_micros()))
+}
+
+/// The [`utcnow_iso`] form of the instant `micros` microseconds since the
+/// epoch: the one spelling stored times are compared in.
+pub fn iso_from_micros(micros: u64) -> String {
+    let (y, mo, d, h, mi, s) = civil_from_unix((micros / 1_000_000) as i64);
     format!(
         "{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{:06}+00:00",
-        nanos / 1000
+        micros % 1_000_000
     )
 }
 

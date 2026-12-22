@@ -30,6 +30,10 @@ pub mod store;
 // Everything a session saw, appended as it happens and never edited.
 pub mod observe;
 
+// What agents kept of their sessions before crag was attached: one reader
+// per agent, and the ledger's side of bringing it in.
+pub mod import;
+
 // What later notes declared about a note.
 pub mod later;
 

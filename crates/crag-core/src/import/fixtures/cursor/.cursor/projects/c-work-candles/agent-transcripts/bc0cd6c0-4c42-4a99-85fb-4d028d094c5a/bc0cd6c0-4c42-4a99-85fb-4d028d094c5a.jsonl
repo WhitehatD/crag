@@ -1,0 +1,4 @@
+{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Monday</timestamp>\n<user_query>\nwhere are the lanterns\n</user_query>"}]}}
+{"role":"assistant","message":{"content":[{"type":"text","text":"Looking."},{"type":"tool_use","name":"Grep","input":{"pattern":"lantern","path":"src"}}]}}
+{"role":"assistant","message":{"content":[{"type":"text","text":"In the harbor."}]}}
+{"type":"turn_ended","status":"success"}

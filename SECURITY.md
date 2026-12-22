@@ -41,6 +41,12 @@ crag runs on a developer's machine, as the user who installed it.
   private keys, passwords in URLs) are replaced, but a secret the scrubber
   does not recognise is kept as it was typed or printed. Treat the ledger
   like your shell history.
+- **Earlier sessions come in only with your yes.** `crag init` asks once, and
+  `crag import` does it when you run it. It reads the files where your agents
+  keep their sessions, never writes there, and puts what it reads through the
+  same replacing of credentials. A database an agent has open is copied into
+  `~/.crag/import`, readable by your account alone, read there and deleted.
+  Files and tables that hold an agent's sign-in are never read for it.
 - **crag runs nothing it reads.** It never executes a command, a note, or
   anything an agent saved. It reads files only to record the ones a note
   declares (their hash and the commit), and runs `git` read-only to say

@@ -32,6 +32,8 @@ study/
 # Each harness's per-checkout state (worktrees, settings). Not source.
 .claude/
 .agents/
+# A home as an agent lays it out, for the tests of history import.
+!crates/crag-core/src/import/fixtures/**/.claude/
 
 # .crag/ is per checkout: `lane` is this checkout's identity, `.gitignore`
 # and the write temporaries are the daemon's own. checks.json is the

@@ -1,0 +1,26 @@
+{
+  "version": 3,
+  "sessionId": "73c551e4-5a61-4c29-8928-543654a8ebf2",
+  "creationDate": 1756000000000,
+  "requests": [
+    {
+      "requestId": "request_1",
+      "timestamp": 1756000001000,
+      "message": {
+        "text": "name three birds"
+      },
+      "response": [
+        {
+          "value": "Heron, "
+        },
+        {
+          "value": "finch, owl."
+        }
+      ],
+      "modelState": {
+        "value": 1,
+        "completedAt": 1756000004000
+      }
+    }
+  ]
+}

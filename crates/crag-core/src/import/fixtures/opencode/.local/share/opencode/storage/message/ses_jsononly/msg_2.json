@@ -1,0 +1,13 @@
+{
+  "id": "msg_2",
+  "sessionID": "ses_jsononly",
+  "role": "assistant",
+  "parentID": "msg_1",
+  "path": {
+    "cwd": "/home/sam/kettle"
+  },
+  "time": {
+    "created": 1765000001000,
+    "completed": 1765000005000
+  }
+}

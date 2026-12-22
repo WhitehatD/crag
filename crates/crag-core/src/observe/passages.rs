@@ -13,7 +13,7 @@
 //! and the word search over the whole stream ([`super::search`]) still finds
 //! them. Nothing here is ever pruned, and nothing calls a model to write it.
 
-use super::{folder_key, Observation, Seen};
+use super::{folder_key, Batch, Observation, Seen};
 use crate::recall::embed::{decode, encode, Semantic};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -120,18 +120,37 @@ fn pieces(text: &str) -> Vec<String> {
 
 /// Add observation `obs_id` to its session's passages, when it is something
 /// said (a prompt or a reply). Called inside the observation's transaction.
+/// One of an import joins only the passages of its own `batch`, so the import
+/// can be taken back without cutting into anything recorded live.
 pub(crate) fn extend(
     conn: &Connection,
     obs_id: i64,
     o: &Observation,
     text: &str,
     seen_at: &str,
+    batch: Option<Batch<'_>>,
 ) -> Result<()> {
     if !matches!(o.seen, Seen::Message | Seen::Reply) || text.trim().is_empty() {
         return Ok(());
     }
+    // An imported task one agent gave another is found by its words. Months
+    // of them would keep the model busy for hours, for prompts nobody wrote.
+    if batch.is_some() && o.said_by.as_deref() == Some(crate::import::SUBAGENT) {
+        return Ok(());
+    }
     let folder = folder_key(&o.folder);
-    let key = o.session_id.clone().unwrap_or_else(|| folder.clone());
+    let key = match batch {
+        Some(b) => b.passages.to_string(),
+        None => o.session_id.clone().unwrap_or_else(|| folder.clone()),
+    };
+    let add = |text: &str| -> Result<()> {
+        let id = insert(conn, &key, o, &folder, obs_id, seen_at, text)?;
+        if let Some(b) = batch {
+            conn.prepare_cached("UPDATE passages SET import_id = ?1 WHERE id = ?2")?
+                .execute(params![b.import, id])?;
+        }
+        Ok(())
+    };
     let mut parts = pieces(&line_of(o.seen, o.said_by.as_deref(), text)).into_iter();
     // The first piece joins the session's last passage when it still has room.
     if let Some(first) = parts.next() {
@@ -158,11 +177,11 @@ pub(crate) fn extend(
                     params![id, joined],
                 )?;
             }
-            _ => insert(conn, &key, o, &folder, obs_id, seen_at, &first)?,
+            _ => add(&first)?,
         }
     }
     for p in parts {
-        insert(conn, &key, o, &folder, obs_id, seen_at, &p)?;
+        add(&p)?;
     }
     Ok(())
 }
@@ -175,7 +194,7 @@ fn insert(
     obs_id: i64,
     at: &str,
     text: &str,
-) -> Result<()> {
+) -> Result<i64> {
     conn.execute(
         "INSERT INTO passages (session_key, session_id, folder, project, first_obs, last_obs, first_at, last_at, text)
          VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?6, ?7)",
@@ -186,7 +205,7 @@ fn insert(
         "INSERT INTO passages_fts (rowid, text) VALUES (?1, ?2)",
         params![id, text],
     )?;
-    Ok(())
+    Ok(id)
 }
 
 /// One message or reply: id, seen_at, folder, project, session, seen, text.
@@ -235,7 +254,12 @@ pub fn rebuild_sessions(conn: &Connection, sessions: &[String]) -> Result<usize>
                 vectors.insert(text, v);
             }
         }
-        n += extend_all(conn, "said_by", "AND session_id = ?1", &[session])?;
+        n += extend_all(
+            conn,
+            "said_by",
+            "AND session_id = ?1 AND import_id IS NULL",
+            &[session],
+        )?;
         // A passage whose words did not change keeps the vector it had.
         let rebuilt: Vec<(i64, String)> = conn
             .prepare("SELECT id, text FROM passages WHERE session_key = ?1")?
@@ -299,15 +323,27 @@ fn extend_all(conn: &Connection, said_by: &str, filter: &str, args: &[&String]) 
             text: String::new(),
             said_by,
         };
-        extend(conn, id, &o, &text, &at)?;
+        extend(conn, id, &o, &text, &at, None)?;
     }
     Ok(n)
 }
 
-/// Passages with no vector yet (new, or grown since), oldest first.
+/// Passages recorded live with no vector yet (new, or grown since), oldest
+/// first: an answer may need them next.
 pub fn pending(conn: &Connection, n: usize) -> Result<Vec<(i64, String)>> {
-    let mut stmt =
-        conn.prepare("SELECT id, text FROM passages WHERE vector IS NULL ORDER BY id LIMIT ?1")?;
+    pending_where(conn, "import_id IS NULL ORDER BY id", n)
+}
+
+/// Imported passages with no vector yet, newest first: found by their words
+/// from the start, and by meaning as the daemon gets to them.
+pub fn pending_imported(conn: &Connection, n: usize) -> Result<Vec<(i64, String)>> {
+    pending_where(conn, "import_id IS NOT NULL ORDER BY id DESC", n)
+}
+
+fn pending_where(conn: &Connection, which: &str, n: usize) -> Result<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, text FROM passages WHERE vector IS NULL AND {which} LIMIT ?1"
+    ))?;
     let rows = stmt
         .query_map([n as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
