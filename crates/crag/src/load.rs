@@ -950,6 +950,32 @@ mod tests {
         assert!(by.iter().any(|link| link.name == "s1"), "{by:?}");
     }
 
+    /// Erased words leave the write-ahead log once nobody reads from it. Whoever
+    /// does is not waited for with the writer held: every hook would wait with it.
+    #[tokio::test]
+    async fn a_long_read_after_words_were_erased_holds_up_no_write() {
+        let db = ledger("erased");
+        let app = build(db.clone(), None).unwrap();
+        let saved = ask(&app, "/save", Some(a_note("The kettle is in the van."))).await;
+        let reading = Connection::open(&db).unwrap();
+        reading.execute_batch("BEGIN").unwrap();
+        let notes = "SELECT COUNT(*) FROM insights";
+        let _: i64 = reading.query_row(notes, [], |r| r.get(0)).unwrap();
+        let command = Connection::open(&db).unwrap();
+        let install = crate::daemon::own_key(&db);
+        record::delete(&command, &install, saved["source_id"].as_i64().unwrap()).unwrap();
+        assert!(record::has_erased_in_log(&command).unwrap());
+        let started = Instant::now();
+        for n in 0..5 {
+            assert_eq!(ask(&app, "/observe", Some(seen(n))).await["ok"], true);
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(record::has_erased_in_log(&command).unwrap());
+        reading.execute_batch("COMMIT").unwrap();
+        assert_eq!(ask(&app, "/observe", Some(seen(5))).await["ok"], true);
+        assert!(!record::has_erased_in_log(&command).unwrap());
+    }
+
     #[tokio::test]
     async fn relations_that_fail_half_way_keep_nothing_and_can_be_declared_again() {
         let db = ledger("half-refs");

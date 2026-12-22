@@ -982,6 +982,12 @@ async fn sign_notes(app: App, settled: impl std::future::Future<Output = ()>) {
     }
 }
 
+/// How many notes the daemon signs before others get their turn to write. A hook
+/// gives up on what it reports after 300 ms, and these take a fraction of that. A
+/// command that somebody waits for signs more at once
+/// ([`crate::core_cmd::BATCH`]), and is done in half the time.
+const SIGNED_AT_ONCE: usize = 100;
+
 /// Signs the notes of a scope, some at a time, so that saves get their turn
 /// between them. Says whether a note still waits for its session.
 async fn sign_batches(app: &App, scope: Scope<'static>) -> Result<bool> {
@@ -989,7 +995,7 @@ async fn sign_batches(app: &App, scope: Scope<'static>) -> Result<bool> {
     loop {
         let started = std::time::Instant::now();
         let signing = app.maintain_write("the signing of notes", move |a, conn| {
-            let entered = record::enter(conn, &a.install, scope, crate::core_cmd::BATCH)?;
+            let entered = record::enter(conn, &a.install, scope, SIGNED_AT_ONCE)?;
             say(&crate::core_cmd::started_again(conn));
             Ok((entered, record::waits_for_a_session(conn)?))
         });

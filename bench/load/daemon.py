@@ -113,8 +113,13 @@ class Load:
                 self.call("/authors", {"harness": "claude-code", "session_id": sid,
                                        "transcript_path": str(transcript)}, 0.3)
             if n % 12 == 0:
-                self.call("/save", {"story": f"Load note {i}-{n}: " + " ".join(rnd.choice(words) for _ in range(60)),
-                                    "headline": f"load note {i}-{n}", "subject": f"load.{i}", "project": "load"}, 30)
+                _, said = self.call("/save", {
+                    "story": f"Load note {i}-{n}: " + " ".join(rnd.choice(words) for _ in range(60)),
+                    "headline": f"load note {i}-{n}", "subject": f"load.{i}", "project": "load"}, 30)
+                # The hook after it says which session that was, and the note is signed.
+                saved = json.loads(said or b"{}").get("source_id")
+                if saved:
+                    self.call("/edited", {"session_id": sid, "note": saved}, 0.5)
             time.sleep(rnd.uniform(0.05, self.a.think))
 
     def probe(self):
@@ -124,7 +129,10 @@ class Load:
 
 
 def close_wait(port):
-    out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True).stdout
+    try:
+        out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        return "not counted: there is no netstat here"
     n = collections.Counter()
     for line in out.splitlines():
         p = line.split()
@@ -151,6 +159,19 @@ def back_up(db, to):
     dst.close()
     print(f"backup copied in {copied:.1f} s (wal {grown} MB then), checked in {time.time() - t - copied:.1f} s: {ok}",
           flush=True)
+
+
+def signed(db):
+    """How many of the agents' notes are in the signed record."""
+    c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        n, done = c.execute("SELECT COUNT(*), COUNT(entry) FROM note_origin o JOIN insights i ON i.id = o.note_id"
+                            " WHERE i.headline LIKE 'load note %'").fetchone()
+        return f"{done} of {n}"
+    except sqlite3.OperationalError:
+        return "none: this crag keeps no record"
+    finally:
+        c.close()
 
 
 def settled(db):
@@ -241,6 +262,7 @@ def main():
         print(f"wal at the end {wal(db)} MB")
         print("sockets at the end:", close_wait(a.port))
         print("prompts given their author:", settled(db))
+        print("notes signed:", signed(db))
         out, data = load.call("/health", None, 5, note=False)
         print("health:", data.decode()[:900] if out == "ok" else out)
     finally:
