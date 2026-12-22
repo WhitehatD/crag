@@ -13,6 +13,8 @@ mod core_cmd;
 mod daemon;
 mod gates;
 mod harness;
+#[cfg(any(target_env = "musl", test))]
+mod heap;
 mod hook;
 mod instructions;
 mod mcp;
@@ -81,6 +83,8 @@ reached through `crag mcp`.
 ";
 
 fn main() -> Result<()> {
+    #[cfg(target_env = "musl")]
+    heap::to_sqlite();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `crag <command> --help` prints the usage and does nothing else. Without
     // this, `crag init --help` ran init, rewriting every agent's config.
