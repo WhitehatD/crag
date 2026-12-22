@@ -1,0 +1,21 @@
+note 1: 211 terms, 5442be6aac66816c
+note 2: 181 terms, 0e0064fa7c5b907c
+note 3: 258 terms, 6e7819628cf14df7
+note 4: 120 terms, 5fe2184fbbbdecce
+note 5: 131 terms, 8666b58fbc5a17fe
+note 6: 81 terms, 9e0da54f5ca2c9d6
+note 7: 131 terms, de88ff7252844e0a
+note 8: 157 terms, d20447a87dfd267f
+note 9: 150 terms, ea9d4d7fc5dd0a2c
+note 10: 114 terms, 19765bd220c27e1c
+note 11: 193 terms, 9d945a84d9c2d7df
+note 12: 136 terms, 612e0aad36548533
+part: 1545 lists, facts ea6709af0230bc5a, lists efd482e529b38233
+asked 0: 1 401ba614 11 bfa8ed58 9 bfb1358a 7 bfb697e7 3 bfb92d3f all f8ec68157d9bb6b4
+asked 1: 8 3f2ed545 2 beecd962 3 bf77cb72 11 bf811977 5 bf91f607 all f82384976482d945
+asked 2: 8 40a3e49a 1 bf706942 11 bf91de6c 3 bf9593e2 9 bf975af8 all d3fe900a742c2417
+asked 3: 3 be9ae730 4 bf806112 11 bf957b97 5 bfa0ecba 7 bfad7e97 all cc5d927cbc304542
+asked 4: 4 3f484bfa 3 bf9fd7c9 1 bfa94db8 9 bfa9cd48 11 bfae7a79 all d48d6fd9a7c2757a
+asked 5: 9 4055700e 1 bf46fe94 10 bf5aff4e 11 bf62604d 3 bf869dd8 all 8ceff4e5a8211251
+asked 6: 10 4089901c 1 bf39d825 11 bf4350b0 5 bf8e69be 3 bf97ff8f all fbcb96be9b7d24c3
+asked 7: 1 4016ea45 11 3eaa792e 3 bdf770a0 2 bee2a372 8 bf6e368f all b8eeca79f243f828

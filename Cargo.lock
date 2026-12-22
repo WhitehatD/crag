@@ -317,6 +317,7 @@ version = "1.0.8"
 dependencies = [
  "anyhow",
  "caseless",
+ "crag-find",
  "fastembed",
  "getrandom 0.3.4",
  "ort",
@@ -330,6 +331,14 @@ dependencies = [
  "toml",
  "ureq 2.12.1",
  "url",
+]
+
+[[package]]
+name = "crag-find"
+version = "1.0.8"
+dependencies = [
+ "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]

@@ -41,6 +41,7 @@ jobs:
               - 'rust-toolchain*'
               - '.cargo/**'
               - 'agents.json'
+              - '.github/e2e/same_bytes.sh'
               - '.github/workflows/test.yml'
             install:
               - 'install.sh'
@@ -83,6 +84,14 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+      # The index has to come out the same wherever it is made.
+      - name: crag-find gives the same bytes on every processor
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user libc6-dev-arm64-cross libc6-dev-armhf-cross             libc6-dev-riscv64-cross gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf gcc-riscv64-linux-gnu
+          .github/e2e/same_bytes.sh
 
   # The installers and the npm shim are what every user runs first. The
   # release workflow installs each release on ten machines; this catches a

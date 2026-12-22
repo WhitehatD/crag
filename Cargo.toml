@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/crag-core", "crates/crag"]
+members = ["crates/crag-core", "crates/crag-find", "crates/crag"]
 
 # One product, one binary, one version. The number is crag's, and every crate
 # in the workspace inherits it — there is no independently versioned plane.
@@ -64,6 +64,10 @@ strip = true
 # serving (`daemon::catch_panic`). Under `abort` both catches are inert and
 # the panic ends the process.
 panic = "unwind"
+
+# The encoder is all arithmetic: without this its tests take minutes, not a second.
+[profile.dev.package.crag-find]
+opt-level = 3
 
 # The app optimised without the release profile's fat LTO, so a look can be
 # judged at real speed in a minute rather than a full release build.

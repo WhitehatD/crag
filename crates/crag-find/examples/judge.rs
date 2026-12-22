@@ -1,0 +1,174 @@
+//! Many questions asked of many notes in one process, to judge an encoder or
+//! a ranking (`tools/encoder/judge.py`, `fit.py`) without a ledger a question.
+//!
+//! ```text
+//! judge <notes.jsonl> <docs> <threads> [--signs] < questions.jsonl
+//! ```
+//!
+//! A note is `{id, at, project, subject, headline, tags, body}`. The notes as
+//! the encoder reads them are kept in the file `docs`, and used again when it
+//! is there. A question is `{q, prompt, with_reply, record, here, now, most}`,
+//! with `before`, to ask only the notes saved by then, `gone`, the numbers of
+//! notes that no longer stood, and `gold`, the right ones. Out comes a line for
+//! each: the `most` best notes, or with `--signs` what each sign says of them
+//! and of the right ones.
+
+// A program around the crate, not a part of it: it has files, threads and a clock.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
+use crag_find::lists::{part, Part, MOST};
+use crag_find::{rank, signs, Ask, Doc, Encoder, Index, Note};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let text = std::fs::read_to_string(&argv[0]).unwrap();
+    let notes: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let mut projects: HashMap<&str, u16> = HashMap::from([("", 0)]);
+    for n in &notes {
+        let next = projects.len() as u16;
+        projects
+            .entry(n["project"].as_str().unwrap())
+            .or_insert(next);
+    }
+    let docs = match std::fs::read(&argv[1]) {
+        Ok(b) => unpack(&b),
+        Err(_) => {
+            let docs = read(&notes, &projects, argv[2].parse().unwrap());
+            std::fs::write(&argv[1], pack(&docs)).unwrap();
+            docs
+        }
+    };
+    let with_signs = argv.iter().any(|a| a == "--signs");
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut last: Option<(u64, Vec<Part>)> = None;
+    for line in std::io::stdin().lock().lines() {
+        let q: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let numbers = |k: &str| -> Vec<u32> {
+            let all = q[k].as_array().into_iter().flatten();
+            all.map(|x| x.as_u64().unwrap() as u32).collect()
+        };
+        let before = q["before"].as_u64().unwrap_or(u64::MAX);
+        if last.as_ref().is_none_or(|l| l.0 != before) {
+            let then: Vec<Doc> = docs
+                .iter()
+                .filter(|d| u64::from(d.saved_at) < before)
+                .cloned()
+                .collect();
+            last = Some((before, then.chunks(MOST).map(part).collect()));
+        }
+        let parts = &last.as_ref().unwrap().1;
+        let facts: Vec<&[u8]> = parts.iter().map(|p| p.facts.as_slice()).collect();
+        let index = Index {
+            parts: &facts,
+            new: &[],
+        };
+        let lists = |i: usize, term: u32, read: &mut dyn FnMut(&[u8])| {
+            if let Ok(at) = parts[i].lists.binary_search_by_key(&term, |l| l.0) {
+                read(&parts[i].lists[at].1);
+            }
+            Ok::<_, Infallible>(())
+        };
+        let here: Vec<u16> = q["here"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| projects.get(p.as_str()?).copied())
+            .collect();
+        let ask = Ask {
+            prompt: q["prompt"].as_str().unwrap(),
+            with_reply: q["with_reply"].as_str(),
+            record: q["record"].as_str().filter(|r| !r.trim().is_empty()),
+            here: &here,
+            now: q["now"].as_u64().unwrap() as u32,
+        };
+        let gone: std::collections::HashSet<u32> = numbers("gone").into_iter().collect();
+        let mut best: Vec<u32> = rank(&ask, &index, lists)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.0)
+            .filter(|n| !gone.contains(n))
+            .collect();
+        let most = q["most"].as_u64().unwrap() as usize;
+        let mut line = json!({"q": q["q"]});
+        if with_signs {
+            let gold = numbers("gold");
+            let kept: Vec<u32> = best
+                .iter()
+                .enumerate()
+                .filter(|(i, n)| *i < most || gold.contains(n))
+                .map(|x| *x.1)
+                .collect();
+            let found = signs(&ask, &index, lists).unwrap();
+            let rows = found
+                .numbers
+                .iter()
+                .zip(&found.signs)
+                .filter(|(n, _)| kept.contains(n));
+            line["rows"] = rows.map(|(n, s)| json!([n, s])).collect();
+        } else {
+            best.truncate(most);
+            line["ids"] = json!(best);
+        }
+        writeln!(out, "{line}").unwrap();
+    }
+}
+
+/// Every note read by the encoder, on `threads` threads.
+fn read(notes: &[Value], projects: &HashMap<&str, u16>, threads: usize) -> Vec<Doc> {
+    let start = std::time::Instant::now();
+    let (encoder, next) = (Encoder::open(), AtomicUsize::new(0));
+    let one = |n: &Value| {
+        let of = |k: &str| n[k].as_str().unwrap_or("");
+        Doc::of(
+            &Note {
+                number: n["id"].as_u64().unwrap() as u32,
+                saved_at: n["at"].as_u64().unwrap() as u32,
+                project: projects[of("project")],
+                subject: of("subject"),
+                headline: of("headline"),
+                tags: of("tags"),
+                body: of("body"),
+            },
+            Some(&encoder),
+        )
+    };
+    let hand = || {
+        let mine = std::iter::from_fn(|| notes.get(next.fetch_add(1, Ordering::Relaxed)));
+        mine.map(one).collect::<Vec<Doc>>()
+    };
+    let mut docs: Vec<Doc> = std::thread::scope(|s| {
+        let hands: Vec<_> = (0..threads).map(|_| s.spawn(hand)).collect();
+        hands.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    docs.sort_unstable_by_key(|d| d.number);
+    let ms = start.elapsed().as_secs_f64() * 1000.0 * threads as f64 / docs.len().max(1) as f64;
+    eprintln!("{} notes read, {ms:.1} ms of a thread each", docs.len());
+    docs
+}
+
+fn pack(docs: &[Doc]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for b in docs.iter().map(Doc::to_bytes) {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(&b);
+    }
+    out
+}
+
+fn unpack(mut b: &[u8]) -> Vec<Doc> {
+    let mut out = Vec::new();
+    while let Some((n, rest)) = b.split_first_chunk::<4>() {
+        let (doc, rest) = rest.split_at(u32::from_le_bytes(*n) as usize);
+        out.push(Doc::from_bytes(doc).unwrap());
+        b = rest;
+    }
+    out
+}

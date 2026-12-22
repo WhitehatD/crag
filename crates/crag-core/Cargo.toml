@@ -31,6 +31,10 @@ ring = "0.17"
 fastembed = { workspace = true, optional = true }
 ort = { workspace = true, optional = true }
 
+[dev-dependencies]
+# Only to hold what the two still do both to one answer (tests/one_answer.rs).
+crag-find = { path = "../crag-find" }
+
 [features]
 default = ["embed"]
 # Recall ranks by meaning as well as by words: a local embedding model joins

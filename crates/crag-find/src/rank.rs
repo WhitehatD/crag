@@ -1,0 +1,398 @@
+//! Which notes a question is about.
+//!
+//! Every note gets a few numbers, [`SIGNS`] of them, each saying one thing:
+//! how much of the question's words it has, how much of its word pieces, how
+//! old it is, whether it is of the project asked from. Its score is what they
+//! add up to, each times its [weight](WEIGHTS). There is no score below which
+//! a note is left out: which ones still stand, and how many are shown, is for
+//! the caller.
+
+use crate::{lists, maths::ln_1p, wordpiece, words, Doc, HEAVIEST};
+
+/// A question, and where it is asked from.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Ask<'a> {
+    pub prompt: &'a str,
+    /// The prompt with the reply before it, which often says what it is about.
+    pub with_reply: Option<&'a str>,
+    /// What the session has been doing: files touched, things searched for.
+    pub record: Option<&'a str>,
+    /// The numbers of the projects asked from.
+    pub here: &'a [u16],
+    /// The time, in seconds since 1970.
+    pub now: u32,
+}
+
+/// Every note there is: the facts of each part, and the notes in no part yet.
+#[derive(Debug, Clone, Copy)]
+pub struct Index<'a> {
+    pub parts: &'a [&'a [u8]],
+    pub new: &'a [&'a [u8]],
+}
+
+/// How many signs a note is judged by.
+pub const SIGNS: usize = 11;
+
+/// Each of the prompt, and of the prompt with the reply.
+const LABELS: [usize; 2] = [0, 2];
+const WORDS: [usize; 2] = [1, 3];
+const RECORD: usize = 4;
+const AGE: usize = 5;
+const HERE: usize = 6;
+const NOWHERE: usize = 7;
+/// Of the prompt, of the prompt with the reply, and of the record.
+const PIECES: usize = 8;
+
+/// What each sign is worth, fitted by `tools/encoder/fit.py` on the real
+/// prompts of a ledger, where the right note is the one the agent then used.
+#[allow(clippy::approx_constant)] // 3.140 is what the fit gave, not a short pi.
+pub const WEIGHTS: [f32; SIGNS] = [
+    0.676,  // the share of the prompt's words that are in the note's label
+    0.958,  // the prompt's words, rare ones for more, and how often they are there
+    1.042,  // both again of the prompt with the reply
+    0.055,  //
+    0.486,  // the share of the words of the session's record
+    -0.790, // age
+    1.693,  // of a project asked from
+    0.813,  // of no project
+    3.140,  // the share of the prompt's word pieces
+    7.110,  // of those of the prompt with the reply
+    1.547,  // of those of the record
+];
+
+/// What a question finds in every note.
+#[derive(Debug, Clone, Default)]
+pub struct Found {
+    pub numbers: Vec<u32>,
+    pub signs: Vec<[f32; SIGNS]>,
+}
+
+/// A word counts for less each further time a note has it, ...
+const AGAIN: f32 = 1.2;
+/// ... less in a longer note, ...
+const LONG: f32 = 0.75;
+/// ... and three times in what labels the note.
+const LABEL: f32 = 3.0;
+
+/// A word or piece, and what it weighs in each of the three questions: the
+/// prompt, the prompt with the reply, the record.
+type Term = (u32, [f32; 3]);
+
+fn terms(asked: [Option<&str>; 3], of: impl Fn(&str) -> Vec<(u32, f32)>) -> Vec<Term> {
+    let mut out: Vec<Term> = Vec::new();
+    for (k, q) in asked.iter().enumerate() {
+        for (term, w) in q.map(&of).unwrap_or_default() {
+            match out.iter_mut().find(|t| t.0 == term) {
+                Some(t) => t.1[k] = w,
+                None => {
+                    let mut by = [0.0; 3];
+                    by[k] = w;
+                    out.push((term, by));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The notes of `index` that `term` is in, each with what it weighs there.
+fn holders<E>(
+    index: &Index,
+    term: u32,
+    lists: &mut impl FnMut(usize, u32, &mut dyn FnMut(&[u8])) -> Result<(), E>,
+    out: &mut Vec<(usize, u8)>,
+) -> Result<(), E> {
+    out.clear();
+    let mut base = 0;
+    for (i, facts) in index.parts.iter().enumerate() {
+        let n = facts.len() / lists::FACTS;
+        lists(i, term, &mut |list| {
+            lists::each(list, |place, w| {
+                if place < n {
+                    out.push((base + place, w));
+                }
+            })
+        })?;
+        base += n;
+    }
+    for (i, note) in index.new.iter().enumerate() {
+        if let Some(w) = lists::weight_in(note, term) {
+            out.push((base + i, w));
+        }
+    }
+    Ok(())
+}
+
+/// What each sign says of each note. `lists(part, term, read)` hands `read`
+/// the list of `term` in the part of that place in `index`, if it has one.
+pub fn signs<E>(
+    ask: &Ask,
+    index: &Index,
+    mut lists: impl FnMut(usize, u32, &mut dyn FnMut(&[u8])) -> Result<(), E>,
+) -> Result<Found, E> {
+    let of_parts = index.parts.iter().flat_map(|p| p.as_chunks().0);
+    // A note cut too short to be one keeps its place, as number 0.
+    let of_new = index
+        .new
+        .iter()
+        .map(|n| n.first_chunk().unwrap_or(&[0; lists::FACTS]));
+    let notes: Vec<Doc> = of_parts.chain(of_new).map(Doc::of_facts).collect();
+    let mut out = Found {
+        numbers: notes.iter().map(|d| d.number).collect(),
+        signs: notes.iter().map(|d| standing(d, ask)).collect(),
+    };
+    let asked = [
+        Some(ask.prompt),
+        Some(ask.with_reply.unwrap_or(ask.prompt)),
+        ask.record,
+    ];
+    let mut found = Vec::new();
+
+    // Words, as BM25 weighs them. Lengths are added as whole numbers, so that
+    // the average is the same whatever order the notes are in.
+    let n = notes.len() as f32;
+    let mean = |of: fn(&Doc) -> u16| {
+        let all: u64 = notes.iter().map(|d| u64::from(of(d))).sum();
+        (all as f32 / n.max(1.0)).max(1.0)
+    };
+    let (body, label) = (mean(|d| d.body), mean(|d| d.label));
+    let by_length: Vec<[f32; 2]> = notes
+        .iter()
+        .map(|d| {
+            [
+                1.0 / (1.0 - LONG + LONG * f32::from(d.body) / body),
+                LABEL / (1.0 - LONG + LONG * f32::from(d.label) / label),
+            ]
+        })
+        .collect();
+    let mut all = [0f32; 3];
+    let each_word =
+        |q: &str| -> Vec<(u32, f32)> { words::query(q).into_iter().map(|w| (w, 1.0)).collect() };
+    for (word, by) in terms(asked, each_word) {
+        holders(index, word, &mut lists, &mut found)?;
+        let has = found.len() as f32;
+        let rare = ln_1p((n - has + 0.5) / (has + 0.5));
+        for (a, b) in all.iter_mut().zip(by) {
+            *a += b * rare;
+        }
+        for &(i, times) in &found {
+            let often =
+                f32::from(times >> 4) * by_length[i][0] + f32::from(times & 15) * by_length[i][1];
+            let worth = often * (AGAIN + 1.0) / (often + AGAIN) * rare;
+            let s = &mut out.signs[i];
+            for k in 0..2 {
+                s[WORDS[k]] += by[k] * worth;
+                if times & 15 > 0 {
+                    s[LABELS[k]] += by[k] * rare;
+                }
+            }
+            s[RECORD] += by[2] * worth;
+        }
+    }
+    // The words of a prompt are not taken as a share of all it has: a long one
+    // tells more. Tenths keep this sign as large as the others.
+    let part = all.map(|a| 1.0 / a.max(1e-9));
+    for s in &mut out.signs {
+        for k in 0..2 {
+            s[WORDS[k]] /= 10.0;
+            s[LABELS[k]] *= part[k];
+        }
+        s[RECORD] *= part[2] / (AGAIN + 1.0);
+    }
+
+    // Word pieces, each question's as a share of all it asks for.
+    let each_piece = |q: &str| -> Vec<(u32, f32)> {
+        let q = wordpiece::query(q);
+        let all: f32 = q.iter().fold(0.0, |a, x| a + f32::from(x.1));
+        let by = HEAVIEST / (255.0 * all.max(1.0));
+        q.into_iter()
+            .map(|(p, w)| (u32::from(p), f32::from(w) * by))
+            .collect()
+    };
+    for (piece, by) in terms(asked, each_piece) {
+        holders(index, piece, &mut lists, &mut found)?;
+        for &(i, w) in &found {
+            for (s, by) in out.signs[i][PIECES..].iter_mut().zip(by) {
+                *s += by * f32::from(w);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What is known of a note whatever is asked.
+fn standing(d: &Doc, ask: &Ask) -> [f32; SIGNS] {
+    let mut s = [0.0; SIGNS];
+    // A clock that is wrong can make a note seem to come from the future; it
+    // is then as if saved now.
+    s[AGE] = ln_1p(ask.now.saturating_sub(d.saved_at) as f32 / 86_400.0);
+    s[HERE] = f32::from(u8::from(d.project != 0 && ask.here.contains(&d.project)));
+    s[NOWHERE] = f32::from(u8::from(d.project == 0));
+    s
+}
+
+/// Every note with its score, best first, and the newer of two that score the
+/// same. `lists` is as in [`signs`].
+pub fn rank<E>(
+    ask: &Ask,
+    index: &Index,
+    lists: impl FnMut(usize, u32, &mut dyn FnMut(&[u8])) -> Result<(), E>,
+) -> Result<Vec<(u32, f32)>, E> {
+    let found = signs(ask, index, lists)?;
+    let score = |s: &[f32; SIGNS]| s.iter().zip(&WEIGHTS).fold(0.0, |a, (s, w)| a + s * w);
+    let mut out: Vec<(u32, f32)> = found
+        .numbers
+        .iter()
+        .zip(&found.signs)
+        .map(|(n, s)| (*n, score(s)))
+        .collect();
+    out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lists::part, Note};
+    use std::convert::Infallible;
+
+    const NOW: u32 = 1_790_000_000;
+    const DAY: u32 = 86_400;
+
+    fn doc(number: u32, days: u32, project: u16, headline: &str, body: &str) -> Doc {
+        Doc::of(
+            &Note {
+                number,
+                saved_at: NOW - days * DAY,
+                project,
+                headline,
+                body,
+                ..Default::default()
+            },
+            None,
+        )
+    }
+
+    fn notes() -> Vec<Doc> {
+        vec![
+            doc(1, 9, 1, "Kettle port", "The kettle listens on port 5433."),
+            doc(2, 8, 1, "Teapot colour", "The teapot is green, as agreed."),
+            doc(3, 7, 2, "Kettle port", "The kettle listens on port 5433."),
+            doc(
+                4,
+                6,
+                0,
+                "Release day",
+                "We release on Tuesday, never on Friday.",
+            ),
+            doc(
+                5,
+                5,
+                1,
+                "Backups",
+                "A copy is made each night of the kettle's data.",
+            ),
+        ]
+    }
+
+    /// `docs` with the first `folded` of them in parts of `size`.
+    fn ask_of(docs: &[Doc], folded: usize, size: usize, ask: &Ask) -> Vec<(u32, f32)> {
+        let parts: Vec<_> = docs[..folded].chunks(size.max(1)).map(part).collect();
+        let facts: Vec<&[u8]> = parts.iter().map(|p| p.facts.as_slice()).collect();
+        let bytes: Vec<Vec<u8>> = docs[folded..].iter().map(Doc::to_bytes).collect();
+        let new: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+        let index = Index {
+            parts: &facts,
+            new: &new,
+        };
+        rank(ask, &index, |i, term, read| {
+            if let Ok(at) = parts[i].lists.binary_search_by_key(&term, |l| l.0) {
+                read(&parts[i].lists[at].1);
+            }
+            Ok::<_, Infallible>(())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_note_with_the_words_asked_for_comes_first_and_the_project_decides_between_two() {
+        let ask = |here| Ask {
+            prompt: "which port does the kettle use?",
+            here,
+            now: NOW,
+            ..Default::default()
+        };
+        let first = |here| ask_of(&notes(), 0, 0, &ask(here))[0].0;
+        assert_eq!(first(&[1]), 1);
+        assert_eq!(first(&[2]), 3);
+        assert_eq!(first(&[]), 3, "of two that say the same, the newer");
+        assert_eq!(
+            ask_of(&notes(), 0, 0, &ask(&[])).len(),
+            5,
+            "no note is left out"
+        );
+    }
+
+    #[test]
+    fn the_same_bits_however_the_notes_are_kept() {
+        let ask = Ask {
+            prompt: "when do we release the kettle?",
+            with_reply: Some("when do we release the kettle?\nThe teapot went out on Tuesday."),
+            record: Some("src kettle port"),
+            here: &[1],
+            now: NOW,
+        };
+        let bits = |v: Vec<(u32, f32)>| -> Vec<(u32, u32)> {
+            v.into_iter().map(|(n, s)| (n, s.to_bits())).collect()
+        };
+        let want = bits(ask_of(&notes(), 0, 0, &ask));
+        for (folded, size) in [(5, 5), (5, 2), (3, 3), (4, 1)] {
+            assert_eq!(
+                bits(ask_of(&notes(), folded, size, &ask)),
+                want,
+                "{folded} by {size}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reply_and_the_record_say_what_a_short_prompt_is_about() {
+        let mut ask = Ask {
+            prompt: "yes, do that",
+            here: &[1],
+            now: NOW,
+            ..Default::default()
+        };
+        ask.with_reply = Some("yes, do that\nShall I paint the teapot?");
+        assert_eq!(ask_of(&notes(), 2, 2, &ask)[0].0, 2);
+        (ask.with_reply, ask.record) = (None, Some("nightly backups copy"));
+        assert_eq!(ask_of(&notes(), 2, 2, &ask)[0].0, 5);
+    }
+
+    #[test]
+    fn nothing_asked_nothing_kept_and_a_wrong_clock_are_no_trouble() {
+        assert_eq!(ask_of(&[], 0, 0, &Ask::default()), []);
+        let early = Ask {
+            prompt: "",
+            now: 5,
+            ..Default::default()
+        };
+        let got = ask_of(&notes(), 5, 5, &early);
+        assert_eq!(got.len(), 5);
+        assert!(got.iter().all(|x| x.1.is_finite()));
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_is_the_callers_error() {
+        let p = part(&notes());
+        let index = Index {
+            parts: &[&p.facts],
+            new: &[],
+        };
+        let ask = Ask {
+            prompt: "kettle",
+            ..Default::default()
+        };
+        assert_eq!(rank(&ask, &index, |_, _, _| Err("disk")), Err("disk"));
+    }
+}

@@ -1,8 +1,8 @@
 # crag with almost no footprint
 
 The design that replaces the daemon and the neural model, the measurements that decided it, and how
-it is built. Status: decided on 22 December 2026, not built yet. Everything measured here comes from
-throwaway prototypes.
+it is built. Status: decided on 22 December 2026; step 1 of 8 is built, and nothing in crag uses it yet.
+What is measured here comes from throwaway prototypes, except where it says "built".
 
 ## The decision
 
@@ -69,6 +69,10 @@ The chosen design against today, measure by measure:
 - LoCoMo is licensed CC BY-NC, so it may judge the ranking but not shape it. Fitted on real prompts
   alone, the ranking still gives 36.2 / 60.8 / 72.7 / 66.0 / 78.3% on the five columns above, with the
   same two measures undecided. That is how the shipped weights are fitted.
+- Built: the shipped weights come from real prompts alone, with one rule added. More of what a question
+  asks for may not lower a note, and age may not raise one. The free fit broke it, by setting signs that
+  say nearly the same against each other. Under the rule three of the fourteen signs are worth nothing
+  and are gone, and with the prototype's encoder the five columns read 36.5 / 61.8 / 73.5 / 66.6 / 79.0%.
 
 ### What was only said
 
@@ -262,6 +266,10 @@ gives bytes, with no database, files, clock or threads, and builds for `wasm32-u
 For the same order everywhere it uses no system mathematics and no fused multiply-add, and its sums
 are made in one fixed order.
 
+Built: the crate splits a note into sentences and picks a question's words itself, since a browser needs
+both. crag-core still has its own copy of each, and `crates/crag-core/tests/one_answer.rs` holds the two
+to one answer until steps 2 and 3 remove the old ones.
+
 ## Where it runs, and how that is checked
 
 | Target | Built | Tested |
@@ -330,6 +338,14 @@ other branches; this work starts at 65 and is renumbered at the merge.
 
 ## Not settled
 
+- **The new encoder on real prompts.** It was judged on LoCoMo only. The owner's prompts may not leave the
+  owner's machine, and heavy work was switched off there. The shipped weights were fitted on those
+  prompts as the prototype's encoder had read them. Step 2 has to run `tools/encoder/fit.py` and the
+  scoreboard before the guard can be called passed.
+- **Share-alike texts.** Most of what the encoder learned from is CC BY-SA. The program holds none of it,
+  only numbers learned from what another network says of it. Whether a licence reaches that far is not
+  settled in law, and is the owner's call before release. That other network was itself trained on
+  ELI5, GooAQ and MS MARCO, and is published under Apache-2.0.
 - One of two runs in the 64 MB container gave 95% (19 of 20) of the answers it gave with room to
   spare; the other gave 100%. Folding is not the cause (40 of 40 recalls and 40 of 40 prompts were the
   same before and after), and neither is the processor. The cause is not known. Step 2 has to find it.
@@ -337,18 +353,42 @@ other branches; this work starts at 65 and is renumbered at the merge.
   tokens on average.
 - The chosen build was not timed on Windows. *no-daemon*, which does the same work, had an own p95 of
   7.7 ms for a prompt there.
-- **What the encoder was trained on.** 460,000 public texts: Natural Questions, GooAQ, Stack Exchange,
-  CodeSearchNet, ELI5, NLI pairs, Simple Wikipedia and news sentences, taught by an OpenSearch model.
-  The licence of each has to be checked before release. ELI5 is Reddit text with unclear terms and
-  should be left out. Training again takes a few hours in the cloud.
 - macOS, FreeBSD, Windows ARM64, Termux, Lambda, Cloud Run and real ARM hardware: nothing has run there.
+
+## What step 1 settled
+
+**The texts the encoder learns from.** Leaving ELI5 out was not enough. GooAQ, by the prototype's recipe the
+largest source, says in its own README that it "should not be used for any commercial purposes", and the
+news sentences came with no licence at all. Both are out too. Questions and best answers from twenty everyday Stack Exchange sites
+and one question for each paragraph of SQuAD took their place. `tools/encoder/README.md` lists every
+source with its licence, and `sources.json` pins each file by its hash.
+
+| Built, on Linux | n | Prototype | Shipped | 95% interval |
+|---|---|---|---|---|
+| LoCoMo, first 3 | 630 | 73.3% | 74.1% | -0.3 to +1.9 |
+| LoCoMo, 1/rank | 630 | 66.2% | 66.6% | -0.4 to +1.2 |
+| LoCoMo, recall tool | 630 | 78.3% | 79.2% | -0.3 to +2.2 |
+
+These are offline figures, from the ranking alone, like those of the table of signals above. Through the
+real hooks the prototype gave 78.1% on the last.
+
+**The same bytes everywhere.** A golden test of twelve texts, in five languages and more scripts, gives the
+same bytes on x64 with and without AVX2, on emulated ARM64, ARMv7 and RISC-V, and as WebAssembly. CI runs all but the last.
+
+**Speed**, in one sandbox by turns: 2.18 ms to read a text of 90 characters, against 2.04 for the prototype's
+hand-written instructions, and 2.55 without AVX2. A question with its reply, asked of 5,590 notes held in
+memory, takes 0.6 ms (p95 1.0).
+
+**The program does not change.** crag built before and after this step is the same file, byte for byte
+(Linux x64), so the scoreboard's figures for it stand.
 
 ## The steps
 
 Each leaves crag working with every gate green, and is one engineer's work. Quality is judged by
 `bench/perf/perf.py` after steps 2, 3, 5 and 7.
 
-1. **`crag-find`**: the finder as a crate of its own, with the encoder's training tools. Nothing uses it.
+1. **`crag-find`** (built): the finder as a crate of its own, with the encoder's training tools. Nothing
+   uses it.
 2. **Notes by the new index**, inside today's daemon.
 3. **What was seen and said by the new index**, inside today's daemon. ONNX and the model go.
 4. **The calls as plain functions.** The daemon becomes a thin shell around them; `serve` moves behind

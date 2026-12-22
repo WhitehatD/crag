@@ -1,0 +1,16 @@
+[package]
+name = "crag-find"
+description = "How crag finds a note: its words, the word pieces a question about it would use, the lists both are kept in, and the ranking. Bytes in, bytes out."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+unicode-normalization = { version = "0.1", default-features = false }
+
+[dev-dependencies]
+serde_json.workspace = true
