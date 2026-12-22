@@ -11,10 +11,11 @@ are the daemon's only calls.
 
 ## Layout
 
-- One Cargo workspace, three crates, one binary named `crag`.
+- One Cargo workspace, four crates, one binary named `crag`.
 - `crates/crag-core/`: the library (the ledger, recall, refs, files, observations).
 - `crates/crag/`: the binary (daemon, harness hooks, MCP bridge, CLI).
 - `crates/crag-crypto/`: hashing, signatures and sealing over ring, or over the AWS-LC FIPS module with its `fips` feature. New code takes its cryptography from here; its README has the rules.
+- `crates/crag-record/`: the format of the signed record: canonical payloads, headers, ids, signatures and export lines. Bytes in, bytes out: no SQLite, network, files, clock, threads or environment, and it builds for `wasm32-unknown-unknown`. `tests/vectors/` was made by a separate implementation; the format changes only with a new version.
 - `crates/crag-core/src/source.rs`: a source and its origin; `head()` is the one query that reads a source by id.
 - `crates/crag-core/src/store/schema.rs`: every table and column crag reads, and the numbered migrations above the base batch.
 - `crates/crag-core/src/refs.rs`: the relations of a saved note (`replaces`, `builds_on`, `see`, `unrelated`) as structured `refs`; stored in `note_refs` with the date they were declared.
@@ -41,7 +42,7 @@ are the daemon's only calls.
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace`
   - `cargo test --workspace --no-default-features`
-- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS.
+- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS, and checks on Linux that `crag-record` builds for wasm.
 
 ## Rules
 

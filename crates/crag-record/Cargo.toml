@@ -1,0 +1,26 @@
+[package]
+name = "crag-record"
+description = "The format of crag's signed record: canonical payloads, headers, ids, signatures and export lines. Bytes in, bytes out."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# Hashes and signatures come from the AWS-LC FIPS module instead of ring.
+fips = ["crag-crypto/fips"]
+
+[dependencies]
+crag-crypto = { path = "../crag-crypto" }
+thiserror.workspace = true
+
+# In a browser or an edge function randomness comes from the host, and ring
+# does not compile there until this feature says so. Nothing here calls ring.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
+
+[dev-dependencies]
+serde_json.workspace = true

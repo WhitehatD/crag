@@ -84,6 +84,14 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      # A browser or an edge function can sign and check entries with it. ring
+      # is partly C, which clang builds for wasm; the runner has it.
+      - name: The record's format, for wasm
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check -p crag-record --target wasm32-unknown-unknown --locked
+
   # The installers and the npm shim are what every user runs first. The
   # release workflow installs each release on ten machines; this catches a
   # broken script on the commit that breaks it.

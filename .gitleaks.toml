@@ -18,8 +18,9 @@ regexes = [
   '''deepseek/deepseek-[-0-9a-z.]+''',
 ]
 
-# Vectors published by NIST, the RFCs and Wycheproof, copied whole. Their
-# keys are printed for everyone to test with.
+# Vectors published by NIST, the RFCs and Wycheproof, copied whole, and those
+# of the record's format. Their keys are printed for everyone to test with.
 paths = [
   '''crates/crag-crypto/tests/vectors/''',
+  '''crates/crag-record/tests/vectors/''',
 ]

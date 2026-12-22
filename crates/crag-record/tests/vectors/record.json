@@ -1,0 +1,316 @@
+{
+ "about": "A whole core: every entry of sample.jsonl, with what it is made from. `prev` and `parents` are entries of this list, counted from 0, and `behind` is the position of a parent, counted from 1. sample.jsonl has them in order of height, then id, without the words of those in `without_words`. The seeds are for tests only.",
+ "keys": {
+  "ana": {
+   "seed": "0101010101010101010101010101010101010101010101010101010101010101",
+   "public": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+  },
+  "ben": {
+   "seed": "0202020202020202020202020202020202020202020202020202020202020202",
+   "public": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
+  },
+  "invite": {
+   "seed": "0303030303030303030303030303030303030303030303030303030303030303",
+   "public": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1"
+  },
+  "other": {
+   "seed": "0404040404040404040404040404040404040404040404040404040404040404",
+   "public": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c"
+  }
+ },
+ "without_words": [
+  10
+ ],
+ "sample_sha256": "56eb54cf8ad899bca93836cb31584906efaf151a6cd5fc04d36dc26a64edd141",
+ "entries": [
+  {
+   "key": "ana",
+   "kind": "genesis",
+   "seq": 0,
+   "height": 0,
+   "created_at": 1766400000000000,
+   "prev": null,
+   "parents": [],
+   "behind": 0,
+   "blinder": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+   "payload": "{\"label\":\"laptop\",\"name\":\"acme/backend\"}",
+   "header": "020000000000000000000000000000000000000000000000000000000000000000008a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000000000000000646880c8800000000000000000000000000000000000000000000000000000000000000000000628933617fe49c39e9cac93aef4d4ef83ece8b85f58a09467910a52eeac6e81c0000",
+   "commitment": "628933617fe49c39e9cac93aef4d4ef83ece8b85f58a09467910a52eeac6e81c",
+   "id": "7040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3",
+   "signature": "b5e490d831f41c1953b342f6fb17ed0ac10e3bf2a918a8f02ba47b02a09f6bc65858c875da1c389025ab5146158483cdfa29e245a90671102738fea284ebaa02"
+  },
+  {
+   "key": "ana",
+   "kind": "identity",
+   "seq": 1,
+   "height": 1,
+   "created_at": 1766400000000000,
+   "prev": 0,
+   "parents": [],
+   "behind": 0,
+   "blinder": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "payload": "{\"chain\":[[\"person\",\"ana\"],[\"machine\",\"laptop\"]]}",
+   "header": "02067040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000100000001000646880c8800007040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc30a8cc9e21f5c4b13ee5bd087974d72c1403db025e40258e656c072d328572d960000",
+   "commitment": "0a8cc9e21f5c4b13ee5bd087974d72c1403db025e40258e656c072d328572d96",
+   "id": "b7e856fc6400666a3e55a7d8cf77ab592711f75e6110baf11f721cdea1e2b9bf",
+   "signature": "e07b28bb0f0492353ec80edab4f6f8cf6f21cbf9596d1e0fbbdf48b80ac40c7c05bf5716fdd5d82ce730b220ccdc5cb5e0af20676b89df0fad4412f26ff00209"
+  },
+  {
+   "key": "ana",
+   "kind": "note",
+   "seq": 2,
+   "height": 2,
+   "created_at": 1766400001000000,
+   "prev": 1,
+   "parents": [],
+   "behind": 0,
+   "blinder": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+   "payload": "{\"chain\":[[\"agent\",\"claude-code\"],[\"session\",\"7f3c2a10-1b2c-4d5e-8f90-a1b2c3d4e5f6\"]],\"files\":[[\"deploy/key.md\",\"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\",\"16150a3b1f0c0d2f3a4b5c6d7e8f901234567890\"]],\"headline\":\"The deploy key is in the vault\",\"project\":\"backend\",\"story\":\"The deploy key is in the vault.\\nAsk Ana for \\\"read\\\" access — not écrit.\",\"subject\":\"deploy.key\",\"type\":\"decision\"}",
+   "header": "02037040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000200000002000646880c974240b7e856fc6400666a3e55a7d8cf77ab592711f75e6110baf11f721cdea1e2b9bf98dfed2a50712ea91cbfb398fc4baf243bef6e69826248728c75014bc5a1cf890000",
+   "commitment": "98dfed2a50712ea91cbfb398fc4baf243bef6e69826248728c75014bc5a1cf89",
+   "id": "f00a90e28c1f158111bf0f773e0840dd2fe60b1565cbbdefe1e7f091dd6cedac",
+   "signature": "29ccaa3f4fad08fa4d46f3ba74bccca353882d5d1050d917afb1a58c000e552ffd211356513a7c89bd2317daf4988ee52da0faac56ecfdf999803168c1b4c40a"
+  },
+  {
+   "key": "ana",
+   "kind": "writer",
+   "seq": 3,
+   "height": 3,
+   "created_at": 1766400002000000,
+   "prev": 2,
+   "parents": [],
+   "behind": 0,
+   "blinder": "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+   "payload": "{\"how\":\"added\",\"key\":\"ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1\",\"label\":\"ben\",\"role\":\"writer\"}",
+   "header": "02017040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000300000003000646880ca68480f00a90e28c1f158111bf0f773e0840dd2fe60b1565cbbdefe1e7f091dd6cedac75555a0a3b1b4dadd792b1d6bc15bfe59763640de5b6a9ba92198cc40a196d3a0000",
+   "commitment": "75555a0a3b1b4dadd792b1d6bc15bfe59763640de5b6a9ba92198cc40a196d3a",
+   "id": "1e4338d21214cfa2eecf82b42a414e3ac120a163b18565f1acefc7865d996900",
+   "signature": "1c3ce1e2263e62a16e8d0fd1fd142f51b95879db61c9bb1ebe0469ca570f5a832365d7e5371fe62cc303b6215636ec4ead8dc47367e9a4a07d5ba4d7bf372f05"
+  },
+  {
+   "key": "invite",
+   "kind": "writer",
+   "seq": 0,
+   "height": 4,
+   "created_at": 1766400003000000,
+   "prev": 3,
+   "parents": [],
+   "behind": 0,
+   "blinder": "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4",
+   "payload": "{\"how\":\"continues\",\"key\":\"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394\"}",
+   "header": "02017040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d10000000000000004000646880cb5c6c01e4338d21214cfa2eecf82b42a414e3ac120a163b18565f1acefc7865d996900cbf0e1cab11f2ab61e75870f97ad8229819936a008abfbdc22bc9e55d921a8d00000",
+   "commitment": "cbf0e1cab11f2ab61e75870f97ad8229819936a008abfbdc22bc9e55d921a8d0",
+   "id": "8c6f00870e5a64b29147f24c39d41e922ea91a5ba12ea1d329fdfbc21afa4f8e",
+   "signature": "17718d29b300ef1b8edce22cf7712628935c25c9b7115e751f575c8eed18de6c1c16452e71155a094f196cc5539a2987d5de4276a732b6f6fb3cceae3d3f6801"
+  },
+  {
+   "key": "ben",
+   "kind": "identity",
+   "seq": 0,
+   "height": 5,
+   "created_at": 1766400003000000,
+   "prev": 4,
+   "parents": [],
+   "behind": 0,
+   "blinder": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+   "payload": "{\"chain\":[[\"person\",\"ben\"],[\"machine\",\"desktop\"]]}",
+   "header": "02067040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b3940000000000000005000646880cb5c6c08c6f00870e5a64b29147f24c39d41e922ea91a5ba12ea1d329fdfbc21afa4f8ea9c63ccd55b4d02bb00498996c5c40cefbdb024f7172c48a91db018dcc4094870000",
+   "commitment": "a9c63ccd55b4d02bb00498996c5c40cefbdb024f7172c48a91db018dcc409487",
+   "id": "cee6d4c9434ef356f7040895d564762d21389bcde2ef01151f99a19ce959b90c",
+   "signature": "8bf3117d75c031830201a1caeaf0d7e7c2773072c0633fa241b3e04f122af273eb382e05d5c299f9bf81f44c0ad4c8ba28d6648a74d74042e26a07631ef31d0b"
+  },
+  {
+   "key": "ana",
+   "kind": "note",
+   "seq": 4,
+   "height": 4,
+   "created_at": 1766400004000000,
+   "prev": 3,
+   "parents": [
+    2
+   ],
+   "behind": 0,
+   "blinder": "a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6",
+   "payload": "{\"chain\":[[\"agent\",\"claude-code\"]],\"project\":\"backend\",\"story\":\"The deploy key moved to CI variables.\",\"subject\":\"deploy.key\",\"type\":\"decision\"}",
+   "header": "02037040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000400000004000646880cc509001e4338d21214cfa2eecf82b42a414e3ac120a163b18565f1acefc7865d996900721ee227e402f08fe382c43cf57d40ad97310ca78438d0b84c771eabbcf1a6b70100f00a90e28c1f158111bf0f773e0840dd2fe60b1565cbbdefe1e7f091dd6cedac",
+   "commitment": "721ee227e402f08fe382c43cf57d40ad97310ca78438d0b84c771eabbcf1a6b7",
+   "id": "6c27c6335da6cdea740e63d292775dbbbfadcbc76cb01151689f5a6750109342",
+   "signature": "8e86eb77d370abb8b5b8408aaa25a6a42aa5fc07adb64fdc96b58dbeac8bdb622b4d9f77e9e7916e9b3102d2d96dd4ffc6d6b85f8b0a35ab53025a589e7a2305"
+  },
+  {
+   "key": "ben",
+   "kind": "note",
+   "seq": 1,
+   "height": 6,
+   "created_at": 1766400004500000,
+   "prev": 5,
+   "parents": [
+    2
+   ],
+   "behind": 0,
+   "blinder": "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+   "payload": "{\"chain\":[[\"agent\",\"codex\"]],\"project\":\"backend\",\"story\":\"The deploy key moved to 1Password.\",\"subject\":\"deploy.key\",\"type\":\"decision\"}",
+   "header": "02037040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b3940000000100000006000646880cccaa20cee6d4c9434ef356f7040895d564762d21389bcde2ef01151f99a19ce959b90c3943605c7e1a6e1acc88cdf7ba615d4939b2724768efe0a7e84f95b9d0ee0c710100f00a90e28c1f158111bf0f773e0840dd2fe60b1565cbbdefe1e7f091dd6cedac",
+   "commitment": "3943605c7e1a6e1acc88cdf7ba615d4939b2724768efe0a7e84f95b9d0ee0c71",
+   "id": "e1b5510466d0e5f00ec57dddd39c626d530b4165aa01a2e9dc40d0654ad01aa8",
+   "signature": "045a0d3f695df8f17c1f1866cc7301b5e4bde02e3adbba59d49d08819c6d7f6698bdad1332755bb1b30a6fa1bc514bda4415da9d042db2f8af89b45a43498105"
+  },
+  {
+   "key": "ben",
+   "kind": "relation",
+   "seq": 2,
+   "height": 7,
+   "created_at": 1766400005000000,
+   "prev": 7,
+   "parents": [
+    7,
+    6
+   ],
+   "behind": 0,
+   "blinder": "a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8",
+   "payload": "{\"rel\":\"see\"}",
+   "header": "02047040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b3940000000200000007000646880cd44b40e1b5510466d0e5f00ec57dddd39c626d530b4165aa01a2e9dc40d0654ad01aa82db71d7586f6cec3b779350564b7ed8f77d2f4f5841df96da6be4d5f971a25c30200e1b5510466d0e5f00ec57dddd39c626d530b4165aa01a2e9dc40d0654ad01aa86c27c6335da6cdea740e63d292775dbbbfadcbc76cb01151689f5a6750109342",
+   "commitment": "2db71d7586f6cec3b779350564b7ed8f77d2f4f5841df96da6be4d5f971a25c3",
+   "id": "1d02daa62d8118147ae0162c4dcf4d8cc09850bc83e34d24a2263c1ce4a0b6c7",
+   "signature": "659f40845fbd5b819d64a052f7ac918b51496780e78aceb666406be55864c8bd35cedb1b0b5afecccf7068f6c3205ea7b76f9abcd9c91e3a09dc3071a2a47806"
+  },
+  {
+   "key": "ana",
+   "kind": "note",
+   "seq": 5,
+   "height": 7,
+   "created_at": 1766400006000000,
+   "prev": 6,
+   "parents": [
+    6,
+    7
+   ],
+   "behind": 0,
+   "blinder": "a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9",
+   "payload": "{\"chain\":[[\"agent\",\"claude-code\"]],\"project\":\"backend\",\"refs\":[[\"replaces\",1]],\"story\":\"CI variables hold the deploy key; the 1Password item is gone.\",\"subject\":\"deploy.key\",\"type\":\"decision\"}",
+   "header": "02037040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000500000007000646880ce38d806c27c6335da6cdea740e63d292775dbbbfadcbc76cb01151689f5a675010934285a04307f5c1f18d7ac8717e0ed7596ce0883577be43f1050c57f5f6ff2da46e02006c27c6335da6cdea740e63d292775dbbbfadcbc76cb01151689f5a6750109342e1b5510466d0e5f00ec57dddd39c626d530b4165aa01a2e9dc40d0654ad01aa8",
+   "commitment": "85a04307f5c1f18d7ac8717e0ed7596ce0883577be43f1050c57f5f6ff2da46e",
+   "id": "d72745a548837dcb7af3bd744cc038e15e3328eb81095a343c6cf1d398568473",
+   "signature": "e4e788a68a2cd3541a13a51f2d82696d104d3c260615455e387762bf77fd351e0b6eda37664a99cad3c216878dd37abba1b711d2d8dcb7a1a584e807f845950a"
+  },
+  {
+   "key": "ben",
+   "kind": "note",
+   "seq": 3,
+   "height": 8,
+   "created_at": 1766400007000000,
+   "prev": 8,
+   "parents": [],
+   "behind": 0,
+   "blinder": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "payload": "{\"story\":\"token abc123\",\"type\":\"decision\"}",
+   "header": "02037040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b3940000000300000008000646880cf2cfc01d02daa62d8118147ae0162c4dcf4d8cc09850bc83e34d24a2263c1ce4a0b6c73de42ee82e3b2ec216005065d85634985a627ad1d6bf4ef9c0a0dd54709db05e0000",
+   "commitment": "3de42ee82e3b2ec216005065d85634985a627ad1d6bf4ef9c0a0dd54709db05e",
+   "id": "00991ac8ddc3ef545676a7db024ba529e6594b208fb2b9540a183f1c8a5a55d4",
+   "signature": "dd3d90e76de55936cd77aacb55f86ce421445f9066b3811ca0dc6dce39986e437e33d1e75f5c2b2ca0215a5108790d038daa4f468e1bf48134b3470df9e4130e"
+  },
+  {
+   "key": "ana",
+   "kind": "deletion",
+   "seq": 6,
+   "height": 9,
+   "created_at": 1766400008000000,
+   "prev": 9,
+   "parents": [
+    10
+   ],
+   "behind": 0,
+   "blinder": "abababababababababababababababababababababababababababababababab",
+   "payload": "{}",
+   "header": "02057040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000600000009000646880d021200d72745a548837dcb7af3bd744cc038e15e3328eb81095a343c6cf1d398568473b523427b16ff2186302cb8639786e4ae223add9c1362370a3363b25a11e1d7d9010000991ac8ddc3ef545676a7db024ba529e6594b208fb2b9540a183f1c8a5a55d4",
+   "commitment": "b523427b16ff2186302cb8639786e4ae223add9c1362370a3363b25a11e1d7d9",
+   "id": "ffb2d880616c909552ca7d76b00f3739ca464dde250a738a466390f9cf35673a",
+   "signature": "d316a1d1ca6b44c988eac91af75ada132b56ebb0c110bdd1ee30c69aa66f1add60db81ea2f35517b530ea52dca58f71a2c2f6de9a92e45d7241bfd46f58d4b05"
+  },
+  {
+   "key": "ana",
+   "kind": "writer_removed",
+   "seq": 7,
+   "height": 10,
+   "created_at": 1766400009000000,
+   "prev": 11,
+   "parents": [
+    10
+   ],
+   "behind": 0,
+   "blinder": "acacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacac",
+   "payload": "{\"epoch\":1,\"seat\":\"1e4338d21214cfa2eecf82b42a414e3ac120a163b18565f1acefc7865d996900\"}",
+   "header": "02027040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c000000070000000a000646880d115440ffb2d880616c909552ca7d76b00f3739ca464dde250a738a466390f9cf35673a44904e5769089dd2a8ae2de3e218309abd46b020c509e5fa5428e0cb82c40540010000991ac8ddc3ef545676a7db024ba529e6594b208fb2b9540a183f1c8a5a55d4",
+   "commitment": "44904e5769089dd2a8ae2de3e218309abd46b020c509e5fa5428e0cb82c40540",
+   "id": "6f450914c1ffeea189f9ff6aaab1d923d21526a7865baf9eca713981cb8bd90a",
+   "signature": "a730bb03b3f7d84809f106d00f067592de95dd741d4433befbe7cbf1f29f9ee6a41129652593211d05203d10d2e1a7d9cabbab22f0752f6f6468146e8862b307"
+  },
+  {
+   "key": "ben",
+   "kind": "note",
+   "seq": 4,
+   "height": 9,
+   "created_at": 1766400009500000,
+   "prev": 10,
+   "parents": [],
+   "behind": 0,
+   "blinder": "adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad",
+   "payload": "{\"story\":\"still here\",\"type\":\"decision\"}",
+   "header": "02037040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b3940000000400000009000646880d18f56000991ac8ddc3ef545676a7db024ba529e6594b208fb2b9540a183f1c8a5a55d410f9dfb13d77e0fcf09122e96dceb4f4a0dd745397ec0537dfc80063c7b6a6be0000",
+   "commitment": "10f9dfb13d77e0fcf09122e96dceb4f4a0dd745397ec0537dfc80063c7b6a6be",
+   "id": "64859f7c58bcac82a7394f3ce7858359c4d7b46019f16c1aa472570f1274542a",
+   "signature": "b6b0c1aa7551256b2e41ed677fe110fdef76e0a9418672dff8eb561c5f3827ebca6fef4de8a74969ff0c5776276d034035d8d27d7d36b3af6976857d341f2108"
+  },
+  {
+   "key": "invite",
+   "kind": "writer",
+   "seq": 0,
+   "height": 4,
+   "created_at": 1766400010000000,
+   "prev": 3,
+   "parents": [],
+   "behind": 0,
+   "blinder": "aeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeae",
+   "payload": "{\"how\":\"continues\",\"key\":\"ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c\"}",
+   "header": "02017040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d10000000000000004000646880d2096801e4338d21214cfa2eecf82b42a414e3ac120a163b18565f1acefc7865d996900f63e7792c1443768249f18a8ba5c06853616db8ee18655da9aabd1813a1933280000",
+   "commitment": "f63e7792c1443768249f18a8ba5c06853616db8ee18655da9aabd1813a193328",
+   "id": "7c10fa611ab1c8a40e0c3490b90cea9a2affe8efcb23c806d740172332e9af97",
+   "signature": "9378d6dd22c1412c406c0e97893b81c3e065077b796571a91b90ed039457dbdc3d170cf4c216c716554839ffdbfdc4a661cb6d75ce561d10b838e2b300415c04"
+  },
+  {
+   "key": "ana",
+   "kind": "note",
+   "seq": 8,
+   "height": 11,
+   "created_at": 1766400011000000,
+   "prev": 12,
+   "parents": [
+    9,
+    2
+   ],
+   "behind": 1,
+   "blinder": "afafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafaf",
+   "payload": "{\"entered\":\"moved\",\"project\":\"backend\",\"saved_at\":1766400003000000,\"story\":\"The deploy key is on the build box.\",\"subject\":\"deploy.key\",\"type\":\"decision\",\"written_by\":[[\"person\",\"cleo\"],[\"agent\",\"codex\"]]}",
+   "header": "02037040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c000000080000000b000646880d2fd8c06f450914c1ffeea189f9ff6aaab1d923d21526a7865baf9eca713981cb8bd90a03d6b39bae11d7a887def980761238031805241487d1d189c582cea39613a6760201d72745a548837dcb7af3bd744cc038e15e3328eb81095a343c6cf1d398568473f00a90e28c1f158111bf0f773e0840dd2fe60b1565cbbdefe1e7f091dd6cedac",
+   "commitment": "03d6b39bae11d7a887def980761238031805241487d1d189c582cea39613a676",
+   "id": "a4ee90aad91d8a6b0389b35bf40f8d70fae8a3c4a8cfb3cd97ab64d3242531af",
+   "signature": "996d133c5a536614ec00601431b0e79befab149f59a1c6acfecc26622f60e409bc43e7e62f59b513a1968d51075bf2e81a706adb9feb222ab92f0683eb5c780a"
+  },
+  {
+   "key": "ana",
+   "kind": "identity",
+   "seq": 9,
+   "height": 12,
+   "created_at": 1766400012000000,
+   "prev": 15,
+   "parents": [],
+   "behind": 0,
+   "blinder": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0",
+   "payload": "{\"chain\":[[\"person\",\"ana\"],[\"machine\",\"laptop-2\"]]}",
+   "header": "02067040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c000000090000000c000646880d3f1b00a4ee90aad91d8a6b0389b35bf40f8d70fae8a3c4a8cfb3cd97ab64d3242531afd6f4b9eac3d395d947dd35b6f8bf43c36f8b3dab6b8f8cba9d2fe740252816bc0000",
+   "commitment": "d6f4b9eac3d395d947dd35b6f8bf43c36f8b3dab6b8f8cba9d2fe740252816bc",
+   "id": "39fd4dfbda468b17551f1bb9c38e8445c2be43697a7e8c2c1b4e330613596db5",
+   "signature": "1731f9a247184e3055a4ea14b5742947f2ad3a43b5c882cc374afc28c789ce8e9af28c53c592e13aab0468613e943d10276a9575ec94817499443c988d89e90b"
+  }
+ ]
+}
