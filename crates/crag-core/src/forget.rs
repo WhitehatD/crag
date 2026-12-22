@@ -18,7 +18,12 @@
 //! call does it ([`is_owed`]).
 //!
 //! Notes stay unless they are asked for: somebody chose to keep them. One that is
-//! signed goes through [`record::delete`], like any other deletion.
+//! signed goes through [`record::delete`], like any other deletion. What ties a note
+//! that stays to its session and its folder is kept as hashes ([`keep_ties`]), so that
+//! it is still found when somebody asks for it later.
+//!
+//! A session goes with those its agent ran for it. Some agents run a subagent in a
+//! session of its own, and nobody knows that one by name ([`record_parent`]).
 
 use crate::keep::{self, Folder, Moment, Past, Rules, Said};
 use crate::observe::{passages, Seen as Kind};
@@ -27,7 +32,7 @@ use crate::record::{self, Deleted, Install};
 use crate::store::schema::has_table;
 use crate::store::{self, stamp};
 use anyhow::{bail, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -38,7 +43,8 @@ mod tests;
 /// What to erase.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum What {
-    /// The session with this id, and those that continue it or that it continues.
+    /// The session with this id, those that continue it or that it continues, and those
+    /// that worked for it or that it worked for.
     Session(String),
     Folder(Folder),
 }
@@ -77,6 +83,8 @@ pub struct Found {
     /// How many of them all were seen outside the folder.
     pub elsewhere: usize,
     pub notes: Vec<Note>,
+    /// Sessions that can have worked for this one, and of which that is not known.
+    pub beside: Vec<Seen>,
     observations: Vec<i64>,
     /// The sessions nothing is left of.
     whole: BTreeSet<String>,
@@ -109,50 +117,152 @@ pub struct Done {
 
 // --- Looking
 
-/// The sessions on record, the one that was used last first.
+/// The sessions on record, the one that was used last first. One that worked for
+/// another counts with that.
 pub fn sessions(conn: &Connection, limit: usize) -> Result<Vec<Seen>> {
     let mut stmt = conn.prepare(
         "WITH s AS (SELECT session_id, MIN(id) AS first, MAX(id) AS last, COUNT(*) AS n
-                      FROM observations WHERE session_id IS NOT NULL GROUP BY session_id)
-         SELECT s.session_id, z.harness, z.folder, a.seen_at, z.seen_at, s.n
-           FROM s JOIN observations a ON a.id = s.first JOIN observations z ON z.id = s.last
+                      FROM observations WHERE session_id IS NOT NULL GROUP BY session_id),
+              w AS (SELECT COALESCE((SELECT p.parent_id FROM session_parents p
+                                      WHERE p.session_id = s.session_id
+                                        AND p.parent_id IN (SELECT session_id FROM s)),
+                                    s.session_id) AS whose,
+                           MIN(first) AS first, MAX(last) AS last, SUM(n) AS n
+                      FROM s GROUP BY whose)
+         SELECT w.whose, z.harness, z.folder, a.seen_at, z.seen_at, w.n
+           FROM w JOIN observations a ON a.id = w.first JOIN observations z ON z.id = w.last
           ORDER BY z.seen_at DESC, z.id DESC LIMIT ?1",
     )?;
-    let rows = stmt.query_map([limit as i64], |r| {
-        Ok(Seen {
-            id: r.get(0)?,
-            agent: r.get(1)?,
-            folder: r.get(2)?,
-            first: r.get(3)?,
-            last: r.get(4)?,
-            count: r.get::<_, i64>(5)? as usize,
-        })
-    })?;
+    let rows = stmt.query_map([limit as i64], seen)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// How much the record has from a folder, which it can keep when crag is kept out
-/// from now on.
-pub fn held(conn: &Connection, crag_home: &Path, folder: &Folder) -> Result<usize> {
-    if !has_table(conn, "observations")? {
-        return Ok(0);
+fn seen(r: &rusqlite::Row) -> rusqlite::Result<Seen> {
+    Ok(Seen {
+        id: r.get(0)?,
+        agent: r.get(1)?,
+        folder: r.get(2)?,
+        first: r.get(3)?,
+        last: r.get(4)?,
+        count: r.get::<_, i64>(5)? as usize,
+    })
+}
+
+/// What the record has from a folder, which it can keep when crag is kept out from now
+/// on: how many things sessions did there, and the notes that were saved there.
+pub fn held(conn: &Connection, crag_home: &Path, folder: &Folder) -> Result<(usize, Vec<Note>)> {
+    if !has_table(conn, "observations")? || !has_table(conn, "note_ties")? {
+        return Ok((0, Vec::new()));
     }
     let rules = Rules::only(folder, crag_home);
     let within = Within::of(&rules);
     let mut stmt = conn.prepare("SELECT folder, COUNT(*) FROM observations GROUP BY folder")?;
-    let mut held = 0;
+    let mut count = 0;
+    let mut found = Found::default();
+    // A session that began there is one of the folder.
+    let mut began = conn.prepare(
+        "SELECT DISTINCT session_id FROM observations o
+          WHERE folder = ?1 AND session_id IS NOT NULL AND NOT EXISTS
+                (SELECT 1 FROM observations b WHERE b.session_id = o.session_id AND b.id < o.id
+                                                AND b.folder != ?1)",
+    )?;
     for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
-        let (place, count): (String, i64) = row?;
+        let (place, here): (String, i64) = row?;
         if within.has(&place) {
-            held += count as usize;
+            count += here as usize;
+            for session in began.query_map([&place], |r| r.get(0))? {
+                found.whole.insert(session?);
+            }
         }
     }
-    Ok(held)
+    found.projects = projects(conn, &within)?;
+    let notes = notes(conn, &What::Folder(folder.clone()), crag_home, &found)?;
+    Ok((count, notes))
+}
+
+// --- Sessions that belong together
+
+/// Writes down that `session` works for `parent`: a subagent in a session of its own.
+pub fn record_parent(conn: &Connection, session: &str, parent: &str) -> Result<()> {
+    if session != parent {
+        let sql = "INSERT OR IGNORE INTO session_parents (session_id, parent_id) VALUES (?1, ?2)";
+        conn.prepare_cached(sql)?.execute([session, parent])?;
+    }
+    Ok(())
+}
+
+/// Every session that goes with `id`: those of one conversation, and those that worked
+/// for them or that they worked for. `id` comes first.
+fn together(conn: &Connection, id: &str) -> Result<Vec<String>> {
+    let mut ids = vec![id.to_string()];
+    let mut stmt = conn.prepare(
+        "SELECT session_id FROM session_parents WHERE parent_id = ?1
+         UNION SELECT parent_id FROM session_parents WHERE session_id = ?1",
+    )?;
+    let mut next = 0;
+    while let Some(id) = ids.get(next).cloned() {
+        let known = stmt.query_map([&id], |r| r.get(0))?;
+        let mut linked = known.collect::<rusqlite::Result<Vec<String>>>()?;
+        linked.extend(conversation(conn, &id)?);
+        for id in linked {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        next += 1;
+    }
+    Ok(ids)
+}
+
+/// The sessions on record, each with those that worked for it, by the name of the one
+/// they worked for.
+fn families(conn: &Connection) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut stmt = conn.prepare("SELECT session_id, parent_id FROM session_parents")?;
+    let parents = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let parents = parents.collect::<rusqlite::Result<BTreeMap<String, String>>>()?;
+    let sql = "SELECT DISTINCT session_id FROM observations WHERE session_id IS NOT NULL";
+    let mut all: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for id in strings(conn, sql)? {
+        let head = parents.get(&id).unwrap_or(&id).clone();
+        all.entry(head).or_default().push(id);
+    }
+    Ok(all)
+}
+
+/// Sessions that can have worked for one of `ids`, seen before crag was told which do:
+/// of the same agent, in the same folder, in the same time, and with nothing typed in
+/// them.
+fn beside(conn: &Connection, ids: &[String]) -> Result<Vec<Seen>> {
+    let mut stmt = conn.prepare(
+        "WITH me AS (SELECT harness, folder, MIN(id) AS first, MAX(id) AS last
+                       FROM observations WHERE session_id = ?1 GROUP BY harness, folder)
+         SELECT o.session_id, o.harness, o.folder, MIN(o.seen_at), MAX(o.seen_at), COUNT(*)
+           FROM me JOIN observations o ON o.folder = me.folder AND o.harness = me.harness
+                                      AND o.id BETWEEN me.first AND me.last
+          WHERE o.session_id IS NOT NULL AND o.session_id != ?1
+            AND NOT EXISTS (SELECT 1 FROM session_parents p WHERE p.session_id = o.session_id)
+            AND NOT EXISTS (SELECT 1 FROM observations a WHERE a.session_id = o.session_id
+                                AND (a.seen != 'tool' OR a.id NOT BETWEEN me.first AND me.last))
+          GROUP BY o.session_id",
+    )?;
+    let mut found: Vec<Seen> = Vec::new();
+    for id in ids {
+        for one in stmt.query_map([id], seen)? {
+            let one = one?;
+            let is_known = one.id.as_ref().is_none_or(|id| ids.contains(id))
+                || found.iter().any(|f| f.id == one.id);
+            if !is_known {
+                found.push(one);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The tables that say in which session something happened, and how they call it.
 /// Every row of a session that is erased goes from all of them.
-const BY_SESSION: [(&str, &str); 9] = [
+const BY_SESSION: [(&str, &str); 10] = [
+    ("session_parents", "session_id"),
     ("tool_calls", "session_id"),
     ("working_set", "session_id"),
     ("session_meta", "session_uuid"),
@@ -193,8 +303,79 @@ pub fn session_named(conn: &Connection, word: &str) -> Result<String> {
         (Some(first), Some(second)) => {
             bail!("more than one session begins with {word:?}: {first}, {second}. Give more of it")
         }
+        // It was erased, and notes that were saved in it stayed.
+        _ if !word.is_empty() && !tied(conn, &session_tie(word))?.is_empty() => Ok(word.into()),
         _ => bail!("there is no session {word:?} on record"),
     }
+}
+
+// --- What ties a note to what was erased
+
+/// How much of a session's number is shown to a person. It is enough to name it by.
+pub fn short(id: &str) -> &str {
+    id.char_indices().nth(8).map_or(id, |(at, _)| &id[..at])
+}
+
+fn session_tie(id: &str) -> String {
+    crate::identity::sha256_hex(format!("session {id}").as_bytes())
+}
+
+/// `folder` is a [`keep::key`].
+fn folder_tie(folder: &str) -> String {
+    crate::identity::sha256_hex(format!("folder {folder}").as_bytes())
+}
+
+/// The ties of a note to the folder it was saved in: that one and every folder above.
+fn folder_ties(folder: &str) -> Vec<String> {
+    let mut ties = Vec::new();
+    let key = keep::key(folder);
+    let mut here = Some(key.as_str());
+    while let Some(folder) = here {
+        ties.push(folder_tie(folder));
+        here = folder.rsplit_once('/').map(|(above, _)| above);
+    }
+    ties
+}
+
+fn tied(conn: &Connection, tie: &str) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached("SELECT note_id FROM note_ties WHERE tie = ?1")?;
+    let notes = stmt.query_map([tie], |r| r.get(0))?;
+    Ok(notes.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Keeps what the notes of `found` are found by, before the rows that say it go. Only
+/// as hashes: the ledger does not say any more what was erased.
+fn keep_ties(conn: &Connection, what: &What, found: &Found) -> Result<()> {
+    let mut sessions_of = conn.prepare(
+        "SELECT session_id FROM note_edits WHERE note_id = ?1
+         UNION SELECT session_id FROM note_origin WHERE note_id = ?1 AND session_id IS NOT NULL",
+    )?;
+    let mut folders_of = conn.prepare(
+        "SELECT DISTINCT folder FROM save_attempts WHERE note_id = ?1 AND folder IS NOT NULL",
+    )?;
+    let mut keep =
+        conn.prepare("INSERT OR IGNORE INTO note_ties (note_id, tie) VALUES (?1, ?2)")?;
+    for note in &found.notes {
+        let sessions = sessions_of.query_map([note.id], |r| r.get(0))?;
+        let mut sessions = sessions.collect::<rusqlite::Result<Vec<String>>>()?;
+        let folders = folders_of.query_map([note.id], |r| r.get(0))?;
+        let mut folders = folders.collect::<rusqlite::Result<Vec<String>>>()?;
+        match what {
+            What::Session(id) => {
+                sessions.push(id.clone());
+                folders.extend(found.stays.keys().cloned());
+            }
+            What::Folder(folder) => folders.extend(folder.names().map(String::from)),
+        }
+        let of_sessions = sessions
+            .iter()
+            .flat_map(|id| [session_tie(id), session_tie(short(id))]);
+        let of_folders = folders.iter().flat_map(|folder| folder_ties(folder));
+        for tie in of_sessions.chain(of_folders) {
+            keep.execute(params![note.id, tie])?;
+        }
+    }
+    Ok(())
 }
 
 /// One row of the record.
@@ -206,14 +387,29 @@ struct Row {
     subject: String,
     text: String,
     at: String,
+    session: Option<String>,
 }
 
-fn rows(conn: &Connection, session: Option<&str>, mut each: impl FnMut(Row)) -> Result<()> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, folder, harness, seen, COALESCE(subject, ''), text, seen_at
-           FROM observations WHERE session_id IS ?1 ORDER BY id",
-    )?;
-    let mut rows = stmt.query([session])?;
+/// Goes through the rows of some sessions after number `after`, in the order they were
+/// seen, or through those without a session.
+fn rows(
+    conn: &Connection,
+    sessions: &[String],
+    after: i64,
+    mut each: impl FnMut(Row),
+) -> Result<()> {
+    let marks: Vec<String> = (2..sessions.len() + 2).map(|n| format!("?{n}")).collect();
+    let which = match sessions.is_empty() {
+        true => "session_id IS NULL".into(),
+        false => format!("session_id IN ({})", marks.join(", ")),
+    };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT id, folder, harness, seen, COALESCE(subject, ''), text, seen_at, session_id
+           FROM observations WHERE {which} AND id > ?1 ORDER BY id"
+    ))?;
+    let given = std::iter::once(rusqlite::types::Value::from(after));
+    let given = given.chain(sessions.iter().cloned().map(rusqlite::types::Value::from));
+    let mut rows = stmt.query(rusqlite::params_from_iter(given))?;
     while let Some(r) = rows.next()? {
         each(Row {
             id: r.get(0)?,
@@ -223,6 +419,7 @@ fn rows(conn: &Connection, session: Option<&str>, mut each: impl FnMut(Row)) -> 
             subject: r.get(4)?,
             text: r.get(5)?,
             at: r.get(6)?,
+            session: r.get(7)?,
         });
     }
     Ok(())
@@ -236,7 +433,7 @@ fn strings(conn: &Connection, sql: &str) -> Result<Vec<String>> {
 
 /// The strings in the arguments of a call that were recorded as JSON. Else the
 /// record has a command or a path.
-fn arguments(subject: &str) -> Option<Vec<String>> {
+pub(crate) fn arguments(subject: &str) -> Option<Vec<String>> {
     fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
         match v {
             serde_json::Value::String(s) => out.push(s.clone()),
@@ -287,14 +484,18 @@ impl<'r> Within<'r> {
         self.past.may_alone(&m).is_err()
     }
 
-    /// Whether a row goes, by itself or by what came before it in its session.
-    fn takes(&mut self, session: Option<&str>, row: &Row) -> bool {
+    /// Whether a row goes, by itself or by what came before it in its session or in one
+    /// of the same `family`.
+    fn takes(&mut self, family: Option<&str>, row: &Row) -> bool {
         let places = [PathBuf::from(&row.folder)];
         let values = arguments(&row.subject);
+        let is_prompt = row.kind == Kind::Message.as_str();
+        let is_notice = is_prompt && keep::is_notice(&row.text);
         let m = Moment {
-            session,
+            session: family,
             places: &places,
-            typed: row.kind == Kind::Message.as_str(),
+            typed: is_prompt && !is_notice,
+            relayed: is_notice,
             said: Said {
                 command: if values.is_some() { "" } else { &row.subject },
                 values: values.as_deref().unwrap_or_default(),
@@ -311,30 +512,21 @@ pub fn look(conn: &Connection, crag_home: &Path, what: &What) -> Result<Found> {
     let mut found = Found::default();
     match what {
         What::Session(id) => {
-            let ids = conversation(conn, id)?;
-            for id in &ids {
-                take(conn, &mut found, Some(id), |_| true, |_| false)?;
-            }
+            let ids = together(conn, id)?;
+            take(conn, &mut found, &ids, |_| true, |_| false)?;
+            found.beside = beside(conn, &ids)?;
             found.whole.extend(ids);
         }
         What::Folder(folder) => {
             let rules = Rules::only(folder, crag_home);
             let mut within = Within::of(&rules);
             let here = Within::of(&rules);
-            let sql = "SELECT DISTINCT session_id FROM observations WHERE session_id IS NOT NULL";
-            let mut sessions: Vec<Option<String>> =
-                strings(conn, sql)?.into_iter().map(Some).collect();
-            sessions.push(None);
-            for id in &sessions {
-                let id = id.as_deref();
-                take(
-                    conn,
-                    &mut found,
-                    id,
-                    |row| within.takes(id, row),
-                    |f| !here.has(f),
-                )?;
+            for (head, ids) in &families(conn)? {
+                let goes = |row: &Row| within.takes(Some(head), row);
+                take(conn, &mut found, ids, goes, |f| !here.has(f))?;
             }
+            let goes = |row: &Row| within.takes(None, row);
+            take(conn, &mut found, &[], goes, |f| !here.has(f))?;
             // Sessions of which only the beginning is known.
             let mut stmt = conn.prepare(
                 "SELECT session_uuid, cwd FROM session_meta m WHERE cwd IS NOT NULL AND NOT EXISTS
@@ -354,20 +546,23 @@ pub fn look(conn: &Connection, crag_home: &Path, what: &What) -> Result<Found> {
     Ok(found)
 }
 
-/// Adds the rows of one session that go.
+/// Adds the rows that go of some sessions that belong together, or of what came without
+/// a session.
 fn take(
     conn: &Connection,
     found: &mut Found,
-    session: Option<&str>,
+    sessions: &[String],
     mut goes: impl FnMut(&Row) -> bool,
     is_elsewhere: impl Fn(&str) -> bool,
 ) -> Result<()> {
-    let mut stays = false;
+    let mut stays: BTreeSet<String> = BTreeSet::new();
     let mut seen: BTreeMap<String, Seen> = BTreeMap::new();
     let mut elsewhere: BTreeMap<String, bool> = BTreeMap::new();
-    rows(conn, session, |row| {
+    rows(conn, sessions, 0, |row| {
+        // What came without a session is told apart by its folder.
+        let whose = row.session.clone().unwrap_or_else(|| row.folder.clone());
         if !goes(&row) {
-            stays = true;
+            stays.insert(whose);
             return;
         }
         match row.kind.as_str() {
@@ -384,13 +579,11 @@ fn take(
             let (from, to) = found.stays.entry(row.folder.clone()).or_insert((at, at));
             (*from, *to) = ((*from).min(at), (*to).max(at));
         }
-        // What came without a session is told apart by its folder.
-        let whose = session.unwrap_or(&row.folder).to_string();
         if row.kind != Kind::Tool.as_str() {
             found.spoke.insert(whose.clone());
         }
         let one = seen.entry(whose).or_insert_with(|| Seen {
-            id: session.map(String::from),
+            id: row.session.clone(),
             agent: row.agent.clone(),
             folder: String::new(),
             first: row.at.clone(),
@@ -401,9 +594,8 @@ fn take(
         one.last = row.at;
         one.count += 1;
     })?;
-    if let (Some(id), false, false) = (session, stays, seen.is_empty()) {
-        found.whole.insert(id.into());
-    }
+    let whole = seen.values().filter_map(|one| one.id.clone());
+    found.whole.extend(whole.filter(|id| !stays.contains(id)));
     found.touched.extend(seen.keys().cloned());
     found.sessions.extend(seen.into_values());
     Ok(())
@@ -453,6 +645,20 @@ fn notes(conn: &Connection, what: &What, crag_home: &Path, found: &Found) -> Res
     for project in &found.projects {
         add("SELECT id FROM insights WHERE project = ?1", project)?;
     }
+    // Those that stayed when their session or their folder was erased before.
+    let ties: Vec<String> = match what {
+        What::Session(id) => {
+            let ids = found.whole.iter().chain([id]);
+            ids.map(|id| session_tie(id)).collect()
+        }
+        What::Folder(folder) => {
+            let names = folder.names();
+            names.map(|name| folder_tie(&keep::key(name))).collect()
+        }
+    };
+    for tie in ties {
+        add("SELECT note_id FROM note_ties WHERE tie = ?1", &tie)?;
+    }
     if let What::Folder(folder) = what {
         let rules = Rules::only(folder, crag_home);
         let within = Within::of(&rules);
@@ -466,6 +672,12 @@ fn notes(conn: &Connection, what: &What, crag_home: &Path, found: &Found) -> Res
             }
         }
     }
+    described(conn, ids)
+}
+
+/// What a person is shown of these notes, without those that somebody else wrote and
+/// those that were deleted.
+fn described(conn: &Connection, ids: BTreeSet<i64>) -> Result<Vec<Note>> {
     // The key of an entry this ledger wrote is one of its own.
     let mut stmt = conn.prepare(
         "SELECT i.headline, i.content, c.name, c.shared FROM insights i
@@ -500,7 +712,8 @@ fn notes(conn: &Connection, what: &What, crag_home: &Path, found: &Found) -> Res
 /// Before anything goes it is written down that it was forgotten
 /// ([`keep::change`]). A session records nothing more from then on, also while its
 /// agent is open, and what a hook is just writing down is either refused or erased
-/// here. No import brings any of it back.
+/// here. No import brings any of it back. Which sessions those are is asked once more
+/// when nobody else can write: one can have come to it meanwhile.
 pub fn forget(
     conn: &Connection,
     install: &Install,
@@ -510,7 +723,7 @@ pub fn forget(
 ) -> Result<Done> {
     match what {
         What::Session(id) => {
-            let ids = conversation(conn, id)?;
+            let ids = together(conn, id)?;
             keep::change(crag_home, |kept| kept.forget_sessions(&ids))?;
         }
         What::Folder(folder) => {
@@ -527,10 +740,25 @@ pub fn forget(
     let mut done = Done::default();
     let change = record::begin(conn)?;
     let found = look(&change, crag_home, what)?;
+    match what {
+        What::Session(_) => {
+            let rules = keep::load(crag_home);
+            if found.whole.iter().any(|id| !rules.forgot(id)) {
+                let ids: Vec<String> = found.whole.iter().cloned().collect();
+                keep::change(crag_home, |kept| kept.forget_sessions(&ids))?;
+            }
+        }
+        // They still know what is erased here.
+        What::Folder(folder) => leave_alone(&change, crag_home, folder, false)?,
+    }
+    if !with_notes {
+        keep_ties(&change, what, &found)?;
+    }
     erase(&change, crag_home, what, &found)?;
     if with_notes {
         for note in &found.notes {
             let deleted = record::delete(&change, install, note.id)?;
+            change.execute("DELETE FROM note_ties WHERE note_id = ?1", [note.id])?;
             done.notes.push((note.id, deleted));
         }
     }
@@ -539,6 +767,190 @@ pub fn forget(
     conn.execute_batch("PRAGMA temp_store = DEFAULT")?;
     done.left = finish(conn)?;
     Ok(done)
+}
+
+/// Erases the words of notes by their numbers, and gets them out of the files.
+pub fn forget_notes(conn: &Connection, install: &Install, ids: &[i64]) -> Result<Done> {
+    let mut done = Done::default();
+    let change = record::begin(conn)?;
+    for id in ids {
+        let deleted = record::delete(&change, install, *id)?;
+        change.execute("DELETE FROM note_ties WHERE note_id = ?1", [id])?;
+        done.notes.push((*id, deleted));
+    }
+    owe(&change)?;
+    change.commit()?;
+    done.left = finish(conn)?;
+    Ok(done)
+}
+
+/// The notes with these numbers, as [`Found::notes`] has them. An error for a number
+/// that no note saved on this computer has.
+pub fn notes_numbered(conn: &Connection, ids: &[i64]) -> Result<Vec<Note>> {
+    let found = described(conn, ids.iter().copied().collect())?;
+    for id in ids {
+        if !found.iter().any(|note| note.id == *id) {
+            bail!("there is no note #{id} that was saved on this computer");
+        }
+    }
+    Ok(found)
+}
+
+/// How long after the last thing that was seen of it a turn can still go on, in
+/// seconds.
+const A_TURN_LASTS: u64 = 3 * 86_400;
+
+/// Leaves the sessions alone that know something of a folder and can still be open: one
+/// that was used in it for good, and one whose last turn went into it until something is
+/// typed again. It is for a rule that is made now: no hook refused anything in them yet.
+/// `is_kept_out` says whether the folder can be let in again, or was forgotten.
+pub fn leave_alone(
+    conn: &Connection,
+    crag_home: &Path,
+    folder: &Folder,
+    is_kept_out: bool,
+) -> Result<()> {
+    if !has_table(conn, "observations")? || !has_table(conn, "session_parents")? {
+        return Ok(());
+    }
+    let rules = Rules::only(folder, crag_home);
+    let mut within = Within::of(&rules);
+    let mut held: BTreeMap<String, keep::Held> = BTreeMap::new();
+
+    let mut there = conn.prepare(
+        "SELECT DISTINCT session_id FROM observations
+          WHERE folder = ?1 AND seen = 'message' AND session_id IS NOT NULL",
+    )?;
+    for place in strings(conn, "SELECT DISTINCT folder FROM observations")? {
+        if within.has(&place) {
+            for id in there.query_map([place], |r| r.get(0))? {
+                held.insert(id?, keep::USED_THERE);
+            }
+        }
+    }
+
+    let since = stamp::utc_iso_seconds_ago(A_TURN_LASTS);
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT session_id FROM observations
+          WHERE seen_at >= ?1 AND session_id IS NOT NULL",
+    )?;
+    let recent = stmt.query_map([since], |r| r.get(0))?;
+    let recent = recent.collect::<rusqlite::Result<BTreeSet<String>>>()?;
+    for (head, ids) in &families(conn)? {
+        if !ids.iter().any(|id| recent.contains(id)) {
+            continue;
+        }
+        let mut last = 0;
+        for id in ids {
+            let sql = "SELECT COALESCE(MAX(id), 0) FROM observations
+                        WHERE session_id = ?1 AND seen = 'message'";
+            last = last.max(conn.query_row(sql, [id], |r| r.get(0))?);
+        }
+        // From what was typed last on.
+        rows(conn, ids, last - 1, |row| {
+            within.takes(Some(head), &row);
+        })?;
+        let now = within.past.held(head);
+        if now.is_quiet() {
+            for id in ids.iter().chain([head]) {
+                held.entry(id.clone()).or_insert(now);
+            }
+        }
+    }
+    let held = held.iter().map(|(id, held)| (id.as_str(), *held));
+    keep::leave_alone(crag_home, is_kept_out.then_some(folder), held);
+    Ok(())
+}
+
+/// Works out anew whose words stay on this computer for now: those of the notes that
+/// were saved in a folder crag is kept out of, as long as the server of their core does
+/// not have them. The entry of such a note is sent all the same, without its words,
+/// since later entries name it. The words follow once crag is let into the folder again.
+/// Returns how many those are.
+pub fn hold_back(conn: &Connection, rules: &Rules) -> Result<usize> {
+    let kept = rules.kept().map_err(|why| {
+        anyhow::anyhow!("crag cannot read what it has to keep back: privacy.toml: {why}")
+    })?;
+    let mut held: BTreeSet<i64> = BTreeSet::new();
+    let mut stmt = conn.prepare(
+        "SELECT o.entry FROM note_origin o JOIN record_entries e ON e.n = o.entry
+          WHERE e.payload IS NOT NULL AND e.on_server IN (0, 2)
+            AND o.note_id IN (SELECT note_id FROM save_attempts WHERE folder = ?1
+                              UNION SELECT note_id FROM note_ties WHERE tie = ?2)",
+    )?;
+    let folders = "SELECT DISTINCT folder FROM save_attempts
+                    WHERE folder IS NOT NULL AND note_id IS NOT NULL";
+    let mut places = strings(conn, folders)?;
+    places.retain(|place| rules.keeps_out_of(Path::new(place)).is_some());
+    places.extend(
+        kept.folders()
+            .iter()
+            .flat_map(Folder::names)
+            .map(String::from),
+    );
+    for place in places {
+        let given = params![place, folder_tie(&keep::key(&place))];
+        for entry in stmt.query_map(given, |r| r.get(0))? {
+            held.insert(entry?);
+        }
+    }
+    let mut stmt = conn.prepare("SELECT entry FROM words_held")?;
+    let before = stmt.query_map([], |r| r.get(0))?;
+    if before.collect::<rusqlite::Result<BTreeSet<i64>>>()? == held {
+        return Ok(held.len());
+    }
+    store::together(conn, |conn| {
+        conn.execute("DELETE FROM words_held", [])?;
+        for entry in &held {
+            conn.execute("INSERT INTO words_held (entry) VALUES (?1)", [entry])?;
+        }
+        Ok(held.len())
+    })
+}
+
+/// What a hook knows of a note that its agent just saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Saved {
+    Number(i64),
+    /// What it was called, from a hook that is not told what the save answered.
+    Named {
+        headline: String,
+        subject: String,
+    },
+}
+
+/// How long after it was saved a note can be taken back, in seconds.
+const JUST_NOW: u64 = 600;
+
+/// Erases a note that was saved just now in a session crag leaves alone. The save
+/// itself could not be refused: it comes through a bridge that is not told its session.
+/// The hook that runs after it knows. Returns the number of the note, or `None` when
+/// this ledger saved no such note in the last ten minutes.
+pub fn take_back(conn: &Connection, install: &Install, saved: &Saved) -> Result<Option<i64>> {
+    let since = stamp::utc_iso_seconds_ago(JUST_NOW);
+    let sql = "SELECT id FROM insights WHERE origin = 'ledger' AND status IS NOT 'deleted'
+                  AND created_at >= ?1";
+    let id: Option<i64> = match saved {
+        Saved::Number(id) => {
+            let sql = format!("{sql} AND id = ?2");
+            conn.query_row(&sql, params![since, id], |r| r.get(0))
+        }
+        Saved::Named { headline, subject } => {
+            let subject = crate::subject::normalise(subject).unwrap_or_else(|_| subject.clone());
+            let sql = format!("{sql} AND headline = ?2 AND subject = ?3 ORDER BY id DESC LIMIT 1");
+            conn.query_row(&sql, params![since, headline.trim(), subject], |r| r.get(0))
+        }
+    }
+    .optional()?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let change = record::begin(conn)?;
+    record::delete(&change, install, id)?;
+    change.execute("DELETE FROM save_attempts WHERE note_id = ?1", [id])?;
+    change.execute("DELETE FROM note_edits WHERE note_id = ?1", [id])?;
+    change.commit()?;
+    Ok(Some(id))
 }
 
 fn erase(conn: &Connection, crag_home: &Path, what: &What, found: &Found) -> Result<()> {
@@ -571,6 +983,7 @@ fn erase(conn: &Connection, crag_home: &Path, what: &What, found: &Found) -> Res
         }
         for sql in [
             "UPDATE session_meta SET continues = NULL WHERE continues = ?1",
+            "DELETE FROM session_parents WHERE parent_id = ?1",
             "UPDATE note_origin SET session_id = NULL WHERE session_id = ?1",
             "UPDATE harness_sightings SET last_session = NULL, last_cwd = NULL
               WHERE last_session = ?1",

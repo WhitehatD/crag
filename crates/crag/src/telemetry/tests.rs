@@ -558,6 +558,17 @@ fn init_asks_once_and_keeps_every_answer() {
     let on = "on, one report a day at most, under a random number";
     assert_eq!(told(Answer::Yes), on);
     assert_eq!(person("no\n"), (on.into(), false), "a yes is kept as well");
+    let paused = |on: bool| {
+        let change = |kept: &mut crag_core::keep::Kept| match on {
+            true => kept.begin_pause(0, None),
+            false => drop(kept.end_pause(1)),
+        };
+        crag_core::keep::change(&here.crag_home(), change).unwrap();
+    };
+    paused(true);
+    assert_eq!(line(&here), "on, but nothing is sent in the pause");
+    paused(false);
+    assert_eq!(line(&here), on);
     assert_eq!(told(Answer::No), "off, nothing is sent");
 
     // Linked to an account, a no still holds and a yes is asked for again.

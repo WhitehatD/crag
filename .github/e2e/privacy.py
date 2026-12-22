@@ -12,16 +12,23 @@ is open all along talks to it through MCP. Then:
   - a folder is forgotten
   - crag is removed, with an agent still open and the daemon still running
 
+And on computers of their own, the ways around a rule that are easy to miss: what git
+shows of a folder, patterns, links and names with a space, an agent that saves a note
+itself, a subagent, a task in the background, a turn that is running when the rule is
+made, notes that stay, rules that are lost, and hooks that come while the ledger is held.
+
 A made-up word is said in everything that must leave no trace, and another one in
 everything that must stay.
 
-    python privacy.py <crag>
+    python privacy.py <crag> [name of a part]...
 
-Standard library only. Takes about a minute.
+Standard library only. Takes about two minutes. OpenCode's plugin is run when there is a
+`node`.
 """
 
 import json
 import os
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -137,6 +144,9 @@ class Computer:
                               capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
         return done.returncode, done.stdout + done.stderr
 
+    def status(self):
+        return self.run("status", "--url", self.url)[1]
+
     def hook(self, agent, moment, body, folder):
         env = {**self.env, "DEVIN_PROJECT_DIR": folder} if agent == "devin" else self.env
         done = subprocess.run(
@@ -225,7 +235,277 @@ def is_quiet(c, what, folder, agents=AGENTS, session="quiet"):
     return said
 
 
-def main(crag):
+class Folders(Computer):
+    """A computer with some folders, and Claude Code in one of them."""
+
+    def __init__(self, crag, name, *folders):
+        self.root = Path(tempfile.mkdtemp(prefix=f"crag-{name}-")).resolve()
+        super().__init__(crag, self.root)
+        for folder in folders:
+            (self.root / folder).mkdir(parents=True)
+        self.start()
+
+    def at(self, folder):
+        return str(self.root / folder).replace("\\", "/")
+
+    def claude(self, moment, session, folder, **more):
+        return self.hook("claude-code", moment, {"session_id": session, "cwd": self.at(folder), **more}, "")
+
+    def typed(self, session, folder, text="go on"):
+        return self.claude("prompt", session, folder, prompt=text)
+
+    def ran(self, session, folder, command, output=None, tool="Bash"):
+        """Runs the command, unless its output is given, and tells crag of it."""
+        if output is None:
+            output = subprocess.run(command, shell=True, cwd=self.root / folder, capture_output=True, text=True).stdout
+        self.claude("post-tool", session, folder, tool_name=tool, tool_input={"command": command},
+                    tool_response={"stdout": output})
+        return output
+
+    def answers(self, session, folder, text=SECRET):
+        return self.claude("reply", session, folder, last_assistant_message=f"It is {text}.")
+
+    def leaves_nothing(self, what, word=SECRET):
+        found = self.files_with(word)
+        check(what, not found, found)
+
+    def keeps_out(self, folder):
+        code, said = self.run("keep-out", "add", self.at(folder))
+        check(f"{folder} is kept out", code == 0, said)
+
+    def status_of(self, note):
+        with sqlite3.connect(self.db, timeout=30) as db:
+            row = db.execute("SELECT status FROM insights WHERE id = ?", (note,)).fetchone()
+            return row and row[0]
+
+
+def what_git_shows(crag):
+    c = Folders(crag, "git", "app/private", "app/src", "site/private/.crag", "site/src")
+    (c.root / "site" / "private" / ".crag" / "keep-out").write_text("")
+    for top in ("app", "site"):
+        git("init", "-q", at=c.root / top)
+        (c.root / top / "private" / "key.txt").write_text("nothing yet\n")
+        git("add", ".", at=c.root / top)
+        git("commit", "-q", "-m", "first", at=c.root / top)
+    before = "diff --git a/private/key.txt b/private/key.txt"
+    (c.root / "app" / "private" / "key.txt").write_text(f"the key is {SECRET}\n")
+    c.typed("old", "app/src")
+    check("git shows the folder by another name", before in c.ran("old", "app/src", "git diff"))
+    c.answers("old", "app/src")
+    check("which is on record", len(c.files_with(SECRET)) > 0)
+    code, said = c.run("forget", "folder", c.at("app/private"), "--yes")
+    check("forgetting the folder finds what git showed of it", code == 0 and "Erased." in said, said)
+    c.leaves_nothing("and it is gone")
+    c.keeps_out("app/private")
+    for top in ("app", "site"):
+        (c.root / top / "private" / "key.txt").write_text(f"the key is {SECRET}\n")
+        for n, command in enumerate(("git diff", "git diff --no-prefix", "git -C .. diff", "git show HEAD~0:private/key.txt")):
+            if command.endswith("key.txt"):
+                git("commit", "-qam", "second", at=c.root / top)
+            c.typed(f"{top}-{n}", f"{top}/src")
+            check(f"{command} shows it", SECRET in c.ran(f"{top}-{n}", f"{top}/src", command))
+            c.answers(f"{top}-{n}", f"{top}/src")
+        c.leaves_nothing(f"{top}: what git shows of a folder that is left alone leaves no trace")
+    c.stop()
+
+
+def other_names(crag):
+    many = [f"code/a{n:03}" for n in range(230)]
+    c = Folders(crag, "names", "work", "clients/acme", "clients/big acme", "code/zz-site/.crag",
+                "code/My Site/.crag", *many)
+    for site in ("zz-site", "My Site"):
+        (c.root / "code" / site / ".crag" / "keep-out").write_text("")
+    link(c.root / "clients" / "acme", c.root / "work" / "shortcut")
+    c.keeps_out("clients/acme")
+    c.keeps_out("clients/big acme")
+    lines = "".join(f"a{n:03}/x.txt:1:token\n" for n in range(230))
+    spaced = c.at("clients/big acme").replace(" ", "%20")
+    for n, (folder, command, prints) in enumerate((
+            ("work", "cat shortcut/*.txt", SECRET),
+            ("work", "grep -Rn key .", f"./shortcut/key.txt:1:{SECRET}"),
+            ("work", "cat ../clients/{beta,acme}/x.txt", SECRET),
+            ("work", "cat ../clients/[a]cme/x.txt", SECRET),
+            ("work", "cat ../clients/big\\ acme/x.txt", SECRET),
+            ("work", f"fetch file://{'/' if os.name == 'nt' else ''}{spaced}/x.txt", SECRET),
+            ("code", "cat zz*/x.txt", SECRET),
+            ("code", "cat zz-site/*.txt", SECRET),
+            ("code", "grep -rn token .", f"{lines}zz-site/x.txt:1:{SECRET}"),
+            ("code", "cat 'My Site'/x.txt", SECRET),
+            ("work", "grep -rn token ..", f"../code/My Site/x.txt:1:{SECRET}"))):
+        c.typed(f"n{n}", folder)
+        c.ran(f"n{n}", folder, command, prints)
+        check(f"left alone: {command}", c.seen(f"n{n}") == 1, c.seen(f"n{n}"))
+    c.leaves_nothing("and no word of it is anywhere")
+    if os.name == "nt":
+        body = {"conversation_id": "drive", "workspace_roots": ["/" + c.at("clients/acme")], "prompt": SECRET}
+        c.hook("cursor", "prompt", body, "")
+        c.leaves_nothing("left alone: a drive with a slash before it, as Cursor names it")
+    # A folder that is moved stays the folder it was, where the disk can tell.
+    if "id = " in (c.own / "privacy.toml").read_text():
+        shutil.move(c.root / "clients" / "acme", c.root / "code" / "old-acme")
+        c.typed("moved", "code/old-acme", SECRET)
+        c.typed("to-moved", "work")
+        c.ran("to-moved", "work", "cat ../code/old-acme/x.txt", SECRET)
+        check("left alone: the folder where it was moved to", c.seen("moved") == 0 and c.seen("to-moved") == 1)
+    else:
+        print("skip a folder that is moved: this disk does not say when it was made")
+    c.typed("control", "code")
+    c.ran("control", "code", "grep -rn token .", f"{lines}{KEPT}")
+    check("a long search elsewhere is recorded", len(c.files_with(KEPT)) > 0)
+    c.stop()
+
+
+def an_agent_saves(crag):
+    c = Folders(crag, "saves", "work", "acme")
+    c.keeps_out("acme")
+    agent = Agent(c, c.root / "work")
+
+    def saves(session, word):
+        """What an agent does that is not told to stop: save, with the hooks around it."""
+        call = {"tool_name": "mcp__crag__save", "tool_input": {"headline": f"the {word}"}}
+        before = c.claude("pre-tool", session, "work", **call)
+        refused, text = agent.save(word)
+        check("the bridge cannot tell whose call it is", not refused, text)
+        after = c.claude("post-tool", session, "work", **call, tool_response=[{"type": "text", "text": text}])
+        note = int(text.split("#")[1].split()[0])
+        return "deny" in before, after, c.status_of(note)
+    c.typed("fine", "work")
+    check("a session like any other saves", saves("fine", KEPT) == (False, "", "active"))
+    c.typed("read", "work")
+    c.ran("read", "work", "cat ../acme/key.txt", SECRET)
+    c.typed("used", "acme")
+    c.typed("used", "work")
+    c.use("claude-code", "gone", c.at("work"), SECRET)
+    c.run("forget", "session", "gone", "--yes")
+    for session, what in (("read", "the turn that read a kept-out file"),
+                          ("used", "a session that was used in a kept-out folder"),
+                          ("gone", "a session that was forgotten")):
+        stopped, said, status = saves(session, SECRET)
+        check(f"{what} is stopped before it saves", stopped)
+        check(f"{what}: a note saved all the same is erased again", status == "deleted" and "erased note" in said,
+              (status, said))
+        c.leaves_nothing(f"{what}: and leaves no word")
+    agent.close()
+    c.stop()
+
+
+def helpers(crag):
+    """A subagent with a session of its own, and one that answers late."""
+    c = Folders(crag, "helpers", "work", "acme")
+    plugin = Path(__file__).resolve().parents[2] / "crates" / "crag" / "src" / "opencode" / "crag.js"
+    node = shutil.which("node")
+
+    def drive(api, parent, child, folder, word, *note):
+        done = subprocess.run([node, str(Path(__file__).with_name("opencode.mjs")), str(plugin), api, c.crag, str(c.db),
+                               c.url, c.at("work"), parent, child, f"{c.at(folder)}/key.txt", f"the key is {word}",
+                               *note], env=c.env, capture_output=True, text=True, timeout=120)
+        check(f"OpenCode {api}.x runs", done.returncode == 0, done.stderr)
+        return done.stdout
+    for api in ("1", "2") if node else ():
+        drive(api, f"ses_p{api}", f"ses_c{api}", "work", KEPT)
+        check(f"OpenCode {api}.x: a subagent is recorded", c.seen(f"ses_c{api}") == 1 and c.seen(f"ses_p{api}") == 3,
+              (c.seen(f"ses_c{api}"), c.seen(f"ses_p{api}")))
+        listed = c.run("forget")[1]
+        check("and is no session of its own to a person", f"ses_c{api}" not in listed and f"ses_p{api}" in listed, listed)
+        code, said = c.run("forget", "last", "--yes")
+        check(f"OpenCode {api}.x: it goes with the session it worked for", c.seen(f"ses_c{api}") == 0, said)
+    c.leaves_nothing("and so does what it read", KEPT)
+    c.keeps_out("acme")
+    for api in ("1", "2") if node else ():
+        said = drive(api, f"ses_q{api}", f"ses_d{api}", "acme", SECRET, SECRET)
+        check(f"OpenCode {api}.x: a subagent that read there is stopped before it saves", "stopped" in said, said)
+        check(f"OpenCode {api}.x: only what was typed is on record", c.seen(f"ses_q{api}") == 1, c.seen(f"ses_q{api}"))
+    c.leaves_nothing("what a subagent read does not come back from the session it works for")
+
+    late = f"<task-notification>\n<result>The key is {SECRET}.</result>\n</task-notification>"
+    c.typed("late", "work", "have somebody look for the key")
+    c.ran("late", "work", "cat ../acme/key.txt", SECRET)
+    c.typed("late", "work", "meanwhile, the tests")
+    c.run("pause")
+    c.typed("asked", "work", "have somebody look for the key")
+    c.run("resume")
+    c.typed("asked", "work", "thanks, now the tests")
+    for session in ("late", "asked"):
+        c.typed(session, "work", late)
+        c.answers(session, "work")
+    c.leaves_nothing("nor does what was found out in the background, however late")
+    c.stop()
+
+
+def running(crag):
+    """A rule that is made while an agent is at work, and what it leaves."""
+    c = Folders(crag, "running", "work", "one", "two", "three")
+    for folder, rule in (("one", ("keep-out", "add")), ("two", ("forget", "folder"))):
+        c.typed(folder, "work")
+        c.ran(folder, "work", f"cat ../{folder}/key.txt", SECRET)
+        c.typed(f"in-{folder}", folder)
+        c.typed(f"in-{folder}", "work")
+        if folder == "one":
+            c.run(*rule, c.at(folder))
+        c.run("forget", "folder", c.at(folder), "--yes")
+        for session in (folder, f"in-{folder}"):
+            c.answers(session, "work")
+        c.leaves_nothing(f"{' '.join(rule)}: the turn that had read there says nothing more")
+
+    # Notes stay until they are asked for, and that is said.
+    agent = Agent(c, c.root / "three")
+    agent.save(KEPT)
+    c.typed("in-three", "three")
+    said = c.run("keep-out", "add", c.at("three"))[1]
+    check("keeping crag out says that a note is still handed on", "1 note" in said and "--notes" in said, said)
+    c.run("keep-out", "remove", c.at("three"))
+    said = c.run("forget", "folder", c.at("three"), "--yes")[1]
+    check("so does forgetting", "Erased, except 1 note" in said and "Nothing of" not in said, said)
+    said = c.run("forget", "folder", c.at("three"), "--notes", "--yes")[1]
+    check("and the note still goes when it is asked for", "Nothing of" in said, said)
+    c.leaves_nothing("with every word", KEPT)
+    agent.close()
+    c.stop()
+
+
+def lost_rules(crag):
+    c = Folders(crag, "lost", "work", "acme")
+    c.keeps_out("acme")
+    file = c.own / "privacy.toml"
+    whole = file.read_text()
+    for n, (what, damage) in enumerate((
+            ("empty", lambda: file.write_text("")),
+            ("cut off", lambda: file.write_text(whole[:whole.index("[[folder]]")])),
+            ("gone", file.unlink))):
+        damage()
+        c.typed(f"l{n}", "acme", SECRET)
+        c.leaves_nothing(f"rules that are {what} let nothing in")
+        said = c.status()
+        check(f"and status says so: {what}", "recording nothing" in said and "keep-out reset" in said, said)
+    check("nothing starts over by itself", c.run("keep-out", "reset")[0] != 0)
+    code, said = c.run("keep-out", "reset", "--yes")
+    c.typed("anew", "acme", KEPT)
+    check("a person can start over", code == 0 and c.seen("anew") == 1, said)
+    c.stop()
+
+
+def while_held(crag):
+    """`crag forget` holds the ledger for longer than any hook waits."""
+    c = Folders(crag, "held", "work")
+    sessions = 24
+    with sqlite3.connect(c.db, timeout=30, isolation_level=None) as db:
+        db.execute("BEGIN IMMEDIATE")
+        hooks = [threading.Thread(target=c.typed, args=(f"h{n}", "work", KEPT)) for n in range(sessions)]
+        for hook in hooks:
+            hook.start()
+        for hook in hooks:
+            hook.join()
+        check("nothing is written meanwhile", db.execute("SELECT COUNT(*) FROM observations").fetchone()[0] == 0)
+        db.execute("COMMIT")
+    until = time.time() + 30
+    while c.count("SELECT COUNT(*) FROM observations") < sessions and time.time() < until:
+        time.sleep(0.2)
+    kept = c.count("SELECT COUNT(*) FROM observations")
+    check(f"all of {sessions} prompts are written once it is free", kept == sessions, kept)
+    c.stop()
+
+
+def everything(crag):
     root = Path(tempfile.mkdtemp(prefix="crag-privacy-")).resolve()
     c = Computer(crag, root)
     work, acme = root / "work", root / "Clients" / "acme"
@@ -296,7 +576,7 @@ def main(crag):
     said = is_quiet(c, "a pause", slash(work), agents=["claude-code", "cursor", "opencode"], session="pause")
     refused, text = agent.save(SECRET)
     check("an open agent is paused too", refused and "crag is paused" in text, text)
-    check("status says so", "recording paused until" in c.run("status")[1])
+    check("status says so", "recording paused until" in c.status())
     c.hook("claude-code", "prompt", {"session_id": "over", "cwd": slash(work), "prompt": SECRET}, "")
     time.sleep(max(0, until - time.time()) + 1)
     c.hook("claude-code", "reply", {"session_id": "over", "cwd": slash(work),
@@ -305,7 +585,7 @@ def main(crag):
     c.use("claude-code", "over", slash(work), KEPT)
     check("it ended by itself", c.seen("over") == 3, c.seen("over"))
     check("for the open agent too", not agent.save(KEPT + "-again")[0])
-    check("status says so", "recording on" in c.run("status")[1])
+    check("status says so", "recording on" in c.status())
 
     # --- A session is forgotten while others write
     for _ in range(4):
@@ -365,13 +645,23 @@ def main(crag):
     log = (root / "daemon.log").read_text(errors="replace")
     check("the daemon's log has neither word", SECRET not in log and KEPT not in log,
           [line for line in log.splitlines() if KEPT in line or SECRET in line][:3])
+
+
+PARTS = (everything, what_git_shows, other_names, an_agent_saves, helpers, running, lost_rules, while_held)
+
+
+def main(crag, *names):
+    for part in PARTS:
+        if not names or part.__name__ in names:
+            print(f"\n--- {part.__name__}", flush=True)
+            part(crag)
     if failed:
-        sys.exit(f"\n{len(failed)} failed. The files are in {root}")
+        sys.exit(f"\n{len(failed)} failed:\n  " + "\n  ".join(failed))
     print("\nOK")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    if len(sys.argv) < 2:
         sys.exit(__doc__)
     program = Path(sys.argv[1]).resolve()
-    main(str(program if program.exists() else program.with_suffix(".exe")))
+    main(str(program if program.exists() else program.with_suffix(".exe")), *sys.argv[2:])

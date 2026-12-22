@@ -136,10 +136,7 @@ impl Bed {
     }
 
     fn folder(&self, path: &str) -> What {
-        What::Folder(Folder {
-            path: path.into(),
-            link: None,
-        })
+        What::Folder(Folder::named(path))
     }
 
     /// Whether any file of the ledger has these bytes in it.
@@ -243,6 +240,9 @@ fn every_table_that_knows_a_session_or_a_folder_is_dealt_with() {
         "save_attempts.folder",
         "notes_shown_in.folder",
         "git_watermarks.repo_path",
+        // It works for the one that is erased, and goes with it.
+        "session_parents.session_id",
+        "session_parents.parent_id",
         // By the project, for a folder.
         "working_set.path",
         "note_edits.path",
@@ -263,7 +263,9 @@ fn every_table_that_knows_a_session_or_a_folder_is_dealt_with() {
     {
         let sql = format!("SELECT name FROM pragma_table_info('{table}')");
         for column in strings(&bed.conn, &sql).unwrap() {
-            let speaks = ["session", "folder", "cwd", "path", "repo", "_file"];
+            let speaks = [
+                "session", "folder", "cwd", "path", "repo", "_file", "parent",
+            ];
             if speaks.iter().any(|word| column.contains(word)) || column == "rel" {
                 columns.push(format!("{table}.{column}"));
             }
@@ -596,14 +598,23 @@ fn notes_stay_unless_they_are_asked_for_and_the_record_still_verifies() {
     assert!(bed.is_in_files("zanzibarquokka is 13"));
     bed.assert_whole();
 
-    // Asked for again with its notes. The one it no longer knows about is not
-    // signed, and nothing says whose it was.
-    let what = What::Session("9f1c-gone".into());
+    // Asked for again with its notes, by what a person is shown of its number. Nothing
+    // names the session any more, and both notes are found.
+    assert!(!bed
+        .tables_with("9f1c-gone")
+        .contains(&"note_ties".to_string()));
+    assert!(session_named(&bed.conn, "9f1c").is_err());
+    let what = What::Session(session_named(&bed.conn, short("9f1c-gone")).unwrap());
     let done = bed.forget(&what, true);
     let ids: Vec<i64> = done.notes.iter().map(|(id, _)| *id).collect();
-    assert_eq!(ids, [signed]);
+    assert_eq!(ids, [signed, late]);
     assert!(done.notes[0].1.signed && done.notes[0].1.owed.is_none());
     assert!(!bed.is_in_files("a decision of 9f1c-gone"));
+    assert!(!bed.is_in_files("zanzibarquokka is 13"));
+    assert!(
+        session_named(&bed.conn, "9f1c-gon").is_err(),
+        "nothing is left of it"
+    );
     bed.assert_whole();
 
     // By its project, the rest goes as well, and what is not signed never is.
@@ -611,7 +622,7 @@ fn notes_stay_unless_they_are_asked_for_and_the_record_still_verifies() {
     let what = bed.folder("/clients/acme");
     let done = bed.forget(&what, true);
     let ids: Vec<i64> = done.notes.iter().map(|(id, _)| *id).collect();
-    assert_eq!(ids, [old, late]);
+    assert_eq!(ids, [old]);
     assert!(!bed.is_in_files("zanzibarquokka"));
     bed.sign();
     let of_late = format!("SELECT COUNT(*) FROM note_origin WHERE note_id = {late}");
@@ -620,18 +631,174 @@ fn notes_stay_unless_they_are_asked_for_and_the_record_still_verifies() {
     bed.assert_whole();
 }
 
+/// What a folder says is known to a session that has just read it, or that was used in
+/// it. No hook refused it anything: the rule was not there yet.
+#[test]
+fn a_turn_that_is_running_is_left_alone_when_its_folder_is() {
+    use Kind::{Message, Tool};
+    for is_kept_out in [true, false] {
+        let bed = Bed::new(&format!("running-{is_kept_out}"));
+        for (session, folder, kind, subject) in [
+            ("read", "/work", Message, None),
+            ("read", "/work", Tool, Some("cat ../clients/acme/key.txt")),
+            ("before", "/work", Message, None),
+            ("before", "/work", Tool, Some("cat ../clients/acme/key.txt")),
+            ("before", "/work", Message, None),
+            ("used", "/clients/acme/src", Message, None),
+            ("used", "/work", Message, None),
+            ("other", "/work", Message, None),
+            ("head", "/work", Message, None),
+            ("helper", "/work", Tool, Some("cat /clients/acme/key.txt")),
+        ] {
+            bed.see(session, folder, kind, subject, "x");
+        }
+        record_parent(&bed.conn, "helper", "head").unwrap();
+        let folder = Folder::named("/clients/acme");
+        if is_kept_out {
+            keep::change(&bed.crag, |kept| kept.add_folder(folder.clone())).unwrap();
+            leave_alone(&bed.conn, &bed.crag, &folder, true).unwrap();
+        } else {
+            bed.forget(&What::Folder(folder.clone()), false);
+        }
+        let places = [PathBuf::from("/work")];
+        let step = |session: &str, typed| {
+            let m = Moment {
+                session: Some(session),
+                places: &places,
+                typed,
+                ..Moment::default()
+            };
+            keep::may_begin(&bed.crag, &m).err()
+        };
+        // The answer of that turn, and what comes after the next question.
+        assert_eq!(step("read", false), Some(keep::Why::Turn), "{is_kept_out}");
+        assert_eq!((step("read", true), step("read", false)), (None, None));
+        assert_eq!(step("before", false), None, "that turn was over");
+        assert_eq!(step("used", true), Some(keep::Why::Began));
+        assert_eq!(step("other", false), None);
+        assert_eq!(step("head", false), Some(keep::Why::Turn), "it hears of it");
+
+        // Let in again, the session is one like any other. What was forgotten stays so.
+        keep::change(&bed.crag, |kept| kept.remove_folder("/clients/acme")).unwrap();
+        keep::let_in(&bed.crag, &folder);
+        let now = (!is_kept_out).then_some(keep::Why::Began);
+        assert_eq!(step("used", true), now);
+    }
+}
+
+/// A session can come to the one that is forgotten while the ledger is waited for.
+#[test]
+fn a_session_that_goes_on_meanwhile_is_forgotten_too() {
+    let bed = Bed::new("resumed");
+    bed.see("a", "/work", Kind::Message, None, "the zanzibarquokka");
+    let other = Connection::open(bed.crag.join("engine.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let crag = bed.crag.clone();
+    std::thread::scope(|s| {
+        let asks = |session: &'static str| {
+            let m = Moment {
+                session: Some(session),
+                ..Moment::default()
+            };
+            keep::may(&crag, &m)
+        };
+        s.spawn(move || {
+            // Until the first look is over.
+            while asks("a").is_ok() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other
+                .execute_batch(
+                    "INSERT INTO session_meta (session_uuid, project, started_at, last_seen_at,
+                                               continues) VALUES ('b', 'work', 't', 't', 'a');
+                     INSERT INTO observations (seen_at, folder, session_id, seen, text)
+                     VALUES ('t', '/work', 'b', 'message', 'and the zanzibarquokka');
+                     INSERT INTO observations_fts (rowid, subject, text)
+                     VALUES (last_insert_rowid(), '', 'and the zanzibarquokka'); COMMIT;",
+                )
+                .unwrap();
+        });
+        bed.forget(&What::Session("a".into()), false);
+        assert_eq!(asks("b"), Err(keep::Why::Forgotten));
+    });
+    assert_eq!(bed.count("SELECT COUNT(*) FROM observations"), 0);
+    assert!(!bed.is_in_files("zanzibarquokka"));
+}
+
+/// Sessions of an earlier version do not say whom they worked for.
+#[test]
+fn a_session_that_can_have_worked_for_the_one_that_goes_is_shown() {
+    let bed = Bed::new("beside");
+    use Kind::{Message, Reply, Tool};
+    for (session, folder, kind) in [
+        ("before", "/work", Tool),
+        ("head", "/work", Message),
+        ("helper", "/work", Tool),
+        ("known", "/work", Tool),
+        ("person", "/work", Message),
+        ("person", "/work", Tool),
+        ("elsewhere", "/other", Tool),
+        ("head", "/work", Reply),
+    ] {
+        bed.see(session, folder, kind, None, "the zanzibarquokka");
+    }
+    record_parent(&bed.conn, "known", "head").unwrap();
+    let what = What::Session("head".into());
+    let found = look(&bed.conn, &bed.crag, &what).unwrap();
+    let beside: Vec<_> = found.beside.iter().map(|s| s.id.as_deref()).collect();
+    assert_eq!(beside, [Some("helper")]);
+    assert_eq!(found.sessions.len(), 2, "with the one that is known");
+    // By either name it is the same.
+    let what = What::Session("known".into());
+    bed.forget(&what, false);
+    let sql = "SELECT DISTINCT session_id FROM observations ORDER BY session_id";
+    let left = strings(&bed.conn, sql).unwrap();
+    assert_eq!(left, ["before", "elsewhere", "helper", "person"]);
+    assert_eq!(bed.tables_with("known"), [] as [String; 0]);
+}
+
+/// git shows what is in the folder by names that begin with `a/` and `b/`.
+#[test]
+fn what_git_showed_of_a_folder_goes_with_it_when_the_repository_is_gone() {
+    let bed = Bed::new("diff");
+    let shows = "diff --git a/private/key.txt b/private/key.txt\n+the key is zanzibarquokka";
+    let git = Some("git diff");
+    bed.see("s", "/srv/app/src", Kind::Message, None, "what changed");
+    bed.see("s", "/srv/app/src", Kind::Tool, git, shows);
+    let says = "It is zanzibarquokka now.";
+    bed.see("s", "/srv/app/src", Kind::Reply, None, says);
+    bed.see(
+        "t",
+        "/srv/app/src",
+        Kind::Tool,
+        git,
+        "diff --git a/src/a b/src/a",
+    );
+    let what = bed.folder("/srv/app/private");
+    let found = look(&bed.conn, &bed.crag, &what).unwrap();
+    assert_eq!((found.calls, found.answers, found.typed), (1, 1, 0));
+    bed.forget(&what, false);
+    assert!(!bed.is_in_files("zanzibarquokka"));
+    assert_eq!(bed.count("SELECT COUNT(*) FROM observations"), 2);
+}
+
 /// Two other processes go on writing: one about the session that is forgotten, and
 /// one about another.
 #[test]
 fn forgetting_while_others_write_loses_nothing_else_and_leaves_nothing() {
     let bed = Bed::new("at-once");
     bed.use_all("gone", "/work", "work", "zanzibarquokka");
-    let (stop, crag) = (std::sync::atomic::AtomicBool::new(false), bed.crag.clone());
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    let (stop, begun) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let crag = bed.crag.clone();
     let write = |session: &str, word: &str| {
         let conn = Connection::open(crag.join("engine.db")).unwrap();
         conn.busy_timeout(Duration::from_secs(60)).unwrap();
         let (mut kept, mut refused) = (0, 0);
-        while !stop.load(std::sync::atomic::Ordering::SeqCst) || kept + refused < 20 {
+        // The last one is written after everything else is over.
+        let mut is_last = false;
+        while !is_last {
+            is_last = stop.load(SeqCst) && kept + refused >= 20;
             let m = Moment {
                 session: Some(session),
                 ..Moment::default()
@@ -645,7 +812,10 @@ fn forgetting_while_others_write_loses_nothing_else_and_leaves_nothing() {
             );
             let done = keep::writing(&conn, &crag, &m, |conn| observe::record(conn, &o));
             match done.unwrap() {
-                Ok(_) => kept += 1,
+                Ok(_) => {
+                    begun.fetch_add(usize::from(kept == 0), SeqCst);
+                    kept += 1;
+                }
                 Err(why) => {
                     assert_eq!(why, keep::Why::Forgotten);
                     refused += 1;
@@ -658,10 +828,12 @@ fn forgetting_while_others_write_loses_nothing_else_and_leaves_nothing() {
     let (gone, kept) = std::thread::scope(|s| {
         let gone = s.spawn(|| write("gone", "zanzibarquokka"));
         let kept = s.spawn(|| write("kept", "marzipanotter"));
-        std::thread::sleep(Duration::from_millis(100));
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while begun.load(SeqCst) < 2 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let done = bed.forget(&What::Session("gone".into()), false);
-        std::thread::sleep(Duration::from_millis(100));
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        stop.store(true, SeqCst);
         let written = (gone.join().unwrap(), kept.join().unwrap());
         assert_eq!(done.notes, []);
         written

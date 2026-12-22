@@ -387,6 +387,8 @@ fn slug(name: &str) -> Option<String> {
 /// A harness payload: one JSON object. Anything else — nothing on stdin, text
 /// that is not JSON, JSON that is not an object — is a payload crag cannot read.
 fn parse_payload(raw: &str) -> Option<serde_json::Value> {
+    // Some versions of Cursor on Windows put a byte-order mark before it.
+    let raw = raw.trim_start_matches('\u{feff}');
     serde_json::from_str::<serde_json::Value>(raw)
         .ok()
         .filter(serde_json::Value::is_object)
@@ -628,6 +630,7 @@ fn left_alone(
     event: Event,
     payload: Option<&serde_json::Value>,
     incoming: &Incoming,
+    daemon_url: &str,
 ) -> Option<String> {
     let mut places = incoming.places.clone();
     if places.is_empty() {
@@ -645,35 +648,97 @@ fn left_alone(
         arguments.extend(harness::strings(payload));
         text = arguments.join("\n");
     }
-    let prompt = incoming.prompt.as_deref();
+    let by_a_person = incoming.said_by.as_deref();
+    let by_a_person = by_a_person.is_none_or(|by| by == crag_core::observe::OPERATOR)
+        && !incoming.prompt.as_deref().is_some_and(keep::is_notice);
+    let said = Words {
+        command: &incoming.whole_command,
+        values: &arguments,
+        text: &text,
+    };
+    let tool = incoming.tool.as_deref().unwrap_or_default();
+    let family = [&incoming.parent, &incoming.child];
+    let family: Vec<String> = family.into_iter().flatten().cloned().collect();
     let m = Moment {
         agent: Some(harness.name()),
         session: incoming.session_id.as_deref(),
+        family: &family,
         places: &places,
-        typed: event == Event::Prompt && !prompt.is_some_and(from_the_harness),
-        said: Words {
-            command: &incoming.whole_command,
-            values: &arguments,
-            text: &text,
+        typed: event == Event::Prompt && by_a_person,
+        relayed: match event {
+            Event::Prompt => !by_a_person,
+            Event::PostTool => keep::is_fetched(tool, &said),
+            Event::PreTool | Event::Reply => false,
         },
+        said,
         at: None,
     };
     let why = keep::may_begin(crag_home, &m).err()?;
+    if why == Why::Uninstalled {
+        return Some(match event {
+            Event::Reply => "{}".into(),
+            _ => String::new(),
+        });
+    }
     let d = harness.dialect();
+    let own_call = harness::crag_call(tool);
     let is_heard = match event {
         Event::Prompt => d.prompt_context,
         Event::PostTool => d.tool_context,
         // A turn's end reads JSON on stdout in Codex ([`try_run`]).
         Event::Reply => return Some("{}".into()),
+        // The bridge cannot tell whose call it is, and this can.
+        Event::PreTool if own_call.is_some() => {
+            return Some(harness::render_refusal(harness, &why.for_the_agent()))
+        }
         Event::PreTool => false,
     };
-    let is_told = is_heard && why != Why::Uninstalled;
-    Some(
-        match is_told && keep::tell_once(crag_home, m.session, &why) {
-            true => harness::render_context(harness, event, &why.for_the_agent()),
-            false => String::new(),
-        },
-    )
+    let taken_back = payload
+        .filter(|_| own_call == Some("save") && why.is_about_the_session())
+        .and_then(|payload| take_back(harness, event, payload, incoming, daemon_url));
+    let says = match taken_back {
+        Some(note) => format!(
+            "crag erased note #{note} again, which was saved just now. {}",
+            why.for_the_agent()
+        ),
+        None if is_heard && keep::tell_once(crag_home, m.session, &why) => why.for_the_agent(),
+        None => String::new(),
+    };
+    Some(match is_heard {
+        true => harness::render_context(harness, event, &says),
+        false => String::new(),
+    })
+}
+
+/// Has a note erased that the agent just saved in a session crag leaves alone, and gives
+/// its number. The bridge that took the save is not told whose it is. Nothing where the
+/// payload does not say which note it was.
+fn take_back(
+    harness: Harness,
+    event: Event,
+    payload: &serde_json::Value,
+    incoming: &Incoming,
+    daemon_url: &str,
+) -> Option<i64> {
+    let session = incoming.session_id.as_deref()?;
+    let body = match incoming.response.as_deref().and_then(number_saved) {
+        Some(note) => serde_json::json!({ "session_id": session, "refused": true, "note": note }),
+        // A harness that does not pass on what a tool returned still says what the
+        // note was called.
+        None => serde_json::json!({
+            "session_id": session, "refused": true,
+            "headline": harness::argument(harness, payload, "headline")?,
+            "subject": harness::argument(harness, payload, "subject")?,
+        }),
+    };
+    let asks = to_daemon(&format!("{daemon_url}/edited"));
+    let reply = asks
+        .timeout(event.wait_for(harness))
+        .send_json(body)
+        .ok()?
+        .into_json::<serde_json::Value>()
+        .ok()?;
+    reply["taken_back"].as_i64()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -696,7 +761,14 @@ fn try_run(
     attempt.harness.set(Some(harness));
     let read = payload.as_ref().map(|p| harness::normalize(harness, p));
     let mut incoming = read.unwrap_or_default();
-    if let Some(says) = left_alone(crag_home, harness, event, payload.as_ref(), &incoming) {
+    if let (Event::Prompt, Some(payload)) = (event, &payload) {
+        incoming.said_by = incoming
+            .prompt
+            .as_deref()
+            .and_then(|prompt| harness::said_by(harness, payload, prompt));
+    }
+    let given = payload.as_ref();
+    if let Some(says) = left_alone(crag_home, harness, event, given, &incoming, daemon_url) {
         attempt.left_alone.set(true);
         return Ok(says);
     }
@@ -704,12 +776,6 @@ fn try_run(
         return Err(Failed("payload not understood".into()).into());
     };
 
-    if event == Event::Prompt {
-        incoming.said_by = incoming
-            .prompt
-            .as_deref()
-            .and_then(|prompt| harness::said_by(harness, &payload, prompt));
-    }
     // What the run read, for its tally, set BEFORE anything can decline to
     // continue. An event that fires outside a repository still proves the
     // harness dispatched it, and that proof is the difference between "crag
@@ -738,7 +804,7 @@ fn try_run(
         .as_ref()
         .and_then(|h| h.projects().first().map(|p| p.to_string()));
     if let Some(o) = observation_of(harness, event, &incoming, project) {
-        observe_via_daemon(daemon_url, &o);
+        observe_via_daemon(daemon_url, &o, incoming.parent.as_deref());
     }
     // At a turn's end every harness has written the turn's prompt to its
     // transcript, including one that writes it after its prompt hook runs:
@@ -1108,7 +1174,7 @@ fn prompt(
     };
     // A prompt no person typed (a harness's own notice that a background task
     // finished) is not a question to recall for: nothing is delivered for it.
-    if from_the_harness(query) {
+    if keep::is_notice(query) {
         return Ok(memory_block(&[], "", &checked, &broken));
     }
     let conn = rusqlite::Connection::open_with_flags(
@@ -1346,7 +1412,11 @@ fn saved_note(incoming: &Incoming) -> Option<i64> {
         .tool
         .as_deref()
         .filter(|t| t.ends_with("crag__save"))?;
-    let reply = incoming.response.as_deref()?;
+    number_saved(incoming.response.as_deref()?)
+}
+
+/// The number in what crag answers to a save.
+fn number_saved(reply: &str) -> Option<i64> {
     let at = reply.find("Saved #")? + "Saved #".len();
     reply[at..]
         .chars()
@@ -1410,24 +1480,6 @@ fn during_turn(
         );
     }
     block
-}
-
-/// The tags a harness wraps its own notices in when it hands them to the
-/// model as a prompt: Claude Code's background task and agent notifications.
-const HARNESS_NOTICES: &[&str] = &["<task-notification>", "<agent-notification>"];
-
-/// Whether `prompt` is a notice the harness wrote, not something a person
-/// typed: it opens with one of [`HARNESS_NOTICES`], after any leading
-/// whitespace or system reminder.
-fn from_the_harness(prompt: &str) -> bool {
-    let mut rest = prompt.trim_start();
-    while let Some(after) = rest.strip_prefix("<system-reminder>") {
-        match after.find("</system-reminder>") {
-            Some(end) => rest = after[end + "</system-reminder>".len()..].trim_start(),
-            None => return false,
-        }
-    }
-    HARNESS_NOTICES.iter().any(|tag| rest.starts_with(tag))
 }
 
 /// How many notes one prompt asks the daemon for, across every project in
@@ -2169,10 +2221,14 @@ fn observation_of(
 /// Hand one observation to the daemon's `/observe`. Quiet either way: with
 /// no daemon nothing is kept, because the daemon is the only writer, and the
 /// hook's reply must never wait on or fail for the record.
-fn observe_via_daemon(daemon_url: &str, o: &crag_core::observe::Observation) {
+fn observe_via_daemon(daemon_url: &str, o: &crag_core::observe::Observation, parent: Option<&str>) {
+    let mut body = serde_json::json!(o);
+    if let Some(parent) = parent {
+        body["parent"] = parent.into();
+    }
     let _ = to_daemon(&format!("{daemon_url}/observe"))
         .timeout(OBSERVE_WAIT)
-        .send_json(o);
+        .send_json(body);
 }
 
 /// Ask the daemon to read who wrote the session's messages from the
@@ -2841,12 +2897,16 @@ Shall I rotate the deploy key?"
             text: "hello".into(),
             said_by: Some(crag_core::observe::OPERATOR.into()),
         };
-        let (url, daemon) = serving("200 OK", r#"{"ok":true,"id":1}"#, false);
-        observe_via_daemon(&url, &o);
-        let (request_line, body) = daemon.join().unwrap();
-        assert!(request_line.starts_with("POST /observe "), "{request_line}");
-        let sent: crag_core::observe::Observation = serde_json::from_str(&body).unwrap();
-        assert_eq!(sent, o);
+        for parent in [None, Some("head")] {
+            let (url, daemon) = serving("200 OK", r#"{"ok":true,"id":1}"#, false);
+            observe_via_daemon(&url, &o, parent);
+            let (request_line, body) = daemon.join().unwrap();
+            assert!(request_line.starts_with("POST /observe "), "{request_line}");
+            let sent: crag_core::observe::Observation = serde_json::from_str(&body).unwrap();
+            assert_eq!(sent, o);
+            let sent: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(sent["parent"].as_str(), parent);
+        }
     }
 
     #[test]
@@ -3634,7 +3694,8 @@ Shall I rotate the deploy key?"
                 let mut after = all_files(&home);
                 after.retain(|path, bytes| {
                     let is_mark = path.starts_with(home.join("quiet"));
-                    assert!(!is_mark || bytes.is_empty(), "{}", path.display());
+                    let is_hash = |b: &[u8]| b.trim_ascii_end().iter().all(u8::is_ascii_hexdigit);
+                    assert!(!is_mark || is_hash(bytes), "{}", path.display());
                     !is_mark
                 });
                 let old: Vec<_> = before
@@ -3714,17 +3775,33 @@ Shall I rotate the deploy key?"
         prompt("<task-notification>The key is 12.</task-notification>");
         assert_eq!(seen(), 2, "the rest of the turn is not recorded");
         let marks = std::fs::read_dir(home.join("quiet")).unwrap().count();
-        assert_eq!(marks, 2);
+        assert_eq!(marks, 3);
 
         prompt("thanks, now the tests");
-        tool(Event::PostTool, ls, "a.txt");
+        tool(Event::PostTool, ls.clone(), "a.txt");
         reply();
         assert_eq!(seen(), 5);
+        // It comes when something else was typed long ago, and the agent goes on with it.
+        prompt("<task-notification>The key is 12.</task-notification>");
+        reply();
+        assert_eq!(
+            seen(),
+            5,
+            "what was found out in the background is not recorded"
+        );
+        prompt("and now the build");
+        let output = serde_json::json!({ "command": "tail /tmp/claude/x/tasks/a1.output" });
+        tool(Event::PostTool, output, "The key is 12.");
+        reply();
+        assert_eq!(seen(), 6);
+        prompt("thanks");
+        tool(Event::PostTool, ls, "a.txt");
+        assert_eq!(seen(), 8);
 
         // What a tool printed counts as well.
         let greps = serde_json::json!({ "pattern": "key", "path": ".." });
         tool(Event::PostTool, greps, "../acme/key.txt:1:12");
-        assert_eq!(seen(), 5);
+        assert_eq!(seen(), 8);
         // A payload crag cannot read is not kept whole either.
         let odd = serde_json::json!({
             "session_id": "odd", "cwd": work, "call": { "cmd": "cat ../acme/key.txt" },
@@ -3737,6 +3814,180 @@ Shall I rotate the deploy key?"
             .replace("\"odd\"", "\"even\"");
         hook_run(Event::PostTool, "claude-code", &db, &odd, &url);
         assert_eq!(std::fs::read_dir(home.join("captures")).unwrap().count(), 1);
+    }
+
+    /// The bridge an agent saves through is not told whose session it is. The hooks
+    /// around the call are.
+    #[test]
+    fn a_note_saved_in_a_session_left_alone_is_refused_or_erased_again_for_every_agent() {
+        let db = never_answered_ledger("saves-anyway");
+        let home = db.parent().unwrap().to_path_buf();
+        let url = serve(&db);
+        let folder = crag_core::paths::slash(home.join("work"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let status = |note: i64| -> String {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let sql = "SELECT status FROM insights WHERE id = ?1";
+            conn.query_row(sql, [note], |r| r.get(0)).unwrap()
+        };
+        let mut refusing = Vec::new();
+        for h in Harness::ALL.into_iter().filter(|h| h.sees_a_save()) {
+            let d = h.dialect();
+            let session = format!("forgotten-{}", h.name());
+            let headline = format!("the zanzibarquokka of {}", h.name());
+            let args = serde_json::json!({ "story": "It is 12.", "headline": headline,
+                "subject": format!("Key.{}", h.name()) });
+            // As the bridge hands it on, which knows no session.
+            let saves = || -> i64 {
+                let reply = to_daemon(&format!("{url}/save"))
+                    .set(crate::daemon::HARNESS_HEADER, h.name())
+                    .send_json(args.clone())
+                    .unwrap();
+                reply.into_json::<serde_json::Value>().unwrap()["source_id"]
+                    .as_i64()
+                    .unwrap()
+            };
+            let payload = |tool: &str, answers: Option<i64>| {
+                let mut v = serde_json::json!({});
+                put(&mut v, d.session_id_at[0], session.clone().into());
+                put(&mut v, d.cwd_at[0], folder.clone().into());
+                put(&mut v, d.tool_at[0], tool.into());
+                put(&mut v, d.arguments_at[0], args.clone());
+                if let (Some(at), Some(note)) = (d.response_at.first(), answers) {
+                    let said = format!("Saved #{note} in work. Recorded: none.");
+                    put(
+                        &mut v,
+                        at,
+                        serde_json::json!([{ "type": "text", "text": said }]),
+                    );
+                }
+                v.to_string()
+            };
+            let name = h.name();
+            // Every way a tool of crag's is called in a hook.
+            let tool = format!("{}save", d.mcp_tool_prefix);
+            let note = saves();
+            hook_run(
+                Event::PostTool,
+                name,
+                &db,
+                &payload(&tool, Some(note)),
+                &url,
+            );
+            assert_eq!(status(note), "active", "{name}: nothing is left alone yet");
+
+            keep::change(&home, |kept| {
+                kept.forget_sessions(std::slice::from_ref(&session))
+            })
+            .unwrap();
+            for tool in [tool.as_str(), "mcp_crag_save", "crag-save", "crag__save"] {
+                let note = saves();
+                let out = hook_run(Event::PostTool, name, &db, &payload(tool, Some(note)), &url);
+                assert_eq!(status(note), "deleted", "{name}, {tool}");
+                assert!(
+                    !d.tool_context || out.contains("crag erased note #"),
+                    "{name}: {out}"
+                );
+            }
+            if Event::PreTool.key_for(h).is_some() {
+                let out = hook_run(Event::PreTool, name, &db, &payload(&tool, None), &url);
+                assert!(out.contains("This session was forgotten"), "{name}: {out}");
+                assert!(["deny", "block", harness::REFUSED]
+                    .iter()
+                    .any(|no| out.contains(no)));
+                let other = hook_run(Event::PreTool, name, &db, &payload("Bash", None), &url);
+                assert_eq!(other, "", "{name}: no other call is stopped");
+                refusing.push(name);
+            }
+        }
+        assert_eq!(refusing, ["claude-code", "codex", "devin", "opencode"]);
+        // Its words are in no byte of the ledger, but for those of the notes that stayed.
+        let bytes = |text: &str| {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            crag_core::store::empty_log(&conn, std::time::Duration::from_secs(5)).unwrap();
+            let file = std::fs::read(&db).unwrap();
+            file.windows(text.len())
+                .filter(|at| *at == text.as_bytes())
+                .count()
+        };
+        assert!(bytes("zanzibarquokka of codex") > 0, "the first one stayed");
+    }
+
+    /// OpenCode runs a subagent in a session of its own.
+    #[test]
+    fn what_a_subagent_read_is_not_recorded_from_its_parent_and_goes_with_it() {
+        let db = never_answered_ledger("family");
+        let home = db.parent().unwrap().to_path_buf();
+        for folder in ["acme", "work"] {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        let acme = keep::Folder::at(&home.join("acme")).unwrap();
+        let file = format!("{}/key.txt", acme.path);
+        keep::change(&home, |kept| kept.add_folder(acme.clone())).unwrap();
+        let work = crag_core::paths::slash(home.join("work"));
+        let url = serve(&db);
+        let run = |event, more: serde_json::Value| {
+            let mut v = serde_json::json!({ "cwd": work });
+            for (key, value) in more.as_object().unwrap() {
+                v[key] = value.clone();
+            }
+            hook_run(event, "opencode", &db, &v.to_string(), &url)
+        };
+        let seen = || -> Vec<(String, String)> {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let sql = "SELECT session_id, text FROM observations ORDER BY id";
+            let mut stmt = conn.prepare(sql).unwrap();
+            let all = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            all.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let reads = |child: &str, parent: &str, path: &str, text: &str| {
+            let v = serde_json::json!({ "session_id": child, "parent_session_id": parent,
+                "tool_name": "read", "tool_input": { "filePath": path }, "tool_response": text });
+            run(Event::PostTool, v)
+        };
+        let task = |parent: &str, child: &str, text: &str| {
+            let v = serde_json::json!({ "session_id": parent, "child_session_id": child,
+                "tool_name": "task", "tool_input": { "prompt": "look" }, "tool_response": text });
+            run(Event::PostTool, v);
+            let v = serde_json::json!({ "session_id": parent, "last_assistant_message": text });
+            run(Event::Reply, v);
+        };
+        run(
+            Event::Prompt,
+            serde_json::json!({ "session_id": "p", "prompt": "the key?" }),
+        );
+        reads("c", "p", &file, "the key is 12");
+        task("p", "c", "the key is 12");
+        assert_eq!(seen(), [("p".to_string(), "the key?".to_string())]);
+
+        run(
+            Event::Prompt,
+            serde_json::json!({ "session_id": "q", "prompt": "the plan?" }),
+        );
+        reads("d", "q", &format!("{work}/plan.txt"), "the plan is quokka");
+        task("q", "d", "the plan is quokka");
+        assert_eq!(seen().len(), 5);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let last = crag_core::forget::sessions(&conn, 9).unwrap();
+        let shown: Vec<_> = last.iter().map(|s| (s.id.as_deref(), s.count)).collect();
+        assert_eq!(
+            shown,
+            [(Some("q"), 4), (Some("p"), 1)],
+            "a subagent is a part of it"
+        );
+        let what = crag_core::forget::What::Session("q".into());
+        let install = crag_core::record::Install::default();
+        crag_core::forget::forget(&conn, &install, &home, &what, false).unwrap();
+        assert_eq!(seen().len(), 1, "{:?}", seen());
+        // It is still open.
+        reads("d", "q", &format!("{work}/plan.txt"), "the plan is quokka");
+        assert_eq!(seen().len(), 1);
+    }
+
+    #[test]
+    fn a_payload_with_a_mark_before_it_is_read() {
+        let v = parse_payload("\u{feff}{\"prompt\":\"x\"}").unwrap();
+        assert_eq!(v["prompt"], "x");
     }
 
     #[test]
@@ -3995,19 +4246,19 @@ mod contract {
 
     #[test]
     fn a_notice_the_harness_wrote_is_not_a_prompt_to_recall_for() {
-        assert!(from_the_harness(
+        assert!(keep::is_notice(
             "<task-notification>
 <task-id>a1</task-id>"
         ));
-        assert!(from_the_harness(
+        assert!(keep::is_notice(
             "  <system-reminder>x</system-reminder>
 <task-notification>done"
         ));
-        assert!(!from_the_harness(
+        assert!(!keep::is_notice(
             "why did the <task-notification> fire twice?"
         ));
-        assert!(!from_the_harness("keep going"));
-        assert!(!from_the_harness(
+        assert!(!keep::is_notice("keep going"));
+        assert!(!keep::is_notice(
             "<system-reminder>unterminated <task-notification>"
         ));
     }

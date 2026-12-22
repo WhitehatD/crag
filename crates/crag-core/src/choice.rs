@@ -6,9 +6,11 @@
 //! command that ends at once all follow the same rules.
 //!
 //! Two files, because two sides write. `telemetry.toml` holds the answer, and
-//! only a command somebody ran writes it. `telemetry/sent.toml` holds when the
-//! last report went, and only a sender writes it. With one file, a sender that
-//! read a yes could write it back over a no given meanwhile.
+//! only a command somebody ran writes it, one at a time ([`alone`]).
+//! `telemetry-sent.toml` holds when the last report went, and only a sender writes
+//! it once there is a yes. With one file, a sender that read a yes could write it
+//! back over a no given meanwhile. Both are outside the folder with the copies of the
+//! reports, which a person may delete.
 
 use crate::store::stamp;
 use std::fs::{File, OpenOptions};
@@ -74,7 +76,7 @@ fn file(crag_home: &Path) -> PathBuf {
     crag_home.join("telemetry.toml")
 }
 
-/// Where the reports that were sent are kept, and when the last one went.
+/// Where the reports that were sent are kept.
 pub fn folder(crag_home: &Path) -> PathBuf {
     crag_home.join("telemetry")
 }
@@ -163,6 +165,20 @@ fn save(crag_home: &Path, c: &Choice) -> io::Result<()> {
     replace(&file(crag_home), &out)
 }
 
+/// Runs `f` while no other command changes the answer. Whoever reads it and writes it
+/// back does both in here, or a no given between the two would be lost.
+fn alone<T>(crag_home: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    std::fs::create_dir_all(crag_home)?;
+    let lock = locked(&crag_home.join("telemetry.lock"))?;
+    lock.lock()?;
+    f()
+}
+
+fn locked(path: &Path) -> io::Result<File> {
+    let mut how = OpenOptions::new();
+    how.create(true).truncate(false).write(true).open(path)
+}
+
 /// Writes a whole file under another name and renames it, so nobody reads half
 /// of one.
 fn replace(path: &Path, text: &str) -> io::Result<()> {
@@ -171,7 +187,7 @@ fn replace(path: &Path, text: &str) -> io::Result<()> {
     }
     let part = path.with_extension(format!("{}.part", std::process::id()));
     std::fs::write(&part, text)?;
-    std::fs::rename(&part, path).inspect_err(|_| {
+    crate::private_file::put(&part, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&part);
     })
 }
@@ -185,21 +201,27 @@ pub fn say_yes(
     from: &str,
     now: u64,
 ) -> io::Result<Choice> {
-    let before = load(crag_home);
-    if before.allows(under) {
-        return Ok(before);
-    }
-    let choice = Choice {
-        answer: Some(Answer::Yes),
-        how: how.into(),
-        at: stamp::iso_of_micros(now),
-        covers: under.into(),
-        from: from.into(),
-        install: number()?,
-        left_open: String::new(),
-    };
-    save(crag_home, &choice)?;
-    Ok(choice)
+    alone(crag_home, || {
+        let before = load(crag_home);
+        if before.allows(under) {
+            return Ok(before);
+        }
+        // From now on this file is there, and one that is gone was deleted.
+        if !sent_file(crag_home).exists() {
+            write_sent(crag_home, &Sent::default())?;
+        }
+        let choice = Choice {
+            answer: Some(Answer::Yes),
+            how: how.into(),
+            at: stamp::iso_of_micros(now),
+            covers: under.into(),
+            from: from.into(),
+            install: number()?,
+            left_open: String::new(),
+        };
+        save(crag_home, &choice)?;
+        Ok(choice)
+    })
 }
 
 /// The owner said no. It holds for every report from this computer, whatever
@@ -211,28 +233,32 @@ pub fn say_no(crag_home: &Path, how: &str, now: u64) -> io::Result<Choice> {
         at: stamp::iso_of_micros(now),
         ..Choice::default()
     };
-    save(crag_home, &choice)?;
+    alone(crag_home, || save(crag_home, &choice))?;
     Ok(choice)
 }
 
 /// The question about `under` was left without an answer.
 pub fn leave_open(crag_home: &Path, under: &str) -> io::Result<()> {
-    let choice = Choice {
-        left_open: under.into(),
-        ..load(crag_home)
-    };
-    save(crag_home, &choice)
+    alone(crag_home, || {
+        let choice = Choice {
+            left_open: under.into(),
+            ..load(crag_home)
+        };
+        save(crag_home, &choice)
+    })
 }
 
 /// A new random number for the reports of a computer that sends them.
 pub fn renumber(crag_home: &Path) -> io::Result<Option<String>> {
-    let mut choice = load(crag_home);
-    if choice.answer != Some(Answer::Yes) {
-        return Ok(None);
-    }
-    choice.install = number()?;
-    save(crag_home, &choice)?;
-    Ok(Some(choice.install))
+    alone(crag_home, || {
+        let mut choice = load(crag_home);
+        if choice.answer != Some(Answer::Yes) {
+            return Ok(None);
+        }
+        choice.install = number()?;
+        save(crag_home, &choice)?;
+        Ok(Some(choice.install))
+    })
 }
 
 /// Brings the file up to date, before anything else a command does.
@@ -243,11 +269,14 @@ pub fn renumber(crag_home: &Path) -> io::Result<Option<String>> {
 ///   daemon is started by the system, so a variable set in a shell never
 ///   reaches it; the file does.
 pub fn settle(crag_home: &Path, do_not_track: bool, now: u64) -> io::Result<()> {
-    let choice = load(crag_home);
-    if do_not_track && choice.answer == Some(Answer::Yes) {
+    let is_old = || read(&file(crag_home)).is_some_and(|v| v.get("enabled").is_some());
+    if do_not_track && load(crag_home).answer == Some(Answer::Yes) {
         say_no(crag_home, "because DO_NOT_TRACK was set", now)?;
-    } else if read(&file(crag_home)).is_some_and(|v| v.get("enabled").is_some()) {
-        save(crag_home, &choice)?;
+    } else if is_old() {
+        alone(crag_home, || match is_old() {
+            true => save(crag_home, &load(crag_home)),
+            false => Ok(()),
+        })?;
     }
     Ok(())
 }
@@ -293,19 +322,23 @@ impl Sent {
 }
 
 fn sent_file(crag_home: &Path) -> PathBuf {
-    folder(crag_home).join("sent.toml")
+    crag_home.join("telemetry-sent.toml")
 }
 
-/// What was sent last, and whether the file can be relied on. One that is
-/// there and cannot be read says that a report was tried at `now`: a report
-/// too few, never one too many. So does a time more than a day ahead, which
-/// only a changed clock leaves.
+/// What was sent last, and whether the file can be relied on. One that cannot be read
+/// says that a report was tried at `now`: a report too few, never one too many. So does
+/// a time more than a day ahead, which only a changed clock leaves, and a file that is
+/// gone although there is a yes, which makes one ([`say_yes`]).
 fn look(crag_home: &Path, now: u64) -> (Sent, bool) {
     let path = sent_file(crag_home);
-    if !path.exists() {
+    if !path.exists() && load(crag_home).answer != Some(Answer::Yes) {
         return (Sent::default(), true);
     }
     let v = read(&path);
+    let has_none = v.as_ref().is_some_and(|v| text(v, "last_try") == NEVER);
+    if has_none {
+        return (Sent::default(), true);
+    }
     let last_try = v
         .as_ref()
         .and_then(|v| stamp::parse_iso_micros(&text(v, "last_try")))
@@ -317,29 +350,23 @@ fn look(crag_home: &Path, now: u64) -> (Sent, bool) {
     (sent, last_try.is_some())
 }
 
+/// In place of a time, before the first report.
+const NEVER: &str = "never";
+
 /// What this computer remembers of its last report.
 pub fn sent(crag_home: &Path, now: u64) -> Sent {
     look(crag_home, now).0
 }
 
 fn write_sent(crag_home: &Path, sent: &Sent) -> io::Result<()> {
-    let mut out = String::from(
-        "# When crag last sent a usage report. It sends one a day at most.
-",
+    let at = sent.last_try.map(stamp::iso_of_micros);
+    let mut out = format!(
+        "# When crag last sent a usage report. It sends one a day at most.\nlast_try = \"{}\"\n",
+        at.as_deref().unwrap_or(NEVER)
     );
-    if let Some(at) = sent.last_try {
-        out += &format!(
-            "last_try = \"{}\"
-",
-            stamp::iso_of_micros(at)
-        );
-    }
     if !sent.through.is_empty() {
         let through = toml::Value::String(sent.through.clone());
-        out += &format!(
-            "through = {through}
-"
-        );
+        out += &format!("through = {through}\n");
     }
     replace(&sent_file(crag_home), &out)
 }
@@ -355,13 +382,9 @@ pub struct Claim {
 /// The right to send the one report a day allows. `None` when another process
 /// has it, and when the last try was less than a day ago.
 pub fn claim(crag_home: &Path, now: u64) -> Option<Claim> {
+    // Its copy goes there before a report does.
     std::fs::create_dir_all(folder(crag_home)).ok()?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(folder(crag_home).join("sending.lock"))
-        .ok()?;
+    let lock = locked(&crag_home.join("telemetry-sending.lock")).ok()?;
     lock.try_lock().ok()?;
     let (sent, good) = look(crag_home, now);
     if !good {
@@ -596,12 +619,58 @@ mod tests {
     fn what_was_sent_cannot_be_read_so_a_day_goes_by_first() {
         let home = scratch("unreadable");
         let now = at("2026-12-20T10:00:00Z");
-        std::fs::create_dir_all(folder(&home)).unwrap();
-        for text in ["last_try = [", "", "last_try = \"2093-01-01T00:00:00Z\"\n"] {
-            std::fs::write(sent_file(&home), text).unwrap();
+        say_yes(&home, "x", ANONYMOUS, "2026-12-20", now).unwrap();
+        assert!(claim(&home, now).is_some(), "nothing was sent yet");
+        for text in [
+            "last_try = [",
+            "",
+            "last_try = \"2093-01-01T00:00:00Z\"\n",
+            "no file",
+        ] {
+            match text {
+                "no file" => std::fs::remove_file(sent_file(&home)).unwrap(),
+                text => std::fs::write(sent_file(&home), text).unwrap(),
+            }
             assert!(claim(&home, now).is_none(), "{text}");
             assert!(claim(&home, now + 23 * HOUR).is_none(), "{text}");
             assert!(claim(&home, now + 24 * HOUR).is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn deleting_the_copies_of_the_reports_allows_no_second_one_that_day() {
+        let home = scratch("copies");
+        let now = at("2026-12-20T10:00:00Z");
+        say_yes(&home, "x", ANONYMOUS, "2026-12-19", now).unwrap();
+        claim(&home, now).unwrap().begin(now).unwrap();
+        std::fs::remove_dir_all(folder(&home)).unwrap();
+        assert!(claim(&home, now + HOUR).is_none());
+        assert!(claim(&home, now + 24 * HOUR).is_some());
+    }
+
+    #[test]
+    fn a_no_that_is_given_while_another_command_runs_stays_a_no() {
+        let home = scratch("at-once");
+        type Command = fn(&Path);
+        let others: [Command; 3] = [
+            |home| drop(renumber(home).unwrap()),
+            |home| leave_open(home, ANONYMOUS).unwrap(),
+            |home| settle(home, false, 0).unwrap(),
+        ];
+        for round in 0..150 {
+            say_yes(&home, "x", ANONYMOUS, "2026-12-20", 0).unwrap();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    say_no(&home, "x", 0).unwrap();
+                });
+                s.spawn(|| {
+                    start.wait();
+                    others[round % 3](&home);
+                });
+            });
+            assert_eq!(load(&home).answer, Some(Answer::No), "round {round}");
         }
     }
 

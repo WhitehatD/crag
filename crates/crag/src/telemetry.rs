@@ -27,6 +27,21 @@ const ENDPOINT: &str = "https://api.crag.sh/v1/usage";
 /// How often the daemon looks whether a report is due.
 const EVERY: Duration = Duration::from_secs(3600);
 
+pub const USAGE: &str = "\
+crag telemetry: usage counts, sent once a day at most, and only after a yes
+
+USAGE:
+    crag telemetry                    Your answer, and the next report as it will be sent
+    crag telemetry on                 Yes, send them
+    crag telemetry off                No. No more counts are sent
+    crag telemetry show [<day>]       Print only the report, of a day like 2026-12-20
+    crag telemetry reset-id           Send them under a new random number
+
+A report counts how fast crag ran, what failed, how many prompts, sessions, notes and
+projects there were, and which agents you use. What you type is never in it, nor a note,
+code, or the name of a file or a project. A day begins and ends at midnight UTC.
+";
+
 /// Why nothing is asked and nothing is sent, whatever the answer on file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Never {
@@ -346,8 +361,9 @@ fn ask(input: &mut dyn BufRead, out: &mut dyn Write, here: &Here) -> Result<Opti
         out,
         "\nUsage counts\n  \
          May crag send counts of how it runs, once a day at most? How fast it was,\n  \
-         what failed, how many notes your agents got, its version and your system.\n  \
-         They help find what is slow or broken. This is one whole report, with\n  \
+         what failed, how many prompts, sessions, notes and projects there were,\n  \
+         which agents you use, its version and your system. They help find what is\n  \
+         slow or broken. A day ends at midnight UTC. This is one whole report, with\n  \
          example numbers:\n\n\
          {}\n\n  \
          Never in it: what you type, your notes, code, file names, project names.\n\
@@ -494,14 +510,26 @@ pub fn line(here: &Here) -> String {
     if let Some(never) = here.never {
         return format!("off, nothing is sent: {}", never.why());
     }
-    match here.allowed() {
-        Some((choice, _)) => format!(
+    match (here.allowed(), stopped(here)) {
+        (Some(_), Some(why)) => format!("on, but nothing is sent {why}"),
+        (Some((choice, _)), None) => format!(
             "on, one report a day at most, {}",
             under_words(&choice.covers)
         ),
-        None if here.is_open() => "not answered, so nothing is sent".into(),
-        None => "off, nothing is sent".into(),
+        (None, _) if here.is_open() => "not answered, so nothing is sent".into(),
+        (None, _) => "off, nothing is sent".into(),
     }
+}
+
+/// Why no report goes now, whatever the answer is.
+fn stopped(here: &Here) -> Option<&'static str> {
+    use crag_core::keep::{load, Why};
+    let why = load(&here.crag_home()).runs().err()?;
+    Some(match why {
+        Why::Paused(_) => "in the pause",
+        Why::Unreadable(_) => "until crag can read privacy.toml again",
+        _ => "while crag is removed from every agent",
+    })
 }
 
 /// How the answer came about.
@@ -563,7 +591,8 @@ fn status(here: &Here, now: u64) -> String {
                 format!("not before {}", minute(next.at))
             };
             out += &format!(
-                "next report    about {}, {when}, to {}\n\n\
+                "next report    about {}, {when}, to {}\n               \
+                 A day ends at midnight UTC.\n\n\
                  The next report, with what was counted so far:\n{}\n",
                 next.day,
                 next.to(here),
@@ -631,7 +660,7 @@ pub fn command(argv: &[String], here: &Here) -> Result<()> {
         }
         Some("off") => {
             choice::say_no(&crag_home, "with crag telemetry off", now)?;
-            println!("Usage counts: off. Nothing more is sent from this computer.");
+            println!("Usage counts: off. No more counts are sent from this computer.");
             if here.linked().is_some() {
                 println!(
                     "It is still linked to its account, which gets no counts either. \

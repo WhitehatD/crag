@@ -130,7 +130,7 @@ impl Client {
             .into_iter()
             .flatten()
             .filter_map(|r| r["uri"].as_str());
-        self.folders = uris.filter_map(folder_of_uri).collect();
+        self.folders = uris.filter_map(keep::folder_of_uri).collect();
         true
     }
 
@@ -151,6 +151,9 @@ impl Client {
     fn is_left_alone(&self, args: &Value) -> Option<String> {
         let mut places = self.folders.clone();
         places.extend(std::env::current_dir());
+        places.extend(folders_of_the_editor(std::env::var_os(
+            "WORKSPACE_FOLDER_PATHS",
+        )));
         let name = self.harness.as_deref();
         let known = name.and_then(crate::harness::Harness::of_client);
         let m = Moment {
@@ -169,29 +172,18 @@ impl Client {
     }
 }
 
-/// The folder a `file://` address names.
-fn folder_of_uri(uri: &str) -> Option<PathBuf> {
-    let path = uri.strip_prefix("file://")?;
-    let mut bytes = Vec::with_capacity(path.len());
-    let mut rest = path.as_bytes();
-    while let [first, more @ ..] = rest {
-        let hex = |b: &[u8]| u8::from_str_radix(std::str::from_utf8(b).ok()?, 16).ok();
-        match (first, more.get(..2).and_then(hex)) {
-            (b'%', Some(byte)) => {
-                bytes.push(byte);
-                rest = &more[2..];
-            }
-            _ => {
-                bytes.push(*first);
-                rest = more;
-            }
-        }
-    }
-    let path = String::from_utf8_lossy(&bytes).to_string();
-    // `file:///D:/work` has the drive behind a slash.
-    let is_drive = path.as_bytes().get(2) == Some(&b':');
-    let path = if is_drive { &path[1..] } else { &path };
-    (!path.is_empty()).then(|| PathBuf::from(path))
+/// The folders an editor says it has open, where it starts every bridge in the home
+/// folder: Cursor puts them in this variable.
+fn folders_of_the_editor(given: Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let given = given.map(|text| text.to_string_lossy().into_owned());
+    let given = given.unwrap_or_default();
+    // A drive has a colon behind it.
+    let between = |c: char| matches!(c, ',' | ';' | '\n') || (c == ':' && !cfg!(windows));
+    let folders = given.split(between).map(str::trim);
+    folders
+        .filter(|f| !f.is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 /// Answer one JSON-RPC message.
@@ -507,10 +499,7 @@ mod tests {
     }
 
     fn folder(path: &str) -> keep::Folder {
-        keep::Folder {
-            path: path.into(),
-            link: None,
-        }
+        keep::Folder::named(path)
     }
 
     #[test]
@@ -632,6 +621,7 @@ mod tests {
             client_with("roots", |kept| {
                 kept.add_folder(folder("/clients/big acme"));
                 kept.add_folder(folder("D:/clients/acme"));
+                kept.add_folder(folder("//office/legal"));
             })
         };
         let recall = call("recall", json!({ "query": "x" }));
@@ -639,6 +629,7 @@ mod tests {
             "file:///clients/big%20acme/src",
             "file:///D:/clients/acme",
             "file:///d%3A/clients/acme",
+            "file://office/legal/cases",
         ] {
             let answer = json!({
                 "jsonrpc": "2.0", "id": FOLDERS,
@@ -683,6 +674,20 @@ mod tests {
         ends.join().unwrap();
         assert_eq!(String::from_utf8(out).unwrap().lines().count(), 4);
         assert!(started.elapsed() < 2 * FOLDERS_WAIT);
+    }
+
+    #[test]
+    fn an_editor_that_starts_the_bridge_at_home_says_where_it_is() {
+        let folders = |text: &str| folders_of_the_editor(Some(text.into()));
+        assert_eq!(folders("/work/acme"), [PathBuf::from("/work/acme")]);
+        let two = [PathBuf::from("/work/a b"), PathBuf::from("/work/c")];
+        assert_eq!(folders("/work/a b,/work/c"), two);
+        assert_eq!(folders("/work/a b;/work/c;"), two);
+        assert!(folders_of_the_editor(None).is_empty());
+        #[cfg(windows)]
+        assert_eq!(folders("D:/work"), [PathBuf::from("D:/work")]);
+        #[cfg(not(windows))]
+        assert_eq!(folders("/work/a b:/work/c"), two);
     }
 
     #[test]

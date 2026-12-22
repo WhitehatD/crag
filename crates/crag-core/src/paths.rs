@@ -13,9 +13,37 @@ pub fn slash(p: impl AsRef<OsStr>) -> String {
     Path::new(p.as_ref()).to_string_lossy().replace('\\', "/")
 }
 
+/// `path` without a slash before its drive: Cursor names a folder on Windows
+/// `/c:/work`, the way an address does.
+pub fn without_slash(path: &str) -> &str {
+    match path.as_bytes() {
+        [b'/', drive, b':', rest @ ..]
+            if drive.is_ascii_alphabetic() && matches!(rest, [] | [b'/' | b'\\', ..]) =>
+        {
+            &path[1..]
+        }
+        _ => path,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slash_before_a_drive_is_no_part_of_the_path() {
+        for (given, path) in [
+            ("/c:/work", "c:/work"),
+            (r"/D:\work", r"D:\work"),
+            ("/c:", "c:"),
+            ("/c:x", "/c:x"),
+            ("/c/work", "/c/work"),
+            ("c:/work", "c:/work"),
+            ("/", "/"),
+        ] {
+            assert_eq!(without_slash(given), path);
+        }
+    }
 
     #[test]
     fn every_backslash_becomes_a_slash_and_nothing_else_changes() {

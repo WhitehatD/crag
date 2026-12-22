@@ -4,8 +4,8 @@
 use crate::harness::Harness;
 use anyhow::{bail, ensure, Context, Result};
 use crag_core::clock::local_minute;
-use crag_core::forget::{self, Done, Found, Seen, What};
-use crag_core::keep::Folder;
+use crag_core::forget::{self, short, Done, Found, Note, Seen, What};
+use crag_core::keep::{self, Folder, Rules, Why};
 use crag_core::paths::slash;
 use crag_core::record::Install;
 use crag_core::words::{many, plural, printable};
@@ -23,11 +23,13 @@ USAGE:
     crag forget folder <folder>      Erase everything about a folder
         --notes                      Also the notes that were saved there. From a shared
                                      core they go on every computer that has it
+    crag forget note <number>        Erase one note
         --yes                        Do not ask
 
 It shows what it found and asks before it erases. What you typed, the answers, and
 every command with what it printed go, from the tables, the search index and the
-file itself. Nothing more is recorded of a session that was forgotten.
+file itself. Nothing more is recorded of a session that was forgotten. Notes stay
+without --notes, and your agents still get them.
 
 The ledger is written anew for this. That takes about three seconds for 100 MB, and
 for that time up to three times its size of free disk space. Agents wait for it.
@@ -94,8 +96,20 @@ pub fn command(
         },
         ["session", id] => What::Session(forget::session_named(&conn, id)?),
         ["folder", folder] => What::Folder(named(&here.folder.join(folder))),
+        ["note", first, ref more @ ..] => {
+            let ids: Vec<&str> = std::iter::once(first).chain(more.iter().copied()).collect();
+            return notes(&conn, here, &ids, yes, person, out);
+        }
         _ => bail!("crag forget does not know {:?}\n\n{USAGE}", words.join(" ")),
     };
+    // Before anybody is asked: what is forgotten has to be written down there first.
+    if let Err(why) = keep::load(&here.crag_home).kept() {
+        bail!(
+            "nothing was erased. {} cannot be read: {why}. {}",
+            slash(here.crag_home.join("privacy.toml")),
+            keep::REPAIR
+        );
+    }
 
     let found = forget::look(&conn, &here.crag_home, &what)?;
     if found.is_empty() {
@@ -111,16 +125,57 @@ pub fn command(
         writeln!(out, "{line}")?;
     }
     clean_beside(here);
-    write!(out, "{}", done_text(&what, &done))?;
+    let rules = keep::load(&here.crag_home);
+    let stay = if with_notes { &[][..] } else { &found.notes };
+    write!(out, "{}", done_text(&what, &found, stay, &done, &rules))?;
     write!(out, "{}", elsewhere_text(here, &found))?;
+    Ok(0)
+}
+
+/// `crag forget note <number>...`
+fn notes(
+    conn: &Connection,
+    here: &Here,
+    words: &[&str],
+    yes: bool,
+    person: Option<&mut dyn BufRead>,
+    out: &mut dyn Write,
+) -> Result<i32> {
+    let number = |word: &&str| {
+        let digits = word.trim_start_matches('#').trim_end_matches(',');
+        let how = || format!("{word:?} is not the number of a note, like 12");
+        digits.parse::<i64>().with_context(how)
+    };
+    let ids = words.iter().map(number).collect::<Result<Vec<i64>>>()?;
+    let found = forget::notes_numbered(conn, &ids)?;
+    writeln!(out, "This is erased:")?;
+    write!(out, "{}", note_lines(&found))?;
+    write!(out, "{}", shared_text(&found))?;
+    if !yes && !says_yes(person, out)? {
+        return Ok(1);
+    }
+    let done = forget::forget_notes(conn, here.install, &ids)?;
+    for line in crate::core_cmd::started_again(conn) {
+        writeln!(out, "{line}")?;
+    }
+    write!(
+        out,
+        "{}{}",
+        match &done.left {
+            None => "\nErased.\n".into(),
+            Some(why) => format!("\nErased from the ledger.\n{}", not_finished(why)),
+        },
+        deleted_text(&done)
+    )?;
     Ok(0)
 }
 
 /// A folder by its name. One that is gone can still be on record.
 fn named(path: &Path) -> Folder {
-    Folder::at(path).unwrap_or_else(|_| Folder {
-        path: slash(std::path::absolute(path).unwrap_or_else(|_| path.into())),
-        link: None,
+    Folder::at(path).unwrap_or_else(|_| {
+        Folder::named(slash(
+            std::path::absolute(path).unwrap_or_else(|_| path.into()),
+        ))
     })
 }
 
@@ -178,12 +233,6 @@ fn agent_name(agent: Option<&str>) -> String {
     printable(name)
 }
 
-/// How much of a session's number is shown. It is enough to name it by. When two
-/// begin the same, both are said in full.
-fn short(id: &str) -> &str {
-    id.char_indices().nth(8).map_or(id, |(at, _)| &id[..at])
-}
-
 fn name_of(what: &What) -> String {
     match what {
         What::Session(id) => format!("session {}", printable(short(id))),
@@ -225,7 +274,9 @@ fn found_text(what: &What, found: &Found, with_notes: bool) -> String {
         What::Session(_) => String::from("This is on record of the session:\n\n"),
         What::Folder(folder) => format!("This is on record about {}:\n\n", folder.path),
     };
-    if !found.sessions.is_empty() {
+    if found.sessions.is_empty() && !found.notes.is_empty() {
+        out += "  nothing any more that was typed, answered or run\n";
+    } else if !found.sessions.is_empty() {
         out += COLUMNS;
         for seen in found.sessions.iter().take(SHOWN) {
             out += &session_line(seen);
@@ -250,67 +301,128 @@ fn found_text(what: &What, found: &Found, with_notes: bool) -> String {
             crag_core::words::grouped(found.elsewhere)
         );
     }
+    if !found.beside.is_empty() {
+        out += "\nThese ran in the same folder at the same time, and nobody typed in them. They can be\n\
+                helpers that the agent started. They stay, unless you erase them too:\n";
+        for seen in found.beside.iter().take(SHOWN) {
+            out += &session_line(seen);
+        }
+    }
     if found.notes.is_empty() {
         return out;
     }
     let is = |n: usize| if n == 1 { "was" } else { "were" };
     let n = found.notes.len();
     out += &format!("\n{} {} saved there:\n", plural(n, "note"), is(n));
-    for note in found.notes.iter().take(20) {
-        out += &format!("  #{} {}\n", note.id, printable(&note.says));
-    }
-    if n > 20 {
-        out += &format!("  and {} more\n", n - 20);
-    }
+    out += &note_lines(&found.notes);
     out += match (with_notes, n) {
         (true, 1) => "It is erased as well.\n",
         (true, _) => "They are erased as well.\n",
         (false, 1) => {
-            "It stays, since an agent kept it on purpose. With --notes it is erased too.\n"
+            "It stays, and your agents still get it, since one kept it on purpose. With --notes it\n\
+             is erased too.\n"
         }
         (false, _) => {
-            "They stay, since an agent kept them on purpose. With --notes they are erased too.\n"
+            "They stay, and your agents still get them, since they were kept on purpose. With\n\
+             --notes they are erased too.\n"
         }
     };
-    let mut shared: Vec<&str> = found
-        .notes
-        .iter()
-        .filter_map(|n| n.shared.as_deref())
-        .collect();
-    shared.sort_unstable();
-    shared.dedup();
-    if with_notes && !shared.is_empty() {
-        out += &format!(
-            "Some are in {}, which others have. They lose the words too, at their next sync.\n",
-            shared
-                .iter()
-                .map(|name| printable(name))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+    if with_notes {
+        out += &shared_text(&found.notes);
     }
     out
 }
 
-fn done_text(what: &What, done: &Done) -> String {
-    let mut out = match &done.left {
-        None => format!(
+/// How many notes are shown by name.
+const NOTES_SHOWN: usize = 20;
+
+fn note_lines(notes: &[Note]) -> String {
+    let shown = notes.iter().take(NOTES_SHOWN);
+    let lines = shown.map(|note| format!("  #{} {}\n", note.id, printable(&note.says)));
+    let mut out: String = lines.collect();
+    if notes.len() > NOTES_SHOWN {
+        out += &format!("  and {} more\n", notes.len() - NOTES_SHOWN);
+    }
+    out
+}
+
+fn shared_text(notes: &[Note]) -> String {
+    let mut shared: Vec<&str> = notes.iter().filter_map(|n| n.shared.as_deref()).collect();
+    shared.sort_unstable();
+    shared.dedup();
+    if shared.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = shared.iter().map(|name| printable(name)).collect();
+    format!(
+        "Some are in {}, which others have. They lose the words too, at their next sync.\n",
+        names.join(", ")
+    )
+}
+
+/// What came of it. `stay` are the notes that were left.
+fn done_text(what: &What, found: &Found, stay: &[Note], done: &Done, rules: &Rules) -> String {
+    let left = done.left.as_deref().map(not_finished).unwrap_or_default();
+    let mut out = match (stay.len(), &done.left) {
+        (0, None) => format!(
             "\nErased. Nothing of {} is in the ledger or in its files any more.\n",
             name_of(what)
         ),
-        Some(why) => format!("\nErased from the ledger.\n{}", not_finished(why)),
-    };
-    match what {
-        What::Session(_) => {
-            out += "Nothing more of the session is recorded, even if it is still open.\n"
-        }
-        What::Folder(folder) => {
-            out += &format!(
-                "crag goes on recording there. To end that: crag keep-out add \"{}\"\n",
-                folder.path
+        (0, Some(_)) => format!("\nErased from the ledger.\n{left}"),
+        (n, _) => {
+            let (what, one) = match what {
+                What::Session(id) => ("session", printable(short(id))),
+                What::Folder(folder) => ("folder", format!("\"{}\"", folder.path)),
+            };
+            format!(
+                "\nErased, except {}, which your agents still get:\n{}\
+                 This erases {} too:\n  crag forget {what} {one} --notes\n{left}",
+                plural(n, "note"),
+                note_lines(stay),
+                if n == 1 { "it" } else { "them" }
             )
         }
-    }
+    };
+    out += &match what {
+        What::Session(_) => {
+            let mut unseen = found.sessions.iter().filter_map(|seen| {
+                let agent = Harness::parse(seen.agent.as_deref()?)?;
+                (!agent.sees_a_save()).then(|| agent.dialect().display)
+            });
+            let ends = unseen.next().map_or_else(String::new, |agent| {
+                format!(
+                    "{agent} does not tell crag which session saves a note, so close the session if \
+                     it is open.\n"
+                )
+            });
+            format!("Nothing more of the session is recorded, even if it is still open.\n{ends}")
+        }
+        What::Folder(folder) => {
+            let path = &folder.path;
+            let end = format!("To keep crag out of it: crag keep-out add \"{path}\"\n");
+            match (rules.keeps_out_of(Path::new(path)), rules.runs()) {
+                (Some(_), _) => {
+                    "crag leaves this folder alone, so nothing new is recorded there.\n".into()
+                }
+                (None, Err(Why::Paused(_))) => {
+                    format!("crag is paused now. After that it records in the folder again.\n{end}")
+                }
+                (None, Err(_)) => {
+                    "crag was removed from every agent, so nothing new is recorded.\n".into()
+                }
+                (None, Ok(())) => format!(
+                    "Sessions that were used in the folder are left alone from now on. What new ones do\n\
+                     there is recorded. {end}"
+                ),
+            }
+        }
+    };
+    out + &deleted_text(done)
+}
+
+/// What is to say of the notes that were erased.
+fn deleted_text(done: &Done) -> String {
+    let mut out = String::new();
     if !done.notes.is_empty() {
         out += &format!(
             "The words of {} are gone.\n",
@@ -350,6 +462,13 @@ fn elsewhere_text(here: &Here, found: &Found) -> String {
         "\ncrag cannot reach what is not its own: the agent's own history, backups you made, and\n\
          what the agent sent to its AI company.\n",
     );
+    // Its output goes to a file of crag's now ([`clean_beside`]).
+    let unit = here.home.join(".config/systemd/user/crag.service");
+    if cfg!(target_os = "linux") && unit.exists() {
+        out +=
+            "An earlier version of crag wrote how your prompts begin into the log of the system.\n\
+                This shows it: journalctl --user -u crag\n";
+    }
     let mut copies: Vec<String> = Vec::new();
     for h in Harness::ALL {
         let ids: Vec<&str> = found
@@ -560,6 +679,163 @@ mod tests {
         assert_eq!(status(&bed.conn()), "");
     }
 
+    /// The natural order: only the first run says that notes stay and how they go.
+    #[test]
+    fn notes_that_stayed_are_said_and_still_go_when_they_are_asked_for() {
+        let bed = Bed::new("stayed");
+        std::fs::create_dir_all(bed.dir.join("one")).unwrap();
+        let one = named(&bed.dir.join("one")).path;
+        let save = |session: &str, story: &str| {
+            let conn = bed.conn();
+            let new = crag_core::record::NewNote {
+                story,
+                note_type: "decision",
+                ..Default::default()
+            };
+            let note = crag_core::save_note(&conn, &new).unwrap();
+            crag_core::origin::record_session(&conn, note, session).unwrap();
+            let logged = crag_core::refs::Logged {
+                folder: Some(&one),
+                note_id: Some(note),
+                ..Default::default()
+            };
+            crag_core::refs::log_attempt(&conn, crag_core::refs::Attempt::Refs, &logged).unwrap();
+            note
+        };
+        let has = |note: i64| {
+            let sql = "SELECT COUNT(*) FROM insights WHERE id = ?1 AND status = 'active'";
+            let left: i64 = bed.conn().query_row(sql, [note], |r| r.get(0)).unwrap();
+            left == 1
+        };
+        for (session, folder) in [(ONE, &one), (TWO, &one)] {
+            bed.see(session, folder, Kind::Message, "the pin");
+        }
+        let first = save(ONE, "The pin is papaya19");
+        let second = save(TWO, "The door is quince42");
+
+        let (_, said) = bed.run(&["session", "9f1c2a3b", "--yes"], None);
+        let still = format!(
+            "\nErased, except 1 note, which your agents still get:\n  #{first} The pin is papaya19\n\
+             This erases it too:\n  crag forget session 9f1c2a3b --notes\n"
+        );
+        assert!(said.contains(&still), "{said}");
+        assert!(!said.contains("Nothing of"), "{said}");
+        let (code, said) = bed.run(&["session", "9f1c2a3b", "--notes", "--yes"], None);
+        assert!(said.contains("nothing any more that was typed"), "{said}");
+        assert!(
+            said.contains("Nothing of session 9f1c2a3b is in the ledger"),
+            "{said}"
+        );
+        assert_eq!((code, has(first), has(second)), (0, false, true));
+
+        let (_, said) = bed.run(&["folder", &one, "--yes"], None);
+        assert!(
+            said.contains(&format!("  crag forget folder \"{one}\" --notes\n")),
+            "{said}"
+        );
+        // Also by a folder above, and by its number.
+        let above = named(&bed.dir).path;
+        let (_, said) = bed.run(&["folder", &above], None);
+        assert!(
+            said.contains(&format!("#{second} The door is quince42")),
+            "{said}"
+        );
+        let (code, said) = bed.run(&["note", &format!("#{second}")], Some("yes\n"));
+        assert!(
+            said.contains("The door is quince42") && said.contains("\nErased.\n"),
+            "{said}"
+        );
+        assert_eq!((code, has(second)), (0, false));
+        let (_, said) = bed.run(&["folder", &one, "--notes"], None);
+        assert_eq!(said, format!("Nothing about {one} is on record.\n"));
+        assert!(bed
+            .why(&["note", "x"])
+            .contains("is not the number of a note"));
+        assert!(bed.why(&["note", "99"]).contains("there is no note #99"));
+    }
+
+    #[test]
+    fn what_is_said_after_a_folder_was_forgotten_is_what_holds_now() {
+        let bed = Bed::new("after");
+        let acme = named(&bed.dir.join("acme")).path;
+        let forgets = || {
+            bed.see(ONE, &acme, Kind::Message, "one");
+            bed.run(&["folder", &acme, "--yes"], None).1
+        };
+        assert!(
+            forgets().contains("What new ones do\nthere is recorded. To keep crag out of it: crag")
+        );
+        let home = bed.here().crag_home;
+        keep::change(&home, |kept| kept.begin_pause(0, None)).unwrap();
+        assert!(forgets().contains("crag is paused now. After that it records"));
+        keep::change(&home, |kept| {
+            kept.end_pause(1);
+            kept.add_folder(named(Path::new(&acme)))
+        })
+        .unwrap();
+        let said = forgets();
+        assert!(
+            said.contains("crag leaves this folder alone, so nothing new"),
+            "{said}"
+        );
+        assert!(!said.contains("To keep crag out"), "{said}");
+
+        // Rules that cannot be read are said before anybody is asked.
+        bed.see(ONE, &acme, Kind::Message, "one");
+        std::fs::write(home.join("privacy.toml"), "").unwrap();
+        for words in [&["last"][..], &["folder", &acme, "--yes"]] {
+            let why = bed.why(words);
+            assert!(
+                why.starts_with("nothing was erased. ") && why.contains("reset"),
+                "{why}"
+            );
+        }
+        assert_eq!(bed.count(), 1);
+    }
+
+    #[test]
+    fn an_agent_that_does_not_say_who_saves_is_named() {
+        let bed = Bed::new("cursor");
+        let o = Observation {
+            folder: "/work".into(),
+            project: None,
+            harness: Some("cursor".into()),
+            session_id: Some(ONE.into()),
+            seen: Kind::Message,
+            tool: None,
+            subject: None,
+            text: "hello".into(),
+            said_by: None,
+        };
+        observe::record(&bed.conn(), &o).unwrap();
+        let (_, said) = bed.run(&["last", "--yes"], None);
+        assert!(
+            said.contains("Cursor does not tell crag which session saves a note"),
+            "{said}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_log_of_the_system_is_named_where_crag_is_a_service_of_it() {
+        let bed = Bed::new("journal");
+        let forgets = || {
+            bed.see(ONE, "/work", Kind::Message, "one");
+            let conn = bed.conn();
+            let rules = bed.here().crag_home;
+            // The same session again: it is not left alone for this test.
+            let _ = std::fs::remove_file(rules.join("privacy.toml"));
+            let _ = std::fs::remove_file(rules.join("privacy.there"));
+            drop(conn);
+            bed.run(&["last", "--yes"], None).1
+        };
+        assert!(!forgets().contains("journalctl"));
+        let unit = bed.dir.join(".config/systemd/user/crag.service");
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        std::fs::write(unit, "").unwrap();
+        assert!(forgets().contains("journalctl --user -u crag"));
+    }
+
     #[test]
     fn a_folder_goes_with_yes_said_ahead_and_its_notes_when_asked_for() {
         let bed = Bed::new("folder");
@@ -590,12 +866,18 @@ mod tests {
             said.contains("1 of these came from other folders"),
             "{said}"
         );
-        assert!(said.contains("\n1 note was saved there:\n  #1 Acme pays in advance.\nIt stays"));
+        assert!(
+            said.contains("\n1 note was saved there:\n  #1 Acme pays in advance.\nIt stays, and")
+        );
 
         let (code, said) = bed.run(&["folder", &acme, "--notes", "--yes"], None);
         assert_eq!(code, 0);
         assert!(said.contains("It is erased as well."), "{said}");
         assert!(said.contains("The words of 1 note are gone."), "{said}");
+        assert!(
+            said.contains(&format!("Nothing of {path} is in the ledger")),
+            "{said}"
+        );
         assert!(
             said.contains(&format!("crag keep-out add \"{path}\"")),
             "{said}"

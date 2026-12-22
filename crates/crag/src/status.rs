@@ -26,7 +26,13 @@ fn render(here: &Here, install: &Install, daemon_url: &str) -> String {
     out.push_str(&format!("crag {}\n", env!("CARGO_PKG_VERSION")));
     out.push_str(&format!("ledger    {}\n", crag_core::paths::slash(db)));
 
-    match daemon_health(daemon_url) {
+    let health = daemon_health(daemon_url);
+    let broken = match (&health, db.exists()) {
+        (_, false) => Some("crag is not set up on this computer. `crag init` does that"),
+        (None, true) => Some("the background program does not run. `crag init` starts it"),
+        (Some(_), true) => None,
+    };
+    match health {
         Some(h) => {
             let same = h["db_path"]
                 .as_str()
@@ -52,7 +58,8 @@ fn render(here: &Here, install: &Install, daemon_url: &str) -> String {
     }
 
     let folder = std::env::current_dir().unwrap_or_default();
-    out.push_str(&crate::keep_cmd::status(&here.crag_home(), &folder));
+    let crag_home = here.crag_home();
+    out.push_str(&crate::keep_cmd::status(&crag_home, &folder, broken));
     out.push_str(&format!("counts    {}\n", crate::telemetry::line(here)));
 
     let conn =

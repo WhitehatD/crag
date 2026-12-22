@@ -23,7 +23,7 @@ const CRAG = /* crag:config */ null;
 
 // The most calls or sessions remembered at once, so a long-running server
 // never grows without bound.
-const MAX_TRACKED = 256;
+const MAX_TRACKED = 4096;
 
 // Runs not yet finished. OpenCode waits for a plugin's cleanup when it shuts
 // down, and the cleanup waits for these, so a turn's last run (its reply,
@@ -104,6 +104,26 @@ function asText(value) {
   }
 }
 
+/**
+ * Stops a call of crag's own tools when crag says that it is not to be made: in a
+ * session it was told to leave alone. No other call is ever stopped.
+ */
+function stopRefused(text) {
+  const mark = "crag-refuses: ";
+  if (text.startsWith(mark)) throw new Error(text.slice(mark.length));
+}
+
+/**
+ * The session of the subagent whose answer a call gives, if it is one: OpenCode says
+ * it beside the answer, before it in the text, or the agent named it.
+ */
+function subagentOf(tool, args, metadata, text) {
+  if (tool !== "task") return undefined;
+  const said = metadata && (metadata.sessionId || metadata.sessionID);
+  const written = typeof text === "string" ? text.match(/\bses_\w+/) : null;
+  return said || (args && args.task_id) || (written && written[0]) || undefined;
+}
+
 /** What crag said before a call and after it, as one text. */
 function joined(...texts) {
   return texts.filter(Boolean).join("\n\n");
@@ -144,9 +164,16 @@ function v1Result(output) {
 }
 
 async function server({ directory }) {
-  // Sessions a subagent runs in: their prompts are the parent agent's
-  // words, not a person's, and their replies are not the turn's answer.
-  const children = new Set();
+  // Sessions a subagent runs in, each with the session it works for: their
+  // prompts are the parent agent's words, not a person's, and their replies are
+  // not the turn's answer. What such a session read, its parent hears, so crag
+  // is told whose it is.
+  const parents = new Map();
+  const headOf = (id) => {
+    let head = parents.get(id);
+    for (let n = 0; n < 16 && parents.has(head); n++) head = parents.get(head);
+    return head;
+  };
   // What crag said before a tool ran, by call, delivered with its result.
   const before = new Map();
   // Failed calls already reported, by call.
@@ -160,7 +187,7 @@ async function server({ directory }) {
     },
 
     "chat.message": async (input, output) => {
-      if (!wants("prompt") || children.has(input.sessionID)) return;
+      if (!wants("prompt") || parents.has(input.sessionID)) return;
       const prompt = output.parts
         .filter((p) => p.type === "text" && !p.synthetic && !p.ignored)
         .map((p) => p.text)
@@ -183,10 +210,12 @@ async function server({ directory }) {
       if (!wants("pre-tool")) return;
       const text = await crag("pre-tool", {
         session_id: input.sessionID,
+        parent_session_id: headOf(input.sessionID),
         cwd: directory,
         tool_name: input.tool,
         tool_input: output.args,
       });
+      stopRefused(text);
       if (text) {
         before.set(input.callID, text);
         bounded(before);
@@ -199,6 +228,13 @@ async function server({ directory }) {
       const text = wants("post-tool")
         ? await crag("post-tool", {
             session_id: input.sessionID,
+            parent_session_id: headOf(input.sessionID),
+            child_session_id: subagentOf(
+              input.tool,
+              input.args,
+              output && output.metadata,
+              output && output.output,
+            ),
             cwd: directory,
             tool_name: input.tool,
             tool_input: input.args,
@@ -215,13 +251,13 @@ async function server({ directory }) {
         case "session.created":
         case "session.updated":
           if (p.info && p.info.parentID) {
-            children.add(p.info.id);
-            bounded(children);
+            parents.set(p.info.id, p.info.parentID);
+            bounded(parents);
           }
           return;
         case "message.updated": {
           const info = p.info;
-          if (!info || info.role !== "assistant" || children.has(info.sessionID)) return;
+          if (!info || info.role !== "assistant" || parents.has(info.sessionID)) return;
           const seen = replies.get(info.sessionID);
           if (!seen || seen.messageID !== info.id) {
             replies.set(info.sessionID, { messageID: info.id, parts: new Map() });
@@ -251,6 +287,8 @@ async function server({ directory }) {
             before.delete(part.callID);
             await crag("post-tool", {
               session_id: part.sessionID,
+              parent_session_id: headOf(part.sessionID),
+              child_session_id: subagentOf(part.tool, part.state.input, part.state.metadata),
               cwd: directory,
               tool_name: part.tool,
               tool_input: part.state.input,
@@ -304,7 +342,8 @@ function withV2Text(result, text) {
 
 async function setup(ctx) {
   const controller = new AbortController();
-  // Per session: whether a subagent runs it, and where it stands.
+  // Per session: the one it works for, when a subagent runs it, and where it
+  // stands.
   const sessions = new Map();
   // What crag said with each session's latest prompt, given to every model
   // request of that turn.
@@ -314,16 +353,21 @@ async function setup(ctx) {
 
   const fallback = ctx.location && ctx.location.directory;
 
-  /** A session's working folder and whether a subagent runs it; cached. */
-  async function session(sessionID) {
+  /**
+   * A session's working folder and, when a subagent runs it, the session at the
+   * head of those it works for; cached.
+   */
+  async function session(sessionID, depth = 0) {
     const known = sessions.get(sessionID);
     if (known) return known;
-    let info = { cwd: fallback, child: false };
+    let info = { cwd: fallback, head: undefined };
     try {
       const s = await ctx.session.get({ sessionID });
+      const parent = s && s.parentID;
+      const above = parent && depth < 16 ? await session(parent, depth + 1) : undefined;
       info = {
         cwd: (s && s.location && s.location.directory) || fallback,
-        child: Boolean(s && s.parentID),
+        head: (above && above.head) || parent || undefined,
       };
     } catch {}
     sessions.set(sessionID, info);
@@ -360,7 +404,7 @@ async function setup(ctx) {
       const prompt = (event.prompt && event.prompt.text ? event.prompt.text : "").trim();
       if (!prompt) return;
       const s = await session(event.sessionID);
-      if (s.child) return;
+      if (s.head) return;
       const text = await crag("prompt", { session_id: event.sessionID, cwd: s.cwd, prompt });
       if (text) {
         atPrompt.set(event.sessionID, text);
@@ -380,10 +424,12 @@ async function setup(ctx) {
       const s = await session(event.sessionID);
       const text = await crag("pre-tool", {
         session_id: event.sessionID,
+        parent_session_id: s.head,
         cwd: s.cwd,
         tool_name: event.tool,
         tool_input: event.input,
       });
+      stopRefused(text);
       if (text) {
         before.set(event.id, text);
         bounded(before);
@@ -399,8 +445,11 @@ async function setup(ctx) {
       return;
     }
     const s = await session(event.sessionID);
+    const result = event.result || {};
     const payload = {
       session_id: event.sessionID,
+      parent_session_id: s.head,
+      child_session_id: subagentOf(event.tool, event.input, result.metadata, v2Result(event.result)),
       cwd: s.cwd,
       tool_name: event.tool,
       tool_input: event.input,
@@ -429,7 +478,7 @@ async function setup(ctx) {
         const data = event && event.data;
         if (!data || !data.sessionID) continue;
         const s = await session(data.sessionID);
-        if (s.child) continue;
+        if (s.head) continue;
         const reply = await lastReply(data.sessionID);
         if (reply) {
           await crag("reply", { session_id: data.sessionID, cwd: s.cwd, last_assistant_message: reply });

@@ -15,10 +15,7 @@ fn at(iso: &str) -> u64 {
 
 /// The rules of a computer with these folders on its list and this home folder.
 fn listing(home: &str, folders: &[&str]) -> Rules {
-    let folders = folders.iter().map(|path| Folder {
-        path: path.to_string(),
-        link: None,
-    });
+    let folders = folders.iter().map(|path| Folder::named(*path));
     let kept = Kept {
         folders: folders.collect(),
         ..Kept::default()
@@ -137,6 +134,39 @@ fn a_link_to_a_folder_and_a_link_out_of_one_are_followed() {
     assert!(stands(&rules, dir.join("shortcut/src")) && stands(&rules, &acme));
 
     assert!(Folder::at(&dir.join("no such folder")).is_err());
+}
+
+/// A person who gives a folder another name does not think of crag.
+#[test]
+fn a_folder_that_was_moved_is_left_alone_where_it_is_now() {
+    let dir = scratch("moved");
+    let acme = dir.join("clients/acme");
+    std::fs::create_dir_all(acme.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("archive/work")).unwrap();
+    let folder = Folder::at(&acme).unwrap();
+    // Not every disk says when a folder was made.
+    if folder.id.is_none() {
+        return;
+    }
+    let crag = dir.join(".crag");
+    change(&crag, |kept| kept.add_folder(folder)).unwrap();
+    std::fs::rename(&acme, dir.join("archive/acme-2026")).unwrap();
+    let there = dir.join("archive/acme-2026/src");
+    let rules = load(&crag);
+    assert!(stands(&rules, &there) && stands(&rules, acme.join("src")));
+    assert!(!stands(&rules, dir.join("archive/work")));
+    assert!(runs(
+        &rules,
+        &names::text_of(&dir.join("archive/work")),
+        "cat ../acme-2026/src/a.txt"
+    ));
+    assert_eq!(
+        rules.keeps_out_of(&there),
+        Some(Why::Folder(names::text_of(&acme)))
+    );
+    // Another one in its old place, and the old one is no longer looked for.
+    std::fs::create_dir_all(&acme).unwrap();
+    assert!(stands(&load(&crag), &acme) && !stands(&load(&crag), &there));
 }
 
 #[cfg(windows)]
@@ -287,6 +317,118 @@ fn a_command_that_goes_into_a_folder_from_elsewhere_is_found() {
     }
 }
 
+/// The ways a shell can write the name of a folder without writing it out, and the
+/// address of one.
+#[test]
+fn a_name_in_braces_brackets_or_an_address_is_found() {
+    let rules = listing(
+        "/home/emily",
+        &[
+            "/srv/clients/acme",
+            "/srv/clients/big acme",
+            "/srv/caf\u{e9}",
+        ],
+    );
+    for command in [
+        "cat ../clients/{beta,acme}/x.txt",
+        "cat ../{clients/{beta,acme},docs}/x.txt",
+        "cat ../clients/[a]cme/x.txt",
+        "cat ../clients/[!b]cme/x.txt",
+        "cat ../clients/[A-C]cm[[:alpha:]]/x.txt",
+        "cat ../clients/ac{l..n}e/x.txt",
+        "cat ../clients/big\\ acme/x.txt",
+        "cat \"../clients\"/big\\ acme/x.txt",
+        "cat --from=../clients/acme/x.txt",
+        "curl file:///srv/clients/big%20acme/x.txt",
+        "curl FILE://localhost/srv/clients/acme/x.txt",
+        "git show 'HEAD:../clients/big acme/x.txt'",
+        "ls ../clients/{a,b,c,d}{1,2,3,4,5}{6,7,8,9,0}/x",
+    ] {
+        assert!(runs(&rules, "/srv/work", command), "{command}");
+    }
+    for command in [
+        "cat ../clients/{beta,gamma}/x.txt",
+        "cat ../clients/[b]cme/x.txt",
+        "cat ../clients/[!a]cme/x.txt",
+        "echo ${acme} {acme} [acme]",
+        "cat 'app/[id]/page.tsx'",
+        "awk '{print $1}' a.txt",
+        "curl https://acme.com/srv/clients/big%20acme",
+    ] {
+        assert!(!runs(&rules, "/srv/work", command), "{command}");
+    }
+    let asks = |value: &str| {
+        let values = [value.to_string()];
+        let said = Said {
+            values: &values,
+            ..Said::default()
+        };
+        says(&rules, "/srv/work", said)
+    };
+    assert!(asks("file:///srv/clients/big%20acme/x.txt"));
+    assert!(asks("../clients/{beta,acme}/**/*.md"));
+    assert!(!asks("file:///srv/clients/big%20beta/x.txt"));
+    // git writes the bytes of a letter as numbers.
+    assert!(prints(&rules, "/srv", r#" M "caf\303\251/a.txt""#));
+    assert!(prints(&rules, "/srv", r#"+++ "b/caf\303\251/a.txt""#));
+    assert!(!prints(&rules, "/srv", r#" M "caf\303\250/a.txt""#));
+}
+
+#[test]
+fn a_share_is_found_in_a_command_and_in_an_address() {
+    let rules = listing("C:/Users/emily", &[r"\\office\legal"]);
+    for command in [
+        r"type \\office\legal\x.txt",
+        r"cd \\OFFICE\legal && dir",
+        "curl file://office/legal/x.txt",
+        "cat //office/legal/x.txt",
+    ] {
+        assert!(runs(&rules, "D:/work", command), "{command}");
+    }
+    assert!(!runs(&rules, "D:/work", r"type \\office\public\x.txt"));
+    assert_eq!(
+        folder_of_uri("file://office/legal/a%20b").unwrap(),
+        Path::new("//office/legal/a b")
+    );
+    assert_eq!(
+        folder_of_uri("file:///d%3A/work").unwrap(),
+        Path::new("d:/work")
+    );
+    assert_eq!(
+        folder_of_uri("file:///home/emily").unwrap(),
+        Path::new("/home/emily")
+    );
+    assert_eq!(folder_of_uri("https://crag.sh/x"), None);
+}
+
+/// Cursor names the folder it has open on Windows the way an address does.
+#[test]
+fn a_drive_with_a_slash_before_it_is_the_same_place() {
+    let rules = listing("C:/Users/emily", &["C:/Users/emily/clients/acme"]);
+    for place in [
+        "/c:/Users/emily/clients/acme",
+        "/C:/Users/emily/clients/acme/src",
+        r"/c:\Users\emily\clients\acme",
+        "/c/Users/emily/clients/acme/src",
+    ] {
+        assert!(stands(&rules, place), "{place}");
+        let places = [PathBuf::from(place)];
+        let look = Past::of_record(&rules);
+        let m = Moment {
+            places: &places,
+            ..Moment::default()
+        };
+        assert!(look.may_alone(&m).is_err(), "{place}, in the record");
+    }
+    assert!(!stands(&rules, "/c:/Users/emily/clients/acme-2"));
+    assert!(runs(&rules, "/c:/Users/emily", "cat clients/acme/x"));
+    assert!(prints(
+        &rules,
+        "/c:/Users/emily/work",
+        "/c:/Users/emily/clients/acme/x: 12"
+    ));
+}
+
 #[test]
 fn what_is_printed_typed_or_answered_counts_only_with_a_path_in_it() {
     let rules = listing("/home/emily", &["/home/emily/clients/acme", "/work/docs"]);
@@ -380,6 +522,191 @@ fn a_marker_is_found_from_outside_and_a_share_is_never_asked() {
     assert!(started.elapsed() < Duration::from_secs(1));
 }
 
+/// git shows a file with `a/` and `b/` before its name, from the top of the repository.
+#[test]
+fn what_git_shows_of_a_folder_inside_a_repository_is_found() {
+    let dir = scratch("diff");
+    for kind in ["listed", "marked"] {
+        let top = dir.join(kind);
+        for name in ["private", "pri vate", "app"] {
+            std::fs::create_dir_all(top.join(name)).unwrap();
+            std::fs::write(top.join(name).join("key.txt"), "one\n").unwrap();
+        }
+        git(&top, &["init", "-q"]);
+        git(&top, &["add", "."]);
+        git(&top, &["commit", "-q", "-m", "first"]);
+        let rules = match kind {
+            "listed" => {
+                let folders = ["private", "pri vate"].map(|n| names::text_of(&top.join(n)));
+                listing("/home/emily", &[&folders[0], &folders[1]])
+            }
+            _ => {
+                for name in ["private", "pri vate"] {
+                    std::fs::create_dir_all(top.join(name).join(".crag")).unwrap();
+                    std::fs::write(top.join(name).join(MARKER), "").unwrap();
+                }
+                listing("/home/emily", &[])
+            }
+        };
+        let shows = |args: &[&str], from: &str| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(top.join(from))
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(text.contains("key.txt"), "{args:?}: {text}");
+            let command = format!("git {}", args.join(" "));
+            let said = Said {
+                command: &command,
+                text: &text,
+                ..Said::default()
+            };
+            says(&rules, &names::text_of(&top.join(from)), said)
+        };
+        for name in ["private", "pri vate"] {
+            std::fs::write(top.join(name).join("key.txt"), "two\n").unwrap();
+            for args in [&["diff"][..], &["diff", "--stat"], &["diff", "--no-prefix"]] {
+                for from in [".", "app"] {
+                    assert!(shows(args, from), "{kind}, {name}, from {from}: {args:?}");
+                }
+            }
+            git(&top, &["commit", "-qam", "second"]);
+            for args in [
+                &["show"][..],
+                &["log", "-p", "-1"],
+                &["log", "--name-only", "-1"],
+            ] {
+                assert!(shows(args, "app"), "{kind}, {name}: {args:?}");
+            }
+            let command = format!("git show 'HEAD:{name}/key.txt'");
+            assert!(
+                runs(&rules, &names::text_of(&top.join("app")), &command),
+                "{kind}: {command}"
+            );
+        }
+        std::fs::write(top.join("app/key.txt"), "two\n").unwrap();
+        assert!(!shows(&["diff"], "."), "{kind}: nothing private is in it");
+    }
+}
+
+#[test]
+fn a_repository_with_the_file_is_found_by_a_pattern_a_space_and_among_many() {
+    let dir = scratch("marked-many");
+    for n in 0..230 {
+        std::fs::create_dir_all(dir.join(format!("a{n:03}"))).unwrap();
+    }
+    for site in ["zz-site", "My Site"] {
+        std::fs::create_dir_all(dir.join(site).join(".crag")).unwrap();
+        std::fs::create_dir_all(dir.join(site).join("docs/v1")).unwrap();
+        std::fs::write(dir.join(site).join(MARKER), "").unwrap();
+    }
+    std::fs::create_dir_all(dir.join("work")).unwrap();
+    let base = names::text_of(&dir);
+    let rules = listing("/home/emily", &[]);
+    for command in [
+        "cat zz*/x.txt",
+        "cat zz-site/*.txt",
+        "head -5 zz-site/*.txt | tail -1",
+        "cat z?-site/docs/x.txt",
+        "cat */docs/x.txt",
+        "cat [z]z-site/x.txt",
+        "cat {a001,zz-site}/x.txt",
+        "cat **/x.txt",
+        "cat My\\ Site/x.txt",
+        "cat 'My Site'/x.txt",
+        "cat My*/docs/*.txt",
+    ] {
+        assert!(runs(&rules, &base, command), "{command}");
+    }
+    for command in [
+        "cat a0*/x.txt",
+        "cat */none/x.txt",
+        "ls a?01",
+        "rg -g '**/*.rs' token",
+    ] {
+        assert!(
+            !runs(&rules, &base, command) || command.starts_with("cat */"),
+            "{command}"
+        );
+    }
+    let many: String = (0..230)
+        .map(|n| format!("a{n:03}/x.txt:1:token\n"))
+        .collect();
+    assert!(!prints(&rules, &base, &many));
+    assert!(prints(
+        &rules,
+        &base,
+        &(many.clone() + "zz-site/x.txt:1:the key is 12\n")
+    ));
+    let work = format!("{base}/work");
+    for text in [
+        "My Site/x.txt",
+        "see ../My Site/docs/v1/x.txt for more",
+        "../My Site/x.txt:1: the key",
+        "found: ../My Site/x.txt",
+        &format!("{base}/My Site/docs/x.txt"),
+    ] {
+        let from = if text.starts_with("My") { &base } else { &work };
+        assert!(prints(&rules, from, text), "{text}");
+    }
+    assert!(!prints(
+        &rules,
+        &work,
+        "1 / 2 / 3, my site / x and My Sites/x"
+    ));
+}
+
+#[test]
+fn a_link_inside_what_is_searched_leads_where_it_leads() {
+    let dir = scratch("printed-link");
+    let acme = dir.join("clients/acme");
+    std::fs::create_dir_all(&acme).unwrap();
+    std::fs::create_dir_all(dir.join("work")).unwrap();
+    std::fs::write(acme.join("key.txt"), "x").unwrap();
+    link(&acme, &dir.join("work/shortcut"));
+    let rules = Rules::only(&Folder::at(&acme).unwrap(), &dir.join(".crag"));
+    let work = names::text_of(&dir.join("work"));
+    assert!(prints(&rules, &work, "./shortcut/key.txt:1:12"));
+    assert!(runs(&rules, &work, "cat shortcut/*.txt"));
+    assert!(runs(&rules, &work, "cat short*/key.txt"));
+    assert!(!prints(&rules, &work, "./other/key.txt:1:12"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(acme.join("key.txt"), dir.join("work/key")).unwrap();
+        assert!(prints(&rules, &work, "./key:1:12"));
+    }
+    // From inside a link, what is beside it has the names it really has.
+    std::fs::create_dir_all(dir.join("clients/tools")).unwrap();
+    link(&dir.join("clients/tools"), &dir.join("tools"));
+    let tools = names::text_of(&dir.join("tools"));
+    let from_there = format!(
+        "cat {}/../acme/key.txt",
+        names::text_of(&dir.join("clients/tools"))
+    );
+    assert!(runs(&rules, &tools, &from_there));
+}
+
+/// What was not looked at cannot be allowed.
+#[test]
+fn a_moment_with_more_names_than_can_be_looked_at_is_left_alone() {
+    let rules = listing("/home/emily", &[]);
+    let started = std::time::Instant::now();
+    let text: String = (0..1500).map(|n| format!("{n}/{n} ")).collect();
+    let said = Said {
+        text: &text,
+        ..Said::default()
+    };
+    let places = [PathBuf::from("/work")];
+    let m = Moment {
+        places: &places,
+        said,
+        ..Moment::default()
+    };
+    assert_eq!(rules.may(&m), Err(Why::TooMany));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
 #[test]
 fn a_long_text_with_patterns_in_it_does_not_hold_a_hook_up() {
     let rules = listing("/home/emily", &["/clients/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]);
@@ -405,10 +732,7 @@ fn the_rest_of_a_turn_goes_with_what_was_refused_in_it() {
     let dir = scratch("turn");
     let crag = dir.join(".crag");
     change(&crag, |kept| {
-        kept.add_folder(Folder {
-            path: "/clients/acme".into(),
-            link: None,
-        })
+        kept.add_folder(Folder::named("/clients/acme"))
     })
     .unwrap();
     let outside = [PathBuf::from("/work")];
@@ -465,15 +789,166 @@ fn the_rest_of_a_turn_goes_with_what_was_refused_in_it() {
     // The marks tell nobody which session or folder it was.
     for mark in std::fs::read_dir(marks(&crag)).unwrap() {
         let path = mark.unwrap().path();
-        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.is_empty() || (text.len() == 65 && !text.contains("acme")));
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         assert!(!name.contains("acme"), "{name}");
         assert_eq!(name.split('.').next().unwrap().len(), 32, "{name}");
     }
     // Let in again, it is a session like any other.
-    assert!(change(&crag, |kept| kept.remove_folder("/Clients/ACME/")).unwrap());
-    start_over(&crag);
+    let gone = change(&crag, |kept| kept.remove_folder("/Clients/ACME/")).unwrap();
+    let_in(&crag, &gone.unwrap());
     assert_eq!(step("s", true, &inside, "x"), None);
+}
+
+fn folder(path: &str) -> Folder {
+    Folder::named(path)
+}
+
+/// A session that was used in two folders is left alone until crag is in both again,
+/// however long that takes.
+#[test]
+fn a_session_stays_left_alone_until_crag_is_in_every_folder_it_was_used_in() {
+    let crag = scratch("two").join(".crag");
+    change(&crag, |kept| {
+        kept.add_folder(folder("/one"));
+        kept.add_folder(folder("/two"));
+    })
+    .unwrap();
+    let typed = |session: &str, place: &str| {
+        let places = [PathBuf::from(place)];
+        let m = Moment {
+            session: Some(session),
+            places: &places,
+            typed: true,
+            ..Moment::default()
+        };
+        may_begin(&crag, &m).err()
+    };
+    typed("both", "/one");
+    typed("both", "/two");
+    typed("in-two", "/two");
+    let let_in_again = |path: &str| {
+        let gone = change(&crag, |kept| kept.remove_folder(path)).unwrap();
+        let_in(&crag, &gone.unwrap());
+    };
+    let_in_again("/one");
+    assert_eq!(typed("both", "/work"), Some(Why::Began));
+    assert_eq!(typed("in-two", "/work"), Some(Why::Began));
+
+    // The marks of a turn go after a month, and these do not.
+    let old = std::time::SystemTime::now() - 2 * MARKS_STAY;
+    for mark in std::fs::read_dir(marks(&crag)).unwrap() {
+        let file = OpenOptions::new().append(true).open(mark.unwrap().path());
+        file.unwrap().set_modified(old).unwrap();
+    }
+    assert_eq!(typed("new", "/two"), Some(Why::Folder("/two".into())));
+    assert!(!mark(&crag, "in-two", TURN).exists(), "nothing was cleaned");
+    assert_eq!(typed("in-two", "/work"), Some(Why::Began));
+    let_in_again("/two");
+    assert_eq!(typed("both", "/work"), None);
+    assert_eq!(typed("in-two", "/work"), None);
+}
+
+/// What a task in the background finds out arrives when something else was typed long
+/// ago.
+#[test]
+fn nothing_an_agent_hands_on_is_kept_once_something_was_refused() {
+    let crag = scratch("relayed").join(".crag");
+    change(&crag, |kept| kept.add_folder(folder("/clients/acme"))).unwrap();
+    let places = [PathBuf::from("/work")];
+    let step = |session: &str, typed, relayed, text: &str| {
+        let m = Moment {
+            session: Some(session),
+            places: &places,
+            typed,
+            relayed,
+            said: Said {
+                text,
+                ..Said::default()
+            },
+            ..Moment::default()
+        };
+        may_begin(&crag, &m).err()
+    };
+    assert_eq!(step("s", true, false, "look for the key"), None);
+    assert!(step("s", false, false, "/clients/acme/key").is_some());
+    assert_eq!(step("s", false, true, "the key is 12"), Some(Why::Turn));
+    assert_eq!(step("s", true, false, "meanwhile, the tests"), None);
+    assert_eq!(step("s", false, false, "all passed"), None);
+    assert_eq!(step("s", false, true, "the key is 12"), Some(Why::Earlier));
+    assert_eq!(
+        step("s", false, false, "It is 12."),
+        Some(Why::Turn),
+        "the agent says it again"
+    );
+    assert_eq!(step("s", true, false, "thanks"), None);
+    assert_eq!(step("s", false, false, "all passed"), None);
+    assert_eq!(step("other", false, true, "the build is done"), None);
+
+    // The same for what was asked in a pause.
+    change(&crag, |kept| kept.begin_pause(0, None)).unwrap();
+    assert!(step("p", true, false, "ask somebody").is_some());
+    change(&crag, |kept| kept.end_pause(1)).unwrap();
+    assert_eq!(step("p", true, false, "thanks"), None);
+    assert_eq!(step("p", false, true, "done"), Some(Why::Earlier));
+
+    assert!(is_notice(" <task-notification>\n<result>12</result>"));
+    assert!(is_notice(
+        "<system-reminder>x</system-reminder>\n<agent-notification>y"
+    ));
+    assert!(!is_notice("what is a <task-notification>"));
+    let said = |command, values: &[String]| {
+        let said = Said {
+            command,
+            values,
+            text: "",
+        };
+        is_fetched("Read", &said)
+    };
+    let file = r"C:\Temp\claude\-work\9f1c\tasks\a1b2.output".to_string();
+    assert!(said("", &[file]) && said("tail -5 /tmp/claude/x/tasks/a.output", &[]));
+    assert!(!said("cat docs/tasks/a.md", &[]) && !said("ls /work/tasks/", &[]));
+    for tool in ["TaskOutput", "write_stdin", "read_agent", "wait"] {
+        assert!(is_fetched(tool, &Said::default()), "{tool}");
+    }
+    assert!(!is_fetched("Bash", &Said::default()));
+}
+
+/// Some agents run a subagent in a session of its own.
+#[test]
+fn what_one_session_of_a_family_read_the_others_know() {
+    let crag = scratch("family").join(".crag");
+    change(&crag, |kept| kept.add_folder(folder("/clients/acme"))).unwrap();
+    let places = [PathBuf::from("/work")];
+    let step = |session: &str, family: &[&str], typed, text: &str| {
+        let family: Vec<String> = family.iter().map(|id| id.to_string()).collect();
+        let m = Moment {
+            session: Some(session),
+            family: &family,
+            places: &places,
+            typed,
+            said: Said {
+                text,
+                ..Said::default()
+            },
+            ..Moment::default()
+        };
+        may_begin(&crag, &m).err()
+    };
+    assert_eq!(step("parent", &[], true, "ask the other agent"), None);
+    assert_eq!(step("child", &["parent"], false, "nothing here"), None);
+    assert!(step("child", &["parent"], false, "/clients/acme/key: 12").is_some());
+    assert_eq!(step("parent", &["child"], false, "12"), Some(Why::Turn));
+    assert_eq!(step("parent", &[], false, "It is 12."), Some(Why::Turn));
+    assert_eq!(step("sister", &["parent"], false, "12"), Some(Why::Turn));
+    // The next turn is about something else, until the one that knows is asked again.
+    assert_eq!(step("parent", &[], true, "now the tests"), None);
+    assert_eq!(step("new", &["parent"], false, "all passed"), None);
+    assert_eq!(step("parent", &["child"], false, "12"), Some(Why::Turn));
+
+    change(&crag, |kept| kept.forget_sessions(&["parent".into()])).unwrap();
+    assert_eq!(step("late", &["parent"], false, "x"), Some(Why::Forgotten));
 }
 
 #[test]
@@ -514,14 +989,42 @@ fn a_pause_ends_by_itself_and_what_it_began_with_ends_it() {
     assert_eq!(step(false), None);
 }
 
+/// A clock that is put right in a pause makes the pause neither end nor lose what
+/// happened in it.
+#[test]
+fn a_pause_covers_what_happened_in_it_when_the_clock_was_set_back() {
+    let crag = scratch("clock").join(".crag");
+    let now = stamp::now_micros();
+    // By the clock of then, it began two hours from now.
+    change(&crag, |kept| kept.begin_pause(now + 2 * HOUR, None)).unwrap();
+    let m = Moment {
+        session: Some("s"),
+        typed: true,
+        ..Moment::default()
+    };
+    assert_eq!(may_begin(&crag, &m), Err(Why::Paused(None)));
+    let old = |at| {
+        let m = Moment { at: Some(at), ..m };
+        load(&crag).may(&m)
+    };
+    assert!(old(now).is_err(), "typed in the pause, by the new clock");
+    assert!(old(now - HOUR).is_ok());
+    let since = change(&crag, |kept| kept.end_pause(now + HOUR)).unwrap();
+    assert!(since.unwrap() <= now, "{since:?}");
+    assert!(old(now + HOUR / 2).is_err() && old(now + 2 * HOUR).is_ok());
+
+    // Ended before it began by the clock, it is over that time.
+    change(&crag, |kept| kept.begin_pause(now + 9 * HOUR, None)).unwrap();
+    let since = change(&crag, |kept| kept.end_pause(now + 7 * HOUR)).unwrap();
+    assert_eq!(since, Some(now + 7 * HOUR));
+    assert!(old(now + 8 * HOUR).is_err());
+}
+
 #[test]
 fn an_import_leaves_out_what_a_pause_or_a_forgetting_was_about() {
     let crag = scratch("history").join(".crag");
     let day = at("2026-12-20T10:00:00Z");
-    let acme = Folder {
-        path: "/clients/acme".into(),
-        link: None,
-    };
+    let acme = Folder::named("/clients/acme");
     change(&crag, |kept| {
         kept.begin_pause(day, Some(day + HOUR));
         kept.begin_pause(day + 5 * HOUR, Some(day + 6 * HOUR));
@@ -591,6 +1094,68 @@ fn rules_that_cannot_be_read_stop_everything_and_are_not_written_over() {
     assert_eq!(load(&crag).runs(), Ok(()));
 }
 
+/// crag never writes an empty file and never deletes one, so either is an accident.
+#[test]
+fn rules_that_are_gone_or_cut_off_stop_everything_until_a_person_starts_over() {
+    let crag = scratch("lost").join(".crag");
+    change(&crag, |kept| {
+        kept.begin_pause(1, Some(2));
+        kept.add_folder(folder("/clients/acme"));
+    })
+    .unwrap();
+    let whole = std::fs::read_to_string(file(&crag)).unwrap();
+    let why = || match load(&crag).runs() {
+        Err(Why::Unreadable(why)) => why,
+        other => panic!("{other:?}"),
+    };
+    let folders = whole.find("[[folder]]").unwrap();
+    for (cut, says) in [
+        (0, "its last line is missing, so more of it can be gone"),
+        (
+            folders,
+            "its last line is missing, so more of it can be gone",
+        ),
+        (folders + 18, "line 9 cannot be understood"),
+        (
+            whole.len() - 3,
+            "its last line is missing, so more of it can be gone",
+        ),
+    ] {
+        std::fs::write(file(&crag), &whole[..cut]).unwrap();
+        assert_eq!(why(), says, "{}", &whole[..cut]);
+    }
+    std::fs::remove_file(file(&crag)).unwrap();
+    assert_eq!(why(), "the file is gone");
+    let refused = change(&crag, |kept| kept.end_pause(3))
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("Nothing was changed") && refused.contains("crag keep-out reset"));
+
+    // What a person changed in it is theirs.
+    std::fs::write(file(&crag), whole.replace("/clients/acme", "/clients/beta")).unwrap();
+    assert_eq!(
+        load(&crag).kept().unwrap().folders()[0].path,
+        "/clients/beta"
+    );
+    assert_eq!(reset(&crag).unwrap(), None, "it can be read");
+    std::fs::write(file(&crag), &whole[..folders]).unwrap();
+    let old = reset(&crag).unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(old).unwrap(), &whole[..folders]);
+    assert_eq!(load(&crag).runs(), Ok(()));
+    assert_eq!(load(&crag).kept().unwrap(), &Kept::default());
+
+    // Without a rule there is nothing to lose.
+    change(&crag, |kept| kept.add_folder(folder("/x"))).unwrap();
+    change(&crag, |kept| kept.remove_folder("/x")).unwrap();
+    std::fs::remove_file(file(&crag)).unwrap();
+    assert_eq!(load(&crag).runs(), Ok(()));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/no such disk/privacy.toml", file(&crag)).unwrap();
+        assert_eq!(why(), "the file is gone");
+    }
+}
+
 #[test]
 fn what_is_written_reads_back_the_same_and_nothing_makes_no_file() {
     let crag = scratch("roundtrip").join(".crag");
@@ -600,17 +1165,12 @@ fn what_is_written_reads_back_the_same_and_nothing_makes_no_file() {
         kept.add_folder(Folder {
             path: r#"D:/a "quoted" \ name"#.into(),
             link: Some("C:/link".into()),
+            id: Some("7-8".into()),
         });
         kept.begin_pause(1, Some(2));
         kept.begin_pause(3, None);
         kept.forget_sessions(&["s".into()]);
-        kept.forget_folder(
-            &Folder {
-                path: "/x".into(),
-                link: None,
-            },
-            4,
-        );
+        kept.forget_folder(&Folder::named("/x"), 4);
         kept.remove_agents(["codex", EVERY_AGENT]);
     })
     .unwrap();
@@ -628,10 +1188,7 @@ fn commands_that_run_at_once_all_have_their_effect() {
         .map(|n| {
             let crag = crag.clone();
             std::thread::spawn(move || {
-                let folder = Folder {
-                    path: format!("/clients/{n}"),
-                    link: None,
-                };
+                let folder = Folder::named(format!("/clients/{n}"));
                 change(&crag, |kept| kept.add_folder(folder)).unwrap();
                 // Whoever reads meanwhile reads a whole file.
                 assert_eq!(load(&crag).runs(), Ok(()));

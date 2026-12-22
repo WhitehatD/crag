@@ -55,12 +55,16 @@ pub fn launchd_plist(exe: &str, db: &Path, log: &Path) -> String {
     )
 }
 
-/// The systemd user unit for Linux.
-pub fn systemd_unit(exe: &str, db: &Path) -> String {
+/// The systemd user unit for Linux. What the daemon says goes to a file of crag's, as on
+/// macOS, and not to the log of the system, where nobody could erase it.
+pub fn systemd_unit(exe: &str, db: &Path, log: &Path) -> String {
     let cmd: Vec<String> = argv(exe, db).iter().map(|a| quote_sh(a)).collect();
+    // A percent sign begins a name systemd puts something in place of.
+    let log = crag_core::paths::slash(log).replace('%', "%%");
     format!(
         "[Unit]\nDescription=crag: memory for AI agents, checked\n\n\
-         [Service]\nExecStart={}\nRestart=on-failure\nRestartSec=3\n\n\
+         [Service]\nExecStart={}\nStandardOutput=append:{log}\nStandardError=append:{log}\n\
+         Restart=on-failure\nRestartSec=3\n\n\
          [Install]\nWantedBy=default.target\n",
         cmd.join(" ")
     )
@@ -167,7 +171,7 @@ pub fn install(home: &Path, crag_home: &Path, exe: &str, db: &Path) -> Result<St
         let dir = home.join(".config/systemd/user");
         std::fs::create_dir_all(&dir)?;
         let unit = dir.join(format!("{NAME}.service"));
-        std::fs::write(&unit, systemd_unit(exe, db))?;
+        std::fs::write(&unit, systemd_unit(exe, db, &logs.join("daemon.log")))?;
         if run("systemctl", &["--user", "daemon-reload"])
             && run("systemctl", &["--user", "enable", "--now", NAME])
         {
@@ -237,7 +241,12 @@ mod tests {
     #[test]
     fn each_platform_runs_the_daemon_on_the_recorded_ledger() {
         let db = Path::new("/home/a b/.crag/engine.db");
-        let unit = systemd_unit("/home/a b/.crag/bin/crag", db);
+        let log = Path::new("/home/a b/100%/.crag/logs/daemon.log");
+        let unit = systemd_unit("/home/a b/.crag/bin/crag", db, log);
+        for stream in ["StandardOutput", "StandardError"] {
+            let line = format!("\n{stream}=append:/home/a b/100%%/.crag/logs/daemon.log\n");
+            assert!(unit.contains(&line), "{unit}");
+        }
         assert!(
             unit.contains(
                 "ExecStart=\"/home/a b/.crag/bin/crag\" daemon --db \"/home/a b/.crag/engine.db\""

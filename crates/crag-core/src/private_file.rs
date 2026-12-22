@@ -59,7 +59,7 @@ pub fn write(path: &Path, text: &str) -> io::Result<Guard> {
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&part, path)?;
+        put(&part, path)?;
         Ok(guard)
     })();
     if written.is_err() {
@@ -71,6 +71,22 @@ pub fn write(path: &Path, text: &str) -> io::Result<Guard> {
         let _ = folder.sync_all();
     }
     written
+}
+
+/// Gives `part` the name `path`, in place of what has it now. Windows refuses that while
+/// another program has the file open in a certain way, as one that looks for viruses
+/// does for a moment.
+pub(crate) fn put(part: &Path, path: &Path) -> io::Result<()> {
+    let mut again = if cfg!(windows) { 50 } else { 0 };
+    loop {
+        match std::fs::rename(part, path) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && again > 0 => {
+                again -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            done => return done,
+        }
+    }
 }
 
 /// Read the text at `path`. On Unix a file that other accounts can read is
@@ -301,6 +317,25 @@ mod tests {
             }
         });
         assert_eq!(names(&dir), ["a.token"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_another_program_has_open_for_a_moment_is_written() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = folder("held");
+        let path = dir.join("a.token");
+        write(&path, "one").unwrap();
+        // It lets others read and write, and not give the name to another file.
+        let mut how = std::fs::OpenOptions::new();
+        let held = how.read(true).share_mode(1 | 2).open(&path).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        write(&path, "two").unwrap();
+        assert_eq!(read(&path).unwrap().text, "two");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

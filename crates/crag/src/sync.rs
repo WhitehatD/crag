@@ -23,7 +23,7 @@ use crag_core::words::printable;
 use crag_crypto::ed25519::SigningKey;
 use crag_crypto::encoding::{base64url, hex, unbase64url, unhex};
 use crag_record::seal::{open_epoch, wrap_epoch, Form};
-use crag_record::{Id, Kind};
+use crag_record::{Entry, Id, Kind};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -666,7 +666,12 @@ impl Sending<'_> {
         );
         for &n in entries {
             batch.seen += 1;
+            let is_held_back = server::is_held_back(self.conn, n)?;
             let entry = match record::entry_of(self.conn, n) {
+                Ok(entry) if is_held_back => Entry {
+                    body: None,
+                    ..entry
+                },
                 Ok(entry) => entry,
                 // Words that are not the ones signed. One such note must not keep
                 // the rest from the other members.
@@ -2268,6 +2273,63 @@ mod tests {
         assert!(has_news(&desktop.conn).unwrap());
         assert_eq!(desktop.synced().pushed, 1);
         assert_eq!(without(), count - 1, "in place of its own without");
+    }
+
+    /// A person who keeps crag out of a folder does not expect that what was saved there
+    /// still leaves the computer.
+    #[test]
+    fn what_was_saved_in_a_folder_that_is_kept_out_now_is_not_sent_until_it_is_let_in() {
+        use crag_core::keep::{self, Folder};
+        let bed = Bed::new("held-back");
+        let laptop = bed.owner();
+        let desktop = bed.member(&laptop, "desktop");
+        let crag_home = bed.dir.join("rules");
+        let acme = Folder::named("/clients/acme");
+        let saved_in = |folder: &str, note: i64| {
+            let logged = crag_core::refs::Logged {
+                folder: Some(folder),
+                note_id: Some(note),
+                ..Default::default()
+            };
+            let how = crag_core::refs::Attempt::Refs;
+            crag_core::refs::log_attempt(&laptop.conn, how, &logged).unwrap();
+        };
+        let secret = laptop.save("key", "the key is 12");
+        saved_in("/clients/acme/src", secret);
+        saved_in("/work", laptop.save("port", "the port is 80"));
+        keep::change(&crag_home, |kept| kept.add_folder(acme.clone())).unwrap();
+        let hold_back =
+            || crag_core::forget::hold_back(&laptop.conn, &keep::load(&crag_home)).unwrap();
+        assert_eq!(hold_back(), 1);
+        laptop.synced();
+        assert!(
+            !has_news(&laptop.conn).unwrap(),
+            "and it is not tried again and again"
+        );
+        // Others learn that there is a note, and nothing it says.
+        desktop.synced();
+        assert_eq!(desktop.answers("port"), ["the port is 80"]);
+        assert_eq!(desktop.answers("key"), [""; 0]);
+        assert_eq!(desktop.words("12"), 0);
+
+        // A forget that leaves the note does not send it either.
+        let install = Install::default();
+        let what = crag_core::forget::What::Folder(acme);
+        crag_core::forget::forget(&laptop.conn, &install, &crag_home, &what, false).unwrap();
+        hold_back();
+        laptop.synced();
+        desktop.synced();
+        assert_eq!(desktop.words("12"), 0);
+
+        keep::change(&crag_home, |kept| kept.remove_folder("/clients/acme")).unwrap();
+        hold_back();
+        assert!(has_news(&laptop.conn).unwrap());
+        laptop.synced();
+        desktop.synced();
+        assert_eq!(desktop.answers("key"), ["the key is 12"]);
+        for m in [&laptop, &desktop] {
+            m.assert_verifies();
+        }
     }
 
     #[test]

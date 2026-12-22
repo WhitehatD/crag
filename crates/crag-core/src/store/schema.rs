@@ -1763,6 +1763,28 @@ CREATE TABLE IF NOT EXISTS harness_sightings (
     last_session  TEXT,
     PRIMARY KEY (harness, event)
 );
+
+-- Which session another one works for: some agents run a subagent in a session
+-- of its own (crate::forget::record_parent).
+CREATE TABLE IF NOT EXISTS session_parents (
+    session_id TEXT PRIMARY KEY,
+    parent_id  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_parents_parent ON session_parents (parent_id);
+
+-- What a note is still found by once its session or its folder was erased, as
+-- hashes (crate::forget).
+CREATE TABLE IF NOT EXISTS note_ties (
+    tie     TEXT    NOT NULL,
+    note_id INTEGER NOT NULL,
+    PRIMARY KEY (tie, note_id)
+);
+
+-- The entries whose words are not sent to the server of their core for now
+-- (crate::forget::hold_back).
+CREATE TABLE IF NOT EXISTS words_held (
+    entry INTEGER PRIMARY KEY
+);
 "#;
 
 /// An empty ledger as the last crag released before the record makes it, for
@@ -1825,6 +1847,7 @@ mod tests {
                 "note_origin",
                 "note_refs",
                 "note_sentences",
+                "note_ties",
                 "notes_shown",
                 "notes_shown_in",
                 "observations",
@@ -1837,10 +1860,12 @@ mod tests {
                 "record_writers",
                 "save_attempts",
                 "session_meta",
+                "session_parents",
                 "sessions_answered",
                 "source_embeddings",
                 "tool_calls",
                 "usage_counts",
+                "words_held",
                 "working_set",
             ]
         );

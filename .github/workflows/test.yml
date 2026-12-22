@@ -44,6 +44,7 @@ jobs:
               - '.github/e2e/small_machine.py'
               - '.github/e2e/counts.py'
               - '.github/e2e/privacy.py'
+              - '.github/e2e/opencode.mjs'
               - '.github/workflows/test.yml'
             install:
               - 'install.sh'
